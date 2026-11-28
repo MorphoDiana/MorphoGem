@@ -49,6 +49,7 @@ async function extractZipNative(zipPath, outDir) {
       throw new Error(`Corrupt Central Directory entry signature at offset ${ptr}`);
     }
     const flags = buf.readUInt16LE(ptr + 8);
+    if (flags & 0x0001) throw new Error('UNSUPPORTED_ENCRYPTED_ZIP_ENTRY');
     const method = buf.readUInt16LE(ptr + 10);
     let compSize = buf.readUInt32LE(ptr + 20);
     let uncompSize = buf.readUInt32LE(ptr + 24);
@@ -57,6 +58,9 @@ async function extractZipNative(zipPath, outDir) {
     const commentLen = buf.readUInt16LE(ptr + 32);
     let localHeaderOffset = buf.readUInt32LE(ptr + 42);
 
+    if (ptr + 46 + nameLen + extraLen + commentLen > Math.min(cdEnd, buf.length)) {
+      throw new Error(`Truncated Central Directory entry at offset ${ptr}`);
+    }
     const nameBuf = buf.subarray(ptr + 46, ptr + 46 + nameLen);
     const isUtf8 = (flags & 0x0800) !== 0;
     const rawName = nameBuf.toString(isUtf8 ? 'utf8' : 'latin1');
@@ -94,6 +98,9 @@ async function extractZipNative(zipPath, outDir) {
     const lfNameLen = buf.readUInt16LE(localHeaderOffset + 26);
     const lfExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
     const dataStart = localHeaderOffset + 30 + lfNameLen + lfExtraLen;
+    if (!Number.isSafeInteger(compSize) || compSize < 0 || dataStart < 0 || dataStart + compSize > buf.length) {
+      throw new Error(`Truncated compressed data for ${rawName}`);
+    }
     const compSlice = buf.subarray(dataStart, dataStart + compSize);
 
     let outBytes;

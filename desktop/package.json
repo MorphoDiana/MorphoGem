@@ -1,6 +1,6 @@
 {
   "name": "morphogem-desktop",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "private": true,
   "author": "MorphoDiana & Gemini",
   "description": "MorphoGem — 节点式 2D 转 3D 角色工坊 (Visual Node-Graph Studio + Mod Ecosystem + Built-in Tripo Daemon)",
@@ -78,6 +78,7 @@
           "!**/Exports/**",
           "!**/local/**",
           "!**/__pycache__/**",
+          "!**/test_*.py",
           "!**/.daemon-state.json"
         ]
       }

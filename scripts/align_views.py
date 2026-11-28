@@ -127,6 +127,10 @@ def alpha_bbox(rgba: Image.Image, alpha_threshold: int = 16):
 
 
 def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, prefix: str = 'part', margin: float = 0.06, punch_pockets: bool = True):
+    if size <= 0:
+        raise ValueError('Canvas size must be a positive integer.')
+    if not 0.0 <= margin < 0.5:
+        raise ValueError('Margin must be in the range [0, 0.5).')
     out_dir.mkdir(parents=True, exist_ok=True)
     crops = {}
     raw_sizes = {}
@@ -153,23 +157,25 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
         norm_dims[key] = (cw * rel_scale, float(anchor_h))
 
     # Step 2: Fit the widest/tallest normalized extent cleanly inside canvas `size * (1 - 2 * margin)`
-    usable = max(64.0, size * (1.0 - 2.0 * margin))
-    max_extent = max([ float(anchor_h) ] + [ nw for nw, _ in norm_dims.values() ])
+    usable = size * (1.0 - 2.0 * margin)
+    max_extent = max([float(anchor_h)] + [nw for nw, _ in norm_dims.values()])
     global_fit = usable / max(1.0, max_extent)
 
-    target_h = max(1, int(round(anchor_h * global_fit)))
+    # Keep each dimension within the canvas even when rounding a very small usable area.
+    target_h = max(1, min(size, int(round(anchor_h * global_fit))))
     locked_top_y = (size - target_h) // 2
 
     results = {}
     for key, cropped in crops.items():
         cw, ch = cropped.size
-        scale = target_h / max(1.0, float(ch))
-        target_w = max(1, min(size, int(round(cw * scale))))
+        target_w = max(1, min(size, int(round(cw * global_fit))))
         resized = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
         canvas = Image.new('RGBA', (size, size), (0, 0, 0, 0))
         paste_x = (size - target_w) // 2
-        canvas.paste(resized, (paste_x, locked_top_y), resized)
+        # Pasting an RGBA image with itself as the mask multiplies alpha twice in Pillow.
+        # Omit the mask so resized antialiased edge alpha is preserved exactly.
+        canvas.paste(resized, (paste_x, locked_top_y))
 
         out_file = out_dir / f'{prefix}-{key}.png'
         canvas.save(out_file, format='PNG')

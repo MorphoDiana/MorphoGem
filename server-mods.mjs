@@ -431,17 +431,13 @@ export async function handleModsRequest(req, res, pathname) {
     if (pathname === '/api/mods/export' && req.method === 'GET') {
       const url = new URL(req.url, 'http://localhost');
       const id = sanitizeModId(url.searchParams.get('id') || '');
-      const userDir = path.join(resolveUserModsDir(), id);
-      const builtinDir = path.join(resolveBuiltinModsDir(), id);
-      let dirToPack = null;
-      try { if ((await fs.stat(path.join(userDir, 'manifest.json'))).isFile()) dirToPack = userDir; } catch {}
-      if (!dirToPack) {
-        try { if ((await fs.stat(path.join(builtinDir, 'manifest.json'))).isFile()) dirToPack = builtinDir; } catch {}
-      }
-      if (!dirToPack) {
+      const {mods} = await loadAllMods();
+      const mod = mods.find(item => item.id === id);
+      if (!mod) {
         sendJson(404, {error: '未找到对应的 Mod 目录'});
         return true;
       }
+      const dirToPack = path.join(mod.source === 'user' ? resolveUserModsDir() : resolveBuiltinModsDir(), mod.folderName);
       const zipBuf = await packModDirectoryAsMgmod(dirToPack);
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
@@ -455,18 +451,13 @@ export async function handleModsRequest(req, res, pathname) {
     if (pathname === '/api/mods/delete' && req.method === 'POST') {
       const {id} = JSON.parse((await readBodyBuffer(req, 65536)).toString('utf8'));
       const modId = sanitizeModId(id);
-      const targetDir = path.resolve(resolveUserModsDir(), modId);
-      if (!targetDir.startsWith(path.resolve(resolveUserModsDir()) + path.sep)) {
-        sendJson(400, {error: '非法 Mod 路径'});
-        return true;
-      }
-      try {
-        await fs.stat(targetDir);
-      } catch {
+      const {mods, modsDir} = await loadAllMods();
+      const mod = mods.find(item => item.id === modId);
+      if (mod?.source !== 'user') {
         sendJson(400, {error: '官方内置示例 Mod 无需删除（可通过右侧开关直接禁用）'});
         return true;
       }
-      await fs.rm(targetDir, {recursive: true, force: true});
+      await fs.rm(path.join(modsDir, mod.folderName), {recursive: true, force: true});
       sendJson(200, {ok: true, ...(await loadAllMods())});
       return true;
     }

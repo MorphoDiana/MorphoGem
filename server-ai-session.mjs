@@ -111,20 +111,29 @@ export function createSessionManager(options = {}) {
       return state.active.path;
     }
     const shortId = String(project.id).replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'proj';
-    try {
-      const entries = await fs.readdir(projectsDir, {withFileTypes: true});
-      const existingDir = entries.find(e => e.isDirectory() && e.name.endsWith(`_${shortId}`));
-      if (existingDir) {
-        return path.join(projectsDir, existingDir.name, 'project.mgem');
+    const entries = await fs.readdir(projectsDir, {withFileTypes: true});
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.endsWith(`_${shortId}`)) continue;
+      const file = path.join(projectsDir, entry.name, 'project.mgem');
+      try {
+        if (readProjectManifestFast(await fs.readFile(file)).id === project.id) return file;
+      } catch {
+        // An unreadable or incomplete project must not be overwritten either.
       }
-    } catch {
-      // ignore
     }
-    const folderName = `${sanitizeFolderStem(project.name)}_${shortId}`;
-    return path.join(projectsDir, folderName, 'project.mgem');
+    const stem = sanitizeFolderStem(project.name);
+    for (let index = 0; ; index++) {
+      const folder = path.join(projectsDir, `${stem}${index ? `-${index}` : ''}_${shortId}`);
+      try {
+        await fs.mkdir(folder);
+        return path.join(folder, 'project.mgem');
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+      }
+    }
   }
 
-  async function saveArchiveBytes(rawBuffer, {validateFull = false} = {}) {
+  async function saveArchiveBytes(rawBuffer, {validateFull = false, clearRequest = false} = {}) {
     const project = validateFull ? (await unpackProject(rawBuffer)).project : readProjectManifestFast(rawBuffer);
     const destFile = await resolveProjectFileForSave(project);
     const projFolder = path.dirname(destFile);
@@ -133,6 +142,7 @@ export function createSessionManager(options = {}) {
     await fs.mkdir(path.join(projFolder, 'exports'), {recursive: true});
     await atomicWrite(destFile, rawBuffer);
     const digest = await sha256BufferAsync(rawBuffer);
+    if (clearRequest || state.request?.projectId !== project.id) state.request = null;
     state.active = {
       id: project.id,
       name: project.name,
@@ -194,6 +204,12 @@ export function createSessionManager(options = {}) {
       res.end(JSON.stringify(payload));
     };
 
+    const staleRequest = id => {
+      if (!id || state.request?.id === id) return false;
+      sendJson(409, {error: 'This AI request is no longer active.'});
+      return true;
+    };
+
     if (!sameOrigin(req)) {
       sendJson(403, {error: 'Localhost access only'});
       return true;
@@ -244,8 +260,7 @@ export function createSessionManager(options = {}) {
       // 4. Import / Open an external `.mgem` file and make it active
       if (pathname === '/api/session/open' && req.method === 'POST') {
         const raw = await readBodyBuffer(req);
-        state.request = null;
-        const {active} = await saveArchiveBytes(raw, {validateFull: true});
+        const {active} = await saveArchiveBytes(raw, {validateFull: true, clearRequest: true});
         sendJson(200, {ok: true, active, request: null});
         return true;
       }
@@ -325,6 +340,7 @@ export function createSessionManager(options = {}) {
       if (pathname === '/api/session/begin' && req.method === 'POST') {
         const body = JSON.parse((await readBodyBuffer(req, 65536)).toString('utf8'));
         const reqId = String(body.id || '').trim();
+        if (staleRequest(reqId)) return true;
         if (!state.active?.path || !fsSync.existsSync(state.active.path)) {
           sendJson(400, {error: 'No active saved MorphoGem project on disk.'});
           return true;
@@ -355,7 +371,8 @@ export function createSessionManager(options = {}) {
       if (pathname === '/api/session/progress' && req.method === 'POST') {
         const body = JSON.parse((await readBodyBuffer(req, 65536)).toString('utf8'));
         const reqId = String(body.id || '').trim();
-        if (state.request && (!reqId || state.request.id === reqId)) {
+        if (staleRequest(reqId)) return true;
+        if (state.request) {
           state.request.status = 'running';
           state.request.progress = String(body.message || '').trim().slice(0, 240);
           state.request.updatedAt = new Date().toISOString();
@@ -369,12 +386,14 @@ export function createSessionManager(options = {}) {
       if (pathname === '/api/session/complete' && req.method === 'POST') {
         const body = JSON.parse((await readBodyBuffer(req, 65536)).toString('utf8'));
         const reqId = String(body.id || '').trim();
+        if (staleRequest(reqId)) return true;
         if (!state.active?.path || !fsSync.existsSync(state.active.path)) {
           sendJson(400, {error: 'Active project file missing on completion'});
           return true;
         }
         const diskBytes = await fs.readFile(state.active.path);
         const {project} = await unpackProject(diskBytes);
+        if (staleRequest(reqId)) return true;
         const newSha = sha256Hex(diskBytes);
         state.active.sha256 = newSha;
         state.active.name = project.name;
@@ -394,10 +413,14 @@ export function createSessionManager(options = {}) {
       // 11. CLI Agent fails execution (`mgem-session.mjs fail`)
       if (pathname === '/api/session/fail' && req.method === 'POST') {
         const body = JSON.parse((await readBodyBuffer(req, 65536)).toString('utf8'));
+        const reqId = String(body.id || '').trim();
         const reason = String(body.reason || body.message || 'Unknown error').trim().slice(0, 300);
-        state.request = null;
-        await persistState();
-        sendJson(200, {ok: true, unlocked: true, reason});
+        if (staleRequest(reqId)) return true;
+        if (state.request) {
+          state.request = null;
+          await persistState();
+        }
+        sendJson(200, {ok: true, unlocked: !state.request, reason});
         return true;
       }
 
