@@ -86,17 +86,19 @@ export function initViewport3D(hooks) {
   let showGuides = true;
   let showWireframe = false;
 
-  // Selection bounding box helper
-  const selectionBox = new THREE.BoxHelper(new THREE.Mesh(), 0x60a5fa);
+  // Selection bounding box helper (O(1) 8-corner Box3Helper — never re-scans millions of vertices!)
+  const selectionWorldBox = new THREE.Box3();
+  const selectionBox = new THREE.Box3Helper(selectionWorldBox, 0x60a5fa);
   selectionBox.visible = false;
   scene.add(selectionBox);
 
   const gltfLoader = new GLTFLoader();
   const fbxLoader = new FBXLoader();
 
-  // Cache loaded normalized models by candidate sha256 so slider drags are 60fps instant
-  const modelCache = new Map(); // sha256 -> THREE.Object3D (normalized at origin)
-  const partGroups = new Map(); // meshNodeId -> { outerGroup, label, hidden }
+  // Cache loaded normalized models + precomputed local Box3 by candidate sha256 so slider drags are 120fps O(1)
+  const modelCache = new Map(); // sha256 -> { template: THREE.Object3D, localBox: THREE.Box3 }
+  const partGroups = new Map(); // meshNodeId -> { outerGroup, localBox, label, hidden, candidate }
+  const _scratchPartBox = new THREE.Box3();
   let selectedMeshNodeId = null;
   let guideUrls = [];
   let guidePlanes = {front: null, back: null, right: null, left: null};
@@ -185,7 +187,8 @@ export function initViewport3D(hooks) {
 
   async function loadCandidateObject3D(cand, partLabel, filesMap) {
     if (modelCache.has(cand.sha256)) {
-      return modelCache.get(cand.sha256).clone(true);
+      const cached = modelCache.get(cand.sha256);
+      return {obj: cached.template.clone(true), localBox: cached.localBox.clone()};
     }
 
     let rawObj = null;
@@ -250,8 +253,15 @@ export function initViewport3D(hooks) {
       };
     }
     normWrapper.add(rawObj);
-    modelCache.set(cand.sha256, normWrapper);
-    return normWrapper.clone(true);
+    normWrapper.updateMatrixWorld(true);
+    const localBox = new THREE.Box3().setFromObject(normWrapper);
+    modelCache.set(cand.sha256, {template: normWrapper, localBox});
+    return {obj: normWrapper.clone(true), localBox: localBox.clone()};
+  }
+
+  function computeItemWorldBox(item, outBox) {
+    if (!item?.localBox || item.localBox.isEmpty()) return outBox.makeEmpty();
+    return outBox.copy(item.localBox).applyMatrix4(item.outerGroup.matrixWorld);
   }
 
   function updateTotalHeightMetric() {
@@ -263,8 +273,11 @@ export function initViewport3D(hooks) {
     let hasVisible = false;
     for (const item of partGroups.values()) {
       if (!item.hidden) {
-        box.expandByObject(item.outerGroup);
-        hasVisible = true;
+        computeItemWorldBox(item, _scratchPartBox);
+        if (!_scratchPartBox.isEmpty()) {
+          box.union(_scratchPartBox);
+          hasVisible = true;
+        }
       }
     }
     if (!hasVisible || box.isEmpty()) {
@@ -282,8 +295,8 @@ export function initViewport3D(hooks) {
   function refreshSelectionOutline() {
     const entry = selectedMeshNodeId ? partGroups.get(selectedMeshNodeId) : null;
     if (entry && !entry.hidden) {
-      selectionBox.setFromObject(entry.outerGroup);
-      selectionBox.visible = true;
+      computeItemWorldBox(entry, selectionWorldBox);
+      selectionBox.visible = !selectionWorldBox.isEmpty();
     } else {
       selectionBox.visible = false;
     }
@@ -416,7 +429,7 @@ export function initViewport3D(hooks) {
 
     for (const item of connected) {
       try {
-        const obj = await loadCandidateObject3D(item.candidate, item.partLabel, files);
+        const {obj, localBox} = await loadCandidateObject3D(item.candidate, item.partLabel, files);
         if (myToken !== syncToken) return;
         applyWireframeState(obj);
 
@@ -436,6 +449,7 @@ export function initViewport3D(hooks) {
 
         partGroups.set(item.meshNodeId, {
           outerGroup,
+          localBox,
           label: item.partLabel,
           hidden,
           candidate: item.candidate,
@@ -503,7 +517,7 @@ export function initViewport3D(hooks) {
   function bindTransformControl(idBase, applyFn) {
     const rangeEl = document.getElementById(`${idBase}Range`);
     const numEl = document.getElementById(`${idBase}Num`);
-    const handle = valStr => {
+    const handle = (valStr, source, commitSave) => {
       if (!selectedMeshNodeId || !partGroups.has(selectedMeshNodeId)) return;
       const v = Number.parseFloat(valStr);
       if (!Number.isFinite(v)) return;
@@ -516,13 +530,21 @@ export function initViewport3D(hooks) {
         scale: 1,
       };
       applyFn(project.placements[selectedMeshNodeId], v);
-      if (rangeEl) rangeEl.value = String(v);
-      if (numEl) numEl.value = String(v);
+      // Never write back to `rangeEl.value` during its own `input` drag (prevents thumb snapping/jitter)
+      if (source !== 'range' && rangeEl) rangeEl.value = String(v);
+      if (source !== 'num' && numEl) numEl.value = String(Number(v.toFixed(3)));
       applyPlacementToScenePart(selectedMeshNodeId);
-      hooks.changed();
+      // Defer disk auto-save until pointer release (`change`) so mid-drag frames stay 100% non-blocking
+      if (commitSave) hooks.changed();
     };
-    if (rangeEl) rangeEl.addEventListener('input', e => handle(e.target.value));
-    if (numEl) numEl.addEventListener('change', e => handle(e.target.value));
+    if (rangeEl) {
+      rangeEl.addEventListener('input', e => handle(e.target.value, 'range', false));
+      rangeEl.addEventListener('change', e => handle(e.target.value, 'range', true));
+    }
+    if (numEl) {
+      numEl.addEventListener('input', e => handle(e.target.value, 'num', false));
+      numEl.addEventListener('change', e => handle(e.target.value, 'num', true));
+    }
   }
 
   bindTransformControl('tfScale', (pl, v) => { pl.scale = Math.max(0.02, v); });

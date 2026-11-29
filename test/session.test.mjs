@@ -53,3 +53,52 @@ test('invalid open preserves lock; stale CLI callbacks do not address the new re
   assert.equal((await call('/save', await archive('session-b'))).status, 200);
   assert.equal((await (await call('')).json()).request, null);
 });
+
+test('save-manifest updates placements without re-uploading binaries and rejects mismatched projects', async t => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-manifest-test-'));
+  const {server, url} = await startMorphoGemServer({port: 0, sessionOptions: {
+    directory: path.join(tmp, 'Projects'), stateFile: path.join(tmp, 'session.json'),
+  }});
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(tmp, {recursive: true, force: true});
+  });
+
+  const proj = createNewProject({name: 'FastSlider'});
+  const dummyPng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+  const hashBuf = await crypto.subtle.digest('SHA-256', dummyPng);
+  const sha = Array.from(new Uint8Array(hashBuf), b => b.toString(16).padStart(2, '0')).join('');
+  const docPath = 'documents/node-graph/test-doc/view.png';
+  proj.documents.push({path: docPath, sha256: sha});
+  const srcNode = proj.nodeGraph.nodes.find(n => n.type === 'source_image');
+  srcNode.data.image = {path: docPath, sha256: sha, mime: 'image/png', width: 1, height: 1};
+
+  const files = new Map([[docPath, dummyPng]]);
+  const packed = await packProject(proj, files);
+  const saveRes = await fetch(`${url}/api/session/save`, {method: 'PUT', body: packed.bytes});
+  assert.equal(saveRes.status, 200);
+
+  // Update 3D placement via lightweight PATCH /api/session/save-manifest (no binary upload)
+  proj.placements = {mesh_1: {position: [0.125, -0.04, 1.32], rotation: [0, 0, 0], scale: 1.05}};
+  const patchRes = await fetch(`${url}/api/session/save-manifest`, {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(proj),
+  });
+  assert.equal(patchRes.status, 200);
+
+  const fileRes = await fetch(`${url}/api/session/file`);
+  const {project: reloaded, files: reloadedFiles} = await unpackProject(await fileRes.arrayBuffer());
+  assert.deepEqual(reloaded.placements.mesh_1.position, [0.125, -0.04, 1.32]);
+  assert.deepEqual(reloadedFiles.get(docPath), dummyPng);
+
+  // Mismatched project ID must return 409 so client falls back to full save
+  const other = structuredClone(proj);
+  other.id = 'different-project-id';
+  const conflictRes = await fetch(`${url}/api/session/save-manifest`, {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(other),
+  });
+  assert.equal(conflictRes.status, 409);
+});

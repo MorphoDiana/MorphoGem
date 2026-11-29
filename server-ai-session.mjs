@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, sha256Hex} from './server-blender.mjs';
-import {unpackProject} from './public/mgem-project.mjs';
+import {unpackProject, validateProject, unzip, zipStoreBytes} from './public/mgem-project.mjs';
 import {unzipSync} from './public/vendor/fflate.module.js';
 import {computeLockedNodesForViews, buildNodeGraphViewsPrompt} from './public/node-graph-prompts.mjs';
 import {normalizeLocale} from './public/i18n.mjs';
@@ -253,6 +253,42 @@ export function createSessionManager(options = {}) {
       if (pathname === '/api/session/save' && (req.method === 'PUT' || req.method === 'POST')) {
         const raw = await readBodyBuffer(req);
         const {active} = await saveArchiveBytes(raw);
+        sendJson(200, {ok: true, active, request: state.request});
+        return true;
+      }
+
+      // 3b. Fast manifest-only update (`project.json` ~4 KB) when binary documents are unchanged — zero UI-thread zipSync!
+      if (pathname === '/api/session/save-manifest' && req.method === 'PATCH') {
+        const rawJson = await readBodyBuffer(req, 8 * 1024 * 1024);
+        const incoming = JSON.parse(rawJson.toString('utf8'));
+        incoming.format = 'morphogem-project';
+        incoming.version = 2;
+        incoming.updatedAt = new Date().toISOString();
+        validateProject(incoming);
+        if (!state.active?.path || state.active.id !== incoming.id || !fsSync.existsSync(state.active.path)) {
+          sendJson(409, {error: 'Active project mismatch; full archive save required.'});
+          return true;
+        }
+        const diskBytes = await fs.readFile(state.active.path);
+        const entries = await unzip(diskBytes);
+        const keepPaths = new Set();
+        for (const doc of incoming.documents || []) {
+          if (!entries[doc.path]) {
+            sendJson(409, {error: `Missing binary document on disk (${doc.path}); full archive save required.`});
+            return true;
+          }
+          keepPaths.add(doc.path);
+        }
+        const nextEntries = {};
+        for (const [k, v] of Object.entries(entries)) {
+          if (k === 'project.json') continue;
+          if (!k.startsWith('documents/node-graph/') || keepPaths.has(k)) {
+            nextEntries[k] = v;
+          }
+        }
+        nextEntries['project.json'] = Buffer.from(JSON.stringify(incoming, null, 2), 'utf8');
+        const updatedArchive = Buffer.from(zipStoreBytes(nextEntries));
+        const {active} = await saveArchiveBytes(updatedArchive);
         sendJson(200, {ok: true, active, request: state.request});
         return true;
       }

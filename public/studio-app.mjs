@@ -9,6 +9,7 @@ import {
   createNewProject,
   packProject,
   unpackProject,
+  validateProject,
 } from './mgem-project.mjs';
 import {
   ensureNodeGraph,
@@ -146,6 +147,13 @@ function setSaveBadge(mode, customText = '') {
 let saveTimer = null;
 let savingPromise = null;
 let rigExportInFlight = false;
+let lastSavedDocsKey = '';
+
+function computeProjectDocsKey(proj) {
+  if (!proj?.id) return '';
+  const docs = Array.isArray(proj.documents) ? proj.documents : [];
+  return `${proj.id}|` + docs.map(d => `${d.path}:${d.sha256}`).sort().join(',');
+}
 
 async function flushSaveNow() {
   if (saveTimer) {
@@ -159,6 +167,29 @@ async function flushSaveNow() {
     try {
       setSaveBadge('saving');
       pruneUnusedGraphDocuments(state.project, state.files);
+      const curDocsKey = computeProjectDocsKey(state.project);
+
+      // Fast path: when binary documents are unchanged, send ONLY the ~4 KB `project.json`
+      // so the renderer UI thread NEVER stalls on multi-hundred-MB `zipSync` during edits/sliders!
+      if (state.activeMeta?.id === state.project.id && lastSavedDocsKey && curDocsKey === lastSavedDocsKey) {
+        const cloned = structuredClone(state.project);
+        cloned.format = 'morphogem-project';
+        cloned.version = 2;
+        cloned.updatedAt = new Date().toISOString();
+        validateProject(cloned);
+        const fastRes = await fetch('/api/session/save-manifest', {
+          method: 'PATCH',
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+          body: JSON.stringify(cloned),
+        });
+        if (fastRes.ok) {
+          const data = await fastRes.json();
+          state.activeMeta = data.active || state.activeMeta;
+          setSaveBadge('saved');
+          return;
+        }
+      }
+
       const packed = await packProject(state.project, state.files);
       const res = await fetch('/api/session/save', {
         method: 'PUT',
@@ -168,6 +199,7 @@ async function flushSaveNow() {
       if (res.ok) {
         const data = await res.json();
         state.activeMeta = data.active || state.activeMeta;
+        lastSavedDocsKey = computeProjectDocsKey(packed.project);
         setSaveBadge('saved');
       } else {
         setSaveBadge('idle', tr('本地暂存', 'In-Memory'));
@@ -726,6 +758,7 @@ document.querySelector('#openProjectInput').onchange = async ev => {
     if (res.ok) {
       const d = await res.json();
       state.activeMeta = d.active || null;
+      lastSavedDocsKey = computeProjectDocsKey(project);
     }
     updateLockStateFromRequest(null);
     state.project = project;
@@ -795,11 +828,14 @@ async function openRecentProjectsModal() {
           body: JSON.stringify({path: item.path}),
         });
         if (!sw.ok) return;
+        const swData = await sw.json().catch(() => ({}));
         const fileRes = await fetch('/api/session/file');
         if (!fileRes.ok) return;
         const {project, files} = await unpackProject(await fileRes.arrayBuffer());
         state.project = project;
         state.files = files;
+        state.activeMeta = swData.active || state.activeMeta;
+        lastSavedDocsKey = computeProjectDocsKey(project);
         nameInput.value = project.name;
         updateLockStateFromRequest(null);
         canvasCtrl.clearBlobUrls();
@@ -861,6 +897,7 @@ async function bootstrap() {
           state.project = project;
           state.files = files;
           state.activeMeta = data.active;
+          lastSavedDocsKey = computeProjectDocsKey(project);
           nameInput.value = project.name;
           updateLockStateFromRequest(data.request);
           canvasCtrl.clearBlobUrls();
