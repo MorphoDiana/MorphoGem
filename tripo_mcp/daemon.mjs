@@ -70,7 +70,9 @@ export function createTripoDispatcher(controller, { onStop } = {}) {
           modelIds,
           format: params.format || 'FBX',
           preset: params.preset || 'Blender',
-          textureResolution: String(params.textureQuality || '4k').toLowerCase(),
+          textureResolution: (params.smartMesh && !params.retextureAfterGenerate)
+            ? '4k'
+            : String(params.textureQuality || '4k').toLowerCase(),
           outputDir: params.outputDir,
           subdirs: params.subdirs,
         });

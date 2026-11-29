@@ -509,7 +509,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
           polycount: meshNode.params.polyFaces,
           ultraMesh: !isSmart,
           texture: !isSmart || wantAutoRetex,
-          textureQuality: meshNode.params.textureSize === 8192 ? '8K' : '4K',
+          textureQuality: (!isSmart || wantAutoRetex) && meshNode.params.textureSize === 8192 ? '8K' : '4K',
           pbr: meshNode.params.pbr !== false,
           removeLighting: Boolean(meshNode.params.removeLighting),
           count,

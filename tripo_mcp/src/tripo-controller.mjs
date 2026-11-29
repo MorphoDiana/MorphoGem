@@ -783,9 +783,14 @@ export class TripoController {
           await sleep(500);
           const optRect = await page.evaluate((targetModel) => {
             const want = String(targetModel).trim().toLowerCase();
-            const opts = [...document.querySelectorAll('[role="option"], [data-radix-collection-item], [role="menuitem"]')].filter(
-              el => el.offsetParent !== null && !el.querySelector('[role="option"], [data-radix-collection-item]')
-            );
+            const opts = [...document.querySelectorAll('[role="option"], [data-radix-collection-item], [role="menuitem"]')].filter(el => {
+              const r = el.getBoundingClientRect();
+              const cs = window.getComputedStyle(el);
+              if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none' || cs.pointerEvents === 'none') return false;
+              if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-disabled')) return false;
+              if (el.closest('[aria-disabled="true"], [data-disabled]')) return false;
+              return !el.querySelector('[role="option"], [data-radix-collection-item]');
+            });
             const hit = opts.find(o => {
               const firstLine = (o.innerText || '').trim().split(/\r?\n/)[0].trim().toLowerCase();
               return firstLine === want || firstLine.includes(want);
@@ -797,6 +802,16 @@ export class TripoController {
           }, aiModel);
           if (optRect) {
             await ui.click(optRect.x, optRect.y);
+            await sleep(250);
+            const stillOpen = await page.evaluate(() =>
+              [...document.querySelectorAll('[role="listbox"], [role="menu"]')].some(el => {
+                if (el.getAttribute('data-state') === 'closed') return false;
+                const r = el.getBoundingClientRect();
+                const cs = window.getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+              })
+            ).catch(() => false);
+            if (stillOpen) await ui.press('Escape').catch(() => {});
           } else {
             await ui.press('Escape');
           }
@@ -1341,6 +1356,20 @@ export class TripoController {
               if (!page.url().toLowerCase().includes(modelId)) {
                 throw new Error(`导出前检测到当前页面模型已偏离目标 (${modelId})`);
               }
+              // Ensure any open Radix Select listbox portal is dismissed before clicking confirm Export
+              const hasOpenListbox = await page.evaluate(() =>
+                [...document.querySelectorAll('[role="listbox"]')].some(el => {
+                  if (el.getAttribute('data-state') === 'closed') return false;
+                  const r = el.getBoundingClientRect();
+                  const cs = window.getComputedStyle(el);
+                  return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+                })
+              ).catch(() => false);
+              if (hasOpenListbox) {
+                await ui.press('Escape').catch(() => {});
+                await sleep(300);
+              }
+
               const confirmAction = await page.evaluate((wantFmt) => {
                 const dlg = [...document.querySelectorAll('[role="dialog"]')].find(
                   d => d.offsetParent !== null && /Format|格式/i.test(d.innerText || '')
@@ -1370,9 +1399,61 @@ export class TripoController {
               if (!confirmAction.ok) {
                 throw new Error(confirmAction.reason);
               }
-              await ui.click(confirmAction.x, confirmAction.y);
 
-              const downloadedFile = await waitForCompletedDownload(baseline, { timeoutMs: downloadTimeoutMs });
+              // Track whether clicking Export initiates an export API/file request so we never double-click an in-flight export
+              let exportNetTriggered = false;
+              const onExportReq = (req) => {
+                const u = req.url();
+                if (/export|download|convert|\.(zip|fbx|glb)(\?|$)/i.test(u) || (req.method() === 'POST' && u.includes('tripo3d.ai'))) {
+                  exportNetTriggered = true;
+                }
+              };
+              page.on('request', onExportReq);
+              try {
+                await ui.click(confirmAction.x, confirmAction.y);
+
+                // Fallback: if Export dialog is still completely idle after 2.5s (no download & no export network request),
+                // dismiss any lingering listbox overlay and trigger native button .click() once
+                await sleep(2500);
+                const namesAfterClick = await fs.readdir(downloadsDir).catch(() => []);
+                const anyNewOrTemp = namesAfterClick.some(n => {
+                  if (/\.(crdownload|tmp|part)$/i.test(n)) return !baseline.files.has(n);
+                  return !baseline.files.has(n);
+                });
+                if (!anyNewOrTemp && !exportNetTriggered) {
+                  const lingeringListbox = await page.evaluate(() =>
+                    [...document.querySelectorAll('[role="listbox"]')].some(el => {
+                      if (el.getAttribute('data-state') === 'closed') return false;
+                      const r = el.getBoundingClientRect();
+                      const cs = window.getComputedStyle(el);
+                      return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+                    })
+                  ).catch(() => false);
+                  if (lingeringListbox) {
+                    await ui.press('Escape').catch(() => {});
+                    await sleep(250);
+                  }
+                  await page.evaluate(() => {
+                    const dlg = [...document.querySelectorAll('[role="dialog"]')].find(
+                      d => d.getAttribute('data-state') !== 'closed' && d.getBoundingClientRect().width > 0 && /Format|格式/i.test(d.innerText || '')
+                    );
+                    const btns = [...(dlg?.querySelectorAll('button') || [])].filter(b => {
+                      if (b.disabled || b.getAttribute('aria-busy') === 'true') return false;
+                      if (b.querySelector('.animate-spin, [class*="spinner"], [class*="loading"]')) return false;
+                      const r = b.getBoundingClientRect();
+                      return r.width > 0 && r.height > 0 && /^(Export|导出)$/i.test((b.innerText || '').trim());
+                    });
+                    btns[btns.length - 1]?.click();
+                  }).catch(() => {});
+                }
+              } finally {
+                page.off('request', onExportReq);
+              }
+
+              const downloadedFile = await waitForCompletedDownload(baseline, {
+                timeoutMs: downloadTimeoutMs,
+                startTimeoutMs: Math.min(downloadTimeoutMs, 60000),
+              });
               await this.#closeAnyOpenModalDialogs(page);
 
               const sub = Array.isArray(subdirs) && subdirs[i]
@@ -1450,9 +1531,14 @@ export class TripoController {
         await sleep(450);
 
         const optRect = await page.evaluate((wantFmt) => {
-          const opts = [...document.querySelectorAll('[role="option"], [data-radix-collection-item]')].filter(
-            el => el.offsetParent !== null && !el.querySelector('[role="option"], [data-radix-collection-item]')
-          );
+          const opts = [...document.querySelectorAll('[role="option"], [data-radix-collection-item]')].filter(el => {
+            const r = el.getBoundingClientRect();
+            const cs = window.getComputedStyle(el);
+            if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none' || cs.pointerEvents === 'none') return false;
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-disabled')) return false;
+            if (el.closest('[aria-disabled="true"], [data-disabled]')) return false;
+            return !el.querySelector('[role="option"], [data-radix-collection-item]');
+          });
           const hit = opts.find(o => {
             const firstToken = (o.innerText || '').trim().split(/\s+/)[0].toUpperCase();
             return firstToken === wantFmt;
@@ -1465,6 +1551,16 @@ export class TripoController {
 
         if (optRect) {
           await click(optRect.x, optRect.y);
+          await sleep(250);
+          const stillOpen = await page.evaluate(() =>
+            [...document.querySelectorAll('[role="listbox"]')].some(el => {
+              if (el.getAttribute('data-state') === 'closed') return false;
+              const r = el.getBoundingClientRect();
+              const cs = window.getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+            })
+          ).catch(() => false);
+          if (stillOpen) await press('Escape');
         } else {
           await press('Escape');
         }
@@ -1515,7 +1611,7 @@ export class TripoController {
       }
     }
 
-    // 3. Texture Resolution combobox (4k / 8k) — leaf [role="option"] only
+    // 3. Texture Resolution combobox (4k / 8k) — leaf selectable [role="option"] only
     if (textureResolution) {
       const resRect = await page.evaluate((wantRes) => {
         const dlg = [...document.querySelectorAll('[role="dialog"]')].find(
@@ -1527,7 +1623,9 @@ export class TripoController {
         let row = resLabel?.parentElement;
         while (row && row !== dlg && !row.querySelector('[role="combobox"], button')) row = row.parentElement;
         const combo = row?.querySelector('[role="combobox"], button');
-        if (!combo) return null;
+        if (!combo || combo.disabled || combo.getAttribute('aria-disabled') === 'true' || combo.hasAttribute('data-disabled')) {
+          return null;
+        }
         const cur = (combo.innerText || combo.getAttribute('value') || '').trim().split(/\r?\n/)[0].trim();
         if (cur.toLowerCase().includes(String(wantRes).toLowerCase())) return null;
         combo.scrollIntoView({ block: 'nearest' });
@@ -1540,9 +1638,14 @@ export class TripoController {
         await sleep(450);
         const resOptRect = await page.evaluate((wantRes) => {
           const want = String(wantRes).trim().toLowerCase();
-          const opts = [...document.querySelectorAll('[role="option"], [data-radix-collection-item]')].filter(
-            el => el.offsetParent !== null && !el.querySelector('[role="option"], [data-radix-collection-item]')
-          );
+          const opts = [...document.querySelectorAll('[role="option"], [data-radix-collection-item]')].filter(el => {
+            const r = el.getBoundingClientRect();
+            const cs = window.getComputedStyle(el);
+            if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none' || cs.pointerEvents === 'none') return false;
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-disabled')) return false;
+            if (el.closest('[aria-disabled="true"], [data-disabled]')) return false;
+            return !el.querySelector('[role="option"], [data-radix-collection-item]');
+          });
           const matchTok = rx => opts.find(o => rx.test((o.innerText || '').trim().split(/\r?\n/)[0].trim()));
           const hit = opts.find(o => (o.innerText || '').trim().split(/\s+/)[0].toLowerCase() === want)
             || opts.find(o => (o.innerText || '').toLowerCase().includes(want))
@@ -1554,6 +1657,16 @@ export class TripoController {
         }, textureResolution);
         if (resOptRect) {
           await click(resOptRect.x, resOptRect.y);
+          await sleep(250);
+          const stillOpen = await page.evaluate(() =>
+            [...document.querySelectorAll('[role="listbox"]')].some(el => {
+              if (el.getAttribute('data-state') === 'closed') return false;
+              const r = el.getBoundingClientRect();
+              const cs = window.getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+            })
+          ).catch(() => false);
+          if (stillOpen) await press('Escape');
         } else {
           await press('Escape');
         }

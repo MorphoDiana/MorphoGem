@@ -185,18 +185,41 @@ export async function snapshotDownloads(downloadsDir = defaultDownloadsDir()) {
  * Waits for a newly completed file (.zip, .fbx, .glb) in Chrome's Downloads folder
  * after `baseline` was captured, ensuring no active `.crdownload` remains for it
  * and its size has stabilized.
+ *
+ * Separates `startTimeoutMs` (max wait before ANY active temp/new download appears,
+ * so a swallowed Export click fails fast in ~60s instead of hanging for 10 min)
+ * from `timeoutMs` (max total wait once an active download is progressing).
  */
-export async function waitForCompletedDownload(baseline, { timeoutMs = 600000, pollMs = 1000 } = {}) {
+export async function waitForCompletedDownload(
+  baseline,
+  { timeoutMs = 600000, startTimeoutMs = 60000, pollMs = 1000 } = {},
+) {
   const { downloadsDir, startedAtMs, files: before } = baseline;
-  const deadline = Date.now() + timeoutMs;
+  const now0 = Date.now();
+  const deadline = now0 + timeoutMs;
+  const effectiveStartTimeoutMs = startTimeoutMs > 0 ? Math.min(startTimeoutMs, timeoutMs) : 0;
+  const startDeadline = effectiveStartTimeoutMs > 0 ? now0 + effectiveStartTimeoutMs : deadline;
+  let downloadStarted = false;
 
   while (Date.now() < deadline) {
     const names = await fs.readdir(downloadsDir);
-    const hasTemp = names.some(n => /\.(crdownload|tmp|part)$/i.test(n));
+    let hasActiveTemp = false;
     const candidates = [];
 
     for (const name of names) {
-      if (/\.(crdownload|tmp|part)$/i.test(name)) continue;
+      if (/\.(crdownload|tmp|part)$/i.test(name)) {
+        try {
+          const st = await fs.stat(path.join(downloadsDir, name));
+          const prev = before.get(name);
+          if (!prev || st.mtimeMs > prev.mtimeMs + 50 || st.size !== prev.size || st.mtimeMs >= startedAtMs - 5000) {
+            hasActiveTemp = true;
+            downloadStarted = true;
+          }
+        } catch {
+          // transient temp file just finished & got renamed by Chrome
+        }
+        continue;
+      }
       const isWrong3D = /\.(stl|obj|usdz|3mf)$/i.test(name);
       if (!isWrong3D && !/\.(zip|fbx|glb)$/i.test(name)) continue;
       const fullPath = path.join(downloadsDir, name);
@@ -210,7 +233,8 @@ export async function waitForCompletedDownload(baseline, { timeoutMs = 600000, p
       const prev = before.get(name);
       const isNew = !prev || st.mtimeMs > prev.mtimeMs + 50;
       if (isNew && st.mtimeMs >= startedAtMs - 2000) {
-        if (isWrong3D && !hasTemp) {
+        downloadStarted = true;
+        if (isWrong3D && !hasActiveTemp) {
           throw new Error(`检测到意外导出的非预期格式文件 "${name}"（可能导出格式被选成了 ${path.extname(name).toUpperCase()}），已立即中止，请检查导出格式需为 FBX/GLB。`);
         }
         if (!isWrong3D) {
@@ -219,10 +243,10 @@ export async function waitForCompletedDownload(baseline, { timeoutMs = 600000, p
       }
     }
 
-    if (candidates.length > 0 && !hasTemp) {
+    if (candidates.length > 0 && !hasActiveTemp) {
       candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
       const picked = candidates[0];
-      await sleep(1200);
+      await sleep(Math.min(1200, Math.max(80, pollMs * 2)));
       try {
         const st2 = await fs.stat(picked.fullPath);
         if (st2.size === picked.size && st2.size > 0) {
@@ -232,6 +256,13 @@ export async function waitForCompletedDownload(baseline, { timeoutMs = 600000, p
         // file moved/renamed, continue polling
       }
     }
+
+    if (!downloadStarted && effectiveStartTimeoutMs > 0 && Date.now() >= startDeadline) {
+      throw new Error(
+        `等待 ${Math.max(1, Math.round(effectiveStartTimeoutMs / 1000))}s 仍未检测到 Tripo 导出文件开始下载（可能导出按钮点击被弹窗下拉遮罩拦截或网络未响应）：${downloadsDir}`,
+      );
+    }
+
     await sleep(pollMs);
   }
   throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Tripo export file in ${downloadsDir}`);

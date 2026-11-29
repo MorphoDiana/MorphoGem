@@ -478,9 +478,14 @@ export async function runRigging(controller, {
       await sleep(500);
       const optRect = await page.evaluate((wantPreset) => {
         const want = String(wantPreset).trim().toUpperCase();
-        const opts = [...document.querySelectorAll('[role="option"], [data-radix-collection-item]')].filter(
-          el => el.offsetParent !== null && !el.querySelector('[role="option"], [data-radix-collection-item]')
-        );
+        const opts = [...document.querySelectorAll('[role="option"], [data-radix-collection-item]')].filter(el => {
+          const r = el.getBoundingClientRect();
+          const cs = window.getComputedStyle(el);
+          if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none' || cs.pointerEvents === 'none') return false;
+          if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-disabled')) return false;
+          if (el.closest('[aria-disabled="true"], [data-disabled]')) return false;
+          return !el.querySelector('[role="option"], [data-radix-collection-item]');
+        });
         const opt = opts.find(o => (o.innerText || '').trim().split(/\s+/)[0].toUpperCase() === want)
           || opts.find(o => (o.innerText || '').toUpperCase().includes(want));
         if (!opt) return null;
@@ -493,6 +498,16 @@ export async function runRigging(controller, {
         throw new Error(`未能在 Tripo Rig 面板找到骨骼预设 "${skeletonPreset}"，已按安全规范中止绑骨。`);
       }
       await ui.click(optRect.x, optRect.y);
+      await sleep(250);
+      const stillOpen = await page.evaluate(() =>
+        [...document.querySelectorAll('[role="listbox"]')].some(el => {
+          if (el.getAttribute('data-state') === 'closed') return false;
+          const r = el.getBoundingClientRect();
+          const cs = window.getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+        })
+      ).catch(() => false);
+      if (stillOpen) await ui.press('Escape').catch(() => {});
     } else if (presetInfo.kind === 'missing') {
       throw new Error(`未能确认 Tripo Rig 面板中的骨骼预设 "${skeletonPreset}"，已按安全规范中止绑骨。`);
     }

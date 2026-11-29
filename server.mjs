@@ -73,7 +73,7 @@ export async function startMorphoGemServer({
         const blenderPath = await findBlender();
         return sendJson(200, {
           ok: true,
-          version: '2.4.2',
+          version: '2.4.3',
           blenderAvailable: Boolean(blenderPath),
           blenderPath: blenderPath || null,
         });
