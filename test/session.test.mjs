@@ -102,3 +102,33 @@ test('save-manifest updates placements without re-uploading binaries and rejects
   });
   assert.equal(conflictRes.status, 409);
 });
+
+test('unlock-nodes unlocks a single stuck node while keeping remaining target nodes locked, then clears request when last target unlocks', async t => {
+  const call = await fixture(t);
+  const p = createNewProject({name: 'UnlockGranular'});
+  const partNodes = p.nodeGraph.nodes.filter(n => n.type === 'part_views');
+  assert.ok(partNodes.length >= 2, 'default template must have at least 2 part_views nodes');
+  const [n1, n2] = partNodes;
+
+  const packed = await packProject(p);
+  const reqRes = await call('/request', packed.bytes);
+  assert.equal(reqRes.status, 200);
+  const reqData = await reqRes.json();
+  assert.ok(reqData.request.targetNodeIds.includes(n1.id));
+  assert.ok(reqData.request.targetNodeIds.includes(n2.id));
+
+  // Transition to 'running' (simulating an interrupted AI session)
+  assert.equal((await call('/begin', JSON.stringify({id: reqData.request.id}))).status, 200);
+
+  // Unlock ONLY n1 -> n1 must leave targetNodeIds & lockedNodeIds, while n2 stays locked
+  const u1 = await (await call('/unlock-nodes', JSON.stringify({nodeIds: [n1.id]}))).json();
+  assert.ok(u1.request, 'request should remain active for remaining target nodes');
+  assert.ok(!u1.request.targetNodeIds.includes(n1.id));
+  assert.ok(!u1.request.lockedNodeIds.includes(n1.id));
+  assert.ok(u1.request.targetNodeIds.includes(n2.id));
+  assert.ok(u1.request.lockedNodeIds.includes(n2.id));
+
+  // Unlock all remaining target nodes -> request clears completely to null
+  const uAll = await (await call('/unlock-nodes', JSON.stringify({nodeIds: u1.request.targetNodeIds}))).json();
+  assert.equal(uAll.request, null);
+});

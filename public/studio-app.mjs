@@ -147,6 +147,7 @@ function setSaveBadge(mode, customText = '') {
 let saveTimer = null;
 let savingPromise = null;
 let rigExportInFlight = false;
+let viewsRequestInFlight = false;
 let lastSavedDocsKey = '';
 
 function computeProjectDocsKey(proj) {
@@ -233,6 +234,8 @@ function updateLockStateFromRequest(reqObj) {
       lockedNodeIds: [],
       targetNodeIds: [],
       progress: '',
+      message: '',
+      canReopenPrompt: false,
     };
   } else {
     state.lockState = {
@@ -242,6 +245,8 @@ function updateLockStateFromRequest(reqObj) {
       lockedNodeIds: Array.isArray(reqObj.lockedNodeIds) ? reqObj.lockedNodeIds : [],
       targetNodeIds: Array.isArray(reqObj.targetNodeIds) ? reqObj.targetNodeIds : [],
       progress: reqObj.progress || '',
+      message: reqObj.progress || '',
+      canReopenPrompt: true,
     };
   }
   if (wasActive !== state.lockState.active || prevSig !== JSON.stringify(state.lockState)) {
@@ -418,12 +423,17 @@ const hooks = {
   },
   session: () => ({
     getNodeLockState: () => state.lockState,
+    isRequestingViews: () => viewsRequestInFlight,
     reopenPromptDialog: () => {
       if (state.lastPromptText) {
         promptTextarea.value = state.lastPromptText;
         promptDlg.showModal();
       } else {
-        void hooks.requestGraphViews(state.lockState.targetNodeIds);
+        void hooks.requestGraphViews(
+          Array.isArray(state.lockState.targetNodeIds) && state.lockState.targetNodeIds.length
+            ? state.lockState.targetNodeIds
+            : null
+        );
       }
     },
     cancelActiveRequest: async () => {
@@ -432,8 +442,30 @@ const hooks = {
       if (promptDlg.open) promptDlg.close();
       showToast(tr('🔓 已取消本次 AI 任务锁定', '🔓 AI node lock cancelled'));
     },
+    unlockNodes: async (nodeIds = []) => {
+      try {
+        const res = await fetch('/api/session/unlock-nodes', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+          body: JSON.stringify({nodeIds}),
+        });
+        const data = await res.json().catch(() => ({}));
+        updateLockStateFromRequest(data.request || null);
+        if (!data.request && promptDlg.open) promptDlg.close();
+        showToast(
+          nodeIds.length === 1
+            ? tr('🔓 已解锁该节点，现在可自由编辑或重新复制指令', '🔓 Node unlocked!')
+            : tr(`🔓 已解锁 ${nodeIds.length || '全部'} 个节点`, `🔓 Unlocked ${nodeIds.length || 'all'} nodes!`)
+        );
+      } catch {
+        updateLockStateFromRequest(null);
+      }
+    },
   }),
   requestGraphViews: async (targetNodeIds = null) => {
+    if (viewsRequestInFlight) return;
+    viewsRequestInFlight = true;
+    canvasCtrl?.render?.();
     try {
       const g = ensureNodeGraph(state.project);
       const srcNode = g.nodes.find(n => n.type === 'source_image');
@@ -461,6 +493,7 @@ const hooks = {
 
       state.activeMeta = data.active || state.activeMeta;
       state.lastPromptText = data.prompt || '';
+      lastSavedDocsKey = computeProjectDocsKey(packed.project);
       updateLockStateFromRequest(data.request);
       setSaveBadge('saved');
 
@@ -475,6 +508,9 @@ const hooks = {
     } catch (err) {
       setSaveBadge('idle');
       showToast(err.message || String(err));
+    } finally {
+      viewsRequestInFlight = false;
+      canvasCtrl?.render?.();
     }
   },
   fetchTripoAssets: async () => {
@@ -698,6 +734,8 @@ function applyLocaleToDOM() {
   setTxt('#ngManagePresets', '⚙ 预设', '⚙ Presets');
   setTxt('#ngDeleteSelected', '🗑 删除', '🗑 Delete');
   setTxt('#ngFitCanvas', '适应全图', 'Fit Graph');
+  setTxt('#ngInspectAllViewsBtn', '🔍 全图识图总览', '🔍 Views Overview');
+  setTxt('#ngExportViewsBtn', '📤 导出视图', '📤 Export Views');
   setTxt('#ngRequestViews', '✨ 复制 AI 拆图指令', '✨ Copy AI Views Prompt');
   setTxt('#ngRunAllTripo', '▶ 一键直跑 3D 节点', '▶ Run Tripo 3D Nodes');
   setTxt(

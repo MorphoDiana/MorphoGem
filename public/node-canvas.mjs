@@ -33,7 +33,7 @@ import {
   registerGraphDocument,
   pruneUnusedGraphDocuments,
 } from './node-graph.mjs';
-import {inspectImage, validateProject, DEFAULT_PROJECT_NAMES} from './mgem-project.mjs';
+import {inspectImage, validateProject, zipStoreBytes, DEFAULT_PROJECT_NAMES} from './mgem-project.mjs';
 import {initModAndSystemUI} from './mod-manager-ui.mjs';
 import {
   formatProportionSummary,
@@ -156,6 +156,7 @@ export function initNodeCanvas(hooks) {
       </div>
       <div class="ng-toolbar-group">
         <button type="button" id="ngInspectAllViewsBtn" class="ng-btn cyan" title="将画布中所有部件的四视图按行上下排开，一屏总览对比全角色所有识图">🔍 全图识图总览</button>
+        <button type="button" id="ngExportViewsBtn" class="ng-btn violet" title="批量打包导出所有部件视图，或自由勾选导出指定节点的视图 (.zip)">📤 导出视图</button>
         <button type="button" id="ngRequestViews" class="ng-btn primary">✨ 复制 AI 拆图指令</button>
         <button type="button" id="ngRunAllTripo" class="ng-btn emerald">▶ 一键直跑 3D 节点</button>
       </div>
@@ -191,6 +192,8 @@ export function initNodeCanvas(hooks) {
 
     <!-- Right-Click Node Context Menu -->
     <div class="ng-ctx-menu" id="ngCtxMenu" hidden>
+      <button type="button" class="ng-ctx-btn" data-ctx="unlock" id="ngCtxUnlockBtn" hidden><span>🔓 解锁选中节点</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="export-views" id="ngCtxExportViewsBtn" hidden><span>📤 导出选中节点视图 (.zip)</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="save-branch"><span>🌿 保存选中为「分支预设」…</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="clone"><span>📋 克隆选中节点</span><span class="ng-kbd">Shift+D</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="grab"><span>✥ 抓取自由移动</span><span class="ng-kbd">G</span></button>
@@ -233,9 +236,12 @@ export function initNodeCanvas(hooks) {
     <div class="mv-sheet-grid" id="mvSheetGrid" data-bg="checker"></div>
     <div class="mv-matrix-stack" id="mvMatrixStack" hidden></div>
     <input type="file" id="ngReplaceViewInput" accept=".png,.jpg,.jpeg,.webp" hidden>
-    <div class="dialog-actions" style="margin-top:12px;justify-content:space-between;flex-wrap:wrap">
+    <div class="dialog-actions" style="margin-top:12px;justify-content:space-between;flex-wrap:wrap;gap:8px">
       <span id="mvFooterTip" style="font-size:11.5px;color:#94a3b8">提示：可直接将本地图片拖拽到任意视角槽位上进行替换</span>
-      <button type="button" id="ngClosePreviewBtn" class="ng-btn primary">关闭检视窗</button>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button type="button" id="mvExportViewsBtn" class="ng-btn emerald">📤 打包导出当前部件视图 (.zip)</button>
+        <button type="button" id="ngClosePreviewBtn" class="ng-btn primary">关闭检视窗</button>
+      </div>
     </div>
   `;
   document.body.append(previewDlg);
@@ -375,6 +381,43 @@ export function initNodeCanvas(hooks) {
     </div>
   `;
   document.body.append(importTripoDlg);
+
+  // Batch & Selective Multi-View Export Modal
+  const exportViewsDlg = document.createElement('dialog');
+  exportViewsDlg.id = 'ngExportViewsDialog';
+  exportViewsDlg.className = 'ng-modal';
+  exportViewsDlg.style.maxWidth = '560px';
+  exportViewsDlg.style.width = '92vw';
+  exportViewsDlg.innerHTML = `
+    <div class="dialog-top">
+      <h2 id="expViewsTitle">📤 批量 / 选择导出多视图 (.zip)</h2>
+      <button type="button" id="expViewsCloseX">×</button>
+    </div>
+    <p id="expViewsDesc" style="font-size:12px;color:#94a3b8;margin:6px 0 10px;line-height:1.5">
+      勾选需要导出的拆图或全身三视图节点，一键打包为标准 ZIP 存入导出目录（单选 1 个节点时直接导出平铺图片，多选时按部件分子文件夹归档）：
+    </p>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button type="button" id="expViewsSelectAllBtn" class="ng-pill">全选有图节点</button>
+        <button type="button" id="expViewsSelectCanvasBtn" class="ng-pill" hidden>仅勾选画布选中节点</button>
+        <button type="button" id="expViewsClearBtn" class="ng-pill">清空勾选</button>
+      </div>
+      <span id="expViewsCountHint" style="font-size:11.5px;color:#67e8f9;font-weight:600"></span>
+    </div>
+    <div id="expViewsNodeList" style="display:flex;flex-direction:column;gap:6px;max-height:300px;overflow-y:auto;padding:4px 2px;margin-bottom:10px"></div>
+    <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:#cbd5e1;margin-bottom:14px;cursor:pointer">
+      <input type="checkbox" id="expViewsIncludeRefsChk">
+      <span id="expViewsIncludeRefsLbl">同时包含已上传的主立绘 / Mask 遮罩 / 画风参考原图</span>
+    </label>
+    <div class="dialog-actions" style="justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <button type="button" id="expViewsQuickSelectedBtn" class="ng-btn cyan" hidden>⚡ 仅导出当前选中节点</button>
+      <div style="display:flex;gap:8px;margin-left:auto">
+        <button type="button" id="expViewsCancelBtn" class="ng-btn">取消</button>
+        <button type="button" id="expViewsConfirmBtn" class="ng-btn emerald">📦 打包导出勾选视图 (.zip)</button>
+      </div>
+    </div>
+  `;
+  document.body.append(exportViewsDlg);
 
   // Save Template / Save Branch Dialog
   const savePresetDlg = document.createElement('dialog');
@@ -537,6 +580,312 @@ export function initNodeCanvas(hooks) {
     return Boolean(al.active && al.lockedNodeIds?.length > 0);
   }
 
+  async function unlockSpecificNodes(nodeIds = []) {
+    const ids = Array.isArray(nodeIds) ? nodeIds.filter(Boolean) : [];
+    let clearedLocalTripo = false;
+    if (!ids.length) {
+      if (tripoExecutingIds.size || tripoLockedIds.size) {
+        tripoExecutingIds.clear();
+        tripoLockedIds.clear();
+        for (const n of currentGraph().nodes) {
+          if (n?.data?.runtimeStatus) n.data.runtimeStatus = '';
+        }
+        clearedLocalTripo = true;
+      }
+      await hooks.session?.()?.cancelActiveRequest?.();
+    } else {
+      const g = currentGraph();
+      for (const id of ids) {
+        if (tripoExecutingIds.delete(id)) clearedLocalTripo = true;
+        if (tripoLockedIds.delete(id)) clearedLocalTripo = true;
+        const n = getNode(g, id);
+        if (n?.data?.runtimeStatus) n.data.runtimeStatus = '';
+      }
+      if (clearedLocalTripo) recomputeTripoLocks();
+      const al = getAgentLockState();
+      if (al.active) {
+        await hooks.session?.()?.unlockNodes?.(ids);
+      } else if (clearedLocalTripo) {
+        hooks.toast(tr('🔓 已解除该节点的锁定状态', '🔓 Node lock cleared'));
+      }
+    }
+    render();
+  }
+
+  function sanitizeZipSeg(raw, fallback = 'part') {
+    const cleaned = String(raw || '')
+      .replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_')
+      .replace(/\s+/g, '_')
+      .replace(/^\.+|\.+$/g, '')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 48);
+    return cleaned || fallback;
+  }
+
+  function extFromDocPath(docPath, mime = '') {
+    if (/\.webp$/i.test(docPath || '') || mime === 'image/webp') return 'webp';
+    if (/\.jpe?g$/i.test(docPath || '') || mime === 'image/jpeg') return 'jpg';
+    return 'png';
+  }
+
+  function exportViewNodesZip(nodeIds = null, {includeInputs = false} = {}) {
+    const {project: p, files} = hooks.get();
+    const g = ensureNodeGraph(p);
+    const allViewNodes = g.nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
+    const targetSet = Array.isArray(nodeIds) && nodeIds.length ? new Set(nodeIds) : null;
+    const chosenViewNodes = targetSet
+      ? allViewNodes.filter(n => targetSet.has(n.id))
+      : allViewNodes;
+
+    const entries = {};
+    let totalImages = 0;
+    let exportedSetCount = 0;
+
+    const readyChosen = chosenViewNodes.filter(vn => {
+      const keys = vn.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
+      return keys.some(k => vn.data?.views?.[k]?.path && files.has(vn.data.views[k].path));
+    });
+
+    const singleFlatMode = readyChosen.length === 1 && !includeInputs && (!targetSet || targetSet.size === 1);
+    const usedFolderNames = new Set();
+
+    readyChosen.forEach((vn, idx) => {
+      const keys = vn.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
+      const rawLabel = vn.type === 'balance_views'
+        ? tr('全身比例三视图', 'full_body_guide')
+        : (vn.params?.partName || `part_${idx + 1}`);
+      const safePart = sanitizeZipSeg(rawLabel, `part_${idx + 1}`);
+      let folderName = `${String(idx + 1).padStart(2, '0')}_${safePart}`;
+      let dup = 2;
+      while (usedFolderNames.has(folderName)) {
+        folderName = `${String(idx + 1).padStart(2, '0')}_${safePart}_${dup++}`;
+      }
+      usedFolderNames.add(folderName);
+
+      let addedForNode = 0;
+      for (const k of keys) {
+        const doc = vn.data?.views?.[k];
+        const bytes = doc?.path ? files.get(doc.path) : null;
+        if (!bytes) continue;
+        const ext = extFromDocPath(doc.path, doc.mime);
+        const fileName = `${safePart}_${k}.${ext}`;
+        const entryPath = singleFlatMode ? fileName : `${folderName}/${fileName}`;
+        entries[entryPath] = bytes;
+        addedForNode++;
+        totalImages++;
+      }
+      if (addedForNode > 0) exportedSetCount++;
+    });
+
+    if (includeInputs) {
+      const refNodes = g.nodes.filter(n => n.type === 'source_image' || n.type === 'mask_ref' || n.type === 'style_ref' || n.type === 'ratio_ref');
+      refNodes.forEach((rn, rIdx) => {
+        const doc = rn.data?.image;
+        const bytes = doc?.path ? files.get(doc.path) : null;
+        if (!bytes) return;
+        const ext = extFromDocPath(doc.path, doc.mime);
+        const tag = rn.type === 'source_image' ? 'source_concept' : rn.type === 'mask_ref' ? 'id_mask' : rn.type;
+        entries[`00_references/${String(rIdx + 1).padStart(2, '0')}_${tag}.${ext}`] = bytes;
+        totalImages++;
+      });
+    }
+
+    if (totalImages === 0) {
+      hooks.toast(tr('所选节点尚未生成或上传任何可导出的视图图片', 'No generated or uploaded view images found in selected nodes'));
+      return false;
+    }
+
+    const safeProj = sanitizeZipSeg(p.name || 'character', 'character');
+    let zipName;
+    if (singleFlatMode) {
+      const vn = readyChosen[0];
+      const rawLabel = vn.type === 'balance_views'
+        ? tr('全身比例三视图', 'full_body_guide')
+        : (vn.params?.partName || 'part');
+      zipName = `${safeProj}_${sanitizeZipSeg(rawLabel, 'part')}_views.zip`;
+    } else {
+      zipName = `${safeProj}_views_${exportedSetCount || 1}sets_${totalImages}imgs.zip`;
+    }
+
+    const zipBytes = zipStoreBytes(entries);
+    hooks.download?.(new Blob([zipBytes], {type: 'application/zip'}), zipName);
+    hooks.toast(
+      singleFlatMode
+        ? tr(`✓ 已导出当前节点 ${totalImages} 张视图 → ${zipName}`, `✓ Exported ${totalImages} node views → ${zipName}`)
+        : tr(`✓ 已批量导出 ${exportedSetCount} 组共 ${totalImages} 张图片 → ${zipName}`, `✓ Batch exported ${totalImages} images (${exportedSetCount} sets) → ${zipName}`)
+    );
+    return true;
+  }
+
+  function openExportViewsModal() {
+    const {project: p, files} = hooks.get();
+    const g = ensureNodeGraph(p);
+    const viewNodes = g.nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
+    if (!viewNodes.length) {
+      hooks.toast(tr('当前画布没有拆图或三视图节点', 'No view nodes on canvas'));
+      return;
+    }
+
+    exportViewsDlg.querySelector('#expViewsTitle').textContent = tr('📤 批量 / 选择导出多视图 (.zip)', '📤 Batch / Selective Multi-View Export (.zip)');
+    exportViewsDlg.querySelector('#expViewsDesc').textContent = tr(
+      '勾选需要导出的拆图或全身三视图节点，一键打包为标准 ZIP 存入导出目录（单选 1 个节点时直接导出平铺图片，多选时按部件分子文件夹归档）：',
+      'Select the view nodes to export as a clean ZIP archive (single node exports flat PNGs; multiple nodes organize into numbered part folders):'
+    );
+    exportViewsDlg.querySelector('#expViewsSelectAllBtn').textContent = tr('全选有图节点', 'Select All Ready');
+    exportViewsDlg.querySelector('#expViewsClearBtn').textContent = tr('清空勾选', 'Clear');
+    exportViewsDlg.querySelector('#expViewsIncludeRefsLbl').textContent = tr(
+      '同时包含已上传的主立绘 / Mask 遮罩 / 画风参考原图',
+      'Also include uploaded Source Concept / Mask / Style reference images'
+    );
+    exportViewsDlg.querySelector('#expViewsCancelBtn').textContent = tr('取消', 'Cancel');
+    exportViewsDlg.querySelector('#expViewsConfirmBtn').textContent = tr('📦 打包导出勾选视图 (.zip)', '📦 Export Checked Views (.zip)');
+
+    const listEl = exportViewsDlg.querySelector('#expViewsNodeList');
+    const countHint = exportViewsDlg.querySelector('#expViewsCountHint');
+    const selCanvasBtn = exportViewsDlg.querySelector('#expViewsSelectCanvasBtn');
+    const quickSelBtn = exportViewsDlg.querySelector('#expViewsQuickSelectedBtn');
+    const includeRefsChk = exportViewsDlg.querySelector('#expViewsIncludeRefsChk');
+    const confirmBtn = exportViewsDlg.querySelector('#expViewsConfirmBtn');
+
+    const nodeEntries = viewNodes.map(vn => {
+      const keys = vn.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
+      const loadedKeys = keys.filter(k => vn.data?.views?.[k]?.path && files.has(vn.data.views[k].path));
+      return {
+        node: vn,
+        keys,
+        loadedKeys,
+        checked: loadedKeys.length > 0,
+      };
+    });
+
+    const selectedReadyCanvasIds = nodeEntries
+      .filter(it => selectedNodeIds.has(it.node.id) && it.loadedKeys.length > 0)
+      .map(it => it.node.id);
+
+    if (selectedReadyCanvasIds.length > 0) {
+      selCanvasBtn.hidden = false;
+      selCanvasBtn.textContent = tr(`仅勾选画布选中 (${selectedReadyCanvasIds.length})`, `Canvas Selected (${selectedReadyCanvasIds.length})`);
+      quickSelBtn.hidden = false;
+      quickSelBtn.textContent = tr(`⚡ 仅导出当前选中节点 (${selectedReadyCanvasIds.length})`, `⚡ Export Canvas Selected (${selectedReadyCanvasIds.length})`);
+      quickSelBtn.onclick = () => {
+        if (exportViewNodesZip(selectedReadyCanvasIds, {includeInputs: false})) {
+          exportViewsDlg.close();
+        }
+      };
+    } else {
+      selCanvasBtn.hidden = true;
+      quickSelBtn.hidden = true;
+    }
+
+    const syncSummary = () => {
+      const checkedSets = nodeEntries.filter(x => x.checked && x.loadedKeys.length > 0);
+      const imgSum = checkedSets.reduce((acc, x) => acc + x.loadedKeys.length, 0);
+      countHint.textContent = tr(
+        `已选 ${checkedSets.length} 组 · 共 ${imgSum} 张视图`,
+        `${checkedSets.length} sets · ${imgSum} views selected`
+      );
+      confirmBtn.disabled = checkedSets.length === 0 && !includeRefsChk.checked;
+    };
+
+    const renderList = () => {
+      listEl.replaceChildren();
+      for (const item of nodeEntries) {
+        const {node: vn, keys, loadedKeys} = item;
+        const hasAny = loadedKeys.length > 0;
+        const row = document.createElement('label');
+        row.style.cssText = [
+          'display:flex',
+          'align-items:center',
+          'justify-content:space-between',
+          'gap:10px',
+          'padding:8px 10px',
+          'border-radius:8px',
+          `cursor:${hasAny ? 'pointer' : 'not-allowed'}`,
+          `opacity:${hasAny ? '1' : '0.52'}`,
+          `background:${item.checked ? 'rgba(139,92,246,0.14)' : '#0f172a'}`,
+          `border:1px solid ${item.checked ? 'rgba(167,139,250,0.6)' : '#1e293b'}`,
+        ].join(';');
+
+        const left = document.createElement('div');
+        left.style.cssText = 'display:flex;align-items:center;gap:9px;min-width:0;flex:1';
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.checked = item.checked;
+        chk.disabled = !hasAny;
+        chk.onchange = () => {
+          item.checked = chk.checked;
+          renderList();
+          syncSummary();
+        };
+
+        const titleSpan = document.createElement('span');
+        titleSpan.style.cssText = 'font-size:12.5px;font-weight:600;color:#f8fafc;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+        titleSpan.textContent = vn.type === 'balance_views'
+          ? `📐 ${tr('全身合体比例三视图', 'Full-Body 3-View Guide')}`
+          : `✂️ ${vn.params?.partName || vn.id}`;
+
+        left.append(chk, titleSpan);
+        if (selectedNodeIds.has(vn.id)) {
+          const selTag = document.createElement('span');
+          selTag.style.cssText = 'font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(56,189,248,0.2);color:#7dd3fc;flex-shrink:0';
+          selTag.textContent = tr('画布已选中', 'Selected');
+          left.append(selTag);
+        }
+
+        const right = document.createElement('div');
+        right.style.cssText = 'display:flex;align-items:center;gap:6px;flex-shrink:0';
+        for (const k of loadedKeys.slice(0, 4)) {
+          const u = fileUrl(vn.data?.views?.[k]);
+          if (u) {
+            const th = document.createElement('img');
+            th.src = u;
+            th.alt = k;
+            th.style.cssText = 'width:24px;height:24px;object-fit:contain;border-radius:4px;background:#090d16;border:1px solid #334155';
+            right.append(th);
+          }
+        }
+        const statPill = document.createElement('span');
+        statPill.style.cssText = hasAny
+          ? 'font-size:11px;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,0.2);color:#86efac;font-weight:600'
+          : 'font-size:11px;padding:2px 7px;border-radius:999px;background:rgba(100,116,139,0.2);color:#94a3b8';
+        statPill.textContent = `${loadedKeys.length}/${keys.length}`;
+        right.append(statPill);
+
+        row.append(left, right);
+        listEl.append(row);
+      }
+      syncSummary();
+    };
+
+    exportViewsDlg.querySelector('#expViewsSelectAllBtn').onclick = () => {
+      for (const it of nodeEntries) it.checked = it.loadedKeys.length > 0;
+      renderList();
+    };
+    selCanvasBtn.onclick = () => {
+      const set = new Set(selectedReadyCanvasIds);
+      for (const it of nodeEntries) it.checked = set.has(it.node.id);
+      renderList();
+    };
+    exportViewsDlg.querySelector('#expViewsClearBtn').onclick = () => {
+      for (const it of nodeEntries) it.checked = false;
+      renderList();
+    };
+    includeRefsChk.onchange = () => syncSummary();
+
+    confirmBtn.onclick = () => {
+      const chosenIds = nodeEntries.filter(x => x.checked && x.loadedKeys.length > 0).map(x => x.node.id);
+      if (exportViewNodesZip(chosenIds, {includeInputs: Boolean(includeRefsChk.checked)})) {
+        exportViewsDlg.close();
+      }
+    };
+
+    renderList();
+    if (!exportViewsDlg.open) exportViewsDlg.showModal();
+  }
+
+  exportViewsDlg.querySelector('#expViewsCloseX').onclick = () => exportViewsDlg.close();
+  exportViewsDlg.querySelector('#expViewsCancelBtn').onclick = () => exportViewsDlg.close();
+
   function syncExecBanner() {
     const banner = $('#ngExecBanner');
     if (!banner) return;
@@ -554,30 +903,44 @@ export function initNodeCanvas(hooks) {
 
     if (al.status === 'failed') {
       banner.dataset.state = 'failed';
-      titleEl.textContent = '⚠️ 上次 AI 拆图已中止';
-      msgEl.textContent = al.error || '请检查节点配置后重新发起拆图';
+      titleEl.textContent = tr('⚠️ 上次 AI 拆图已中止', '⚠️ Previous AI task aborted');
+      msgEl.textContent = al.error || tr('请检查节点配置后重新发起拆图', 'Check node settings and retry');
       viewBtn.hidden = true;
       cancelBtn.hidden = false;
-      cancelBtn.textContent = '关闭提示';
-    } else if (al.active && al.status === 'queued') {
+      cancelBtn.textContent = tr('关闭提示', 'Dismiss');
+    } else if (al.active && (al.status === 'pending' || al.status === 'queued')) {
       banner.dataset.state = 'queued';
-      titleEl.textContent = `📋 待发送拆图指令（已锁定 ${al.lockedNodeIds.length} 个关联节点）`;
-      msgEl.textContent = '请将指令粘贴给 AI；其余未锁定节点仍可自由增删与连线';
-      viewBtn.hidden = !al.canReopenPrompt;
+      titleEl.textContent = tr(
+        `📋 待发送拆图指令（已锁定 ${al.lockedNodeIds.length} 个关联节点）`,
+        `📋 Waiting for AI Agent (${al.lockedNodeIds.length} nodes locked)`
+      );
+      msgEl.textContent = tr(
+        '请将指令粘贴给 AI；也可随时点击节点右上角「🔒点此解锁」单独解锁',
+        'Paste prompt into your AI Agent, or click "🔒 Unlock" on any node to unlock individually'
+      );
+      viewBtn.hidden = false;
       cancelBtn.hidden = false;
-      cancelBtn.textContent = '取消本次锁定';
+      cancelBtn.textContent = tr('🔓 取消全部锁定', '🔓 Unlock All');
     } else if (al.active) {
       banner.dataset.state = 'running';
-      titleEl.textContent = `⚡ AI 拆图执行中（已锁定 ${al.lockedNodeIds.length} 个关联节点）`;
-      msgEl.textContent = `${al.message || '正在拆解正交视图…'} · 其余节点可自由操作，完成后无损合并写回`;
-      viewBtn.hidden = true;
-      cancelBtn.hidden = true;
+      titleEl.textContent = tr(
+        `⚡ AI 拆图执行中（已锁定 ${al.lockedNodeIds.length} 个关联节点）`,
+        `⚡ AI Views Running (${al.lockedNodeIds.length} nodes locked)`
+      );
+      msgEl.textContent = `${al.message || tr('正在拆解正交视图…', 'Generating orthographic views...')} · ${tr('若任务中断可点右侧查看指令或强制解锁', 'Click right to re-copy prompt or force unlock if interrupted')}`;
+      viewBtn.hidden = false;
+      cancelBtn.hidden = false;
+      cancelBtn.textContent = tr('🔓 强制解锁', '🔓 Force Unlock');
     } else if (tripoCount > 0) {
       banner.dataset.state = 'running';
-      titleEl.textContent = `🧊 Tripo 3D 建模执行中（${tripoCount} 个节点）`;
-      msgEl.textContent = `已局部锁定正在建模的分支（共 ${tripoLockedIds.size} 个节点），画布其余节点可自由编辑`;
+      titleEl.textContent = tr(`🧊 Tripo 3D 建模执行中（${tripoCount} 个节点）`, `🧊 Tripo 3D Running (${tripoCount} nodes)`);
+      msgEl.textContent = tr(
+        `已局部锁定正在建模的分支（共 ${tripoLockedIds.size} 个节点），画布其余节点可自由编辑`,
+        `Locally locked ${tripoLockedIds.size} branch nodes; other nodes remain editable`
+      );
       viewBtn.hidden = true;
-      cancelBtn.hidden = true;
+      cancelBtn.hidden = false;
+      cancelBtn.textContent = tr('🔓 强制解除锁定', '🔓 Force Unlock');
     }
   }
 
@@ -838,7 +1201,7 @@ export function initNodeCanvas(hooks) {
       dBtn.disabled = !hasUnlockedSel;
     }
     if (reqBtn) {
-      reqBtn.disabled = al.status === 'syncing' || al.status === 'running';
+      reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
     }
     syncExecBanner();
   }
@@ -1523,9 +1886,30 @@ export function initNodeCanvas(hooks) {
     if (nodeId && !selectedNodeIds.has(nodeId)) {
       setSingleSelection(nodeId);
     }
+    const g = currentGraph();
+    const selList = [...selectedNodeIds];
+    const hasLocked = selList.some(id => isNodeLocked(id));
+    const hasViewNode = selList.some(id => {
+      const n = getNode(g, id);
+      return n && (n.type === 'part_views' || n.type === 'balance_views');
+    });
+    const unlockBtn = ctxMenuEl.querySelector('#ngCtxUnlockBtn');
+    const expBtn = ctxMenuEl.querySelector('#ngCtxExportViewsBtn');
+    if (unlockBtn) {
+      unlockBtn.hidden = !hasLocked;
+      unlockBtn.querySelector('span').textContent = selList.length > 1
+        ? tr('🔓 解锁选中的锁定节点', '🔓 Unlock Selected Nodes')
+        : tr('🔓 解锁此节点', '🔓 Unlock This Node');
+    }
+    if (expBtn) {
+      expBtn.hidden = !hasViewNode;
+      expBtn.querySelector('span').textContent = selList.length > 1
+        ? tr('📤 打包导出选中节点视图 (.zip)', '📤 Export Selected Node Views (.zip)')
+        : tr('📤 导出此节点视图 (.zip)', '📤 Export Node Views (.zip)');
+    }
     ctxMenuEl.hidden = false;
     const left = Math.max(10, Math.min(window.innerWidth - 230, clientX));
-    const top = Math.max(50, Math.min(window.innerHeight - 210, clientY));
+    const top = Math.max(50, Math.min(window.innerHeight - 250, clientY));
     ctxMenuEl.style.left = `${left}px`;
     ctxMenuEl.style.top = `${top}px`;
   }
@@ -1539,7 +1923,9 @@ export function initNodeCanvas(hooks) {
     if (!btn) return;
     const act = btn.dataset.ctx;
     closeCtxMenu();
-    if (act === 'save-branch') openSavePresetDialog('branch');
+    if (act === 'unlock') void unlockSpecificNodes([...selectedNodeIds]);
+    else if (act === 'export-views') exportViewNodesZip([...selectedNodeIds]);
+    else if (act === 'save-branch') openSavePresetDialog('branch');
     else if (act === 'clone') cloneSelectedNodes({startGrab: true});
     else if (act === 'grab') beginGrabMove(lastMouseClient.x, lastMouseClient.y);
     else if (act === 'unlink') unlinkSelectedNodes();
@@ -2076,6 +2462,17 @@ export function initNodeCanvas(hooks) {
     const token = String(Date.now()) + Math.random();
     previewDlg.dataset.scanToken = token;
 
+    const mvExpBtn = previewDlg.querySelector('#mvExportViewsBtn');
+    if (mvExpBtn) {
+      mvExpBtn.textContent = isMatrix
+        ? tr('📤 批量导出全角色所有视图 (.zip)', '📤 Export All Character Views (.zip)')
+        : tr('📤 打包导出当前部件视图 (.zip)', '📤 Export Current Part Views (.zip)');
+      mvExpBtn.onclick = () => {
+        if (isMatrix) exportViewNodesZip(viewNodes.map(n => n.id));
+        else if (targetSingle) exportViewNodesZip([targetSingle.id]);
+      };
+    }
+
     if (!isMatrix) {
       stackEl.hidden = true;
       gridEl.hidden = false;
@@ -2148,6 +2545,16 @@ export function initNodeCanvas(hooks) {
         : `✂️ ${vn.params?.partName || vn.id}`;
       badge.append(nameTxt);
 
+      const rowActWrap = document.createElement('div');
+      rowActWrap.style.cssText = 'display:flex;gap:6px;align-items:center';
+
+      const expRowBtn = document.createElement('button');
+      expRowBtn.type = 'button';
+      expRowBtn.className = 'ng-btn';
+      expRowBtn.style.cssText = 'height:24px;padding:0 8px;font-size:11px';
+      expRowBtn.textContent = tr('📤 导出此组', '📤 Export Set');
+      expRowBtn.onclick = () => exportViewNodesZip([vn.id]);
+
       const focusOneBtn = document.createElement('button');
       focusOneBtn.type = 'button';
       focusOneBtn.className = 'ng-btn';
@@ -2155,7 +2562,8 @@ export function initNodeCanvas(hooks) {
       focusOneBtn.textContent = tr('仅看此部件', 'Focus Node');
       focusOneBtn.onclick = () => openMultiViewInspector(vn.id, null, {matrixAll: false});
 
-      rHead.append(badge, focusOneBtn);
+      rowActWrap.append(expRowBtn, focusOneBtn);
+      rHead.append(badge, rowActWrap);
       const subGrid = document.createElement('div');
       subGrid.className = 'mv-sheet-grid';
       const spec = buildInspectorRowGrid(g, vn, subGrid, {
@@ -3106,19 +3514,51 @@ export function initNodeCanvas(hooks) {
       const expandAllBtn = document.createElement('button');
       expandAllBtn.type = 'button';
       expandAllBtn.className = 'ng-btn cyan';
+      expandAllBtn.dataset.allowWhenLocked = '1';
       expandAllBtn.style.justifyContent = 'center';
       expandAllBtn.textContent = keys.length === 3
         ? tr(`🔍 同屏展开三视图对比 (${loadedViewCount}/3)`, `🔍 Inspect All 3 Views (${loadedViewCount}/3)`)
         : tr(`🔍 同屏展开四视图对比 (${loadedViewCount}/4)`, `🔍 Inspect All 4 Views (${loadedViewCount}/4)`);
       expandAllBtn.onclick = () => openMultiViewInspector(node.id, null);
 
+      const actRow = document.createElement('div');
+      actRow.style.cssText = 'display:grid;grid-template-columns:1fr auto;gap:6px';
+
       const singleReqBtn = document.createElement('button');
       singleReqBtn.type = 'button';
-      singleReqBtn.className = 'ng-btn';
+      singleReqBtn.className = 'ng-btn ng-single-req-btn';
+      singleReqBtn.dataset.allowWhenLocked = '1';
       singleReqBtn.style.justifyContent = 'center';
-      singleReqBtn.textContent = tr('仅复制此节点拆图指令', 'Copy AI Prompt for This Node Only');
+      singleReqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+      singleReqBtn.textContent = tr('📋 仅复制此节点拆图指令', '📋 Copy Node Prompt');
+      singleReqBtn.title = tr('仅针对当前单个节点生成并复制 AI 拆图指令（即使节点已锁定也可重新生成复制）', 'Generate & copy AI prompt for this node only (works even when locked)');
       singleReqBtn.onclick = () => hooks.requestGraphViews([node.id]);
-      body.append(expandAllBtn, singleReqBtn);
+
+      const exportNodeBtn = document.createElement('button');
+      exportNodeBtn.type = 'button';
+      exportNodeBtn.className = 'ng-btn violet ng-export-node-views-btn';
+      exportNodeBtn.dataset.allowWhenLocked = '1';
+      exportNodeBtn.style.justifyContent = 'center';
+      exportNodeBtn.disabled = loadedViewCount === 0;
+      exportNodeBtn.textContent = tr('📤 导出视图', '📤 Export');
+      exportNodeBtn.title = loadedViewCount > 0
+        ? tr(`打包导出当前节点的 ${loadedViewCount} 张视图 (.zip)`, `Export ${loadedViewCount} views of this node (.zip)`)
+        : tr('尚未上传或生成视图图片', 'No views generated yet');
+      exportNodeBtn.onclick = () => exportViewNodesZip([node.id]);
+
+      actRow.append(singleReqBtn, exportNodeBtn);
+      body.append(expandAllBtn, actRow);
+
+      if (isNodeLocked(node.id)) {
+        const unlockNodeBtn = document.createElement('button');
+        unlockNodeBtn.type = 'button';
+        unlockNodeBtn.className = 'ng-btn danger ng-unlock-node-btn';
+        unlockNodeBtn.dataset.allowWhenLocked = '1';
+        unlockNodeBtn.style.justifyContent = 'center';
+        unlockNodeBtn.textContent = tr('🔓 解锁此节点（允许修改与上传）', '🔓 Unlock This Node');
+        unlockNodeBtn.onclick = () => void unlockSpecificNodes([node.id]);
+        body.append(unlockNodeBtn);
+      }
       return body;
     }
 
@@ -3544,10 +3984,15 @@ export function initNodeCanvas(hooks) {
       head.querySelector('.ng-head-title').textContent = titleText;
 
       if (nodeLocked) {
-        const lockTag = document.createElement('span');
+        const lockTag = document.createElement('button');
+        lockTag.type = 'button';
         lockTag.className = 'ng-lock-pill';
-        lockTag.title = '该节点关联正在执行的任务，已局部锁定保护；其余节点仍可自由编辑';
-        lockTag.textContent = '🔒 锁定';
+        lockTag.title = tr('该节点正在锁定保护中 — 点击立即单独解锁此节点', 'Node is locked — click to unlock this node individually');
+        lockTag.textContent = tr('🔒 点此解锁', '🔒 Unlock');
+        lockTag.onclick = ev => {
+          ev.stopPropagation();
+          void unlockSpecificNodes([node.id]);
+        };
         head.append(lockTag);
       } else if (!(node.type === 'assembly_export' && g.nodes.filter(x => x.type === 'assembly_export').length <= 1)) {
         const del = document.createElement('button');
@@ -3712,11 +4157,11 @@ export function initNodeCanvas(hooks) {
 
       const nodeBody = buildNodeBody(g, node);
       if (nodeLocked) {
-        for (const ctrl of nodeBody.querySelectorAll('input, select, textarea, button')) {
+        for (const ctrl of nodeBody.querySelectorAll('input, select, textarea, button:not([data-allow-when-locked])')) {
           ctrl.disabled = true;
         }
         for (const dropZone of nodeBody.querySelectorAll('.ng-img-drop')) {
-          dropZone.onclick = () => hooks.toast('🔒 该节点关联正在执行的任务，暂时无法更换参考图');
+          dropZone.onclick = () => hooks.toast(tr('🔒 该节点已锁定保护，点击右上角「🔒 点此解锁」即可恢复编辑', '🔒 Node is locked — click "🔒 Unlock" in the node header to edit'));
         }
       }
       card.append(head, statusRow, portsBar, nodeBody);
@@ -4568,9 +5013,10 @@ export function initNodeCanvas(hooks) {
   $('#ngDeleteSelected').onclick = () => deleteNodesByIds([...selectedNodeIds]);
   $('#ngFitCanvas').onclick = () => fitCanvas(selectedNodeIds.size > 0);
   $('#ngInspectAllViewsBtn').onclick = () => openMultiViewInspector(null, null, {matrixAll: true});
+  $('#ngExportViewsBtn').onclick = () => openExportViewsModal();
   $('#ngRequestViews').onclick = () => hooks.requestGraphViews(null);
   $('#ngExecViewPrompt').onclick = () => hooks.session?.()?.reopenPromptDialog?.();
-  $('#ngExecCancel').onclick = () => hooks.session?.()?.cancelActiveRequest?.();
+  $('#ngExecCancel').onclick = () => void unlockSpecificNodes([]);
   window.addEventListener('morphogem-lock-change', () => render());
   window.addEventListener('morphogem-switch-workspace', ev => {
     if (ev.detail) setWorkspaceMode(ev.detail);

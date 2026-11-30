@@ -387,6 +387,7 @@
     $('btnReload').onclick = () => window.morphogemDesktop.reloadActive();
     $('btnUpdate').onclick = () => {
       const st = lastState?.update?.status;
+      if (st === 'checking' || st === 'downloading') return;
       if (st === 'available') window.morphogemDesktop.downloadUpdate();
       else if (st === 'downloaded') window.morphogemDesktop.quitAndInstallUpdate();
       else window.morphogemDesktop.checkUpdates();

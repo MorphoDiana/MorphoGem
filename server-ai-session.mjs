@@ -468,6 +468,52 @@ export function createSessionManager(options = {}) {
         return true;
       }
 
+      // 13. Granular per-node unlock (`unlock-nodes`): unlocks specific stuck node(s) without losing other active targets
+      if (pathname === '/api/session/unlock-nodes' && req.method === 'POST') {
+        const rawBody = await readBodyBuffer(req, 65536);
+        const body = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {};
+        const unlockIds = Array.isArray(body.nodeIds)
+          ? body.nodeIds.map(s => String(s || '').trim()).filter(Boolean)
+          : [];
+        if (!state.request || !unlockIds.length) {
+          state.request = null;
+          await persistState();
+          sendJson(200, {ok: true, request: null});
+          return true;
+        }
+
+        const unlockSet = new Set(unlockIds);
+        const prevTargets = Array.isArray(state.request.targetNodeIds) ? state.request.targetNodeIds : [];
+        const nextTargets = prevTargets.filter(id => !unlockSet.has(id));
+
+        let nextLocked = (Array.isArray(state.request.lockedNodeIds) ? state.request.lockedNodeIds : [])
+          .filter(id => !unlockSet.has(id));
+
+        if (nextTargets.length > 0 && state.active?.path && fsSync.existsSync(state.active.path)) {
+          try {
+            const project = readProjectManifestFast(await fs.readFile(state.active.path));
+            const recomputed = computeLockedNodesForViews(project.nodeGraph, nextTargets);
+            nextLocked = recomputed.lockedNodeIds.filter(id => !unlockSet.has(id));
+          } catch {
+            // keep filtered nextLocked fallback
+          }
+        }
+
+        if (nextTargets.length === 0 || nextLocked.length === 0) {
+          state.request = null;
+        } else {
+          state.request = {
+            ...state.request,
+            targetNodeIds: nextTargets,
+            lockedNodeIds: nextLocked,
+            updatedAt: new Date().toISOString(),
+          };
+        }
+        await persistState();
+        sendJson(200, {ok: true, request: state.request});
+        return true;
+      }
+
       sendJson(404, {error: 'Unknown session endpoint'});
       return true;
     } catch (err) {

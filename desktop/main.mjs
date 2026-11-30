@@ -169,6 +169,7 @@ if (!isSmokeTest) {
 const TOOLBAR_HEIGHT = 44;
 const TRIPO_START_URL = 'https://studio.tripo3d.ai/workspace/generate';
 const GITHUB_RELEASES_API = 'https://api.github.com/repos/MorphoDiana/MorphoGem/releases/latest';
+const GITHUB_LATEST_DOWNLOAD_BASE = 'https://github.com/MorphoDiana/MorphoGem/releases/latest/download';
 
 const chromeFullVer = process.versions.chrome || '134.0.6998.89';
 const chromeMajorVer = chromeFullVer.split('.')[0];
@@ -340,9 +341,22 @@ function hasPackagedUpdateConfig() {
   return app.isPackaged && fsSync.existsSync(path.join(process.resourcesPath, 'app-update.yml'));
 }
 
+let manualAutoDownloadPending = false;
+
 function setupAutoUpdater() {
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.disableWebInstaller = true;
+  autoUpdater.requestHeaders = { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' };
+
+  // Point directly at GitHub's `releases/latest/download` CDN feed instead of `api.github.com` / `releases.atom`
+  // so shared office NAT IPs never hit the 60 req/hr GitHub REST API rate limit and always jump straight to latest!
+  if (hasPackagedUpdateConfig()) {
+    autoUpdater.setFeedURL({
+      provider: 'generic',
+      url: GITHUB_LATEST_DOWNLOAD_BASE,
+    });
+  }
 
   autoUpdater.on('checking-for-update', () => {
     uiState.update = { status: 'checking', version: null, percent: 0, message: '' };
@@ -350,11 +364,17 @@ function setupAutoUpdater() {
   });
 
   autoUpdater.on('update-available', (info) => {
+    const shouldAutoStart = manualAutoDownloadPending;
+    manualAutoDownloadPending = false;
     uiState.update = { status: 'available', version: info?.version || '', percent: 0, message: '' };
     pushUiState();
+    if (shouldAutoStart && hasPackagedUpdateConfig()) {
+      void autoUpdater.downloadUpdate().catch(() => {});
+    }
   });
 
   autoUpdater.on('update-not-available', () => {
+    manualAutoDownloadPending = false;
     uiState.update = { status: 'up-to-date', version: app.getVersion(), percent: 100, message: '' };
     pushUiState();
   });
@@ -380,48 +400,81 @@ function setupAutoUpdater() {
   });
 
   autoUpdater.on('error', (err) => {
+    manualAutoDownloadPending = false;
     const raw = err?.message || String(err);
-    const noReleaseYet = /404|No published versions|Cannot find latest\.yml/i.test(raw);
+    const noReleaseYet = /404|No published versions|Cannot find (latest\.yml|channel)/i.test(raw);
     uiState.update = noReleaseYet
       ? { status: 'up-to-date', version: app.getVersion(), percent: 100, message: '当前已是最新发行状态' }
-      : { status: 'error', version: null, percent: 0, message: '连接 GitHub 更新源超时，可点击右侧前往 Releases 页面查看' };
+      : { status: 'error', version: null, percent: 0, message: '连接 GitHub 更新源超时，可稍后重试或访问 Releases 页面下载' };
     pushUiState();
   });
 }
 
-async function triggerUpdateCheck() {
+async function fetchLatestVersionFromCdnYml() {
+  const ymlUrl = `${GITHUB_LATEST_DOWNLOAD_BASE}/latest.yml?noCache=${Date.now()}`;
+  const res = await fetch(ymlUrl, {
+    headers: { 'Cache-Control': 'no-cache', 'User-Agent': 'MorphoGem-Desktop' },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.status === 404) return { notFound: true, version: null };
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const text = await res.text();
+  const m = text.match(/^version:\s*['"]?([0-9]+\.[0-9]+\.[0-9]+[^\s'"]*)['"]?/m);
+  return { notFound: false, version: m ? m[1].trim() : null };
+}
+
+async function triggerUpdateCheck({ manual = false } = {}) {
+  if (uiState.update.status === 'checking' || uiState.update.status === 'downloading') {
+    return uiState.update;
+  }
   if (hasPackagedUpdateConfig()) {
+    manualAutoDownloadPending = Boolean(manual);
     try {
       await autoUpdater.checkForUpdates();
       return uiState.update;
     } catch {
+      manualAutoDownloadPending = false;
       return uiState.update;
     }
   }
 
-  // Fallback check via GitHub Releases API when running unpacked or from dev source
+  // Fallback check via rate-limit-free `releases/latest/download/latest.yml` first, then GitHub API
   uiState.update = { status: 'checking', version: null, percent: 0, message: '' };
   pushUiState();
   try {
-    const res = await fetch(GITHUB_RELEASES_API, {
-      headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'MorphoGem-Desktop' },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (res.status === 404) {
-      uiState.update = { status: 'up-to-date', version: app.getVersion(), percent: 100, message: '' };
-      pushUiState();
-      return uiState.update;
+    let remoteVer = null;
+    let htmlUrl = 'https://github.com/MorphoDiana/MorphoGem/releases/latest';
+    try {
+      const cdnInfo = await fetchLatestVersionFromCdnYml();
+      if (cdnInfo.notFound) {
+        uiState.update = { status: 'up-to-date', version: app.getVersion(), percent: 100, message: '' };
+        pushUiState();
+        return uiState.update;
+      }
+      remoteVer = cdnInfo.version;
+    } catch {
+      const res = await fetch(GITHUB_RELEASES_API, {
+        headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'MorphoGem-Desktop' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.status === 404) {
+        uiState.update = { status: 'up-to-date', version: app.getVersion(), percent: 100, message: '' };
+        pushUiState();
+        return uiState.update;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      remoteVer = String(data.tag_name || '').replace(/^v/i, '');
+      if (data.html_url) htmlUrl = data.html_url;
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const remoteVer = String(data.tag_name || '').replace(/^v/i, '');
+
     if (remoteVer && compareSemver(remoteVer, app.getVersion()) > 0) {
-      uiState.update = { status: 'available', version: remoteVer, percent: 0, htmlUrl: data.html_url };
+      uiState.update = { status: 'available', version: remoteVer, percent: 0, htmlUrl };
     } else {
       uiState.update = { status: 'up-to-date', version: app.getVersion(), percent: 100, message: '' };
     }
   } catch {
-    uiState.update = { status: 'error', version: null, percent: 0, message: '无法连接 GitHub API，请检查网络或直接访问 Releases 页面' };
+    uiState.update = { status: 'error', version: null, percent: 0, message: '无法连接 GitHub 更新源，请检查网络或直接访问 Releases 页面' };
   }
   pushUiState();
   return uiState.update;
@@ -996,7 +1049,7 @@ function registerIpc() {
     pushUiState();
     return true;
   });
-  ipcMain.handle('desktop:check-updates', () => triggerUpdateCheck());
+  ipcMain.handle('desktop:check-updates', () => triggerUpdateCheck({ manual: true }));
   ipcMain.handle('desktop:download-update', async () => {
     if (hasPackagedUpdateConfig()) {
       await autoUpdater.downloadUpdate();
@@ -1006,9 +1059,16 @@ function registerIpc() {
     await shell.openExternal(targetUrl);
     return true;
   });
-  ipcMain.handle('desktop:install-update', () => {
+  ipcMain.handle('desktop:install-update', async () => {
     if (hasPackagedUpdateConfig() && uiState.update.status === 'downloaded') {
-      autoUpdater.quitAndInstall(false, true);
+      // Close background HTTP/CDP servers & keep-alive sockets BEFORE spawning NSIS so MorphoGem.exe
+      // releases all file locks immediately and exits through Electron's real 'quit' lifecycle!
+      cleanupStarted = true;
+      await shutdownServicesFast(1200);
+      cleanupFinished = true;
+      setImmediate(() => {
+        autoUpdater.quitAndInstall(false, true);
+      });
       return true;
     }
     return false;
@@ -1326,11 +1386,55 @@ app.whenReady().then(async () => {
         tplSel.dispatchEvent(new Event('change', { bubbles: true }));
         return sliderRows.length === 10 && editBtnTxt.includes('1.88');
       })()`);
-      await new Promise(r => setTimeout(r, 200));
-      const inspectorCheck = await workbenchView.webContents.executeJavaScript(`(() => {
+      await new Promise(r => setTimeout(r, 550));
+      // Test real end-to-end lock -> per-node buttons stay enabled -> single-node unlock clears lock!
+      const curBytes = await (await fetch(`${workbenchSrv.url}/api/session/file`, { headers: { host: new URL(workbenchSrv.url).host } })).arrayBuffer();
+      const lockReqRes = await fetch(`${workbenchSrv.url}/api/session/request`, {
+        method: 'POST',
+        headers: { host: new URL(workbenchSrv.url).host, 'Content-Type': 'application/octet-stream' },
+        body: new Uint8Array(curBytes),
+      });
+      const lockReqData = await lockReqRes.json();
+      await fetch(`${workbenchSrv.url}/api/session/begin`, {
+        method: 'POST',
+        headers: { host: new URL(workbenchSrv.url).host, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: lockReqData.request.id }),
+      });
+      await workbenchView.webContents.executeJavaScript(`window.dispatchEvent(new Event('focus'))`);
+      await new Promise(r => setTimeout(r, 180));
+
+      const inspectorCheck = await workbenchView.webContents.executeJavaScript(`(async () => {
         const hasMaskNode = !!document.querySelector('#ngNodesLayer .ng-node[data-type="mask_ref"]');
         const hasImportTripoBtn = !!document.querySelector('#ngNodesLayer .ng-node[data-type="tripo_mesh"] .ng-import-tripo-btn');
         const hasVpRigBtn = !!document.getElementById('vpExportRiggedBtn');
+        const hasExportViewsBtn = !!document.getElementById('ngExportViewsBtn');
+        const lockedPartCard = document.querySelector('#ngNodesLayer .ng-node.locked[data-type="part_views"]');
+        const singleReqBtn = lockedPartCard?.querySelector('.ng-single-req-btn');
+        const nodeExportBtn = lockedPartCard?.querySelector('.ng-export-node-views-btn');
+        const unlockNodeBtn = lockedPartCard?.querySelector('.ng-unlock-node-btn');
+        const topReqBtn = document.getElementById('ngRequestViews');
+        const lockedControlsOk = Boolean(
+          lockedPartCard &&
+          singleReqBtn && !singleReqBtn.disabled &&
+          unlockNodeBtn && !unlockNodeBtn.disabled &&
+          topReqBtn && !topReqBtn.disabled &&
+          nodeExportBtn
+        );
+        // Click single-node unlock on the locked part_views card and verify it unlocks!
+        const unlockedTargetId = lockedPartCard?.dataset?.nodeId || '';
+        unlockNodeBtn?.click();
+        await new Promise(r => setTimeout(r, 160));
+        const afterUnlockCard = unlockedTargetId
+          ? document.querySelector(\`#ngNodesLayer .ng-node[data-node-id="\${unlockedTargetId}"]\`)
+          : null;
+        const singleUnlockWorked = Boolean(afterUnlockCard && !afterUnlockCard.classList.contains('locked'));
+
+        // Open & close Batch/Selective Views Export modal
+        document.getElementById('ngExportViewsBtn')?.click();
+        const expDlg = document.getElementById('ngExportViewsDialog');
+        const expRowsCount = expDlg ? expDlg.querySelectorAll('#expViewsNodeList input[type="checkbox"]').length : 0;
+        if (expDlg?.open) expDlg.close();
+
         const expandBtn = document.querySelector('#ngNodesLayer .ng-node[data-type="part_views"] .ng-btn.cyan');
         expandBtn?.click();
         const dlg = document.getElementById('ngImagePreviewDialog');
@@ -1339,12 +1443,28 @@ app.whenReady().then(async () => {
         document.getElementById('ngInspectAllViewsBtn')?.click();
         const matrixRows = dlg ? dlg.querySelectorAll('#mvMatrixStack .mv-matrix-row-block').length : 0;
         if (dlg?.open) dlg.close();
-        return { hasMaskNode, hasImportTripoBtn, hasVpRigBtn, multiViewSlotCount: slotCount, matrixRowCount: matrixRows };
+        return {
+          hasMaskNode,
+          hasImportTripoBtn,
+          hasVpRigBtn,
+          hasExportViewsBtn,
+          hasNodeExportViewsBtn: Boolean(nodeExportBtn),
+          lockedControlsOk,
+          singleUnlockWorked,
+          expViewsModalRows: expRowsCount,
+          multiViewSlotCount: slotCount,
+          matrixRowCount: matrixRows,
+        };
       })()`);
       wbCheck.parametricRatioReady = v22Check;
       wbCheck.hasMaskNode = inspectorCheck.hasMaskNode;
       wbCheck.hasImportTripoBtn = inspectorCheck.hasImportTripoBtn;
       wbCheck.hasVpRigBtn = inspectorCheck.hasVpRigBtn;
+      wbCheck.hasExportViewsBtn = inspectorCheck.hasExportViewsBtn;
+      wbCheck.hasNodeExportViewsBtn = inspectorCheck.hasNodeExportViewsBtn;
+      wbCheck.lockedControlsOk = inspectorCheck.lockedControlsOk;
+      wbCheck.singleUnlockWorked = inspectorCheck.singleUnlockWorked;
+      wbCheck.expViewsModalRows = inspectorCheck.expViewsModalRows;
       wbCheck.multiViewSlotCount = inspectorCheck.multiViewSlotCount;
       wbCheck.matrixRowCount = inspectorCheck.matrixRowCount;
 
@@ -1437,6 +1557,11 @@ app.whenReady().then(async () => {
         !wbCheck.hasMaskNode ||
         !wbCheck.hasImportTripoBtn ||
         !wbCheck.hasVpRigBtn ||
+        !wbCheck.hasExportViewsBtn ||
+        !wbCheck.hasNodeExportViewsBtn ||
+        !wbCheck.lockedControlsOk ||
+        !wbCheck.singleUnlockWorked ||
+        wbCheck.expViewsModalRows < 2 ||
         wbCheck.multiViewSlotCount !== 4 ||
         wbCheck.matrixRowCount < 2 ||
         !wbCheck.tabSwitchRoundtripOk ||
@@ -1455,18 +1580,40 @@ app.whenReady().then(async () => {
   }
 });
 
-let cleaningUp = false;
+let cleanupStarted = false;
+let cleanupFinished = false;
+
+async function shutdownServicesFast(timeoutMs = 1200) {
+  if (statusPollTimer) { clearInterval(statusPollTimer); statusPollTimer = null; }
+  if (savedNoticeTimer) { clearTimeout(savedNoticeTimer); savedNoticeTimer = null; }
+  if (googleHintTimer) { clearTimeout(googleHintTimer); googleHintTimer = null; }
+  try {
+    workbenchSrv?.server?.closeAllConnections?.();
+  } catch {
+    // ignore
+  }
+  await Promise.race([
+    Promise.allSettled([
+      tripoDaemon?.close?.(),
+      workbenchSrv?.server ? new Promise(r => workbenchSrv.server.close(() => r())) : Promise.resolve(),
+    ]),
+    new Promise(r => setTimeout(r, timeoutMs)),
+  ]);
+}
+
 app.on('before-quit', (e) => {
-  if (cleaningUp) return;
-  cleaningUp = true;
+  // Never call app.exit(0) here: app.exit() skips Electron's 'will-quit' and 'quit' events,
+  // which breaks electron-updater's quitAndInstall / autoInstallOnAppQuit hooks!
+  if (cleanupFinished) return;
+  if (cleanupStarted) {
+    e.preventDefault();
+    return;
+  }
+  cleanupStarted = true;
   e.preventDefault();
-  if (statusPollTimer) clearInterval(statusPollTimer);
-  if (savedNoticeTimer) clearTimeout(savedNoticeTimer);
-  Promise.allSettled([
-    tripoDaemon?.close?.(),
-    workbenchSrv?.server ? new Promise(r => workbenchSrv.server.close(() => r())) : Promise.resolve(),
-  ]).finally(() => {
-    app.exit(0);
+  shutdownServicesFast(1200).finally(() => {
+    cleanupFinished = true;
+    app.quit();
   });
 });
 
