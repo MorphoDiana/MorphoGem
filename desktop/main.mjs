@@ -194,6 +194,7 @@ let workbenchSrv = null;
 let tripoDaemon = null;
 let jobsModRef = null;
 let statusPollTimer = null;
+let updateRecheckTimer = null;
 let savedNoticeTimer = null;
 let googleHintTimer = null;
 
@@ -410,11 +411,11 @@ function setupAutoUpdater() {
   });
 }
 
-async function fetchLatestVersionFromCdnYml() {
+async function fetchLatestVersionFromCdnYml(timeoutMs = 8000) {
   const ymlUrl = `${GITHUB_LATEST_DOWNLOAD_BASE}/latest.yml?noCache=${Date.now()}`;
   const res = await fetch(ymlUrl, {
-    headers: { 'Cache-Control': 'no-cache', 'User-Agent': 'MorphoGem-Desktop' },
-    signal: AbortSignal.timeout(8000),
+    headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache', 'User-Agent': 'MorphoGem-Desktop' },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (res.status === 404) return { notFound: true, version: null };
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1052,6 +1053,13 @@ function registerIpc() {
   ipcMain.handle('desktop:check-updates', () => triggerUpdateCheck({ manual: true }));
   ipcMain.handle('desktop:download-update', async () => {
     if (hasPackagedUpdateConfig()) {
+      // Always re-query latest.yml right before downloading so if a newer release was published AFTER
+      // startup detection (`this.updateInfoAndProvider`), we jump straight to the newest version in one hop!
+      manualAutoDownloadPending = false;
+      const fresh = await autoUpdater.checkForUpdates().catch(() => null);
+      if (fresh?.isUpdateAvailable === false) {
+        return false;
+      }
       await autoUpdater.downloadUpdate();
       return true;
     }
@@ -1061,6 +1069,27 @@ function registerIpc() {
   });
   ipcMain.handle('desktop:install-update', async () => {
     if (hasPackagedUpdateConfig() && uiState.update.status === 'downloaded') {
+      // Even if an earlier update was already downloaded, verify in <=2.5s whether an even newer release
+      // was published in the meantime. If so, download the newest release directly instead of installing twice!
+      try {
+        const latestCdn = await fetchLatestVersionFromCdnYml(2500);
+        if (latestCdn.version && uiState.update.version && compareSemver(latestCdn.version, uiState.update.version) > 0) {
+          uiState.update = {
+            status: 'downloading',
+            version: latestCdn.version,
+            percent: 0,
+            message: `检测到更新版本 v${latestCdn.version}，正在直升最新版…`,
+          };
+          pushUiState();
+          manualAutoDownloadPending = false;
+          await autoUpdater.checkForUpdates();
+          await autoUpdater.downloadUpdate();
+          return false;
+        }
+      } catch {
+        // Proceed with the already-downloaded installer if offline or timeout
+      }
+
       // Close background HTTP/CDP servers & keep-alive sockets BEFORE spawning NSIS so MorphoGem.exe
       // releases all file locks immediately and exits through Electron's real 'quit' lifecycle!
       cleanupStarted = true;
@@ -1306,9 +1335,23 @@ app.whenReady().then(async () => {
     pushUiState();
     statusPollTimer = setInterval(() => { void refreshTripoQuickState(); }, 8000);
 
-    // Non-blocking silent update check 4 seconds after launch
+    // Non-blocking silent update check 4 seconds after launch + periodic 30-min refresh so open clients
+    // always reflect the latest published release during rapid release cycles
     if (!isSmokeTest && hasPackagedUpdateConfig()) {
-      setTimeout(() => { void triggerUpdateCheck(); }, 4000);
+      setTimeout(() => { void triggerUpdateCheck({ manual: false }); }, 4000);
+      updateRecheckTimer = setInterval(async () => {
+        const st = uiState.update?.status;
+        if (st === 'checking' || st === 'downloading') return;
+        if (st === 'downloaded' && uiState.update?.version) {
+          try {
+            const latestCdn = await fetchLatestVersionFromCdnYml(5000);
+            if (!latestCdn.version || compareSemver(latestCdn.version, uiState.update.version) <= 0) return;
+          } catch {
+            return;
+          }
+        }
+        void triggerUpdateCheck({ manual: false });
+      }, 30 * 60 * 1000);
     }
 
     if (isSmokeTest) {
@@ -1585,6 +1628,7 @@ let cleanupFinished = false;
 
 async function shutdownServicesFast(timeoutMs = 1200) {
   if (statusPollTimer) { clearInterval(statusPollTimer); statusPollTimer = null; }
+  if (updateRecheckTimer) { clearInterval(updateRecheckTimer); updateRecheckTimer = null; }
   if (savedNoticeTimer) { clearTimeout(savedNoticeTimer); savedNoticeTimer = null; }
   if (googleHintTimer) { clearTimeout(googleHintTimer); googleHintTimer = null; }
   try {

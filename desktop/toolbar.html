@@ -316,7 +316,10 @@
         uBtn.textContent = `⬇ 更新 v${u.version}`;
         uBtn.title = `发现 GitHub 新版本 v${u.version}，点击开始下载`;
       } else if (u.status === 'downloading') {
-        uBtn.textContent = `⬇ 下载 ${Math.round(u.percent || 0)}%`;
+        uBtn.textContent = u.version
+          ? `⬇ 直升 v${u.version} (${Math.round(u.percent || 0)}%)`
+          : `⬇ 下载 ${Math.round(u.percent || 0)}%`;
+        uBtn.title = u.message || `正在下载最新版本 v${u.version || ''}`;
       } else if (u.status === 'downloaded') {
         uBtn.className = 'btn update-ready';
         uBtn.textContent = `🚀 重启安装 v${u.version}`;
