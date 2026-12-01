@@ -248,47 +248,75 @@ export async function runRetexture(controller, {
     const wantMultiView = Boolean(leftPng || rightPng || (frontPng && backPng));
 
     if (hasAnyView) {
-      const modeRect = await page.evaluate((wantMulti) => {
-        const leftButtons = [...document.querySelectorAll('button')].filter(b => {
-          if (b.offsetParent === null) return false;
-          const r = b.getBoundingClientRect();
-          return r.x > 40 && r.x < 340 && r.y > 90 && r.y < 235 && r.width < 95 && r.height < 55;
+      const requiredCount = wantMultiView ? 2 : 1;
+      let imgInputs = [];
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const modeRect = await page.evaluate((wantMulti) => {
+          for (const el of document.querySelectorAll('*')) {
+            if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight + 10) {
+              const r = el.getBoundingClientRect();
+              if (r.x < 420 && r.width > 120) el.scrollTop = 0;
+            }
+          }
+          const leftButtons = [...document.querySelectorAll('button, [role="tab"], [role="radio"]')].filter(b => {
+            const r = b.getBoundingClientRect();
+            const cs = window.getComputedStyle(b);
+            return r.width > 18 && r.width < 110 && r.height > 16 && r.height < 60 &&
+              r.x > 30 && r.x < 420 && r.y > 60 && r.y < 340 &&
+              cs.visibility !== 'hidden' && cs.display !== 'none';
+          });
+          const iconBtn = leftButtons.find(b => {
+            const sig = `${b.innerHTML || ''} ${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.innerText || ''}`;
+            return wantMulti
+              ? /i-tripo:multi-view|multi-view|multiview|i-tripo:geometry|多视图|四视图/i.test(sig)
+              : /i-tripo:add-image|add-image|single-image|单图/i.test(sig);
+          }) || leftButtons[wantMulti ? 1 : 0];
+          if (!iconBtn) return null;
+          iconBtn.scrollIntoView({ block: 'nearest' });
+          const r = iconBtn.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        }, wantMultiView);
+
+        if (modeRect) {
+          await ui.click(modeRect.x, modeRect.y);
+          await sleep(550);
+        }
+
+        // Clear any previously uploaded images in left Texture panel
+        await page.evaluate(() => {
+          const trashBtns = [...document.querySelectorAll('button')].filter(b => {
+            const r = b.getBoundingClientRect();
+            return r.x > 30 && r.x < 400 && r.y > 140 && r.y < 580 && /trash|delete/i.test(b.innerHTML);
+          });
+          trashBtns.forEach(b => b.click());
         });
-        const iconBtn = leftButtons.find(b =>
-          wantMulti
-            ? /multi-view|multiview|i-tripo:geometry/i.test(b.innerHTML)
-            : /add-image|image/i.test(b.innerHTML)
-        ) || leftButtons[wantMulti ? 1 : 0];
-        if (!iconBtn) return null;
-        const r = iconBtn.getBoundingClientRect();
-        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-      }, wantMultiView);
-      if (modeRect) {
-        await ui.click(modeRect.x, modeRect.y);
-        await sleep(650);
+
+        for (let poll = 0; poll < 5; poll++) {
+          await sleep(380);
+          const inputs = await page.$$('input[type="file"]');
+          imgInputs = [];
+          for (const h of inputs) {
+            const info = await h.evaluate(el => {
+              const acc = (el.getAttribute('accept') || '').toLowerCase();
+              if (/fbx|glb|obj|stl/i.test(acc)) return null;
+              let box = el;
+              while (box && box !== document.body) {
+                const br = box.getBoundingClientRect();
+                if (br.width > 16 && br.height > 16) break;
+                box = box.parentElement;
+              }
+              const r = (box || el.parentElement || el).getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0 || r.x < 20 || r.x >= 440) return null;
+              return { x: r.x, y: r.y };
+            }).catch(() => null);
+            if (info) imgInputs.push({ handle: h, x: info.x, y: info.y });
+          }
+          if (imgInputs.length >= (wantMultiView ? 4 : requiredCount)) break;
+        }
+        if (imgInputs.length >= requiredCount) break;
       }
 
-      // Clear any previously uploaded images in left Texture panel
-      await page.evaluate(() => {
-        const trashBtns = [...document.querySelectorAll('button')].filter(b => {
-          const r = b.getBoundingClientRect();
-          return r.x > 40 && r.x < 350 && r.y > 150 && r.y < 540 && /trash|delete/i.test(b.innerHTML);
-        });
-        trashBtns.forEach(b => b.click());
-      });
-      await sleep(450);
-
-      const inputs = await page.$$('input[type="file"]');
-      const imgInputs = [];
-      for (const h of inputs) {
-        const info = await h.evaluate(el => {
-          const acc = (el.getAttribute('accept') || '').toLowerCase();
-          const r = (el.parentElement || el).getBoundingClientRect();
-          const ok = !/fbx|glb|obj|stl/i.test(acc) && r.x < window.innerWidth * 0.5;
-          return { ok, x: r.x, y: r.y };
-        });
-        if (info.ok) imgInputs.push({ handle: h, x: info.x, y: info.y });
-      }
       imgInputs.sort((a, b) => (Math.abs(a.y - b.y) > 20 ? a.y - b.y : a.x - b.x));
 
       if (imgInputs.length >= 4) {

@@ -406,17 +406,34 @@ export class TripoController {
   }
 
   async #closeAnyOpenModalDialogs(page) {
-    await page.evaluate(() => {
-      const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(d => d.offsetParent !== null);
+    const hadOpenDialog = await page.evaluate(() => {
+      let closedAny = false;
+      const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].filter(d => {
+        if (d.getAttribute('data-state') === 'closed') return false;
+        const r = d.getBoundingClientRect();
+        const cs = window.getComputedStyle(d);
+        return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+      });
       for (const d of dialogs) {
         const txt = d.innerText || '';
-        if (/Geometry & Texture|Export/i.test(txt)) {
-          const closeBtn = d.querySelector('button');
-          if (closeBtn) closeBtn.click();
+        if (/sign in|log in|登录|登入/i.test(txt)) continue;
+        const closeBtn = [...d.querySelectorAll('button')].find(b => {
+          const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+          const html = b.innerHTML || '';
+          const t = (b.innerText || '').trim();
+          return aria.includes('close') || /close|x-mark|i-tripo:close|lucide-x/i.test(html) || /^(×|✕|✖|Close|关闭)$/i.test(t);
+        }) || (/Geometry & Texture|Export/i.test(txt) ? d.querySelector('button') : null);
+        if (closeBtn) {
+          closeBtn.click();
+          closedAny = true;
         }
       }
-    });
-    await sleep(250);
+      return closedAny || dialogs.length > 0;
+    }).catch(() => false);
+    if (hadOpenDialog) {
+      await this.safePress(page, 'Escape').catch(() => {});
+      await sleep(250);
+    }
   }
 
   /**
@@ -678,65 +695,177 @@ export class TripoController {
 
       await this.#closeAnyOpenModalDialogs(page);
 
-      // 1. Select HD Model vs Smart Mesh (English & Chinese UI compatible)
-      await page.evaluate((wantSmart) => {
+      // Scroll left Generate panel to top so top mode tabs & upload slots are never scrolled out of view
+      await page.evaluate(() => {
+        for (const el of document.querySelectorAll('*')) {
+          if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight + 10) {
+            const r = el.getBoundingClientRect();
+            if (r.x < 420 && r.width > 120) el.scrollTop = 0;
+          }
+        }
+      }).catch(() => {});
+      await sleep(150);
+
+      // 1. Select HD Model vs Smart Mesh using real mouse click (English & Chinese UI + animated per-letter spans compatible)
+      const topModeRect = await page.evaluate((wantSmart) => {
         const target = wantSmart ? 'Smart Mesh' : 'HD Model';
-        const btn = [...document.querySelectorAll('button')].find(b => {
-          const t = (b.innerText || '').replace(/\s+/g, ' ').trim();
-          return wantSmart ? /^(Smart Mesh|智能网格)/i.test(t) : /^(HD Model|高精模型|高精度模型)$/i.test(t);
+        const btn = [...document.querySelectorAll('button, [role="tab"]')].find(b => {
+          const r = b.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || r.x >= 440) return false;
+          const t = (b.textContent || b.innerText || '').replace(/\s+/g, ' ').trim();
+          return wantSmart ? /^(Smart\s*Mesh|智能网格)/i.test(t) : /^(HD\s*Model|高精模型|高精度模型)/i.test(t);
         });
         if (!btn) throw new Error(`Could not find top mode button "${target}"`);
-        btn.click();
+        btn.scrollIntoView({ block: 'nearest' });
+        const r = btn.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
       }, Boolean(smartMesh));
-      await sleep(500);
+      await ui.click(topModeRect.x, topModeRect.y);
+      await sleep(700);
+      await this.#closeAnyOpenModalDialogs(page);
 
-      // 2. Select Multi-view (cube icon) vs Single-image
-      await page.evaluate((wantMulti) => {
-        const leftButtons = [...document.querySelectorAll('button')].filter(b => {
-          const r = b.getBoundingClientRect();
-          return r.x > 40 && r.x < 340 && r.y > 110 && r.y < 210 && r.width < 80 && r.height < 50;
-        });
-        const byIcon = leftButtons.find(b =>
-          wantMulti
-            ? /multi-view|multiview/i.test(b.innerHTML)
-            : /add-image/i.test(b.innerHTML)
-        );
-        const targetBtn = byIcon || leftButtons[wantMulti ? 1 : 0];
-        if (!targetBtn) throw new Error(`Could not locate ${wantMulti ? 'Multi-view' : 'Single-image'} mode button`);
-        targetBtn.click();
-      }, mode === 'multiview');
-      await sleep(500);
-
-      // 3. Clear any previously uploaded images in the left input box
-      await page.evaluate(() => {
-        const trashBtns = [...document.querySelectorAll('button')].filter(b => {
-          const r = b.getBoundingClientRect();
-          return (
-            r.x > 40 &&
-            r.x < 340 &&
-            r.y > 160 &&
-            r.y < 520 &&
-            /trash|delete/i.test(b.innerHTML)
-          );
-        });
-        trashBtns.forEach(b => b.click());
-      });
-      await sleep(500);
-
-      // 4. Upload image(s) to the left-panel <input type="file"> elements
-      const fileInputs = await page.$$('input[type="file"]');
-      const imageInputs = [];
-      for (const handle of fileInputs) {
-        const info = await handle.evaluate(el => {
-          const accept = (el.getAttribute('accept') || '').toLowerCase();
-          const parentText = (el.closest('div')?.innerText || '').trim();
-          const rect = (el.parentElement || el).getBoundingClientRect();
-          const is3DUpload = /obj|fbx|stl|glb/i.test(accept) || /upload 3d model/i.test(parentText) || rect.x > window.innerWidth * 0.5;
-          return { is3DUpload, x: rect.x, y: rect.y, text: parentText.slice(0, 40) };
-        });
-        if (!info.is3DUpload) {
-          imageInputs.push({ handle, ...info });
+      // Helper to collect left-panel image <input type="file"> handles (excluding center-canvas or right-panel 3D model upload)
+      const collectLeftImageInputs = async () => {
+        const fileInputs = await page.$$('input[type="file"]');
+        const collected = [];
+        for (const handle of fileInputs) {
+          const info = await handle.evaluate(el => {
+            const accept = (el.getAttribute('accept') || '').toLowerCase();
+            if (/obj|fbx|stl|glb/i.test(accept)) return null;
+            let box = el;
+            while (box && box !== document.body) {
+              const br = box.getBoundingClientRect();
+              if (br.width > 16 && br.height > 16) break;
+              box = box.parentElement;
+            }
+            const rect = (box || el.parentElement || el).getBoundingClientRect();
+            const parentText = ((box || el.closest('div'))?.innerText || '').replace(/\s+/g, ' ').trim();
+            if (/upload 3d model|上传\s*3d/i.test(parentText)) return null;
+            if (rect.width <= 0 || rect.height <= 0) return null;
+            if (rect.x < 20 || rect.x >= 440) return null;
+            return { x: rect.x, y: rect.y, w: rect.width, h: rect.height, text: parentText.slice(0, 48) };
+          }).catch(() => null);
+          if (info) {
+            collected.push({ handle, ...info });
+          }
         }
+        return collected;
+      };
+
+      // 2 & 3 & 4. Switch to Multi-view (or Single-image) using real mouse click, clear old thumbnails,
+      // and poll/retry until Vue finishes lazy-mounting the expected <input type="file"> slots (4 for multiview, >=1 for single)!
+      const wantMulti = mode === 'multiview';
+      const requiredInputCount = wantMulti ? 4 : 1;
+      let imageInputs = [];
+
+      for (let switchAttempt = 1; switchAttempt <= 4; switchAttempt++) {
+        const modeTarget = await page.evaluate((isMulti) => {
+          // Scroll left panel to top first
+          for (const el of document.querySelectorAll('*')) {
+            if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight + 10) {
+              const r = el.getBoundingClientRect();
+              if (r.x < 420 && r.width > 120) el.scrollTop = 0;
+            }
+          }
+          const candidates = [...document.querySelectorAll('button, [role="tab"], [role="radio"]')].filter(b => {
+            const r = b.getBoundingClientRect();
+            const cs = window.getComputedStyle(b);
+            return r.width > 18 && r.width < 120 && r.height > 16 && r.height < 64 &&
+              r.x > 30 && r.x < 420 && r.y > 60 && r.y < 360 &&
+              cs.visibility !== 'hidden' && cs.display !== 'none';
+          });
+
+          // 1) Semantic icon class / aria / title match across the entire left panel (immune to top promo banners or scroll offset!)
+          let btn = candidates.find(b => {
+            const sig = `${b.innerHTML || ''} ${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.innerText || ''}`;
+            return isMulti
+              ? /i-tripo:multi-view|multi-view|multiview|多视图|四视图/i.test(sig)
+              : /i-tripo:add-image|add-image|single-image|单图/i.test(sig);
+          });
+
+          // 2) Structural fallback: find the horizontal row of >=3 compact mode-switcher buttons (Single / Multi / Batch / Text)
+          if (!btn) {
+            const rows = new Map();
+            for (const b of candidates) {
+              const r = b.getBoundingClientRect();
+              if (r.width > 90) continue;
+              const rowKey = Math.round(r.y / 8);
+              const list = rows.get(rowKey) || [];
+              list.push({ b, r });
+              rows.set(rowKey, list);
+            }
+            for (const list of rows.values()) {
+              if (list.length >= 3) {
+                list.sort((a, c) => a.r.x - c.r.x);
+                btn = list[isMulti ? 1 : 0]?.b || null;
+                if (btn) break;
+              }
+            }
+          }
+
+          if (!btn) return null;
+          btn.scrollIntoView({ block: 'nearest' });
+          const r = btn.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        }, wantMulti);
+
+        if (!modeTarget) {
+          if (switchAttempt === 4) {
+            throw new Error(`Could not locate ${wantMulti ? 'Multi-view' : 'Single-image'} mode button in Tripo left panel`);
+          }
+          await sleep(600);
+          continue;
+        }
+
+        await ui.click(modeTarget.x, modeTarget.y);
+        if (switchAttempt >= 2) {
+          // Also fire synthetic click on retry in case an overlay or custom listener needed it
+          await page.evaluate(({ px, py }) => {
+            const el = document.elementFromPoint(px, py)?.closest('button, [role="tab"], [role="radio"]');
+            el?.click();
+          }, { px: modeTarget.x, py: modeTarget.y }).catch(() => {});
+        }
+        await sleep(550);
+
+        // Clear any previously uploaded images in the left input box (so replaced slots expose their <input type="file"> cleanly)
+        await page.evaluate(() => {
+          const trashBtns = [...document.querySelectorAll('button')].filter(b => {
+            const r = b.getBoundingClientRect();
+            return (
+              r.x > 30 &&
+              r.x < 400 &&
+              r.y > 140 &&
+              r.y < 580 &&
+              /trash|delete/i.test(b.innerHTML)
+            );
+          });
+          trashBtns.forEach(b => b.click());
+        });
+
+        // Poll up to ~2.4s per attempt for Vue async upload slots to render
+        for (let poll = 0; poll < 6; poll++) {
+          await sleep(380);
+          imageInputs = await collectLeftImageInputs();
+          if (imageInputs.length >= requiredInputCount) break;
+        }
+        if (imageInputs.length >= requiredInputCount) break;
+
+        // Check if an Upgrade / Membership modal popped up blocking Multi-view / Smart Mesh on a Free plan
+        const upgradeBlocker = await page.evaluate(() => {
+          const dlg = [...document.querySelectorAll('[role="dialog"]')].find(d => {
+            if (d.getAttribute('data-state') === 'closed') return false;
+            const r = d.getBoundingClientRect();
+            return r.width > 100 && r.height > 80 && /upgrade|subscribe|pricing|plan|pro|会员|升级|订阅/i.test(d.innerText || '');
+          });
+          return dlg ? (dlg.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120) : null;
+        }).catch(() => null);
+        if (upgradeBlocker) {
+          await this.#closeAnyOpenModalDialogs(page);
+          throw new Error(
+            `Tripo 当前账号弹出了会员权限提示，无法开启「${wantMulti ? '多视图 (Multi-view)' : 'Smart Mesh'}」输入栏（Tripo 官方对免费 Basic 账号限制了多视图/Smart Mesh P2 权限，请检查 Tripo 账号权益）。`
+          );
+        }
+        await this.#closeAnyOpenModalDialogs(page);
       }
 
       if (mode === 'multiview') {
