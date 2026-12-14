@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('morphogemDesktop', {
   getState: () => ipcRenderer.invoke('desktop:get-state'),
   switchTab: (tab) => ipcRenderer.invoke('desktop:switch-tab', tab),
+  switchWorkspaceMode: (mode) => ipcRenderer.invoke('desktop:switch-workspace-mode', mode),
   openProjectsDir: () => ipcRenderer.invoke('desktop:open-projects'),
   openDownloadsDir: () => ipcRenderer.invoke('desktop:open-downloads'),
   chooseDownloadsDir: () => ipcRenderer.invoke('desktop:choose-downloads'),
@@ -20,5 +21,10 @@ contextBridge.exposeInMainWorld('morphogemDesktop', {
     const handler = (_event, state) => cb(state);
     ipcRenderer.on('desktop:state', handler);
     return () => ipcRenderer.removeListener('desktop:state', handler);
+  },
+  onWorkspaceMode: (cb) => {
+    const handler = (_event, mode) => cb(mode);
+    ipcRenderer.on('desktop:workspace-mode', handler);
+    return () => ipcRenderer.removeListener('desktop:workspace-mode', handler);
   },
 });

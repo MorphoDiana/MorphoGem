@@ -16,12 +16,83 @@
   </script>
 </head>
 <body class="node-graph-active">
-  <!-- Unified 54px Studio Header -->
-  <header class="studio-header">
-    <div class="identity">
-      <img src="./brand/morphogem-icon.png" alt="MorphoGem" class="brand-logo">
-      <span class="brand-name" id="studioBrandName">MorphoGem</span>
+  <!-- Unified 36px Blender-Style Topbar (Row 2 directly under OS Window Title Bar) -->
+  <header class="studio-header" id="studioHeader">
+    <div class="bl-topbar-left">
+      <div class="bl-brand" title="MorphoGem">
+        <img src="./brand/morphogem-icon.png" alt="MorphoGem" class="brand-logo">
+        <span class="brand-name" id="studioBrandName">MorphoGem</span>
+      </div>
+
+      <nav class="bl-menubar" id="blMenubar" role="menubar" aria-label="主菜单">
+        <div class="bl-menu" data-bl-menu="file">
+          <button type="button" class="bl-menu-trigger" aria-haspopup="true" aria-expanded="false" data-i18n="menuFile">文件</button>
+          <div class="bl-menu-dropdown" role="menu">
+            <button type="button" id="newProjectBtn" class="bl-menu-item" role="menuitem">
+              <span data-i18n="menuNew">新建工程</span>
+              <span class="bl-kbd">Ctrl+N</span>
+            </button>
+            <label class="bl-menu-item file-trigger" role="menuitem" title="打开本地 .mgem 项目包">
+              <span data-i18n="menuOpen">导入 / 打开 .mgem…</span>
+              <span class="bl-kbd">Ctrl+O</span>
+              <input type="file" id="openProjectInput" accept=".mgem,.zip" hidden>
+            </label>
+            <button type="button" id="recentProjectsBtn" class="bl-menu-item" role="menuitem">
+              <span data-i18n="menuRecent">最近历史项目…</span>
+            </button>
+            <div class="bl-menu-sep"></div>
+            <button type="button" id="blQuickSaveBtn" class="bl-menu-item" role="menuitem">
+              <span data-i18n="menuQuickSave">立即保存工程</span>
+              <span class="bl-kbd">Ctrl+S</span>
+            </button>
+            <button type="button" id="downloadMgemBtn" class="bl-menu-item" role="menuitem">
+              <span data-i18n="menuSaveMgem">导出工程包 (.mgem)</span>
+              <span class="bl-kbd">Ctrl+Shift+S</span>
+            </button>
+            <div id="blFileCanvasSlot" class="bl-menu-slot"></div>
+            <button type="button" id="blExportMergedMenuBtn" class="bl-menu-item" role="menuitem">
+              <span data-i18n="menuExportMerged">合并导出 3D 模型 (FBX/GLB/Blend)</span>
+            </button>
+            <div id="blDesktopDirsGroup" class="bl-menu-slot" hidden>
+              <div class="bl-menu-sep"></div>
+              <button type="button" id="blOpenProjectsDirBtn" class="bl-menu-item" role="menuitem">
+                <span data-i18n="menuOpenProjectsDir">打开项目目录 (Projects)</span>
+              </button>
+              <button type="button" id="blOpenExportsDirBtn" class="bl-menu-item" role="menuitem">
+                <span data-i18n="menuOpenExportsDir">打开导出目录 (Exports)</span>
+              </button>
+              <button type="button" id="blChooseExportsDirBtn" class="bl-menu-item" role="menuitem">
+                <span data-i18n="menuChooseExportsDir">更改默认导出目录…</span>
+              </button>
+              <button type="button" id="blOpenModsDirBtn" class="bl-menu-item" role="menuitem">
+                <span data-i18n="menuOpenModsDir">打开扩展包目录 (Mods)</span>
+              </button>
+              <button type="button" id="blCopyMcpConfigBtn" class="bl-menu-item" role="menuitem">
+                <span data-i18n="menuCopyMcp">复制 Agent MCP 配置</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="bl-menu" data-bl-menu="edit">
+          <button type="button" class="bl-menu-trigger" aria-haspopup="true" aria-expanded="false" data-i18n="menuEdit">编辑</button>
+          <div class="bl-menu-dropdown" role="menu">
+            <div id="blEditCanvasSlot" class="bl-menu-slot"></div>
+            <div class="bl-menu-sep"></div>
+            <button type="button" id="blPrefsMenuItem" class="bl-menu-item" role="menuitem">
+              <span data-i18n="menuPrefs">偏好设置…</span>
+            </button>
+          </div>
+        </div>
+      </nav>
+
       <span class="header-divider"></span>
+
+      <!-- Blender Workspace Tabs Slot (populated by node-canvas.mjs: 节点连线 | 合并模型 | Tripo) -->
+      <div class="header-center-slot" id="headerCenterSlot"></div>
+    </div>
+
+    <div class="header-actions">
       <input
         type="text"
         id="projectNameInput"
@@ -32,19 +103,8 @@
         autocomplete="off"
       >
       <span class="save-status-pill" id="saveStatusPill">已就绪</span>
-    </div>
-
-    <!-- Center Workspace Switcher Slot (populated by node-canvas.mjs) -->
-    <div class="header-center-slot" id="headerCenterSlot"></div>
-
-    <div class="header-actions">
-      <button type="button" id="newProjectBtn" class="hdr-btn" data-i18n="hdrNew">+ 新建</button>
-      <button type="button" id="recentProjectsBtn" class="hdr-btn" data-i18n="hdrRecent">📂 历史项目</button>
-      <label class="hdr-btn file-trigger" title="打开本地 .mgem 项目包">
-        <span data-i18n="hdrOpen">打开 .mgem</span>
-        <input type="file" id="openProjectInput" accept=".mgem,.zip" hidden>
-      </label>
-      <button type="button" id="downloadMgemBtn" class="hdr-btn" data-i18n="hdrExportMgem">💾 导出包</button>
+      <button type="button" id="topDesktopBlenderBtn" class="bl-top-pill" hidden title="点击配置或更换本机 Blender 路径">Blender</button>
+      <button type="button" id="topDesktopUpdateBtn" class="bl-top-pill" hidden title="检查或安装客户端更新">更新</button>
       <button type="button" id="localeSwitchBtn" class="hdr-btn lang-btn" title="切换界面与 AI 指令语言 (中文 / English)">🌐 中文</button>
       <button type="button" id="openSettingsBtn" class="hdr-btn settings-btn" data-i18n="hdrSettings">⚙ 设置</button>
     </div>
@@ -79,10 +139,10 @@
           <div class="vp-empty-card">
             <h3 data-i18n="vpEmptyTitle">尚未接入已生成的 3D 部件网格</h3>
             <p data-i18n="vpEmptyDesc">
-              请先在「节点蓝图画布」完成四视图拆解并运行 Tripo 3D 建模节点，且确保建模节点连入了「3D 合体对位与最终导出」终点节点。
+              请先在「节点连线」完成多视图拆解并运行建模节点，且确保建模节点连入了「3D 合体对位与最终导出」终点节点。
             </p>
             <button type="button" id="vpBackToCanvasBtn" class="ng-btn primary" data-i18n="vpBackCanvas">
-              ← 返回节点蓝图画布
+              ← 返回节点连线
             </button>
           </div>
         </div>
@@ -202,7 +262,7 @@
       <div class="settings-sec-head" style="margin-top:14px">
         <h3 data-i18n="settingsDirTitle">📁 当前活跃工程存储信息</h3>
       </div>
-      <p id="settingsProjectPathText" class="small-note" style="word-break:break-all;margin:6px 0 0;color:#94a3b8"></p>
+      <p id="settingsProjectPathText" class="small-note" style="word-break:break-all;margin:6px 0 0;color:#9c9c9c"></p>
     </div>
 
     <div class="dialog-actions" style="margin-top:16px;justify-content:flex-end">
@@ -216,7 +276,7 @@
       <h2 data-i18n="recentTitle">📂 本地历史项目 (Projects)</h2>
       <button type="button" id="closeRecentBtn">×</button>
     </div>
-    <p id="recentDirHint" class="small-note" style="margin:6px 0 10px;color:#94a3b8"></p>
+    <p id="recentDirHint" class="small-note" style="margin:6px 0 10px;color:#9c9c9c"></p>
     <div class="recent-projects-list" id="recentProjectsList"></div>
     <div class="dialog-actions" style="margin-top:14px;justify-content:flex-end">
       <button type="button" id="closeRecentFooterBtn" class="ng-btn primary" data-i18n="btnClose">关闭</button>
@@ -229,7 +289,7 @@
       <h2 data-i18n="promptModalTitle">✨ AI 正交多视图拆解指令已生成</h2>
       <button type="button" id="closePromptDialogBtn">×</button>
     </div>
-    <p class="small-note" style="margin:6px 0 10px;color:#cbd5e1;line-height:1.55" data-i18n="promptModalHint">
+    <p class="small-note" style="margin:6px 0 10px;color:#cccccc;line-height:1.55" data-i18n="promptModalHint">
       关联节点已自动进入局部锁定保护（画布中其他无关分支仍可自由编辑）。请复制下方指令发送给你的 AI 助手（Claude Code / Antigravity / Cursor 等），AI 完成后结果会自动热刷新回画布节点并自动解锁！
     </p>
     <textarea id="aiPromptTextarea" class="prompt-textarea" readonly spellcheck="false"></textarea>

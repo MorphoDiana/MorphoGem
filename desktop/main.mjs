@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, BaseWindow, WebContentsView, session, ipcMain, shell, clipboard, dialog } from 'electron';
+import { app, BaseWindow, WebContentsView, Menu, session, ipcMain, shell, clipboard, dialog } from 'electron';
 import electronUpdaterPkg from 'electron-updater';
 
 const { autoUpdater } = electronUpdaterPkg;
@@ -166,7 +166,7 @@ if (!isSmokeTest) {
   }
 }
 
-const TOOLBAR_HEIGHT = 44;
+const TOOLBAR_HEIGHT = 34;
 const TRIPO_START_URL = 'https://studio.tripo3d.ai/workspace/generate';
 const GITHUB_RELEASES_API = 'https://api.github.com/repos/MorphoDiana/MorphoGem/releases/latest';
 const GITHUB_LATEST_DOWNLOAD_BASE = 'https://github.com/MorphoDiana/MorphoGem/releases/latest/download';
@@ -243,12 +243,20 @@ function layoutViews() {
 
   const bodyH = Math.max(120, h - TOOLBAR_HEIGHT);
   const onTripo = uiState.activeTab === 'tripo';
-  toolbarView?.setBounds({ x: 0, y: 0, width: w, height: TOOLBAR_HEIGHT });
-  // Park the inactive WebContentsView off-screen while preserving identical width/height so
-  // Tripo's WebGL2 DirectComposition surface can NEVER visually cover workbenchView, while
-  // background viewport dimensions (`window.innerWidth` / `getBoundingClientRect()`) stay 100% intact.
-  workbenchView?.setBounds({ x: onTripo ? -30000 : 0, y: TOOLBAR_HEIGHT, width: w, height: bodyH });
-  tripoView?.setBounds({ x: onTripo ? 0 : -30000, y: TOOLBAR_HEIGHT, width: w, height: bodyH });
+  if (onTripo) {
+    toolbarView?.setBounds({ x: 0, y: 0, width: w, height: TOOLBAR_HEIGHT });
+    // Park the inactive WebContentsView off-screen while preserving identical width/height so
+    // Tripo's WebGL2 DirectComposition surface can NEVER visually cover workbenchView, while
+    // background viewport dimensions (`window.innerWidth` / `getBoundingClientRect()`) stay 100% intact.
+    workbenchView?.setBounds({ x: -30000, y: 0, width: w, height: h });
+    tripoView?.setBounds({ x: 0, y: TOOLBAR_HEIGHT, width: w, height: bodyH });
+  } else {
+    // Workbench owns the full window height (Row 2 is its unified Blender-style topbar with dropdowns).
+    // Park toolbarView off-screen so HTML menus in workbenchView never get clipped by a split view seam.
+    toolbarView?.setBounds({ x: -30000, y: 0, width: w, height: TOOLBAR_HEIGHT });
+    workbenchView?.setBounds({ x: 0, y: 0, width: w, height: h });
+    tripoView?.setBounds({ x: -30000, y: TOOLBAR_HEIGHT, width: w, height: bodyH });
+  }
 }
 
 function scheduleRelayout() {
@@ -270,12 +278,13 @@ function setActiveTab(tab) {
     }
     if (tab === 'workbench') {
       win.contentView.addChildView(tripoView);
+      win.contentView.addChildView(toolbarView);
       win.contentView.addChildView(workbenchView);
     } else {
       win.contentView.addChildView(workbenchView);
       win.contentView.addChildView(tripoView);
+      win.contentView.addChildView(toolbarView);
     }
-    win.contentView.addChildView(toolbarView);
     layoutViews();
     const activeView = tab === 'tripo' ? tripoView : workbenchView;
     if (!activeView.webContents.isDestroyed()) {
@@ -975,6 +984,14 @@ function registerIpc() {
     if (tab === 'tripo') void refreshTripoQuickState();
     return uiState;
   });
+  ipcMain.handle('desktop:switch-workspace-mode', (_e, mode) => {
+    const normalized = mode === 'viewport' ? 'viewport' : 'canvas';
+    setActiveTab('workbench');
+    if (workbenchView && !workbenchView.webContents.isDestroyed()) {
+      workbenchView.webContents.send('desktop:workspace-mode', normalized);
+    }
+    return uiState;
+  });
   ipcMain.handle('desktop:open-projects', async () => {
     await fs.mkdir(paths.projectsDir, { recursive: true });
     await shell.openPath(paths.projectsDir);
@@ -1154,6 +1171,10 @@ app.on('second-instance', (_event, argv) => {
 
 app.whenReady().then(async () => {
   try {
+    // Eliminate Chromium/Electron's default native "File | Edit | View | Window | Help" menu bar
+    // so Row 1 is purely the OS window title bar and Row 2 is our Blender-style unified topbar.
+    Menu.setApplicationMenu(null);
+
     process.env.MORPHOGEM_TOOLS_DIR = paths.toolsDir;
     process.env.MORPHOGEM_USERDATA_DIR = paths.localDir;
     process.env.MORPHOGEM_PROJECTS_ROOT = paths.projectsDir;
@@ -1217,9 +1238,11 @@ app.whenReady().then(async () => {
       minHeight: 680,
       title: 'MorphoGem — 节点式 3D 角色工坊',
       icon: fsSync.existsSync(iconFile) ? iconFile : undefined,
-      backgroundColor: '#0f172a',
+      backgroundColor: '#181818',
+      autoHideMenuBar: true,
       show: !isSmokeTest,
     });
+    win.setMenuBarVisibility?.(false);
 
     toolbarView = new WebContentsView({
       webPreferences: {
@@ -1283,8 +1306,8 @@ app.whenReady().then(async () => {
     });
 
     win.contentView.addChildView(tripoView);
-    win.contentView.addChildView(workbenchView);
     win.contentView.addChildView(toolbarView);
+    win.contentView.addChildView(workbenchView);
     scheduleRelayout();
     win.on('resize', layoutViews);
     for (const evName of ['restore', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'show', 'focus']) {
@@ -1546,6 +1569,80 @@ app.whenReady().then(async () => {
       wbCheck.multiViewSlotCount = inspectorCheck.multiViewSlotCount;
       wbCheck.matrixRowCount = inspectorCheck.matrixRowCount;
 
+      // Verify v2.5.0-beta.2 Blender-style UI shell, unified single topbar, left-drag box selection, and right-click context menu!
+      wbCheck.nativeAppMenuRemoved = Menu.getApplicationMenu() === null;
+      wbCheck.singleTopbarNoSeam = workbenchView.getBounds().y === 0;
+      const blenderUiCheck = await workbenchView.webContents.executeJavaScript(`(() => {
+        const hasFileMenu = !!document.querySelector('.bl-menu[data-bl-menu="file"]');
+        const hasEditMenu = !!document.querySelector('.bl-menu[data-bl-menu="edit"]');
+        const saveTplInEditMenu = !!document.querySelector('.bl-menu[data-bl-menu="edit"] #ngSaveTemplate');
+        const hasCanvasTab = !!document.querySelector('.workspace-mode-btn[data-ws-mode="canvas"]');
+        const hasViewportTab = !!document.querySelector('.workspace-mode-btn[data-ws-mode="viewport"]');
+        const slimToolbarBtns = document.querySelectorAll('.ng-toolbar button').length;
+
+        // Fit graph and simulate real Left-Drag Box Selection across the stage
+        document.getElementById('ngFitCanvas')?.click();
+        const stage = document.getElementById('ngStage');
+        const sr = stage.getBoundingClientRect();
+        stage.dispatchEvent(new PointerEvent('pointerdown', {
+          bubbles: true, cancelable: true, button: 0, buttons: 1,
+          clientX: sr.left + 4, clientY: sr.top + 4,
+        }));
+        window.dispatchEvent(new PointerEvent('pointermove', {
+          bubbles: true, cancelable: true, button: 0, buttons: 1,
+          clientX: sr.right - 4, clientY: sr.bottom - 4,
+        }));
+        const boxVisibleDuringDrag = !document.getElementById('ngBoxSelect')?.hidden;
+        window.dispatchEvent(new PointerEvent('pointerup', {
+          bubbles: true, cancelable: true, button: 0, buttons: 0,
+          clientX: sr.right - 4, clientY: sr.bottom - 4,
+        }));
+        const boxSelectedCount = document.querySelectorAll('#ngNodesLayer .ng-node.selected').length;
+
+        // Right-click a selected node and verify multi-selection is preserved + Save Template / Branch are visible!
+        const firstSel = document.querySelector('#ngNodesLayer .ng-node.selected');
+        const nr = firstSel ? firstSel.getBoundingClientRect() : { left: sr.left + 80, top: sr.top + 80 };
+        const rx = nr.left + 20;
+        const ry = nr.top + 16;
+        (firstSel || stage).dispatchEvent(new PointerEvent('pointerdown', {
+          bubbles: true, cancelable: true, button: 2, buttons: 2, clientX: rx, clientY: ry,
+        }));
+        window.dispatchEvent(new PointerEvent('pointerup', {
+          bubbles: true, cancelable: true, button: 2, buttons: 0, clientX: rx, clientY: ry,
+        }));
+        const ctxMenu = document.getElementById('ngCtxMenu');
+        const ctxOpen = Boolean(ctxMenu && !ctxMenu.hidden);
+        const selCountAfterRightClick = document.querySelectorAll('#ngNodesLayer .ng-node.selected').length;
+        const saveTplBtn = ctxMenu?.querySelector('[data-ctx="save-template"]');
+        const saveBrBtn = ctxMenu?.querySelector('[data-ctx="save-branch"]');
+        const ctxHasPresetActions = Boolean(saveTplBtn && !saveTplBtn.hidden && saveBrBtn && !saveBrBtn.hidden);
+        saveTplBtn?.click();
+        const saveDlg = document.getElementById('ngSavePresetDialog');
+        const saveDlgOpen = Boolean(saveDlg?.open);
+        if (saveDlg?.open) saveDlg.close();
+
+        return {
+          blenderUiMenusOk: hasFileMenu && hasEditMenu && saveTplInEditMenu && hasCanvasTab && hasViewportTab && slimToolbarBtns <= 8,
+          slimToolbarBtns,
+          boxVisibleDuringDrag,
+          boxSelectedCount,
+          ctxOpen,
+          selCountAfterRightClick,
+          ctxHasPresetActions,
+          saveDlgOpen,
+        };
+      })()`);
+      wbCheck.blenderUiMenusOk = blenderUiCheck.blenderUiMenusOk;
+      wbCheck.boxSelectedCount = blenderUiCheck.boxSelectedCount;
+      wbCheck.boxSelectAndContextMenuOk = Boolean(
+        blenderUiCheck.boxVisibleDuringDrag &&
+        blenderUiCheck.boxSelectedCount >= 2 &&
+        blenderUiCheck.ctxOpen &&
+        blenderUiCheck.selCountAfterRightClick >= 2 &&
+        blenderUiCheck.ctxHasPresetActions &&
+        blenderUiCheck.saveDlgOpen
+      );
+
       // Verify v2.3.1 WebGL2 Tripo <-> Workbench tab switching & off-screen parking without viewport shrinkage
       await tripoView.webContents.executeJavaScript(`(() => {
         const cv = document.createElement('canvas');
@@ -1646,9 +1743,13 @@ app.whenReady().then(async () => {
         wbCheck.multiViewSlotCount !== 4 ||
         wbCheck.matrixRowCount < 2 ||
         !wbCheck.tabSwitchRoundtripOk ||
-        !wbCheck.tripoAuthAndCreditsOk
+        !wbCheck.tripoAuthAndCreditsOk ||
+        !wbCheck.nativeAppMenuRemoved ||
+        !wbCheck.singleTopbarNoSeam ||
+        !wbCheck.blenderUiMenusOk ||
+        !wbCheck.boxSelectAndContextMenuOk
       ) {
-        throw new Error('Workbench UI layout, node-creation, template-switch, Mask, 4-up inspector, or tab-switch check failed: ' + JSON.stringify(wbCheck));
+        throw new Error('Workbench UI layout, Blender UI, box-select/context-menu, template-switch, or tab-switch check failed: ' + JSON.stringify(wbCheck));
       }
       console.log('DESKTOP_SMOKE_OK ' + JSON.stringify(smokeResult));
       setTimeout(() => app.quit(), 250);

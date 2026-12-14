@@ -9,32 +9,31 @@
     html, body {
       margin: 0;
       padding: 0;
-      height: 44px;
+      height: 34px;
       overflow: hidden;
-      background: #0f172a;
-      color: #e2e8f0;
+      background: #181818;
+      color: #d8d8d8;
       font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
-      font-size: 12.5px;
+      font-size: 12px;
     }
     .bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 44px;
-      padding: 0 12px;
-      border-bottom: 1px solid #1e293b;
-      gap: 10px;
+      height: 34px;
+      padding: 0 10px;
+      border-bottom: 1px solid #0e0e0e;
+      gap: 8px;
     }
     .left, .center, .right {
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 5px;
       min-width: 0;
     }
     .left {
       flex-shrink: 0;
-      position: relative;
-      z-index: 5;
+      height: 100%;
     }
     .center {
       flex: 1;
@@ -47,130 +46,136 @@
     .app-badge {
       display: inline-flex;
       align-items: center;
-      gap: 7px;
-      padding-right: 7px;
-      border-right: 1px solid #1e293b;
+      gap: 6px;
+      padding-right: 8px;
+      margin-right: 2px;
+      border-right: 1px solid #2c2c2c;
     }
     .app-badge img {
-      width: 25px;
-      height: 25px;
-      border-radius: 6px;
+      width: 18px;
+      height: 18px;
+      border-radius: 4px;
       display: block;
     }
     .app-badge strong {
-      font-size: 13px;
-      font-weight: 700;
-      letter-spacing: 0.02em;
-      background: linear-gradient(120deg, #38bdf8, #c084fc);
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
+      font-size: 12px;
+      font-weight: 600;
+      color: #ececec;
+      letter-spacing: 0.01em;
     }
     .ver-chip {
       font-size: 10px;
-      color: #94a3b8;
-      padding: 1px 5px;
-      border-radius: 4px;
-      background: rgba(148, 163, 184, 0.12);
+      color: #9a9a9a;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: #242424;
+      border: 1px solid #303030;
     }
     .tabs {
       display: inline-flex;
-      flex-shrink: 0;
-      background: #1e293b;
-      padding: 3px;
-      border-radius: 8px;
-      gap: 3px;
+      align-items: flex-end;
+      height: 100%;
+      gap: 2px;
+      padding-top: 4px;
     }
     .tab {
-      border: none;
+      border: 1px solid transparent;
+      border-bottom: none;
       background: transparent;
-      color: #94a3b8;
-      padding: 4px 11px;
-      border-radius: 6px;
+      color: #a8a8a8;
+      padding: 4px 11px 5px;
+      border-radius: 4px 4px 0 0;
       font-size: 12px;
-      font-weight: 600;
+      font-weight: 500;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      transition: all 0.14s ease;
+      gap: 5px;
+      height: 29px;
       white-space: nowrap;
+      transition: background 0.12s ease, color 0.12s ease;
     }
-    .tab:hover { color: #f8fafc; background: rgba(255,255,255,0.05); }
+    .tab:hover {
+      color: #f0f0f0;
+      background: #242424;
+    }
     .tab.active {
-      background: #2563eb;
+      background: #2d2d2d;
       color: #ffffff;
-      box-shadow: 0 1px 4px rgba(0,0,0,0.35);
+      border-color: #3d3d3d;
+      box-shadow: inset 0 2px 0 #4772b3;
     }
     .tab.alert:not(.active) {
-      background: rgba(245, 158, 11, 0.22);
-      color: #fde68a;
-      border: 1px solid rgba(245, 158, 11, 0.55);
+      background: rgba(232, 138, 43, 0.16);
+      color: #ffd8a8;
+      border-color: rgba(232, 138, 43, 0.45);
     }
     .dot {
-      width: 7px;
-      height: 7px;
+      width: 6px;
+      height: 6px;
       border-radius: 50%;
-      background: #64748b;
+      background: #757575;
       display: inline-block;
     }
-    .dot.ok { background: #22c55e; box-shadow: 0 0 6px rgba(34,197,94,0.65); }
-    .dot.warn { background: #f59e0b; box-shadow: 0 0 6px rgba(245,158,11,0.75); }
+    .dot.ok { background: #4ade80; box-shadow: 0 0 5px rgba(74, 222, 128, 0.6); }
+    .dot.warn { background: #f59e0b; box-shadow: 0 0 5px rgba(245, 158, 11, 0.7); }
     .pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 4px 9px;
-      border-radius: 999px;
-      background: #1e293b;
-      border: 1px solid #334155;
-      color: #cbd5e1;
-      font-size: 11.5px;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 3px;
+      background: #262626;
+      border: 1px solid #383838;
+      color: #cccccc;
+      font-size: 11px;
       white-space: nowrap;
       max-width: 340px;
       overflow: hidden;
       text-overflow: ellipsis;
+      height: 24px;
     }
     button.pill {
       cursor: pointer;
       font-family: inherit;
-      transition: all 0.14s ease;
+      transition: background 0.12s ease, border-color 0.12s ease;
     }
     button.pill:hover {
-      border-color: #64748b;
+      background: #333333;
+      border-color: #525252;
       color: #ffffff;
     }
     .pill.blender-ok {
-      border-color: rgba(34, 197, 94, 0.42);
+      border-color: rgba(74, 222, 128, 0.35);
       color: #bbf7d0;
     }
     .pill.blender-warn {
-      background: rgba(245, 158, 11, 0.18);
-      border-color: rgba(245, 158, 11, 0.55);
+      background: rgba(232, 138, 43, 0.16);
+      border-color: rgba(232, 138, 43, 0.5);
       color: #fde68a;
       font-weight: 600;
     }
     .pill.activity {
-      background: rgba(37, 99, 235, 0.2);
-      border-color: #3b82f6;
-      color: #bfdbfe;
+      background: rgba(71, 114, 179, 0.24);
+      border-color: #4772b3;
+      color: #dceafe;
       font-weight: 600;
     }
     .pill.blocked {
-      background: rgba(245, 158, 11, 0.2);
-      border-color: #f59e0b;
+      background: rgba(232, 138, 43, 0.2);
+      border-color: #e88a2b;
       color: #fef08a;
       font-weight: 600;
       cursor: pointer;
     }
     .pill.download {
-      background: rgba(16, 185, 129, 0.18);
-      border-color: #10b981;
-      color: #a7f3d0;
+      background: rgba(34, 197, 94, 0.16);
+      border-color: #22c55e;
+      color: #bbf7d0;
       font-weight: 600;
     }
     .pill.saved {
-      background: rgba(34, 197, 94, 0.2);
+      background: rgba(34, 197, 94, 0.18);
       border-color: #22c55e;
       color: #bbf7d0;
       font-weight: 600;
@@ -181,28 +186,29 @@
       align-items: center;
     }
     .btn {
-      border: 1px solid #334155;
-      background: #1e293b;
-      color: #cbd5e1;
-      padding: 4px 8.5px;
-      border-radius: 6px;
-      font-size: 11.5px;
+      border: 1px solid #3a3a3a;
+      background: #282828;
+      color: #d4d4d4;
+      padding: 2px 7px;
+      height: 24px;
+      border-radius: 3px;
+      font-size: 11px;
       cursor: pointer;
       white-space: nowrap;
-      transition: all 0.14s ease;
+      transition: background 0.12s ease, border-color 0.12s ease;
     }
-    .btn:hover { background: #334155; color: #ffffff; }
+    .btn:hover { background: #363636; border-color: #505050; color: #ffffff; }
     .btn.update-ready {
-      background: rgba(16, 185, 129, 0.24);
-      border-color: #10b981;
-      color: #a7f3d0;
-      font-weight: 700;
+      background: rgba(34, 197, 94, 0.2);
+      border-color: #22c55e;
+      color: #bbf7d0;
+      font-weight: 600;
     }
     .btn.update-avail {
-      background: rgba(56, 189, 248, 0.2);
-      border-color: #38bdf8;
-      color: #bae6fd;
-      font-weight: 700;
+      background: rgba(71, 114, 179, 0.26);
+      border-color: #5b89ce;
+      color: #e0edff;
+      font-weight: 600;
     }
     .btn-group .btn:first-child {
       border-top-right-radius: 0;
@@ -212,8 +218,8 @@
       border-top-left-radius: 0;
       border-bottom-left-radius: 0;
       border-left: none;
-      padding: 4px 6px;
-      color: #94a3b8;
+      padding: 2px 5px;
+      color: #9e9e9e;
     }
     .btn.copied { border-color: #22c55e; color: #86efac; }
   </style>
@@ -221,21 +227,24 @@
 <body>
   <div class="bar">
     <div class="left">
-      <div class="app-badge" title="MorphoGem · MorphoDiana × Gemini">
+      <div class="app-badge" title="MorphoGem">
         <img src="./build/icon.png" alt="MorphoGem">
         <strong>MorphoGem</strong>
-        <span id="verChip" class="ver-chip">v2.1.0</span>
+        <span id="verChip" class="ver-chip">v2.5.0</span>
       </div>
       <div class="tabs">
         <button id="tabWorkbench" class="tab active" type="button">
-          <span>节点角色工坊</span>
+          <span>🕸️ 节点连线</span>
+        </button>
+        <button id="tabViewport" class="tab" type="button">
+          <span>🧊 合并模型</span>
         </button>
         <button id="tabTripo" class="tab" type="button">
           <span id="tripoDot" class="dot"></span>
-          <span id="tripoTabLabel">Tripo 账号工作区</span>
+          <span id="tripoTabLabel">Tripo 工作区</span>
         </button>
       </div>
-      <button id="blenderPill" class="pill blender-warn" type="button" title="点击选择或更换本机 blender.exe 路径">⚠ 点击指定 Blender 路径</button>
+      <button id="blenderPill" class="pill blender-warn" type="button" title="点击选择或更换本机 blender.exe 路径">⚠ 配置 Blender</button>
     </div>
 
     <div class="center">
@@ -246,14 +255,14 @@
     </div>
 
     <div class="right">
-      <button id="btnProjects" class="btn" type="button" title="打开安装目录下的 Projects 工程文件夹">项目目录</button>
-      <button id="btnMods" class="btn" type="button" title="打开安装目录下的 Mods 扩展包文件夹">🧩 Mods目录</button>
+      <button id="btnProjects" class="btn" type="button" title="打开安装目录下的 Projects 工程文件夹">项目</button>
+      <button id="btnMods" class="btn" type="button" title="打开安装目录下的 Mods 扩展包文件夹">Mods</button>
       <div class="btn-group">
-        <button id="btnDownloads" class="btn" type="button" title="打开安装目录下的 Exports 导出文件夹">导出目录</button>
+        <button id="btnDownloads" class="btn" type="button" title="打开安装目录下的 Exports 导出文件夹">导出</button>
         <button id="btnChooseDownloads" class="btn" type="button" title="更改默认导出目录">⚙</button>
       </div>
-      <button id="btnCopyMcp" class="btn" type="button" title="复制供 AI Agent 直接连接 MorphoGem 的 MCP 配置">复制 Agent 配置</button>
-      <button id="btnUpdate" class="btn" type="button" title="从 GitHub Releases 检查客户端更新">🔄 检查更新</button>
+      <button id="btnCopyMcp" class="btn" type="button" title="复制供 AI Agent 直接连接 MorphoGem 的 MCP 配置">MCP</button>
+      <button id="btnUpdate" class="btn" type="button" title="从 GitHub Releases 检查客户端更新">检查更新</button>
       <button id="btnReload" class="btn" type="button" title="刷新当前标签视图">刷新</button>
     </div>
   </div>
@@ -272,32 +281,29 @@
       if (s.appVersion) $('verChip').textContent = 'v' + s.appVersion;
 
       $('tabWorkbench').classList.toggle('active', s.activeTab === 'workbench');
+      $('tabViewport').classList.remove('active');
       $('tabTripo').classList.toggle('active', s.activeTab === 'tripo');
       $('tabTripo').classList.toggle('alert', Boolean(s.tripoBlocked));
 
       const dot = $('tripoDot');
       dot.className = 'dot ' + (s.tripoBlocked ? 'warn' : s.tripoReady ? 'ok' : '');
-      let tabText = 'Tripo 账号工作区';
+      let tabText = 'Tripo 工作区';
       if (s.tripoBlocked === 'AUTH_REQUIRED') {
-        // A first sign-out and an expired session look identical on the page:
-        // both show the same Sign in button. The server probe is what tells
-        // them apart, and the difference matters -- one is expected on first
-        // run, the other means the day-old session ran out.
-        tabText = s.tripoSessionExpired ? 'Tripo 登录已过期' : 'Tripo 账号（待登录）';
+        tabText = s.tripoSessionExpired ? 'Tripo 登录已过期' : 'Tripo (待登录)';
       }
-      else if (s.tripoBlocked === 'CAPTCHA_OR_CHALLENGE') tabText = 'Tripo 账号（需验证）';
-      else if (Number.isInteger(s.tripoCredits)) tabText = `Tripo 已就绪 · 积分 ${s.tripoCredits}`;
-      else if (s.tripoReady) tabText = 'Tripo 已就绪';
+      else if (s.tripoBlocked === 'CAPTCHA_OR_CHALLENGE') tabText = 'Tripo (需验证)';
+      else if (Number.isInteger(s.tripoCredits)) tabText = `Tripo · ${s.tripoCredits}`;
+      else if (s.tripoReady) tabText = 'Tripo';
       $('tripoTabLabel').textContent = tabText;
 
       const bPill = $('blenderPill');
       if (s.blenderFound) {
         bPill.className = 'pill blender-ok';
-        bPill.textContent = '✓ Blender 已连接';
+        bPill.textContent = '✓ Blender';
         bPill.title = `当前 Blender：${s.blenderPath || ''}（点击可更换）`;
       } else {
         bPill.className = 'pill blender-warn';
-        bPill.textContent = '⚠ 点击配置 Blender 路径';
+        bPill.textContent = '⚠ 配置 Blender';
         bPill.title = '尚未指定 Blender 可执行文件，点击浏览选择本机的 blender.exe';
       }
 
@@ -305,43 +311,40 @@
       if (s.projectsDir) $('btnProjects').title = `打开项目目录：${s.projectsDir}`;
       if (s.modsDir) $('btnMods').title = `打开 Mods 扩展目录：${s.modsDir}`;
 
-      // GitHub Update button state
       const uBtn = $('btnUpdate');
       const u = s.update || { status: 'idle' };
       uBtn.className = 'btn';
       if (u.status === 'checking') {
-        uBtn.textContent = '⏳ 检查中…';
+        uBtn.textContent = '检查中…';
       } else if (u.status === 'available') {
         uBtn.className = 'btn update-avail';
-        uBtn.textContent = `⬇ 更新 v${u.version}`;
+        uBtn.textContent = `⬇ v${u.version}`;
         uBtn.title = `发现 GitHub 新版本 v${u.version}，点击开始下载`;
       } else if (u.status === 'downloading') {
-        uBtn.textContent = u.version
-          ? `⬇ 直升 v${u.version} (${Math.round(u.percent || 0)}%)`
-          : `⬇ 下载 ${Math.round(u.percent || 0)}%`;
+        uBtn.textContent = `⬇ ${Math.round(u.percent || 0)}%`;
         uBtn.title = u.message || `正在下载最新版本 v${u.version || ''}`;
       } else if (u.status === 'downloaded') {
         uBtn.className = 'btn update-ready';
-        uBtn.textContent = `🚀 重启安装 v${u.version}`;
+        uBtn.textContent = `🚀 安装 v${u.version}`;
         uBtn.title = '新版本已就绪，点击立即重启升级（Projects 与 Mods 目录完整保留）';
       } else if (u.status === 'up-to-date') {
-        uBtn.textContent = '✓ 已是最新';
+        uBtn.textContent = '✓ 最新';
       } else {
-        uBtn.textContent = '🔄 检查更新';
+        uBtn.textContent = '检查更新';
       }
 
       const bp = $('blockedPill');
       if (s.googleAuthHint) {
         bp.hidden = false;
-        bp.textContent = '💡 已拦截无效 Google 弹窗：请直接使用 Tripo「邮箱 + 密码/验证码」登录（一次登录永久保存）';
+        bp.textContent = '💡 请直接使用 Tripo「邮箱 + 密码/验证码」登录';
       } else if (s.tripoBlocked) {
         bp.hidden = false;
         if (s.tripoBlocked === 'AUTH_REQUIRED') {
           bp.textContent = s.tripoSessionExpired
-            ? '⚠ Tripo 登录已过期（会话约 24 小时有效）— 点击此处重新登录'
-            : '⚠ 请在 Tripo 工作区使用「邮箱账号」登录一次（推荐邮箱密码/验证码，自动持久保存）';
+            ? '⚠ Tripo 登录已过期 — 点击重新登录'
+            : '⚠ 请先使用邮箱账号登录 Tripo';
         } else {
-          bp.textContent = '⚠ 请在 Tripo 工作区点击完成人机验证后继续';
+          bp.textContent = '⚠ 请完成人机验证后继续';
         }
       } else {
         bp.hidden = true;
@@ -350,7 +353,7 @@
       const ap = $('activityPill');
       if (s.tripoActivity?.active && s.tripoActivity.label) {
         ap.hidden = false;
-        ap.textContent = `⚡ Tripo 后台执行中：${s.tripoActivity.label}`;
+        ap.textContent = `⚡ ${s.tripoActivity.label}`;
       } else {
         ap.hidden = true;
       }
@@ -359,7 +362,7 @@
       if (s.download?.active) {
         dp.hidden = false;
         const pct = s.download.total > 0 ? Math.round((s.download.received / s.download.total) * 100) + '%' : fmtMb(s.download.received);
-        dp.textContent = `⬇ 正在接收 ${s.download.filename || '文件'} ${pct} (${fmtMb(s.download.received)})`;
+        dp.textContent = `⬇ ${s.download.filename || '文件'} ${pct}`;
       } else {
         dp.hidden = true;
       }
@@ -367,21 +370,17 @@
       const sp = $('savedPill');
       if (s.lastSavedDownload?.filename && !s.download?.active) {
         sp.hidden = false;
-        sp.textContent = `✓ 已存至导出目录：${s.lastSavedDownload.filename}（点击定位）`;
+        sp.textContent = `✓ 已导出：${s.lastSavedDownload.filename}`;
       } else {
         sp.hidden = true;
       }
     }
 
-    $('tabWorkbench').onclick = () => window.morphogemDesktop.switchTab('workbench');
+    $('tabWorkbench').onclick = () => window.morphogemDesktop.switchWorkspaceMode('canvas');
+    $('tabViewport').onclick = () => window.morphogemDesktop.switchWorkspaceMode('viewport');
     $('tabTripo').onclick = () => window.morphogemDesktop.switchTab('tripo');
     $('blenderPill').onclick = () => window.morphogemDesktop.chooseBlenderExe();
-    $('blockedPill').onclick = () => {
-      // Clicking the hint takes the user straight to the Tripo view; the 0.
-      // sign-in panel is already there, so that is one less step than hunting
-      // for the tab.
-      window.morphogemDesktop.switchTab('tripo');
-    };
+    $('blockedPill').onclick = () => window.morphogemDesktop.switchTab('tripo');
     $('savedPill').onclick = () => window.morphogemDesktop.revealLastDownload();
     $('btnProjects').onclick = () => window.morphogemDesktop.openProjectsDir();
     $('btnMods').onclick = () => window.morphogemDesktop.openModsDir();
@@ -400,7 +399,7 @@
       if (ok) {
         const b = $('btnCopyMcp');
         const old = b.textContent;
-        b.textContent = '✓ 已复制 MCP 配置';
+        b.textContent = '✓ 已复制';
         b.classList.add('copied');
         setTimeout(() => { b.textContent = old; b.classList.remove('copied'); }, 2200);
       }

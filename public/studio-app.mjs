@@ -28,6 +28,20 @@ import {initNodeCanvas} from './node-canvas.mjs';
 import {initViewport3D} from './viewport-3d.mjs';
 
 const UI_STRINGS = {
+  menuFile: ['文件', 'File'],
+  menuEdit: ['编辑', 'Edit'],
+  menuNew: ['新建工程', 'New Project'],
+  menuOpen: ['导入 / 打开 .mgem…', 'Import / Open .mgem...'],
+  menuRecent: ['最近历史项目…', 'Recent Projects...'],
+  menuQuickSave: ['立即保存工程', 'Save Now'],
+  menuSaveMgem: ['导出工程包 (.mgem)', 'Export Package (.mgem)'],
+  menuExportMerged: ['合并导出 3D 模型 (FBX/GLB/Blend)', 'Merge & Export 3D (FBX/GLB/Blend)'],
+  menuOpenProjectsDir: ['打开项目目录 (Projects)', 'Open Projects Folder'],
+  menuOpenExportsDir: ['打开导出目录 (Exports)', 'Open Exports Folder'],
+  menuChooseExportsDir: ['更改默认导出目录…', 'Change Default Export Folder...'],
+  menuOpenModsDir: ['打开扩展包目录 (Mods)', 'Open Mods Folder'],
+  menuCopyMcp: ['复制 Agent MCP 配置', 'Copy Agent MCP Config'],
+  menuPrefs: ['偏好设置…', 'Preferences...'],
   hdrNew: ['+ 新建', '+ New'],
   hdrRecent: ['📂 历史项目', '📂 Projects'],
   hdrOpen: ['打开 .mgem', 'Open .mgem'],
@@ -914,37 +928,40 @@ function applyLocaleToDOM() {
     btn.classList.toggle('active', btn.dataset.setLang === loc);
   }
 
-  // Translate dynamic workspace switcher & key Node Canvas toolbar controls
+  // Translate dynamic workspace switcher & key Node Canvas toolbar / menu controls
   const wsCanvasBtn = document.querySelector('.workspace-mode-btn[data-ws-mode="canvas"]');
   const wsVpBtn = document.querySelector('.workspace-mode-btn[data-ws-mode="viewport"]');
-  if (wsCanvasBtn) wsCanvasBtn.textContent = isEnglish ? '🕸️ Node Graph Canvas' : '🕸️ 节点蓝图画布';
-  if (wsVpBtn) wsVpBtn.textContent = isEnglish ? '🧍 3D Assembly Viewport' : '🧍 3D 合体对位视口';
+  if (wsCanvasBtn) wsCanvasBtn.textContent = isEnglish ? '🕸️ Node Graph' : '🕸️ 节点连线';
+  if (wsVpBtn) wsVpBtn.textContent = isEnglish ? '🧊 Merge Models' : '🧊 合并模型';
 
   const setTxt = (sel, zh, en) => {
     const el = document.querySelector(sel);
     if (el) el.textContent = isEnglish ? en : zh;
   };
-  setTxt('#ngApplyTemplate', '↻ 重置', '↻ Reset');
-  setTxt('#ngSaveTemplate', '💾 存为模板', '💾 Save Template');
-  setTxt('#ngSaveBranch', '🌿 存分支', '🌿 Save Branch');
-  setTxt('#ngManagePresets', '⚙ 预设', '⚙ Presets');
-  setTxt('#ngDeleteSelected', '🗑 删除', '🗑 Delete');
-  setTxt('#ngFitCanvas', '适应全图', 'Fit Graph');
-  setTxt('#ngInspectAllViewsBtn', '🔍 全图识图总览', '🔍 Views Overview');
-  setTxt('#ngExportViewsBtn', '📤 导出视图', '📤 Export Views');
+  setTxt('#ngApplyTemplate', '↻', '↻');
+  setTxt('#ngSaveTemplate .bl-menu-label', '💾 将当前画布/选区存为模板…', '💾 Save Canvas / Selection as Template...');
+  setTxt('#ngSaveBranch .bl-menu-label', '🌿 将选中节点存为分支预设…', '🌿 Save Selected as Branch...');
+  setTxt('#ngManagePresets .bl-menu-label', '⚙ 管理模板与分支预设…', '⚙ Manage Templates & Presets...');
+  setTxt('#ngDeleteSelected .bl-menu-label', '🗑 删除选中节点', '🗑 Delete Selected Nodes');
+  setTxt('#ngUndoBtn .bl-menu-label', '↩ 撤销', '↩ Undo');
+  setTxt('#ngRedoBtn .bl-menu-label', '↪ 重做', '↪ Redo');
+  setTxt('#ngModsBtn .bl-menu-label', '🧩 社区 Mod 扩展…', '🧩 Community Mods...');
+  setTxt('#ngFitCanvas', '适应视图', 'Fit View');
+  setTxt('#ngInspectAllViewsBtn .bl-menu-label', '🔍 全图多视图总览', '🔍 All-Views Matrix');
+  setTxt('#ngExportViewsBtn .bl-menu-label', '📤 导出部件多视图 (.zip)…', '📤 Export Part Views (.zip)...');
   setTxt('#ngBlenderMcpBtn', '🔌 BlenderMCP', '🔌 BlenderMCP');
-  setTxt('#ngRunAllTripo', '▶ Tripo(可选)', '▶ Tripo (Opt)');
+  setTxt('#ngRunAllTripo .bl-menu-label', '▶ 批量运行旧版 Tripo 节点', '▶ Batch Run Tripo Nodes');
   canvasCtrl?.render?.();
   setTxt(
     '#ngFooterHint',
-    'Space / Shift+A 搜索添加节点与分支 · Del / X 删除 · Shift+D 克隆 · G 抓取移动 · B / Shift+左键 框选 · Alt+左键划断连线 · 拖线松手自动建节点',
-    'Space / Shift+A Quick Add · Del / X Delete · Shift+D Clone · G Grab · B / Shift+Drag Box Select · Alt+Drag Cut Wire · Drop Wire to Create'
+    '左键拖拽空白：框选节点（Shift 加选 / Ctrl 减选）· 右键节点或选区：存模板/存分支/添加/删除 · 中键或右键拖拽：平移画布 · Space / Shift+A 快速添加',
+    'Left-Drag Empty: Box Select (Shift Add / Ctrl Remove) · Right-Click: Save Template/Branch/Add · Middle/Right-Drag: Pan · Space / Shift+A: Quick Add'
   );
   const quickBtn = document.querySelector('#ngQuickAddBtn');
   if (quickBtn) {
     quickBtn.innerHTML = isEnglish
-      ? '+ Add Node <span class="ng-kbd">Space</span>'
-      : '+ 添加节点 <span class="ng-kbd">Space</span>';
+      ? '+ Add <span class="ng-kbd">Shift+A</span>'
+      : '+ 添加 <span class="ng-kbd">Shift+A</span>';
   }
 
   viewportCtrl.refreshLabels();
@@ -957,6 +974,154 @@ localeSwitchBtn.onclick = () => {
 document.querySelectorAll('.lang-choice[data-set-lang]').forEach(btn => {
   btn.onclick = () => setLocale(btn.dataset.setLang);
 });
+
+// --- Blender-Style Topbar Dropdown Menu Controller ---
+const blMenus = [...document.querySelectorAll('.bl-menu')];
+function closeAllBlMenus() {
+  for (const m of blMenus) {
+    m.classList.remove('open');
+    m.querySelector('.bl-menu-trigger')?.setAttribute('aria-expanded', 'false');
+  }
+}
+for (const menu of blMenus) {
+  const trigger = menu.querySelector('.bl-menu-trigger');
+  if (!trigger) continue;
+  trigger.addEventListener('click', ev => {
+    ev.stopPropagation();
+    const willOpen = !menu.classList.contains('open');
+    closeAllBlMenus();
+    if (willOpen) {
+      menu.classList.add('open');
+      trigger.setAttribute('aria-expanded', 'true');
+    }
+  });
+  menu.addEventListener('mouseenter', () => {
+    if (blMenus.some(m => m.classList.contains('open')) && !menu.classList.contains('open')) {
+      closeAllBlMenus();
+      menu.classList.add('open');
+      trigger.setAttribute('aria-expanded', 'true');
+    }
+  });
+  menu.querySelector('.bl-menu-dropdown')?.addEventListener('click', ev => {
+    if (ev.target.closest('button.bl-menu-item, label.bl-menu-item')) {
+      setTimeout(closeAllBlMenus, 0);
+    }
+  });
+}
+document.addEventListener('pointerdown', ev => {
+  if (!ev.target.closest('.bl-menubar')) closeAllBlMenus();
+});
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') closeAllBlMenus();
+  const mod = ev.ctrlKey || ev.metaKey;
+  if (!mod) return;
+  const tag = document.activeElement?.tagName;
+  const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (ev.key.toLowerCase() === 's') {
+    ev.preventDefault();
+    if (ev.shiftKey) {
+      document.querySelector('#downloadMgemBtn')?.click();
+    } else {
+      void flushSaveNow().then(() => showToast(tr('✓ 工程已保存', '✓ Project saved'), 1800));
+    }
+  } else if (!typing && ev.key.toLowerCase() === 'o') {
+    ev.preventDefault();
+    document.querySelector('#openProjectInput')?.click();
+  }
+});
+
+document.querySelector('#blQuickSaveBtn')?.addEventListener('click', () => {
+  void flushSaveNow().then(() => showToast(tr('✓ 工程已保存', '✓ Project saved'), 1800));
+});
+document.querySelector('#blExportMergedMenuBtn')?.addEventListener('click', () => {
+  void hooks.exportGraphAssets('');
+});
+document.querySelector('#blPrefsMenuItem')?.addEventListener('click', () => {
+  document.querySelector('#openSettingsBtn')?.click();
+});
+
+// --- Electron Desktop Bridge Integration (Row 2 Unified Topbar) ---
+if (window.morphogemDesktop) {
+  const desktopBridge = window.morphogemDesktop;
+  const desktopDirsGroup = document.querySelector('#blDesktopDirsGroup');
+  if (desktopDirsGroup) desktopDirsGroup.hidden = false;
+
+  document.querySelector('#blOpenProjectsDirBtn')?.addEventListener('click', () => desktopBridge.openProjectsDir?.());
+  document.querySelector('#blOpenExportsDirBtn')?.addEventListener('click', () => desktopBridge.openDownloadsDir?.());
+  document.querySelector('#blChooseExportsDirBtn')?.addEventListener('click', () => desktopBridge.chooseDownloadsDir?.());
+  document.querySelector('#blOpenModsDirBtn')?.addEventListener('click', () => desktopBridge.openModsDir?.());
+  document.querySelector('#blCopyMcpConfigBtn')?.addEventListener('click', async () => {
+    const ok = await desktopBridge.copyMcpConfig?.();
+    if (ok) showToast(tr('✓ 已复制 Agent MCP 配置到剪贴板', '✓ Agent MCP config copied to clipboard'));
+  });
+
+  desktopBridge.onWorkspaceMode?.(mode => {
+    canvasCtrl.setWorkspaceMode(mode === 'viewport' ? 'viewport' : 'canvas');
+  });
+
+  const blenderTopBtn = document.querySelector('#topDesktopBlenderBtn');
+  const updateTopBtn = document.querySelector('#topDesktopUpdateBtn');
+  let lastDesktopState = null;
+
+  function renderDesktopTopbarState(st) {
+    if (!st) return;
+    lastDesktopState = st;
+    if (blenderTopBtn) {
+      blenderTopBtn.hidden = false;
+      if (st.blenderFound) {
+        blenderTopBtn.className = 'bl-top-pill ok';
+        blenderTopBtn.textContent = '✓ Blender';
+        blenderTopBtn.title = `Blender: ${st.blenderPath || ''}（点击更换）`;
+      } else {
+        blenderTopBtn.className = 'bl-top-pill warn';
+        blenderTopBtn.textContent = '⚠ Blender';
+        blenderTopBtn.title = '点击配置本机 blender.exe 路径';
+      }
+    }
+    if (updateTopBtn) {
+      const u = st.update || {status: 'idle'};
+      updateTopBtn.hidden = false;
+      updateTopBtn.className = 'bl-top-pill';
+      if (u.status === 'checking') {
+        updateTopBtn.textContent = '检查中…';
+      } else if (u.status === 'available') {
+        updateTopBtn.className = 'bl-top-pill update-avail';
+        updateTopBtn.textContent = `⬇ v${u.version}`;
+        updateTopBtn.title = `发现新版本 v${u.version}，点击下载`;
+      } else if (u.status === 'downloading') {
+        updateTopBtn.className = 'bl-top-pill update-avail';
+        updateTopBtn.textContent = `⬇ ${Math.round(u.percent || 0)}%`;
+      } else if (u.status === 'downloaded') {
+        updateTopBtn.className = 'bl-top-pill update-ready';
+        updateTopBtn.textContent = `🚀 安装 v${u.version}`;
+        updateTopBtn.title = '点击立即重启安装更新';
+      } else {
+        updateTopBtn.hidden = true;
+      }
+    }
+    const wsTripoBtn = document.querySelector('#wsTabTripo');
+    if (wsTripoBtn) {
+      wsTripoBtn.classList.toggle('alert', Boolean(st.tripoBlocked));
+      const dot = wsTripoBtn.querySelector('.ws-tripo-dot');
+      if (dot) dot.className = `ws-tripo-dot ${st.tripoBlocked ? 'warn' : st.tripoReady ? 'ok' : ''}`;
+      const lbl = wsTripoBtn.querySelector('.ws-tripo-label');
+      if (lbl) {
+        lbl.textContent = Number.isInteger(st.tripoCredits) ? `Tripo · ${st.tripoCredits}` : 'Tripo';
+      }
+    }
+  }
+
+  blenderTopBtn?.addEventListener('click', () => desktopBridge.chooseBlenderExe?.());
+  updateTopBtn?.addEventListener('click', () => {
+    const st = lastDesktopState?.update?.status;
+    if (st === 'available') desktopBridge.downloadUpdate?.();
+    else if (st === 'downloaded') desktopBridge.quitAndInstallUpdate?.();
+    else desktopBridge.checkUpdates?.();
+  });
+
+  desktopBridge.onState?.(renderDesktopTopbarState);
+  desktopBridge.getState?.().then(renderDesktopTopbarState).catch(() => {});
+}
 
 // --- Header Controls ---
 nameInput.onchange = () => {

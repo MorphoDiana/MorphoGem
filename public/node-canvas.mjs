@@ -134,12 +134,13 @@ export function initNodeCanvas(hooks) {
     document.head.append(link);
   }
 
-  // Add top header mode switch: [节点蓝图画布] <-> [3D 合体对位视口]
+  // Add Blender-style Workspace Tabs into Row 2 Topbar: [节点连线] | [合并模型] | [Tripo]
   const modeBar = document.createElement('div');
   modeBar.className = 'workspace-mode-switch';
   modeBar.innerHTML = `
-    <button type="button" class="workspace-mode-btn active" data-ws-mode="canvas">🕸️ 节点蓝图画布</button>
-    <button type="button" class="workspace-mode-btn" data-ws-mode="viewport">🧍 3D 合体对位视口</button>
+    <button type="button" class="workspace-mode-btn active" data-ws-mode="canvas">🕸️ 节点连线</button>
+    <button type="button" class="workspace-mode-btn" data-ws-mode="viewport">🧊 合并模型</button>
+    ${window.morphogemDesktop ? '<button type="button" id="wsTabTripo" class="workspace-mode-btn ws-tripo-btn" data-ws-mode="tripo" title="切换到内嵌 Tripo 云端工作区"><span class="ws-tripo-dot"></span><span class="ws-tripo-label">Tripo</span></button>' : ''}
   `;
   const mountSlot = document.querySelector('#headerCenterSlot') || document.querySelector('header .identity');
   if (mountSlot) mountSlot.append(modeBar);
@@ -150,28 +151,17 @@ export function initNodeCanvas(hooks) {
     <div class="ng-toolbar">
       <div class="ng-toolbar-group">
         <select id="ngTemplateSelect" class="ng-select" title="选择内置或自定义保存的整图模板"></select>
-        <button type="button" id="ngApplyTemplate" class="ng-btn" title="重置套用左侧选中的模板（保留已上传的主立绘与参考图）">↻ 重置</button>
-        <button type="button" id="ngSaveTemplate" class="ng-btn violet" title="将当前画布的完整节点布局与参数保存为自定义模板">💾 存为模板</button>
+        <button type="button" id="ngApplyTemplate" class="ng-btn icon-btn" title="重置套用左侧选中的模板（保留已上传的主立绘与参考图）">↻</button>
         <span class="ng-sep"></span>
-        <select id="ngGlobalRatioSelect" class="ng-select" title="快速切换体型与头身比预设" style="max-width:176px"></select>
-        <button type="button" id="ngEditProportionBtn" class="ng-btn cyan" title="打开可视化体型比例设计器：实时滑块微调头身比、肩宽、腰胯、腿长并实时查看比例标尺图">🧍 调体型图</button>
+        <select id="ngGlobalRatioSelect" class="ng-select" title="快速切换体型与头身比预设" style="max-width:168px"></select>
+        <button type="button" id="ngEditProportionBtn" class="ng-btn cyan" title="打开可视化体型比例设计器：实时滑块微调头身比、肩宽、腰胯、腿长">🧍 体型</button>
         <span class="ng-sep"></span>
-        <button type="button" id="ngQuickAddBtn" class="ng-btn amber" title="搜索并添加节点或自定义分支 (快捷键 Space / Shift+A)">+ 添加节点 <span class="ng-kbd">Space</span></button>
-        <button type="button" id="ngSaveBranch" class="ng-btn violet" title="将当前选中的节点（或拆图+建模组合）保存为可复用的分支预设">🌿 存分支</button>
-        <button type="button" id="ngManagePresets" class="ng-btn" title="管理已保存的个人模板与分支预设">⚙ 预设</button>
-        <button type="button" id="ngModsBtn" class="ng-btn cyan" title="管理、导入或打包分享社区节点与模版 Mod (.mgmod)">🧩 Mod <span class="ng-kbd" id="ngModsBtnCount">0</span></button>
-        <span class="ng-sep"></span>
-        <button type="button" id="ngUndoBtn" class="ng-btn" title="撤销上一步节点操作 (Ctrl+Z)" disabled>↶</button>
-        <button type="button" id="ngRedoBtn" class="ng-btn" title="重做节点操作 (Ctrl+Y)" disabled>↷</button>
-        <button type="button" id="ngDeleteSelected" class="ng-btn danger" title="删除选中的节点 (Delete / Backspace / X)" disabled>🗑 删除</button>
-        <button type="button" id="ngFitCanvas" class="ng-btn" title="聚焦选中节点或适应全图 (F / Home)">适应全图</button>
+        <button type="button" id="ngQuickAddBtn" class="ng-btn amber" title="搜索并添加节点或自定义分支 (快捷键 Shift+A / Space)">+ 添加 <span class="ng-kbd">Shift+A</span></button>
+        <button type="button" id="ngFitCanvas" class="ng-btn" title="聚焦选中节点或适应全图 (F / Home)">适应视图</button>
       </div>
       <div class="ng-toolbar-group">
-        <button type="button" id="ngInspectAllViewsBtn" class="ng-btn cyan" title="将画布中所有部件的四视图按行上下排开，一屏总览对比全角色所有识图">🔍 全图识图总览</button>
-        <button type="button" id="ngExportViewsBtn" class="ng-btn violet" title="批量打包导出所有部件视图，或自由勾选导出指定节点的视图 (.zip)">📤 导出视图</button>
         <button type="button" id="ngBlenderMcpBtn" class="ng-btn emerald" title="查看 BlenderMCP 实时建模桥接状态、一键启动可视化 Blender 窗口或复制 MCP 配置">🔌 BlenderMCP</button>
         <button type="button" id="ngRequestViews" class="ng-btn primary">✨ 复制 AI 拆图指令</button>
-        <button type="button" id="ngRunAllTripo" class="ng-btn subtle" title="旧版可选通道：执行画布中的 Tripo 3D 建模节点">▶ Tripo(可选)</button>
       </div>
     </div>
     <div class="ng-exec-banner" id="ngExecBanner" hidden>
@@ -191,7 +181,11 @@ export function initNodeCanvas(hooks) {
         <div id="ngNodesLayer"></div>
       </div>
       <div class="ng-box-select" id="ngBoxSelect" hidden></div>
-      <div class="ng-canvas-footer" id="ngFooterHint">Space / Shift+A 搜索添加节点与分支 · Del / X 删除 · Shift+D 克隆 · G 抓取移动 · B / Shift+左键 框选 · Alt+左键划断连线 · 拖线松手自动建节点</div>
+      <div class="ng-canvas-footer" id="ngFooterHint">左键拖拽空白：框选节点（Shift 加选 / Ctrl 减选）· 右键节点或选区：存模板/存分支/添加/删除 · 中键或右键拖拽：平移画布 · Space / Shift+A 快速添加</div>
+      <div class="ng-nav-toggle" id="ngNavToggle" role="group" aria-label="画布左键交互模式">
+        <button type="button" class="ng-nav-btn active" data-nav-tool="box" title="左键拖拽空白处框选多个节点（默认 · 中键/右键拖拽平移）">⬚ 框选</button>
+        <button type="button" class="ng-nav-btn" data-nav-tool="pan" title="左键拖拽空白处平移画布（按 B 仍可框选）">✋ 平移</button>
+      </div>
     </div>
 
     <!-- Floating Quick-Add Search Palette -->
@@ -203,20 +197,83 @@ export function initNodeCanvas(hooks) {
       <div class="ng-quick-list" id="ngQuickList"></div>
     </div>
 
-    <!-- Right-Click Node Context Menu -->
+    <!-- Right-Click Blender-Style Node / Box-Selection / Canvas Context Menu -->
     <div class="ng-ctx-menu" id="ngCtxMenu" hidden>
+      <div class="ng-ctx-header" id="ngCtxHeader">画布操作</div>
+      <button type="button" class="ng-ctx-btn" data-ctx="add-node" id="ngCtxAddNodeBtn"><span>➕ 添加节点 / 分支…</span><span class="ng-kbd">Shift+A</span></button>
+      <div class="ng-ctx-sep" id="ngCtxAiSep"></div>
+      <button type="button" class="ng-ctx-btn" data-ctx="ai-request" id="ngCtxAiReqBtn" hidden><span>✨ 复制选中节点 AI 指令</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="confirm-designs" id="ngCtxConfirmDesignsBtn" hidden><span>✓ 批量确认选中拆件定稿</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="unlock" id="ngCtxUnlockBtn" hidden><span>🔓 解锁选中节点</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="export-views" id="ngCtxExportViewsBtn" hidden><span>📤 导出选中节点视图 (.zip)</span></button>
-      <button type="button" class="ng-ctx-btn" data-ctx="save-branch"><span>🌿 保存选中为「分支预设」…</span></button>
-      <button type="button" class="ng-ctx-btn" data-ctx="clone"><span>📋 克隆选中节点</span><span class="ng-kbd">Shift+D</span></button>
-      <button type="button" class="ng-ctx-btn" data-ctx="grab"><span>✥ 抓取自由移动</span><span class="ng-kbd">G</span></button>
-      <button type="button" class="ng-ctx-btn" data-ctx="unlink"><span>✂ 断开选中节点连线</span></button>
-      <div class="ng-ctx-sep"></div>
-      <button type="button" class="ng-ctx-btn danger" data-ctx="delete"><span>🗑 删除选中节点</span><span class="ng-kbd">Del / X</span></button>
+      <div class="ng-ctx-sep" id="ngCtxPresetSep"></div>
+      <button type="button" class="ng-ctx-btn" data-ctx="save-branch" id="ngCtxSaveBranchBtn"><span>🌿 将选中节点存为「分支预设」…</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="save-template" id="ngCtxSaveTemplateBtn"><span>💾 将当前画布存为「模板」…</span></button>
+      <div class="ng-ctx-sep" id="ngCtxEditSep"></div>
+      <button type="button" class="ng-ctx-btn" data-ctx="clone" id="ngCtxCloneBtn"><span>📋 克隆选中节点</span><span class="ng-kbd">Shift+D</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="grab" id="ngCtxGrabBtn"><span>✥ 抓取自由移动</span><span class="ng-kbd">G</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="focus" id="ngCtxFocusBtn"><span>🎯 聚焦选中 / 适应视图</span><span class="ng-kbd">F</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="select-all" id="ngCtxSelectAllBtn"><span>⬚ 全选所有节点</span><span class="ng-kbd">A</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="unlink" id="ngCtxUnlinkBtn"><span>✂ 断开选中节点连线</span></button>
+      <div class="ng-ctx-sep" id="ngCtxDangerSep"></div>
+      <button type="button" class="ng-ctx-btn danger" data-ctx="delete" id="ngCtxDeleteBtn"><span>🗑 删除选中节点</span><span class="ng-kbd">Del / X</span></button>
     </div>
   `;
   const appContent = document.querySelector('.app-content') || document.body;
   appContent.prepend(root);
+
+  // Mount secondary canvas commands into Blender Row 2 Topbar menus (文件 / 编辑)
+  const fileMenuSlot = document.querySelector('#blFileCanvasSlot');
+  const editMenuSlot = document.querySelector('#blEditCanvasSlot');
+  let fallbackMenuBox = null;
+  if (!fileMenuSlot || !editMenuSlot) {
+    fallbackMenuBox = document.createElement('div');
+    fallbackMenuBox.hidden = true;
+    root.append(fallbackMenuBox);
+  }
+  const fileHost = fileMenuSlot || fallbackMenuBox;
+  fileHost.innerHTML = `
+    <button type="button" id="ngExportViewsBtn" class="bl-menu-item" role="menuitem" title="批量打包导出所有部件视图，或自由勾选导出指定节点的视图 (.zip)">
+      <span class="bl-menu-label">📤 导出部件多视图 (.zip)…</span>
+    </button>
+  `;
+  const editHost = editMenuSlot || fallbackMenuBox;
+  editHost.innerHTML = `
+    <button type="button" id="ngUndoBtn" class="bl-menu-item" role="menuitem" title="撤销上一步节点操作 (Ctrl+Z)" disabled>
+      <span class="bl-menu-label">↩ 撤销</span>
+      <span class="bl-kbd">Ctrl+Z</span>
+    </button>
+    <button type="button" id="ngRedoBtn" class="bl-menu-item" role="menuitem" title="重做节点操作 (Ctrl+Y)" disabled>
+      <span class="bl-menu-label">↪ 重做</span>
+      <span class="bl-kbd">Ctrl+Y</span>
+    </button>
+    <div class="bl-menu-sep"></div>
+    <button type="button" id="ngInspectAllViewsBtn" class="bl-menu-item" role="menuitem" title="将画布中所有部件的视图按行排开，一屏总览对比">
+      <span class="bl-menu-label">🔍 全图多视图总览</span>
+    </button>
+    <div class="bl-menu-sep"></div>
+    <button type="button" id="ngSaveTemplate" class="bl-menu-item" role="menuitem" title="将当前画布或框选节点的拓扑与参数保存为模板">
+      <span class="bl-menu-label">💾 将当前画布/选区存为模板…</span>
+    </button>
+    <button type="button" id="ngSaveBranch" class="bl-menu-item" role="menuitem" title="将当前选中的节点保存为可复用的分支预设">
+      <span class="bl-menu-label">🌿 将选中节点存为分支预设…</span>
+    </button>
+    <button type="button" id="ngManagePresets" class="bl-menu-item" role="menuitem" title="管理已保存的个人模板与分支预设">
+      <span class="bl-menu-label">⚙ 管理模板与分支预设…</span>
+    </button>
+    <button type="button" id="ngModsBtn" class="bl-menu-item" role="menuitem" title="管理、导入或打包分享社区节点与模板 Mod (.mgmod)">
+      <span class="bl-menu-label">🧩 社区 Mod 扩展…</span>
+      <span class="bl-item-badge" id="ngModsBtnCount">0</span>
+    </button>
+    <div class="bl-menu-sep"></div>
+    <button type="button" id="ngDeleteSelected" class="bl-menu-item danger" role="menuitem" title="删除选中的节点 (Delete / Backspace / X)" disabled>
+      <span class="bl-menu-label">🗑 删除选中节点</span>
+      <span class="bl-kbd">Del / X</span>
+    </button>
+    <button type="button" id="ngRunAllTripo" class="bl-menu-item" role="menuitem" title="旧版可选通道：批量执行画布中的 Tripo 3D 建模节点">
+      <span class="bl-menu-label">▶ 批量运行旧版 Tripo 节点</span>
+    </button>
+  `;
 
   // Multi-View Side-by-Side Comparison Lightbox (expands ALL views of a node at once!)
   const previewDlg = document.createElement('dialog');
@@ -589,9 +646,13 @@ export function initNodeCanvas(hooks) {
         <span>备注说明（可选，显示在空格搜索列表中）</span>
         <input type="text" id="ngPresetDescInput" class="ng-input" maxlength="160" placeholder="例如：2K挖空四视图 + H3.5 300万面 8K去高光">
       </label>
+      <label id="ngTplSelectedOnlyWrap" style="display:none;align-items:center;gap:7px;font-size:12px;color:#ffd8a8;margin-bottom:12px;cursor:pointer">
+        <input type="checkbox" id="ngTplSelectedOnlyCheck">
+        <span id="ngTplSelectedOnlyLabel">仅将当前框选的节点与内部连线存为模板（取消勾选则保存整张画布）</span>
+      </label>
       <label id="ngAutoPairWrap" style="display:flex;align-items:center;gap:7px;font-size:12px;color:#cbd5e1;margin-bottom:14px;cursor:pointer">
         <input type="checkbox" id="ngAutoPairCheck" checked>
-        <span>自动连带打包同分支关联的「拆图 ↔ Tripo 建模」配对节点</span>
+        <span>自动连带打包同分支关联的「拆图 ↔ 建模」配对节点</span>
       </label>
       <div class="dialog-actions" style="justify-content:flex-end">
         <button type="button" id="ngCancelSavePresetBtn" class="ng-btn">取消</button>
@@ -713,20 +774,21 @@ export function initNodeCanvas(hooks) {
   hiddenImgPicker.hidden = true;
   root.append(hiddenImgPicker);
 
-  const $ = s => root.querySelector(s);
+  const $ = s => root.querySelector(s) || document.querySelector(s);
   const stageEl = $('#ngStage');
   const worldEl = $('#ngWorld');
   const svgEl = $('#ngEdgesSvg');
   const nodesLayer = $('#ngNodesLayer');
   const boxSelectEl = $('#ngBoxSelect');
   const footerHintEl = $('#ngFooterHint');
+  const navToggleEl = $('#ngNavToggle');
   const quickMenuEl = $('#ngQuickMenu');
   const quickSearchEl = $('#ngQuickSearch');
   const quickListEl = $('#ngQuickList');
   const quickFilterTagEl = $('#ngQuickFilterTag');
   const ctxMenuEl = $('#ngCtxMenu');
 
-  const DEFAULT_FOOTER = 'Space / Shift+A 搜索添加节点与分支 · Del / X 删除 · Shift+D 克隆 · G 抓取移动 · B / Shift+左键 框选 · Alt+左键划断连线 · 拖线松手自动建节点';
+  const DEFAULT_FOOTER = '左键拖拽空白：框选节点（Shift 加选 / Ctrl 减选）· 右键节点或选区：存模板/存分支/添加/删除 · 中键或右键拖拽：平移画布 · Space / Shift+A 快速添加';
 
   const blobUrls = new Map();
   const decodedImgCache = new Map(); // sha256|maxDim -> Promise<{width,height,rgba,blocks?}>
@@ -737,7 +799,22 @@ export function initNodeCanvas(hooks) {
 
   let pendingUploadTarget = null; // { nodeId, viewKey? }
   let activeMode = 'canvas'; // 'canvas' | 'viewport'
+  let canvasLeftTool = 'box'; // 'box' (Blender default left-drag marquee) | 'pan'
   let lastMouseClient = {x: 560, y: 340};
+  let ctxOpenClient = {x: 560, y: 340};
+
+  if (navToggleEl) {
+    navToggleEl.addEventListener('pointerdown', ev => ev.stopPropagation());
+    navToggleEl.addEventListener('click', ev => {
+      const btn = ev.target.closest('[data-nav-tool]');
+      if (!btn) return;
+      canvasLeftTool = btn.dataset.navTool === 'pan' ? 'pan' : 'box';
+      for (const b of navToggleEl.querySelectorAll('[data-nav-tool]')) {
+        b.classList.toggle('active', b === btn);
+      }
+      stageEl.classList.toggle('pan-tool', canvasLeftTool === 'pan');
+    });
+  }
 
   // Interactive gesture states
   let panDrag = null;
@@ -2138,21 +2215,68 @@ export function initNodeCanvas(hooks) {
     }
   });
 
-  // --- Right-Click Context Menu ---
-  function openCtxMenu(clientX, clientY, nodeId) {
+  // --- Right-Click Context Menu (Single Node, Box-Selected Group, or Empty Canvas) ---
+  function openCtxMenu(clientX, clientY, nodeId = null) {
     closeQuickMenu();
+    ctxOpenClient = {x: clientX, y: clientY};
     if (nodeId && !selectedNodeIds.has(nodeId)) {
       setSingleSelection(nodeId);
     }
     const g = currentGraph();
-    const selList = [...selectedNodeIds];
+    const selList = [...selectedNodeIds].filter(id => Boolean(getNode(g, id)));
+    const hasSel = selList.length > 0;
+    const selNodes = selList.map(id => getNode(g, id)).filter(Boolean);
     const hasLocked = selList.some(id => isNodeLocked(id));
-    const hasViewNode = selList.some(id => {
-      const n = getNode(g, id);
-      return n && (n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views');
-    });
+    const hasViewNode = selNodes.some(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views');
+    const aiTargetIds = selNodes
+      .filter(n => ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer'].includes(n.type))
+      .map(n => n.id);
+    const unconfirmedDesigns = selNodes.filter(n => n.type === 'part_design' && n.data?.image?.path && !n.data?.confirmed);
+
+    const headerEl = ctxMenuEl.querySelector('#ngCtxHeader');
+    if (headerEl) {
+      if (selNodes.length > 1) {
+        headerEl.textContent = tr(`已框选 ${selNodes.length} 个节点`, `${selNodes.length} Nodes Selected`);
+      } else if (selNodes.length === 1) {
+        const n = selNodes[0];
+        const title = n.params?.partName || n.params?.title || NODE_SPECS[n.type]?.defaultTitle || n.id;
+        headerEl.textContent = title;
+      } else {
+        headerEl.textContent = tr('节点画布操作', 'Node Graph Canvas');
+      }
+    }
+
+    const addBtn = ctxMenuEl.querySelector('#ngCtxAddNodeBtn');
+    const aiReqBtn = ctxMenuEl.querySelector('#ngCtxAiReqBtn');
+    const confirmBtn = ctxMenuEl.querySelector('#ngCtxConfirmDesignsBtn');
     const unlockBtn = ctxMenuEl.querySelector('#ngCtxUnlockBtn');
     const expBtn = ctxMenuEl.querySelector('#ngCtxExportViewsBtn');
+    const saveBranchBtn = ctxMenuEl.querySelector('#ngCtxSaveBranchBtn');
+    const saveTplBtn = ctxMenuEl.querySelector('#ngCtxSaveTemplateBtn');
+    const cloneBtn = ctxMenuEl.querySelector('#ngCtxCloneBtn');
+    const grabBtn = ctxMenuEl.querySelector('#ngCtxGrabBtn');
+    const focusBtn = ctxMenuEl.querySelector('#ngCtxFocusBtn');
+    const selectAllBtn = ctxMenuEl.querySelector('#ngCtxSelectAllBtn');
+    const unlinkBtn = ctxMenuEl.querySelector('#ngCtxUnlinkBtn');
+    const deleteBtn = ctxMenuEl.querySelector('#ngCtxDeleteBtn');
+    const aiSep = ctxMenuEl.querySelector('#ngCtxAiSep');
+    const dangerSep = ctxMenuEl.querySelector('#ngCtxDangerSep');
+
+    if (addBtn) {
+      addBtn.querySelector('span').textContent = tr('➕ 添加节点 / 分支…', '➕ Add Node / Branch...');
+    }
+    if (aiReqBtn) {
+      aiReqBtn.hidden = aiTargetIds.length === 0;
+      aiReqBtn.querySelector('span').textContent = aiTargetIds.length > 1
+        ? tr(`✨ 复制选中的 ${aiTargetIds.length} 个节点 AI 指令`, `✨ Copy AI Prompt (${aiTargetIds.length} Selected)`)
+        : tr('✨ 仅复制此节点 AI 指令', '✨ Copy Node AI Prompt');
+    }
+    if (confirmBtn) {
+      confirmBtn.hidden = unconfirmedDesigns.length === 0;
+      confirmBtn.querySelector('span').textContent = unconfirmedDesigns.length > 1
+        ? tr(`✓ 批量确认 ${unconfirmedDesigns.length} 个拆件定稿`, `✓ Confirm ${unconfirmedDesigns.length} Split Designs`)
+        : tr('✓ 确认此拆分件定稿', '✓ Confirm Split Design');
+    }
     if (unlockBtn) {
       unlockBtn.hidden = !hasLocked;
       unlockBtn.querySelector('span').textContent = selList.length > 1
@@ -2162,12 +2286,43 @@ export function initNodeCanvas(hooks) {
     if (expBtn) {
       expBtn.hidden = !hasViewNode;
       expBtn.querySelector('span').textContent = selList.length > 1
-        ? tr('📤 打包导出选中节点视图 (.zip)', '📤 Export Selected Node Views (.zip)')
+        ? tr('📤 打包导出选中节点视图 (.zip)', '📤 Export Selected Views (.zip)')
         : tr('📤 导出此节点视图 (.zip)', '📤 Export Node Views (.zip)');
     }
+    if (aiSep) {
+      aiSep.hidden = !(aiTargetIds.length > 0 || unconfirmedDesigns.length > 0 || hasLocked || hasViewNode);
+    }
+    if (saveBranchBtn) {
+      saveBranchBtn.hidden = !hasSel;
+      saveBranchBtn.querySelector('span').textContent = selList.length > 1
+        ? tr(`🌿 将框选的 ${selList.length} 个节点存为「分支预设」…`, `🌿 Save ${selList.length} Selected as Branch...`)
+        : tr('🌿 将此节点存为「分支预设」…', '🌿 Save Node as Branch Preset...');
+    }
+    if (saveTplBtn) {
+      saveTplBtn.hidden = false;
+      saveTplBtn.querySelector('span').textContent = selList.length >= 2
+        ? tr(`💾 将框选的 ${selList.length} 个节点存为「模板」…`, `💾 Save ${selList.length} Selected as Template...`)
+        : tr('💾 将当前画布存为「模板」…', '💾 Save Canvas as Template...');
+    }
+    if (cloneBtn) cloneBtn.hidden = !hasSel;
+    if (grabBtn) grabBtn.hidden = !hasSel;
+    if (unlinkBtn) unlinkBtn.hidden = !hasSel;
+    if (focusBtn) {
+      focusBtn.querySelector('span').textContent = hasSel
+        ? tr('🎯 聚焦选中节点', '🎯 Focus Selected')
+        : tr('🎯 适应全图视图', '🎯 Fit All Nodes');
+    }
+    if (selectAllBtn) {
+      selectAllBtn.hidden = hasSel && selList.length === g.nodes.length;
+    }
+    if (deleteBtn) deleteBtn.hidden = !hasSel;
+    if (dangerSep) dangerSep.hidden = !hasSel;
+
     ctxMenuEl.hidden = false;
-    const left = Math.max(10, Math.min(window.innerWidth - 230, clientX));
-    const top = Math.max(50, Math.min(window.innerHeight - 250, clientY));
+    const menuW = Math.max(248, ctxMenuEl.offsetWidth || 248);
+    const menuH = Math.min(window.innerHeight - 60, ctxMenuEl.offsetHeight || 320);
+    const left = Math.max(10, Math.min(window.innerWidth - menuW - 10, clientX));
+    const top = Math.max(42, Math.min(window.innerHeight - menuH - 10, clientY));
     ctxMenuEl.style.left = `${left}px`;
     ctxMenuEl.style.top = `${top}px`;
   }
@@ -2180,18 +2335,61 @@ export function initNodeCanvas(hooks) {
     const btn = ev.target.closest('[data-ctx]');
     if (!btn) return;
     const act = btn.dataset.ctx;
+    const pos = {...ctxOpenClient};
     closeCtxMenu();
-    if (act === 'unlock') void unlockSpecificNodes([...selectedNodeIds]);
-    else if (act === 'export-views') exportViewNodesZip([...selectedNodeIds]);
-    else if (act === 'save-branch') openSavePresetDialog('branch');
-    else if (act === 'clone') cloneSelectedNodes({startGrab: true});
-    else if (act === 'grab') beginGrabMove(lastMouseClient.x, lastMouseClient.y);
-    else if (act === 'unlink') unlinkSelectedNodes();
-    else if (act === 'delete') deleteNodesByIds([...selectedNodeIds]);
+    if (act === 'add-node') {
+      openQuickMenu(pos.x, pos.y);
+    } else if (act === 'ai-request') {
+      const g = currentGraph();
+      const ids = [...selectedNodeIds].filter(id => {
+        const n = getNode(g, id);
+        return n && ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer'].includes(n.type);
+      });
+      if (ids.length) void hooks.requestGraphViews(ids);
+    } else if (act === 'confirm-designs') {
+      const g = currentGraph();
+      let cnt = 0;
+      pushUndo();
+      for (const id of selectedNodeIds) {
+        const n = getNode(g, id);
+        if (n?.type === 'part_design' && n.data?.image?.path && !n.data?.confirmed) {
+          n.data.confirmed = true;
+          n.data.confirmedRevisionId = n.data.selectedRevisionId || '';
+          cnt++;
+        }
+      }
+      if (cnt > 0) {
+        hooks.changed();
+        render();
+        hooks.toast(tr(`✓ 已批量确认 ${cnt} 个拆分件定稿，下游多视图已解锁！`, `✓ Confirmed ${cnt} split part designs!`));
+      }
+    } else if (act === 'unlock') {
+      void unlockSpecificNodes([...selectedNodeIds]);
+    } else if (act === 'export-views') {
+      exportViewNodesZip([...selectedNodeIds]);
+    } else if (act === 'save-branch') {
+      openSavePresetDialog('branch');
+    } else if (act === 'save-template') {
+      openSavePresetDialog('template', {preferSelected: selectedNodeIds.size >= 2});
+    } else if (act === 'clone') {
+      cloneSelectedNodes({startGrab: true});
+    } else if (act === 'grab') {
+      beginGrabMove(pos.x, pos.y);
+    } else if (act === 'focus') {
+      fitCanvas(selectedNodeIds.size > 0);
+    } else if (act === 'select-all') {
+      const g = currentGraph();
+      for (const n of g.nodes) selectedNodeIds.add(n.id);
+      updateSelectionVisuals();
+    } else if (act === 'unlink') {
+      unlinkSelectedNodes();
+    } else if (act === 'delete') {
+      deleteNodesByIds([...selectedNodeIds]);
+    }
   };
 
   // --- Save Template / Save Branch / Preset Manager Dialogs ---
-  function openSavePresetDialog(mode = 'template') {
+  function openSavePresetDialog(mode = 'template', {preferSelected = false} = {}) {
     saveModalMode = mode;
     const g = currentGraph();
     const titleEl = savePresetDlg.querySelector('#ngSavePresetTitle');
@@ -2200,20 +2398,63 @@ export function initNodeCanvas(hooks) {
     const descInp = savePresetDlg.querySelector('#ngPresetDescInput');
     const autoPairWrap = savePresetDlg.querySelector('#ngAutoPairWrap');
     const autoPairChk = savePresetDlg.querySelector('#ngAutoPairCheck');
+    const tplSelWrap = savePresetDlg.querySelector('#ngTplSelectedOnlyWrap');
+    const tplSelChk = savePresetDlg.querySelector('#ngTplSelectedOnlyCheck');
+    const tplSelLbl = savePresetDlg.querySelector('#ngTplSelectedOnlyLabel');
 
     if (mode === 'template') {
-      titleEl.textContent = '💾 保存当前画布为「整图模板」';
-      const partNames = g.nodes.filter(n => n.type === 'part_design' || n.type === 'part_views').map(n => n.params?.partName || '未命名');
-      summaryEl.textContent = `将保存全部 ${g.nodes.length} 个节点的坐标布局、连线关系与 Tripo 精度参数（含部件：${partNames.join(' / ') || '无'}）。`;
-      nameInp.value = `${hooks.get().project.name || '自定义'} 拆分模板`;
-      descInp.value = partNames.length ? `包含：${partNames.join(' + ')}` : '';
+      const selNodes = g.nodes.filter(n => selectedNodeIds.has(n.id));
+      const canUseSel = selNodes.length >= 2 && selNodes.length < g.nodes.length;
+      if (tplSelWrap && tplSelChk) {
+        tplSelWrap.style.display = canUseSel ? 'flex' : 'none';
+        tplSelChk.checked = Boolean(canUseSel && preferSelected);
+        if (tplSelLbl) {
+          tplSelLbl.textContent = tr(
+            `仅将当前框选的 ${selNodes.length} 个节点与内部连线存为模板（取消勾选则保存整张画布）`,
+            `Save only the ${selNodes.length} box-selected nodes & internal edges as template (uncheck for entire canvas)`
+          );
+        }
+      }
       autoPairWrap.style.display = 'none';
+
+      const refreshTplSummary = () => {
+        const useSel = Boolean(canUseSel && tplSelChk?.checked);
+        const pool = useSel ? selNodes : g.nodes;
+        const partNames = pool.filter(n => n.type === 'part_design' || n.type === 'part_views').map(n => n.params?.partName || '未命名');
+        titleEl.textContent = useSel
+          ? tr(`💾 将框选的 ${pool.length} 个节点存为「自定义模板」`, `💾 Save ${pool.length} Selected Nodes as Template`)
+          : tr('💾 保存当前画布为「整图模板」', '💾 Save Current Canvas as Template');
+        summaryEl.textContent = useSel
+          ? tr(
+              `将保存所框选的 ${pool.length} 个节点坐标、内部连线与参数（含部件：${partNames.join(' / ') || '无'}）。`,
+              `Saves ${pool.length} selected nodes, internal wires, and parameters (parts: ${partNames.join(' / ') || 'none'}).`
+            )
+          : tr(
+              `将保存全部 ${pool.length} 个节点的坐标布局、连线关系与建模参数（含部件：${partNames.join(' / ') || '无'}）。`,
+              `Saves all ${pool.length} nodes, wires, and modeling parameters (parts: ${partNames.join(' / ') || 'none'}).`
+            );
+        if (!nameInp.dataset.touched) {
+          nameInp.value = useSel
+            ? `${hooks.get().project.name || '自定义'} 选区模板`
+            : `${hooks.get().project.name || '自定义'} 拆分模板`;
+        }
+        if (!descInp.dataset.touched) {
+          descInp.value = partNames.length ? `包含：${partNames.join(' + ')}` : '';
+        }
+      };
+      nameInp.dataset.touched = '';
+      descInp.dataset.touched = '';
+      nameInp.oninput = () => { nameInp.dataset.touched = '1'; };
+      descInp.oninput = () => { descInp.dataset.touched = '1'; };
+      if (tplSelChk) tplSelChk.onchange = refreshTplSummary;
+      refreshTplSummary();
     } else {
+      if (tplSelWrap) tplSelWrap.style.display = 'none';
       if (!selectedNodeIds.size) {
-        hooks.toast('请先在画布点击或框选要保存的分支节点（如拆件细化、拆图节点或 Tripo 节点）');
+        hooks.toast(tr('请先在画布左键框选或点击要保存的节点，再存为分支预设', 'Box-select or click nodes on canvas first before saving a branch preset'));
         return;
       }
-      titleEl.textContent = '🌿 保存选中节点为「自定义分支预设」';
+      titleEl.textContent = tr('🌿 保存选中节点为「自定义分支预设」', '🌿 Save Selected Nodes as Branch Preset');
       autoPairWrap.style.display = selectedNodeIds.size === 1 ? 'flex' : 'none';
       autoPairChk.checked = true;
 
@@ -2252,18 +2493,32 @@ export function initNodeCanvas(hooks) {
 
     try {
       if (saveModalMode === 'template') {
-        const tpl = serializeGraphAsTemplate(g, {name, description});
+        const useSelectedOnly = Boolean(
+          savePresetDlg.querySelector('#ngTplSelectedOnlyCheck')?.checked && selectedNodeIds.size >= 2
+        );
+        const sourceGraph = useSelectedOnly
+          ? {
+              ...g,
+              nodes: g.nodes.filter(n => selectedNodeIds.has(n.id)),
+              edges: g.edges.filter(e => selectedNodeIds.has(e.fromNode) && selectedNodeIds.has(e.toNode)),
+            }
+          : g;
+        const tpl = serializeGraphAsTemplate(sourceGraph, {name, description});
         userPresets.templates.unshift(tpl);
-        g.preset = `custom:${tpl.id}`;
+        if (!useSelectedOnly) g.preset = `custom:${tpl.id}`;
         await persistUserPresets();
-        $('#ngTemplateSelect').value = `custom:${tpl.id}`;
+        if (!useSelectedOnly) $('#ngTemplateSelect').value = `custom:${tpl.id}`;
         hooks.changed();
-        hooks.toast(`✓ 已保存整图模板「${tpl.name}」`);
+        hooks.toast(
+          useSelectedOnly
+            ? tr(`✓ 已将框选的 ${sourceGraph.nodes.length} 个节点存为模板「${tpl.name}」`, `✓ Saved ${sourceGraph.nodes.length} selected nodes as template "${tpl.name}"`)
+            : tr(`✓ 已保存整图模板「${tpl.name}」`, `✓ Saved template "${tpl.name}"`)
+        );
       } else {
         const br = extractBranchPreset(g, [...selectedNodeIds], {name, description, autoPair});
         userPresets.branches.unshift(br);
         await persistUserPresets();
-        hooks.toast(`✓ 已保存分支预设「${br.name}」（按 Space 键即可快速选用）`);
+        hooks.toast(tr(`✓ 已保存分支预设「${br.name}」（按 Shift+A / Space 即可快速选用）`, `✓ Saved branch preset "${br.name}" (press Shift+A / Space to insert)`));
       }
       savePresetDlg.close();
     } catch (err) {
@@ -5744,13 +5999,47 @@ export function initNodeCanvas(hooks) {
     for (const d of nodesLayer.querySelectorAll('.ng-port-dot')) d.classList.remove('compat');
   }
 
-  // --- Stage Pointer Events (Pan, Box Select, Knife Cut, Context Menu, Double-Click Quick Add) ---
+  // --- Stage Pointer Events (Left-Drag Box Select, Middle/Right-Drag Pan, Knife Cut, Context Menu, Double-Click Quick Add) ---
+  function isEmptyCanvasTarget(target) {
+    if (!target || typeof target.closest !== 'function') return false;
+    return !target.closest(
+      '.ng-node, .ng-edge-hit, .ng-quick-menu, .ng-ctx-menu, .ng-toolbar, .ng-exec-banner, .ng-nav-toggle, button, input, select, textarea, label'
+    );
+  }
+
+  function applyLiveBoxSelection(drag) {
+    const minX = Math.min(drag.startClientX, drag.curClientX);
+    const maxX = Math.max(drag.startClientX, drag.curClientX);
+    const minY = Math.min(drag.startClientY, drag.curClientY);
+    const maxY = Math.max(drag.startClientY, drag.curClientY);
+    const hitIds = new Set();
+    for (const card of nodesLayer.querySelectorAll('.ng-node')) {
+      const r = card.getBoundingClientRect();
+      const intersects = !(r.right < minX || r.left > maxX || r.bottom < minY || r.top > maxY);
+      if (intersects && card.dataset.nodeId) hitIds.add(card.dataset.nodeId);
+    }
+    selectedNodeIds.clear();
+    if (drag.additive) {
+      for (const id of drag.baseSelection) selectedNodeIds.add(id);
+      for (const id of hitIds) selectedNodeIds.add(id);
+    } else if (drag.subtractive) {
+      for (const id of drag.baseSelection) {
+        if (!hitIds.has(id)) selectedNodeIds.add(id);
+      }
+    } else {
+      for (const id of hitIds) selectedNodeIds.add(id);
+    }
+    for (const el of nodesLayer.querySelectorAll('.ng-node')) {
+      el.classList.toggle('selected', selectedNodeIds.has(el.dataset.nodeId));
+    }
+  }
+
   stageEl.addEventListener('contextmenu', ev => {
     ev.preventDefault();
   });
 
   stageEl.addEventListener('dblclick', ev => {
-    if (ev.target === stageEl || ev.target === worldEl || ev.target === svgEl) {
+    if (isEmptyCanvasTarget(ev.target)) {
       openQuickMenu(ev.clientX, ev.clientY);
     }
   });
@@ -5771,7 +6060,7 @@ export function initNodeCanvas(hooks) {
     if (!ev.target.closest('#ngQuickMenu')) closeQuickMenu();
     if (!ev.target.closest('#ngCtxMenu')) closeCtxMenu();
 
-    // Right button: track for either Knife Cut (Ctrl+Right), Pan, or Context Menu on release
+    // Right button: track for Knife Cut (Ctrl+Right), Pan (>5px drag), or Context Menu on release
     if (ev.button === 2) {
       if (ev.ctrlKey) {
         const w = screenToWorld(ev.clientX, ev.clientY);
@@ -5782,7 +6071,7 @@ export function initNodeCanvas(hooks) {
       const card = ev.target.closest('.ng-node');
       rightClickTrack = {startX: ev.clientX, startY: ev.clientY, nodeId: card?.dataset?.nodeId || null, panned: false};
       const vp = currentGraph().viewport;
-      panDrag = {startX: ev.clientX, startY: ev.clientY, origX: vp.panX, origY: vp.panY, isRightBtn: true};
+      panDrag = {startX: ev.clientX, startY: ev.clientY, origX: vp.panX, origY: vp.panY, isRightBtn: true, moved: false};
       return;
     }
 
@@ -5790,7 +6079,7 @@ export function initNodeCanvas(hooks) {
     if (ev.button === 1) {
       ev.preventDefault();
       const vp = currentGraph().viewport;
-      panDrag = {startX: ev.clientX, startY: ev.clientY, origX: vp.panX, origY: vp.panY};
+      panDrag = {startX: ev.clientX, startY: ev.clientY, origX: vp.panX, origY: vp.panY, moved: false};
       stageEl.classList.add('panning');
       return;
     }
@@ -5806,37 +6095,41 @@ export function initNodeCanvas(hooks) {
       return;
     }
 
-    const isEmptyCanvas = (ev.target === stageEl || ev.target === worldEl || ev.target === svgEl);
-    if (!isEmptyCanvas) return;
+    if (!isEmptyCanvasTarget(ev.target)) return;
 
     if (document.activeElement && document.activeElement !== document.body) {
       document.activeElement.blur?.();
     }
 
-    // Box Marquee Selection: Shift + Left Drag OR armed via 'B' key
-    if (ev.shiftKey || boxSelectArmed) {
-      boxSelectArmed = false;
-      stageEl.classList.remove('box-mode');
-      footerHintEl.textContent = DEFAULT_FOOTER;
+    // Blender-standard Box Marquee Selection by default on Left-Drag empty canvas (or Shift/Ctrl/B-key)
+    const shouldBoxSelect = canvasLeftTool === 'box' || ev.shiftKey || ev.ctrlKey || ev.metaKey || boxSelectArmed;
+    if (shouldBoxSelect) {
+      if (boxSelectArmed) {
+        boxSelectArmed = false;
+        stageEl.classList.remove('box-mode');
+        footerHintEl.textContent = DEFAULT_FOOTER;
+      }
       boxSelectDrag = {
         startClientX: ev.clientX,
         startClientY: ev.clientY,
         curClientX: ev.clientX,
         curClientY: ev.clientY,
         additive: ev.shiftKey,
+        subtractive: Boolean((ev.ctrlKey || ev.metaKey) && !ev.shiftKey),
+        baseSelection: new Set(selectedNodeIds),
+        moved: false,
       };
-      updateBoxSelectVisual();
       return;
     }
 
-    // Plain Left Click / Drag on empty canvas: Pan (and clear selection if clicked without dragging)
+    // Pan tool mode: Left-Drag on empty canvas pans (and plain click clears selection)
     const vp = currentGraph().viewport;
     panDrag = {startX: ev.clientX, startY: ev.clientY, origX: vp.panX, origY: vp.panY, clearSelOnClick: true, moved: false};
     stageEl.classList.add('panning');
   });
 
   function updateBoxSelectVisual() {
-    if (!boxSelectDrag) {
+    if (!boxSelectDrag || !boxSelectDrag.moved) {
       boxSelectEl.hidden = true;
       return;
     }
@@ -5898,7 +6191,13 @@ export function initNodeCanvas(hooks) {
     if (boxSelectDrag) {
       boxSelectDrag.curClientX = ev.clientX;
       boxSelectDrag.curClientY = ev.clientY;
-      updateBoxSelectVisual();
+      if (!boxSelectDrag.moved && Math.hypot(boxSelectDrag.curClientX - boxSelectDrag.startClientX, boxSelectDrag.curClientY - boxSelectDrag.startClientY) > 3) {
+        boxSelectDrag.moved = true;
+      }
+      if (boxSelectDrag.moved) {
+        updateBoxSelectVisual();
+        applyLiveBoxSelection(boxSelectDrag);
+      }
       return;
     }
 
@@ -5964,17 +6263,11 @@ export function initNodeCanvas(hooks) {
     }
 
     if (boxSelectDrag) {
-      const minX = Math.min(boxSelectDrag.startClientX, boxSelectDrag.curClientX);
-      const maxX = Math.max(boxSelectDrag.startClientX, boxSelectDrag.curClientX);
-      const minY = Math.min(boxSelectDrag.startClientY, boxSelectDrag.curClientY);
-      const maxY = Math.max(boxSelectDrag.startClientY, boxSelectDrag.curClientY);
-      if (!boxSelectDrag.additive) selectedNodeIds.clear();
-      if (maxX - minX > 4 || maxY - minY > 4) {
-        for (const card of nodesLayer.querySelectorAll('.ng-node')) {
-          const r = card.getBoundingClientRect();
-          const intersects = !(r.right < minX || r.left > maxX || r.bottom < minY || r.top > maxY);
-          if (intersects) selectedNodeIds.add(card.dataset.nodeId);
-        }
+      const drag = boxSelectDrag;
+      if (drag.moved) {
+        applyLiveBoxSelection(drag);
+      } else if (!drag.additive && !drag.subtractive) {
+        selectedNodeIds.clear();
       }
       boxSelectDrag = null;
       updateBoxSelectVisual();
@@ -5996,8 +6289,8 @@ export function initNodeCanvas(hooks) {
       const rc = rightClickTrack;
       rightClickTrack = null;
       if (!rc.panned) {
-        if (rc.nodeId) openCtxMenu(ev.clientX, ev.clientY, rc.nodeId);
-        else openQuickMenu(ev.clientX, ev.clientY);
+        // Right-click on node, box-selected group, OR empty canvas opens the unified context menu!
+        openCtxMenu(ev.clientX, ev.clientY, rc.nodeId);
       }
       return;
     }
@@ -6555,7 +6848,7 @@ export function initNodeCanvas(hooks) {
     refreshGlobalRatioSelect();
     syncToolbarButtons();
   });
-  $('#ngSaveTemplate').onclick = () => openSavePresetDialog('template');
+  $('#ngSaveTemplate').onclick = () => openSavePresetDialog('template', {preferSelected: selectedNodeIds.size >= 2});
   $('#ngSaveBranch').onclick = () => openSavePresetDialog('branch');
   $('#ngManagePresets').onclick = () => {
     renderManagePresetsModal();
@@ -6663,7 +6956,12 @@ export function initNodeCanvas(hooks) {
 
   modeBar.onclick = ev => {
     const b = ev.target.closest('.workspace-mode-btn');
-    if (b) setWorkspaceMode(b.dataset.wsMode);
+    if (!b) return;
+    if (b.dataset.wsMode === 'tripo') {
+      window.morphogemDesktop?.switchTab?.('tripo');
+      return;
+    }
+    setWorkspaceMode(b.dataset.wsMode);
   };
 
   const modUI = initModAndSystemUI({
