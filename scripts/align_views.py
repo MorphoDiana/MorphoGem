@@ -12,6 +12,9 @@ Usage:
   python scripts/align_views.py \
     --front raw_front.png --left raw_left.png --right raw_right.png --back raw_back.png \
     --out-dir images/ --size 1024 --prefix part_views_01
+
+  python scripts/align_views.py \
+    --single raw_part_design.png --out-dir images/ --size 1024 --prefix part_design_01
 """
 import argparse
 import json
@@ -194,25 +197,31 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
 
 def main():
     parser = argparse.ArgumentParser(description='MorphoGem Orthographic Multi-View Aligner')
-    parser.add_argument('--front', required=True, help='Front view PNG/JPG')
+    parser.add_argument('--single', default='', help='Single part-design PNG/JPG (outputs <prefix>-design.png)')
+    parser.add_argument('--front', default='', help='Front view PNG/JPG (required unless --single is provided)')
     parser.add_argument('--left', default='', help='Character-left view PNG/JPG')
     parser.add_argument('--right', default='', help='Character-right / side view PNG/JPG')
-    parser.add_argument('--back', required=True, help='Back view PNG/JPG')
+    parser.add_argument('--back', default='', help='Back view PNG/JPG (required unless --single is provided)')
     parser.add_argument('--side', default='', help='Optional 3-view side alias')
     parser.add_argument('--out-dir', required=True, help='Destination folder for aligned RGBA PNGs')
     parser.add_argument('--size', type=int, default=1024, help='Output square resolution (1024 or 2048)')
-    parser.add_argument('--prefix', default='part', help='Output filename prefix (<prefix>-front.png)')
+    parser.add_argument('--prefix', default='part', help='Output filename prefix (<prefix>-front.png or <prefix>-design.png)')
     parser.add_argument('--margin', type=float, default=0.06, help='Canvas margin fraction (default 0.06)')
     parser.add_argument('--keep-pockets', action='store_true', help='Disable automatic interior white-pocket punching')
     args = parser.parse_args()
 
-    view_map = {'front': args.front, 'back': args.back}
-    if args.left:
-        view_map['left'] = args.left
-    if args.right:
-        view_map['right'] = args.right
-    if args.side and 'side' not in view_map:
-        view_map['side'] = args.side
+    if args.single:
+        view_map = {'design': args.single}
+    else:
+        if not args.front or not args.back:
+            parser.error('the following arguments are required unless --single is provided: --front, --back')
+        view_map = {'front': args.front, 'back': args.back}
+        if args.left:
+            view_map['left'] = args.left
+        if args.right:
+            view_map['right'] = args.right
+        if args.side and 'side' not in view_map:
+            view_map['side'] = args.side
 
     summary = align_orthographic_views(
         view_paths=view_map,

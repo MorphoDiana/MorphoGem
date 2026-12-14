@@ -1,4 +1,7 @@
 """Regression tests for scripts.align_views (run: python -m unittest discover -s scripts -p 'test_*.py')."""
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -59,6 +62,53 @@ class AlignViewsTests(unittest.TestCase):
                         align_orthographic_views(
                             {'front': src}, root / 'out', size=size, margin=margin
                         )
+
+    def test_single_mode_white_background_cutout_and_centering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'raw_part.png'
+            rgb = Image.new('RGB', (120, 80), (255, 255, 255))
+            rgb.paste((40, 120, 190), (20, 15, 100, 65))
+            rgb.save(src)
+
+            out_dir = root / 'out'
+            script = Path(__file__).resolve().parent / 'align_views.py'
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    '--single', str(src),
+                    '--out-dir', str(out_dir),
+                    '--size', '128',
+                    '--prefix', 'part_design_01',
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload['ok'])
+            self.assertIn('design', payload['aligned'])
+            out_file = Path(payload['aligned']['design']['path'])
+            self.assertEqual(out_file.name, 'part_design_01-design.png')
+            self.assertTrue(out_file.exists())
+
+            with Image.open(out_file) as img:
+                self.assertEqual(img.mode, 'RGBA')
+                self.assertEqual(img.size, (128, 128))
+                # Pure white corners must be transparent after cutout
+                for corner in ((0, 0), (127, 0), (0, 127), (127, 127)):
+                    self.assertEqual(img.getpixel(corner)[3], 0)
+                # Center must be opaque blue subject
+                r, g, b, a = img.getpixel((64, 64))
+                self.assertEqual(a, 255)
+                self.assertGreater(b, r)
+                x0, y0, x1, y1 = payload['aligned']['design']['bbox']
+                # Subject centered cleanly inside square canvas
+                self.assertAlmostEqual((x0 + x1) / 2, 64, delta=2)
+                self.assertAlmostEqual((y0 + y1) / 2, 64, delta=2)
+                # Aspect ratio preserved (original 80x50 -> wider than tall)
+                self.assertGreater(x1 - x0, y1 - y0)
 
 
 if __name__ == '__main__':

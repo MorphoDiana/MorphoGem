@@ -67,6 +67,18 @@ export const NODE_SPECS = Object.freeze({
     inputs: [],
     outputs: [{id: 'ratio', label: '头身比例', kind: 'ratio'}],
   },
+  part_design: {
+    type: 'part_design',
+    category: 'design',
+    badge: '拆分细化',
+    defaultTitle: '拆分件与设计细化',
+    inputs: [
+      {id: 'source', label: '主设计图', kind: 'image'},
+      {id: 'mask', label: 'Mask 遮罩（可选）', kind: 'mask'},
+      {id: 'style', label: '画风参考（可选）', kind: 'style'},
+    ],
+    outputs: [{id: 'image', label: '细化部件设计图', kind: 'image'}],
+  },
   part_views: {
     type: 'part_views',
     category: 'views',
@@ -199,6 +211,25 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       ),
     };
     base.data = {image: null}; // { path, filename, mime, sha256, width, height }
+  } else if (type === 'part_design') {
+    base.params = {
+      partName: overrides.partName || '新拆分部件',
+      surfaceType: ['general', 'hard_surface', 'organic'].includes(overrides.surfaceType) ? overrides.surfaceType : 'general',
+      splitHint: overrides.splitHint || '',
+      refinePrompt: overrides.refinePrompt || '',
+      refineMode: ['keep_silhouette', 'enhance_detail', 'redesign_structure'].includes(overrides.refineMode) ? overrides.refineMode : 'enhance_detail',
+      resolution: overrides.resolution === 2048 ? 2048 : 1024,
+      maskMode: overrides.maskMode || 'auto', // 'auto' | 'white' | 'alpha' | 'color'
+      maskColor: overrides.maskColor || '#ff2d55',
+      maskNote: overrides.maskNote || '',
+    };
+    base.data = {
+      maskImage: null,
+      image: null, // active revision { path, filename, mime, sha256, width, height }
+      revisions: [], // [{ id, label, note, createdAt, path, filename, mime, sha256, width, height }]
+      selectedRevisionId: '',
+      completedStamp: '',
+    };
   } else if (type === 'part_views') {
     base.params = {
       partName: overrides.partName || '新部件',
@@ -292,10 +323,86 @@ export function createTemplateGraph(preset = 'standard_split') {
   if (maskNode) nodes.push(maskNode);
   nodes.push(style);
 
-  const assembly = createNode('assembly_export', 1170, 260, {
+  const assembly = createNode('assembly_export', preset === 'split_refine_pipeline' ? 1530 : 1170, 260, {
     materialMode: preset === 'standard_split' ? 'mtoon' : 'pbr',
     targetHeight: preset === 'single_prop' ? 1.0 : 1.65,
   });
+
+  if (preset === 'split_refine_pipeline') {
+    const stagedDefs = [
+      {
+        partName: '硬表面部件 A（武器/护甲）',
+        surfaceType: 'hard_surface',
+        splitHint: '从主立绘中独立拆出该硬表面部件，补全被手部或衣料遮挡的完整轮廓、倒角与分件接缝',
+        promptHint: '严格锁定上游细化部件设计图的全部结构与表面细节，生成正交无透视四视图',
+        pose: 'natural',
+        quality: 'smart',
+        polyFaces: 20000,
+        tex: 4096,
+        removeLighting: false,
+      },
+      {
+        partName: '主体/服饰部件 B',
+        surfaceType: 'general',
+        splitHint: '剥离外层已拆出的武器/装备遮挡，补全内层完整服饰结构与对称细节',
+        promptHint: '严格锁定上游细化部件设计图，保持正交无透视四视图与清晰结构边界',
+        pose: 't',
+        quality: 'high',
+        polyFaces: 2000000,
+        tex: 4096,
+        removeLighting: true,
+      },
+    ];
+    const rowGap = 330;
+    stagedDefs.forEach((def, i) => {
+      const y = 60 + i * rowGap;
+      const pd = createNode('part_design', 390, y, {
+        partName: def.partName,
+        surfaceType: def.surfaceType,
+        splitHint: def.splitHint,
+        resolution: 1024,
+      });
+      const pv = createNode('part_views', 770, y, {
+        partName: def.partName,
+        promptHint: def.promptHint,
+        pose: def.pose,
+        resolution: 1024,
+      });
+      const tm = createNode('tripo_mesh', 1150, y, {
+        title: `Tripo · ${def.partName}`,
+        quality: def.quality,
+        polyFaces: def.polyFaces,
+        textureSize: def.tex || 4096,
+        removeLighting: Boolean(def.removeLighting),
+      });
+      nodes.push(pd, pv, tm);
+      connect(src.id, 'image', pd.id, 'source');
+      connect(style.id, 'style', pd.id, 'style');
+      connect(pd.id, 'image', pv.id, 'source');
+      connect(style.id, 'style', pv.id, 'style');
+      connect(pv.id, 'views', tm.id, 'views');
+      connect(tm.id, 'mesh', assembly.id, 'meshes');
+    });
+    const balY = 60 + stagedDefs.length * rowGap;
+    const bal = createNode('balance_views', 770, balY, {pose: 't'});
+    nodes.push(bal);
+    connect(src.id, 'image', bal.id, 'source');
+    connect(style.id, 'style', bal.id, 'style');
+    connect(bal.id, 'guide', assembly.id, 'guide');
+    assembly.y = Math.round((60 + (stagedDefs.length - 1) * rowGap) / 2);
+    nodes.push(assembly);
+    return {
+      version: 1,
+      preset,
+      headBodyRatio: 'keep',
+      customHeadBodyRatio: 6.8,
+      proportionSpec: createProportionSpecFromArchetype('keep'),
+      activeWorkspace: 'canvas',
+      viewport: {panX: 24, panY: 20, zoom: 0.78},
+      nodes,
+      edges,
+    };
+  }
 
   const partDefs = preset === 'single_prop'
     ? [
@@ -570,6 +677,22 @@ export const BUILTIN_BRANCH_PRESETS = Object.freeze([
     ],
     autoWire: {connectSource: true, connectStyle: true, connectRatio: true, connectAssembly: true},
   },
+  {
+    id: 'builtin_split_refine_hard_surface',
+    builtin: true,
+    name: '先拆件细化 → 四视图 → 硬表面建模（两阶段工作流）',
+    description: '先单独拆出硬表面部件并迭代细化倒角/分缝/机械结构，满意后再生成正交四视图（兼容未来 BlenderMCP 建模）',
+    nodes: [
+      {relId: 'n0', type: 'part_design', dx: 0, dy: 0, params: {partName: '硬表面部件', surfaceType: 'hard_surface', splitHint: '从主设计图中单独拆出该硬表面部件，补全被遮挡区域，明确倒角、分件接缝与对称机械结构', refinePrompt: '', refineMode: 'enhance_detail', resolution: 1024}},
+      {relId: 'n1', type: 'part_views', dx: 380, dy: 0, params: {partName: '硬表面部件', promptHint: '严格锁定上游细化部件设计图的全部倒角、分缝与表面细节，生成正交无透视四视图', pose: 'natural', resolution: 1024}},
+      {relId: 'n2', type: 'tripo_mesh', dx: 760, dy: 0, params: {title: 'Tripo · 硬表面部件', quality: 'smart', aiModel: 'P2.0', smartTopology: 'quad', smartUv: true, autoRetexture: true, polyFaces: 20000, textureSize: 4096, pbr: true, removeLighting: false, candidateCount: 1}},
+    ],
+    edges: [
+      {from: 'n0', fromPort: 'image', to: 'n1', toPort: 'source'},
+      {from: 'n1', fromPort: 'views', to: 'n2', toPort: 'views'},
+    ],
+    autoWire: {connectSource: true, connectStyle: true, connectRatio: false, connectAssembly: true},
+  },
 ]);
 
 /**
@@ -659,11 +782,26 @@ export function extractBranchPreset(graph, selectedIds = [], {id = '', name = ''
   const chosenSet = new Set(selectedIds.filter(nid => getNode(graph, nid)));
   if (!chosenSet.size) throw Error('请先在画布中点击或框选至少一个要保存的分支节点');
 
-  // If user selected just a single part_views or tripo_mesh and autoPair is enabled, include its paired neighbor!
+  // If user selected just a single part_design, part_views or tripo_mesh and autoPair is enabled, include its paired neighbors!
   if (autoPair && chosenSet.size === 1) {
     const onlyId = [...chosenSet][0];
     const onlyNode = getNode(graph, onlyId);
-    if (onlyNode?.type === 'part_views') {
+    if (onlyNode?.type === 'part_design') {
+      for (const e of outgoingEdges(graph, onlyId, 'image')) {
+        const dn = getNode(graph, e.toNode);
+        if (dn?.type === 'part_views') {
+          chosenSet.add(dn.id);
+          for (const ve of outgoingEdges(graph, dn.id, 'views')) {
+            const mn = getNode(graph, ve.toNode);
+            if (mn?.type === 'tripo_mesh') chosenSet.add(mn.id);
+          }
+        }
+      }
+    } else if (onlyNode?.type === 'part_views') {
+      for (const se of incomingEdges(graph, onlyId, 'source')) {
+        const un = getNode(graph, se.fromNode);
+        if (un?.type === 'part_design') chosenSet.add(un.id);
+      }
       for (const e of outgoingEdges(graph, onlyId, 'views')) {
         const dn = getNode(graph, e.toNode);
         if (dn?.type === 'tripo_mesh') chosenSet.add(dn.id);
@@ -671,7 +809,13 @@ export function extractBranchPreset(graph, selectedIds = [], {id = '', name = ''
     } else if (onlyNode?.type === 'tripo_mesh') {
       for (const e of incomingEdges(graph, onlyId, 'views')) {
         const un = getNode(graph, e.fromNode);
-        if (un?.type === 'part_views') chosenSet.add(un.id);
+        if (un?.type === 'part_views') {
+          chosenSet.add(un.id);
+          for (const se of incomingEdges(graph, un.id, 'source')) {
+            const pd = getNode(graph, se.fromNode);
+            if (pd?.type === 'part_design') chosenSet.add(pd.id);
+          }
+        }
       }
     }
   }
@@ -731,7 +875,7 @@ export function extractBranchPreset(graph, selectedIds = [], {id = '', name = ''
       toPort: e.toPort,
     }));
 
-  const firstPart = pickedNodes.find(n => n.type === 'part_views');
+  const firstPart = pickedNodes.find(n => n.type === 'part_design' || n.type === 'part_views');
   const fallbackName = firstPart?.params?.partName
     ? `${firstPart.params.partName} 分支`
     : `${NODE_SPECS[pickedNodes[0].type]?.defaultTitle || '自定义'} 分支`;
@@ -744,7 +888,7 @@ export function extractBranchPreset(graph, selectedIds = [], {id = '', name = ''
     nodes: branchNodes,
     edges: branchEdges,
     autoWire: {
-      connectSource: connectSource || branchNodes.some(n => n.type === 'part_views' || n.type === 'balance_views'),
+      connectSource: connectSource || branchNodes.some(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views'),
       connectStyle,
       connectRatio,
       connectAssembly: connectAssembly || branchNodes.some(n => isMeshNodeType(n.type) || n.type === 'balance_views'),
@@ -760,7 +904,7 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
   if (!branchDef || !Array.isArray(branchDef.nodes) || !branchDef.nodes.length) {
     throw Error('无效的分支预设数据');
   }
-  const existingMid = graph.nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views' || isMeshNodeType(n.type));
+  const existingMid = graph.nodes.filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views' || isMeshNodeType(n.type));
   const maxY = existingMid.reduce((m, n) => Math.max(m, n.y), -180);
   const baseX = Number.isFinite(x) ? Math.round(x) : 410;
   const baseY = Number.isFinite(y) ? Math.round(y) : Math.max(60, maxY + 270);
@@ -792,14 +936,14 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
     const asm = graph.nodes.find(n => n.type === 'assembly_export');
 
     for (const node of createdNodes) {
-      if (node.type === 'part_views' || node.type === 'balance_views') {
+      if (node.type === 'part_design' || node.type === 'part_views' || node.type === 'balance_views') {
         if (branchDef.autoWire.connectSource && src && !incomingEdges(graph, node.id, 'source').length) {
           try { connectPorts(graph, src.id, 'image', node.id, 'source'); } catch {}
         }
         if (branchDef.autoWire.connectStyle && style && !incomingEdges(graph, node.id, 'style').length) {
           try { connectPorts(graph, style.id, 'style', node.id, 'style'); } catch {}
         }
-        if (branchDef.autoWire.connectRatio && ratio && !incomingEdges(graph, node.id, 'ratio').length) {
+        if (node.type !== 'part_design' && branchDef.autoWire.connectRatio && ratio && !incomingEdges(graph, node.id, 'ratio').length) {
           try { connectPorts(graph, ratio.id, 'ratio', node.id, 'ratio'); } catch {}
         }
       }
@@ -834,7 +978,7 @@ export function cloneNodesInGraph(graph, nodeIds = [], offsetX = 40, offsetY = 6
     const orig = getNode(graph, oldId);
     const copy = createNode(orig.type, orig.x + offsetX, orig.y + offsetY, orig.params || {});
     copy.params = {...copy.params, ...structuredClone(orig.params || {})};
-    if (copy.type === 'part_views' && copy.params.partName) {
+    if ((copy.type === 'part_design' || copy.type === 'part_views') && copy.params.partName) {
       copy.params.partName = `${copy.params.partName}_副本`;
     }
     if (orig.type === 'source_image' || orig.type === 'style_ref' || orig.type === 'ratio_ref') {
@@ -874,14 +1018,38 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
   if (node.type === 'source_image' || node.type === 'mask_ref' || node.type === 'style_ref' || node.type === 'ratio_ref') {
     return JSON.stringify([node.type, node.data?.image?.sha256 || null, node.params?.note || '']);
   }
+  if (node.type === 'part_design') {
+    const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
+    const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
+    const maskEdge = incomingEdges(graph, nodeId, 'mask')[0];
+    const styleEdge = incomingEdges(graph, nodeId, 'style')[0];
+    return JSON.stringify([
+      'part_design',
+      node.params?.partName || '',
+      node.params?.surfaceType || 'general',
+      node.params?.splitHint || '',
+      node.params?.refinePrompt || '',
+      node.params?.refineMode || 'enhance_detail',
+      node.params?.resolution || 1024,
+      node.params?.maskMode || 'auto',
+      node.params?.maskColor || '',
+      node.params?.maskNote || '',
+      node.data?.maskImage?.sha256 || null,
+      srcNode?.data?.image?.sha256 || null,
+      srcEdge ? nodeInputStamp(graph, srcEdge.fromNode, new Set(visited)) : null,
+      maskEdge ? nodeInputStamp(graph, maskEdge.fromNode, new Set(visited)) : null,
+      styleEdge ? nodeInputStamp(graph, styleEdge.fromNode, new Set(visited)) : null,
+    ]);
+  }
   if (node.type === 'part_views' || node.type === 'balance_views') {
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
+    const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
     const maskEdge = incomingEdges(graph, nodeId, 'mask')[0];
     const styleEdge = incomingEdges(graph, nodeId, 'style')[0];
     const effPropStamp = node.params?.headBodyRatio && node.params.headBodyRatio !== 'keep'
       ? [node.params.headBodyRatio, node.params.customHeadBodyRatio || 6.8]
       : proportionSpecStamp(ensureGraphProportionSpec(graph));
-    return JSON.stringify([
+    const baseStamp = [
       node.type,
       node.params?.partName || '',
       node.params?.promptHint || '',
@@ -896,7 +1064,11 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
       srcEdge ? nodeInputStamp(graph, srcEdge.fromNode, new Set(visited)) : null,
       maskEdge ? nodeInputStamp(graph, maskEdge.fromNode, new Set(visited)) : null,
       styleEdge ? nodeInputStamp(graph, styleEdge.fromNode, new Set(visited)) : null,
-    ]);
+    ];
+    if (srcNode && srcNode.type !== 'source_image') {
+      baseStamp.push(srcNode.data?.image?.sha256 || null);
+    }
+    return JSON.stringify(baseStamp);
   }
   if (node.type === 'tripo_mesh') {
     const viewsEdge = incomingEdges(graph, nodeId, 'views')[0];
@@ -962,13 +1134,39 @@ export function nodeStatus(graph, nodeId) {
       : {state: 'empty', label: node.type === 'source_image' ? '请上传主立绘' : node.type === 'mask_ref' ? '请上传遮罩图' : '可选（未上传）'};
   }
 
+  if (node.type === 'part_design') {
+    const hasImg = Boolean(node.data?.image?.sha256);
+    const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
+    const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
+    if (!srcNode?.data?.image?.sha256) {
+      return hasImg
+        ? {state: 'ready', label: '拆分设计已就绪'}
+        : {state: 'waiting', label: srcNode?.type === 'part_design' ? '等待上游拆分件完成' : '等待主立绘输入'};
+    }
+    if (!hasImg) return {state: 'dirty', label: '待 AI 拆分件'};
+    const curStamp = nodeInputStamp(graph, nodeId);
+    if (node.data?.completedStamp && node.data.completedStamp !== curStamp) {
+      return {state: 'dirty', label: (node.params?.refinePrompt || '').trim() ? '待 AI 细化迭代' : '参数/上游已改 · 待重拆'};
+    }
+    const revs = Array.isArray(node.data?.revisions) ? node.data.revisions : [];
+    const activeRev = revs.find(r => r.id === node.data?.selectedRevisionId) || revs[revs.length - 1];
+    const revLabel = revs.length > 1 && activeRev?.label
+      ? `已细化 (${activeRev.label}/${revs.length})`
+      : revs.length === 1 && activeRev?.label
+        ? `拆分已就绪 (${activeRev.label})`
+        : '拆分设计已就绪';
+    return {state: 'ready', label: revLabel};
+  }
+
   if (node.type === 'part_views' || node.type === 'balance_views') {
     const keys = node.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
     const hasAll = keys.every(k => node.data?.views?.[k]?.sha256);
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
     const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
     if (!srcNode?.data?.image?.sha256) {
-      return hasAll ? {state: 'ready', label: '视图已就绪'} : {state: 'waiting', label: '等待主立绘输入'};
+      return hasAll
+        ? {state: 'ready', label: '视图已就绪'}
+        : {state: 'waiting', label: srcNode?.type === 'part_design' ? '等待上游拆分件完成' : '等待主立绘输入'};
     }
     if (!hasAll) return {state: 'dirty', label: '待 AI 拆图'};
     const curStamp = nodeInputStamp(graph, nodeId);
@@ -1029,6 +1227,67 @@ export function nodeStatus(graph, nodeId) {
 }
 
 /**
+ * Selects target 2D AI generation nodes with two-stage priority:
+ * Stage 1 (dirty `part_design`) takes priority over Stage 2 (dirty `part_views` / `balance_views`)
+ * when running a global AI request (`targetNodeIds == null`), so users inspect & refine split parts
+ * before committing to orthographic 4-view generation.
+ */
+export function selectAi2DTargets(graph, targetNodeIds = null) {
+  const nodes = graph?.nodes || [];
+  const designNodes = nodes.filter(n => n.type === 'part_design');
+  const viewNodes = nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
+  const all2d = nodes.filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views');
+
+  if (Array.isArray(targetNodeIds) && targetNodeIds.length > 0) {
+    const idSet = new Set(targetNodeIds);
+    const chosen = all2d.filter(n => idSet.has(n.id));
+    const hasDesign = chosen.some(n => n.type === 'part_design');
+    const hasViews = chosen.some(n => n.type === 'part_views' || n.type === 'balance_views');
+    return {
+      stage: hasDesign && hasViews ? 'mixed' : hasDesign ? 'part_design' : 'views',
+      targets: chosen,
+      deferredViewCount: 0,
+    };
+  }
+
+  const dirtyDesigns = designNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  const dirtyViews = viewNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  const waitingOnDesignViews = viewNodes.filter(n => {
+    if (nodeStatus(graph, n.id).state !== 'waiting') return false;
+    const srcEdge = incomingEdges(graph, n.id, 'source')[0];
+    const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
+    return srcNode?.type === 'part_design';
+  });
+
+  if (dirtyDesigns.length > 0) {
+    return {
+      stage: 'part_design',
+      targets: dirtyDesigns,
+      deferredViewCount: dirtyViews.length + waitingOnDesignViews.length,
+    };
+  }
+  if (dirtyViews.length > 0) {
+    return {
+      stage: 'views',
+      targets: dirtyViews,
+      deferredViewCount: 0,
+    };
+  }
+  if (viewNodes.length > 0) {
+    return {
+      stage: 'views',
+      targets: viewNodes,
+      deferredViewCount: 0,
+    };
+  }
+  return {
+    stage: 'part_design',
+    targets: designNodes,
+    deferredViewCount: 0,
+  };
+}
+
+/**
  * Lists all Tripo mesh nodes wired into the Assembly node that currently have a valid 3D candidate.
  */
 export function connectedAssemblyMeshes(graph, assemblyNodeId = null) {
@@ -1081,6 +1340,11 @@ export function collectReferencedGraphPaths(graph) {
   for (const n of graph?.nodes || []) {
     if (n.data?.image?.path) used.add(n.data.image.path);
     if (n.data?.maskImage?.path) used.add(n.data.maskImage.path);
+    if (Array.isArray(n.data?.revisions)) {
+      for (const rev of n.data.revisions) {
+        if (rev?.path) used.add(rev.path);
+      }
+    }
     if (n.data?.views) {
       for (const v of Object.values(n.data.views)) {
         if (v?.path) used.add(v.path);
@@ -1130,6 +1394,11 @@ export function validateNodeGraph(p) {
     if (n.data?.runtimeStatus) n.data.runtimeStatus = '';
     if (n.data?.image && !validPath(n.data.image.path)) throw Error('Referenced node image file is missing.');
     if (n.data?.maskImage && !validPath(n.data.maskImage.path)) throw Error('Referenced node mask image file is missing.');
+    if (Array.isArray(n.data?.revisions)) {
+      for (const rev of n.data.revisions) {
+        if (!rev?.path || !validPath(rev.path)) throw Error('Referenced part design revision image is missing.');
+      }
+    }
     if (n.data?.views) {
       for (const v of Object.values(n.data.views)) {
         if (v && !validPath(v.path)) throw Error('Referenced node view PNG is missing.');

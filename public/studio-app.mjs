@@ -18,6 +18,7 @@ import {
   isMeshNodeType,
   nodeInputStamp,
   pruneUnusedGraphDocuments,
+  selectAi2DTargets,
 } from './node-graph.mjs';
 import {initNodeCanvas} from './node-canvas.mjs';
 import {initViewport3D} from './viewport-3d.mjs';
@@ -265,7 +266,9 @@ async function mergeCompletedAiViewsFromServer(targetNodeIds = []) {
   const targetSet = new Set(
     Array.isArray(targetNodeIds) && targetNodeIds.length
       ? targetNodeIds
-      : diskGraph.nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views').map(n => n.id)
+      : diskGraph.nodes
+          .filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views')
+          .map(n => n.id)
   );
 
   const existingDocPaths = new Set((state.project.documents || []).map(d => d.path));
@@ -282,16 +285,34 @@ async function mergeCompletedAiViewsFromServer(targetNodeIds = []) {
     }
   };
 
+  let mergedDesignCount = 0;
+  let mergedViewCount = 0;
   for (const tid of targetSet) {
     const diskNode = getNode(diskGraph, tid);
     const liveNode = getNode(liveGraph, tid);
     if (!diskNode || !liveNode) continue;
+    if (diskNode.type === 'part_design' && liveNode.type === 'part_design') {
+      const hasDiskDesign = Boolean(diskNode.data?.image?.path || (Array.isArray(diskNode.data?.revisions) && diskNode.data.revisions.length));
+      if (hasDiskDesign) {
+        liveNode.data.image = structuredClone(diskNode.data.image || null);
+        liveNode.data.revisions = structuredClone(Array.isArray(diskNode.data.revisions) ? diskNode.data.revisions : []);
+        liveNode.data.selectedRevisionId = diskNode.data.selectedRevisionId || '';
+        copyDocIfNeeded(liveNode.data.image);
+        for (const rev of liveNode.data.revisions) {
+          copyDocIfNeeded(rev);
+        }
+        liveNode.data.completedStamp = diskNode.data.completedStamp || nodeInputStamp(liveGraph, liveNode.id);
+        mergedDesignCount++;
+      }
+      continue;
+    }
     if (diskNode.data?.views) {
       liveNode.data.views = structuredClone(diskNode.data.views);
       for (const vDoc of Object.values(diskNode.data.views)) {
         copyDocIfNeeded(vDoc);
       }
       liveNode.data.completedStamp = diskNode.data.completedStamp || nodeInputStamp(liveGraph, liveNode.id);
+      mergedViewCount++;
     }
   }
 
@@ -302,10 +323,15 @@ async function mergeCompletedAiViewsFromServer(targetNodeIds = []) {
   canvasCtrl.render();
   await flushSaveNow();
   showToast(
-    tr(
-      '✨ AI 多视图拆解已完成，新视图已无损合并回节点并自动解锁！',
-      '✨ AI orthographic views registered & nodes unlocked!'
-    ),
+    mergedDesignCount > 0 && mergedViewCount === 0
+      ? tr(
+          '✨ 阶段一拆分件/设计细化已完成并热刷新回画布！可继续输入细化要求迭代，或满意后生成下游正交四视图。',
+          '✨ Stage 1 part split / design refinement registered! Refine further or trigger downstream 4-views when satisfied.'
+        )
+      : tr(
+          '✨ AI 多视图拆解已完成，新视图已无损合并回节点并自动解锁！',
+          '✨ AI orthographic views registered & nodes unlocked!'
+        ),
     4800
   );
 }
@@ -468,8 +494,32 @@ const hooks = {
     canvasCtrl?.render?.();
     try {
       const g = ensureNodeGraph(state.project);
+      const selection = selectAi2DTargets(g, targetNodeIds);
+      const blockedOnUpstreamDesign = selection.targets.find(t => {
+        const se = incomingEdges(g, t.id, 'source')[0];
+        const up = se ? getNode(g, se.fromNode) : null;
+        return up?.type === 'part_design' && !up.data?.image?.sha256;
+      });
+      if (blockedOnUpstreamDesign) {
+        const se = incomingEdges(g, blockedOnUpstreamDesign.id, 'source')[0];
+        const up = se ? getNode(g, se.fromNode) : null;
+        showToast(
+          tr(
+            `请先完成上游拆分件节点「${up?.params?.partName || up?.id}」的拆件/细化，再生成「${blockedOnUpstreamDesign.params?.partName || blockedOnUpstreamDesign.id}」！`,
+            `Complete upstream Part Design node "${up?.params?.partName || up?.id}" before generating "${blockedOnUpstreamDesign.params?.partName || blockedOnUpstreamDesign.id}"!`
+          ),
+          5200
+        );
+        return;
+      }
       const srcNode = g.nodes.find(n => n.type === 'source_image');
-      if (!srcNode?.data?.image?.sha256) {
+      const allTargetsSelfReady = selection.targets.length > 0 && selection.targets.every(t => {
+        if (t.type === 'part_design' && t.data?.image?.sha256) return true;
+        const se = incomingEdges(g, t.id, 'source')[0];
+        const up = se ? getNode(g, se.fromNode) : null;
+        return Boolean(up?.data?.image?.sha256);
+      });
+      if (!srcNode?.data?.image?.sha256 && !allTargetsSelfReady) {
         showToast(tr('请先在左侧「主立绘」节点上传一张角色或物件原画！', 'Please upload a Source Concept Image on the canvas first!'));
         return;
       }
@@ -497,11 +547,29 @@ const hooks = {
       updateLockStateFromRequest(data.request);
       setSaveBadge('saved');
 
+      const dlgTitle = promptDlg.querySelector('[data-i18n="promptModalTitle"]');
+      if (dlgTitle) {
+        dlgTitle.textContent = selection.stage === 'part_design'
+          ? tr('✨ 阶段一 · AI 拆分件 / 设计细化指令已生成', '✨ Stage 1 · AI Part Split & Design Refinement Prompt Ready')
+          : tr('✨ AI 正交多视图拆解指令已生成', '✨ AI Orthographic Views Prompt Ready');
+      }
       promptTextarea.value = state.lastPromptText;
       promptDlg.showModal();
       try {
         await navigator.clipboard.writeText(state.lastPromptText);
-        showToast(tr('📋 AI 拆图指令已自动复制到剪贴板，关联节点已保护锁定！', '📋 AI prompt copied to clipboard & target nodes locked!'));
+        if (selection.stage === 'part_design') {
+          showToast(
+            selection.deferredViewCount > 0
+              ? tr(
+                  `📋 已复制「阶段一：拆分件/细化」指令（下游 ${selection.deferredViewCount} 个多视图节点已暂缓，待确认细化稿后再生成）`,
+                  `📋 Copied Stage 1 Part Split/Refinement prompt (${selection.deferredViewCount} downstream view nodes deferred to Stage 2)`
+                )
+              : tr('📋 拆分件 / 设计细化指令已复制到剪贴板，关联节点已保护锁定！', '📋 Part Split / Refinement prompt copied & nodes locked!'),
+            5000
+          );
+        } else {
+          showToast(tr('📋 AI 拆图指令已自动复制到剪贴板，关联节点已保护锁定！', '📋 AI prompt copied to clipboard & target nodes locked!'));
+        }
       } catch {
         // user can click copy button inside dialog
       }

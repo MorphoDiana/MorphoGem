@@ -5,6 +5,7 @@
  * Commands:
  *   node scripts/node-graph-cli.mjs export-inputs <project.mgem> <outDir>
  *   node scripts/node-graph-cli.mjs register-views <config.json> <output.mgem>
+ *   node scripts/node-graph-cli.mjs register-designs <config.json> <output.mgem>
  *   node scripts/node-graph-cli.mjs register-meshes <config.json> <output.mgem>
  */
 import fs from 'node:fs/promises';
@@ -208,7 +209,28 @@ async function main() {
           savedPath: outFile,
         });
       }
-      if (n.type === 'part_views' && n.data?.maskImage?.path) {
+      if (n.type === 'part_design' && n.data?.image?.path) {
+        const bytes = files.get(n.data.image.path);
+        if (bytes) {
+          const ext = path.extname(n.data.image.path) || '.png';
+          const outFile = path.join(outDir, `${n.id}${ext}`);
+          const currentDesignFile = path.join(outDir, `${n.id}_current_design${ext}`);
+          await fs.writeFile(outFile, bytes);
+          await fs.writeFile(currentDesignFile, bytes);
+          savedByNodeId.set(n.id, outFile);
+          exported.push({
+            nodeId: n.id,
+            type: 'part_design',
+            partName: n.params?.partName || '',
+            surfaceType: n.params?.surfaceType || 'general',
+            selectedRevisionId: n.data?.selectedRevisionId || '',
+            filename: n.data.image.filename,
+            savedPath: outFile,
+            currentDesignPath: currentDesignFile,
+          });
+        }
+      }
+      if ((n.type === 'part_views' || n.type === 'part_design') && n.data?.maskImage?.path) {
         const bytes = files.get(n.data.maskImage.path);
         if (bytes) {
           const ext = path.extname(n.data.maskImage.path) || '.png';
@@ -226,10 +248,10 @@ async function main() {
       }
     }
 
-    // Generate Mask Highlight Overlays (`<partNodeId>_mask_overlay.png`) for all masked part_views nodes
+    // Generate Mask Highlight Overlays (`<partNodeId>_mask_overlay.png`) for all masked part_design & part_views nodes
     const maskGuides = [];
     for (const n of g.nodes) {
-      if (n.type !== 'part_views') continue;
+      if (n.type !== 'part_views' && n.type !== 'part_design') continue;
       const inEdges = incomingEdges(g, n.id);
       const srcEdge = inEdges.find(e => e.toPort === 'source');
       const mskEdge = inEdges.find(e => e.toPort === 'mask');
@@ -284,8 +306,8 @@ async function main() {
     return;
   }
 
-  if (cmd === 'register-views') {
-    if (!arg1 || !arg2) throw Error('Usage: node scripts/node-graph-cli.mjs register-views <config.json> <output.mgem>');
+  if (cmd === 'register-views' || cmd === 'register-designs') {
+    if (!arg1 || !arg2) throw Error(`Usage: node scripts/node-graph-cli.mjs ${cmd} <config.json> <output.mgem>`);
     const cfgPath = path.resolve(arg1);
     const baseDir = path.dirname(cfgPath);
     const cfg = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
@@ -297,8 +319,45 @@ async function main() {
 
     for (const item of cfg.nodes || []) {
       const node = getNode(g, item.nodeId);
-      if (!node || !['part_views', 'balance_views'].includes(node.type)) {
-        throw Error(`View node not found: ${item.nodeId}`);
+      if (!node || !['part_design', 'part_views', 'balance_views'].includes(node.type)) {
+        throw Error(`2D AI node not found: ${item.nodeId}`);
+      }
+      if (node.type === 'part_design') {
+        const imgRel = item.designImage || item.image || item.views?.design || item.views?.front;
+        if (!imgRel) throw Error(`Missing designImage for part_design node: ${item.nodeId}`);
+        const imgAbs = path.resolve(baseDir, imgRel);
+        const imgBytes = new Uint8Array(await fs.readFile(imgAbs));
+        const ext = path.extname(imgAbs).slice(1) || 'png';
+        const info = await inspectImage(imgBytes, ext);
+        const doc = await registerGraphDocument(p, files, path.basename(imgAbs), imgBytes, `${node.id}-design`);
+        node.data.revisions = Array.isArray(node.data.revisions) ? node.data.revisions : [];
+        const nextVer = node.data.revisions.length + 1;
+        const revId = `rev_${crypto.randomUUID().slice(0, 8)}`;
+        const revEntry = {
+          id: revId,
+          label: String(item.revisionLabel || `v${nextVer}`).trim().slice(0, 24),
+          note: String(item.revisionNote || item.note || '').trim().slice(0, 160),
+          createdAt: new Date().toISOString(),
+          ...doc,
+          mime: info.mime,
+          width: info.width,
+          height: info.height,
+        };
+        node.data.revisions.push(revEntry);
+        if (node.data.revisions.length > 12) {
+          node.data.revisions = node.data.revisions.slice(-12);
+        }
+        node.data.selectedRevisionId = revId;
+        node.data.image = {
+          path: doc.path,
+          sha256: doc.sha256,
+          filename: doc.filename,
+          mime: info.mime,
+          width: info.width,
+          height: info.height,
+        };
+        node.data.completedStamp = nodeInputStamp(g, node.id);
+        continue;
       }
       const keys = node.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
       node.data.views ??= {};

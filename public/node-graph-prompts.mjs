@@ -9,6 +9,7 @@ import {
   nodeStatus,
   resolveGraphHeadBodyRatio,
   resolveNumericHeadBodyRatio,
+  selectAi2DTargets,
 } from './node-graph.mjs';
 import {normalizeLocale} from './i18n.mjs';
 
@@ -24,6 +25,30 @@ const GENERIC_PART_NAMES = new Set([
   'Untitled Part',
 ]);
 
+function surfaceCraftRule(surfaceType, isEn, isViewsStage = false) {
+  if (surfaceType === 'hard_surface') {
+    if (isViewsStage) {
+      return isEn
+        ? 'Hard-Surface Orthographic Multi-View Lock (BlenderMCP-Ready): Project every bevel, panel seam, extrusion depth, and fastener from the upstream refined design consistently across front/left/right/back with ruler-straight parallel edges and true side-profile thickness.'
+        : '硬表面正交四视图强锁定（兼容未来 BlenderMCP 建模）：将上游细化母版中的每一处倒角、分缝、凹凸层次与机械结构精准投影到正/左/右/背四个方向，边缘挺括平直、零透视畸变，侧面准确交代真实截面厚度。';
+    }
+    return isEn
+      ? 'Hard-Surface Craft Standard (BlenderMCP-Ready): Crisp architectural/mechanical silhouette, explicit bevels and chamfers, clean panel-line seams, symmetric geometry, rivets/fasteners/hinges where structurally logical, and sharp material boundaries. Avoid soft painterly melting edges or cast drop-shadows.'
+      : '硬表面/机械工艺规范（兼容未来 BlenderMCP 建模）：轮廓挺括锐利，明确交代倒角面（Bevel）、分件拼接缝（Panel Lines）、凹凸结构层级、对称几何比例与螺栓/卡扣/机械衔接细节，材质分界干净利落；严禁涂抹糊边与方向性硬投影。';
+  }
+  if (surfaceType === 'organic') {
+    return isEn
+      ? 'Organic Craft Standard: Maintain natural sculptural anatomy, clean cloth-fold/hair-lock volume thickness, and cohesive closed silhouettes without stray 1px fragments.'
+      : '有机体/服饰工艺规范：保持自然立体的造型体量与清晰的布褶/发束块面厚度，边缘收口利落，避免零散 1px 碎毛刺。';
+  }
+  return '';
+}
+
+function fileExtOrPng(filePath) {
+  const m = String(filePath || '').match(/(\.[a-z0-9]{2,5})$/i);
+  return m ? m[1].toLowerCase() : '.png';
+}
+
 function craftRulesForPart(node, isEn) {
   if (node.type === 'balance_views') {
     return [
@@ -32,10 +57,13 @@ function craftRulesForPart(node, isEn) {
         : '全身合体比例标尺：完整画出头+发+服装身体（及已选翅膀/武器的装配关系），保持与身体拆件节点完全一致的 T/A 姿态；`side` 为角色自身右侧面（面朝画面右方 `-->`），用于后续 3D 合体视口对齐真实头身比与挂载位置。',
     ];
   }
-  const n = `${node.params?.partName || ''} ${node.params?.promptHint || ''}`.toLowerCase();
+  const hintText = node.type === 'part_design'
+    ? `${node.params?.splitHint || ''} ${node.params?.refinePrompt || ''}`
+    : (node.params?.promptHint || '');
+  const n = `${node.params?.partName || ''} ${hintText}`.toLowerCase();
   const rules = [];
 
-  if (GENERIC_PART_NAMES.has((node.params?.partName || '').trim()) && !(node.params?.promptHint || '').trim()) {
+  if (GENERIC_PART_NAMES.has((node.params?.partName || '').trim()) && !hintText.trim()) {
     rules.push(
       isEn
         ? '⚠️ Generic node name detected: briefly ask the user what specific part or prop this node should extract before spending image generation quota.'
@@ -99,11 +127,8 @@ function craftRulesForPart(node, isEn) {
 }
 
 export function computeLockedNodesForViews(graph, targetNodeIds = null) {
-  const candidates = (graph?.nodes || []).filter(n => n.type === 'part_views' || n.type === 'balance_views');
-  let targets = Array.isArray(targetNodeIds) && targetNodeIds.length
-    ? candidates.filter(n => targetNodeIds.includes(n.id))
-    : candidates.filter(n => nodeStatus(graph, n.id).state === 'dirty');
-  if (!targets.length) targets = candidates;
+  const selection = selectAi2DTargets(graph, targetNodeIds);
+  const targets = selection.targets;
   const locked = new Set();
   for (const t of targets) {
     locked.add(t.id);
@@ -112,6 +137,8 @@ export function computeLockedNodesForViews(graph, targetNodeIds = null) {
     }
   }
   return {
+    stage: selection.stage,
+    deferredViewCount: selection.deferredViewCount,
     targetNodeIds: targets.map(t => t.id),
     lockedNodeIds: [...locked],
   };
@@ -125,53 +152,101 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
   const cliScript = `${normRoot}/scripts/node-graph-cli.mjs`;
   const alignScript = `${normRoot}/scripts/align_views.py`;
 
-  const candidates = g.nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
-  let targets = Array.isArray(targetNodeIds) && targetNodeIds.length
-    ? candidates.filter(n => targetNodeIds.includes(n.id))
-    : candidates.filter(n => nodeStatus(g, n.id).state === 'dirty');
-  if (!targets.length) targets = candidates;
+  const selection = selectAi2DTargets(g, targetNodeIds);
+  const targets = selection.targets;
+  const hasDesignTargets = targets.some(n => n.type === 'part_design');
+  const hasViewTargets = targets.some(n => n.type === 'part_views' || n.type === 'balance_views');
+  const hasDownstreamFromDesign = targets.some(n => {
+    if (n.type !== 'part_views') return false;
+    const se = incomingEdges(g, n.id, 'source')[0];
+    return se && getNode(g, se.fromNode)?.type === 'part_design';
+  });
 
   const lines = [];
   if (isEn) {
-    lines.push('Please complete the **AI Orthographic Multi-View Part Decomposition & Painting** task for the MorphoGem Node-Graph workflow. Report progress and results in **English**.');
+    if (hasDesignTargets && !hasViewTargets) {
+      lines.push('Please complete **Stage 1: AI Part Split & Iterative Design Refinement** for the MorphoGem Node-Graph workflow. Report progress and results in **English**.');
+    } else if (hasDesignTargets && hasViewTargets) {
+      lines.push('Please complete the **AI Part Split / Refinement & Orthographic Multi-View** task for the MorphoGem Node-Graph workflow. Report progress and results in **English**.');
+    } else {
+      lines.push('Please complete the **AI Orthographic Multi-View Part Decomposition & Painting** task for the MorphoGem Node-Graph workflow. Report progress and results in **English**.');
+    }
     lines.push('');
     lines.push('### Required MorphoGem Skills (MUST read before generating any images!)');
-    lines.push(`1. **Orthographic Projection & Part Contracts**: \`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\``);
-    lines.push(`2. **Pure Albedo & Ambient Shading Rules**: \`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\``);
-    lines.push(`3. **RGBA Pocket Cutout, Pixel Alignment & Lock Protocol**: \`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
+    let skillIdx = 1;
+    if (hasDesignTargets || hasDownstreamFromDesign) {
+      lines.push(`${skillIdx++}. **Part Split & Iterative Design Refinement**: \`${normRoot}/skills/morphogem-part-split-refine/SKILL.md\``);
+    }
+    if (hasViewTargets) {
+      lines.push(`${skillIdx++}. **Orthographic Projection & Part Contracts**: \`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\``);
+    }
+    lines.push(`${skillIdx++}. **Pure Albedo & Ambient Shading Rules**: \`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\``);
+    lines.push(`${skillIdx++}. **RGBA Pocket Cutout, Pixel Alignment & Lock Protocol**: \`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
     lines.push('');
     lines.push('### Step 1: Begin Session & Sync Latest `.mgem` Canvas State (Run First)');
     lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
     lines.push('Confirm the JSON output includes `"saved": true` and record `path` (active `project.mgem`) and `directory` (project work folder).');
     lines.push('');
-    lines.push('### Step 2: Export Reference Inputs, Mask Overlays & Proportion Ruler Grid');
+    lines.push('### Step 2: Export Reference Inputs, Existing Part Designs, Mask Overlays & Proportion Ruler');
     lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
-    lines.push('Inspect every exported image (including any auto-generated `proportion_ruler_<R>H.png` and `<nodeId>_mask_overlay.png`) with your vision tool. Strictly separate **Source Concept** (100% design identity), **Mask Overlay** (exact pixel extraction region), and **Style Reference** (brushwork/coloring transfer ONLY).');
+    lines.push('Inspect every exported image (including any `<nodeId>_current_design.png`, `<partDesignId>.png`, `<nodeId>_mask_overlay.png`, and `proportion_ruler_<R>H.png`) with your vision tool. Strictly separate **Source/Master Design**, **Mask Overlay** (exact extraction region), and **Style Reference** (brushwork/coloring transfer ONLY).');
     lines.push('');
-    lines.push('### Step 3: Generate Orthographic Views per Node Contract (Front Anchor First -> Left / Right / Back)');
-    lines.push('- **Orientation & Mirror Law**: `front` 0°; `left` **character-left profile facing left (`<--`)**; `right` **character-right profile facing right (`-->`)**; `back` 180° (**horizontally mirrored** relative to `front` for asymmetric accessories!). In T-Pose profiles, the near arm points straight toward the camera — never draw an extra forward-pointing arm.');
-    lines.push('- **Pure Albedo & Interior Cutout Law**: Zero perspective, uniform ambient flat lighting (no cast drop-shadows or harsh white specular hotspots), closed dark outer linework on white garments, and punch out enclosed white background pockets inside hair loops, ribbons, and armpit/shoe gaps.');
-    lines.push('');
+    if (hasDesignTargets && !hasViewTargets) {
+      lines.push('### Step 3: Stage 1 — Isolate Single-Part Master Design & Apply Iterative Refinement');
+      lines.push('- **Single-Part Master Design Focus**: Output ONE clean, upright, zero-perspective front master design per `part_design` node (`1024×1024` or `2048×2048` RGBA). Do NOT generate 4-view sheets in this stage.');
+      lines.push('- **Pure Albedo & Crisp Structure**: Uniform ambient flat lighting (no harsh cast shadows or overexposed specular), closed dark outer contour on light materials, crisp geometry ready for subsequent orthographic multi-view projection.');
+      if (selection.deferredViewCount > 0) {
+        lines.push(`- **Staged Gate**: ${selection.deferredViewCount} downstream multi-view node(s) are intentionally deferred to Stage 2 so the user can review and iteratively refine these split parts first.`);
+      }
+      lines.push('');
+    } else {
+      lines.push('### Step 3: Generate Orthographic Views per Node Contract (Front Anchor First -> Left / Right / Back)');
+      lines.push('- **Orientation & Mirror Law**: `front` 0°; `left` **character-left profile facing left (`<--`)**; `right` **character-right profile facing right (`-->`)**; `back` 180° (**horizontally mirrored** relative to `front` for asymmetric accessories!). In T-Pose profiles, the near arm points straight toward the camera — never draw an extra forward-pointing arm.');
+      lines.push('- **Pure Albedo & Interior Cutout Law**: Zero perspective, uniform ambient flat lighting (no cast drop-shadows or harsh white specular hotspots), closed dark outer linework on white garments, and punch out enclosed white background pockets inside hair loops, ribbons, and armpit/shoe gaps.');
+      lines.push('');
+    }
   } else {
-    lines.push('请完成 MorphoGem 节点蓝图工作流中的「AI 自定义部件正交多视图拆解与绘制」。请全程使用**简体中文**向用户汇报进度与结果。');
+    if (hasDesignTargets && !hasViewTargets) {
+      lines.push('请完成 MorphoGem 节点蓝图工作流中的「**阶段一：独立拆分件与设计细化迭代**」。请全程使用**简体中文**向用户汇报进度与结果。');
+    } else if (hasDesignTargets && hasViewTargets) {
+      lines.push('请完成 MorphoGem 节点蓝图工作流中的「AI 拆分件细化与正交多视图绘制」。请全程使用**简体中文**向用户汇报进度与结果。');
+    } else {
+      lines.push('请完成 MorphoGem 节点蓝图工作流中的「AI 自定义部件正交多视图拆解与绘制」。请全程使用**简体中文**向用户汇报进度与结果。');
+    }
     lines.push('');
     lines.push('### 必读技能规范（动手生图前必须先阅读！）');
-    lines.push(`1. **正交投影与独立部件拆解契约（必读）**：\`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\``);
-    lines.push(`2. **纯净固有色（Albedo）与均匀平光规范**：\`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\``);
-    lines.push(`3. **透明内孔镂空、像素对齐与局部节点锁协议**：\`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
+    let skillIdx = 1;
+    if (hasDesignTargets || hasDownstreamFromDesign) {
+      lines.push(`${skillIdx++}. **拆分件与设计细化迭代规范（必读）**：\`${normRoot}/skills/morphogem-part-split-refine/SKILL.md\``);
+    }
+    if (hasViewTargets) {
+      lines.push(`${skillIdx++}. **正交投影与独立部件拆解契约（必读）**：\`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\``);
+    }
+    lines.push(`${skillIdx++}. **纯净固有色（Albedo）与均匀平光规范**：\`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\``);
+    lines.push(`${skillIdx++}. **透明内孔镂空、像素对齐与局部节点锁协议**：\`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
     lines.push('');
     lines.push('### 第 1 步：开始会话并同步最新 `.mgem` 画布状态（必须最先执行）');
     lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
     lines.push('确认输出包含 `"saved": true` 并记录返回的 `path`（主 `project.mgem` 路径）与 `directory`（项目工作目录）。');
     lines.push('');
-    lines.push('### 第 2 步：导出画布输入参考图、Mask 高亮边界合成图与头身比标尺图');
+    lines.push('### 第 2 步：导出画布输入参考图、当前拆分件母版、Mask 边界合成图与头身比标尺');
     lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
-    lines.push('解包后请务必调用读图工具逐张检视（包括自动生成的 `proportion_ruler_<R>H.png` 分格标尺图与 `<nodeId>_mask_overlay.png` 遮罩高亮合成图），严格遵守「主立绘继承外观设定」、「Mask 决定像素级拆件边界」、「参数化头身比决定解剖长宽比」。');
+    lines.push('解包后请务必调用读图工具逐张检视（包括 `<nodeId>_current_design.png` 当前细化底图、上游 `<partDesignId>.png` 细化母版、`<nodeId>_mask_overlay.png` 遮罩高亮合成图与 `proportion_ruler_<R>H.png` 标尺图），严格隔离「主设计/母版来源」、「Mask 像素拆件边界」与「画风笔触参考」。');
     lines.push('');
-    lines.push('### 第 3 步：按节点契约逐一绘制正交多方向视图（先立正面基准，再推左/右/背）');
-    lines.push('- **方向与镜像铁律**：`front` 正面 0°；`left` **角色/物件自身左侧面**（面朝画面左方 `<--`）；`right` **角色/物件自身右侧面**（面朝画面右方 `-->`）；`back` 背面 180°（左右不对称装饰必须与正面严格水平镜像！）。侧面 T-Pose 近端手臂朝镜头方向平伸，严禁多画一条向前伸出的手臂。');
-    lines.push('- **纯净光影与内孔镂空铁律**：无透视平行投影（Orthographic），360° 均匀漫射平光（无硬边落影/强高光白斑），浅色衣物保持闭合深色外轮廓线；抠为 RGBA 透明底时务必同步清理发环、蝴蝶结、颈侧发隙与双鞋之间的闭合纯白背景孤岛。');
-    lines.push('');
+    if (hasDesignTargets && !hasViewTargets) {
+      lines.push('### 第 3 步：阶段一 · 独立拆分件与设计细化迭代（确认母版后再生成多视图）');
+      lines.push('- **单件正面母版定位**：每个 `part_design` 节点只需产出 **1 张**端正居中、零透视的正面独立部件母版设计图（透明底 RGBA PNG），本阶段**不要**直接画四视图。');
+      lines.push('- **纯净光影与高清晰结构**：360° 均匀平光固有色（无方向性硬投影或过曝白斑），浅色区域保持闭合深色外轮廓线，结构清晰利落，便于用户继续细化或直接进入下游正交四视图。');
+      if (selection.deferredViewCount > 0) {
+        lines.push(`- **分阶段把关**：下游 ${selection.deferredViewCount} 个多视图节点已自动暂缓至阶段二；本轮写回后请展示拆件/细化效果供用户审阅，待用户满意后再一键生成正交四视图。`);
+      }
+      lines.push('');
+    } else {
+      lines.push('### 第 3 步：按节点契约逐一绘制正交多方向视图（先立正面基准，再推左/右/背）');
+      lines.push('- **方向与镜像铁律**：`front` 正面 0°；`left` **角色/物件自身左侧面**（面朝画面左方 `<--`）；`right` **角色/物件自身右侧面**（面朝画面右方 `-->`）；`back` 背面 180°（左右不对称装饰必须与正面严格水平镜像！）。侧面 T-Pose 近端手臂朝镜头方向平伸，严禁多画一条向前伸出的手臂。');
+      lines.push('- **纯净光影与内孔镂空铁律**：无透视平行投影（Orthographic），360° 均匀漫射平光（无硬边落影/强高光白斑），浅色衣物保持闭合深色外轮廓线；抠为 RGBA 透明底时务必同步清理发环、蝴蝶结、颈侧发隙与双鞋之间的闭合纯白背景孤岛。');
+      lines.push('');
+    }
   }
 
   const modPromptBlocks = new Map();
@@ -238,25 +313,132 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
     const maskNode = maskEdge ? getNode(g, maskEdge.fromNode) : null;
     const styleNode = styleEdge ? getNode(g, styleEdge.fromNode) : null;
     const ratioNode = ratioEdge ? getNode(g, ratioEdge.fromNode) : null;
-    const effectiveNodeRatio = resolveNumericHeadBodyRatio(node.params?.headBodyRatio, node.params?.customHeadBodyRatio) || globalRatio;
     const hasMask = Boolean(maskNode?.data?.image || node.data?.maskImage);
     const maskMode = node.params?.maskMode || 'auto';
     const maskColor = node.params?.maskColor || '#ff3b30';
+    const res = node.params?.resolution || 1024;
+    const craftRules = craftRulesForPart(node, isEn);
+    const modCraftRules = Array.isArray(node.params?.modCraftRules) ? node.params.modCraftRules : [];
 
+    if (node.type === 'part_design') {
+      const isRefine = Boolean(node.data?.image?.sha256);
+      const nextRevNum = (Array.isArray(node.data?.revisions) ? node.data.revisions.length : 0) + 1;
+      const surfaceType = node.params?.surfaceType || 'general';
+      const surfaceRule = surfaceCraftRule(surfaceType, isEn, false);
+      const refineMode = node.params?.refineMode || 'enhance_detail';
+      const refinePrompt = (node.params?.refinePrompt || '').trim();
+      const splitHint = (node.params?.splitHint || '').trim();
+      const curExt = fileExtOrPng(node.data?.image?.path);
+      const srcExt = fileExtOrPng(srcNode?.data?.image?.path);
+      const refineModeDesc = refineMode === 'keep_silhouette'
+        ? (isEn ? 'Keep Silhouette Locked — refine textures, panel seams, bevel clarity & surface details only' : '保持外轮廓剪影锁定 — 仅精修表面纹理、分缝、倒角锐度与材质细节')
+        : refineMode === 'redesign_structure'
+          ? (isEn ? 'Redesign Local Structure — re-engineer 3D silhouette/sub-assemblies per instructions while matching source palette' : '允许重构局部立体造型 — 按细化要求重新设计结构层次与组件造型，保持原画配色世界观')
+          : (isEn ? 'Enhance Structural Detail — keep core identity/palette while enriching bevel depth, mechanical/ornamental layers & seams' : '增强结构与细节层次 — 保持核心外形与配色识别度，强化倒角厚度、机械/装饰层级与分件接缝');
+      const surfaceLabel = surfaceType === 'hard_surface'
+        ? (isEn ? 'Hard-Surface / Mechanical / Weapon / Armor (BlenderMCP-Ready)' : '硬表面 / 机械 / 武器 / 护甲（BlenderMCP 友好）')
+        : surfaceType === 'organic'
+          ? (isEn ? 'Organic / Character / Cloth' : '有机体 / 角色 / 服饰')
+          : (isEn ? 'General Part Design' : '通用独立部件');
+
+      if (isEn) {
+        lines.push(`${idx + 1}. **Node ID**: \`${node.id}\` | **Part Split & Design Node**: **"${node.params?.partName || 'New Part'}"**`);
+        lines.push(`   - Output Specification: 1 × \`${res}×${res}\` upright front master design RGBA PNG (\`<directory>/images/${node.id}-design.png\`)`);
+        lines.push(`   - Surface Type: **${surfaceLabel}**`);
+        if (isRefine) {
+          lines.push(`   - 🎨 **MODE: PHASE B — ITERATIVE DESIGN REFINEMENT (Target Revision: \`v${nextRevNum}\`)**`);
+          lines.push(`     * **Mandatory Current Base Image**: Read \`<directory>/work/graph_inputs/${node.id}_current_design${curExt}\` and edit directly from it — NEVER discard the approved layout!`);
+          lines.push(`     * Refinement Strategy: ${refineModeDesc}`);
+          lines.push(`     * Refinement Instructions: ${refinePrompt || 'Sharpen silhouette cleanliness, surface material separation, and structural clarity while keeping the current design cohesive.'}`);
+        } else {
+          lines.push(`   - ✂️ **MODE: PHASE A — INITIAL PART SPLIT (Target Revision: \`v1\`)**`);
+          lines.push(`     * Isolate ONLY **"${node.params?.partName || 'target part'}"** from the upstream concept, strip all occluding neighbor parts (hands, hair, straps, garments), and reconstruct occluded boundaries cleanly in an upright 90° centered front composition.`);
+        }
+        if (splitHint) lines.push(`   - Split & Reconstruction Note: ${splitHint}`);
+        if (surfaceRule) lines.push(`   - Surface Craft Rule: ${surfaceRule}`);
+        if (hasMask) {
+          const maskSrcLabel = maskNode
+            ? `upstream Mask node \`${maskNode.id}\` (${maskNode.data?.image?.filename || 'mask'})`
+            : `inline node Mask \`${node.id}_mask\` (${node.data?.maskImage?.filename || 'mask'})`;
+          const modeExplain = maskMode === 'color'
+            ? `Multi-Color ID Mask target color **\`${maskColor}\`**`
+            : maskMode === 'alpha'
+              ? 'Opaque Alpha pixels = target component'
+              : maskMode === 'white'
+                ? 'White foreground pixels = target component'
+                : 'Auto-detected foreground mask region';
+          lines.push(`   - 🎭 **MASK-GUIDED EXTRACTION CONTRACT (100% BOUNDARY PRIORITY)**:`);
+          lines.push(`     * Mask Source: ${maskSrcLabel} | Mode: ${modeExplain}${maskNode?.params?.note ? ` | Legend: ${maskNode.params.note}` : ''}`);
+          lines.push(`     * **MUST Inspect Composite Guide**: \`<directory>/work/graph_inputs/${node.id}_mask_overlay.png\` (extract ONLY the 100% bright region inside the \`#00F0FF\` cyan contour).`);
+        }
+        for (const rule of craftRules) lines.push(`   - 3D Part Rule: ${rule}`);
+        lines.push(`   - Upstream Design Input: \`${srcNode?.id || 'unconnected'}\`${srcNode?.type === 'part_design' ? ` *(parent part_design: \`<directory>/work/graph_inputs/${srcNode.id}${srcExt}\`)*` : ` (${srcNode?.data?.image?.filename || 'none'})`}`);
+        if (styleNode?.data?.image) {
+          lines.push(`   - Style Reference: \`${styleNode.id}\` (${styleNode.data.image.filename}) — ${styleNode.params?.note || 'match linework & shading only'}`);
+        }
+      } else {
+        lines.push(`${idx + 1}. **节点 ID**: \`${node.id}\` | **拆分件与细化目标**: **「${node.params?.partName || '新拆分部件'}」**`);
+        lines.push(`   - 输出规格: 1 张 \`${res}×${res}\` 端正居中正面母版设计图（RGBA 透明底 PNG，\`<directory>/images/${node.id}-design.png\`）`);
+        lines.push(`   - 表面材质类型: **${surfaceLabel}**`);
+        if (isRefine) {
+          lines.push(`   - 🎨 **执行模式：Phase B · 设计细化迭代（目标版本 \`v${nextRevNum}\`）**`);
+          lines.push(`     * **必读当前细化底图**：请先读取 \`<directory>/work/graph_inputs/${node.id}_current_design${curExt}\`，在此版本基础上定向增量细化，严禁丢弃当前结构从零乱画！`);
+          lines.push(`     * 细化策略: ${refineModeDesc}`);
+          lines.push(`     * 用户细化指令: ${refinePrompt || '在保持当前构图与主配色的前提下，进一步提升结构清晰度、边缘利落度与表面材质层次。'}`);
+        } else {
+          lines.push(`   - ✂️ **执行模式：Phase A · 首次独立拆件（目标版本 \`v1\`）**`);
+          lines.push(`     * 严格仅从上游设计图中拆出 **「${node.params?.partName || '目标部件'}」**，彻底去除握持手指、发丝、衣摆等邻近部件遮挡，合理补全被遮挡轮廓与闭合结构，以 90° 端正无透视正面居中构图输出。`);
+        }
+        if (splitHint) lines.push(`   - 拆件与补全说明: ${splitHint}`);
+        if (surfaceRule) lines.push(`   - 表面工艺规范: ${surfaceRule}`);
+        if (hasMask) {
+          const maskSrcLabel = maskNode
+            ? `上游 Mask 节点 \`${maskNode.id}\` (${maskNode.data?.image?.filename || 'mask'})`
+            : `本节点内嵌 Mask \`${node.id}_mask\` (${node.data?.maskImage?.filename || 'mask'})`;
+          const modeExplain = maskMode === 'color'
+            ? `多色 ID Mask 指定色块 **\`${maskColor}\`**`
+            : maskMode === 'alpha'
+              ? '不透明 Alpha 区域为目标部件'
+              : maskMode === 'white'
+                ? '白色高亮区域为目标部件'
+                : '自动识别遮罩高亮前景';
+          lines.push(`   - 🎭 **Mask 遮罩精准拆件强契约（最高边界优先级！）**:`);
+          lines.push(`     * 遮罩来源: ${maskSrcLabel} | 识别规则: ${modeExplain}${maskNode?.params?.note ? ` | 分区说明: ${maskNode.params.note}` : ''}`);
+          lines.push(`     * **必读高亮叠加引导图**: \`<directory>/work/graph_inputs/${node.id}_mask_overlay.png\`（仅提取 \`#00F0FF\` 青色轮廓内 100% 亮区，外围压暗部分 100% 剔除）。`);
+        }
+        for (const rule of craftRules) lines.push(`   - 3D 拆件工艺要点: ${rule}`);
+        lines.push(`   - 上游设计输入: \`${srcNode?.id || '未连接'}\`${srcNode?.type === 'part_design' ? ` *（来自父级拆分件 \`<directory>/work/graph_inputs/${srcNode.id}${srcExt}\`）*` : ` (${srcNode?.data?.image?.filename || '未上传'})`}`);
+        if (styleNode?.data?.image) {
+          lines.push(`   - 画风参考输入: \`${styleNode.id}\` (${styleNode.data.image.filename}) — ${styleNode.params?.note || '严格对齐线条与上色质感，切勿混入其服饰发型'}`);
+        }
+      }
+      lines.push('');
+      return;
+    }
+
+    const effectiveNodeRatio = resolveNumericHeadBodyRatio(node.params?.headBodyRatio, node.params?.customHeadBodyRatio) || globalRatio;
     const poseDesc = node.params?.pose === 'a'
       ? (isEn ? 'A-Pose (arms ~35°-45° downward, clear armpit/waist gaps)' : 'A-Pose（双臂斜向下约 35°~45° 对称张开，腋下与腰侧留足透明间隙）')
       : node.params?.pose === 't'
         ? (isEn ? 'T-Pose (arms 90° horizontal, clear gap between shoes)' : 'T-Pose（双臂水平 90° 展开，双脚微开留出鞋间间隙）')
         : (isEn ? 'Neutral Orthographic Upright Pose (90° vertical axis, zero perspective)' : '物件/局部自然正交标准姿态（主轴 90° 垂直端正、零透视）');
-    const res = node.params?.resolution || 1024;
     const viewKeys = node.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
-    const craftRules = craftRulesForPart(node, isEn);
-    const modCraftRules = Array.isArray(node.params?.modCraftRules) ? node.params.modCraftRules : [];
+    const fromPartDesign = srcNode?.type === 'part_design';
+    const srcExt = fileExtOrPng(srcNode?.data?.image?.path);
+    const upstreamHardSurfaceRule = fromPartDesign
+      ? surfaceCraftRule(srcNode.params?.surfaceType, isEn, true)
+      : '';
 
     if (isEn) {
       lines.push(`${idx + 1}. **Node ID**: \`${node.id}\` | **Target Component**: **"${node.params?.partName || 'Full-Body 3-View Guide'}"**${node.params?.modName ? ` *(Mod: ${node.params.modName})*` : ''}`);
       lines.push(`   - Output Views: ${viewKeys.map(k => `\`${k}\``).join(', ')} (${viewKeys.length} × \`${res}×${res}\` RGBA transparent PNGs)`);
       lines.push(`   - Pose Requirement: ${poseDesc}`);
+      if (fromPartDesign) {
+        lines.push(`   - 🔒 **LOCKED TO UPSTREAM REFINED PART MASTER (\`${srcNode.id}\`)**:`);
+        lines.push(`     * **Read Master Design First**: \`<directory>/work/graph_inputs/${srcNode.id}${srcExt}\` (approved refined design for **"${srcNode.params?.partName || node.params?.partName}"**).`);
+        lines.push(`     * Lock 100% of silhouette, bevels, panel lines, engravings, and color blocks to this master image across all 4 orthographic views — do NOT revert to unrefined concept details or add unrequested attachments!`);
+        if (upstreamHardSurfaceRule) lines.push(`     * ${upstreamHardSurfaceRule}`);
+      }
       if (effectiveNodeRatio) {
         lines.push(`   - Locked Head-to-Body Ratio: **${effectiveNodeRatio}H** (reference \`<directory>/work/graph_inputs/proportion_ruler_${effectiveNodeRatio}H.png\`)`);
       }
@@ -290,6 +472,12 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
       lines.push(`${idx + 1}. **节点 ID**: \`${node.id}\` | **目标拆出部件**: **「${node.params?.partName || '全身比例三视图'}」**${node.params?.modName ? ` *(来自 Mod: ${node.params.modName})*` : ''}`);
       lines.push(`   - 输出规格: ${viewKeys.map(k => `\`${k}\``).join(', ')}（共 ${viewKeys.length} 张 \`${res}×${res}\` 真实 RGBA 透明底 PNG）`);
       lines.push(`   - 姿态标准: ${poseDesc}`);
+      if (fromPartDesign) {
+        lines.push(`   - 🔒 **严格锁定上游已细化拆分件母版（\`${srcNode.id}\`）**:`);
+        lines.push(`     * **必读唯一外观母版**：\`<directory>/work/graph_inputs/${srcNode.id}${srcExt}\`（已确认定稿的 **「${srcNode.params?.partName || node.params?.partName}」** 细化设计图）。`);
+        lines.push(`     * 正/左/右/背四视图必须 100% 忠实还原该母版的轮廓、倒角、分缝、花纹与配色，**严禁**退回未细化前的旧原画造型或擅自增删结构！`);
+        if (upstreamHardSurfaceRule) lines.push(`     * ${upstreamHardSurfaceRule}`);
+      }
       if (effectiveNodeRatio) {
         lines.push(`   - 锁定头身比例: **严格执行 ${effectiveNodeRatio} 头身**（参照标尺图 \`<directory>/work/graph_inputs/proportion_ruler_${effectiveNodeRatio}H.png\`）`);
       }
@@ -312,11 +500,11 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
       }
       for (const rule of craftRules) lines.push(`   - 3D 拆件工艺要点: ${rule}`);
       for (const mRule of modCraftRules) lines.push(`   - 🧩 Mod 专属拆解规范: ${mRule}`);
-      lines.push(`   - 主立绘输入: \`${srcNode?.id || '未连接'}\` (${srcNode?.data?.image?.filename || '未上传'})`);
+      lines.push(`   - 上游设计输入: \`${srcNode?.id || '未连接'}\` (${srcNode?.data?.image?.filename || '未上传'})`);
       if (styleNode?.data?.image) {
         lines.push(`   - 画风参考输入: \`${styleNode.id}\` (${styleNode.data.image.filename}) — ${styleNode.params?.note || '严格对齐线条与上色质感，切勿混入其服饰发型'}`);
       } else {
-        lines.push('   - 画风参考: 未单独连接，100% 保持主立绘的高完成度笔触与上色质感');
+        lines.push('   - 画风参考: 未单独连接，100% 保持上游设计图的高完成度笔触与上色质感');
       }
       if (ratioNode?.data?.image) {
         lines.push(`   - 头身比参考输入: \`${ratioNode.id}\` (${ratioNode.data.image.filename}) — ${ratioNode.params?.note || '严格对齐头身比与四肢比例，切勿混入其外观设定'}`);
@@ -326,16 +514,26 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
   });
 
   if (isEn) {
-    lines.push('### Step 4: Run Mandatory Pixel-Exact Baseline Alignment (`align_views.py`)');
-    lines.push('Run `align_views.py` on every node\'s raw views so all views share identical orthographic scale, `topY`, and `bottomY`:');
+    lines.push(hasDesignTargets && !hasViewTargets
+      ? '### Step 4: Run Mandatory RGBA Background Cutout & Centering (`align_views.py --single`)'
+      : '### Step 4: Run Mandatory Pixel-Exact Baseline Alignment (`align_views.py`)');
+    lines.push(hasDesignTargets && !hasViewTargets
+      ? 'Run `align_views.py --single` on every split/refined design image to remove white backgrounds, punch enclosed white pockets, and center onto a clean RGBA square canvas:'
+      : 'Run `align_views.py` on every node\'s raw outputs so all images have clean RGBA alpha and identical orthographic scale (`topY` / `bottomY`):');
   } else {
-    lines.push('### 第 4 步：强制执行像素级上下基准线对齐（必跑 `align_views.py`！）');
-    lines.push('对每个视图节点的原始图运行对齐脚本，自动完成外围抠图、闭合白斑清理，并确保所有方向视图的 `topY` 与 `bottomY` 像素坐标严格一致：');
+    lines.push(hasDesignTargets && !hasViewTargets
+      ? '### 第 4 步：强制执行单图透明去底与画布居中（必跑 `align_views.py --single`！）'
+      : '### 第 4 步：强制执行像素级上下基准线对齐（必跑 `align_views.py`！）');
+    lines.push(hasDesignTargets && !hasViewTargets
+      ? '对每个拆分/细化部件的原始图运行单图对齐模式，自动完成外围抠图、闭合白斑清理与标准正方形居中排布：'
+      : '对每个节点的原始图运行对齐脚本，自动完成外围抠图、闭合白斑清理，并确保所有方向视图的 `topY` 与 `bottomY` 像素坐标严格一致：');
   }
   lines.push('```bash');
   for (const n of targets) {
     const res = n.params?.resolution || 1024;
-    if (n.type === 'balance_views') {
+    if (n.type === 'part_design') {
+      lines.push(`python "${alignScript}" --single "<directory>/work/${n.id}_raw_design.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
+    } else if (n.type === 'balance_views') {
       lines.push(`python "${alignScript}" --front "<directory>/work/${n.id}_raw_front.png" --side "<directory>/work/${n.id}_raw_side.png" --back "<directory>/work/${n.id}_raw_back.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
     } else {
       lines.push(`python "${alignScript}" --front "<directory>/work/${n.id}_raw_front.png" --left "<directory>/work/${n.id}_raw_left.png" --right "<directory>/work/${n.id}_raw_right.png" --back "<directory>/work/${n.id}_raw_back.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
@@ -344,32 +542,48 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
   lines.push('```');
   lines.push('');
 
+  const registerCmd = hasDesignTargets && !hasViewTargets ? 'register-designs' : 'register-views';
+  const registerJsonName = hasDesignTargets && !hasViewTargets ? 'register-designs.json' : 'register-views.json';
   if (isEn) {
-    lines.push('### Step 5: Register Aligned PNGs into `.mgem` & Complete Session');
-    lines.push('Write `<directory>/work/register-views.json`:');
+    lines.push('### Step 5: Register Outputs into `.mgem` & Complete Session');
+    lines.push(`Write \`<directory>/work/${registerJsonName}\`:`);
   } else {
-    lines.push('### 第 5 步：将对齐后的 PNG 写回 `.mgem` 节点并通知前端无损热刷新');
-    lines.push('准备好 `<directory>/work/register-views.json`：');
+    lines.push('### 第 5 步：将成果 PNG 写回 `.mgem` 节点并通知前端无损热刷新');
+    lines.push(`准备好 \`<directory>/work/${registerJsonName}\`：`);
   }
   lines.push('```json');
   lines.push(JSON.stringify({
     input: '<path>',
-    nodes: targets.map(n => ({
-      nodeId: n.id,
-      views: Object.fromEntries(
-        (n.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4).map(k => [k, `<directory>/images/${n.id}-${k}.png`])
-      ),
-    })),
+    nodes: targets.map(n => {
+      if (n.type === 'part_design') {
+        const nextVer = (Array.isArray(n.data?.revisions) ? n.data.revisions.length : 0) + 1;
+        const isRefine = Boolean(n.data?.image?.sha256);
+        return {
+          nodeId: n.id,
+          designImage: `<directory>/images/${n.id}-design.png`,
+          revisionLabel: `v${nextVer}`,
+          revisionNote: isRefine
+            ? (isEn ? 'Iterative design refinement' : '设计细化迭代')
+            : (isEn ? 'Initial part split' : '首次独立拆件'),
+        };
+      }
+      return {
+        nodeId: n.id,
+        views: Object.fromEntries(
+          (n.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4).map(k => [k, `<directory>/images/${n.id}-${k}.png`])
+        ),
+      };
+    }),
   }, null, 2));
   lines.push('```');
-  lines.push(`node "${cliScript}" register-views "<directory>/work/register-views.json" "<path>"`);
+  lines.push(`node "${cliScript}" ${registerCmd} "<directory>/work/${registerJsonName}" "<path>"`);
   lines.push(`node "${sessionScript}" complete ${origin} ${request.id}`);
   lines.push('');
   if (isEn) {
-    lines.push(`Progress update: node "${sessionScript}" progress ${origin} ${request.id} "Generating & aligning views..."`);
+    lines.push(`Progress update: node "${sessionScript}" progress ${origin} ${request.id} "${hasDesignTargets && !hasViewTargets ? 'Splitting & refining part design...' : 'Generating & aligning views...'}"`);
     lines.push(`Abort & unlock on error: node "${sessionScript}" fail ${origin} ${request.id} "Reason"`);
   } else {
-    lines.push(`进度汇报：node "${sessionScript}" progress ${origin} ${request.id} "正在绘制/对齐某部件视图..."`);
+    lines.push(`进度汇报：node "${sessionScript}" progress ${origin} ${request.id} "${hasDesignTargets && !hasViewTargets ? '正在拆解/细化部件设计图...' : '正在绘制/对齐某部件视图...'}"`);
     lines.push(`异常中止（务必调用以解锁节点）：node "${sessionScript}" fail ${origin} ${request.id} "失败原因"`);
   }
 

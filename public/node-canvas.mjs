@@ -29,6 +29,7 @@ import {
   addPartPipelineBranch,
   nodeInputStamp,
   nodeStatus,
+  selectAi2DTargets,
   connectedAssemblyMeshes,
   registerGraphDocument,
   pruneUnusedGraphDocuments,
@@ -278,13 +279,17 @@ export function initNodeCanvas(hooks) {
       已自动聚类剔除抗锯齿杂色并识别出以下色块分区（左侧预览为该色块对应原画高亮区域）。请确认每个色块的部件名称，一键生成全部「拆图 + Tripo 建模」分支：
     </p>
     <div class="mm-region-list" id="mmRegionList"></div>
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
       <button type="button" id="mmPickExtraBtn" class="ng-btn">💧 在图上手动点击补充微小色块…</button>
       <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#cbd5e1;cursor:pointer">
         <input type="checkbox" id="mmReplaceEmptyChk" checked>
         <span id="mmReplaceEmptyLbl">自动清理画布原有的空白未生成拆件节点</span>
       </label>
     </div>
+    <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:#5eead4;margin-bottom:12px;cursor:pointer;padding:6px 9px;border-radius:7px;background:rgba(13,148,136,0.12);border:1px solid rgba(45,212,191,0.32)">
+      <input type="checkbox" id="mmWithPartDesignChk">
+      <span id="mmWithPartDesignLbl">先插入「拆分件细化」前置节点（两阶段流程：先逐件拆出与细化，满意后再生成正交四视图）</span>
+    </label>
     <div class="dialog-actions" style="justify-content:flex-end;gap:8px">
       <button type="button" id="mmCancelBtn" class="ng-btn">取消</button>
       <button type="button" id="mmConfirmGenerateBtn" class="ng-btn primary">✨ 一键生成拆件 + 3D 建模分支</button>
@@ -508,6 +513,51 @@ export function initNodeCanvas(hooks) {
     });
   }
 
+  const designPreviewDlg = document.createElement('dialog');
+  designPreviewDlg.id = 'ngDesignPreviewDialog';
+  designPreviewDlg.className = 'ng-modal';
+  designPreviewDlg.style.maxWidth = '720px';
+  designPreviewDlg.style.width = '92vw';
+  designPreviewDlg.innerHTML = `
+    <div class="dialog-top">
+      <h2 id="ngDesignPrevTitle">🔍 拆分件母版设计图检视</h2>
+      <button type="button" id="ngDesignPrevCloseX">×</button>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:8px 0">
+      <div id="ngDesignPrevRevBar" class="ng-rev-pills"></div>
+      <div class="mv-bg-pills">
+        <button type="button" class="ng-pill active" data-dp-bg="checker">🏁 棋盘格</button>
+        <button type="button" class="ng-pill" data-dp-bg="black">⬛ 纯黑</button>
+        <button type="button" class="ng-pill" data-dp-bg="white">⬜ 纯白</button>
+        <button type="button" class="ng-pill" data-dp-bg="magenta">🟪 品红检白边</button>
+      </div>
+    </div>
+    <div id="ngDesignPrevStage" class="mv-img-frame" data-bg="checker" style="height:56vh;min-height:280px;border-radius:10px;border:1px solid #334155">
+      <img id="ngDesignPrevImg" alt="" style="max-width:100%;max-height:100%;object-fit:contain">
+    </div>
+    <div class="dialog-actions" style="margin-top:12px;justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <span id="ngDesignPrevMeta" style="font-size:11.5px;color:#94a3b8"></span>
+      <div style="display:flex;gap:8px">
+        <button type="button" id="ngDesignPrevUploadBtn" class="ng-btn">📂 上传手绘覆盖新版本</button>
+        <button type="button" id="ngDesignPrevDownloadBtn" class="ng-btn emerald">⬇ 导出当前 PNG</button>
+        <button type="button" id="ngDesignPrevCloseBtn" class="ng-btn primary">关闭</button>
+      </div>
+    </div>
+  `;
+  document.body.append(designPreviewDlg);
+  designPreviewDlg.querySelector('#ngDesignPrevCloseX').onclick = () => designPreviewDlg.close();
+  designPreviewDlg.querySelector('#ngDesignPrevCloseBtn').onclick = () => designPreviewDlg.close();
+  for (const bgBtn of designPreviewDlg.querySelectorAll('[data-dp-bg]')) {
+    bgBtn.onclick = () => {
+      const bg = bgBtn.dataset.dpBg || 'checker';
+      const stg = designPreviewDlg.querySelector('#ngDesignPrevStage');
+      if (stg) {
+        stg.style.background = bg === 'black' ? '#05070c' : bg === 'white' ? '#ffffff' : bg === 'magenta' ? '#ff00aa' : '';
+      }
+      for (const b of designPreviewDlg.querySelectorAll('[data-dp-bg]')) b.classList.toggle('active', b === bgBtn);
+    };
+  }
+
   const hiddenImgPicker = document.createElement('input');
   hiddenImgPicker.type = 'file';
   hiddenImgPicker.accept = '.png,.jpg,.jpeg,.webp';
@@ -678,6 +728,16 @@ export function initNodeCanvas(hooks) {
     });
 
     if (includeInputs) {
+      const designNodes = g.nodes.filter(n => n.type === 'part_design' && n.data?.image?.path);
+      designNodes.forEach((dn, dIdx) => {
+        const doc = dn.data.image;
+        const bytes = files.get(doc.path);
+        if (!bytes) return;
+        const ext = extFromDocPath(doc.path, doc.mime);
+        const safePart = sanitizeZipSeg(dn.params?.partName || `part_design_${dIdx + 1}`, `part_design_${dIdx + 1}`);
+        entries[`00_part_designs/${String(dIdx + 1).padStart(2, '0')}_${safePart}.${ext}`] = bytes;
+        totalImages++;
+      });
       const refNodes = g.nodes.filter(n => n.type === 'source_image' || n.type === 'mask_ref' || n.type === 'style_ref' || n.type === 'ratio_ref');
       refNodes.forEach((rn, rIdx) => {
         const doc = rn.data?.image;
@@ -687,6 +747,23 @@ export function initNodeCanvas(hooks) {
         const tag = rn.type === 'source_image' ? 'source_concept' : rn.type === 'mask_ref' ? 'id_mask' : rn.type;
         entries[`00_references/${String(rIdx + 1).padStart(2, '0')}_${tag}.${ext}`] = bytes;
         totalImages++;
+      });
+    }
+
+    // Also allow direct single/multi export when user right-clicks `part_design` node(s) specifically
+    if (targetSet) {
+      const selectedDesigns = g.nodes.filter(n => n.type === 'part_design' && targetSet.has(n.id) && n.data?.image?.path);
+      selectedDesigns.forEach((dn, dIdx) => {
+        const doc = dn.data.image;
+        const bytes = files.get(doc.path);
+        if (!bytes) return;
+        const ext = extFromDocPath(doc.path, doc.mime);
+        const safePart = sanitizeZipSeg(dn.params?.partName || `part_design_${dIdx + 1}`, `part_design_${dIdx + 1}`);
+        const key = readyChosen.length > 0 ? `00_part_designs/${String(dIdx + 1).padStart(2, '0')}_${safePart}.${ext}` : `${safePart}_design.${ext}`;
+        if (!entries[key]) {
+          entries[key] = bytes;
+          totalImages++;
+        }
       });
     }
 
@@ -734,8 +811,8 @@ export function initNodeCanvas(hooks) {
     exportViewsDlg.querySelector('#expViewsSelectAllBtn').textContent = tr('全选有图节点', 'Select All Ready');
     exportViewsDlg.querySelector('#expViewsClearBtn').textContent = tr('清空勾选', 'Clear');
     exportViewsDlg.querySelector('#expViewsIncludeRefsLbl').textContent = tr(
-      '同时包含已上传的主立绘 / Mask 遮罩 / 画风参考原图',
-      'Also include uploaded Source Concept / Mask / Style reference images'
+      '同时包含拆分件细化母版图 / 主立绘 / Mask 遮罩 / 画风参考原图',
+      'Also include Part Design masters / Source Concept / Mask / Style reference images'
     );
     exportViewsDlg.querySelector('#expViewsCancelBtn').textContent = tr('取消', 'Cancel');
     exportViewsDlg.querySelector('#expViewsConfirmBtn').textContent = tr('📦 打包导出勾选视图 (.zip)', '📦 Export Checked Views (.zip)');
@@ -1009,6 +1086,7 @@ export function initNodeCanvas(hooks) {
     grpBuiltin.label = tr('内置标准模板', 'Built-in Templates');
     const builtins = [
       ['standard_split', tr('模板：精细角色拆分（裸脸 + 头发 + 服装身体）', 'Template: Standard Character Split (Face + Hair + Body)')],
+      ['split_refine_pipeline', tr('模板：先拆件细化 → 再多视图（硬表面/精细迭代推荐）', 'Template: Part Split & Refine → Multi-View (Hard-Surface / Iterative)')],
       ['deluxe_composite', tr('模板：豪华多件复合（裸脸 + 发 + 上衣 + 下裙 + 翅膀 + 武器）', 'Template: Deluxe 6-Part Composite (Face + Hair + Outfit + Wings + Weapon)')],
       ['mask_custom_split', tr('模板：Mask 遮罩精准拆件（主立绘 + Mask 遮罩拆分）', 'Template: Mask-Guided Part Extraction (Concept + Mask)')],
       ['single_prop', tr('模板：自由单件 / 道具', 'Template: Standalone Prop / Weapon')],
@@ -1202,6 +1280,12 @@ export function initNodeCanvas(hooks) {
     }
     if (reqBtn) {
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+      const g = currentGraph();
+      const hasDirtyDesign = g.nodes.some(n => n.type === 'part_design' && nodeStatus(g, n.id).state === 'dirty');
+      const hasAnyDesignOnly = !g.nodes.some(n => n.type === 'part_views' || n.type === 'balance_views') && g.nodes.some(n => n.type === 'part_design');
+      reqBtn.textContent = (hasDirtyDesign || hasAnyDesignOnly)
+        ? tr('✨ 复制 AI 拆件/细化指令', '✨ Copy Part Split/Refine Prompt')
+        : tr('✨ 复制 AI 拆图指令', '✨ Copy AI Views Prompt');
     }
     syncExecBanner();
   }
@@ -1524,7 +1608,7 @@ export function initNodeCanvas(hooks) {
 
     const acceptsOutKind = (branchDef, kind) => {
       if (kind === 'image' || kind === 'mask' || kind === 'style' || kind === 'ratio') {
-        return branchDef.nodes.some(n => n.type === 'part_views' || (kind !== 'mask' && n.type === 'balance_views'));
+        return branchDef.nodes.some(n => n.type === 'part_views' || (kind !== 'ratio' && n.type === 'part_design') || (kind !== 'mask' && n.type === 'balance_views'));
       }
       if (kind === 'views') {
         return branchDef.nodes.some(n => isMeshNodeType(n.type));
@@ -1535,6 +1619,7 @@ export function initNodeCanvas(hooks) {
     const producesInKind = (branchDef, kind) => {
       if (kind === 'mesh') return branchDef.nodes.some(n => n.type === 'tripo_mesh');
       if (kind === 'views') return branchDef.nodes.some(n => n.type === 'part_views');
+      if (kind === 'image') return branchDef.nodes.some(n => n.type === 'part_design');
       if (kind === 'guide') return branchDef.nodes.some(n => n.type === 'balance_views');
       return false;
     };
@@ -1651,6 +1736,7 @@ export function initNodeCanvas(hooks) {
 
     // 3. Individual Atomic Nodes
     const nodeEntries = [
+      ['part_design', '✨ 拆分件与设计细化', '先独立拆出单个部件并支持多轮设计细化迭代（v1/v2…）与硬表面精修，满意后再连入正交四视图', 'part design split refine hard surface 拆分件 细化 迭代 硬表面 武器 护甲 部件'],
       ['part_views', '✂️ 部件正交四视图拆图', '自由命名要拆出的部件（支持接入 Mask 遮罩精准指定边界），生成正左右背四视图', 'part views split mask 拆图 部件 四视图 遮罩'],
       ['mask_ref', '🎭 Mask 分区遮罩图', '上传黑白遮罩、半透明涂鸦或多色 ID Mask，连入一个或多个拆图节点精准拆件', 'mask id segmentation 遮罩 蒙版 抠图 分区'],
       ['tripo_mesh', '🧊 Tripo 3D 建模节点', '接收四方向视图，配置 HD 百万面或 Smart 智能拓扑（含自动重展UV上色）', 'tripo mesh 3d model 建模 网格 高模 低模 smart'],
@@ -1677,19 +1763,32 @@ export function initNodeCanvas(hooks) {
         action: (wx, wy) => {
           const g = currentGraph();
           pushUndo();
-          const n = createNode(type, wx, wy, type === 'part_views' ? {partName: '自定义部件'} : {});
+          const n = createNode(
+            type,
+            wx,
+            wy,
+            type === 'part_design' ? {partName: '新拆分部件'} : type === 'part_views' ? {partName: '自定义部件'} : {}
+          );
           g.nodes.push(n);
           if (!wireFrom) {
-            if (type === 'part_views' || type === 'balance_views') {
+            if (type === 'part_design' || type === 'part_views' || type === 'balance_views') {
               const src = g.nodes.find(x => x.type === 'source_image');
               if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
+              if (type === 'part_design') {
+                const sty = g.nodes.find(x => x.type === 'style_ref');
+                if (sty) try { connectPorts(g, sty.id, 'style', n.id, 'style'); } catch {}
+              }
             } else if (isMeshNodeType(type)) {
               const asm = g.nodes.find(x => x.type === 'assembly_export');
               if (asm) try { connectPorts(g, n.id, 'mesh', asm.id, 'meshes'); } catch {}
             }
           } else {
             applyPendingWireToCreated([n], wireFrom);
-            if ((type === 'part_views' || type === 'balance_views') && wireFrom.dir === 'out' && wireFrom.kind !== 'image') {
+            if ((type === 'part_design' || type === 'part_views' || type === 'balance_views') && wireFrom.dir === 'out' && wireFrom.kind !== 'image') {
+              const src = g.nodes.find(x => x.type === 'source_image');
+              if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
+            }
+            if (type === 'part_design' && wireFrom.dir === 'in' && wireFrom.kind === 'image') {
               const src = g.nodes.find(x => x.type === 'source_image');
               if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
             }
@@ -1708,7 +1807,7 @@ export function initNodeCanvas(hooks) {
           setSingleSelection(n.id);
           hooks.changed();
           render();
-          if (type === 'part_views') {
+          if (type === 'part_design' || type === 'part_views') {
             const inp = nodesLayer.querySelector(`.ng-node[data-node-id="${n.id}"] .part-name-input`);
             if (inp) { inp.focus(); inp.select(); }
           }
@@ -1891,7 +1990,7 @@ export function initNodeCanvas(hooks) {
     const hasLocked = selList.some(id => isNodeLocked(id));
     const hasViewNode = selList.some(id => {
       const n = getNode(g, id);
-      return n && (n.type === 'part_views' || n.type === 'balance_views');
+      return n && (n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views');
     });
     const unlockBtn = ctxMenuEl.querySelector('#ngCtxUnlockBtn');
     const expBtn = ctxMenuEl.querySelector('#ngCtxExportViewsBtn');
@@ -1945,14 +2044,14 @@ export function initNodeCanvas(hooks) {
 
     if (mode === 'template') {
       titleEl.textContent = '💾 保存当前画布为「整图模板」';
-      const partNames = g.nodes.filter(n => n.type === 'part_views').map(n => n.params?.partName || '未命名');
+      const partNames = g.nodes.filter(n => n.type === 'part_design' || n.type === 'part_views').map(n => n.params?.partName || '未命名');
       summaryEl.textContent = `将保存全部 ${g.nodes.length} 个节点的坐标布局、连线关系与 Tripo 精度参数（含部件：${partNames.join(' / ') || '无'}）。`;
       nameInp.value = `${hooks.get().project.name || '自定义'} 拆分模板`;
       descInp.value = partNames.length ? `包含：${partNames.join(' + ')}` : '';
       autoPairWrap.style.display = 'none';
     } else {
       if (!selectedNodeIds.size) {
-        hooks.toast('请先在画布点击或框选要保存的分支节点（如拆图节点或 Tripo 节点）');
+        hooks.toast('请先在画布点击或框选要保存的分支节点（如拆件细化、拆图节点或 Tripo 节点）');
         return;
       }
       titleEl.textContent = '🌿 保存选中节点为「自定义分支预设」';
@@ -1962,7 +2061,7 @@ export function initNodeCanvas(hooks) {
       const updateBranchPreview = () => {
         try {
           const preview = extractBranchPreset(g, [...selectedNodeIds], {autoPair: autoPairChk.checked});
-          const labels = preview.nodes.map(n => n.type === 'part_views' ? `拆图[${n.params.partName}]` : n.type === 'tripo_mesh' ? `${n.params.title || 'Tripo'} (${n.params.quality === 'smart' ? 'Smart' : 'HD'} ${(n.params.polyFaces || 0).toLocaleString()}面)` : NODE_SPECS[n.type]?.defaultTitle);
+          const labels = preview.nodes.map(n => n.type === 'part_design' ? `拆件细化[${n.params.partName}]` : n.type === 'part_views' ? `拆图[${n.params.partName}]` : n.type === 'tripo_mesh' ? `${n.params.title || 'Tripo'} (${n.params.quality === 'smart' ? 'Smart' : 'HD'} ${(n.params.polyFaces || 0).toLocaleString()}面)` : NODE_SPECS[n.type]?.defaultTitle);
           summaryEl.textContent = `打包节点 (${preview.nodes.length})：${labels.join(' → ')}（后续按 Space 即可一键插入并自动接线）`;
           if (!nameInp.dataset.touched) nameInp.value = preview.name;
           if (!descInp.dataset.touched) descInp.value = labels.join(' → ');
@@ -2147,6 +2246,24 @@ export function initNodeCanvas(hooks) {
       node.data.maskImage = imgMeta;
     } else if (viewKey && node.data?.views) {
       node.data.views[viewKey] = imgMeta;
+    } else if (node.type === 'part_design') {
+      node.data ??= {};
+      node.data.revisions = Array.isArray(node.data.revisions) ? node.data.revisions : [];
+      const nextVer = node.data.revisions.length + 1;
+      const revId = `rev_${crypto.randomUUID().slice(0, 8)}`;
+      node.data.revisions.push({
+        id: revId,
+        label: tr(`v${nextVer} 手绘`, `v${nextVer} edit`),
+        note: file.name,
+        createdAt: new Date().toISOString(),
+        ...imgMeta,
+      });
+      if (node.data.revisions.length > 12) {
+        node.data.revisions = node.data.revisions.slice(-12);
+      }
+      node.data.selectedRevisionId = revId;
+      node.data.image = imgMeta;
+      node.data.completedStamp = nodeInputStamp(g, node.id);
     } else {
       node.data.image = imgMeta;
       if (node.type === 'source_image') {
@@ -2166,6 +2283,9 @@ export function initNodeCanvas(hooks) {
       } else if (previewDlg.dataset.nodeId === nodeId) {
         openMultiViewInspector(nodeId, viewKey, {matrixAll: false});
       }
+    }
+    if (designPreviewDlg.open && !viewKey && node.type === 'part_design' && designPreviewDlg.dataset.nodeId === nodeId) {
+      openDesignPreview(nodeId);
     }
     if (!viewKey && node.type === 'mask_ref') {
       const dec = await decodeSmallImage(imgMeta, 256, {withColorBlocks: true});
@@ -2925,6 +3045,15 @@ export function initNodeCanvas(hooks) {
       '自动清理画布原有的空白未生成拆件节点（推荐）',
       'Clean up unused empty placeholder part nodes on canvas'
     );
+    const withPdChk = multiMaskDlg.querySelector('#mmWithPartDesignChk');
+    const withPdLbl = multiMaskDlg.querySelector('#mmWithPartDesignLbl');
+    if (withPdChk) withPdChk.checked = false;
+    if (withPdLbl) {
+      withPdLbl.textContent = tr(
+        '先插入「拆分件细化」前置节点（两阶段流程：先逐件拆出与细化，满意后再生成正交四视图）',
+        'Insert "Part Split & Refine" pre-stage before 4-Views (refine each split part before multi-view)'
+      );
+    }
     multiMaskDlg.querySelector('#mmCancelBtn').textContent = tr('取消', 'Cancel');
 
     const listEl = multiMaskDlg.querySelector('#mmRegionList');
@@ -3035,6 +3164,7 @@ export function initNodeCanvas(hooks) {
       const chosen = rowsState.filter(r => r.enabled);
       if (!chosen.length) return;
       const cleanEmpty = Boolean(multiMaskDlg.querySelector('#mmReplaceEmptyChk')?.checked);
+      const withPartDesign = Boolean(multiMaskDlg.querySelector('#mmWithPartDesignChk')?.checked);
 
       pushUndo();
       const {project: curP, files: curF} = hooks.get();
@@ -3043,6 +3173,12 @@ export function initNodeCanvas(hooks) {
       const pg = ensureNodeGraph(p);
 
       if (cleanEmpty) {
+        const emptyDesignIds = pg.nodes
+          .filter(n => n.type === 'part_design' && !isNodeLocked(n.id) && !n.data?.image?.sha256)
+          .map(n => n.id);
+        for (const did of emptyDesignIds) {
+          removeNode(pg, p, did);
+        }
         const emptyPartIds = pg.nodes
           .filter(n => n.type === 'part_views' && !isNodeLocked(n.id) && !Object.values(n.data?.views || {}).some(Boolean))
           .map(n => n.id);
@@ -3061,41 +3197,87 @@ export function initNodeCanvas(hooks) {
       const styN = pg.nodes.find(n => n.type === 'style_ref');
       const asmN = pg.nodes.find(n => n.type === 'assembly_export');
 
-      const existingPartYs = pg.nodes.filter(n => n.type === 'part_views').map(n => n.y);
-      const startY = existingPartYs.length ? Math.max(...existingPartYs) + 300 : 60;
-      const rowGap = 295;
+      const existingPartYs = pg.nodes.filter(n => n.type === 'part_views' || n.type === 'part_design').map(n => n.y);
+      const startY = existingPartYs.length ? Math.max(...existingPartYs) + 320 : 60;
+      const rowGap = withPartDesign ? 340 : 295;
 
       chosen.forEach((item, i) => {
         const pName = (item.partName || '').trim() || `Mask部件 ${i + 1}`;
         const y = startY + i * rowGap;
-        const pv = createNode('part_views', 430, y, {
-          partName: pName,
-          promptHint: tr(
-            `严格仅提取多色 Mask 中 ${item.hex} 色块覆盖的独立部件，去除外围其余部位遮挡并补全背面闭环结构`,
-            `Strictly extract ONLY the component marked by color ${item.hex} in the ID Mask and reconstruct occluded back surfaces`
-          ),
-          pose: item.pose || 'natural',
-          resolution: 1024,
-          maskMode: 'color',
-          maskColor: item.hex,
-        });
         const isSmart = item.quality === 'smart';
-        const tm = createNode('tripo_mesh', 810, y, {
-          title: `Tripo · ${pName}`,
-          quality: isSmart ? 'smart' : 'high',
-          aiModel: isSmart ? 'P2.0' : 'H3.5',
-          smartUv: true,
-          autoRetexture: true,
-          polyFaces: isSmart ? 20000 : 2000000,
-          textureSize: 4096,
-          removeLighting: true,
-        });
-        pg.nodes.push(pv, tm);
-        if (srcN) try { connectPorts(pg, srcN.id, 'image', pv.id, 'source'); } catch {}
-        if (mskN) try { connectPorts(pg, mskN.id, 'mask', pv.id, 'mask'); } catch {}
-        if (styN) try { connectPorts(pg, styN.id, 'style', pv.id, 'style'); } catch {}
-        try { connectPorts(pg, pv.id, 'views', tm.id, 'views'); } catch {}
-        if (asmN) try { connectPorts(pg, tm.id, 'mesh', asmN.id, 'meshes'); } catch {}
+        if (withPartDesign) {
+          const pd = createNode('part_design', 400, y, {
+            partName: pName,
+            surfaceType: isSmart ? 'hard_surface' : 'general',
+            splitHint: tr(
+              `严格仅拆出多色 Mask 中 ${item.hex} 色块覆盖的独立部件，去除外围遮挡并补全轮廓结构`,
+              `Strictly isolate ONLY the component marked by color ${item.hex} in the ID Mask and reconstruct occluded edges`
+            ),
+            resolution: 1024,
+            maskMode: 'color',
+            maskColor: item.hex,
+          });
+          const pv = createNode('part_views', 780, y, {
+            partName: pName,
+            promptHint: tr(
+              '严格锁定上游细化部件设计图的全部结构与表面细节，生成正交无透视四视图',
+              'Lock 100% to the upstream refined part design master across all 4 orthographic views'
+            ),
+            pose: item.pose || 'natural',
+            resolution: 1024,
+          });
+          const tm = createNode('tripo_mesh', 1160, y, {
+            title: `Tripo · ${pName}`,
+            quality: isSmart ? 'smart' : 'high',
+            aiModel: isSmart ? 'P2.0' : 'H3.5',
+            smartUv: true,
+            autoRetexture: true,
+            polyFaces: isSmart ? 20000 : 2000000,
+            textureSize: 4096,
+            removeLighting: !isSmart,
+          });
+          pg.nodes.push(pd, pv, tm);
+          if (srcN) try { connectPorts(pg, srcN.id, 'image', pd.id, 'source'); } catch {}
+          if (mskN) try { connectPorts(pg, mskN.id, 'mask', pd.id, 'mask'); } catch {}
+          if (styN) {
+            try { connectPorts(pg, styN.id, 'style', pd.id, 'style'); } catch {}
+            try { connectPorts(pg, styN.id, 'style', pv.id, 'style'); } catch {}
+          }
+          try { connectPorts(pg, pd.id, 'image', pv.id, 'source'); } catch {}
+          try { connectPorts(pg, pv.id, 'views', tm.id, 'views'); } catch {}
+          if (asmN) {
+            asmN.x = Math.max(asmN.x, 1540);
+            try { connectPorts(pg, tm.id, 'mesh', asmN.id, 'meshes'); } catch {}
+          }
+        } else {
+          const pv = createNode('part_views', 430, y, {
+            partName: pName,
+            promptHint: tr(
+              `严格仅提取多色 Mask 中 ${item.hex} 色块覆盖的独立部件，去除外围其余部位遮挡并补全背面闭环结构`,
+              `Strictly extract ONLY the component marked by color ${item.hex} in the ID Mask and reconstruct occluded back surfaces`
+            ),
+            pose: item.pose || 'natural',
+            resolution: 1024,
+            maskMode: 'color',
+            maskColor: item.hex,
+          });
+          const tm = createNode('tripo_mesh', 810, y, {
+            title: `Tripo · ${pName}`,
+            quality: isSmart ? 'smart' : 'high',
+            aiModel: isSmart ? 'P2.0' : 'H3.5',
+            smartUv: true,
+            autoRetexture: true,
+            polyFaces: isSmart ? 20000 : 2000000,
+            textureSize: 4096,
+            removeLighting: true,
+          });
+          pg.nodes.push(pv, tm);
+          if (srcN) try { connectPorts(pg, srcN.id, 'image', pv.id, 'source'); } catch {}
+          if (mskN) try { connectPorts(pg, mskN.id, 'mask', pv.id, 'mask'); } catch {}
+          if (styN) try { connectPorts(pg, styN.id, 'style', pv.id, 'style'); } catch {}
+          try { connectPorts(pg, pv.id, 'views', tm.id, 'views'); } catch {}
+          if (asmN) try { connectPorts(pg, tm.id, 'mesh', asmN.id, 'meshes'); } catch {}
+        }
       });
 
       // Position balance_views nicely below all part_views & center assembly_export
@@ -3117,14 +3299,366 @@ export function initNodeCanvas(hooks) {
       closeMm();
       render();
       fitCanvas(false);
-      hooks.toast(tr(
-        `✓ 已按多色 Mask 自动生成 ${chosen.length} 组彩色连线拆件 + Tripo 建模分支！`,
-        `✓ Auto-generated ${chosen.length} color-coded Mask split + Tripo 3D branches!`
-      ));
+      hooks.toast(
+        withPartDesign
+          ? tr(
+              `✓ 已按多色 Mask 生成 ${chosen.length} 组「拆分细化 → 四视图 → 3D」两阶段分支！`,
+              `✓ Auto-generated ${chosen.length} staged Part Split & Refine → 4-Views → 3D branches!`
+            )
+          : tr(
+              `✓ 已按多色 Mask 自动生成 ${chosen.length} 组彩色连线拆件 + Tripo 建模分支！`,
+              `✓ Auto-generated ${chosen.length} color-coded Mask split + Tripo 3D branches!`
+            )
+      );
     };
 
     renderRows();
     if (!multiMaskDlg.open) multiMaskDlg.showModal();
+  }
+
+  function openDesignPreview(nodeId) {
+    const g = currentGraph();
+    const node = getNode(g, nodeId);
+    if (!node || node.type !== 'part_design' || !node.data?.image?.path) return;
+    designPreviewDlg.dataset.nodeId = node.id;
+    const locked = isNodeLocked(node.id);
+    const titleEl = designPreviewDlg.querySelector('#ngDesignPrevTitle');
+    const imgEl = designPreviewDlg.querySelector('#ngDesignPrevImg');
+    const revBar = designPreviewDlg.querySelector('#ngDesignPrevRevBar');
+    const metaEl = designPreviewDlg.querySelector('#ngDesignPrevMeta');
+    const upBtn = designPreviewDlg.querySelector('#ngDesignPrevUploadBtn');
+    const dlBtn = designPreviewDlg.querySelector('#ngDesignPrevDownloadBtn');
+
+    const doc = node.data.image;
+    const url = fileUrl(doc);
+    if (titleEl) titleEl.textContent = tr(`🔍 拆分件母版设计图 · ${node.params?.partName || node.id}`, `🔍 Part Design Master · ${node.params?.partName || node.id}`);
+    if (imgEl) imgEl.src = url;
+    if (metaEl) metaEl.textContent = doc?.width ? `${doc.width}×${doc.height} px · ${doc.filename || ''}` : (doc?.filename || '');
+
+    if (revBar) {
+      revBar.replaceChildren();
+      const revs = Array.isArray(node.data?.revisions) ? node.data.revisions : [];
+      for (const rev of revs) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'ng-pill' + (rev.id === node.data.selectedRevisionId ? ' active' : '');
+        b.textContent = rev.label || 'v1';
+        b.title = rev.note || '';
+        b.disabled = locked;
+        b.onclick = () => {
+          if (isNodeLocked(node.id)) return;
+          node.data.selectedRevisionId = rev.id;
+          node.data.image = {
+            path: rev.path,
+            sha256: rev.sha256,
+            filename: rev.filename,
+            mime: rev.mime,
+            width: rev.width,
+            height: rev.height,
+          };
+          hooks.changed();
+          render();
+          openDesignPreview(node.id);
+        };
+        revBar.append(b);
+      }
+    }
+    if (upBtn) {
+      upBtn.hidden = locked;
+      upBtn.onclick = () => {
+        pendingUploadTarget = {nodeId: node.id, viewKey: null};
+        hiddenImgPicker.click();
+      };
+    }
+    if (dlBtn) {
+      dlBtn.onclick = () => {
+        const bytes = hooks.get().files.get(doc.path);
+        if (!bytes) return;
+        const ext = extFromDocPath(doc.path, doc.mime);
+        const safePart = sanitizeZipSeg(node.params?.partName || node.id, 'part_design');
+        hooks.download?.(new Blob([bytes], {type: doc.mime || 'image/png'}), `${safePart}_design.${ext}`);
+      };
+    }
+    if (!designPreviewDlg.open) designPreviewDlg.showModal();
+  }
+
+  function spawnDownstreamViewsFromDesign(designNodeId) {
+    const g = currentGraph();
+    const pd = getNode(g, designNodeId);
+    if (!pd || pd.type !== 'part_design') return;
+    pushUndo();
+    const existingDown = outgoingEdges(g, pd.id, 'image')
+      .map(e => getNode(g, e.toNode))
+      .filter(n => n?.type === 'part_views');
+    const offsetY = existingDown.length * 290;
+    const isHard = pd.params?.surfaceType === 'hard_surface';
+    const partName = pd.params?.partName || '新拆分部件';
+
+    const pv = createNode('part_views', pd.x + 380, pd.y + offsetY, {
+      partName,
+      promptHint: isHard
+        ? tr('严格锁定上游细化硬表面母版的全部倒角、分缝与机械结构，生成正交无透视四视图', 'Lock 100% to upstream hard-surface refined master across all 4 orthographic views')
+        : tr('严格锁定上游细化部件设计图的全部轮廓与表面细节，生成正交无透视四视图', 'Lock 100% to upstream refined part design master across all 4 orthographic views'),
+      pose: 'natural',
+      resolution: pd.params?.resolution === 2048 ? 2048 : 1024,
+    });
+    const tm = createNode('tripo_mesh', pv.x + 380, pv.y, {
+      title: `Tripo · ${partName}`,
+      quality: isHard ? 'smart' : 'high',
+      aiModel: isHard ? 'P2.0' : 'H3.5',
+      smartTopology: 'quad',
+      smartUv: true,
+      autoRetexture: true,
+      polyFaces: isHard ? 20000 : 2000000,
+      textureSize: 4096,
+      removeLighting: !isHard,
+    });
+    g.nodes.push(pv, tm);
+    try { connectPorts(g, pd.id, 'image', pv.id, 'source'); } catch {}
+    const sty = g.nodes.find(n => n.type === 'style_ref');
+    if (sty) try { connectPorts(g, sty.id, 'style', pv.id, 'style'); } catch {}
+    try { connectPorts(g, pv.id, 'views', tm.id, 'views'); } catch {}
+    const asm = g.nodes.find(n => n.type === 'assembly_export');
+    if (asm) {
+      asm.x = Math.max(asm.x, tm.x + 380);
+      try { connectPorts(g, tm.id, 'mesh', asm.id, 'meshes'); } catch {}
+    }
+    setSingleSelection(pv.id);
+    hooks.changed();
+    render();
+    hooks.toast(tr(`✓ 已派生下游正交四视图 + 3D 建模节点「${partName}」`, `✓ Spawned downstream 4-Views + 3D node "${partName}"`));
+  }
+
+  function spliceUpstreamPartDesign(partViewsNodeId) {
+    const g = currentGraph();
+    const pv = getNode(g, partViewsNodeId);
+    if (!pv || pv.type !== 'part_views' || isNodeLocked(pv.id)) return;
+    const srcEdge = incomingEdges(g, pv.id, 'source')[0];
+    const srcNode = srcEdge ? getNode(g, srcEdge.fromNode) : null;
+    if (!srcNode || srcNode.type === 'part_design') return;
+
+    pushUndo();
+    const maskEdge = incomingEdges(g, pv.id, 'mask')[0];
+    const styleEdge = incomingEdges(g, pv.id, 'style')[0];
+
+    const pdX = Math.max(srcNode.x + 330, pv.x);
+    const pdY = pv.y;
+    const shiftX = Math.max(0, (pdX + 380) - pv.x);
+
+    if (shiftX > 0) {
+      const toShift = new Set([pv.id]);
+      const queue = [pv.id];
+      while (queue.length) {
+        const curId = queue.shift();
+        for (const oe of outgoingEdges(g, curId)) {
+          const dn = getNode(g, oe.toNode);
+          if (dn && dn.type !== 'assembly_export' && !toShift.has(dn.id)) {
+            toShift.add(dn.id);
+            queue.push(dn.id);
+          }
+        }
+      }
+      for (const sid of toShift) {
+        const sn = getNode(g, sid);
+        if (sn) sn.x += shiftX;
+      }
+      const asm = g.nodes.find(n => n.type === 'assembly_export');
+      if (asm) {
+        const maxRight = Math.max(...g.nodes.filter(n => n.id !== asm.id).map(n => n.x));
+        asm.x = Math.max(asm.x, maxRight + 380);
+      }
+    }
+
+    const nameLower = `${pv.params?.partName || ''} ${pv.params?.promptHint || ''}`.toLowerCase();
+    const guessedSurface = /剑|刀|枪|弓|杖|盾|甲|机甲|机械|武器|硬表面|道具|weapon|armor|mecha|hard|sword|gun|prop/.test(nameLower)
+      ? 'hard_surface'
+      : 'general';
+
+    const pd = createNode('part_design', pdX, pdY, {
+      partName: pv.params?.partName || '新拆分部件',
+      surfaceType: guessedSurface,
+      splitHint: pv.params?.promptHint || '',
+      resolution: pv.params?.resolution === 2048 ? 2048 : 1024,
+      maskMode: pv.params?.maskMode || 'auto',
+      maskColor: pv.params?.maskColor || '#ff2d55',
+      maskNote: pv.params?.maskNote || '',
+    });
+    if (pv.data?.maskImage) {
+      pd.data.maskImage = structuredClone(pv.data.maskImage);
+      pv.data.maskImage = null;
+    }
+    g.nodes.push(pd);
+
+    if (srcEdge) disconnectEdge(g, srcEdge.id);
+    try { connectPorts(g, srcNode.id, srcEdge.fromPort, pd.id, 'source'); } catch {}
+    try { connectPorts(g, pd.id, 'image', pv.id, 'source'); } catch {}
+
+    if (maskEdge) {
+      const mFrom = maskEdge.fromNode;
+      const mPort = maskEdge.fromPort;
+      disconnectEdge(g, maskEdge.id);
+      try { connectPorts(g, mFrom, mPort, pd.id, 'mask'); } catch {}
+    }
+    if (styleEdge) {
+      try { connectPorts(g, styleEdge.fromNode, styleEdge.fromPort, pd.id, 'style'); } catch {}
+    }
+
+    setSingleSelection(pd.id);
+    hooks.changed();
+    render();
+    hooks.toast(tr(`✓ 已在「${pd.params.partName}」上游插入「拆分件与设计细化」前置节点！`, `✓ Spliced upstream Part Split & Refine node for "${pd.params.partName}"!`));
+  }
+
+  function buildPartMaskBox(g, node) {
+    const srcEdgeForMask = incomingEdges(g, node.id).find(e => e.toPort === 'source');
+    const srcDocForMask = srcEdgeForMask ? getNode(g, srcEdgeForMask.fromNode)?.data?.image : null;
+    const maskEdge = incomingEdges(g, node.id).find(e => e.toPort === 'mask');
+    const maskSrcNode = maskEdge ? getNode(g, maskEdge.fromNode) : null;
+    const activeMaskDoc = maskSrcNode?.data?.image || node.data?.maskImage || null;
+    const activeMaskUrl = fileUrl(activeMaskDoc);
+
+    const maskBox = document.createElement('div');
+    maskBox.className = 'ng-mask-box' + (activeMaskDoc ? ' active' : '');
+    if (activeMaskDoc && node.params?.maskMode === 'color' && /^#[0-9a-fA-F]{6}$/.test(node.params?.maskColor || '')) {
+      maskBox.style.borderColor = node.params.maskColor;
+    }
+    const maskHead = document.createElement('div');
+    maskHead.className = 'ng-mask-row';
+
+    let thumbEl;
+    if (activeMaskDoc) {
+      const liveCvs = document.createElement('canvas');
+      liveCvs.className = 'ng-mask-live-thumb';
+      liveCvs.width = 72;
+      liveCvs.height = 72;
+      liveCvs.title = tr('实时预览：主立绘压暗 + 仅高亮当前节点负责的遮罩区域', 'Live isolated highlight preview for this node');
+      void paintLiveMaskHighlightThumb(
+        liveCvs,
+        srcDocForMask,
+        activeMaskDoc,
+        node.params?.maskMode || 'auto',
+        node.params?.maskColor || '#ff3b30',
+        72
+      );
+      thumbEl = liveCvs;
+    } else {
+      const thumb = document.createElement('div');
+      thumb.className = 'ng-mask-thumb';
+      thumb.textContent = '🎭';
+      thumbEl = thumb;
+    }
+
+    const metaCol = document.createElement('div');
+    metaCol.style.cssText = 'flex:1;min-width:0;display:flex;flex-direction:column;gap:2px';
+    const mTitle = document.createElement('span');
+    mTitle.style.cssText = 'font-size:11px;font-weight:700;color:#fda4af';
+    mTitle.textContent = maskSrcNode
+      ? (node.params?.maskMode === 'color'
+          ? tr(`🎭 多色分区 · ${node.params.maskColor || ''}`, `🎭 Color Mask · ${node.params.maskColor || ''}`)
+          : tr('🎭 已连入上游 Mask 遮罩图', '🎭 Linked Upstream Mask'))
+      : node.data?.maskImage
+        ? tr('🎭 已挂载本节点专属 Mask 图', '🎭 Inline Part Mask Attached')
+        : tr('🎭 Mask 遮罩拆件（可选 · 点击或拖入）', '🎭 Part Mask (Optional · Click/Drop)');
+    const mSub = document.createElement('span');
+    mSub.style.cssText = 'font-size:10px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+    mSub.textContent = activeMaskDoc
+      ? tr('左侧已实时预览本节点扣出的高亮部位', 'Live target-part highlight preview active')
+      : tr('提供黑白遮罩或多色 ID 图，自动合成高亮边界引导拆件', 'Upload B/W, alpha, or ID mask for exact boundary split');
+    metaCol.append(mTitle, mSub);
+    maskHead.append(thumbEl, metaCol);
+
+    if (!maskSrcNode && node.data?.maskImage && !isNodeLocked(node.id)) {
+      const clrBtn = document.createElement('button');
+      clrBtn.type = 'button';
+      clrBtn.className = 'ng-btn danger';
+      clrBtn.style.cssText = 'height:22px;padding:0 6px;font-size:10.5px';
+      clrBtn.title = tr('移除本节点内嵌 Mask', 'Remove inline mask');
+      clrBtn.textContent = '✕';
+      clrBtn.onclick = async ev => {
+        ev.stopPropagation();
+        const {project: curP, files: curF} = hooks.get();
+        const p = structuredClone(curP);
+        const f = new Map(curF);
+        const gn = getNode(ensureNodeGraph(p), node.id);
+        if (gn?.data) gn.data.maskImage = null;
+        pruneUnusedGraphDocuments(p, f);
+        await hooks.commit(p, f);
+        render();
+      };
+      maskHead.append(clrBtn);
+    }
+
+    if (!maskSrcNode) {
+      maskHead.style.cursor = 'pointer';
+      maskHead.onclick = () => {
+        if (isNodeLocked(node.id)) return;
+        pendingUploadTarget = {nodeId: node.id, viewKey: '__mask__'};
+        hiddenImgPicker.click();
+      };
+      maskBox.ondragover = ev => { ev.preventDefault(); maskBox.style.borderColor = '#fb7185'; };
+      maskBox.ondragleave = () => { maskBox.style.borderColor = ''; };
+      maskBox.ondrop = ev => {
+        ev.preventDefault();
+        maskBox.style.borderColor = '';
+        const file = ev.dataTransfer?.files?.[0];
+        if (file) void handleImageUpload(file, node.id, '__mask__');
+      };
+    }
+    maskBox.append(maskHead);
+
+    if (activeMaskDoc || maskSrcNode) {
+      const modeRow = document.createElement('div');
+      modeRow.className = 'ng-mask-row';
+      const modeSel = document.createElement('select');
+      modeSel.style.cssText = 'flex:1;height:24px;font-size:11px;background:#0d1322;color:#f1f5f9;border:1px solid #3f283d;border-radius:5px;padding:0 6px';
+      const modes = [
+        ['auto', tr('自动识别遮罩前景 (黑白/透明/涂色)', 'Auto Detect Mask Region')],
+        ['white', tr('白色区域 = 当前拆出部件', 'White Pixels = Target Part')],
+        ['alpha', tr('不透明区域 (Alpha) = 当前拆出部件', 'Opaque Alpha = Target Part')],
+        ['color', tr('多色 ID Mask · 指定颜色分区', 'Multi-Color ID Mask · Pick Color')],
+      ];
+      for (const [mv, ml] of modes) {
+        const o = document.createElement('option');
+        o.value = mv;
+        o.textContent = ml;
+        modeSel.append(o);
+      }
+      modeSel.value = node.params?.maskMode || 'auto';
+      modeSel.onchange = () => {
+        node.params.maskMode = modeSel.value;
+        hooks.changed();
+        render();
+      };
+      modeRow.append(modeSel);
+
+      if ((node.params?.maskMode || 'auto') === 'color') {
+        const colInp = document.createElement('input');
+        colInp.type = 'color';
+        colInp.value = /^#[0-9a-fA-F]{6}$/.test(node.params?.maskColor || '') ? node.params.maskColor : '#ff3b30';
+        colInp.style.cssText = 'width:26px;height:24px;padding:0;border:1px solid #fb7185;border-radius:4px;background:transparent;cursor:pointer';
+        colInp.onchange = () => {
+          node.params.maskColor = colInp.value;
+          hooks.changed();
+          render();
+        };
+        const pickBtn = document.createElement('button');
+        pickBtn.type = 'button';
+        pickBtn.className = 'ng-btn';
+        pickBtn.style.cssText = 'height:24px;padding:0 6px;font-size:10.5px';
+        pickBtn.title = tr('在 Mask 图上点击吸取目标颜色', 'Sample color directly from Mask image');
+        pickBtn.textContent = tr('💧吸色', '💧Pick');
+        pickBtn.onclick = () => {
+          openMaskColorPicker(activeMaskUrl, hex => {
+            node.params.maskColor = hex;
+            hooks.changed();
+            render();
+          });
+        };
+        modeRow.append(colInp, pickBtn);
+      }
+      maskBox.append(modeRow);
+    }
+    return maskBox;
   }
 
   function buildNodeBody(g, node) {
@@ -3223,8 +3757,360 @@ export function initNodeCanvas(hooks) {
       return body;
     }
 
+    if (node.type === 'part_design') {
+      const nameField = document.createElement('label');
+      nameField.className = 'ng-field';
+      nameField.innerHTML = `<span>${tr('拆分部件名称（AI 按此名称独立拆出）', 'Part Name (Target component to isolate)')}</span>`;
+      const nameInp = document.createElement('input');
+      nameInp.className = 'ng-input part-name-input';
+      nameInp.value = node.params?.partName || '';
+      nameInp.placeholder = tr('如：长剑武器 / 肩甲护盾 / 头饰发冠 / 外套', 'e.g. Broadsword / Shoulder Armor / Headpiece');
+      nameInp.onchange = () => {
+        const oldVal = node.params.partName || '';
+        const val = nameInp.value.trim() || '未命名部件';
+        node.params.partName = val;
+        for (const e of outgoingEdges(g, node.id, 'image')) {
+          const dn = getNode(g, e.toNode);
+          if (dn?.type === 'part_views' && (!dn.params?.partName || dn.params.partName === oldVal || dn.params.partName === '新部件')) {
+            dn.params.partName = val;
+            for (const ve of outgoingEdges(g, dn.id, 'views')) {
+              const mn = getNode(g, ve.toNode);
+              if (mn?.type === 'tripo_mesh') mn.params.title = `Tripo · ${val}`;
+            }
+          }
+        }
+        hooks.changed();
+        render();
+      };
+      nameField.append(nameInp);
+      body.append(nameField);
+
+      const metaRow = document.createElement('div');
+      metaRow.className = 'ng-row2';
+      const surfField = document.createElement('label');
+      surfField.className = 'ng-field';
+      surfField.innerHTML = `<span>${tr('表面工艺类型', 'Surface Type')}</span><select>
+        <option value="general">${tr('通用独立部件', 'General Part')}</option>
+        <option value="hard_surface">${tr('硬表面/机械 (BlenderMCP)', 'Hard-Surface / Mech')}</option>
+        <option value="organic">${tr('有机体/角色/服饰', 'Organic / Cloth')}</option>
+      </select>`;
+      const surfSel = surfField.querySelector('select');
+      surfSel.value = node.params?.surfaceType || 'general';
+      surfSel.onchange = () => {
+        node.params.surfaceType = surfSel.value;
+        hooks.changed();
+        updateStatusesOnly();
+      };
+
+      const resField = document.createElement('label');
+      resField.className = 'ng-field';
+      resField.innerHTML = `<span>${tr('设计图分辨率', 'Resolution')}</span><select><option value="1024">1024 px</option><option value="2048">2048 px (2K)</option></select>`;
+      const resSel = resField.querySelector('select');
+      resSel.value = String(node.params?.resolution || 1024);
+      resSel.onchange = () => {
+        node.params.resolution = Number(resSel.value);
+        hooks.changed();
+        updateStatusesOnly();
+      };
+      metaRow.append(surfField, resField);
+      body.append(metaRow);
+
+      body.append(buildPartMaskBox(g, node));
+
+      const splitField = document.createElement('label');
+      splitField.className = 'ng-field';
+      splitField.innerHTML = `<span>${tr('拆件与遮挡补全说明（可选）', 'Split & Occlusion Note (Optional)')}</span>`;
+      const splitInp = document.createElement('input');
+      splitInp.className = 'ng-input';
+      splitInp.value = node.params?.splitHint || '';
+      splitInp.placeholder = tr('如：去除手部遮挡、补全握柄与对称护手，90°垂直端正摆放', 'e.g. Strip gripping fingers, reconstruct full hilt upright');
+      splitInp.onchange = () => {
+        node.params.splitHint = splitInp.value.trim();
+        hooks.changed();
+        updateStatusesOnly();
+      };
+      splitField.append(splitInp);
+      body.append(splitField);
+
+      // Active Design Preview & Drag-Drop Paint-Over Upload Zone
+      const activeDoc = node.data?.image;
+      const designUrl = fileUrl(activeDoc);
+      const revs = Array.isArray(node.data?.revisions) ? node.data.revisions : [];
+      const activeRev = revs.find(r => r.id === node.data?.selectedRevisionId) || revs[revs.length - 1] || null;
+      const hasDesign = Boolean(designUrl && activeDoc?.sha256);
+
+      const drop = document.createElement('div');
+      drop.className = 'ng-design-drop';
+      if (hasDesign) {
+        const img = document.createElement('img');
+        img.src = designUrl;
+        img.alt = node.params?.partName || '';
+        drop.append(img);
+        const verTag = document.createElement('span');
+        verTag.className = 'ng-design-ver-tag';
+        verTag.textContent = activeRev?.label || (activeDoc.width ? `${activeDoc.width}px` : 'v1');
+        drop.append(verTag);
+        drop.title = tr('点击放大检视母版设计图（也可直接拖入手绘修改图追加为新版本）', 'Click to inspect full-size master design (or drop paintover to add new revision)');
+      } else {
+        const hint = document.createElement('div');
+        hint.className = 'ng-drop-hint';
+        hint.textContent = tr(
+          '点击「复制拆件指令」由 AI 独立拆出该部件\n或直接点击 / 拖入本地部件设计图',
+          'Copy AI Split Prompt to isolate this part,\nor click / drop a local part design image'
+        );
+        hint.style.whiteSpace = 'pre-line';
+        drop.append(hint);
+      }
+      drop.onclick = () => {
+        if (hasDesign) {
+          openDesignPreview(node.id);
+        } else {
+          if (isNodeLocked(node.id)) {
+            hooks.toast(tr('🔒 该节点正在锁定执行中', '🔒 Node is locked'));
+            return;
+          }
+          pendingUploadTarget = {nodeId: node.id, viewKey: null};
+          hiddenImgPicker.click();
+        }
+      };
+      drop.ondragover = ev => { ev.preventDefault(); drop.style.borderColor = '#2dd4bf'; };
+      drop.ondragleave = () => { drop.style.borderColor = ''; };
+      drop.ondrop = ev => {
+        ev.preventDefault();
+        drop.style.borderColor = '';
+        const file = ev.dataTransfer?.files?.[0];
+        if (file) void handleImageUpload(file, node.id, null);
+      };
+      body.append(drop);
+
+      // Version Revision History Pills (v1 / v2 / v3...)
+      if (revs.length > 0) {
+        const revRow = document.createElement('div');
+        revRow.className = 'ng-rev-pills';
+        const revLbl = document.createElement('span');
+        revLbl.style.cssText = 'font-size:10.5px;color:#94a3b8;margin-right:2px';
+        revLbl.textContent = tr('版本:', 'Rev:');
+        revRow.append(revLbl);
+        revs.forEach((rev, rIdx) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          const isCur = (node.data.selectedRevisionId || revs[revs.length - 1].id) === rev.id;
+          b.className = 'ng-pill' + (isCur ? ' active' : '');
+          b.textContent = rev.label || `v${rIdx + 1}`;
+          b.title = rev.note || `${rev.label || `v${rIdx + 1}`} (${rev.width || ''}×${rev.height || ''})`;
+          b.onclick = () => {
+            if (isNodeLocked(node.id)) return;
+            node.data.selectedRevisionId = rev.id;
+            node.data.image = {
+              path: rev.path,
+              sha256: rev.sha256,
+              filename: rev.filename,
+              mime: rev.mime,
+              width: rev.width,
+              height: rev.height,
+            };
+            hooks.changed();
+            render();
+          };
+          revRow.append(b);
+        });
+        body.append(revRow);
+      }
+
+      // Phase B Iterative Refinement Box (shown prominently once v1 exists)
+      if (hasDesign) {
+        const refineBox = document.createElement('div');
+        refineBox.className = 'ng-refine-box';
+
+        const rHead = document.createElement('div');
+        rHead.className = 'ng-refine-box-title';
+        rHead.innerHTML = `<span>${tr(`🎨 设计细化迭代（下一版 v${revs.length + 1}）`, `🎨 Iterative Design Refinement (Next: v${revs.length + 1})`)}</span>`;
+        refineBox.append(rHead);
+
+        const modeSel = document.createElement('select');
+        modeSel.style.cssText = 'height:26px;font-size:11px;background:#0d1322;color:#f1f5f9;border:1px solid rgba(45,212,191,0.4);border-radius:5px;padding:0 6px';
+        const refModes = [
+          ['enhance_detail', tr('增强结构与细节层次（推荐）', 'Enhance Structural Detail (Recommended)')],
+          ['keep_silhouette', tr('保持外轮廓锁定 · 仅精修表面纹理/分缝', 'Lock Silhouette · Refine Surface & Seams Only')],
+          ['redesign_structure', tr('允许重构局部立体造型与机械层次', 'Redesign Local 3D Structure & Layers')],
+        ];
+        for (const [val, lbl] of refModes) {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = lbl;
+          modeSel.append(opt);
+        }
+        modeSel.value = node.params?.refineMode || 'enhance_detail';
+        modeSel.onchange = () => {
+          node.params.refineMode = modeSel.value;
+          hooks.changed();
+          updateStatusesOnly();
+        };
+
+        const refTa = document.createElement('textarea');
+        refTa.className = 'ng-textarea';
+        refTa.rows = 2;
+        refTa.value = node.params?.refinePrompt || '';
+        refTa.placeholder = tr(
+          '输入本轮细化要求，如：增加倒角与机械分缝、护手加六边形铆钉、细化金边浮雕并保持左右严格对称…',
+          'Describe refinement edits, e.g. add crisp bevels, panel seams, hexagonal rivets, sharper engraving...'
+        );
+        refTa.oninput = () => {
+          node.params.refinePrompt = refTa.value;
+          hooks.changed();
+          updateStatusesOnly();
+          syncToolbarButtons();
+        };
+
+        refineBox.append(modeSel, refTa);
+        body.append(refineBox);
+      } else {
+        const tip = document.createElement('div');
+        tip.style.cssText = 'font-size:10.5px;color:#64748b;line-height:1.4';
+        tip.textContent = tr(
+          '提示：拆出首版（v1）后将展开细化迭代区，可反复微调结构与硬表面细节，满意后再生成四视图。',
+          'Tip: Once v1 is split, the Iterative Refinement panel opens here for v2/v3 detail passes before 4-views.'
+        );
+        body.append(tip);
+      }
+
+      // Action buttons row (Prompt Copy + Manual Upload + Export PNG)
+      const actRow = document.createElement('div');
+      actRow.style.cssText = 'display:grid;grid-template-columns:1fr auto auto;gap:5px';
+
+      const singleReqBtn = document.createElement('button');
+      singleReqBtn.type = 'button';
+      singleReqBtn.className = 'ng-btn ng-single-req-btn' + (hasDesign ? ' primary' : '');
+      singleReqBtn.dataset.allowWhenLocked = '1';
+      singleReqBtn.style.justifyContent = 'center';
+      singleReqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+      singleReqBtn.textContent = hasDesign
+        ? tr('✨ 复制细化指令', '✨ Copy Refine Prompt')
+        : tr('📋 复制拆件指令', '📋 Copy Split Prompt');
+      singleReqBtn.title = tr('仅针对当前拆分件节点生成并复制 AI 拆件/细化指令', 'Generate & copy AI split/refinement prompt for this node');
+      singleReqBtn.onclick = () => hooks.requestGraphViews([node.id]);
+
+      const upBtn = document.createElement('button');
+      upBtn.type = 'button';
+      upBtn.className = 'ng-btn';
+      upBtn.style.padding = '4px 7px';
+      upBtn.title = tr('上传本地手绘修改稿（自动追加新版本，不覆盖旧版）', 'Upload manual paintover (appends new revision)');
+      upBtn.textContent = tr('📂 手绘', '📂 Up');
+      upBtn.onclick = () => {
+        pendingUploadTarget = {nodeId: node.id, viewKey: null};
+        hiddenImgPicker.click();
+      };
+
+      const expBtn = document.createElement('button');
+      expBtn.type = 'button';
+      expBtn.className = 'ng-btn violet';
+      expBtn.dataset.allowWhenLocked = '1';
+      expBtn.style.padding = '4px 7px';
+      expBtn.disabled = !hasDesign;
+      expBtn.title = hasDesign ? tr('导出当前母版设计图 PNG', 'Download active design PNG') : tr('尚未生成设计图', 'No design image yet');
+      expBtn.textContent = '⬇';
+      expBtn.onclick = () => {
+        if (!activeDoc?.path) return;
+        const bytes = hooks.get().files.get(activeDoc.path);
+        if (!bytes) return;
+        const ext = extFromDocPath(activeDoc.path, activeDoc.mime);
+        const safePart = sanitizeZipSeg(node.params?.partName || node.id, 'part_design');
+        hooks.download?.(new Blob([bytes], {type: activeDoc.mime || 'image/png'}), `${safePart}_${activeRev?.label || 'design'}.${ext}`);
+      };
+
+      actRow.append(singleReqBtn, upBtn, expBtn);
+      body.append(actRow);
+
+      // Downstream Multi-View Handoff Row
+      const connectedDownViews = outgoingEdges(g, node.id, 'image')
+        .map(e => getNode(g, e.toNode))
+        .filter(n => n?.type === 'part_views');
+
+      if (connectedDownViews.length === 0) {
+        const spawnBtn = document.createElement('button');
+        spawnBtn.type = 'button';
+        spawnBtn.className = 'ng-btn emerald';
+        spawnBtn.style.justifyContent = 'center';
+        spawnBtn.textContent = tr('➕ 派生下游正交四视图 + 3D 节点', '➕ Spawn Downstream 4-Views + 3D');
+        spawnBtn.onclick = () => spawnDownstreamViewsFromDesign(node.id);
+        body.append(spawnBtn);
+      } else {
+        const downRow = document.createElement('div');
+        downRow.style.cssText = 'display:grid;grid-template-columns:1fr auto;gap:5px';
+        const runDownBtn = document.createElement('button');
+        runDownBtn.type = 'button';
+        runDownBtn.className = 'ng-btn emerald';
+        runDownBtn.dataset.allowWhenLocked = '1';
+        runDownBtn.style.justifyContent = 'center';
+        runDownBtn.disabled = !hasDesign || Boolean(hooks.session?.()?.isRequestingViews?.());
+        runDownBtn.textContent = tr('➡️ 满意 · 生成下游四视图指令', '➡️ Approved · Prompt 4-Views');
+        runDownBtn.title = hasDesign
+          ? tr('锁定当前细化母版并复制下游四视图节点的 AI 拆图指令', 'Lock this refined design and copy Stage 2 multi-view prompt')
+          : tr('请先完成拆件/细化后再生成下游四视图', 'Complete split/refinement first');
+        runDownBtn.onclick = () => hooks.requestGraphViews(connectedDownViews.map(v => v.id));
+
+        const addMoreBtn = document.createElement('button');
+        addMoreBtn.type = 'button';
+        addMoreBtn.className = 'ng-btn';
+        addMoreBtn.style.padding = '4px 7px';
+        addMoreBtn.title = tr('再派生一组下游四视图节点（如不同姿态变体）', 'Spawn another downstream 4-views node');
+        addMoreBtn.textContent = '+4视图';
+        addMoreBtn.onclick = () => spawnDownstreamViewsFromDesign(node.id);
+        downRow.append(runDownBtn, addMoreBtn);
+        body.append(downRow);
+      }
+
+      if (isNodeLocked(node.id)) {
+        const unlockNodeBtn = document.createElement('button');
+        unlockNodeBtn.type = 'button';
+        unlockNodeBtn.className = 'ng-btn danger ng-unlock-node-btn';
+        unlockNodeBtn.dataset.allowWhenLocked = '1';
+        unlockNodeBtn.style.justifyContent = 'center';
+        unlockNodeBtn.textContent = tr('🔓 解锁此节点（允许修改与上传）', '🔓 Unlock This Node');
+        unlockNodeBtn.onclick = () => void unlockSpecificNodes([node.id]);
+        body.append(unlockNodeBtn);
+      }
+      return body;
+    }
+
     if (node.type === 'part_views' || node.type === 'balance_views') {
       if (node.type === 'part_views') {
+        const srcEdgeForPv = incomingEdges(g, node.id, 'source')[0];
+        const srcNodeForPv = srcEdgeForPv ? getNode(g, srcEdgeForPv.fromNode) : null;
+
+        if (srcNodeForPv?.type === 'part_design') {
+          const banner = document.createElement('div');
+          banner.className = 'ng-upstream-design-banner';
+          const thumbWrap = document.createElement('div');
+          thumbWrap.className = 'ng-upstream-design-thumb';
+          const upUrl = fileUrl(srcNodeForPv.data?.image);
+          if (upUrl) {
+            const img = document.createElement('img');
+            img.src = upUrl;
+            img.alt = '';
+            thumbWrap.append(img);
+          } else {
+            thumbWrap.textContent = '⏳';
+          }
+          const info = document.createElement('div');
+          info.style.cssText = 'flex:1;min-width:0;display:flex;flex-direction:column;gap:2px';
+          const t1 = document.createElement('span');
+          t1.style.cssText = 'font-size:11px;font-weight:700;color:#5eead4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+          t1.textContent = tr(
+            `🔒 锁定细化母版：${srcNodeForPv.params?.partName || srcNodeForPv.id}`,
+            `🔒 Locked Master: ${srcNodeForPv.params?.partName || srcNodeForPv.id}`
+          );
+          const t2 = document.createElement('span');
+          t2.style.cssText = 'font-size:10px;color:#94a3b8';
+          const hardTag = srcNodeForPv.params?.surfaceType === 'hard_surface' ? tr(' · 硬表面模式', ' · Hard-Surface') : '';
+          t2.textContent = upUrl
+            ? tr(`上游细化稿已就绪${hardTag}，四视图将 100% 对齐`, `Refined master ready${hardTag} · 100% locked`)
+            : tr('等待上游「拆分件细化」节点完成定稿', 'Waiting for upstream Part Split & Refine');
+          info.append(t1, t2);
+          banner.append(thumbWrap, info);
+          body.append(banner);
+        }
+
         const nameField = document.createElement('label');
         nameField.className = 'ng-field';
         nameField.innerHTML = '<span>拆出部件名称（AI 按此名称拆分）</span>';
@@ -3245,156 +4131,18 @@ export function initNodeCanvas(hooks) {
         nameField.append(nameInp);
         body.append(nameField);
 
-        // Mask-Driven Part Extraction Control (supports upstream `mask_ref` wire OR inline Mask upload!)
-        const srcEdgeForMask = incomingEdges(g, node.id).find(e => e.toPort === 'source');
-        const srcDocForMask = srcEdgeForMask ? getNode(g, srcEdgeForMask.fromNode)?.data?.image : null;
-        const maskEdge = incomingEdges(g, node.id).find(e => e.toPort === 'mask');
-        const maskSrcNode = maskEdge ? getNode(g, maskEdge.fromNode) : null;
-        const activeMaskDoc = maskSrcNode?.data?.image || node.data?.maskImage || null;
-        const activeMaskUrl = fileUrl(activeMaskDoc);
-
-        const maskBox = document.createElement('div');
-        maskBox.className = 'ng-mask-box' + (activeMaskDoc ? ' active' : '');
-        if (activeMaskDoc && node.params?.maskMode === 'color' && /^#[0-9a-fA-F]{6}$/.test(node.params?.maskColor || '')) {
-          maskBox.style.borderColor = node.params.maskColor;
-        }
-        const maskHead = document.createElement('div');
-        maskHead.className = 'ng-mask-row';
-
-        let thumbEl;
-        if (activeMaskDoc) {
-          const liveCvs = document.createElement('canvas');
-          liveCvs.className = 'ng-mask-live-thumb';
-          liveCvs.width = 72;
-          liveCvs.height = 72;
-          liveCvs.title = tr('实时预览：主立绘压暗 + 仅高亮当前节点负责的遮罩区域', 'Live isolated highlight preview for this node');
-          void paintLiveMaskHighlightThumb(
-            liveCvs,
-            srcDocForMask,
-            activeMaskDoc,
-            node.params?.maskMode || 'auto',
-            node.params?.maskColor || '#ff3b30',
-            72
-          );
-          thumbEl = liveCvs;
-        } else {
-          const thumb = document.createElement('div');
-          thumb.className = 'ng-mask-thumb';
-          thumb.textContent = '🎭';
-          thumbEl = thumb;
+        if (srcNodeForPv?.type === 'source_image' && !isNodeLocked(node.id)) {
+          const spliceBtn = document.createElement('button');
+          spliceBtn.type = 'button';
+          spliceBtn.className = 'ng-btn ng-splice-design-btn';
+          spliceBtn.style.cssText = 'justify-content:center;border-color:rgba(45,212,191,0.45);color:#5eead4;background:rgba(13,148,136,0.12)';
+          spliceBtn.textContent = tr('🔧 在上游插入「拆分件细化」前置节点', '🔧 Splice Upstream "Part Split & Refine"');
+          spliceBtn.title = tr('在主立绘与当前四视图之间插入拆件细化节点，方便先单独拆件并迭代细化设计再出四视图', 'Insert a Part Split & Refine node upstream to iterate on part design before multi-view');
+          spliceBtn.onclick = () => spliceUpstreamPartDesign(node.id);
+          body.append(spliceBtn);
         }
 
-        const metaCol = document.createElement('div');
-        metaCol.style.cssText = 'flex:1;min-width:0;display:flex;flex-direction:column;gap:2px';
-        const mTitle = document.createElement('span');
-        mTitle.style.cssText = 'font-size:11px;font-weight:700;color:#fda4af';
-        mTitle.textContent = maskSrcNode
-          ? (node.params?.maskMode === 'color'
-              ? tr(`🎭 多色分区 · ${node.params.maskColor || ''}`, `🎭 Color Mask · ${node.params.maskColor || ''}`)
-              : tr('🎭 已连入上游 Mask 遮罩图', '🎭 Linked Upstream Mask'))
-          : node.data?.maskImage
-            ? tr('🎭 已挂载本节点专属 Mask 图', '🎭 Inline Part Mask Attached')
-            : tr('🎭 Mask 遮罩拆件（可选 · 点击或拖入）', '🎭 Part Mask (Optional · Click/Drop)');
-        const mSub = document.createElement('span');
-        mSub.style.cssText = 'font-size:10px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
-        mSub.textContent = activeMaskDoc
-          ? tr('左侧已实时预览本节点扣出的高亮部位', 'Live target-part highlight preview active')
-          : tr('提供黑白遮罩或多色 ID 图，自动合成高亮边界引导拆件', 'Upload B/W, alpha, or ID mask for exact boundary split');
-        metaCol.append(mTitle, mSub);
-        maskHead.append(thumbEl, metaCol);
-
-        if (!maskSrcNode && node.data?.maskImage && !isNodeLocked(node.id)) {
-          const clrBtn = document.createElement('button');
-          clrBtn.type = 'button';
-          clrBtn.className = 'ng-btn danger';
-          clrBtn.style.cssText = 'height:22px;padding:0 6px;font-size:10.5px';
-          clrBtn.title = tr('移除本节点内嵌 Mask', 'Remove inline mask');
-          clrBtn.textContent = '✕';
-          clrBtn.onclick = async ev => {
-            ev.stopPropagation();
-            const {project: curP, files: curF} = hooks.get();
-            const p = structuredClone(curP);
-            const f = new Map(curF);
-            const gn = getNode(ensureNodeGraph(p), node.id);
-            if (gn?.data) gn.data.maskImage = null;
-            pruneUnusedGraphDocuments(p, f);
-            await hooks.commit(p, f);
-            render();
-          };
-          maskHead.append(clrBtn);
-        }
-
-        if (!maskSrcNode) {
-          maskHead.style.cursor = 'pointer';
-          maskHead.onclick = () => {
-            if (isNodeLocked(node.id)) return;
-            pendingUploadTarget = {nodeId: node.id, viewKey: '__mask__'};
-            hiddenImgPicker.click();
-          };
-          maskBox.ondragover = ev => { ev.preventDefault(); maskBox.style.borderColor = '#fb7185'; };
-          maskBox.ondragleave = () => { maskBox.style.borderColor = ''; };
-          maskBox.ondrop = ev => {
-            ev.preventDefault();
-            maskBox.style.borderColor = '';
-            const file = ev.dataTransfer?.files?.[0];
-            if (file) void handleImageUpload(file, node.id, '__mask__');
-          };
-        }
-        maskBox.append(maskHead);
-
-        if (activeMaskDoc || maskSrcNode) {
-          const modeRow = document.createElement('div');
-          modeRow.className = 'ng-mask-row';
-          const modeSel = document.createElement('select');
-          modeSel.style.cssText = 'flex:1;height:24px;font-size:11px;background:#0d1322;color:#f1f5f9;border:1px solid #3f283d;border-radius:5px;padding:0 6px';
-          const modes = [
-            ['auto', tr('自动识别遮罩前景 (黑白/透明/涂色)', 'Auto Detect Mask Region')],
-            ['white', tr('白色区域 = 当前拆出部件', 'White Pixels = Target Part')],
-            ['alpha', tr('不透明区域 (Alpha) = 当前拆出部件', 'Opaque Alpha = Target Part')],
-            ['color', tr('多色 ID Mask · 指定颜色分区', 'Multi-Color ID Mask · Pick Color')],
-          ];
-          for (const [mv, ml] of modes) {
-            const o = document.createElement('option');
-            o.value = mv;
-            o.textContent = ml;
-            modeSel.append(o);
-          }
-          modeSel.value = node.params?.maskMode || 'auto';
-          modeSel.onchange = () => {
-            node.params.maskMode = modeSel.value;
-            hooks.changed();
-            render();
-          };
-          modeRow.append(modeSel);
-
-          if ((node.params?.maskMode || 'auto') === 'color') {
-            const colInp = document.createElement('input');
-            colInp.type = 'color';
-            colInp.value = /^#[0-9a-fA-F]{6}$/.test(node.params?.maskColor || '') ? node.params.maskColor : '#ff3b30';
-            colInp.style.cssText = 'width:26px;height:24px;padding:0;border:1px solid #fb7185;border-radius:4px;background:transparent;cursor:pointer';
-            colInp.onchange = () => {
-              node.params.maskColor = colInp.value;
-              hooks.changed();
-              render();
-            };
-            const pickBtn = document.createElement('button');
-            pickBtn.type = 'button';
-            pickBtn.className = 'ng-btn';
-            pickBtn.style.cssText = 'height:24px;padding:0 6px;font-size:10.5px';
-            pickBtn.title = tr('在 Mask 图上点击吸取目标颜色', 'Sample color directly from Mask image');
-            pickBtn.textContent = tr('💧吸色', '💧Pick');
-            pickBtn.onclick = () => {
-              openMaskColorPicker(activeMaskUrl, hex => {
-                node.params.maskColor = hex;
-                hooks.changed();
-                render();
-              });
-            };
-            modeRow.append(colInp, pickBtn);
-          }
-          maskBox.append(modeRow);
-        }
-        body.append(maskBox);
+        body.append(buildPartMaskBox(g, node));
       } else {
         // balance_views: live miniature preview of the custom parametric proportion chart + 1-click live studio opener!
         const pSpec = ensureGraphProportionSpec(g);
@@ -3975,9 +4723,11 @@ export function initNodeCanvas(hooks) {
 
       const head = document.createElement('div');
       head.className = 'ng-node-head';
-      const titleText = node.type === 'part_views'
-        ? `拆件：${node.params?.partName || '未命名'}`
-        : (node.params?.title || spec.defaultTitle);
+      const titleText = node.type === 'part_design'
+        ? `拆件细化：${node.params?.partName || '未命名'}`
+        : node.type === 'part_views'
+          ? `拆件：${node.params?.partName || '未命名'}`
+          : (node.params?.title || spec.defaultTitle);
       const badgeText = node.params?.modBadge || spec.badge;
       head.innerHTML = `<span class="ng-badge${node.params?.modId ? ' mod-badge' : ''}"></span><span class="ng-head-title"></span>`;
       head.querySelector('.ng-badge').textContent = badgeText;
@@ -4880,7 +5630,9 @@ export function initNodeCanvas(hooks) {
 
     try {
       const hasWork = g.nodes.some(
-        n => (n.data?.candidates?.length > 0) || (n.data?.views && Object.values(n.data.views).some(Boolean))
+        n => (n.data?.candidates?.length > 0)
+          || (n.type === 'part_design' && Boolean(n.data?.image?.path))
+          || (n.data?.views && Object.values(n.data.views).some(Boolean))
       );
       if (hasWork) {
         const ok = await askConfirmDialog(
@@ -4997,6 +5749,7 @@ export function initNodeCanvas(hooks) {
   onLocaleChange(() => {
     refreshTemplateSelect();
     refreshGlobalRatioSelect();
+    syncToolbarButtons();
   });
   $('#ngSaveTemplate').onclick = () => openSavePresetDialog('template');
   $('#ngSaveBranch').onclick = () => openSavePresetDialog('branch');

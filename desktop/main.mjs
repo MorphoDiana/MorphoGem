@@ -1425,10 +1425,19 @@ app.whenReady().then(async () => {
         propDlg?.querySelector('#propApplyBtn')?.click();
         const editBtnTxt = document.getElementById('ngEditProportionBtn')?.textContent || '';
         const tplSel = document.getElementById('ngTemplateSelect');
+        tplSel.value = 'split_refine_pipeline';
+        tplSel.dispatchEvent(new Event('change', { bubbles: true }));
+        return { propOk: sliderRows.length === 10 && editBtnTxt.includes('1.88') };
+      })()`);
+      await new Promise(r => setTimeout(r, 250));
+      const splitRefineDesignNodes = await workbenchView.webContents.executeJavaScript(`(() => {
+        const cnt = document.querySelectorAll('#ngNodesLayer .ng-node[data-type="part_design"]').length;
+        const tplSel = document.getElementById('ngTemplateSelect');
         tplSel.value = 'mask_custom_split';
         tplSel.dispatchEvent(new Event('change', { bubbles: true }));
-        return sliderRows.length === 10 && editBtnTxt.includes('1.88');
+        return cnt;
       })()`);
+      wbCheck.splitRefineDesignNodes = splitRefineDesignNodes;
       await new Promise(r => setTimeout(r, 550));
       // Test real end-to-end lock -> per-node buttons stay enabled -> single-node unlock clears lock!
       const curBytes = await (await fetch(`${workbenchSrv.url}/api/session/file`, { headers: { host: new URL(workbenchSrv.url).host } })).arrayBuffer();
@@ -1499,7 +1508,7 @@ app.whenReady().then(async () => {
           matrixRowCount: matrixRows,
         };
       })()`);
-      wbCheck.parametricRatioReady = v22Check;
+      wbCheck.parametricRatioReady = v22Check.propOk;
       wbCheck.hasMaskNode = inspectorCheck.hasMaskNode;
       wbCheck.hasImportTripoBtn = inspectorCheck.hasImportTripoBtn;
       wbCheck.hasVpRigBtn = inspectorCheck.hasVpRigBtn;
@@ -1597,6 +1606,7 @@ app.whenReady().then(async () => {
         wbCheck.deluxeTemplateNodes !== 16 ||
         !wbCheck.smartUvRetexRendered ||
         !wbCheck.parametricRatioReady ||
+        wbCheck.splitRefineDesignNodes !== 2 ||
         !wbCheck.hasMaskNode ||
         !wbCheck.hasImportTripoBtn ||
         !wbCheck.hasVpRigBtn ||
