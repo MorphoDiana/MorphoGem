@@ -12,13 +12,17 @@ import {
   validateProject,
 } from './mgem-project.mjs';
 import {
+  GRAPH_VIEWS_4,
   ensureNodeGraph,
   getNode,
   incomingEdges,
   isMeshNodeType,
   nodeInputStamp,
   pruneUnusedGraphDocuments,
+  resolveDownstreamScorerNode,
+  resolveUpstreamViewsNode,
   selectAi2DTargets,
+  selectAiPipelineTargets,
 } from './node-graph.mjs';
 import {initNodeCanvas} from './node-canvas.mjs';
 import {initViewport3D} from './viewport-3d.mjs';
@@ -263,14 +267,6 @@ async function mergeCompletedAiViewsFromServer(targetNodeIds = []) {
   const diskGraph = ensureNodeGraph(diskProj);
   const liveGraph = ensureNodeGraph(state.project);
 
-  const targetSet = new Set(
-    Array.isArray(targetNodeIds) && targetNodeIds.length
-      ? targetNodeIds
-      : diskGraph.nodes
-          .filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views')
-          .map(n => n.id)
-  );
-
   const existingDocPaths = new Set((state.project.documents || []).map(d => d.path));
   const copyDocIfNeeded = docRef => {
     if (!docRef?.path) return;
@@ -285,32 +281,94 @@ async function mergeCompletedAiViewsFromServer(targetNodeIds = []) {
     }
   };
 
+  // Merge any newly spawned nodes & edges (e.g. from `register-auto-split`) cleanly into liveGraph
+  const liveNodeIds = new Set(liveGraph.nodes.map(n => n.id));
+  let addedNodeCount = 0;
+  for (const dn of diskGraph.nodes) {
+    if (!liveNodeIds.has(dn.id)) {
+      liveGraph.nodes.push(structuredClone(dn));
+      liveNodeIds.add(dn.id);
+      addedNodeCount++;
+    }
+  }
+  const liveEdgeKeys = new Set(liveGraph.edges.map(e => `${e.fromNode}:${e.fromPort}->${e.toNode}:${e.toPort}`));
+  for (const de of diskGraph.edges) {
+    const k = `${de.fromNode}:${de.fromPort}->${de.toNode}:${de.toPort}`;
+    if (!liveEdgeKeys.has(k) && liveNodeIds.has(de.fromNode) && liveNodeIds.has(de.toNode)) {
+      liveGraph.edges.push(structuredClone(de));
+      liveEdgeKeys.add(k);
+    }
+  }
+
+  const targetSet = new Set(
+    Array.isArray(targetNodeIds) && targetNodeIds.length
+      ? targetNodeIds
+      : diskGraph.nodes
+          .filter(n => ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer'].includes(n.type))
+          .map(n => n.id)
+  );
+  // Also include downstream model_scorer whenever its blender_model is in targetSet
+  for (const tid of [...targetSet]) {
+    const sc = resolveDownstreamScorerNode(diskGraph, tid);
+    if (sc) targetSet.add(sc.id);
+  }
+
+  let mergedAutoSplit = 0;
   let mergedDesignCount = 0;
   let mergedViewCount = 0;
+  let mergedBlenderCount = 0;
   for (const tid of targetSet) {
     const diskNode = getNode(diskGraph, tid);
     const liveNode = getNode(liveGraph, tid);
     if (!diskNode || !liveNode) continue;
+
+    if (diskNode.type === 'auto_split' && liveNode.type === 'auto_split') {
+      liveNode.data = structuredClone(diskNode.data || liveNode.data);
+      for (const bp of liveNode.data?.bomParts || []) copyDocIfNeeded(bp?.cropImage);
+      mergedAutoSplit++;
+      continue;
+    }
     if (diskNode.type === 'part_design' && liveNode.type === 'part_design') {
       const hasDiskDesign = Boolean(diskNode.data?.image?.path || (Array.isArray(diskNode.data?.revisions) && diskNode.data.revisions.length));
       if (hasDiskDesign) {
         liveNode.data.image = structuredClone(diskNode.data.image || null);
         liveNode.data.revisions = structuredClone(Array.isArray(diskNode.data.revisions) ? diskNode.data.revisions : []);
         liveNode.data.selectedRevisionId = diskNode.data.selectedRevisionId || '';
+        liveNode.data.confirmed = Boolean(diskNode.data.confirmed);
+        liveNode.data.confirmedRevisionId = diskNode.data.confirmedRevisionId || '';
         copyDocIfNeeded(liveNode.data.image);
-        for (const rev of liveNode.data.revisions) {
-          copyDocIfNeeded(rev);
-        }
+        for (const rev of liveNode.data.revisions) copyDocIfNeeded(rev);
         liveNode.data.completedStamp = diskNode.data.completedStamp || nodeInputStamp(liveGraph, liveNode.id);
         mergedDesignCount++;
       }
       continue;
     }
+    if (diskNode.type === 'blender_model' && liveNode.type === 'blender_model') {
+      liveNode.params.stage = diskNode.params?.stage || liveNode.params.stage;
+      liveNode.data = structuredClone(diskNode.data || liveNode.data);
+      liveNode.data.runtimeStatus = '';
+      for (const c of liveNode.data?.candidates || []) {
+        copyDocIfNeeded(c);
+        for (const r of c?.resources || []) copyDocIfNeeded(r);
+      }
+      if (diskProj.placements?.[liveNode.id]) {
+        state.project.placements ??= {};
+        state.project.placements[liveNode.id] ??= structuredClone(diskProj.placements[liveNode.id]);
+      }
+      mergedBlenderCount++;
+      continue;
+    }
+    if (diskNode.type === 'model_scorer' && liveNode.type === 'model_scorer') {
+      liveNode.data = structuredClone(diskNode.data || liveNode.data);
+      liveNode.data.runtimeStatus = '';
+      copyDocIfNeeded(liveNode.data?.boardImage);
+      for (const h of liveNode.data?.history || []) copyDocIfNeeded(h?.boardImage);
+      mergedBlenderCount++;
+      continue;
+    }
     if (diskNode.data?.views) {
       liveNode.data.views = structuredClone(diskNode.data.views);
-      for (const vDoc of Object.values(diskNode.data.views)) {
-        copyDocIfNeeded(vDoc);
-      }
+      for (const vDoc of Object.values(diskNode.data.views)) copyDocIfNeeded(vDoc);
       liveNode.data.completedStamp = diskNode.data.completedStamp || nodeInputStamp(liveGraph, liveNode.id);
       mergedViewCount++;
     }
@@ -321,19 +379,18 @@ async function mergeCompletedAiViewsFromServer(targetNodeIds = []) {
   updateLockStateFromRequest(null);
   canvasCtrl.clearBlobUrls();
   canvasCtrl.render();
+  if (mergedBlenderCount > 0) {
+    void viewportCtrl.sync();
+  }
   await flushSaveNow();
-  showToast(
-    mergedDesignCount > 0 && mergedViewCount === 0
-      ? tr(
-          '✨ 阶段一拆分件/设计细化已完成并热刷新回画布！可继续输入细化要求迭代，或满意后生成下游正交四视图。',
-          '✨ Stage 1 part split / design refinement registered! Refine further or trigger downstream 4-views when satisfied.'
-        )
-      : tr(
-          '✨ AI 多视图拆解已完成，新视图已无损合并回节点并自动解锁！',
-          '✨ AI orthographic views registered & nodes unlocked!'
-        ),
-    4800
-  );
+  const toastMsg = mergedAutoSplit > 0
+    ? tr(`✨ 自动拆件规划已完成并热同步到画布（新增 ${addedNodeCount} 个下游节点）！`, `✨ Auto-Split BOM synced to canvas (${addedNodeCount} new downstream nodes)!`)
+    : mergedBlenderCount > 0
+      ? tr('🧊 BlenderMCP 阶段建模与打分结果已热同步回画布并更新 3D 视口！', '🧊 BlenderMCP stage mesh & score report synced to canvas & 3D viewport!')
+      : mergedDesignCount > 0 && mergedViewCount === 0
+        ? tr('✨ 拆分件/细化已完成并热刷新！请检视并点击「✓ 确认定稿」以解锁下游多视图。', '✨ Part split/refinement synced! Inspect and click "Confirm Design" to unlock multi-views.')
+        : tr('✨ AI 多视图拆解已完成，新视图已无损合并回节点并自动解锁！', '✨ AI orthographic views registered & nodes unlocked!');
+  showToast(toastMsg, 5000);
 }
 
 let pollBusy = false;
@@ -494,26 +551,47 @@ const hooks = {
     canvasCtrl?.render?.();
     try {
       const g = ensureNodeGraph(state.project);
-      const selection = selectAi2DTargets(g, targetNodeIds);
+      const selection = selectAiPipelineTargets(g, targetNodeIds);
       const blockedOnUpstreamDesign = selection.targets.find(t => {
+        if (t.type !== 'part_views' && t.type !== 'balance_views') return false;
         const se = incomingEdges(g, t.id, 'source')[0];
         const up = se ? getNode(g, se.fromNode) : null;
-        return up?.type === 'part_design' && !up.data?.image?.sha256;
+        return up?.type === 'part_design' && (!up.data?.image?.sha256 || (up.params?.requireConfirm && !up.data?.confirmed));
       });
       if (blockedOnUpstreamDesign) {
         const se = incomingEdges(g, blockedOnUpstreamDesign.id, 'source')[0];
         const up = se ? getNode(g, se.fromNode) : null;
+        const needsConfirmOnly = Boolean(up?.data?.image?.sha256 && up?.params?.requireConfirm && !up?.data?.confirmed);
         showToast(
-          tr(
-            `请先完成上游拆分件节点「${up?.params?.partName || up?.id}」的拆件/细化，再生成「${blockedOnUpstreamDesign.params?.partName || blockedOnUpstreamDesign.id}」！`,
-            `Complete upstream Part Design node "${up?.params?.partName || up?.id}" before generating "${blockedOnUpstreamDesign.params?.partName || blockedOnUpstreamDesign.id}"!`
-          ),
+          needsConfirmOnly
+            ? tr(
+                `请先在「${up?.params?.partName || up?.id}」卡片点击「✓ 确认此拆分件定稿」后再生成多视图！`,
+                `Click "Confirm Part Design" on "${up?.params?.partName || up?.id}" before generating multi-views!`
+              )
+            : tr(
+                `请先完成上游拆分件节点「${up?.params?.partName || up?.id}」的拆件/细化，再生成「${blockedOnUpstreamDesign.params?.partName || blockedOnUpstreamDesign.id}」！`,
+                `Complete upstream Part Design node "${up?.params?.partName || up?.id}" before generating "${blockedOnUpstreamDesign.params?.partName || blockedOnUpstreamDesign.id}"!`
+              ),
           5200
         );
         return;
       }
+      if (selection.stage === 'blender_mcp') {
+        const missingViews = selection.targets.find(t => {
+          const pv = resolveUpstreamViewsNode(g, t.id);
+          return !(pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256));
+        });
+        if (missingViews) {
+          showToast(tr('请先完成上游正交多视图拆图，再启动 BlenderMCP 建模与打分闭环！', 'Complete upstream orthographic views before starting BlenderMCP modeling!'), 4800);
+          return;
+        }
+      }
       const srcNode = g.nodes.find(n => n.type === 'source_image');
       const allTargetsSelfReady = selection.targets.length > 0 && selection.targets.every(t => {
+        if (t.type === 'blender_model' || t.type === 'model_scorer') {
+          const pv = resolveUpstreamViewsNode(g, t.id);
+          return Boolean(pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256));
+        }
         if (t.type === 'part_design' && t.data?.image?.sha256) return true;
         const se = incomingEdges(g, t.id, 'source')[0];
         const up = se ? getNode(g, se.fromNode) : null;
@@ -549,9 +627,13 @@ const hooks = {
 
       const dlgTitle = promptDlg.querySelector('[data-i18n="promptModalTitle"]');
       if (dlgTitle) {
-        dlgTitle.textContent = selection.stage === 'part_design'
-          ? tr('✨ 阶段一 · AI 拆分件 / 设计细化指令已生成', '✨ Stage 1 · AI Part Split & Design Refinement Prompt Ready')
-          : tr('✨ AI 正交多视图拆解指令已生成', '✨ AI Orthographic Views Prompt Ready');
+        dlgTitle.textContent = selection.stage === 'auto_split'
+          ? tr('🧩 阶段 0 · AI 自动拆件 BOM 规划指令已生成', '🧩 Stage 0 · AI Auto-Split BOM Prompt Ready')
+          : selection.stage === 'blender_mcp'
+            ? tr('🧊 BlenderMCP 三阶建模与阈值打分闭环指令已生成', '🧊 BlenderMCP 3-Stage Modeling & Scorer Loop Prompt Ready')
+            : selection.stage === 'part_design'
+              ? tr('✨ 阶段一 · AI 拆分件 / 设计细化指令已生成', '✨ Stage 1 · AI Part Split & Design Refinement Prompt Ready')
+              : tr('✨ AI 正交多视图拆解指令已生成', '✨ AI Orthographic Views Prompt Ready');
       }
       promptTextarea.value = state.lastPromptText;
       promptDlg.showModal();
@@ -579,6 +661,52 @@ const hooks = {
     } finally {
       viewsRequestInFlight = false;
       canvasCtrl?.render?.();
+    }
+  },
+  runLocalScorer: async scorerNodeId => {
+    const g = ensureNodeGraph(state.project);
+    const scNode = getNode(g, scorerNodeId);
+    if (!scNode) return;
+    scNode.data.runtimeStatus = tr('正在调用本机 Blender 渲染并执行 V2/5D 打分…', 'Rendering & scoring locally with Blender...');
+    canvasCtrl.render();
+    try {
+      await flushSaveNow();
+      pruneUnusedGraphDocuments(state.project, state.files);
+      const packed = await packProject(state.project, state.files);
+      const res = await fetch('/api/node-graph/run-scorer', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Node-Id': scorerNodeId,
+        },
+        body: packed.bytes,
+      });
+      if (!res.ok) {
+        const errObj = await res.json().catch(() => ({}));
+        throw Error(errObj.error || `本地三维打分失败 (${res.status})`);
+      }
+      const sumHdr = res.headers.get('X-Score-Summary');
+      const summary = sumHdr ? JSON.parse(decodeURIComponent(sumHdr)) : null;
+      const retBytes = new Uint8Array(await res.arrayBuffer());
+      const {project: retProj, files: retFiles} = await unpackProject(retBytes);
+      state.project = retProj;
+      state.files = retFiles;
+      canvasCtrl.clearBlobUrls();
+      canvasCtrl.render();
+      void viewportCtrl.sync();
+      await flushSaveNow();
+      if (summary) {
+        showToast(
+          summary.passed
+            ? tr(`🎯 本机打分达标：${summary.stage} ${summary.score}% ≥ ${summary.targetScore}% ✓（下一阶段：${summary.nextStage}）`, `🎯 Score Passed: ${summary.stage} ${summary.score}% >= ${summary.targetScore}%`)
+            : tr(`⚠ 本机打分未达标：${summary.stage} ${summary.score}% < ${summary.targetScore}%（请查看 4 列诊断看板或复制修补指令）`, `⚠ Below threshold: ${summary.stage} ${summary.score}% < ${summary.targetScore}%`),
+          5200
+        );
+      }
+    } catch (err) {
+      scNode.data.runtimeStatus = '';
+      canvasCtrl.render();
+      showToast(err?.message || String(err), 5200);
     }
   },
   fetchTripoAssets: async () => {
@@ -804,8 +932,9 @@ function applyLocaleToDOM() {
   setTxt('#ngFitCanvas', '适应全图', 'Fit Graph');
   setTxt('#ngInspectAllViewsBtn', '🔍 全图识图总览', '🔍 Views Overview');
   setTxt('#ngExportViewsBtn', '📤 导出视图', '📤 Export Views');
-  setTxt('#ngRequestViews', '✨ 复制 AI 拆图指令', '✨ Copy AI Views Prompt');
-  setTxt('#ngRunAllTripo', '▶ 一键直跑 3D 节点', '▶ Run Tripo 3D Nodes');
+  setTxt('#ngBlenderMcpBtn', '🔌 BlenderMCP', '🔌 BlenderMCP');
+  setTxt('#ngRunAllTripo', '▶ Tripo(可选)', '▶ Tripo (Opt)');
+  canvasCtrl?.render?.();
   setTxt(
     '#ngFooterHint',
     'Space / Shift+A 搜索添加节点与分支 · Del / X 删除 · Shift+D 克隆 · G 抓取移动 · B / Shift+左键 框选 · Alt+左键划断连线 · 拖线松手自动建节点',
@@ -842,11 +971,11 @@ document.querySelector('#newProjectBtn').onclick = async () => {
     showToast(tr('请先等待当前 AI 任务完成或点击取消锁定后再新建项目', 'Finish or cancel the active AI lock before creating a new project'));
     return;
   }
-  const fresh = createNewProject({locale: getLocale()});
+  const fresh = createNewProject({locale: getLocale(), preset: 'blender_mcp_auto_pipeline'});
   await hooks.commit(fresh, new Map());
   canvasCtrl.setWorkspaceMode('canvas');
   canvasCtrl.fitCanvas();
-  showToast(tr('✓ 已创建全新角色工程', '✓ Created new character project'));
+  showToast(tr('✓ 已创建全新 BlenderMCP 闭环建模工程', '✓ Created new BlenderMCP closed-loop project'));
 };
 
 document.querySelector('#openProjectInput').onchange = async ev => {

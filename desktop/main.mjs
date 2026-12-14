@@ -1435,12 +1435,35 @@ app.whenReady().then(async () => {
         const firstPv = document.querySelector('#ngNodesLayer .ng-node[data-type="part_views"]');
         const sixViewCells = firstPv ? firstPv.querySelectorAll('.ng-views-grid .ng-view-cell').length : 0;
         const tplSel = document.getElementById('ngTemplateSelect');
-        tplSel.value = 'mask_custom_split';
+        tplSel.value = 'blender_mcp_auto_pipeline';
         tplSel.dispatchEvent(new Event('change', { bubbles: true }));
         return { cnt, sixViewCells };
       })()`);
       wbCheck.splitRefineDesignNodes = splitRefineCheck.cnt;
       wbCheck.splitRefineSixViewCells = splitRefineCheck.sixViewCells;
+      await new Promise(r => setTimeout(r, 250));
+      const blenderMcpCheck = await workbenchView.webContents.executeJavaScript(`(() => {
+        const hasAutoSplit = !!document.querySelector('#ngNodesLayer .ng-node[data-type="auto_split"]');
+        const hasConfirmBtn = !!document.querySelector('#ngNodesLayer .ng-node[data-type="part_design"] .ng-confirm-design-btn');
+        const hasBlenderModel = !!document.querySelector('#ngNodesLayer .ng-node[data-type="blender_model"]');
+        const stageStepCount = document.querySelectorAll('#ngNodesLayer .ng-node[data-type="blender_model"] .ng-stage-stepper .ng-stage-step').length;
+        const hasModelScorer = !!document.querySelector('#ngNodesLayer .ng-node[data-type="model_scorer"]');
+        const hasThresholdInput = !!document.querySelector('#ngNodesLayer .ng-node[data-type="model_scorer"] .ng-scorer-threshold-input');
+        const hasBlenderMcpToolbarBtn = !!document.getElementById('ngBlenderMcpBtn');
+        const tplSel = document.getElementById('ngTemplateSelect');
+        tplSel.value = 'mask_custom_split';
+        tplSel.dispatchEvent(new Event('change', { bubbles: true }));
+        return { hasAutoSplit, hasConfirmBtn, hasBlenderModel, stageStepCount, hasModelScorer, hasThresholdInput, hasBlenderMcpToolbarBtn };
+      })()`);
+      wbCheck.blenderMcpPipelineOk = Boolean(
+        blenderMcpCheck.hasAutoSplit &&
+        blenderMcpCheck.hasConfirmBtn &&
+        blenderMcpCheck.hasBlenderModel &&
+        blenderMcpCheck.stageStepCount >= 6 &&
+        blenderMcpCheck.hasModelScorer &&
+        blenderMcpCheck.hasThresholdInput &&
+        blenderMcpCheck.hasBlenderMcpToolbarBtn
+      );
       await new Promise(r => setTimeout(r, 550));
       // Test real end-to-end lock -> per-node buttons stay enabled -> single-node unlock clears lock!
       const curBytes = await (await fetch(`${workbenchSrv.url}/api/session/file`, { headers: { host: new URL(workbenchSrv.url).host } })).arrayBuffer();
@@ -1611,6 +1634,7 @@ app.whenReady().then(async () => {
         !wbCheck.parametricRatioReady ||
         wbCheck.splitRefineDesignNodes !== 2 ||
         wbCheck.splitRefineSixViewCells !== 6 ||
+        !wbCheck.blenderMcpPipelineOk ||
         !wbCheck.hasMaskNode ||
         !wbCheck.hasImportTripoBtn ||
         !wbCheck.hasVpRigBtn ||

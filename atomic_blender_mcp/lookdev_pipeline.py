@@ -1,0 +1,726 @@
+"""MorphoGem 3-Stage Blender Look-Dev, Multi-View Projection & Orthographic Audit Renderer.
+
+Runs inside Blender (4.2+ / 5.2+):
+  - Stage 1 (`clay`)     : Neutral AO+Bevel Clay material override + 4/6-view orthographic transparent render
+  - Stage 2 (`coloring`) : Compact UV_LookDev (margin=0.002) + 3D Z-Buffer multi-view delighted albedo projection
+                           (`T_Albedo_<part>.png`) + flat/delighted orthographic render + FBX export
+  - Stage 3 (`material`) : Stylized PBR + Dual-Scale Colored AO (Micro 0.09m x Macro 0.48m) + cavity roughness lift
+                           + Blender 5.2 Studio 3-Band Dome & Compositor Bloom (`scene.compositing_node_group`)
+                           + studio orthographic render + packed FBX/GLB export
+
+CLI Usage (inside Blender):
+  blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
+    --python atomic_blender_mcp/lookdev_pipeline.py -- \
+    --mode render_stage --fbx part.fbx --stage clay --views front,left,right,back,top,bottom --out_dir ./out
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import bpy
+import numpy as np
+from mathutils import Euler, Vector
+from mathutils.bvhtree import BVHTree
+
+
+# MorphoGem Orthographic 6-View Camera Directions (Blender Z-up, object front facing -Y)
+ORTHO_VIEW_DIRS: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {
+    # view_name: (unit_offset_dir_from_center, euler_xyz_deg)
+    "front":  ((0.0, -1.0, 0.0), (90.0, 0.0, 0.0)),
+    "back":   ((0.0,  1.0, 0.0), (90.0, 0.0, 180.0)),
+    "left":   ((-1.0, 0.0, 0.0), (90.0, 0.0, -90.0)),
+    "right":  (( 1.0, 0.0, 0.0), (90.0, 0.0, 90.0)),
+    "side":   (( 1.0, 0.0, 0.0), (90.0, 0.0, 90.0)),
+    "top":    ((0.0, 0.0,  1.0), (0.0, 0.0, 0.0)),
+    "bottom": ((0.0, 0.0, -1.0), (180.0, 0.0, 0.0)),
+}
+
+
+def _enable_fast_render_engine(scene: bpy.types.Scene, samples: int = 24, prefer_cycles: bool = False) -> str:
+    if prefer_cycles:
+        scene.render.engine = "CYCLES"
+        scene.cycles.samples = max(12, int(samples))
+        scene.cycles.use_adaptive_sampling = True
+        scene.cycles.adaptive_threshold = 0.03
+        scene.cycles.use_denoising = True
+        scene.cycles.max_bounces = 6
+        scene.cycles.diffuse_bounces = 3
+        scene.cycles.glossy_bounces = 3
+        scene.cycles.device = "CPU"
+        try:
+            prefs = bpy.context.preferences.addons["cycles"].preferences
+            for dev_type in ("OPTIX", "CUDA"):
+                try:
+                    prefs.compute_device_type = dev_type
+                    prefs.get_devices()
+                    if any(d.type == dev_type for d in prefs.devices):
+                        for d in prefs.devices:
+                            d.use = (d.type == dev_type)
+                        scene.cycles.device = "GPU"
+                        return f"CYCLES_{dev_type}"
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return "CYCLES_CPU"
+
+    # Prefer EEVEE Next / EEVEE for fast interactive scoring passes when available
+    for eng in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE", "CYCLES"):
+        try:
+            scene.render.engine = eng
+            if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
+                scene.eevee.taa_render_samples = max(16, int(samples))
+            return eng
+        except Exception:
+            continue
+    return scene.render.engine
+
+
+def compute_meshes_world_bounds(mesh_objs: Sequence[bpy.types.Object]) -> Tuple[Vector, Vector, Vector, float]:
+    """Return `(vmin, vmax, center, max_dim)` across all given mesh objects."""
+    xs, ys, zs = [], [], []
+    deps = bpy.context.evaluated_depsgraph_get()
+    for obj in mesh_objs:
+        if obj.type != "MESH":
+            continue
+        ev = obj.evaluated_get(deps)
+        mw = ev.matrix_world
+        for corner in ev.bound_box:
+            wc = mw @ Vector(corner)
+            xs.append(wc.x)
+            ys.append(wc.y)
+            zs.append(wc.z)
+    if not xs:
+        return Vector((-0.5, -0.5, 0.0)), Vector((0.5, 0.5, 1.0)), Vector((0.0, 0.0, 0.5)), 1.0
+    vmin = Vector((min(xs), min(ys), min(zs)))
+    vmax = Vector((max(xs), max(ys), max(zs)))
+    center = (vmin + vmax) * 0.5
+    dims = vmax - vmin
+    max_dim = max(0.05, dims.x, dims.y, dims.z)
+    return vmin, vmax, center, max_dim
+
+
+def build_clay_override_material(name: str = "MorphoGem_ClayAuditMat") -> bpy.types.Material:
+    """Neutral gray Clay material with Ambient Occlusion cavity & Bevel softening (zero color bias!)."""
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (540, 0)
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (220, 0)
+    bsdf.inputs["Roughness"].default_value = 0.52
+    bsdf.inputs["Metallic"].default_value = 0.0
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.45
+
+    ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
+    ao.samples = 12
+    ao.inputs["Distance"].default_value = 0.16
+    ao.location = (-360, 120)
+
+    mix_col = nt.nodes.new("ShaderNodeMix")
+    mix_col.data_type = "RGBA"
+    mix_col.blend_type = "MIX"
+    mix_col.clamp_factor = True
+    mix_col.location = (-60, 120)
+    mix_col.inputs[6].default_value = (0.26, 0.27, 0.30, 1.0)
+    mix_col.inputs[7].default_value = (0.64, 0.65, 0.68, 1.0)
+
+    nt.links.new(ao.outputs["AO"], mix_col.inputs["Factor"])
+    nt.links.new(mix_col.outputs[2], bsdf.inputs["Base Color"])
+
+    try:
+        bevel = nt.nodes.new("ShaderNodeBevel")
+        bevel.samples = 4
+        bevel.inputs["Radius"].default_value = 0.004
+        bevel.location = (-60, -140)
+        nt.links.new(bevel.outputs["Normal"], bsdf.inputs["Normal"])
+    except Exception:
+        pass
+
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    return mat
+
+
+def setup_blender52_studio_lighting_and_compositor(
+    scene: bpy.types.Scene,
+    center: Vector,
+    max_dim: float,
+    stage: str = "material",
+) -> None:
+    """Configure clean studio lighting, 3-band reflection dome, and Blender 5.2 compositor Bloom."""
+    for obj in list(bpy.data.objects):
+        if obj.type == "LIGHT" and obj.name.startswith("MG_StageLight_"):
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+    # Color management
+    try:
+        scene.view_settings.view_transform = "Standard" if stage == "coloring" else "AgX"
+        scene.view_settings.look = "None" if stage == "coloring" else "AgX - Medium High Contrast"
+    except Exception:
+        scene.view_settings.view_transform = "Standard"
+        scene.view_settings.look = "None"
+    scene.view_settings.exposure = 0.0 if stage == "coloring" else 0.08
+    scene.view_settings.gamma = 1.0
+
+    # World 3-band reflection dome (camera ray stays transparent via film_transparent=True)
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("MG_StudioWorld")
+    scene.world.use_nodes = True
+    wnt = scene.world.node_tree
+    wnt.nodes.clear()
+    w_out = wnt.nodes.new("ShaderNodeOutputWorld")
+    w_bg = wnt.nodes.new("ShaderNodeBackground")
+
+    if stage == "coloring":
+        w_bg.inputs[0].default_value = (1.0, 1.0, 1.0, 1.0)
+        w_bg.inputs[1].default_value = 1.05
+        wnt.links.new(w_bg.outputs["Background"], w_out.inputs["Surface"])
+    else:
+        w_tc = wnt.nodes.new("ShaderNodeTexCoord")
+        w_sep = wnt.nodes.new("ShaderNodeSeparateXYZ")
+        w_ramp = wnt.nodes.new("ShaderNodeValToRGB")
+        w_ramp.color_ramp.elements[0].position = 0.0
+        w_ramp.color_ramp.elements[0].color = (0.48, 0.48, 0.54, 1.0)
+        e_mid = w_ramp.color_ramp.elements.new(0.46)
+        e_mid.color = (0.32, 0.33, 0.40, 1.0)
+        w_ramp.color_ramp.elements[1].position = 0.78
+        w_ramp.color_ramp.elements[1].color = (0.72, 0.75, 0.88, 1.0)
+        e_top = w_ramp.color_ramp.elements.new(0.95)
+        e_top.color = (1.45, 1.44, 1.52, 1.0)
+        wnt.links.new(w_tc.outputs["Generated"], w_sep.inputs["Vector"])
+        wnt.links.new(w_sep.outputs["Z"], w_ramp.inputs["Fac"])
+        wnt.links.new(w_ramp.outputs["Color"], w_bg.inputs[0])
+        w_bg.inputs[1].default_value = 0.52 if stage == "material" else 0.42
+        wnt.links.new(w_bg.outputs["Background"], w_out.inputs["Surface"])
+
+    # Studio 3-point softbox rig scaled proportionally to part bounds
+    dist = max(2.2, max_dim * 2.6)
+    e_scale = (dist / 3.0) ** 2
+    if stage != "coloring":
+        rig = [
+            ("MG_StageLight_Key",  Vector((0.70, -1.00, 0.95)), 260.0 * e_scale, (1.0, 0.98, 0.95), dist * 0.55),
+            ("MG_StageLight_Fill", Vector((-0.95, -0.55, 0.45)), 110.0 * e_scale, (0.86, 0.91, 1.0), dist * 0.75),
+            ("MG_StageLight_Rim",  Vector((-0.35,  1.05, 0.80)), 145.0 * e_scale, (0.94, 0.94, 1.0), dist * 0.60),
+        ]
+        for lname, dvec, energy, col, lsize in rig:
+            ld = bpy.data.lights.new(lname, type="AREA")
+            ld.energy = float(energy)
+            ld.size = float(lsize)
+            ld.color = col
+            ld.shape = "DISK"
+            lo = bpy.data.objects.new(lname, ld)
+            scene.collection.objects.link(lo)
+            lo.location = center + dvec.normalized() * dist
+            lo.rotation_euler = (center - lo.location).to_track_quat("-Z", "Y").to_euler()
+
+    # Blender 5.2+ Compositor Bloom (strictly using `scene.compositing_node_group` + `NodeGroupOutput`)
+    if stage == "material" and hasattr(scene, "compositing_node_group"):
+        try:
+            ng = bpy.data.node_groups.get("MG_LookDev_Comp") or bpy.data.node_groups.new(
+                "MG_LookDev_Comp", "CompositorNodeTree"
+            )
+            ng.nodes.clear()
+            has_out = any(
+                item.item_type == "SOCKET" and item.in_out == "OUTPUT" for item in ng.interface.items_tree
+            )
+            if not has_out:
+                ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+            scene.compositing_node_group = ng
+            rl = ng.nodes.new("CompositorNodeRLayers")
+            gl = ng.nodes.new("CompositorNodeGlare")
+            go = ng.nodes.new("NodeGroupOutput")
+            for sname, sval in (
+                ("Type", "Bloom"),
+                ("Quality", "High"),
+                ("Threshold", 1.2),
+                ("Strength", 0.22),
+                ("Size", 0.62),
+            ):
+                if sname in gl.inputs:
+                    try:
+                        gl.inputs[sname].default_value = sval
+                    except Exception:
+                        pass
+            ng.links.new(rl.outputs["Image"], gl.inputs["Image"])
+            ng.links.new(gl.outputs["Image"], go.inputs[0])
+        except Exception:
+            pass
+
+
+def apply_dual_scale_stylized_pbr(
+    mesh_objs: Sequence[bpy.types.Object],
+    micro_ao_dist: float = 0.09,
+    macro_ao_dist: float = 0.48,
+    cavity_rough_lift: float = 0.22,
+    metallic_default: float = 0.35,
+    roughness_default: float = 0.36,
+) -> int:
+    """Upgrade mesh materials in-place with Dual-Scale Colored AO (Micro 0.09m x Macro 0.48m)
+    and cavity roughness lift while preserving existing Base Color image textures!
+    """
+    upgraded = 0
+    seen = set()
+    for obj in mesh_objs:
+        if obj.type != "MESH":
+            continue
+        if not obj.data.materials:
+            m = bpy.data.materials.new(f"MG_StylizedPBR_{obj.name}")
+            obj.data.materials.append(m)
+        for slot in obj.material_slots:
+            mat = slot.material
+            if not mat or mat in seen:
+                continue
+            seen.add(mat)
+            mat.use_nodes = True
+            nt = mat.node_tree
+
+            # Extract any existing Base Color texture or color value before rebuilding cleanly
+            existing_img = None
+            existing_col = (0.58, 0.58, 0.62, 1.0)
+            existing_metal = metallic_default
+            existing_rough = roughness_default
+            for n in nt.nodes:
+                if n.type == "TEX_IMAGE" and n.image is not None and existing_img is None:
+                    existing_img = n.image
+                if n.type == "BSDF_PRINCIPLED":
+                    try:
+                        existing_col = tuple(n.inputs["Base Color"].default_value)
+                        existing_metal = float(n.inputs["Metallic"].default_value)
+                        existing_rough = float(n.inputs["Roughness"].default_value)
+                    except Exception:
+                        pass
+
+            nt.nodes.clear()
+            out = nt.nodes.new("ShaderNodeOutputMaterial")
+            out.location = (760, 0)
+            bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+            bsdf.location = (440, 0)
+            bsdf.inputs["Metallic"].default_value = existing_metal
+            if "Coat Weight" in bsdf.inputs:
+                bsdf.inputs["Coat Weight"].default_value = 0.16
+                bsdf.inputs["Coat Roughness"].default_value = 0.18
+            nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+            # Dual-Scale AO: tight micro crevices (0.09m) x broad macro occlusion (0.48m)
+            ao_mi = nt.nodes.new("ShaderNodeAmbientOcclusion")
+            ao_mi.samples = 16
+            ao_mi.inputs["Distance"].default_value = float(micro_ao_dist)
+            ao_mi.location = (-720, 260)
+
+            ao_ma = nt.nodes.new("ShaderNodeAmbientOcclusion")
+            ao_ma.samples = 16
+            ao_ma.inputs["Distance"].default_value = float(macro_ao_dist)
+            ao_ma.location = (-720, 40)
+
+            ao_mul = nt.nodes.new("ShaderNodeMath")
+            ao_mul.operation = "MULTIPLY"
+            ao_mul.location = (-460, 160)
+            nt.links.new(ao_mi.outputs["AO"], ao_mul.inputs[0])
+            nt.links.new(ao_ma.outputs["AO"], ao_mul.inputs[1])
+
+            ao_ramp = nt.nodes.new("ShaderNodeValToRGB")
+            ao_ramp.location = (-260, 160)
+            ao_ramp.color_ramp.elements[0].position = 0.18
+            ao_ramp.color_ramp.elements[0].color = (0.38, 0.34, 0.46, 1.0)  # Stylized cool-violet colored AO shadow
+            ao_ramp.color_ramp.elements[1].position = 0.88
+            ao_ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+            nt.links.new(ao_mul.outputs["Value"], ao_ramp.inputs["Fac"])
+
+            # Multiply Dual-Scale Colored AO onto Albedo (Texture or BaseColor)
+            mix_albedo = nt.nodes.new("ShaderNodeMix")
+            mix_albedo.data_type = "RGBA"
+            mix_albedo.blend_type = "MULTIPLY"
+            mix_albedo.inputs["Factor"].default_value = 0.72
+            mix_albedo.location = (120, 180)
+            if existing_img is not None:
+                tex = nt.nodes.new("ShaderNodeTexImage")
+                tex.image = existing_img
+                tex.location = (-260, 380)
+                nt.links.new(tex.outputs["Color"], mix_albedo.inputs[6])
+            else:
+                mix_albedo.inputs[6].default_value = existing_col
+            nt.links.new(ao_ramp.outputs["Color"], mix_albedo.inputs[7])
+            nt.links.new(mix_albedo.outputs[2], bsdf.inputs["Base Color"])
+
+            # Cavity roughness lift (crevices get matte while exposed bevels gleam)
+            inv_ao = nt.nodes.new("ShaderNodeMath")
+            inv_ao.operation = "SUBTRACT"
+            inv_ao.inputs[0].default_value = 1.0
+            inv_ao.location = (-260, -120)
+            nt.links.new(ao_mul.outputs["Value"], inv_ao.inputs[1])
+
+            r_lift = nt.nodes.new("ShaderNodeMath")
+            r_lift.operation = "MULTIPLY_ADD"
+            r_lift.inputs[1].default_value = float(cavity_rough_lift)
+            r_lift.inputs[2].default_value = float(existing_rough)
+            r_lift.use_clamp = True
+            r_lift.location = (80, -120)
+            nt.links.new(inv_ao.outputs["Value"], r_lift.inputs[0])
+            nt.links.new(r_lift.outputs["Value"], bsdf.inputs["Roughness"])
+
+            # Subtle Bevel normal softening
+            try:
+                bevel = nt.nodes.new("ShaderNodeBevel")
+                bevel.samples = 4
+                bevel.inputs["Radius"].default_value = 0.003
+                bevel.location = (120, -280)
+                nt.links.new(bevel.outputs["Normal"], bsdf.inputs["Normal"])
+            except Exception:
+                pass
+            upgraded += 1
+    return upgraded
+
+
+def ensure_compact_uv_lookdev(mesh_objs: Sequence[bpy.types.Object], island_margin: float = 0.002) -> None:
+    """Create compact `UV_LookDev` Smart UV map (`angle_limit=58 deg`, `island_margin=0.002`)."""
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in mesh_objs:
+        if obj.type != "MESH" or len(obj.data.polygons) == 0:
+            continue
+        uv_layer = obj.data.uv_layers.get("UV_LookDev") or obj.data.uv_layers.new(name="UV_LookDev")
+        obj.data.uv_layers.active = uv_layer
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        try:
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_all(action="SELECT")
+            bpy.ops.uv.smart_project(
+                angle_limit=math.radians(58.0),
+                island_margin=float(island_margin),
+                scale_to_bounds=True,
+            )
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            except Exception:
+                pass
+        obj.select_set(False)
+
+
+def project_multiview_albedo_texture(
+    mesh_objs: Sequence[bpy.types.Object],
+    ref_view_paths: Dict[str, str],
+    out_png_path: str,
+    tex_size: int = 1024,
+) -> Optional[str]:
+    """Stage 2 Coloring: Project upstream multi-view RGBA blueprints onto `UV_LookDev` via 3D Z-buffer
+    visibility raycasting (`BVHTree`) + directional normal weighting to synthesize `T_Albedo_<part>.png`.
+    """
+    from PIL import Image
+
+    loaded_views = {}
+    for vname, vpath in ref_view_paths.items():
+        if vname not in ORTHO_VIEW_DIRS or not vpath or not os.path.isfile(vpath):
+            continue
+        arr = np.array(Image.open(vpath).convert("RGBA"), dtype=np.uint8)
+        alpha = arr[:, :, 3] > 28
+        ys, xs = np.where(alpha)
+        if len(xs) < 16:
+            continue
+        loaded_views[vname] = {
+            "rgb": arr[:, :, :3].astype(np.float32) / 255.0,
+            "alpha": alpha,
+            "bbox": (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())),
+            "h": arr.shape[0],
+            "w": arr.shape[1],
+        }
+    if not loaded_views:
+        return None
+
+    ensure_compact_uv_lookdev(mesh_objs, island_margin=0.002)
+    vmin, vmax, center, max_dim = compute_meshes_world_bounds(mesh_objs)
+    dims = vmax - vmin
+
+    # Build combined world-space BVH for self-occlusion checks
+    deps = bpy.context.evaluated_depsgraph_get()
+    all_verts = []
+    all_tris = []
+    v_off = 0
+    for obj in mesh_objs:
+        if obj.type != "MESH":
+            continue
+        ev = obj.evaluated_get(deps)
+        me = ev.to_mesh()
+        me.calc_loop_triangles()
+        mw = ev.matrix_world
+        for v in me.vertices:
+            all_verts.append(mw @ v.co)
+        for lt in me.loop_triangles:
+            all_tris.append((lt.vertices[0] + v_off, lt.vertices[1] + v_off, lt.vertices[2] + v_off))
+        v_off += len(me.vertices)
+        ev.to_mesh_clear()
+
+    bvh = BVHTree.FromPolygons(all_verts, all_tris) if all_tris else None
+
+    # Sample per-polygon world center & normal and paint onto UV canvas
+    tex_acc = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
+    tex_wt = np.zeros((tex_size, tex_size), dtype=np.float32)
+
+    def _project_point_to_view_uv(pt: Vector, vname: str) -> Tuple[float, float]:
+        # Map object bounding box proportionally to reference foreground bbox
+        dx = max(1e-4, dims.x)
+        dy = max(1e-4, dims.y)
+        dz = max(1e-4, dims.z)
+        nx = (pt.x - vmin.x) / dx
+        ny = (pt.y - vmin.y) / dy
+        nz = (pt.z - vmin.z) / dz
+        if vname == "front":
+            return nx, 1.0 - nz
+        if vname == "back":
+            return 1.0 - nx, 1.0 - nz
+        if vname == "left":
+            return 1.0 - ny, 1.0 - nz
+        if vname in ("right", "side"):
+            return ny, 1.0 - nz
+        if vname == "top":
+            return nx, 1.0 - ny
+        if vname == "bottom":
+            return nx, ny
+        return nx, 1.0 - nz
+
+    import cv2
+
+    for obj in mesh_objs:
+        if obj.type != "MESH":
+            continue
+        me = obj.data
+        uv_layer = me.uv_layers.get("UV_LookDev") or me.uv_layers.active
+        if uv_layer is None:
+            continue
+        mw = obj.matrix_world
+        n_mat = mw.to_3x3().inverted_safe().transposed()
+
+        for poly in me.polygons:
+            wc = mw @ poly.center
+            wn = (n_mat @ poly.normal).normalized()
+            col_sum = np.zeros(3, dtype=np.float32)
+            w_sum = 0.0
+
+            for vname, vdata in loaded_views.items():
+                cam_dir = Vector(ORTHO_VIEW_DIRS[vname][0]).normalized()
+                ndot = float(wn.dot(cam_dir))
+                if ndot <= 0.12:
+                    continue
+                if bvh is not None:
+                    origin = wc + wn * 0.0025
+                    hit_loc, _, _, hit_dist = bvh.ray_cast(origin, cam_dir, max_dim * 4.0)
+                    if hit_loc is not None and hit_dist > 0.003:
+                        continue
+                fu, fv = _project_point_to_view_uv(wc, vname)
+                x0, y0, x1, y1 = vdata["bbox"]
+                px = int(round(x0 + max(0.0, min(1.0, fu)) * max(1, x1 - x0)))
+                py = int(round(y0 + max(0.0, min(1.0, fv)) * max(1, y1 - y0)))
+                px = max(0, min(vdata["w"] - 1, px))
+                py = max(0, min(vdata["h"] - 1, py))
+                if not vdata["alpha"][py, px]:
+                    continue
+                wt = ndot ** 2.2
+                col_sum += vdata["rgb"][py, px] * wt
+                w_sum += wt
+
+            if w_sum <= 1e-5:
+                continue
+            avg_col = col_sum / w_sum
+            uv_pts = []
+            for li in poly.loop_indices:
+                uv = uv_layer.data[li].uv
+                ux = int(round(max(0.0, min(1.0, uv.x)) * (tex_size - 1)))
+                uy = int(round((1.0 - max(0.0, min(1.0, uv.y))) * (tex_size - 1)))
+                uv_pts.append([ux, uy])
+            if len(uv_pts) >= 3:
+                poly_np = np.array([uv_pts], dtype=np.int32)
+                mask_p = np.zeros((tex_size, tex_size), dtype=np.uint8)
+                cv2.fillPoly(mask_p, poly_np, 1)
+                sel = mask_p > 0
+                tex_acc[sel] += avg_col
+                tex_wt[sel] += 1.0
+
+    # Dilate painted islands slightly to prevent UV seam bleeding
+    valid = tex_wt > 0
+    rgb_out = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
+    if np.any(valid):
+        rgb_out[valid] = tex_acc[valid] / tex_wt[valid, None]
+        mean_fg = rgb_out[valid].mean(axis=0)
+        rgb_out[~valid] = mean_fg
+        # 4-pass seam padding
+        u8 = np.clip(rgb_out * 255.0, 0, 255).astype(np.uint8)
+        v_mask = valid.astype(np.uint8)
+        k3 = np.ones((3, 3), dtype=np.uint8)
+        for _ in range(6):
+            dil = cv2.dilate(u8, k3)
+            nv = cv2.dilate(v_mask, k3)
+            fill = (nv > 0) & (v_mask == 0)
+            u8[fill] = dil[fill]
+            v_mask = nv
+    else:
+        u8 = np.full((tex_size, tex_size, 3), 186, dtype=np.uint8)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_png_path)), exist_ok=True)
+    Image.fromarray(u8, mode="RGB").save(out_png_path)
+
+    # Bind texture cleanly to all target meshes
+    img = bpy.data.images.load(os.path.abspath(out_png_path), check_existing=True)
+    mat = bpy.data.materials.get("MG_ProjectedAlbedo") or bpy.data.materials.new("MG_ProjectedAlbedo")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Roughness"].default_value = 0.55
+    bsdf.inputs["Metallic"].default_value = 0.05
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = img
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    for obj in mesh_objs:
+        if obj.type != "MESH":
+            continue
+        obj.data.materials.clear()
+        obj.data.materials.append(mat)
+    return os.path.abspath(out_png_path)
+
+
+def render_orthographic_stage_views(
+    mesh_objs: Sequence[bpy.types.Object],
+    out_dir: str,
+    stage: str = "clay",
+    views: Sequence[str] = ("front", "left", "right", "back"),
+    resolution: int = 512,
+    samples: int = 24,
+) -> Dict[str, str]:
+    """Render stage-accurate orthographic transparent PNGs (`render_<view>.png`) for scoring."""
+    os.makedirs(out_dir, exist_ok=True)
+    scene = bpy.context.scene
+    _enable_fast_render_engine(scene, samples=samples, prefer_cycles=(stage == "material"))
+
+    vmin, vmax, center, max_dim = compute_meshes_world_bounds(mesh_objs)
+    setup_blender52_studio_lighting_and_compositor(scene, center, max_dim, stage=stage)
+
+    # Save & apply stage-specific temporary material overrides (never destructively mutate user materials on clay)
+    saved_mats = []
+    if stage == "clay":
+        clay_mat = build_clay_override_material()
+        for obj in mesh_objs:
+            if obj.type != "MESH":
+                continue
+            saved_mats.append((obj, [s.material for s in obj.material_slots]))
+            obj.data.materials.clear()
+            obj.data.materials.append(clay_mat)
+
+    cam_data = bpy.data.cameras.new("_MG_AuditOrthoCam")
+    cam_data.type = "ORTHO"
+    cam_data.ortho_scale = max(0.1, max_dim * 1.18)
+    cam_data.clip_start = 0.01
+    cam_data.clip_end = max(100.0, max_dim * 40.0)
+    cam_obj = bpy.data.objects.new("_MG_AuditOrthoCam", cam_data)
+    scene.collection.objects.link(cam_obj)
+
+    prev_cam = scene.camera
+    scene.camera = cam_obj
+    scene.render.resolution_x = int(resolution)
+    scene.render.resolution_y = int(resolution)
+    scene.render.resolution_percentage = 100
+    scene.render.film_transparent = True
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA"
+
+    cam_dist = max(2.0, max_dim * 3.5)
+    rendered: Dict[str, str] = {}
+    try:
+        for vname in views:
+            if vname not in ORTHO_VIEW_DIRS:
+                continue
+            off_dir, rot_deg = ORTHO_VIEW_DIRS[vname]
+            cam_obj.location = center + Vector(off_dir) * cam_dist
+            cam_obj.rotation_euler = Euler([math.radians(a) for a in rot_deg], "XYZ")
+            out_png = os.path.abspath(os.path.join(out_dir, f"render_{vname}.png"))
+            scene.render.filepath = out_png
+            bpy.ops.render.render(write_still=True)
+            rendered[vname] = out_png
+    finally:
+        scene.camera = prev_cam
+        bpy.data.objects.remove(cam_obj, do_unlink=True)
+        bpy.data.cameras.remove(cam_data, do_unlink=True)
+        if saved_mats:
+            for obj, mats in saved_mats:
+                obj.data.materials.clear()
+                for m in mats:
+                    obj.data.materials.append(m)
+    return rendered
+
+
+def _cli_main() -> None:
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["render_stage", "apply_coloring", "apply_material"], required=True)
+    ap.add_argument("--fbx", default="")
+    ap.add_argument("--blend", default="")
+    ap.add_argument("--stage", default="clay", choices=["clay", "coloring", "material"])
+    ap.add_argument("--views", default="front,left,right,back")
+    ap.add_argument("--ref_views_json", default="")
+    ap.add_argument("--out_dir", required=True)
+    ap.add_argument("--out_fbx", default="")
+    ap.add_argument("--resolution", type=int, default=512)
+    ap.add_argument("--samples", type=int, default=24)
+    ap.add_argument("--tex_size", type=int, default=1024)
+    args = ap.parse_args(argv)
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    if args.blend and os.path.isfile(args.blend):
+        bpy.ops.wm.open_mainfile(filepath=os.path.abspath(args.blend))
+    else:
+        bpy.ops.object.select_all(action="SELECT")
+        bpy.ops.object.delete(use_global=False)
+        if args.fbx and os.path.isfile(args.fbx):
+            bpy.ops.import_scene.fbx(filepath=os.path.abspath(args.fbx), use_image_search=True, use_anim=False)
+
+    meshes = [o for o in bpy.data.objects if o.type == "MESH"]
+    if not meshes:
+        raise RuntimeError("No MESH objects loaded for lookdev_pipeline.")
+
+    view_list = [v.strip() for v in args.views.split(",") if v.strip()]
+    result: dict = {"ok": True, "mode": args.mode, "stage": args.stage}
+
+    if args.mode == "apply_coloring":
+        ref_map = json.loads(Path(args.ref_views_json).read_text(encoding="utf-8")) if args.ref_views_json else {}
+        tex_out = os.path.join(args.out_dir, "T_Albedo_projected.png")
+        result["albedo_texture"] = project_multiview_albedo_texture(meshes, ref_map, tex_out, tex_size=args.tex_size)
+        if args.out_fbx:
+            bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
+            result["out_fbx"] = os.path.abspath(args.out_fbx)
+        result["rendered_views"] = render_orthographic_stage_views(
+            meshes, args.out_dir, stage="coloring", views=view_list, resolution=args.resolution, samples=args.samples
+        )
+    elif args.mode == "apply_material":
+        result["upgraded_materials"] = apply_dual_scale_stylized_pbr(meshes)
+        if args.out_fbx:
+            bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
+            result["out_fbx"] = os.path.abspath(args.out_fbx)
+        result["rendered_views"] = render_orthographic_stage_views(
+            meshes, args.out_dir, stage="material", views=view_list, resolution=args.resolution, samples=args.samples
+        )
+    else:
+        result["rendered_views"] = render_orthographic_stage_views(
+            meshes, args.out_dir, stage=args.stage, views=view_list, resolution=args.resolution, samples=args.samples
+        )
+
+    out_manifest = os.path.join(args.out_dir, "blender_render_manifest.json")
+    Path(out_manifest).write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("LOOKDEV_PIPELINE_OK " + out_manifest)
+
+
+if __name__ == "__main__":
+    _cli_main()

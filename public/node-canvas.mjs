@@ -3,6 +3,8 @@ import {
   GRAPH_VIEWS_6,
   GRAPH_VIEWS_4,
   GRAPH_VIEWS_3,
+  BLENDER_MODEL_STAGES,
+  effectiveThresholdForStage,
   getViewKeysForNode,
   HEAD_BODY_RATIO_PRESETS,
   PROPORTION_ARCHETYPES,
@@ -13,8 +15,12 @@ import {
   BUILTIN_BRANCH_PRESETS,
   ensureNodeGraph,
   createNode,
+  isDirectMeshProducerType,
   isMeshNodeType,
   resolveUpstreamViewsNode,
+  resolveUpstreamMeshNode,
+  resolveDownstreamScorerNode,
+  syncAutoSplitDownstreamBranches,
   createTemplateGraph,
   serializeGraphAsTemplate,
   instantiateGraphFromTemplate,
@@ -32,6 +38,7 @@ import {
   nodeInputStamp,
   nodeStatus,
   selectAi2DTargets,
+  selectAiPipelineTargets,
   connectedAssemblyMeshes,
   registerGraphDocument,
   pruneUnusedGraphDocuments,
@@ -162,8 +169,9 @@ export function initNodeCanvas(hooks) {
       <div class="ng-toolbar-group">
         <button type="button" id="ngInspectAllViewsBtn" class="ng-btn cyan" title="将画布中所有部件的四视图按行上下排开，一屏总览对比全角色所有识图">🔍 全图识图总览</button>
         <button type="button" id="ngExportViewsBtn" class="ng-btn violet" title="批量打包导出所有部件视图，或自由勾选导出指定节点的视图 (.zip)">📤 导出视图</button>
+        <button type="button" id="ngBlenderMcpBtn" class="ng-btn emerald" title="查看 BlenderMCP 实时建模桥接状态、一键启动可视化 Blender 窗口或复制 MCP 配置">🔌 BlenderMCP</button>
         <button type="button" id="ngRequestViews" class="ng-btn primary">✨ 复制 AI 拆图指令</button>
-        <button type="button" id="ngRunAllTripo" class="ng-btn emerald">▶ 一键直跑 3D 节点</button>
+        <button type="button" id="ngRunAllTripo" class="ng-btn subtle" title="旧版可选通道：执行画布中的 Tripo 3D 建模节点">▶ Tripo(可选)</button>
       </div>
     </div>
     <div class="ng-exec-banner" id="ngExecBanner" hidden>
@@ -250,6 +258,143 @@ export function initNodeCanvas(hooks) {
     </div>
   `;
   document.body.append(previewDlg);
+
+  // BlenderMCP Live Bridge Status & Configuration Dialog
+  const blenderMcpDlg = document.createElement('dialog');
+  blenderMcpDlg.id = 'ngBlenderMcpDialog';
+  blenderMcpDlg.innerHTML = `
+    <div class="dialog-top">
+      <h2 id="bmcpTitle">🔌 BlenderMCP 三阶建模实时桥接与配置</h2>
+      <button type="button" id="bmcpCloseBtn">×</button>
+    </div>
+    <div id="bmcpStatusCard" style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.85);border:1px solid rgba(52,211,153,0.3);margin-bottom:10px;font-size:12px;color:#e2e8f0"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      <button type="button" id="bmcpLaunchBtn" class="ng-btn emerald">🚀 一键启动 Blender 实时建模窗口 (:9879)</button>
+      <button type="button" id="bmcpRefreshBtn" class="ng-btn cyan">🔄 刷新桥接状态</button>
+      <button type="button" id="bmcpCopyJsonBtn" class="ng-btn primary">📋 复制 MCP Server JSON 配置</button>
+    </div>
+    <div style="font-size:11.5px;color:#94a3b8;margin-bottom:6px">将以下配置粘贴到支持 MCP 的 AI 客户端（Cursor / Claude Code / Antigravity / Windsurf），即可直接调用 <code>atomic_blender_mcp</code> 执行「白模 → 上色 → 材质」闭环建模：</div>
+    <pre id="bmcpJsonPre" style="margin:0;padding:10px;border-radius:8px;background:#070b14;border:1px solid rgba(148,163,184,0.22);color:#a5f3fc;font-size:11px;overflow:auto;max-height:220px"></pre>
+    <div class="dialog-actions" style="margin-top:12px;justify-content:flex-end">
+      <button type="button" id="bmcpDoneBtn" class="ng-btn">关闭</button>
+    </div>
+  `;
+  document.body.append(blenderMcpDlg);
+
+  // 3D Scorer 4-Column Visual Diagnostic Board Lightbox
+  const scorerAuditDlg = document.createElement('dialog');
+  scorerAuditDlg.id = 'ngScorerAuditDialog';
+  scorerAuditDlg.innerHTML = `
+    <div class="dialog-top">
+      <h2 id="scorerAuditTitle">🎯 三维模型打分诊断看板</h2>
+      <button type="button" id="scorerAuditCloseBtn">×</button>
+    </div>
+    <div id="scorerAuditSummary" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;font-size:12px"></div>
+    <div id="scorerAuditBoardWrap" style="text-align:center;background:#0a0f1c;border-radius:10px;padding:8px;border:1px solid rgba(148,163,184,0.2);max-height:56vh;overflow:auto">
+      <img id="scorerAuditImg" alt="3D Audit Board" style="max-width:100%;border-radius:6px;display:block;margin:0 auto">
+    </div>
+    <div id="scorerAuditDefects" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;margin-top:10px;max-height:24vh;overflow:auto"></div>
+    <div class="dialog-actions" style="margin-top:12px;justify-content:flex-end">
+      <button type="button" id="scorerAuditDoneBtn" class="ng-btn primary">关闭看板</button>
+    </div>
+  `;
+  document.body.append(scorerAuditDlg);
+
+  async function openBlenderMcpModal() {
+    const card = blenderMcpDlg.querySelector('#bmcpStatusCard');
+    const pre = blenderMcpDlg.querySelector('#bmcpJsonPre');
+    const launchBtn = blenderMcpDlg.querySelector('#bmcpLaunchBtn');
+    const copyBtn = blenderMcpDlg.querySelector('#bmcpCopyJsonBtn');
+    card.textContent = tr('正在检测本机 Blender 与实时桥接端口 (:9879)…', 'Checking local Blender & live bridge (:9879)...');
+    if (!blenderMcpDlg.open) blenderMcpDlg.showModal();
+    try {
+      const res = await fetch('/api/node-graph/blender-mcp-status');
+      const data = await res.json();
+      const liveOk = Boolean(data?.liveBridge?.connected);
+      card.innerHTML = `
+        <div><strong>Blender 可执行文件：</strong> ${data.blenderFound ? `<span style="color:#34d399">✓ ${data.blenderPath}</span>` : '<span style="color:#fbbf24">⚠ 未配置（请在右上角「⚙ 设置」中指定 blender.exe）</span>'}</div>
+        <div><strong>实时建模窗口桥接 (127.0.0.1:${data.liveBridge?.port || 9879})：</strong> ${liveOk ? `<span style="color:#34d399">● 在线 (${data.liveBridge.blenderVersion || 'Blender Live'})</span>` : '<span style="color:#94a3b8">○ 未连接（未开启时自动回退为无头后台模式）</span>'}</div>
+      `;
+      const jsonText = JSON.stringify(data.mcpConfigSnippet || {}, null, 2);
+      pre.textContent = jsonText;
+      launchBtn.disabled = !data.blenderFound;
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(jsonText);
+          hooks.toast(tr('✓ 已复制 BlenderMCP Server JSON 配置', '✓ Copied BlenderMCP JSON config'));
+        } catch {
+          hooks.toast(tr('请手动选中下方 JSON 复制', 'Copy JSON from the preview box'));
+        }
+      };
+    } catch (err) {
+      card.textContent = err?.message || String(err);
+    }
+  }
+  blenderMcpDlg.querySelector('#bmcpCloseBtn').onclick = () => blenderMcpDlg.close();
+  blenderMcpDlg.querySelector('#bmcpDoneBtn').onclick = () => blenderMcpDlg.close();
+  blenderMcpDlg.querySelector('#bmcpRefreshBtn').onclick = () => void openBlenderMcpModal();
+  blenderMcpDlg.querySelector('#bmcpLaunchBtn').onclick = async () => {
+    try {
+      const res = await fetch('/api/node-graph/launch-blender-live', {method: 'POST'});
+      const data = await res.json();
+      if (!res.ok) throw Error(data.error || '启动失败');
+      hooks.toast(data.alreadyRunning ? tr('✓ Blender 实时桥接已在线', '✓ Blender live bridge is already online') : (data.message || tr('✓ 已启动 Blender 实时建模窗口', '✓ Launched Blender live bridge')), 4200);
+      setTimeout(() => void openBlenderMcpModal(), 2400);
+    } catch (err) {
+      hooks.toast(err?.message || String(err));
+    }
+  };
+
+  function openScorerAuditModal(scorerNodeId) {
+    const g = currentGraph();
+    const sc = getNode(g, scorerNodeId);
+    if (!sc || sc.type !== 'model_scorer') return;
+    const imgUrl = fileUrl(sc.data?.boardImage);
+    const titleEl = scorerAuditDlg.querySelector('#scorerAuditTitle');
+    const sumEl = scorerAuditDlg.querySelector('#scorerAuditSummary');
+    const imgEl = scorerAuditDlg.querySelector('#scorerAuditImg');
+    const defEl = scorerAuditDlg.querySelector('#scorerAuditDefects');
+    const stg = sc.data?.evaluatedStage || 'clay';
+    const stgLbl = stg === 'clay' ? tr('阶段 1 · 白模 V2 几何双框诊断', 'Stage 1 · Clay V2 Dual-Box Audit')
+      : stg === 'coloring' ? tr('阶段 2 · 上色 ΔE 色差诊断', 'Stage 2 · Coloring ΔE Audit')
+      : tr('阶段 3 · 材质 5D PBR 诊断', 'Stage 3 · Material 5D PBR Audit');
+    titleEl.textContent = `🎯 ${sc.params?.title || '打分闭环'} — ${stgLbl}`;
+    const scVal = sc.data?.currentScore;
+    const thrVal = sc.data?.targetUsed || effectiveThresholdForStage(sc, stg);
+    const passTag = sc.data?.passed
+      ? `<span class="ng-pill active" style="border-color:#34d399;color:#6ee7b7">✓ 已达标 (${scVal}% ≥ ${thrVal}%)</span>`
+      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ 未达标 (${scVal ?? '--'}% < ${thrVal}%)</span>`;
+    const m = sc.data?.metrics || {};
+    const metricPills = Object.entries(m).slice(0, 7).map(([k, v]) => `<span class="ng-pill">${k}: ${v}</span>`).join('');
+    sumEl.innerHTML = passTag + metricPills;
+    if (imgUrl) {
+      imgEl.src = imgUrl;
+      imgEl.hidden = false;
+    } else {
+      imgEl.hidden = true;
+    }
+    defEl.replaceChildren();
+    const allDef = [
+      ...(sc.data?.defects || []).map(d => ({...d, kind: 'red'})),
+      ...(sc.data?.surfaceDefects || []).map(d => ({...d, kind: 'orange'})),
+    ];
+    if (!allDef.length) {
+      defEl.innerHTML = `<div style="color:#94a3b8;font-size:12px;padding:6px">${tr('暂无明显局部缺陷红/橙框。', 'No high-severity defect boxes flagged.')}</div>`;
+    } else {
+      for (const d of allDef) {
+        const card = document.createElement('div');
+        card.className = `ng-defect-item ${d.kind}`;
+        card.innerHTML = `
+          <div style="font-weight:700;font-size:11.5px;margin-bottom:3px">${d.kind === 'orange' ? '🟧' : '🟥'} ${d.id || ''} [${d.view || ''}] · ${d.cause || d.dominant_cause || ''}</div>
+          <div style="font-size:11px;color:#cbd5e1">${d.fix_action || `bbox=${JSON.stringify(d.bbox_px || [])}`}</div>
+        `;
+        defEl.append(card);
+      }
+    }
+    scorerAuditDlg.showModal();
+  }
+  scorerAuditDlg.querySelector('#scorerAuditCloseBtn').onclick = () => scorerAuditDlg.close();
+  scorerAuditDlg.querySelector('#scorerAuditDoneBtn').onclick = () => scorerAuditDlg.close();
   previewDlg.querySelector('#ngClosePreview').onclick = () => previewDlg.close();
   previewDlg.querySelector('#ngClosePreviewBtn').onclick = () => previewDlg.close();
 
@@ -1089,10 +1234,11 @@ export function initNodeCanvas(hooks) {
     const grpBuiltin = document.createElement('optgroup');
     grpBuiltin.label = tr('内置标准模板', 'Built-in Templates');
     const builtins = [
-      ['standard_split', tr('模板：精细角色拆分（裸脸 + 头发 + 服装身体）', 'Template: Standard Character Split (Face + Hair + Body)')],
-      ['split_refine_pipeline', tr('模板：先拆件细化 → 再多视图（硬表面/精细迭代推荐）', 'Template: Part Split & Refine → Multi-View (Hard-Surface / Iterative)')],
-      ['deluxe_composite', tr('模板：豪华多件复合（裸脸 + 发 + 上衣 + 下裙 + 翅膀 + 武器）', 'Template: Deluxe 6-Part Composite (Face + Hair + Outfit + Wings + Weapon)')],
-      ['mask_custom_split', tr('模板：Mask 遮罩精准拆件（主立绘 + Mask 遮罩拆分）', 'Template: Mask-Guided Part Extraction (Concept + Mask)')],
+      ['blender_mcp_auto_pipeline', tr('🧊 模板：BlenderMCP 自动拆件 → 确认 → 六视图 → 三阶建模闭环（推荐）', '🧊 Template: BlenderMCP Auto-Split → Confirm → 6-View → 3-Stage Scored Loop (Recommended)')],
+      ['split_refine_pipeline', tr('模板：先拆件细化 → 再多视图（硬表面/精细迭代）', 'Template: Part Split & Refine → Multi-View (Hard-Surface / Iterative)')],
+      ['standard_split', tr('模板：角色标准拆分（裸脸 + 头发 + 身体 · 可选 Tripo）', 'Template: Standard Character Split (Face + Hair + Body · Optional Tripo)')],
+      ['deluxe_composite', tr('模板：豪华多件复合（6 部件 · 可选 Tripo）', 'Template: Deluxe 6-Part Composite (Optional Tripo)')],
+      ['mask_custom_split', tr('模板：Mask 遮罩精准拆件（主立绘 + Mask）', 'Template: Mask-Guided Part Extraction (Concept + Mask)')],
       ['single_prop', tr('模板：自由单件 / 道具', 'Template: Standalone Prop / Weapon')],
     ];
     for (const [val, text] of builtins) {
@@ -1285,11 +1431,19 @@ export function initNodeCanvas(hooks) {
     if (reqBtn) {
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       const g = currentGraph();
-      const hasDirtyDesign = g.nodes.some(n => n.type === 'part_design' && nodeStatus(g, n.id).state === 'dirty');
-      const hasAnyDesignOnly = !g.nodes.some(n => n.type === 'part_views' || n.type === 'balance_views') && g.nodes.some(n => n.type === 'part_design');
-      reqBtn.textContent = (hasDirtyDesign || hasAnyDesignOnly)
-        ? tr('✨ 复制 AI 拆件/细化指令', '✨ Copy Part Split/Refine Prompt')
-        : tr('✨ 复制 AI 拆图指令', '✨ Copy AI Views Prompt');
+      const sel = selectAiPipelineTargets(g, null);
+      if (sel.stage === 'auto_split') {
+        reqBtn.textContent = tr('✨ 复制 AI 自动拆件指令', '✨ Copy Auto-Split BOM Prompt');
+      } else if (sel.stage === 'part_design') {
+        reqBtn.textContent = tr('✨ 复制 AI 拆件/细化指令', '✨ Copy Part Split/Refine Prompt');
+      } else if (sel.stage === 'await_confirm') {
+        const cnt = sel.pendingConfirmNodes?.length || 1;
+        reqBtn.textContent = tr(`✓ 请先确认拆件定稿 (${cnt})`, `✓ Confirm Split Designs (${cnt})`);
+      } else if (sel.stage === 'blender_mcp') {
+        reqBtn.textContent = tr('🧊 复制 BlenderMCP 建模闭环指令', '🧊 Copy BlenderMCP Loop Prompt');
+      } else {
+        reqBtn.textContent = tr('✨ 复制 AI 拆图指令', '✨ Copy AI Views Prompt');
+      }
     }
     syncExecBanner();
   }
@@ -1701,54 +1855,39 @@ export function initNodeCanvas(hooks) {
       });
     }
 
-    // 2. Quick Default Branch + Builtin Curated Branches
-    const emptyBranchStub = {nodes: [{type: 'part_views'}, {type: 'tripo_mesh'}]};
-    if (branchMatchesWire(emptyBranchStub)) {
-      items.push({
-        category: '⚡ 快捷组合分支（自动连线）',
-        title: '➕ 新增空白「拆图 + Tripo 建模」分支',
-        desc: '自动连入主立绘与合体终点，直接输入部件名称即可',
-        keywords: 'branch split tripo 新增 拆件 分支 部件 建模',
-        tag: '组合分支',
-        tagClass: 'branch',
-        action: (wx, wy) => {
-          const g = currentGraph();
-          pushUndo();
-          const {partViewsNode, tripoMeshNode} = addPartPipelineBranch(g, {partName: '新自定义部件', x: wx, y: wy});
-          applyPendingWireToCreated([partViewsNode, tripoMeshNode], wireFrom);
-          setSingleSelection(partViewsNode.id);
-          hooks.changed();
-          render();
-          const inp = nodesLayer.querySelector(`.ng-node[data-node-id="${partViewsNode.id}"] .part-name-input`);
-          if (inp) { inp.focus(); inp.select(); }
-        },
-      });
-    }
-
-    for (const br of BUILTIN_BRANCH_PRESETS) {
+    // 2. Builtin Curated Branches (BlenderMCP Scored Branch FIRST!)
+    const orderedBranches = [
+      ...BUILTIN_BRANCH_PRESETS.filter(b => b.id === 'builtin_blender_mcp_scored_branch'),
+      ...BUILTIN_BRANCH_PRESETS.filter(b => b.id !== 'builtin_blender_mcp_scored_branch'),
+    ];
+    for (const br of orderedBranches) {
       if (!branchMatchesWire(br)) continue;
+      const isBmc = br.id === 'builtin_blender_mcp_scored_branch';
       items.push({
-        category: '⚡ 快捷组合分支（自动连线）',
-        title: `⚡ ${br.name}`,
+        category: isBmc ? '🧊 BlenderMCP 推荐闭环分支（主线）' : '⚡ 快捷组合分支（自动连线）',
+        title: `${isBmc ? '🧊' : '⚡'} ${br.name}`,
         desc: br.description,
-        keywords: `${br.name} ${br.description} face hair body weapon wing 裸脸 头发 身体 武器`,
-        tag: '预设分支',
+        keywords: `${br.name} ${br.description} blender mcp score clay coloring material face hair body weapon wing 裸脸 头发 身体 武器 打分 建模`,
+        tag: isBmc ? '主线推荐' : '预设分支',
         tagClass: 'branch',
         action: (wx, wy) => spawnBranchItem(br, wx, wy, wireFrom),
       });
     }
 
-    // 3. Individual Atomic Nodes
+    // 3. Individual Atomic Nodes (BlenderMCP & Auto-Split prioritized; Tripo demoted to optional)
     const nodeEntries = [
-      ['part_design', '✨ 拆分件与设计细化', '先独立拆出单个部件并支持多轮设计细化迭代（v1/v2…）与硬表面精修，满意后再连入正交四视图', 'part design split refine hard surface 拆分件 细化 迭代 硬表面 武器 护甲 部件'],
-      ['part_views', '✂️ 部件正交四视图拆图', '自由命名要拆出的部件（支持接入 Mask 遮罩精准指定边界），生成正左右背四视图', 'part views split mask 拆图 部件 四视图 遮罩'],
-      ['mask_ref', '🎭 Mask 分区遮罩图', '上传黑白遮罩、半透明涂鸦或多色 ID Mask，连入一个或多个拆图节点精准拆件', 'mask id segmentation 遮罩 蒙版 抠图 分区'],
-      ['tripo_mesh', '🧊 Tripo 3D 建模节点', '接收四方向视图，配置 HD 百万面或 Smart 智能拓扑（含自动重展UV上色）', 'tripo mesh 3d model 建模 网格 高模 低模 smart'],
-      ['tripo_retexture', '🎨 UV 重展开与贴图上色', '对上游 3D 白模/原模执行独立 Smart UV 重展开与多视图 4K/8K 上色（支持多皮肤换色）', 'uv unwrap smart uv retexture texture 重展开 上色 贴图 换色'],
-      ['style_ref', '🎨 画风参考立绘', '提供赛璐璐/厚涂/二次元渲染画风与线条参考', 'style ref 画风 上色 参考'],
+      ['auto_split', '🧩 AI 自动拆件规划 (BOM)', '分析主立绘并自动拆出独立部件清单，一键派生下游拆件→确认→六视图→BlenderMCP建模打分链', 'auto split bom parts 自动拆件 规划 拆解清单'],
+      ['part_design', '✨ 拆分件与设计细化（含确认门控）', '独立拆出单个部件并支持多轮设计细化（v1/v2…），手动确认定稿后再解锁下游多视图', 'part design split refine confirm hard surface 拆分件 细化 确认 迭代 硬表面 武器 护甲 部件'],
+      ['part_views', '✂️ 部件正交六/四视图拆图', '锁定上游细化母版生成正/左/右/背/顶/底正交蓝图（支持 Mask 遮罩边界）', 'part views split mask 拆图 部件 六视图 四视图 遮罩'],
+      ['blender_model', '🧊 BlenderMCP 三阶建模节点', '按「1.白模 Clay → 2.上色 Coloring → 3.材质 Material」三阶段执行 BMesh/SubD/Z-Buffer 投射/双尺度 AO 建模', 'blender mcp model clay coloring material bmesh subd 三阶 建模 白模 上色 材质'],
+      ['model_scorer', '🎯 三维质量打分与阈值闭环', '配置目标分数阈值（如 88%），执行白模 V2 红橙双框检测与 5D 材质评估，未达标自动闭环迭代直至达标', 'model scorer target score threshold audit 闭环 打分 阈值 评分 诊断看板'],
+      ['mask_ref', '🎭 Mask 分区遮罩图', '上传黑白遮罩、半透明涂鸦或多色 ID Mask，连入拆件/拆图节点精准指定边界', 'mask id segmentation 遮罩 蒙版 抠图 分区'],
+      ['style_ref', '🎨 画风参考立绘', '提供赛璐璐/厚涂/写实渲染画风与材质色调参考', 'style ref 画风 上色 参考'],
       ['balance_views', '📐 全身合体比例三视图', '生成正/侧/背全身比例标尺，配合参数化头身比校准 3D 合体', 'balance guide three views 三视图 比例尺 头身比'],
       ['source_image', '🖼️ 主立绘（目标原画）', '输入核心角色或物件的目标原画立绘', 'source main image 主立绘 原画 输入'],
       ['assembly_export', '🧩 3D 合体对位与最终导出', '汇聚多部件 3D 网格并在 Blender 中合并导出 FBX / GLB / Blend', 'assembly export merge 合体 导出 终点'],
+      ['tripo_mesh', '📦 Tripo 3D 建模（可选旧版通道）', '可选 Tripo 云端通道：接收四方向视图生成 HD 或 Smart 网格', 'tripo mesh 3d model 建模 网格 高模 低模 smart 可选 旧版'],
+      ['tripo_retexture', '📦 Tripo UV 重展开与上色（可选旧版）', '可选 Tripo 云端通道：对上游 3D 网格重展 Smart UV 与贴图上色', 'uv unwrap smart uv retexture texture 重展开 上色 贴图 可选 旧版'],
     ];
 
     for (const [type, title, desc, kw] of nodeEntries) {
@@ -1757,8 +1896,9 @@ export function initNodeCanvas(hooks) {
         if (wireFrom.dir === 'out' && !spec.inputs.some(i => i.kind === wireFrom.kind)) continue;
         if (wireFrom.dir === 'in' && !spec.outputs.some(o => o.kind === wireFrom.kind)) continue;
       }
+      const isOptionalTripo = type === 'tripo_mesh' || type === 'tripo_retexture';
       items.push({
-        category: '🧩 独立基础节点',
+        category: isOptionalTripo ? '📦 可选旧版 Tripo 通道' : '🧩 独立基础节点',
         title,
         desc,
         keywords: `${title} ${desc} ${kw} ${type}`,
@@ -1771,13 +1911,24 @@ export function initNodeCanvas(hooks) {
             type,
             wx,
             wy,
-            type === 'part_design' ? {partName: '新拆分部件'} : type === 'part_views' ? {partName: '自定义部件'} : {}
+            type === 'part_design'
+              ? {partName: '新拆分部件', requireConfirm: true}
+              : type === 'part_views'
+                ? {partName: '自定义部件', viewCount: 6}
+                : {}
           );
           g.nodes.push(n);
           if (!wireFrom) {
-            if (type === 'part_design' || type === 'part_views' || type === 'balance_views') {
+            if (type === 'auto_split') {
               const src = g.nodes.find(x => x.type === 'source_image');
+              const sty = g.nodes.find(x => x.type === 'style_ref');
               if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
+              if (sty) try { connectPorts(g, sty.id, 'style', n.id, 'style'); } catch {}
+            } else if (type === 'part_design' || type === 'part_views' || type === 'balance_views') {
+              const autoSp = type === 'part_design' ? g.nodes.find(x => x.type === 'auto_split') : null;
+              const src = g.nodes.find(x => x.type === 'source_image');
+              if (autoSp) try { connectPorts(g, autoSp.id, 'parts', n.id, 'source'); } catch {}
+              else if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
               if (type === 'part_design') {
                 const sty = g.nodes.find(x => x.type === 'style_ref');
                 if (sty) try { connectPorts(g, sty.id, 'style', n.id, 'style'); } catch {}
@@ -1796,8 +1947,8 @@ export function initNodeCanvas(hooks) {
               const src = g.nodes.find(x => x.type === 'source_image');
               if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
             }
-            // If inserting `tripo_retexture` downstream of a `tripo_mesh`, splice it cleanly into `assembly_export`
-            if (type === 'tripo_retexture' && wireFrom.dir === 'out' && wireFrom.kind === 'mesh') {
+            // Splice model_scorer or tripo_retexture cleanly between upstream mesh node and assembly_export
+            if ((type === 'model_scorer' || type === 'tripo_retexture') && wireFrom.dir === 'out' && wireFrom.kind === 'mesh') {
               const asmEdge = g.edges.find(
                 e => e.fromNode === wireFrom.nodeId && e.fromPort === 'mesh' && getNode(g, e.toNode)?.type === 'assembly_export'
               );
@@ -1805,6 +1956,10 @@ export function initNodeCanvas(hooks) {
                 const asmId = asmEdge.toNode;
                 disconnectEdge(g, asmEdge.id);
                 try { connectPorts(g, n.id, 'mesh', asmId, 'meshes'); } catch {}
+              }
+              if (type === 'model_scorer') {
+                const upPv = resolveUpstreamViewsNode(g, wireFrom.nodeId);
+                if (upPv) try { connectPorts(g, upPv.id, 'views', n.id, 'views'); } catch {}
               }
             }
           }
@@ -2267,6 +2422,8 @@ export function initNodeCanvas(hooks) {
       }
       node.data.selectedRevisionId = revId;
       node.data.image = imgMeta;
+      node.data.confirmed = false;
+      node.data.confirmedRevisionId = '';
       node.data.completedStamp = nodeInputStamp(g, node.id);
     } else {
       node.data.image = imgMeta;
@@ -3798,6 +3955,200 @@ export function initNodeCanvas(hooks) {
       return body;
     }
 
+    if (node.type === 'auto_split') {
+      const stratRow = document.createElement('div');
+      stratRow.className = 'ng-row2';
+      const stratField = document.createElement('label');
+      stratField.className = 'ng-field';
+      stratField.innerHTML = `<span>${tr('拆件策略', 'Split Strategy')}</span><select>
+        <option value="auto">${tr('智能识别拆件', 'Auto Detect')}</option>
+        <option value="hard_surface_bom">${tr('硬表面/机械 BOM', 'Hard-Surface BOM')}</option>
+        <option value="character_parts">${tr('角色装备拆件', 'Character Parts')}</option>
+      </select>`;
+      const stratSel = stratField.querySelector('select');
+      stratSel.value = node.params?.splitStrategy || 'auto';
+      stratSel.onchange = () => {
+        node.params.splitStrategy = stratSel.value;
+        hooks.changed();
+        updateStatusesOnly();
+      };
+
+      const viewsField = document.createElement('label');
+      viewsField.className = 'ng-field';
+      viewsField.innerHTML = `<span>${tr('默认下游视图', 'Default Views')}</span><select>
+        <option value="6">${tr('正交六视图 (推荐)', '6-View Ortho')}</option>
+        <option value="4">${tr('正交四视图', '4-View Ortho')}</option>
+      </select>`;
+      const viewsSel = viewsField.querySelector('select');
+      viewsSel.value = String(Number(node.params?.defaultViews) === 4 ? 4 : 6);
+      viewsSel.onchange = () => {
+        node.params.defaultViews = Number(viewsSel.value);
+        hooks.changed();
+        updateStatusesOnly();
+      };
+      stratRow.append(stratField, viewsField);
+      body.append(stratRow);
+
+      const numRow = document.createElement('div');
+      numRow.className = 'ng-row2';
+      const maxField = document.createElement('label');
+      maxField.className = 'ng-field';
+      maxField.innerHTML = `<span>${tr('最大拆件数', 'Max Parts')}</span>`;
+      const maxInp = document.createElement('input');
+      maxInp.type = 'number';
+      maxInp.className = 'ng-input';
+      maxInp.min = '1';
+      maxInp.max = '16';
+      maxInp.value = String(node.params?.maxParts || 6);
+      maxInp.onchange = () => {
+        node.params.maxParts = Math.max(1, Math.min(16, Math.round(Number(maxInp.value) || 6)));
+        maxInp.value = String(node.params.maxParts);
+        hooks.changed();
+      };
+      maxField.append(maxInp);
+
+      const scoreField = document.createElement('label');
+      scoreField.className = 'ng-field';
+      scoreField.innerHTML = `<span>${tr('默认打分阈值 (%)', 'Default Score (%)')}</span>`;
+      const scoreInp = document.createElement('input');
+      scoreInp.type = 'number';
+      scoreInp.className = 'ng-input';
+      scoreInp.min = '60';
+      scoreInp.max = '98';
+      scoreInp.value = String(node.params?.targetScore || 88);
+      scoreInp.onchange = () => {
+        node.params.targetScore = Math.max(60, Math.min(98, Math.round(Number(scoreInp.value) || 88)));
+        scoreInp.value = String(node.params.targetScore);
+        hooks.changed();
+      };
+      scoreField.append(scoreInp);
+      numRow.append(maxField, scoreField);
+      body.append(numRow);
+
+      const promptField = document.createElement('label');
+      promptField.className = 'ng-field';
+      promptField.innerHTML = `<span>${tr('自动拆件要求（可选）', 'Auto-Split Instruction (Optional)')}</span>`;
+      const promptInp = document.createElement('input');
+      promptInp.className = 'ng-input';
+      promptInp.value = node.params?.splitPrompt || '';
+      promptInp.placeholder = tr('如：把武器、胸甲、背包分别拆为独立硬表面部件', 'e.g. Split weapon, armor, and backpack separately');
+      promptInp.onchange = () => {
+        node.params.splitPrompt = promptInp.value.trim();
+        hooks.changed();
+        updateStatusesOnly();
+      };
+      promptField.append(promptInp);
+      body.append(promptField);
+
+      // BOM Part List preview & quick editor
+      const bomBox = document.createElement('div');
+      bomBox.className = 'ng-bom-list';
+      const bomHead = document.createElement('div');
+      bomHead.className = 'ng-bom-head';
+      const bomParts = Array.isArray(node.data?.bomParts) ? node.data.bomParts : [];
+      bomHead.innerHTML = `<span>${tr(`📋 拆件清单 BOM (${bomParts.length} 件)`, `📋 Split BOM (${bomParts.length})`)}</span>`;
+      const addBomBtn = document.createElement('button');
+      addBomBtn.type = 'button';
+      addBomBtn.className = 'ng-pill';
+      addBomBtn.textContent = tr('+ 加一件', '+ Add');
+      addBomBtn.onclick = () => {
+        if (isNodeLocked(node.id)) return;
+        pushUndo();
+        node.data.bomParts = Array.isArray(node.data.bomParts) ? node.data.bomParts : [];
+        const nIdx = node.data.bomParts.length + 1;
+        node.data.bomParts.push({
+          partId: `part_${nIdx}_${crypto.randomUUID().slice(0, 4)}`,
+          partName: tr(`独立部件 ${nIdx}`, `Part ${nIdx}`),
+          surfaceType: 'hard_surface',
+          symmetryX: false,
+          viewCount: Number(node.params?.defaultViews) === 4 ? 4 : 6,
+          splitHint: '',
+        });
+        hooks.changed();
+        render();
+      };
+      bomHead.append(addBomBtn);
+      bomBox.append(bomHead);
+
+      if (bomParts.length === 0) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'font-size:11px;color:#64748b;padding:4px 2px';
+        empty.textContent = tr('点击下方「复制自动拆件指令」由 AI 自动规划，或点右上「+ 加一件」手动增删。', 'Copy AI Auto-Split Prompt or click + Add to author BOM parts.');
+        bomBox.append(empty);
+      } else {
+        bomParts.forEach((bp, idx) => {
+          const row = document.createElement('div');
+          row.className = 'ng-bom-row';
+          const nameIn = document.createElement('input');
+          nameIn.className = 'ng-bom-name';
+          nameIn.value = bp.partName || '';
+          nameIn.onchange = () => {
+            bp.partName = nameIn.value.trim() || `部件 ${idx + 1}`;
+            hooks.changed();
+          };
+          const tag = document.createElement('span');
+          tag.className = 'ng-bom-tag';
+          tag.textContent = `${bp.surfaceType === 'hard_surface' ? '硬表面' : bp.surfaceType === 'organic' ? '有机' : '通用'}·${bp.viewCount === 4 ? '4视' : '6视'}`;
+          const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.className = 'ng-bom-del';
+          rmBtn.textContent = '×';
+          rmBtn.onclick = () => {
+            if (isNodeLocked(node.id)) return;
+            pushUndo();
+            node.data.bomParts.splice(idx, 1);
+            hooks.changed();
+            render();
+          };
+          row.append(nameIn, tag, rmBtn);
+          bomBox.append(row);
+        });
+      }
+      body.append(bomBox);
+
+      const actCol = document.createElement('div');
+      actCol.style.cssText = 'display:flex;flex-direction:column;gap:5px';
+      const reqBomBtn = document.createElement('button');
+      reqBomBtn.type = 'button';
+      reqBomBtn.className = 'ng-btn primary ng-single-req-btn';
+      reqBomBtn.dataset.allowWhenLocked = '1';
+      reqBomBtn.style.justifyContent = 'center';
+      reqBomBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+      reqBomBtn.textContent = tr('📋 复制 AI 自动拆件指令', '📋 Copy AI Auto-Split Prompt');
+      reqBomBtn.onclick = () => hooks.requestGraphViews([node.id]);
+
+      const spawnBtn = document.createElement('button');
+      spawnBtn.type = 'button';
+      spawnBtn.className = 'ng-btn emerald ng-spawn-bom-btn';
+      spawnBtn.style.justifyContent = 'center';
+      spawnBtn.disabled = bomParts.length === 0;
+      spawnBtn.textContent = tr('🌿 按当前 BOM 派生/同步下游节点链', '🌿 Spawn/Sync Downstream Chains from BOM');
+      spawnBtn.onclick = () => {
+        pushUndo();
+        const res = syncAutoSplitDownstreamBranches(g, node.id);
+        hooks.changed();
+        render();
+        fitCanvas(false);
+        hooks.toast(tr(
+          `✓ 已按 BOM 同步 ${res.branches.length} 条拆件→确认→多视图→BlenderMCP建模→打分闭环链（新建 ${res.created.length} 个节点）`,
+          `✓ Synced ${res.branches.length} BOM pipeline chain(s) (${res.created.length} new nodes)`
+        ), 4200);
+      };
+      actCol.append(reqBomBtn, spawnBtn);
+      if (isNodeLocked(node.id)) {
+        const unlockBtn = document.createElement('button');
+        unlockBtn.type = 'button';
+        unlockBtn.className = 'ng-btn danger ng-unlock-node-btn';
+        unlockBtn.dataset.allowWhenLocked = '1';
+        unlockBtn.style.justifyContent = 'center';
+        unlockBtn.textContent = tr('🔓 解锁此节点', '🔓 Unlock Node');
+        unlockBtn.onclick = () => void unlockSpecificNodes([node.id]);
+        actCol.append(unlockBtn);
+      }
+      body.append(actCol);
+      return body;
+    }
+
     if (node.type === 'part_design') {
       const nameField = document.createElement('label');
       nameField.className = 'ng-field';
@@ -3950,6 +4301,8 @@ export function initNodeCanvas(hooks) {
               width: rev.width,
               height: rev.height,
             };
+            node.data.confirmed = false;
+            node.data.confirmedRevisionId = '';
             hooks.changed();
             render();
           };
@@ -3998,6 +4351,9 @@ export function initNodeCanvas(hooks) {
         );
         refTa.oninput = () => {
           node.params.refinePrompt = refTa.value;
+          if (node.params.requireConfirm && node.data?.confirmed) {
+            node.data.confirmed = false;
+          }
           hooks.changed();
           updateStatusesOnly();
           syncToolbarButtons();
@@ -4009,10 +4365,40 @@ export function initNodeCanvas(hooks) {
         const tip = document.createElement('div');
         tip.style.cssText = 'font-size:10.5px;color:#64748b;line-height:1.4';
         tip.textContent = tr(
-          '提示：拆出首版（v1）后将展开细化迭代区，可反复微调结构与硬表面细节，满意后再生成四视图。',
-          'Tip: Once v1 is split, the Iterative Refinement panel opens here for v2/v3 detail passes before 4-views.'
+          '提示：拆出首版（v1）后可反复细化，点击下方「✓ 确认定稿」后解锁下游多视图节点。',
+          'Tip: Once v1 is split, refine iteratively and click "Confirm Design" to unlock downstream multi-view nodes.'
         );
         body.append(tip);
+      }
+
+      // Explicit User Confirmation Gate Button ("每个节点确认后视图节点")
+      if (node.params?.requireConfirm || hasDesign) {
+        const isConfirmed = Boolean(node.data?.confirmed);
+        const confirmBtn = document.createElement('button');
+        confirmBtn.type = 'button';
+        confirmBtn.className = 'ng-btn ng-confirm-design-btn ' + (isConfirmed ? 'emerald' : 'amber');
+        confirmBtn.style.justifyContent = 'center';
+        confirmBtn.disabled = !hasDesign;
+        confirmBtn.textContent = isConfirmed
+          ? tr('✅ 已确认定稿 · 下游视图已解锁（点击可撤回）', '✅ Confirmed · Views Unlocked (Click to Revoke)')
+          : hasDesign
+            ? tr('✓ 确认此拆分件定稿（解锁下游多视图）', '✓ Confirm Part Design (Unlock Multi-Views)')
+            : tr('⏳ 待生成拆分设计图后确认定稿', '⏳ Awaiting Split Image to Confirm');
+        confirmBtn.onclick = () => {
+          if (!hasDesign || isNodeLocked(node.id)) return;
+          pushUndo();
+          node.params.requireConfirm = true;
+          node.data.confirmed = !Boolean(node.data.confirmed);
+          node.data.confirmedRevisionId = node.data.confirmed ? (node.data.selectedRevisionId || '') : '';
+          hooks.changed();
+          render();
+          hooks.toast(
+            node.data.confirmed
+              ? tr(`✅ 已确认「${node.params.partName}」定稿，下游多视图节点已解锁！`, `✅ Confirmed "${node.params.partName}" — downstream views unlocked!`)
+              : tr(`↩ 已撤回「${node.params.partName}」定稿，可继续细化设计`, `↩ Revoked confirmation on "${node.params.partName}"`)
+          );
+        };
+        body.append(confirmBtn);
       }
 
       // Action buttons row (Prompt Copy + Manual Upload + Export PNG)
@@ -4376,6 +4762,354 @@ export function initNodeCanvas(hooks) {
         unlockNodeBtn.textContent = tr('🔓 解锁此节点（允许修改与上传）', '🔓 Unlock This Node');
         unlockNodeBtn.onclick = () => void unlockSpecificNodes([node.id]);
         body.append(unlockNodeBtn);
+      }
+      return body;
+    }
+
+    if (node.type === 'blender_model') {
+      const stage = BLENDER_MODEL_STAGES.includes(node.params?.stage) ? node.params.stage : 'clay';
+      const completed = node.data?.completedStages || {};
+      const stageScores = node.data?.stageScores || {};
+
+      // 3-Stage Stepper Bar: [1. 白模 Clay] -> [2. 上色 Coloring] -> [3. 材质 Material]
+      const stepper = document.createElement('div');
+      stepper.className = 'ng-stage-stepper';
+      const stageMeta = [
+        ['clay', tr('1.白模', '1.Clay')],
+        ['coloring', tr('2.上色', '2.Color')],
+        ['material', tr('3.材质', '3.Mat')],
+      ];
+      stageMeta.forEach(([sKey, sLbl], sIdx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        const isDone = Boolean(completed[sKey]);
+        const isCur = stage === sKey;
+        btn.className = 'ng-stage-step' + (isCur ? ' active' : '') + (isDone ? ' done' : '');
+        btn.dataset.stage = sKey;
+        const scVal = stageScores[sKey];
+        btn.textContent = `${isDone ? '✓ ' : ''}${sLbl}${scVal != null ? ` ${scVal}%` : ''}`;
+        btn.title = sIdx === 0
+          ? tr('阶段 1：白模阶段（纯几何结构 + V2 红橙双框打分）', 'Stage 1: Clay White-Mesh (V2 Structure Audit)')
+          : sIdx === 1
+            ? tr('阶段 2：上色阶段（UV_LookDev + 3D Z-Buffer 去光影残差投射）', 'Stage 2: Coloring (UV_LookDev + 3D Z-Buffer Albedo)')
+            : tr('阶段 3：材质阶段（风格化 PBR + 0.09m×0.48m 双尺度有色 AO）', 'Stage 3: Material (Stylized PBR + Dual-Scale Colored AO)');
+        btn.onclick = () => {
+          if (isNodeLocked(node.id)) return;
+          if (sKey === 'coloring' && !completed.clay) {
+            hooks.toast(tr('提示：推荐先在「1.白模阶段」打分达标后再进入上色阶段（已为您手动切换）', 'Tip: Passing Stage 1 Clay first is recommended (switched manually)'));
+          } else if (sKey === 'material' && (!completed.clay || !completed.coloring)) {
+            hooks.toast(tr('提示：推荐先完成白模与上色阶段达标后再进入材质阶段（已为您手动切换）', 'Tip: Passing Clay & Coloring first is recommended (switched manually)'));
+          }
+          node.params.stage = sKey;
+          hooks.changed();
+          render();
+        };
+        stepper.append(btn);
+      });
+      body.append(stepper);
+
+      const modeRow = document.createElement('div');
+      modeRow.className = 'ng-row2';
+      const mField = document.createElement('label');
+      mField.className = 'ng-field';
+      mField.innerHTML = `<span>${tr('BlenderMCP 建模策略', 'Modeling Strategy')}</span><select>
+        <option value="procedural_bmesh">${tr('BMesh 硬表面程序化', 'BMesh Hard-Surface')}</option>
+        <option value="subd_hard_surface">${tr('SubD 细分硬表面', 'SubD Hard-Surface')}</option>
+        <option value="hybrid">${tr('硬表面/有机混合', 'Hybrid Sculpt+BMesh')}</option>
+      </select>`;
+      const mSel = mField.querySelector('select');
+      mSel.value = node.params?.modelingMode || 'procedural_bmesh';
+      mSel.onchange = () => { node.params.modelingMode = mSel.value; hooks.changed(); updateStatusesOnly(); };
+
+      const subField = document.createElement('label');
+      subField.className = 'ng-field';
+      subField.innerHTML = `<span>${tr('细分 / 倒角', 'Subdiv / Bevel')}</span><select>
+        <option value="2">SubD 2 · 0.004m</option>
+        <option value="1">SubD 1 · 0.003m</option>
+        <option value="3">SubD 3 · 0.006m</option>
+        <option value="0">Raw BMesh · 0.002m</option>
+      </select>`;
+      const subSel = subField.querySelector('select');
+      subSel.value = String(node.params?.subdivLevels ?? 2);
+      subSel.onchange = () => {
+        const lv = Number(subSel.value);
+        node.params.subdivLevels = lv;
+        node.params.bevelWidth = lv === 3 ? 0.006 : lv === 2 ? 0.004 : lv === 1 ? 0.003 : 0.002;
+        hooks.changed();
+        updateStatusesOnly();
+      };
+      modeRow.append(mField, subField);
+      body.append(modeRow);
+
+      const flagRow = document.createElement('div');
+      flagRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;font-size:11px;color:#cbd5e1';
+      const mkChk = (label, key, defVal) => {
+        const l = document.createElement('label');
+        l.style.cssText = 'display:inline-flex;align-items:center;gap:4px;cursor:pointer';
+        const c = document.createElement('input');
+        c.type = 'checkbox';
+        c.checked = node.params?.[key] !== undefined ? Boolean(node.params[key]) : defVal;
+        c.onchange = () => { node.params[key] = c.checked; hooks.changed(); updateStatusesOnly(); };
+        l.append(c, label);
+        return l;
+      };
+      flagRow.append(
+        mkChk(tr('X轴对称', 'Symmetry X'), 'symmetryX', false),
+        mkChk(tr('残差上色', 'Z-Buf Albedo'), 'residualProjection', true),
+        mkChk(tr('双尺度有色AO', 'Dual-Scale AO'), 'dualScaleAo', true)
+      );
+      body.append(flagRow);
+
+      const noteField = document.createElement('label');
+      noteField.className = 'ng-field';
+      noteField.innerHTML = `<span>${tr('建模/材质补充指令（可选）', 'Modeling / Look-Dev Note')}</span>`;
+      const noteInp = document.createElement('input');
+      noteInp.className = 'ng-input';
+      noteInp.value = node.params?.modelingNote || '';
+      noteInp.placeholder = tr('如：金属边缘加锋利倒角、握柄缠布做哑光高粗糙度', 'e.g. Crisp chamfered bevels, matte fabric wrap');
+      noteInp.onchange = () => { node.params.modelingNote = noteInp.value.trim(); hooks.changed(); };
+      noteField.append(noteInp);
+      body.append(noteField);
+
+      const cands = node.data?.candidates || [];
+      if (cands.length) {
+        const previewBtn = document.createElement('button');
+        previewBtn.type = 'button';
+        previewBtn.className = 'ng-btn cyan';
+        previewBtn.style.justifyContent = 'center';
+        previewBtn.textContent = tr(`🧍 已产出网格 (${cands[0].name || stage}) · 在 3D 视口检视`, `🧍 Preview 3D Mesh (${cands[0].name || stage})`);
+        previewBtn.onclick = () => setWorkspaceMode('viewport');
+        body.append(previewBtn);
+      }
+
+      const reqBtn = document.createElement('button');
+      reqBtn.type = 'button';
+      reqBtn.className = 'ng-btn primary ng-single-req-btn';
+      reqBtn.dataset.allowWhenLocked = '1';
+      reqBtn.style.justifyContent = 'center';
+      reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+      reqBtn.textContent = tr('🧊 复制此节点 BlenderMCP 建模指令', '🧊 Copy BlenderMCP Modeling Prompt');
+      reqBtn.onclick = () => hooks.requestGraphViews([node.id]);
+      body.append(reqBtn);
+
+      if (isNodeLocked(node.id)) {
+        const unlockBtn = document.createElement('button');
+        unlockBtn.type = 'button';
+        unlockBtn.className = 'ng-btn danger ng-unlock-node-btn';
+        unlockBtn.dataset.allowWhenLocked = '1';
+        unlockBtn.style.justifyContent = 'center';
+        unlockBtn.textContent = tr('🔓 解锁此节点', '🔓 Unlock Node');
+        unlockBtn.onclick = () => void unlockSpecificNodes([node.id]);
+        body.append(unlockBtn);
+      }
+      return body;
+    }
+
+    if (node.type === 'model_scorer') {
+      const upModel = resolveUpstreamMeshNode(g, node.id);
+      const activeStage = upModel?.params?.stage || node.data?.evaluatedStage || 'clay';
+      const effTarget = effectiveThresholdForStage(node, activeStage);
+      const curScore = node.data?.currentScore;
+      const passed = Boolean(node.data?.passed);
+
+      // Target Score Threshold Slider + Number Input
+      const thrField = document.createElement('div');
+      thrField.className = 'ng-field';
+      thrField.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><span>${tr('目标达标分数阈值（未达标自动循环修补）', 'Target Score Threshold (Auto-Iterate Until Reached)')}</span><strong style="color:#fbbf24">${node.params?.targetScore ?? 88}%</strong></div>`;
+      const thrValEl = thrField.querySelector('strong');
+      const thrRow = document.createElement('div');
+      thrRow.style.cssText = 'display:grid;grid-template-columns:1fr 62px;gap:6px;align-items:center';
+      const thrSlider = document.createElement('input');
+      thrSlider.type = 'range';
+      thrSlider.min = '60';
+      thrSlider.max = '98';
+      thrSlider.step = '1';
+      thrSlider.value = String(node.params?.targetScore ?? 88);
+      const thrNum = document.createElement('input');
+      thrNum.type = 'number';
+      thrNum.className = 'ng-input ng-scorer-threshold-input';
+      thrNum.min = '60';
+      thrNum.max = '98';
+      thrNum.value = String(node.params?.targetScore ?? 88);
+      const syncThr = rawVal => {
+        const v = Math.max(60, Math.min(98, Math.round(Number(rawVal) || 88)));
+        node.params.targetScore = v;
+        thrSlider.value = String(v);
+        thrNum.value = String(v);
+        thrValEl.textContent = `${v}%`;
+        hooks.changed();
+        updateStatusesOnly();
+      };
+      thrSlider.oninput = () => syncThr(thrSlider.value);
+      thrNum.onchange = () => syncThr(thrNum.value);
+      thrRow.append(thrSlider, thrNum);
+      thrField.append(thrRow);
+      body.append(thrField);
+
+      const iterRow = document.createElement('div');
+      iterRow.className = 'ng-row2';
+      const iterField = document.createElement('label');
+      iterField.className = 'ng-field';
+      iterField.innerHTML = `<span>${tr('最大迭代轮数', 'Max Iterations')}</span>`;
+      const iterInp = document.createElement('input');
+      iterInp.type = 'number';
+      iterInp.className = 'ng-input';
+      iterInp.min = '1';
+      iterInp.max = '12';
+      iterInp.value = String(node.params?.maxIterations ?? 5);
+      iterInp.onchange = () => {
+        node.params.maxIterations = Math.max(1, Math.min(12, Math.round(Number(iterInp.value) || 5)));
+        iterInp.value = String(node.params.maxIterations);
+        hooks.changed();
+      };
+      iterField.append(iterInp);
+
+      const advWrap = document.createElement('label');
+      advWrap.style.cssText = 'display:flex;align-items:center;gap:5px;font-size:11px;color:#cbd5e1;padding-top:16px;cursor:pointer';
+      const advChk = document.createElement('input');
+      advChk.type = 'checkbox';
+      advChk.checked = node.params?.autoAdvanceStage !== false;
+      advChk.onchange = () => { node.params.autoAdvanceStage = advChk.checked; hooks.changed(); };
+      advWrap.append(advChk, tr('达标自动晋级下阶段', 'Auto-Advance Stage'));
+      iterRow.append(iterField, advWrap);
+      body.append(iterRow);
+
+      // Optional per-stage threshold overrides
+      const perStgLbl = document.createElement('label');
+      perStgLbl.style.cssText = 'display:inline-flex;align-items:center;gap:5px;font-size:11px;color:#94a3b8;cursor:pointer';
+      const perStgChk = document.createElement('input');
+      perStgChk.type = 'checkbox';
+      perStgChk.checked = Boolean(node.params?.usePerStageThresholds);
+      perStgChk.onchange = () => {
+        node.params.usePerStageThresholds = perStgChk.checked;
+        hooks.changed();
+        render();
+      };
+      perStgLbl.append(perStgChk, tr('启用分阶段独立阈值（白模 / 上色 / 材质）', 'Per-stage custom thresholds (Clay / Color / Mat)'));
+      body.append(perStgLbl);
+
+      if (node.params?.usePerStageThresholds) {
+        const pRow = document.createElement('div');
+        pRow.style.cssText = 'display:grid;grid-template-columns:repeat(3,1fr);gap:5px';
+        for (const [pk, plbl, pdef] of [
+          ['clayThreshold', tr('白模%', 'Clay%'), 88],
+          ['coloringThreshold', tr('上色%', 'Color%'), 86],
+          ['materialThreshold', tr('材质%', 'Mat%'), 88],
+        ]) {
+          const pf = document.createElement('label');
+          pf.className = 'ng-field';
+          pf.innerHTML = `<span>${plbl}</span>`;
+          const pi = document.createElement('input');
+          pi.type = 'number';
+          pi.className = 'ng-input';
+          pi.min = '60';
+          pi.max = '98';
+          pi.value = String(node.params?.[pk] ?? pdef);
+          pi.onchange = () => {
+            node.params[pk] = Math.max(60, Math.min(98, Math.round(Number(pi.value) || pdef)));
+            pi.value = String(node.params[pk]);
+            hooks.changed();
+            updateStatusesOnly();
+          };
+          pf.append(pi);
+          pRow.append(pf);
+        }
+        body.append(pRow);
+      }
+
+      // Live Score Gauge Card
+      const gauge = document.createElement('div');
+      const gaugeCls = node.data?.allStagesPassed || (curScore != null && passed)
+        ? 'pass'
+        : curScore != null
+          ? 'fail'
+          : 'idle';
+      gauge.className = `ng-scorer-gauge ${gaugeCls}`;
+      const stgName = activeStage === 'clay' ? tr('白模 Clay', 'Clay') : activeStage === 'coloring' ? tr('上色 Color', 'Coloring') : tr('材质 Mat', 'Material');
+      const pctBar = curScore != null ? Math.max(0, Math.min(100, Number(curScore))) : 0;
+      const thrBar = Math.max(0, Math.min(100, effTarget));
+      gauge.innerHTML = `
+        <div class="ng-scorer-gauge-top">
+          <span class="ng-scorer-stage-tag">${stgName} · R${node.data?.iteration || 0}</span>
+          <strong class="ng-scorer-big">${curScore != null ? `${curScore}%` : '--%'}</strong>
+          <span class="ng-scorer-target">${tr('目标', 'Target')} ≥ ${effTarget}%</span>
+        </div>
+        <div class="ng-scorer-bar-track">
+          <div class="ng-scorer-bar-fill" style="width:${pctBar}%"></div>
+          <div class="ng-scorer-bar-marker" style="left:${thrBar}%"></div>
+        </div>
+      `;
+      const metrics = node.data?.metrics;
+      if (metrics && typeof metrics === 'object') {
+        const mPills = document.createElement('div');
+        mPills.className = 'ng-scorer-metrics';
+        const showKeys = activeStage === 'clay'
+          ? [['sil_pct', '轮廓'], ['caliper_16_pct', '卡尺'], ['struct_edge_pct', '棱线'], ['surface_shading_pct', '曲率']]
+          : [['sil_pct', '轮廓'], ['col_pct', '色彩'], ['mean_delta_e', 'ΔE'], ['spec_pct', '高光'], ['bump_pct', '凹凸']];
+        for (const [mk, ml] of showKeys) {
+          if (metrics[mk] == null) continue;
+          const sp = document.createElement('span');
+          sp.textContent = `${ml}:${metrics[mk]}`;
+          mPills.append(sp);
+        }
+        gauge.append(mPills);
+      }
+      const hist = Array.isArray(node.data?.history) ? node.data.history : [];
+      if (hist.length > 0) {
+        const hLine = document.createElement('div');
+        hLine.className = 'ng-scorer-history';
+        hLine.textContent = hist.slice(-4).map(h => `R${h.iteration}(${h.stage[0].toUpperCase()}):${h.score}%${h.passed ? '✓' : ''}`).join(' → ');
+        gauge.append(hLine);
+      }
+      body.append(gauge);
+
+      // 4-Column Visual Diagnostic Board Thumbnail (click to open Lightbox)
+      const boardUrl = fileUrl(node.data?.boardImage);
+      if (boardUrl) {
+        const thumbWrap = document.createElement('div');
+        thumbWrap.className = 'ng-scorer-board-thumb';
+        thumbWrap.title = tr('点击展开高清 4 列三维打分诊断看板与红/橙框缺陷清单', 'Click to open full 4-column 3D Audit Board & defect list');
+        const img = document.createElement('img');
+        img.src = boardUrl;
+        img.alt = '3D Audit Board';
+        const cap = document.createElement('span');
+        cap.textContent = tr('🔍 点击放大查看 4 列打分诊断看板', '🔍 Expand 4-Column Audit Board');
+        thumbWrap.append(img, cap);
+        thumbWrap.onclick = () => openScorerAuditModal(node.id);
+        body.append(thumbWrap);
+      }
+
+      const btnRow = document.createElement('div');
+      btnRow.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:5px';
+      const localBtn = document.createElement('button');
+      localBtn.type = 'button';
+      localBtn.className = 'ng-btn emerald ng-run-local-scorer-btn';
+      localBtn.style.justifyContent = 'center';
+      localBtn.disabled = !(upModel?.data?.candidates?.length > 0);
+      localBtn.textContent = tr('🎯 本机渲染打分', '🎯 Score Locally');
+      localBtn.title = tr('直接调用本机 Blender 与 V2/5D 打分器评测当前模型并更新诊断看板', 'Render & score locally with Blender + V2/5D scorer');
+      localBtn.onclick = () => void hooks.runLocalScorer?.(node.id);
+
+      const loopBtn = document.createElement('button');
+      loopBtn.type = 'button';
+      loopBtn.className = 'ng-btn primary ng-single-req-btn';
+      loopBtn.dataset.allowWhenLocked = '1';
+      loopBtn.style.justifyContent = 'center';
+      loopBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+      loopBtn.textContent = tr('🔁 复制闭环指令', '🔁 Copy Loop Prompt');
+      loopBtn.onclick = () => hooks.requestGraphViews([node.id]);
+      btnRow.append(localBtn, loopBtn);
+      body.append(btnRow);
+
+      if (isNodeLocked(node.id)) {
+        const unlockBtn = document.createElement('button');
+        unlockBtn.type = 'button';
+        unlockBtn.className = 'ng-btn danger ng-unlock-node-btn';
+        unlockBtn.dataset.allowWhenLocked = '1';
+        unlockBtn.style.justifyContent = 'center';
+        unlockBtn.textContent = tr('🔓 解锁此节点', '🔓 Unlock Node');
+        unlockBtn.onclick = () => void unlockSpecificNodes([node.id]);
+        body.append(unlockBtn);
       }
       return body;
     }
@@ -5837,7 +6571,23 @@ export function initNodeCanvas(hooks) {
   $('#ngFitCanvas').onclick = () => fitCanvas(selectedNodeIds.size > 0);
   $('#ngInspectAllViewsBtn').onclick = () => openMultiViewInspector(null, null, {matrixAll: true});
   $('#ngExportViewsBtn').onclick = () => openExportViewsModal();
-  $('#ngRequestViews').onclick = () => hooks.requestGraphViews(null);
+  $('#ngBlenderMcpBtn').onclick = () => void openBlenderMcpModal();
+  $('#ngRequestViews').onclick = () => {
+    const g = currentGraph();
+    const sel = selectAiPipelineTargets(g, null);
+    if (sel.stage === 'await_confirm' && sel.pendingConfirmNodes?.length) {
+      selectedNodeIds.clear();
+      for (const pn of sel.pendingConfirmNodes) selectedNodeIds.add(pn.id);
+      updateSelectionVisuals();
+      fitCanvas(true);
+      hooks.toast(tr(
+        `⏳ 还有 ${sel.pendingConfirmNodes.length} 个拆分件等待确认定稿！请先检视细化图并点击卡片上的「✓ 确认此拆分件定稿」以解锁下游多视图。`,
+        `⏳ ${sel.pendingConfirmNodes.length} split part(s) awaiting confirmation! Click "Confirm Part Design" on the highlighted node(s) to unlock multi-views.`
+      ), 5200);
+      return;
+    }
+    hooks.requestGraphViews(null);
+  };
   $('#ngExecViewPrompt').onclick = () => hooks.session?.()?.reopenPromptDialog?.();
   $('#ngExecCancel').onclick = () => void unlockSpecificNodes([]);
   window.addEventListener('morphogem-lock-change', () => render());

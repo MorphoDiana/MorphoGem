@@ -1831,3 +1831,261 @@ dialog#ngMultiMaskSplitDialog {
   font-weight: 700;
   color: #f8fafc;
 }
+
+
+/* --- Auto_AI_Model / BlenderMCP Pipeline Styles --- */
+.ng-btn.subtle {
+  background: rgba(15, 23, 42, 0.55);
+  border-color: rgba(148, 163, 184, 0.28);
+  color: #94a3b8;
+  font-size: 11px;
+  padding: 5px 8px;
+}
+.ng-btn.subtle:hover:not(:disabled) {
+  border-color: rgba(148, 163, 184, 0.55);
+  color: #e2e8f0;
+  background: rgba(30, 41, 59, 0.7);
+}
+
+.ng-node[data-type="auto_split"] {
+  border-color: rgba(251, 191, 36, 0.45);
+}
+.ng-node[data-type="auto_split"] .ng-badge {
+  background: rgba(251, 191, 36, 0.2);
+  color: #fde68a;
+}
+.ng-node[data-type="blender_model"] {
+  border-color: rgba(56, 189, 248, 0.5);
+}
+.ng-node[data-type="blender_model"] .ng-badge {
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+}
+.ng-node[data-type="model_scorer"] {
+  border-color: rgba(52, 211, 153, 0.5);
+}
+.ng-node[data-type="model_scorer"] .ng-badge {
+  background: rgba(52, 211, 153, 0.22);
+  color: #6ee7b7;
+}
+
+.ng-bom-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: rgba(9, 14, 26, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 8px;
+  padding: 6px 7px;
+  max-height: 164px;
+  overflow-y: auto;
+}
+.ng-bom-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fde68a;
+}
+.ng-bom-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 4px;
+  align-items: center;
+}
+.ng-bom-name {
+  background: #0d1322;
+  border: 1px solid #263248;
+  color: #f1f5f9;
+  border-radius: 5px;
+  padding: 3px 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+.ng-bom-tag {
+  font-size: 10px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  white-space: nowrap;
+}
+.ng-bom-del {
+  background: transparent;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+  border-radius: 4px;
+  width: 20px;
+  height: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ng-stage-stepper {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+.ng-stage-step {
+  padding: 5px 4px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.8);
+  color: #94a3b8;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ng-stage-step.done {
+  border-color: rgba(52, 211, 153, 0.55);
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+}
+.ng-stage-step.active {
+  border-color: #38bdf8;
+  color: #f0f9ff;
+  background: rgba(56, 189, 248, 0.24);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+
+.ng-scorer-gauge {
+  border-radius: 8px;
+  padding: 8px 9px;
+  background: rgba(9, 14, 26, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ng-scorer-gauge.pass {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(6, 78, 59, 0.24);
+}
+.ng-scorer-gauge.fail {
+  border-color: rgba(251, 146, 60, 0.55);
+  background: rgba(124, 45, 18, 0.22);
+}
+.ng-scorer-gauge-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+}
+.ng-scorer-stage-tag {
+  font-size: 11px;
+  font-weight: 700;
+  color: #cbd5e1;
+}
+.ng-scorer-big {
+  font-size: 18px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+.ng-scorer-gauge.pass .ng-scorer-big { color: #34d399; }
+.ng-scorer-gauge.fail .ng-scorer-big { color: #fb923c; }
+.ng-scorer-target {
+  font-size: 10.5px;
+  color: #fbbf24;
+  font-weight: 600;
+}
+.ng-scorer-bar-track {
+  position: relative;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(30, 41, 59, 0.9);
+  overflow: visible;
+}
+.ng-scorer-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #34d399);
+  transition: width 0.2s ease;
+}
+.ng-scorer-gauge.fail .ng-scorer-bar-fill {
+  background: linear-gradient(90deg, #f97316, #fbbf24);
+}
+.ng-scorer-bar-marker {
+  position: absolute;
+  top: -3px;
+  width: 2px;
+  height: 13px;
+  background: #fde047;
+  box-shadow: 0 0 6px rgba(253, 224, 71, 0.85);
+}
+.ng-scorer-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.ng-scorer-metrics span {
+  font-size: 10px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+}
+.ng-scorer-history {
+  font-size: 10px;
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ng-scorer-board-thumb {
+  position: relative;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  cursor: pointer;
+  background: #090e1a;
+}
+.ng-scorer-board-thumb img {
+  width: 100%;
+  max-height: 112px;
+  object-fit: cover;
+  display: block;
+}
+.ng-scorer-board-thumb span {
+  display: block;
+  text-align: center;
+  font-size: 10.5px;
+  padding: 3px 6px;
+  background: rgba(15, 23, 42, 0.9);
+  color: #7dd3fc;
+}
+.ng-defect-item {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #f8fafc;
+}
+.ng-defect-item.orange {
+  border-color: rgba(251, 146, 60, 0.55);
+}
+#ngBlenderMcpDialog,
+#ngScorerAuditDialog {
+  background: #0f172a;
+  color: #f1f5f9;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  border-radius: 14px;
+  padding: 16px 18px;
+  max-width: min(92vw, 960px);
+  width: 100%;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+}
+#ngBlenderMcpDialog {
+  max-width: min(90vw, 640px);
+}
+#ngBlenderMcpDialog::backdrop,
+#ngScorerAuditDialog::backdrop {
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(4px);
+}

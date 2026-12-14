@@ -115,9 +115,25 @@ def run(source_mgem, out_dir, assembly_node_id='', stage_only=False):
     bald_meshes = []
     hair_meshes = []
 
+    def resolve_upstream_mesh_node(nid, seen=None):
+        seen = seen or set()
+        if not nid or nid in seen:
+            return None
+        seen.add(nid)
+        nd = nodes.get(nid)
+        if not nd:
+            return None
+        if nd.get('type') in ('tripo_mesh', 'tripo_retexture', 'blender_model'):
+            return nd
+        if nd.get('type') == 'model_scorer':
+            m_e = next((x for x in edges if x.get('toNode') == nid and x.get('toPort') == 'mesh'), None)
+            if m_e:
+                return resolve_upstream_mesh_node(m_e['fromNode'], seen)
+        return None
+
     for idx, edge in enumerate(mesh_edges):
-        mn = nodes.get(edge['fromNode'])
-        if not mn or mn.get('type') not in ('tripo_mesh', 'tripo_retexture'):
+        mn = resolve_upstream_mesh_node(edge['fromNode'])
+        if not mn:
             continue
         cands = (mn.get('data') or {}).get('candidates') or []
         if not cands:

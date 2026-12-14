@@ -18,14 +18,20 @@ import {
   GRAPH_VIEWS_6,
   GRAPH_VIEWS_4,
   GRAPH_VIEWS_3,
+  BLENDER_MODEL_STAGES,
+  effectiveThresholdForStage,
   getViewKeysForNode,
   ensureNodeGraph,
   ensureGraphProportionSpec,
   getNode,
   isMeshNodeType,
+  isDirectMeshProducerType,
   resolveUpstreamViewsNode,
+  resolveUpstreamMeshNode,
+  resolveDownstreamScorerNode,
   resolveGraphHeadBodyRatio,
   resolveNumericHeadBodyRatio,
+  syncAutoSplitDownstreamBranches,
   incomingEdges,
   nodeInputStamp,
   defaultPlacementForPartName,
@@ -35,6 +41,7 @@ import {
 } from '../public/node-graph.mjs';
 import {
   findBlender,
+  findBundledPython,
   atomicWrite,
   generatePreviewGlbFromBuffer,
   PREVIEW_PROXY_MIN_BYTES,
@@ -126,10 +133,24 @@ with open(out_path, 'w', encoding='utf-8') as fh:
   }
 }
 
+const CLI_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+async function resolvePythonExecutable() {
+  if (process.env.PYTHON) return process.env.PYTHON;
+  try {
+    const bundled = await findBundledPython();
+    if (bundled) return bundled;
+  } catch {
+    // ignore
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
 export async function registerMeshCandidatesIntoNode(p, files, nodeId, specs, {replace = true, waitPreviewGlb = true} = {}) {
   const g = ensureNodeGraph(p);
-  const node = getNode(g, nodeId);
-  if (!node || !isMeshNodeType(node.type)) throw Error(`Tripo mesh/retexture node not found: ${nodeId}`);
+  const rawNode = getNode(g, nodeId);
+  const node = rawNode && rawNode.type === 'model_scorer' ? resolveUpstreamMeshNode(g, nodeId) : rawNode;
+  if (!node || !isDirectMeshProducerType(node.type)) throw Error(`3D mesh node not found: ${nodeId}`);
 
   const pvNode = resolveUpstreamViewsNode(g, node.id);
   const partName = pvNode?.params?.partName || node.params?.title || 'Part';
@@ -181,6 +202,361 @@ export async function registerMeshCandidatesIntoNode(p, files, nodeId, specs, {r
       scale: 1,
     };
   }
+}
+
+export async function applyAutoSplitRegistration(p, files, items = [], baseDir = process.cwd()) {
+  const g = ensureNodeGraph(p);
+  const results = [];
+  for (const item of items || []) {
+    const node = getNode(g, item.nodeId);
+    if (!node || node.type !== 'auto_split') {
+      throw Error(`auto_split node not found: ${item.nodeId}`);
+    }
+    const rawParts = Array.isArray(item.bomParts) ? item.bomParts : [];
+    const normalized = [];
+    for (let i = 0; i < rawParts.length; i++) {
+      const bp = rawParts[i] || {};
+      const partId = String(bp.partId || `part_${i + 1}`).trim().replace(/[^a-zA-Z0-9_\-]/g, '_') || `part_${i + 1}`;
+      const entry = {
+        partId,
+        partName: String(bp.partName || `拆分部件 ${i + 1}`).trim().slice(0, 60),
+        surfaceType: ['general', 'hard_surface', 'organic'].includes(bp.surfaceType) ? bp.surfaceType : 'general',
+        symmetryX: Boolean(bp.symmetryX),
+        viewCount: Number(bp.viewCount) === 4 ? 4 : 6,
+        splitHint: String(bp.splitHint || '').trim().slice(0, 400),
+      };
+      if (bp.cropImage) {
+        const imgAbs = path.resolve(baseDir, bp.cropImage);
+        const imgBytes = new Uint8Array(await fs.readFile(imgAbs));
+        const info = await inspectImage(imgBytes, path.extname(imgAbs).slice(1) || 'png');
+        const doc = await registerGraphDocument(p, files, path.basename(imgAbs), imgBytes, `${node.id}-crop-${partId}`);
+        entry.cropImage = {...doc, mime: info.mime, width: info.width, height: info.height};
+      }
+      normalized.push(entry);
+    }
+    node.data.bomParts = normalized;
+    node.data.summaryNote = String(item.summaryNote || '').trim().slice(0, 400);
+    node.data.completedStamp = nodeInputStamp(g, node.id);
+
+    let spawnInfo = {created: [], updated: [], branches: node.data.spawnedBranches || []};
+    const shouldSpawn = item.autoSpawn !== undefined ? Boolean(item.autoSpawn) : (node.params?.autoSpawnNodes !== false);
+    if (shouldSpawn && normalized.length > 0) {
+      spawnInfo = syncAutoSplitDownstreamBranches(g, node.id);
+    }
+    results.push({
+      nodeId: node.id,
+      bomCount: normalized.length,
+      createdNodeCount: spawnInfo.created.length,
+      updatedBranchCount: spawnInfo.updated.length,
+      branches: spawnInfo.branches,
+    });
+  }
+  return results;
+}
+
+export async function applyBlenderStageRegistration(p, files, items = [], baseDir = process.cwd(), {waitPreviewGlb = false} = {}) {
+  const g = ensureNodeGraph(p);
+  const summaries = [];
+  for (const item of items || []) {
+    const rawTarget = getNode(g, item.nodeId);
+    const modelNode = rawTarget?.type === 'model_scorer'
+      ? resolveUpstreamMeshNode(g, rawTarget.id)
+      : rawTarget;
+    if (!modelNode || modelNode.type !== 'blender_model') {
+      throw Error(`blender_model node not found: ${item.nodeId}`);
+    }
+    const scorerNode = item.scorerNodeId
+      ? getNode(g, item.scorerNodeId)
+      : rawTarget?.type === 'model_scorer'
+        ? rawTarget
+        : resolveDownstreamScorerNode(g, modelNode.id);
+
+    const stage = BLENDER_MODEL_STAGES.includes(item.stage)
+      ? item.stage
+      : (BLENDER_MODEL_STAGES.includes(modelNode.params?.stage) ? modelNode.params.stage : 'clay');
+    modelNode.params.stage = stage;
+
+    if (item.fbx) {
+      const fbxAbs = path.resolve(baseDir, item.fbx);
+      const resPaths = (item.resources || []).map(r => path.resolve(baseDir, r));
+      await registerMeshCandidatesIntoNode(
+        p,
+        files,
+        modelNode.id,
+        [{
+          fbx: fbxAbs,
+          name: item.candidateName || `${stage}_${path.basename(fbxAbs)}`,
+          resources: resPaths,
+        }],
+        {replace: true, waitPreviewGlb}
+      );
+    }
+    if (typeof item.builderScript === 'string' && item.builderScript.trim()) {
+      modelNode.data.builderScript = item.builderScript.slice(0, 64000);
+    }
+    modelNode.data.completedStages ??= {clay: false, coloring: false, material: false};
+    modelNode.data.stageScores ??= {clay: null, coloring: null, material: null};
+    modelNode.data.stageHistory ??= {clay: null, coloring: null, material: null};
+
+    let stagePassed = false;
+    let advancedToStage = stage;
+    let thresholdUsed = scorerNode ? effectiveThresholdForStage(scorerNode, stage) : 88;
+    let scoreValue = null;
+
+    if (item.scoreReport && typeof item.scoreReport === 'object') {
+      const sr = item.scoreReport;
+      scoreValue = Number.isFinite(Number(sr.score)) ? Math.round(Number(sr.score) * 10) / 10 : null;
+      if (scorerNode && scorerNode.type === 'model_scorer') {
+        thresholdUsed = effectiveThresholdForStage(scorerNode, stage);
+        stagePassed = sr.passed !== undefined
+          ? Boolean(sr.passed)
+          : (scoreValue !== null && scoreValue >= thresholdUsed);
+
+        let boardDoc = null;
+        if (sr.boardPng) {
+          const bAbs = path.resolve(baseDir, sr.boardPng);
+          const bBytes = new Uint8Array(await fs.readFile(bAbs));
+          const bInfo = await inspectImage(bBytes, path.extname(bAbs).slice(1) || 'png');
+          const doc = await registerGraphDocument(p, files, path.basename(bAbs), bBytes, `${scorerNode.id}-board-${stage}`);
+          boardDoc = {...doc, mime: bInfo.mime, width: bInfo.width, height: bInfo.height};
+        }
+
+        const nextIter = (Number(scorerNode.data?.iteration) || 0) + 1;
+        const histEntry = {
+          iteration: nextIter,
+          stage,
+          score: scoreValue,
+          threshold: thresholdUsed,
+          passed: stagePassed,
+          metrics: sr.metrics ? structuredClone(sr.metrics) : null,
+          defectCount: Array.isArray(sr.defects) ? sr.defects.length : 0,
+          surfaceDefectCount: Array.isArray(sr.surfaceDefects) ? sr.surfaceDefects.length : 0,
+          boardImage: boardDoc,
+          createdAt: new Date().toISOString(),
+        };
+        scorerNode.data.history = Array.isArray(scorerNode.data.history) ? scorerNode.data.history : [];
+        scorerNode.data.history.push(histEntry);
+        if (scorerNode.data.history.length > 24) {
+          scorerNode.data.history = scorerNode.data.history.slice(-24);
+        }
+        scorerNode.data.iteration = nextIter;
+        scorerNode.data.evaluatedStage = stage;
+        scorerNode.data.currentScore = scoreValue;
+        scorerNode.data.targetUsed = thresholdUsed;
+        scorerNode.data.passed = stagePassed;
+        scorerNode.data.metrics = sr.metrics ? structuredClone(sr.metrics) : null;
+        scorerNode.data.defects = Array.isArray(sr.defects) ? structuredClone(sr.defects.slice(0, 12)) : [];
+        scorerNode.data.surfaceDefects = Array.isArray(sr.surfaceDefects) ? structuredClone(sr.surfaceDefects.slice(0, 12)) : [];
+        if (boardDoc) scorerNode.data.boardImage = boardDoc;
+        scorerNode.data.completedStamp = nodeInputStamp(g, scorerNode.id);
+
+        if (scoreValue !== null) {
+          modelNode.data.stageScores[stage] = scoreValue;
+        }
+        modelNode.data.stageHistory[stage] = {
+          score: scoreValue,
+          threshold: thresholdUsed,
+          passed: stagePassed,
+          updatedAt: histEntry.createdAt,
+        };
+        if (stagePassed) {
+          modelNode.data.completedStages[stage] = true;
+          const autoAdv = scorerNode.params?.autoAdvanceStage !== false;
+          if (stage === 'clay' && autoAdv) {
+            advancedToStage = 'coloring';
+            modelNode.params.stage = 'coloring';
+          } else if (stage === 'coloring' && autoAdv) {
+            advancedToStage = 'material';
+            modelNode.params.stage = 'material';
+          } else if (stage === 'material') {
+            scorerNode.data.allStagesPassed = Boolean(
+              modelNode.data.completedStages.clay &&
+              modelNode.data.completedStages.coloring &&
+              modelNode.data.completedStages.material
+            );
+            if (!scorerNode.data.allStagesPassed) {
+              scorerNode.data.allStagesPassed = true;
+            }
+          }
+        } else {
+          scorerNode.data.allStagesPassed = false;
+        }
+      } else if (scoreValue !== null) {
+        stagePassed = scoreValue >= thresholdUsed;
+        modelNode.data.stageScores[stage] = scoreValue;
+        if (stagePassed) modelNode.data.completedStages[stage] = true;
+      }
+    }
+
+    modelNode.data.completedStamp = nodeInputStamp(g, modelNode.id);
+    summaries.push({
+      modelNodeId: modelNode.id,
+      scorerNodeId: scorerNode?.id || null,
+      evaluatedStage: stage,
+      nextStage: advancedToStage,
+      score: scoreValue,
+      threshold: thresholdUsed,
+      passed: stagePassed,
+      allStagesPassed: Boolean(scorerNode?.data?.allStagesPassed),
+    });
+  }
+  return summaries;
+}
+
+export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, outputMgemPath = '') {
+  const srcKit = path.resolve(projectPath);
+  const wDir = path.resolve(workDir);
+  await fs.mkdir(wDir, {recursive: true});
+  const origBytes = await fs.readFile(srcKit);
+  const {project: p, files} = await unpackProject(origBytes);
+  const g = ensureNodeGraph(p);
+
+  const rawTarget = getNode(g, targetNodeId);
+  if (!rawTarget) throw Error(`Target node not found: ${targetNodeId}`);
+  const modelNode = rawTarget.type === 'model_scorer' ? resolveUpstreamMeshNode(g, rawTarget.id) : rawTarget;
+  if (!modelNode || modelNode.type !== 'blender_model') {
+    throw Error(`Could not resolve upstream blender_model for node: ${targetNodeId}`);
+  }
+  const scorerNode = rawTarget.type === 'model_scorer' ? rawTarget : resolveDownstreamScorerNode(g, modelNode.id);
+  const pvNode = resolveUpstreamViewsNode(g, modelNode.id);
+  if (!pvNode || !pvNode.data?.views) {
+    throw Error(`Upstream part_views node with orthographic blueprints is missing for ${modelNode.id}`);
+  }
+  const cands = modelNode.data?.candidates || [];
+  const selCand = cands.find(c => c.id === modelNode.data?.selectedId) || cands[0];
+  if (!selCand?.path || !files.has(selCand.path)) {
+    throw Error(`No 3D candidate FBX found on blender_model node ${modelNode.id}. Register or build a model first.`);
+  }
+
+  const stage = BLENDER_MODEL_STAGES.includes(modelNode.params?.stage) ? modelNode.params.stage : 'clay';
+  const threshold = scorerNode ? effectiveThresholdForStage(scorerNode, stage) : 88;
+  const partName = pvNode.params?.partName || modelNode.params?.title || modelNode.id;
+
+  // Stage reference views & candidate FBX + textures into workDir
+  const refDir = path.join(wDir, 'refs');
+  const meshDir = path.join(wDir, 'mesh');
+  const renderDir = path.join(wDir, `render_${stage}`);
+  await Promise.all([
+    fs.mkdir(refDir, {recursive: true}),
+    fs.mkdir(meshDir, {recursive: true}),
+    fs.mkdir(renderDir, {recursive: true}),
+  ]);
+
+  const refMap = {};
+  const viewKeys = getViewKeysForNode(pvNode);
+  for (const vk of viewKeys) {
+    const doc = pvNode.data.views[vk];
+    if (!doc?.path || !files.has(doc.path)) continue;
+    const ext = path.extname(doc.path) || '.png';
+    const dest = path.join(refDir, `ref_${vk}${ext}`);
+    await fs.writeFile(dest, files.get(doc.path));
+    refMap[vk] = dest;
+  }
+  const availViews = Object.keys(refMap);
+  if (!availViews.length) throw Error('Upstream part_views has no unpacked view images.');
+
+  const fbxDest = path.join(meshDir, path.basename(selCand.path));
+  await fs.writeFile(fbxDest, files.get(selCand.path));
+  for (const res of selCand.resources || []) {
+    if (res?.path && files.has(res.path)) {
+      await fs.writeFile(path.join(meshDir, path.basename(res.path)), files.get(res.path));
+    }
+  }
+
+  const blender = await findBlender();
+  if (!blender) {
+    throw Error('未检测到本机 Blender 可执行文件，请在右上角「⚙ 设置」中配置 blender.exe 后再执行三维渲染打分。');
+  }
+
+  // Step A: Render orthographic views for the active stage using Blender
+  const lookdevScript = path.join(CLI_REPO_ROOT, 'atomic_blender_mcp', 'lookdev_pipeline.py');
+  await new Promise((resolve, reject) => {
+    const child = spawn(
+      blender,
+      [
+        '--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
+        '--python', lookdevScript, '--',
+        '--mode', 'render_stage',
+        '--fbx', fbxDest,
+        '--stage', stage,
+        '--views', availViews.join(','),
+        '--out_dir', renderDir,
+        '--resolution', '512',
+        '--samples', '20',
+      ],
+      {windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe']}
+    );
+    let log = '';
+    child.stdout.on('data', d => { log = (log + d).slice(-4000); });
+    child.stderr.on('data', d => { log = (log + d).slice(-4000); });
+    child.on('error', reject);
+    child.on('close', code => (code === 0 ? resolve() : reject(Error(log || `Blender stage render failed (${code})`))));
+  });
+
+  const manifest = JSON.parse(await fs.readFile(path.join(renderDir, 'blender_render_manifest.json'), 'utf8'));
+  const refJsonPath = path.join(wDir, 'refs_map.json');
+  const renJsonPath = path.join(wDir, 'renders_map.json');
+  await fs.writeFile(refJsonPath, JSON.stringify(refMap, null, 2), 'utf8');
+  await fs.writeFile(renJsonPath, JSON.stringify(manifest.rendered_views || {}, null, 2), 'utf8');
+
+  // Step B: Score rendered views against reference blueprints via Python scorer
+  const pyBin = await resolvePythonExecutable();
+  const scoreScript = path.join(CLI_REPO_ROOT, 'atomic_blender_mcp', 'score_stage_cli.py');
+  const scoreStdout = await new Promise((resolve, reject) => {
+    const child = spawn(
+      pyBin,
+      [
+        scoreScript,
+        '--stage', stage,
+        '--part-name', partName,
+        '--target-score', String(threshold),
+        '--ref-json', refJsonPath,
+        '--render-json', renJsonPath,
+        '--out-dir', renderDir,
+      ],
+      {windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe']}
+    );
+    let out = '';
+    let err = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    child.on('error', reject);
+    child.on('close', code => (code === 0 ? resolve(out) : reject(Error(err || out || `Python scorer failed (${code})`))));
+  });
+
+  const scoreJson = JSON.parse(scoreStdout.trim().split('\n').pop());
+  const regSummaries = await applyBlenderStageRegistration(
+    p,
+    files,
+    [{
+      nodeId: modelNode.id,
+      scorerNodeId: scorerNode?.id || '',
+      stage,
+      scoreReport: {
+        score: scoreJson.score,
+        passed: scoreJson.passed,
+        metrics: scoreJson.metrics,
+        defects: scoreJson.defects || [],
+        surfaceDefects: scoreJson.surface_defects || [],
+        boardPng: scoreJson.board_path || '',
+      },
+    }],
+    wDir,
+    {waitPreviewGlb: false}
+  );
+
+  pruneUnusedGraphDocuments(p, files);
+  const packed = await packProject(p, files);
+  if (outputMgemPath) {
+    await atomicWrite(path.resolve(outputMgemPath), Buffer.from(packed.bytes));
+  }
+
+  return {
+    ok: true,
+    ...scoreJson,
+    registration: regSummaries[0] || null,
+    packedBytes: packed.bytes,
+  };
 }
 
 async function main() {
@@ -247,6 +623,63 @@ async function main() {
             savedPath: outMaskFile,
           });
         }
+      }
+      if (n.type === 'part_views' && n.data?.views) {
+        const viewPaths = {};
+        for (const vk of getViewKeysForNode(n)) {
+          const vdoc = n.data.views[vk];
+          if (!vdoc?.path) continue;
+          const vbytes = files.get(vdoc.path);
+          if (!vbytes) continue;
+          const ext = path.extname(vdoc.path) || '.png';
+          const outView = path.join(outDir, `${n.id}_${vk}${ext}`);
+          await fs.writeFile(outView, vbytes);
+          viewPaths[vk] = outView;
+        }
+        if (Object.keys(viewPaths).length) {
+          exported.push({
+            nodeId: n.id,
+            type: 'part_views',
+            partName: n.params?.partName || '',
+            viewCount: getViewKeysForNode(n).length,
+            views: viewPaths,
+          });
+        }
+      }
+      if (n.type === 'auto_split') {
+        exported.push({
+          nodeId: n.id,
+          type: 'auto_split',
+          splitStrategy: n.params?.splitStrategy || 'auto',
+          maxParts: n.params?.maxParts || 6,
+          defaultViews: n.params?.defaultViews || 6,
+          targetScore: n.params?.targetScore || 88,
+          bomParts: n.data?.bomParts || [],
+        });
+      }
+      if (n.type === 'blender_model') {
+        const cands = n.data?.candidates || [];
+        const sel = cands.find(c => c.id === n.data?.selectedId) || cands[0] || null;
+        let candFbxPath = null;
+        if (sel?.path && files.has(sel.path)) {
+          const outFbx = path.join(outDir, `${n.id}_current_${path.basename(sel.path)}`);
+          await fs.writeFile(outFbx, files.get(sel.path));
+          candFbxPath = outFbx;
+        }
+        const sc = resolveDownstreamScorerNode(g, n.id);
+        exported.push({
+          nodeId: n.id,
+          type: 'blender_model',
+          title: n.params?.title || '',
+          stage: n.params?.stage || 'clay',
+          completedStages: n.data?.completedStages || {},
+          stageScores: n.data?.stageScores || {},
+          candidateFbxPath: candFbxPath,
+          scorerNodeId: sc?.id || null,
+          targetScore: sc ? effectiveThresholdForStage(sc, n.params?.stage || 'clay') : 88,
+          previousDefects: sc?.data?.defects || [],
+          previousSurfaceDefects: sc?.data?.surfaceDefects || [],
+        });
       }
     }
 
@@ -358,6 +791,8 @@ async function main() {
           width: info.width,
           height: info.height,
         };
+        node.data.confirmed = false;
+        node.data.confirmedRevisionId = '';
         node.data.completedStamp = nodeInputStamp(g, node.id);
         continue;
       }
@@ -385,6 +820,54 @@ async function main() {
     const packed = await packProject(p, files);
     await atomicWrite(outKit, Buffer.from(packed.bytes));
     console.log(outKit);
+    return;
+  }
+
+  if (cmd === 'register-auto-split') {
+    if (!arg1 || !arg2) throw Error('Usage: node scripts/node-graph-cli.mjs register-auto-split <config.json> <output.mgem>');
+    const cfgPath = path.resolve(arg1);
+    const baseDir = path.dirname(cfgPath);
+    const cfg = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
+    const srcKit = path.resolve(baseDir, cfg.input);
+    const outKit = path.resolve(arg2);
+    const origBytes = await fs.readFile(srcKit);
+    const {project: p, files} = await unpackProject(origBytes);
+    const summary = await applyAutoSplitRegistration(p, files, cfg.nodes || [], baseDir);
+    pruneUnusedGraphDocuments(p, files);
+    const packed = await packProject(p, files);
+    await atomicWrite(outKit, Buffer.from(packed.bytes));
+    console.log(JSON.stringify({ok: true, output: outKit, results: summary}, null, 2));
+    return;
+  }
+
+  if (cmd === 'register-blender-stage') {
+    if (!arg1 || !arg2) throw Error('Usage: node scripts/node-graph-cli.mjs register-blender-stage <config.json> <output.mgem>');
+    const cfgPath = path.resolve(arg1);
+    const baseDir = path.dirname(cfgPath);
+    const cfg = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
+    const srcKit = path.resolve(baseDir, cfg.input);
+    const outKit = path.resolve(arg2);
+    const origBytes = await fs.readFile(srcKit);
+    const {project: p, files} = await unpackProject(origBytes);
+    const summary = await applyBlenderStageRegistration(p, files, cfg.nodes || [], baseDir, {waitPreviewGlb: false});
+    pruneUnusedGraphDocuments(p, files);
+    const packed = await packProject(p, files);
+    await atomicWrite(outKit, Buffer.from(packed.bytes));
+    console.log(JSON.stringify({ok: true, output: outKit, results: summary}, null, 2));
+    return;
+  }
+
+  if (cmd === 'score-blender-node') {
+    const rest = process.argv.slice(3);
+    const [projArg, nodeArg, workArg] = rest;
+    if (!projArg || !nodeArg || !workArg) {
+      throw Error('Usage: node scripts/node-graph-cli.mjs score-blender-node <project.mgem> <scorerOrModelNodeId> <workDir> [--output <output.mgem>]');
+    }
+    const outIdx = rest.indexOf('--output');
+    const outMgem = outIdx >= 0 && rest[outIdx + 1] ? rest[outIdx + 1] : projArg;
+    const res = await runScoreBlenderNode(projArg, nodeArg, workArg, outMgem);
+    const {packedBytes: _ignored, ...printable} = res;
+    console.log(JSON.stringify(printable, null, 2));
     return;
   }
 

@@ -2,14 +2,19 @@
 import {
   GRAPH_VIEWS_4,
   GRAPH_VIEWS_3,
+  BLENDER_MODEL_STAGES,
+  effectiveThresholdForStage,
   getViewKeysForNode,
   ensureNodeGraph,
   ensureGraphProportionSpec,
   getNode,
   incomingEdges,
   nodeStatus,
+  resolveUpstreamViewsNode,
+  resolveDownstreamScorerNode,
   resolveGraphHeadBodyRatio,
   resolveNumericHeadBodyRatio,
+  selectAiPipelineTargets,
   selectAi2DTargets,
 } from './node-graph.mjs';
 import {normalizeLocale} from './i18n.mjs';
@@ -128,7 +133,7 @@ function craftRulesForPart(node, isEn) {
 }
 
 export function computeLockedNodesForViews(graph, targetNodeIds = null) {
-  const selection = selectAi2DTargets(graph, targetNodeIds);
+  const selection = selectAiPipelineTargets(graph, targetNodeIds);
   const targets = selection.targets;
   const locked = new Set();
   for (const t of targets) {
@@ -136,13 +141,224 @@ export function computeLockedNodesForViews(graph, targetNodeIds = null) {
     for (const ie of incomingEdges(graph, t.id)) {
       locked.add(ie.fromNode);
     }
+    if (t.type === 'blender_model') {
+      const sc = resolveDownstreamScorerNode(graph, t.id);
+      if (sc) locked.add(sc.id);
+    }
   }
   return {
     stage: selection.stage,
     deferredViewCount: selection.deferredViewCount,
+    pendingConfirmNodes: (selection.pendingConfirmNodes || []).map(n => n.id),
     targetNodeIds: targets.map(t => t.id),
     lockedNodeIds: [...locked],
   };
+}
+
+function buildAutoSplitPrompt(request, normRoot, origin, g, targets, isEn) {
+  const sessionScript = `${normRoot}/scripts/mgem-session.mjs`;
+  const cliScript = `${normRoot}/scripts/node-graph-cli.mjs`;
+  const lines = [];
+  if (isEn) {
+    lines.push('Please complete **Stage 0: AI Auto Part-Split BOM Planning** for the MorphoGem × Auto_AI_Model BlenderMCP pipeline. Report progress and results in **English**.');
+    lines.push('');
+    lines.push('### Required Skill (Read First)');
+    lines.push(`1. **Auto Part-Split BOM Planning**: \`${normRoot}/skills/morphogem-auto-split-bom/SKILL.md\``);
+    lines.push('');
+    lines.push('### Step 1: Begin Session & Sync `.mgem`');
+    lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
+    lines.push('');
+    lines.push('### Step 2: Export Reference Concept Art');
+    lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
+    lines.push('Inspect the exported `source_image` (and optional `mask_ref` / `style_ref`) with your vision tool.');
+    lines.push('');
+    lines.push('### Step 3: Decompose Concept into an Occlusion-Free Part BOM');
+  } else {
+    lines.push('请完成 MorphoGem × Auto_AI_Model 管线的「**阶段 0：AI 自动拆件规划 (BOM)**」。请全程使用**简体中文**汇报进度与结果。');
+    lines.push('');
+    lines.push('### 必读技能规范（动手前必读）');
+    lines.push(`1. **自动拆件 BOM 规划规范**：\`${normRoot}/skills/morphogem-auto-split-bom/SKILL.md\``);
+    lines.push('');
+    lines.push('### 第 1 步：开始会话并同步最新 `.mgem` 画布');
+    lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
+    lines.push('');
+    lines.push('### 第 2 步：导出主立绘与参考输入');
+    lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
+    lines.push('请调用读图工具仔细分析导出的主设计图（及可选 Mask / 画风参考图），按真实物理装配边界拆分为独立、易建模的子部件。');
+    lines.push('');
+    lines.push('### 第 3 步：待规划的自动拆件节点契约');
+  }
+  targets.forEach((node, idx) => {
+    const strat = node.params?.splitStrategy || 'auto';
+    const maxParts = node.params?.maxParts || 6;
+    const defViews = Number(node.params?.defaultViews) === 4 ? 4 : 6;
+    const targetScore = node.params?.targetScore || 88;
+    const note = (node.params?.splitPrompt || '').trim();
+    if (isEn) {
+      lines.push(`${idx + 1}. **Node ID**: \`${node.id}\` | Strategy: \`${strat}\` | Max Parts: **${maxParts}** | Default Views: **${defViews}-View** | Target 3D Score: **${targetScore}%**`);
+      if (note) lines.push(`   - User Split Instruction: ${note}`);
+    } else {
+      lines.push(`${idx + 1}. **节点 ID**: \`${node.id}\` | 拆件策略: \`${strat}\` | 拆件上限: **${maxParts} 件** | 默认下游视图: **${defViews} 视图** | 默认建模达标阈值: **${targetScore}%**`);
+      if (note) lines.push(`   - 用户补充拆件要求: ${note}`);
+    }
+  });
+  lines.push('');
+  if (isEn) {
+    lines.push('### Step 4: Register BOM & Auto-Spawn Downstream Confirmed Part Chains');
+    lines.push('Write `<directory>/work/register-auto-split.json` (each BOM item automatically spawns and wires `part_design [confirm gate] -> part_views -> blender_model -> model_scorer -> assembly_export`):');
+  } else {
+    lines.push('### 第 4 步：注册 BOM 并在画布自动派生下游节点链');
+    lines.push('写出 `<directory>/work/register-auto-split.json`（执行后将自动生成并连接每件对应的 `part_design（需确认定稿）→ part_views → blender_model → model_scorer → assembly_export`）：');
+  }
+  lines.push('```json');
+  lines.push(JSON.stringify({
+    input: '<path>',
+    nodes: targets.map(n => ({
+      nodeId: n.id,
+      summaryNote: isEn ? 'Concise summary of the decomposed assembly BOM' : '简述本次拆件方案与核心装配关系',
+      autoSpawn: n.params?.autoSpawnNodes !== false,
+      bomParts: [
+        {
+          partId: 'part_main_01',
+          partName: isEn ? 'Main Hard-Surface Part' : '主硬表面部件',
+          surfaceType: 'hard_surface',
+          symmetryX: true,
+          viewCount: Number(n.params?.defaultViews) === 4 ? 4 : 6,
+          splitHint: isEn ? 'Isolate cleanly with complete occluded back faces and bevel seams' : '独立拆出该部件并补全被遮挡背面与倒角拼接缝',
+        },
+      ],
+    })),
+  }, null, 2));
+  lines.push('```');
+  lines.push(`node "${cliScript}" register-auto-split "<directory>/work/register-auto-split.json" "<path>"`);
+  lines.push(`node "${sessionScript}" complete ${origin} ${request.id}`);
+  lines.push('');
+  lines.push(isEn
+    ? `Abort & unlock on error: node "${sessionScript}" fail ${origin} ${request.id} "Reason"`
+    : `异常中止（务必调用以解锁节点）：node "${sessionScript}" fail ${origin} ${request.id} "失败原因"`);
+  return lines.join('\n');
+}
+
+function buildBlenderMcpPrompt(request, normRoot, origin, g, targets, isEn) {
+  const sessionScript = `${normRoot}/scripts/mgem-session.mjs`;
+  const cliScript = `${normRoot}/scripts/node-graph-cli.mjs`;
+  const lines = [];
+  if (isEn) {
+    lines.push('Please complete the **BlenderMCP 3-Stage Modeling & Quantitative Score Threshold Closed-Loop** task for MorphoGem (`Auto_AI_Model` architecture). Report progress and final scores in **English**.');
+    lines.push('');
+    lines.push('### Required Skill (MUST read before touching Blender!)');
+    lines.push(`1. **BlenderMCP 3-Stage Closed-Loop Modeling & Scoring SOP**: \`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
+    lines.push('');
+    lines.push('### Core Rule: Strict Stage Order & Target Score Threshold Loop');
+    lines.push('- **Mandatory Sequence**: **Stage 1 `clay` (White-Mesh Pure Geometry)** -> **Stage 2 `coloring` (UV_LookDev + 3D Z-Buffer Delighted Albedo Projection)** -> **Stage 3 `material` (Stylized PBR + Dual-Scale Colored AO `0.09m × 0.48m` + Blender 5.2 Compositor)**.');
+    lines.push('- **Threshold Gate**: After building or refining a stage, ALWAYS run `score-blender-node` (or MCP `part_render_and_score_stage`). While `score < targetScore` (up to `maxIterations`), inspect the 4-column diagnostic audit board & Red/Orange defect boxes, patch BMesh/UV/PBR parameters directly at the flagged coordinates, and re-score until `score >= targetScore`!');
+    lines.push('');
+    lines.push('### Step 1: Begin Session & Export Multi-View Blueprints');
+    lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
+    lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
+    lines.push('');
+    lines.push('### Step 2: Target BlenderMCP Modeling & Scorer Nodes');
+  } else {
+    lines.push('请完成 MorphoGem × Auto_AI_Model 管线的「**BlenderMCP 三阶建模与目标分数阈值闭环打分**」任务。请全程使用**简体中文**汇报每轮得分与修补进展。');
+    lines.push('');
+    lines.push('### 必读技能规范（调用 BlenderMCP 建模前必须先阅读！）');
+    lines.push(`1. **BlenderMCP 三阶建模与阈值闭环规范（必读）**：\`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
+    lines.push('');
+    lines.push('### 核心铁律：先白模、后上色、再材质，严格循环打分直至达到目标分数阈值');
+    lines.push('- **严格三阶顺序**：**阶段 1 `clay`（白模纯几何结构锁定，V2 红框轮廓 + 橙框曲面/伪折痕双检）** → **阶段 2 `coloring`（`UV_LookDev` + 3D Z-Buffer 多视图去光影反照率上色，CIELAB `ΔE` 校色）** → **阶段 3 `material`（风格化 PBR + `0.09m × 0.48m` 双尺度有色 AO + Blender 5.2 合成器摄影棚 5D 评测）**。');
+    lines.push('- **阈值闭环门控**：每轮产出 `.fbx` 后必须调用 `score-blender-node`（或 MCP `part_render_and_score_stage`）获取客观分数与 4 列诊断看板图。只要 `score < 目标阈值` 且未超 `maxIterations`，必须根据红框/橙框缺陷坐标定点修改 BMesh 几何或材质参数并重跑打分，**直到 `score >= 目标阈值` 才可晋级下一阶段或完成会话！**');
+    lines.push('');
+    lines.push('### 第 1 步：开始会话并导出多视图参考图与上一轮缺陷报告');
+    lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
+    lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
+    lines.push('');
+    lines.push('### 第 2 步：待建模与闭环打分节点契约');
+  }
+
+  targets.forEach((node, idx) => {
+    const pv = resolveUpstreamViewsNode(g, node.id);
+    const sc = resolveDownstreamScorerNode(g, node.id);
+    const stage = BLENDER_MODEL_STAGES.includes(node.params?.stage) ? node.params.stage : 'clay';
+    const stageLabelZh = stage === 'clay' ? '1. 白模阶段 (clay)' : stage === 'coloring' ? '2. 上色阶段 (coloring)' : '3. 材质阶段 (material)';
+    const stageLabelEn = stage === 'clay' ? 'Stage 1: Clay White-Mesh (clay)' : stage === 'coloring' ? 'Stage 2: Coloring & Albedo (coloring)' : 'Stage 3: Stylized PBR Material (material)';
+    const threshold = sc ? effectiveThresholdForStage(sc, stage) : 88;
+    const maxIter = sc?.params?.maxIterations || 5;
+    const viewKeys = pv ? getViewKeysForNode(pv) : GRAPH_VIEWS_4;
+    const partName = pv?.params?.partName || node.params?.title || node.id;
+    const completed = node.data?.completedStages || {};
+    const prevScore = sc?.data?.currentScore;
+    const prevDefects = Array.isArray(sc?.data?.defects) ? sc.data.defects.slice(0, 3) : [];
+    const prevSurfDefects = Array.isArray(sc?.data?.surfaceDefects) ? sc.data.surfaceDefects.slice(0, 3) : [];
+
+    if (isEn) {
+      lines.push(`${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | **Scorer Node**: \`${sc?.id || 'none'}\``);
+      lines.push(`   - **Current Stage**: **${stageLabelEn}** (Completed: clay=${Boolean(completed.clay)}, coloring=${Boolean(completed.coloring)}, material=${Boolean(completed.material)})`);
+      lines.push(`   - **Target Score Threshold**: **>= ${threshold}%** | **Max Iterations**: ${maxIter} | Auto-Advance on Pass: ${sc?.params?.autoAdvanceStage !== false}`);
+      lines.push(`   - **Modeling Config**: mode=\`${node.params?.modelingMode || 'procedural_bmesh'}\`, symmetryX=${Boolean(node.params?.symmetryX)}, subdiv=${node.params?.subdivLevels ?? 2}, bevel=${node.params?.bevelWidth ?? 0.004}, dualScaleAO=${node.params?.dualScaleAo !== false}, residualProjection=${node.params?.residualProjection !== false}`);
+      lines.push(`   - **Reference Blueprints**: ${viewKeys.map(vk => `\`<directory>/work/graph_inputs/${pv?.id || 'views'}_${vk}.png\``).join(', ')}`);
+      if (node.params?.modelingNote) lines.push(`   - User Note: ${node.params.modelingNote}`);
+      if (prevScore != null && !sc?.data?.passed) {
+        lines.push(`   - **Previous Iteration Score**: ${prevScore}% (< ${threshold}% — MUST FIX DEFECTS BELOW):`);
+        for (const d of prevDefects) {
+          lines.push(`     * [RED ${d.id} ${d.view}] ${d.cause || d.dominant_cause} @ bbox=${JSON.stringify(d.bbox_px)} ${d.fix_action || ''}`);
+        }
+        for (const sd of prevSurfDefects) {
+          lines.push(`     * [ORANGE ${sd.id} ${sd.view}] ${sd.cause} @ bbox=${JSON.stringify(sd.bbox_px)}`);
+        }
+      }
+    } else {
+      lines.push(`${idx + 1}. **建模节点**: \`${node.id}\` | **目标部件**: **「${partName}」** | **打分节点**: \`${sc?.id || '未连接'}\``);
+      lines.push(`   - **当前所处阶段**: **${stageLabelZh}**（已完成状态：白模=${completed.clay ? '✓' : '待达标'}，上色=${completed.coloring ? '✓' : '待达标'}，材质=${completed.material ? '✓' : '待达标'}）`);
+      lines.push(`   - **目标分数阈值**: **≥ ${threshold}%** | **最大自动迭代轮数**: ${maxIter} 轮 | 达标自动晋级下一阶段: ${sc?.params?.autoAdvanceStage !== false ? '开启' : '关闭'}`);
+      lines.push(`   - **建模与材质参数**: 模式=\`${node.params?.modelingMode || 'procedural_bmesh'}\` · X对称=${Boolean(node.params?.symmetryX)} · 细分=${node.params?.subdivLevels ?? 2} · 倒角=${node.params?.bevelWidth ?? 0.004} · 残差上色=${node.params?.residualProjection !== false} · 双尺度有色AO=${node.params?.dualScaleAo !== false}`);
+      lines.push(`   - **基准正交多视图**: ${viewKeys.map(vk => `\`<directory>/work/graph_inputs/${pv?.id || 'views'}_${vk}.png\``).join('、')}`);
+      if (node.params?.modelingNote) lines.push(`   - 用户补充建模要求: ${node.params.modelingNote}`);
+      if (prevScore != null && !sc?.data?.passed) {
+        lines.push(`   - **上一轮打分结果**: ${prevScore}%（低于阈值 ${threshold}%，本轮必须优先修补以下缺陷）：`);
+        for (const d of prevDefects) {
+          lines.push(`     * [红框 ${d.id} · ${d.view}] ${d.cause || d.dominant_cause} 区域=${JSON.stringify(d.bbox_px)} ${d.fix_action || ''}`);
+        }
+        for (const sd of prevSurfDefects) {
+          lines.push(`     * [橙框 ${sd.id} · ${sd.view}] ${sd.cause} 区域=${JSON.stringify(sd.bbox_px)}`);
+        }
+      }
+    }
+    lines.push('');
+  });
+
+  if (isEn) {
+    lines.push('### Step 3: Closed-Loop Build -> Register -> Score -> Iterate Until Target Score Reached');
+    lines.push('For each target part, repeat inside the current stage until `score >= targetScore` (then proceed seamlessly through `clay -> coloring -> material` if `autoAdvanceStage` is enabled):');
+  } else {
+    lines.push('### 第 3 步：执行建模 → 注册阶段 FBX → 自动渲染打分 → 未达标则循环修补');
+    lines.push('对每个部件按当前阶段执行 BlenderMCP 建模/上色/材质构建，导出二进制 `.fbx` 与贴图后执行以下注册与打分闭环命令（若达标将自动推进至下一阶段 `clay → coloring → material`）：');
+  }
+  lines.push('```json');
+  lines.push(JSON.stringify({
+    input: '<path>',
+    nodes: targets.map(n => ({
+      nodeId: n.id,
+      scorerNodeId: resolveDownstreamScorerNode(g, n.id)?.id || '',
+      stage: BLENDER_MODEL_STAGES.includes(n.params?.stage) ? n.params.stage : 'clay',
+      fbx: `<directory>/work/${n.id}_${n.params?.stage || 'clay'}.fbx`,
+      resources: [],
+    })),
+  }, null, 2));
+  lines.push('```');
+  lines.push('```bash');
+  lines.push(`node "${cliScript}" register-blender-stage "<directory>/work/register-blender-stage.json" "<path>"`);
+  for (const n of targets) {
+    const sc = resolveDownstreamScorerNode(g, n.id);
+    lines.push(`node "${cliScript}" score-blender-node "<path>" "${sc?.id || n.id}" "<directory>/work/score_${n.id}" --output "<path>"`);
+  }
+  lines.push(`# Once target score threshold is satisfied, notify MorphoGem canvas to hot-refresh:`);
+  lines.push(`node "${sessionScript}" complete ${origin} ${request.id}`);
+  lines.push('```');
+  lines.push('');
+  lines.push(isEn
+    ? `Progress update: node "${sessionScript}" progress ${origin} ${request.id} "BlenderMCP modeling & scoring iteration..."\nAbort & unlock on error: node "${sessionScript}" fail ${origin} ${request.id} "Reason"`
+    : `进度汇报：node "${sessionScript}" progress ${origin} ${request.id} "BlenderMCP 建模与打分迭代中..."\n异常中止（务必调用以解锁节点）：node "${sessionScript}" fail ${origin} ${request.id} "失败原因"`);
+  return lines.join('\n');
 }
 
 export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNodeIds = null, locale = 'zh-CN') {
@@ -153,7 +369,13 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
   const cliScript = `${normRoot}/scripts/node-graph-cli.mjs`;
   const alignScript = `${normRoot}/scripts/align_views.py`;
 
-  const selection = selectAi2DTargets(g, targetNodeIds);
+  const selection = selectAiPipelineTargets(g, targetNodeIds);
+  if (selection.stage === 'auto_split' && selection.targets.length > 0) {
+    return buildAutoSplitPrompt(request, normRoot, origin, g, selection.targets, isEn);
+  }
+  if (selection.stage === 'blender_mcp' && selection.targets.length > 0) {
+    return buildBlenderMcpPrompt(request, normRoot, origin, g, selection.targets, isEn);
+  }
   const targets = selection.targets;
   const hasDesignTargets = targets.some(n => n.type === 'part_design');
   const hasViewTargets = targets.some(n => n.type === 'part_views' || n.type === 'balance_views');

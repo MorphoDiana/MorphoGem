@@ -1,10 +1,11 @@
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import os from 'node:os';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {findBlender, sameOrigin, atomicWrite} from './server-blender.mjs';
+import {findBlender, findBundledPython, sameOrigin, atomicWrite} from './server-blender.mjs';
 import {unpackProject, packProject, zipStore} from './public/mgem-project.mjs';
 import {
   GRAPH_VIEWS_4,
@@ -17,10 +18,54 @@ import {
   connectedAssemblyMeshes,
   pruneUnusedGraphDocuments,
 } from './public/node-graph.mjs';
-import {registerMeshCandidatesIntoNode} from './scripts/node-graph-cli.mjs';
+import {registerMeshCandidatesIntoNode, runScoreBlenderNode} from './scripts/node-graph-cli.mjs';
 import {DAEMON_STATE_FILE} from './tripo_mcp/daemon.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+const BLENDER_MCP_LIVE_PORT = Number(process.env.ATOMIC_BLENDER_MCP_PORT || 9879);
+
+function probeBlenderLiveBridge(timeoutMs = 350) {
+  return new Promise(resolve => {
+    let settled = false;
+    const done = payload => {
+      if (settled) return;
+      settled = true;
+      resolve(payload);
+    };
+    const sock = net.createConnection({host: '127.0.0.1', port: BLENDER_MCP_LIVE_PORT});
+    sock.setTimeout(timeoutMs);
+    let buf = '';
+    sock.on('connect', () => {
+      sock.write('{"cmd":"ping"}\n');
+    });
+    sock.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      if (buf.includes('\n')) {
+        try {
+          const parsed = JSON.parse(buf.trim());
+          sock.destroy();
+          done({
+            connected: Boolean(parsed?.ok),
+            port: BLENDER_MCP_LIVE_PORT,
+            blenderVersion: parsed?.blender || '',
+            filepath: parsed?.filepath || '',
+          });
+        } catch {
+          sock.destroy();
+          done({connected: false, port: BLENDER_MCP_LIVE_PORT, blenderVersion: '', filepath: ''});
+        }
+      }
+    });
+    sock.on('timeout', () => {
+      sock.destroy();
+      done({connected: false, port: BLENDER_MCP_LIVE_PORT, blenderVersion: '', filepath: ''});
+    });
+    sock.on('error', () => {
+      sock.destroy();
+      done({connected: false, port: BLENDER_MCP_LIVE_PORT, blenderVersion: '', filepath: ''});
+    });
+  });
+}
 
 function callTripoDaemon(port, token, action, params) {
   return new Promise((resolve, reject) => {
@@ -654,6 +699,97 @@ export async function handleNodeGraphRequest(req, res, pathname) {
         return true;
       } finally {
         rigExportBusy = false;
+      }
+    }
+
+    // 0d. BlenderMCP Status, Live Bridge Launcher & Local 3D Scorer Endpoints
+    if (pathname === '/api/node-graph/blender-mcp-status' && req.method === 'GET') {
+      const [blenderPath, pythonPath, live] = await Promise.all([
+        findBlender().catch(() => null),
+        findBundledPython().catch(() => null),
+        probeBlenderLiveBridge(380),
+      ]);
+      const pyCmd = process.env.PYTHON || pythonPath || (process.platform === 'win32' ? 'python' : 'python3');
+      const mcpConfigSnippet = {
+        mcpServers: {
+          'morphogem-atomic-blender': {
+            command: pyCmd,
+            args: ['-m', 'atomic_blender_mcp.mcp_server'],
+            cwd: root,
+            env: blenderPath ? {BLENDER: blenderPath} : {},
+          },
+        },
+      };
+      sendJson(200, {
+        ok: true,
+        blenderFound: Boolean(blenderPath),
+        blenderPath: blenderPath || '',
+        pythonCommand: pyCmd,
+        liveBridge: live,
+        addonPath: path.join(root, 'atomic_blender_mcp', 'atomic_blender_addon.py'),
+        mcpConfigSnippet,
+      });
+      return true;
+    }
+
+    if (pathname === '/api/node-graph/launch-blender-live' && req.method === 'POST') {
+      const blenderPath = await findBlender();
+      if (!blenderPath) {
+        sendJson(400, {error: '尚未配置本机 Blender 路径，请先点击右上角「⚙ 设置」选择 blender.exe。'});
+        return true;
+      }
+      const existing = await probeBlenderLiveBridge(300);
+      if (existing.connected) {
+        sendJson(200, {ok: true, alreadyRunning: true, liveBridge: existing});
+        return true;
+      }
+      const addonPath = path.join(root, 'atomic_blender_mcp', 'atomic_blender_addon.py');
+      const child = spawn(blenderPath, ['--python', addonPath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+        shell: false,
+        env: {...process.env, ATOMIC_BLENDER_MCP_PORT: String(BLENDER_MCP_LIVE_PORT)},
+      });
+      child.unref();
+      sendJson(200, {
+        ok: true,
+        launched: true,
+        blenderPath,
+        port: BLENDER_MCP_LIVE_PORT,
+        message: '已启动 Blender 可视化实时桥接窗口（127.0.0.1:' + BLENDER_MCP_LIVE_PORT + '），请稍候 3~5 秒待桥接上线。',
+      });
+      return true;
+    }
+
+    if (pathname === '/api/node-graph/run-scorer' && req.method === 'POST') {
+      const targetNodeId = String(req.headers['x-node-id'] || '').trim();
+      if (!targetNodeId) throw Error('缺少目标打分节点 ID (x-node-id)');
+      const rawKit = await readBodyBuffer(req);
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-score-'));
+      try {
+        const inMgem = path.join(tmpDir, 'input.mgem');
+        const outMgem = path.join(tmpDir, 'scored.mgem');
+        await fs.writeFile(inMgem, rawKit);
+        const resObj = await runScoreBlenderNode(inMgem, targetNodeId, path.join(tmpDir, 'work'), outMgem);
+        const outBytes = Buffer.from(resObj.packedBytes);
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': outBytes.length,
+          'X-Score-Summary': encodeURIComponent(JSON.stringify({
+            stage: resObj.stage,
+            score: resObj.score,
+            targetScore: resObj.target_score,
+            passed: resObj.passed,
+            nextStage: resObj.registration?.nextStage || resObj.stage,
+            allStagesPassed: Boolean(resObj.registration?.allStagesPassed),
+          })),
+          'Cache-Control': 'no-store',
+        });
+        res.end(outBytes);
+        return true;
+      } finally {
+        await fs.rm(tmpDir, {recursive: true, force: true}).catch(() => {});
       }
     }
 

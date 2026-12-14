@@ -12,6 +12,16 @@ export {PROPORTION_ARCHETYPES, createProportionSpecFromArchetype, normalizePropo
 export const GRAPH_VIEWS_6 = Object.freeze(['front', 'left', 'right', 'back', 'top', 'bottom']);
 export const GRAPH_VIEWS_4 = Object.freeze(['front', 'left', 'right', 'back']);
 export const GRAPH_VIEWS_3 = Object.freeze(['front', 'side', 'back']);
+export const BLENDER_MODEL_STAGES = Object.freeze(['clay', 'coloring', 'material']);
+
+export function effectiveThresholdForStage(scorerNode, stage = 'clay') {
+  const p = scorerNode?.params || {};
+  const fallback = Number.isFinite(Number(p.targetScore)) ? Math.max(50, Math.min(99, Number(p.targetScore))) : 88;
+  if (!p.usePerStageThresholds) return fallback;
+  const key = stage === 'coloring' ? 'coloringThreshold' : stage === 'material' ? 'materialThreshold' : 'clayThreshold';
+  const val = Number(p[key]);
+  return Number.isFinite(val) ? Math.max(50, Math.min(99, val)) : fallback;
+}
 
 export function getViewKeysForNode(node) {
   if (node?.type === 'balance_views') return GRAPH_VIEWS_3;
@@ -74,13 +84,25 @@ export const NODE_SPECS = Object.freeze({
     inputs: [],
     outputs: [{id: 'ratio', label: '头身比例', kind: 'ratio'}],
   },
+  auto_split: {
+    type: 'auto_split',
+    category: 'split',
+    badge: '自动拆件',
+    defaultTitle: 'AI 自动拆件规划 (BOM)',
+    inputs: [
+      {id: 'source', label: '主设计图', kind: 'image'},
+      {id: 'mask', label: 'Mask 遮罩（可选）', kind: 'mask'},
+      {id: 'style', label: '画风参考（可选）', kind: 'style'},
+    ],
+    outputs: [{id: 'parts', label: '拆件 BOM 流', kind: 'image'}],
+  },
   part_design: {
     type: 'part_design',
     category: 'design',
     badge: '拆分细化',
     defaultTitle: '拆分件与设计细化',
     inputs: [
-      {id: 'source', label: '主设计图', kind: 'image'},
+      {id: 'source', label: '主设计图 / BOM', kind: 'image'},
       {id: 'mask', label: 'Mask 遮罩（可选）', kind: 'mask'},
       {id: 'style', label: '画风参考（可选）', kind: 'style'},
     ],
@@ -109,11 +131,33 @@ export const NODE_SPECS = Object.freeze({
     ],
     outputs: [{id: 'guide', label: '三视图参考尺', kind: 'guide'}],
   },
+  blender_model: {
+    type: 'blender_model',
+    category: 'blender',
+    badge: 'Blender建模',
+    defaultTitle: 'BlenderMCP 三阶建模',
+    inputs: [
+      {id: 'views', label: '多方向正交视图', kind: 'views'},
+      {id: 'style', label: '材质参考（可选）', kind: 'style'},
+    ],
+    outputs: [{id: 'mesh', label: '部件 3D 网格', kind: 'mesh'}],
+  },
+  model_scorer: {
+    type: 'model_scorer',
+    category: 'scorer',
+    badge: '闭环打分',
+    defaultTitle: '三维质量打分与阈值闭环',
+    inputs: [
+      {id: 'mesh', label: '待检视 3D 模型', kind: 'mesh'},
+      {id: 'views', label: '基准多视图（可选）', kind: 'views'},
+    ],
+    outputs: [{id: 'mesh', label: '达标 3D 网格', kind: 'mesh'}],
+  },
   tripo_mesh: {
     type: 'tripo_mesh',
     category: 'mesh',
-    badge: '3D 建模',
-    defaultTitle: 'Tripo 3D 建模',
+    badge: '可选Tripo',
+    defaultTitle: 'Tripo 3D 建模（可选）',
     inputs: [{id: 'views', label: '四方向视图', kind: 'views'}],
     outputs: [{id: 'mesh', label: '部件 3D 网格', kind: 'mesh'}],
   },
@@ -218,10 +262,31 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       ),
     };
     base.data = {image: null}; // { path, filename, mime, sha256, width, height }
+  } else if (type === 'auto_split') {
+    base.params = {
+      title: overrides.title || spec.defaultTitle,
+      splitStrategy: ['auto', 'hard_surface_bom', 'character_parts'].includes(overrides.splitStrategy)
+        ? overrides.splitStrategy
+        : 'auto',
+      maxParts: Number.isInteger(overrides.maxParts) ? Math.max(1, Math.min(16, overrides.maxParts)) : 6,
+      defaultViews: Number(overrides.defaultViews) === 4 ? 4 : 6,
+      targetScore: Number.isFinite(Number(overrides.targetScore)) ? Math.max(60, Math.min(98, Number(overrides.targetScore))) : 88,
+      splitPrompt: overrides.splitPrompt || '',
+      autoSpawnNodes: overrides.autoSpawnNodes !== false,
+    };
+    base.data = {
+      bomParts: Array.isArray(overrides.bomParts) ? structuredClone(overrides.bomParts) : [],
+      summaryNote: overrides.summaryNote || '',
+      spawnedBranches: [],
+      completedStamp: '',
+    };
   } else if (type === 'part_design') {
     base.params = {
+      partId: overrides.partId || '',
       partName: overrides.partName || '新拆分部件',
       surfaceType: ['general', 'hard_surface', 'organic'].includes(overrides.surfaceType) ? overrides.surfaceType : 'general',
+      symmetryX: Boolean(overrides.symmetryX),
+      requireConfirm: Boolean(overrides.requireConfirm),
       splitHint: overrides.splitHint || '',
       refinePrompt: overrides.refinePrompt || '',
       refineMode: ['keep_silhouette', 'enhance_detail', 'redesign_structure'].includes(overrides.refineMode) ? overrides.refineMode : 'enhance_detail',
@@ -235,7 +300,62 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       image: null, // active revision { path, filename, mime, sha256, width, height }
       revisions: [], // [{ id, label, note, createdAt, path, filename, mime, sha256, width, height }]
       selectedRevisionId: '',
+      confirmed: Boolean(overrides.confirmed),
+      confirmedRevisionId: '',
       completedStamp: '',
+    };
+  } else if (type === 'blender_model') {
+    base.params = {
+      title: overrides.title || spec.defaultTitle,
+      partId: overrides.partId || '',
+      stage: BLENDER_MODEL_STAGES.includes(overrides.stage) ? overrides.stage : 'clay',
+      modelingMode: ['procedural_bmesh', 'subd_hard_surface', 'hybrid'].includes(overrides.modelingMode)
+        ? overrides.modelingMode
+        : 'procedural_bmesh',
+      symmetryX: Boolean(overrides.symmetryX),
+      subdivLevels: Number.isInteger(overrides.subdivLevels) ? Math.max(0, Math.min(3, overrides.subdivLevels)) : 2,
+      bevelWidth: Number.isFinite(Number(overrides.bevelWidth)) ? Math.max(0, Math.min(0.05, Number(overrides.bevelWidth))) : 0.004,
+      uvResolution: Number(overrides.uvResolution) === 2048 ? 2048 : 1024,
+      dualScaleAo: overrides.dualScaleAo !== false,
+      residualProjection: overrides.residualProjection !== false,
+      modelingNote: overrides.modelingNote || '',
+    };
+    base.data = {
+      completedStages: {clay: false, coloring: false, material: false},
+      stageScores: {clay: null, coloring: null, material: null},
+      stageHistory: {clay: null, coloring: null, material: null},
+      builderScript: '',
+      candidates: [],
+      selectedId: '',
+      completedStamp: '',
+      runtimeStatus: '',
+    };
+  } else if (type === 'model_scorer') {
+    const defTarget = Number.isFinite(Number(overrides.targetScore)) ? Math.max(50, Math.min(99, Number(overrides.targetScore))) : 88;
+    base.params = {
+      title: overrides.title || spec.defaultTitle,
+      targetScore: defTarget,
+      clayThreshold: Number.isFinite(Number(overrides.clayThreshold)) ? Number(overrides.clayThreshold) : defTarget,
+      coloringThreshold: Number.isFinite(Number(overrides.coloringThreshold)) ? Number(overrides.coloringThreshold) : Math.max(60, defTarget - 2),
+      materialThreshold: Number.isFinite(Number(overrides.materialThreshold)) ? Number(overrides.materialThreshold) : defTarget,
+      usePerStageThresholds: Boolean(overrides.usePerStageThresholds),
+      maxIterations: Number.isInteger(overrides.maxIterations) ? Math.max(1, Math.min(12, overrides.maxIterations)) : 5,
+      autoAdvanceStage: overrides.autoAdvanceStage !== false,
+    };
+    base.data = {
+      evaluatedStage: '',
+      currentScore: null,
+      targetUsed: defTarget,
+      passed: false,
+      allStagesPassed: false,
+      iteration: 0,
+      metrics: null,
+      defects: [],
+      surfaceDefects: [],
+      boardImage: null,
+      history: [],
+      completedStamp: '',
+      runtimeStatus: '',
     };
   } else if (type === 'part_views') {
     base.params = {
@@ -331,10 +451,119 @@ export function createTemplateGraph(preset = 'standard_split') {
   if (maskNode) nodes.push(maskNode);
   nodes.push(style);
 
-  const assembly = createNode('assembly_export', preset === 'split_refine_pipeline' ? 1530 : 1170, 260, {
-    materialMode: preset === 'standard_split' ? 'mtoon' : 'pbr',
-    targetHeight: preset === 'single_prop' ? 1.0 : 1.65,
-  });
+  const assembly = createNode(
+    'assembly_export',
+    preset === 'blender_mcp_auto_pipeline' ? 2280 : preset === 'split_refine_pipeline' ? 1530 : 1170,
+    260,
+    {
+      materialMode: preset === 'standard_split' ? 'mtoon' : 'pbr',
+      targetHeight: preset === 'single_prop' ? 1.0 : 1.65,
+    }
+  );
+
+  if (preset === 'blender_mcp_auto_pipeline') {
+    const defaultBom = [
+      {
+        partId: 'part_hard_surface_a',
+        partName: '硬表面主体部件 A',
+        surfaceType: 'hard_surface',
+        symmetryX: true,
+        viewCount: 6,
+        splitHint: '从主立绘中独立拆出主要硬表面结构件，补全遮挡背面、明确倒角面与分件接缝，供后续 BlenderMCP 白模→上色→材质闭环建模',
+      },
+      {
+        partId: 'part_module_b',
+        partName: '附属结构部件 B',
+        surfaceType: 'general',
+        symmetryX: false,
+        viewCount: 6,
+        splitHint: '剥离主件遮挡，独立拆出第二组件并补全装配接触面，供确认定稿后生成正交六视图',
+      },
+    ];
+    const autoSplit = createNode('auto_split', 360, 120, {
+      title: 'AI 自动拆件规划 (BOM)',
+      splitStrategy: 'auto',
+      maxParts: 6,
+      defaultViews: 6,
+      targetScore: 88,
+      autoSpawnNodes: true,
+      bomParts: defaultBom,
+    });
+    nodes.push(autoSplit);
+    connect(src.id, 'image', autoSplit.id, 'source');
+    connect(style.id, 'style', autoSplit.id, 'style');
+
+    const rowGap = 390;
+    defaultBom.forEach((bom, i) => {
+      const y = 40 + i * rowGap;
+      const pd = createNode('part_design', 720, y, {
+        partId: bom.partId,
+        partName: bom.partName,
+        surfaceType: bom.surfaceType,
+        symmetryX: bom.symmetryX,
+        requireConfirm: true,
+        splitHint: bom.splitHint,
+        resolution: 1024,
+      });
+      const pv = createNode('part_views', 1100, y, {
+        partName: bom.partName,
+        promptHint: '严格锁定已确认的拆分件母版结构与倒角细节，生成正/左/右/背/顶/底正交六视图',
+        pose: 'natural',
+        viewCount: bom.viewCount === 4 ? 4 : 6,
+        resolution: 1024,
+      });
+      const bm = createNode('blender_model', 1490, y, {
+        title: `BlenderMCP · ${bom.partName}`,
+        partId: bom.partId,
+        stage: 'clay',
+        modelingMode: bom.surfaceType === 'hard_surface' ? 'procedural_bmesh' : 'hybrid',
+        symmetryX: bom.symmetryX,
+      });
+      const sc = createNode('model_scorer', 1880, y, {
+        title: `打分闭环 · ${bom.partName}`,
+        targetScore: 88,
+        maxIterations: 5,
+        autoAdvanceStage: true,
+      });
+      nodes.push(pd, pv, bm, sc);
+      autoSplit.data.spawnedBranches.push({
+        partId: bom.partId,
+        designNodeId: pd.id,
+        viewsNodeId: pv.id,
+        modelNodeId: bm.id,
+        scorerNodeId: sc.id,
+      });
+      connect(autoSplit.id, 'parts', pd.id, 'source');
+      connect(style.id, 'style', pd.id, 'style');
+      connect(pd.id, 'image', pv.id, 'source');
+      connect(style.id, 'style', pv.id, 'style');
+      connect(pv.id, 'views', bm.id, 'views');
+      connect(style.id, 'style', bm.id, 'style');
+      connect(bm.id, 'mesh', sc.id, 'mesh');
+      connect(pv.id, 'views', sc.id, 'views');
+      connect(sc.id, 'mesh', assembly.id, 'meshes');
+    });
+
+    const balY = 40 + defaultBom.length * rowGap;
+    const bal = createNode('balance_views', 1100, balY, {pose: 'natural'});
+    nodes.push(bal);
+    connect(src.id, 'image', bal.id, 'source');
+    connect(style.id, 'style', bal.id, 'style');
+    connect(bal.id, 'guide', assembly.id, 'guide');
+    assembly.y = Math.round((40 + (defaultBom.length - 1) * rowGap) / 2);
+    nodes.push(assembly);
+    return {
+      version: 1,
+      preset,
+      headBodyRatio: 'keep',
+      customHeadBodyRatio: 6.8,
+      proportionSpec: createProportionSpecFromArchetype('keep'),
+      activeWorkspace: 'canvas',
+      viewport: {panX: 18, panY: 20, zoom: 0.66},
+      nodes,
+      edges,
+    };
+  }
 
   if (preset === 'split_refine_pipeline') {
     const stagedDefs = [
@@ -490,17 +719,213 @@ export function createTemplateGraph(preset = 'standard_split') {
   };
 }
 
-export function ensureNodeGraph(p) {
+const VALID_TEMPLATE_PRESETS = new Set([
+  'standard_split',
+  'deluxe_composite',
+  'mask_custom_split',
+  'single_prop',
+  'split_refine_pipeline',
+  'blender_mcp_auto_pipeline',
+]);
+
+export function ensureNodeGraph(p, explicitPreset = '') {
   if (!p.nodeGraph || p.nodeGraph.version !== 1 || !Array.isArray(p.nodeGraph.nodes)) {
-    const mode = p?.workflow?.subjectMode === 'prop' ? 'single_prop' : p?.workflow?.subjectMode === 'composite' ? 'deluxe_composite' : 'standard_split';
+    const mode = VALID_TEMPLATE_PRESETS.has(explicitPreset)
+      ? explicitPreset
+      : p?.workflow?.subjectMode === 'prop'
+        ? 'single_prop'
+        : p?.workflow?.subjectMode === 'composite'
+          ? 'deluxe_composite'
+          : 'standard_split';
     p.nodeGraph = createTemplateGraph(mode);
   }
   ensureGraphProportionSpec(p.nodeGraph);
   return p.nodeGraph;
 }
 
+export function isDirectMeshProducerType(type) {
+  return type === 'tripo_mesh' || type === 'tripo_retexture' || type === 'blender_model';
+}
+
 export function isMeshNodeType(type) {
-  return type === 'tripo_mesh' || type === 'tripo_retexture';
+  return isDirectMeshProducerType(type) || type === 'model_scorer';
+}
+
+export function resolveUpstreamMeshNode(graph, nodeId, visited = new Set()) {
+  if (!nodeId || visited.has(nodeId)) return null;
+  visited.add(nodeId);
+  const node = getNode(graph, nodeId);
+  if (!node) return null;
+  if (isDirectMeshProducerType(node.type)) return node;
+  if (node.type === 'model_scorer') {
+    const mEdge = incomingEdges(graph, nodeId, 'mesh')[0];
+    if (mEdge) return resolveUpstreamMeshNode(graph, mEdge.fromNode, visited);
+  }
+  return null;
+}
+
+export function resolveDownstreamScorerNode(graph, modelNodeId) {
+  if (!modelNodeId) return null;
+  for (const e of outgoingEdges(graph, modelNodeId, 'mesh')) {
+    const dn = getNode(graph, e.toNode);
+    if (dn?.type === 'model_scorer') return dn;
+  }
+  return null;
+}
+
+export function resolveUpstreamSourceImageDoc(graph, nodeId, visited = new Set()) {
+  if (!nodeId || visited.has(nodeId)) return null;
+  visited.add(nodeId);
+  const node = getNode(graph, nodeId);
+  if (!node) return null;
+  if (node.type === 'source_image' || node.type === 'part_design') {
+    return node.data?.image || null;
+  }
+  if (node.type === 'auto_split') {
+    const se = incomingEdges(graph, nodeId, 'source')[0];
+    return se ? resolveUpstreamSourceImageDoc(graph, se.fromNode, visited) : null;
+  }
+  return null;
+}
+
+export function syncAutoSplitDownstreamBranches(graph, autoSplitNodeId) {
+  const autoNode = getNode(graph, autoSplitNodeId);
+  if (!autoNode || autoNode.type !== 'auto_split') throw Error(`自动拆件节点不存在: ${autoSplitNodeId}`);
+  const bomParts = Array.isArray(autoNode.data?.bomParts) ? autoNode.data.bomParts : [];
+  if (!bomParts.length) return {created: [], updated: [], branches: []};
+
+  const styleNode = graph.nodes.find(n => n.type === 'style_ref') || null;
+  const asmNode = graph.nodes.find(n => n.type === 'assembly_export') || null;
+  const existingBranches = Array.isArray(autoNode.data.spawnedBranches) ? autoNode.data.spawnedBranches : [];
+  const existingByPartId = new Map();
+  for (const br of existingBranches) {
+    if (br?.partId && getNode(graph, br.designNodeId)) {
+      existingByPartId.set(br.partId, br);
+    }
+  }
+  // Also discover manually wired downstream part_design nodes by partId or order
+  const wiredDesigns = outgoingEdges(graph, autoNode.id, 'parts')
+    .map(e => getNode(graph, e.toNode))
+    .filter(n => n?.type === 'part_design');
+  for (const wd of wiredDesigns) {
+    if (wd.params?.partId && !existingByPartId.has(wd.params.partId)) {
+      const pv = outgoingEdges(graph, wd.id, 'image').map(e => getNode(graph, e.toNode)).find(n => n?.type === 'part_views');
+      const bm = pv ? outgoingEdges(graph, pv.id, 'views').map(e => getNode(graph, e.toNode)).find(n => n?.type === 'blender_model') : null;
+      const sc = bm ? resolveDownstreamScorerNode(graph, bm.id) : null;
+      existingByPartId.set(wd.params.partId, {
+        partId: wd.params.partId,
+        designNodeId: wd.id,
+        viewsNodeId: pv?.id || '',
+        modelNodeId: bm?.id || '',
+        scorerNodeId: sc?.id || '',
+      });
+    }
+  }
+
+  const baseX = Math.round((autoNode.x || 360) + 360);
+  const startY = Math.round(Math.max(40, (autoNode.y || 120) - 80));
+  const rowGap = 390;
+  const created = [];
+  const updated = [];
+  const nextBranches = [];
+  const defTargetScore = Number.isFinite(Number(autoNode.params?.targetScore))
+    ? Math.max(60, Math.min(98, Number(autoNode.params.targetScore)))
+    : 88;
+
+  bomParts.forEach((bom, idx) => {
+    const partId = String(bom.partId || `part_${idx + 1}`).trim();
+    const partName = String(bom.partName || `拆分部件 ${idx + 1}`).trim();
+    const surfaceType = ['general', 'hard_surface', 'organic'].includes(bom.surfaceType) ? bom.surfaceType : 'general';
+    const symmetryX = Boolean(bom.symmetryX);
+    const viewCount = Number(bom.viewCount) === 4 ? 4 : (Number(autoNode.params?.defaultViews) === 4 ? 4 : 6);
+    const splitHint = String(bom.splitHint || '').trim();
+    const y = startY + idx * rowGap;
+
+    const existing = existingByPartId.get(partId);
+    if (existing && getNode(graph, existing.designNodeId)) {
+      const pd = getNode(graph, existing.designNodeId);
+      pd.params.partId = partId;
+      pd.params.partName = partName;
+      pd.params.surfaceType = surfaceType;
+      pd.params.symmetryX = symmetryX;
+      pd.params.requireConfirm = true;
+      if (splitHint) pd.params.splitHint = splitHint;
+      const pv = existing.viewsNodeId ? getNode(graph, existing.viewsNodeId) : null;
+      if (pv) {
+        pv.params.partName = partName;
+        pv.params.viewCount = viewCount;
+      }
+      const bm = existing.modelNodeId ? getNode(graph, existing.modelNodeId) : null;
+      if (bm) {
+        bm.params.partId = partId;
+        bm.params.title = `BlenderMCP · ${partName}`;
+        bm.params.symmetryX = symmetryX;
+      }
+      const sc = existing.scorerNodeId ? getNode(graph, existing.scorerNodeId) : null;
+      if (sc) {
+        sc.params.title = `打分闭环 · ${partName}`;
+      }
+      updated.push(pd.id);
+      nextBranches.push(existing);
+      return;
+    }
+
+    const pd = createNode('part_design', baseX, y, {
+      partId,
+      partName,
+      surfaceType,
+      symmetryX,
+      requireConfirm: true,
+      splitHint: splitHint || `从主立绘中独立拆出「${partName}」，补全被遮挡背面与装配接口细节`,
+      resolution: 1024,
+    });
+    const pv = createNode('part_views', baseX + 380, y, {
+      partName,
+      promptHint: `严格锁定上游已确认的「${partName}」细化设计图，生成正交无透视${viewCount === 6 ? '六视图' : '四视图'}`,
+      pose: 'natural',
+      viewCount,
+      resolution: 1024,
+    });
+    const bm = createNode('blender_model', baseX + 770, y, {
+      title: `BlenderMCP · ${partName}`,
+      partId,
+      stage: 'clay',
+      modelingMode: surfaceType === 'hard_surface' ? 'procedural_bmesh' : 'hybrid',
+      symmetryX,
+    });
+    const sc = createNode('model_scorer', baseX + 1160, y, {
+      title: `打分闭环 · ${partName}`,
+      targetScore: defTargetScore,
+      maxIterations: 5,
+      autoAdvanceStage: true,
+    });
+    graph.nodes.push(pd, pv, bm, sc);
+    created.push(pd, pv, bm, sc);
+
+    connectPorts(graph, autoNode.id, 'parts', pd.id, 'source');
+    if (styleNode) connectPorts(graph, styleNode.id, 'style', pd.id, 'style');
+    connectPorts(graph, pd.id, 'image', pv.id, 'source');
+    if (styleNode) connectPorts(graph, styleNode.id, 'style', pv.id, 'style');
+    connectPorts(graph, pv.id, 'views', bm.id, 'views');
+    if (styleNode) connectPorts(graph, styleNode.id, 'style', bm.id, 'style');
+    connectPorts(graph, bm.id, 'mesh', sc.id, 'mesh');
+    connectPorts(graph, pv.id, 'views', sc.id, 'views');
+    if (asmNode) {
+      connectPorts(graph, sc.id, 'mesh', asmNode.id, 'meshes');
+      asmNode.x = Math.max(asmNode.x, baseX + 1560);
+    }
+
+    nextBranches.push({
+      partId,
+      designNodeId: pd.id,
+      viewsNodeId: pv.id,
+      modelNodeId: bm.id,
+      scorerNodeId: sc.id,
+    });
+  });
+
+  autoNode.data.spawnedBranches = nextBranches;
+  return {created, updated, branches: nextBranches};
 }
 
 export function resolveUpstreamViewsNode(graph, nodeId, visited = new Set()) {
@@ -704,6 +1129,25 @@ export const BUILTIN_BRANCH_PRESETS = Object.freeze([
     ],
     autoWire: {connectSource: true, connectStyle: true, connectRatio: false, connectAssembly: true},
   },
+  {
+    id: 'builtin_blender_mcp_scored_branch',
+    builtin: true,
+    name: 'BlenderMCP 拆件确认 → 六视图 → 三阶建模 → 阈值打分闭环（推荐）',
+    description: '独立拆分件细化并手动确认定稿 → 正交六视图 → BlenderMCP 白模/上色/材质三阶建模 + 目标分数阈值自动迭代打分',
+    nodes: [
+      {relId: 'n0', type: 'part_design', dx: 0, dy: 0, params: {partName: '硬表面独立部件', surfaceType: 'hard_surface', requireConfirm: true, splitHint: '从主立绘中独立拆出该部件并补全被遮挡背面与倒角接缝', refinePrompt: '', refineMode: 'enhance_detail', resolution: 1024}},
+      {relId: 'n1', type: 'part_views', dx: 380, dy: 0, params: {partName: '硬表面独立部件', promptHint: '严格锁定已确认的细化母版，生成正/左/右/背/顶/底正交六视图', pose: 'natural', viewCount: 6, resolution: 1024}},
+      {relId: 'n2', type: 'blender_model', dx: 770, dy: 0, params: {title: 'BlenderMCP · 硬表面独立部件', stage: 'clay', modelingMode: 'procedural_bmesh', subdivLevels: 2, bevelWidth: 0.004, dualScaleAo: true, residualProjection: true}},
+      {relId: 'n3', type: 'model_scorer', dx: 1160, dy: 0, params: {title: '打分闭环 · 硬表面独立部件', targetScore: 88, maxIterations: 5, autoAdvanceStage: true}},
+    ],
+    edges: [
+      {from: 'n0', fromPort: 'image', to: 'n1', toPort: 'source'},
+      {from: 'n1', fromPort: 'views', to: 'n2', toPort: 'views'},
+      {from: 'n2', fromPort: 'mesh', to: 'n3', toPort: 'mesh'},
+      {from: 'n1', fromPort: 'views', to: 'n3', toPort: 'views'},
+    ],
+    autoWire: {connectSource: true, connectStyle: true, connectRatio: false, connectAssembly: true},
+  },
 ]);
 
 /**
@@ -804,7 +1248,11 @@ export function extractBranchPreset(graph, selectedIds = [], {id = '', name = ''
           chosenSet.add(dn.id);
           for (const ve of outgoingEdges(graph, dn.id, 'views')) {
             const mn = getNode(graph, ve.toNode);
-            if (mn?.type === 'tripo_mesh') chosenSet.add(mn.id);
+            if (mn?.type === 'tripo_mesh' || mn?.type === 'blender_model') {
+              chosenSet.add(mn.id);
+              const sc = resolveDownstreamScorerNode(graph, mn.id);
+              if (sc) chosenSet.add(sc.id);
+            }
           }
         }
       }
@@ -815,16 +1263,26 @@ export function extractBranchPreset(graph, selectedIds = [], {id = '', name = ''
       }
       for (const e of outgoingEdges(graph, onlyId, 'views')) {
         const dn = getNode(graph, e.toNode);
-        if (dn?.type === 'tripo_mesh') chosenSet.add(dn.id);
+        if (dn?.type === 'tripo_mesh' || dn?.type === 'blender_model') {
+          chosenSet.add(dn.id);
+          const sc = resolveDownstreamScorerNode(graph, dn.id);
+          if (sc) chosenSet.add(sc.id);
+        }
       }
-    } else if (onlyNode?.type === 'tripo_mesh') {
-      for (const e of incomingEdges(graph, onlyId, 'views')) {
-        const un = getNode(graph, e.fromNode);
-        if (un?.type === 'part_views') {
-          chosenSet.add(un.id);
-          for (const se of incomingEdges(graph, un.id, 'source')) {
-            const pd = getNode(graph, se.fromNode);
-            if (pd?.type === 'part_design') chosenSet.add(pd.id);
+    } else if (onlyNode?.type === 'tripo_mesh' || onlyNode?.type === 'blender_model' || onlyNode?.type === 'model_scorer') {
+      const bm = onlyNode.type === 'model_scorer' ? resolveUpstreamMeshNode(graph, onlyId) : onlyNode;
+      if (bm) {
+        chosenSet.add(bm.id);
+        const sc = resolveDownstreamScorerNode(graph, bm.id);
+        if (sc) chosenSet.add(sc.id);
+        for (const e of incomingEdges(graph, bm.id, 'views')) {
+          const un = getNode(graph, e.fromNode);
+          if (un?.type === 'part_views') {
+            chosenSet.add(un.id);
+            for (const se of incomingEdges(graph, un.id, 'source')) {
+              const pd = getNode(graph, se.fromNode);
+              if (pd?.type === 'part_design') chosenSet.add(pd.id);
+            }
           }
         }
       }
@@ -941,6 +1399,7 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
   }
 
   if (autoWire && branchDef.autoWire) {
+    const autoSplit = graph.nodes.find(n => n.type === 'auto_split');
     const src = graph.nodes.find(n => n.type === 'source_image');
     const style = graph.nodes.find(n => n.type === 'style_ref');
     const ratio = graph.nodes.find(n => n.type === 'ratio_ref');
@@ -948,8 +1407,12 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
 
     for (const node of createdNodes) {
       if (node.type === 'part_design' || node.type === 'part_views' || node.type === 'balance_views') {
-        if (branchDef.autoWire.connectSource && src && !incomingEdges(graph, node.id, 'source').length) {
-          try { connectPorts(graph, src.id, 'image', node.id, 'source'); } catch {}
+        if (branchDef.autoWire.connectSource && !incomingEdges(graph, node.id, 'source').length) {
+          if (node.type === 'part_design' && autoSplit) {
+            try { connectPorts(graph, autoSplit.id, 'parts', node.id, 'source'); } catch {}
+          } else if (src) {
+            try { connectPorts(graph, src.id, 'image', node.id, 'source'); } catch {}
+          }
         }
         if (branchDef.autoWire.connectStyle && style && !incomingEdges(graph, node.id, 'style').length) {
           try { connectPorts(graph, style.id, 'style', node.id, 'style'); } catch {}
@@ -957,6 +1420,9 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
         if (node.type !== 'part_design' && branchDef.autoWire.connectRatio && ratio && !incomingEdges(graph, node.id, 'ratio').length) {
           try { connectPorts(graph, ratio.id, 'ratio', node.id, 'ratio'); } catch {}
         }
+      }
+      if (node.type === 'blender_model' && branchDef.autoWire.connectStyle && style && !incomingEdges(graph, node.id, 'style').length) {
+        try { connectPorts(graph, style.id, 'style', node.id, 'style'); } catch {}
       }
       if (branchDef.autoWire.connectAssembly && asm) {
         if (isMeshNodeType(node.type) && !outgoingEdges(graph, node.id, 'mesh').length) {
@@ -1029,9 +1495,24 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
   if (node.type === 'source_image' || node.type === 'mask_ref' || node.type === 'style_ref' || node.type === 'ratio_ref') {
     return JSON.stringify([node.type, node.data?.image?.sha256 || null, node.params?.note || '']);
   }
+  if (node.type === 'auto_split') {
+    const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
+    const maskEdge = incomingEdges(graph, nodeId, 'mask')[0];
+    const styleEdge = incomingEdges(graph, nodeId, 'style')[0];
+    return JSON.stringify([
+      'auto_split',
+      node.params?.splitStrategy || 'auto',
+      node.params?.maxParts || 6,
+      node.params?.defaultViews || 6,
+      node.params?.splitPrompt || '',
+      srcEdge ? nodeInputStamp(graph, srcEdge.fromNode, new Set(visited)) : null,
+      maskEdge ? nodeInputStamp(graph, maskEdge.fromNode, new Set(visited)) : null,
+      styleEdge ? nodeInputStamp(graph, styleEdge.fromNode, new Set(visited)) : null,
+    ]);
+  }
   if (node.type === 'part_design') {
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
-    const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
+    const srcImgDoc = srcEdge ? resolveUpstreamSourceImageDoc(graph, srcEdge.fromNode) : null;
     const maskEdge = incomingEdges(graph, nodeId, 'mask')[0];
     const styleEdge = incomingEdges(graph, nodeId, 'style')[0];
     return JSON.stringify([
@@ -1046,7 +1527,7 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
       node.params?.maskColor || '',
       node.params?.maskNote || '',
       node.data?.maskImage?.sha256 || null,
-      srcNode?.data?.image?.sha256 || null,
+      srcImgDoc?.sha256 || null,
       srcEdge ? nodeInputStamp(graph, srcEdge.fromNode, new Set(visited)) : null,
       maskEdge ? nodeInputStamp(graph, maskEdge.fromNode, new Set(visited)) : null,
       styleEdge ? nodeInputStamp(graph, styleEdge.fromNode, new Set(visited)) : null,
@@ -1083,6 +1564,42 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
       baseStamp.push('views6');
     }
     return JSON.stringify(baseStamp);
+  }
+  if (node.type === 'blender_model') {
+    const viewsEdge = incomingEdges(graph, nodeId, 'views')[0];
+    const pv = viewsEdge ? getNode(graph, viewsEdge.fromNode) : null;
+    const keys = pv ? getViewKeysForNode(pv) : GRAPH_VIEWS_4;
+    const viewHashes = pv?.data?.views ? keys.map(v => pv.data.views[v]?.sha256 || null) : [];
+    const styleEdge = incomingEdges(graph, nodeId, 'style')[0];
+    return JSON.stringify([
+      'blender_model',
+      viewHashes,
+      node.params?.stage || 'clay',
+      node.params?.modelingMode || 'procedural_bmesh',
+      Boolean(node.params?.symmetryX),
+      node.params?.subdivLevels ?? 2,
+      node.params?.bevelWidth ?? 0.004,
+      node.params?.uvResolution || 1024,
+      node.params?.dualScaleAo !== false,
+      node.params?.residualProjection !== false,
+      node.params?.modelingNote || '',
+      styleEdge ? nodeInputStamp(graph, styleEdge.fromNode, new Set(visited)) : null,
+    ]);
+  }
+  if (node.type === 'model_scorer') {
+    const upMesh = resolveUpstreamMeshNode(graph, nodeId);
+    const selMesh = upMesh?.data?.candidates?.find(c => c.id === upMesh?.data?.selectedId) || upMesh?.data?.candidates?.[0] || null;
+    const pv = resolveUpstreamViewsNode(graph, nodeId);
+    const keys = pv ? getViewKeysForNode(pv) : GRAPH_VIEWS_4;
+    const viewHashes = pv?.data?.views ? keys.map(v => pv.data.views[v]?.sha256 || null) : [];
+    const curStage = upMesh?.params?.stage || 'clay';
+    return JSON.stringify([
+      'model_scorer',
+      selMesh?.sha256 || null,
+      curStage,
+      effectiveThresholdForStage(node, curStage),
+      viewHashes,
+    ]);
   }
   if (node.type === 'tripo_mesh') {
     const viewsEdge = incomingEdges(graph, nodeId, 'views')[0];
@@ -1129,9 +1646,9 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
   if (node.type === 'assembly_export') {
     const meshEdges = incomingEdges(graph, nodeId, 'meshes');
     const selectedMeshes = meshEdges.map(e => {
-      const mn = getNode(graph, e.fromNode);
+      const mn = resolveUpstreamMeshNode(graph, e.fromNode);
       const sel = mn?.data?.candidates?.find(c => c.id === mn?.data?.selectedId) || mn?.data?.candidates?.[0] || null;
-      return [e.fromNode, sel?.id || null, sel?.sha256 || null];
+      return [mn?.id || e.fromNode, sel?.id || null, sel?.sha256 || null];
     });
     return JSON.stringify(['assembly_export', node.params?.materialMode || 'pbr', selectedMeshes]);
   }
@@ -1148,14 +1665,29 @@ export function nodeStatus(graph, nodeId) {
       : {state: 'empty', label: node.type === 'source_image' ? '请上传主立绘' : node.type === 'mask_ref' ? '请上传遮罩图' : '可选（未上传）'};
   }
 
+  if (node.type === 'auto_split') {
+    const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
+    const srcImg = srcEdge ? resolveUpstreamSourceImageDoc(graph, srcEdge.fromNode) : null;
+    const bomCount = Array.isArray(node.data?.bomParts) ? node.data.bomParts.length : 0;
+    if (!srcImg?.sha256) {
+      return {state: 'waiting', label: bomCount > 0 ? `等待主立绘 · 已预置 ${bomCount} 件` : '等待主立绘输入'};
+    }
+    const curStamp = nodeInputStamp(graph, nodeId);
+    if (!node.data?.completedStamp || node.data.completedStamp !== curStamp || bomCount === 0) {
+      return {state: 'dirty', label: '待 AI 自动拆件规划'};
+    }
+    return {state: 'ready', label: `BOM 已规划 (${bomCount} 部件)`};
+  }
+
   if (node.type === 'part_design') {
     const hasImg = Boolean(node.data?.image?.sha256);
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
     const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
-    if (!srcNode?.data?.image?.sha256) {
+    const srcImg = srcEdge ? resolveUpstreamSourceImageDoc(graph, srcEdge.fromNode) : null;
+    if (!srcImg?.sha256) {
       return hasImg
         ? {state: 'ready', label: '拆分设计已就绪'}
-        : {state: 'waiting', label: srcNode?.type === 'part_design' ? '等待上游拆分件完成' : '等待主立绘输入'};
+        : {state: 'waiting', label: srcNode?.type === 'part_design' ? '等待上游拆分件完成' : srcNode?.type === 'auto_split' ? '等待主立绘与拆件规划' : '等待主立绘输入'};
     }
     if (!hasImg) return {state: 'dirty', label: '待 AI 拆分件'};
     const curStamp = nodeInputStamp(graph, nodeId);
@@ -1169,7 +1701,13 @@ export function nodeStatus(graph, nodeId) {
       : revs.length === 1 && activeRev?.label
         ? `拆分已就绪 (${activeRev.label})`
         : '拆分设计已就绪';
-    return {state: 'ready', label: revLabel};
+    if (node.params?.requireConfirm) {
+      if (node.data?.confirmed) {
+        return {state: 'ready', confirmed: true, label: `${revLabel} · ✓ 已确认定稿`};
+      }
+      return {state: 'ready', needsConfirm: true, label: `${revLabel} · 待确认定稿`};
+    }
+    return {state: 'ready', confirmed: Boolean(node.data?.confirmed), label: revLabel};
   }
 
   if (node.type === 'part_views' || node.type === 'balance_views') {
@@ -1178,10 +1716,14 @@ export function nodeStatus(graph, nodeId) {
     const hasAll = loadedCount === keys.length;
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
     const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
-    if (!srcNode?.data?.image?.sha256) {
+    const srcImg = srcEdge ? resolveUpstreamSourceImageDoc(graph, srcEdge.fromNode) : null;
+    if (!srcImg?.sha256) {
       return hasAll
         ? {state: 'ready', label: keys.length === 6 ? '六视图已就绪' : '视图已就绪'}
         : {state: 'waiting', label: srcNode?.type === 'part_design' ? '等待上游拆分件完成' : '等待主立绘输入'};
+    }
+    if (srcNode?.type === 'part_design' && srcNode.params?.requireConfirm && !srcNode.data?.confirmed) {
+      return {state: 'waiting', label: '等待上游拆分件确认定稿'};
     }
     if (!hasAll) {
       if (keys.length === 6 && loadedCount >= 4) {
@@ -1194,6 +1736,60 @@ export function nodeStatus(graph, nodeId) {
       return {state: 'dirty', label: '上游已改 · 待重拆'};
     }
     return {state: 'ready', label: keys.length === 6 ? '六视图已就绪' : '视图已就绪'};
+  }
+
+  if (node.type === 'blender_model') {
+    if (node.data?.runtimeStatus) {
+      return {state: 'running', label: node.data.runtimeStatus};
+    }
+    const pv = resolveUpstreamViewsNode(graph, nodeId);
+    const viewsReady = pv && pv.type === 'part_views' && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256);
+    const hasMesh = Array.isArray(node.data?.candidates) && node.data.candidates.length > 0;
+    const stage = BLENDER_MODEL_STAGES.includes(node.params?.stage) ? node.params.stage : 'clay';
+    const stageName = stage === 'clay' ? '白模阶段' : stage === 'coloring' ? '上色阶段' : '材质阶段';
+    const completed = node.data?.completedStages || {};
+    if (!viewsReady && !hasMesh) return {state: 'waiting', label: '等待上游多视图就绪'};
+    if (completed.clay && completed.coloring && completed.material && hasMesh) {
+      return {state: 'ready', label: '三阶建模已全部达标 ✓'};
+    }
+    if (!hasMesh) return {state: 'dirty', label: `${stageName} · 待 BlenderMCP 建模`};
+    const scorer = resolveDownstreamScorerNode(graph, nodeId);
+    if (scorer && scorer.data?.currentScore != null && !scorer.data?.passed && scorer.data?.evaluatedStage === stage) {
+      return {state: 'dirty', label: `${stageName} ${scorer.data.currentScore}% · 待继续迭代`};
+    }
+    if (!completed[stage]) {
+      return {state: 'dirty', label: `${stageName} · 待打分达标`};
+    }
+    return {state: 'ready', label: `${stageName}已完成`};
+  }
+
+  if (node.type === 'model_scorer') {
+    if (node.data?.runtimeStatus) {
+      return {state: 'running', label: node.data.runtimeStatus};
+    }
+    const upMesh = resolveUpstreamMeshNode(graph, nodeId);
+    const pv = resolveUpstreamViewsNode(graph, nodeId);
+    const viewsReady = pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256);
+    const upHasMesh = Array.isArray(upMesh?.data?.candidates) && upMesh.data.candidates.length > 0;
+    const curStage = upMesh?.params?.stage || 'clay';
+    const threshold = effectiveThresholdForStage(node, curStage);
+    const stageName = curStage === 'clay' ? '白模' : curStage === 'coloring' ? '上色' : '材质';
+    if (!viewsReady && !upHasMesh) return {state: 'waiting', label: '等待上游建模与视图'};
+    if (!upHasMesh) return {state: 'waiting', label: `等待${stageName}模型产出 (阈值≥${threshold}%)`};
+    if (node.data?.allStagesPassed) {
+      const sc = node.data?.currentScore != null ? `${node.data.currentScore}%` : `≥${threshold}%`;
+      return {state: 'ready', label: `三阶已达标封板 (${sc}) ✓`};
+    }
+    if (node.data?.currentScore == null) {
+      return {state: 'dirty', label: `待打分检视 (目标≥${threshold}%)`};
+    }
+    if (node.data.evaluatedStage === curStage && !node.data.passed) {
+      return {state: 'dirty', label: `${stageName} ${node.data.currentScore}% < ${threshold}% · 待修补`};
+    }
+    if (node.data.evaluatedStage !== curStage) {
+      return {state: 'dirty', label: `已解锁${stageName}阶段 · 待评分 (≥${threshold}%)`};
+    }
+    return {state: 'ready', label: `${stageName} ${node.data.currentScore}% ≥ ${threshold}% ✓`};
   }
 
   if (node.type === 'tripo_mesh') {
@@ -1247,30 +1843,60 @@ export function nodeStatus(graph, nodeId) {
 }
 
 /**
- * Selects target 2D AI generation nodes with two-stage priority:
- * Stage 1 (dirty `part_design`) takes priority over Stage 2 (dirty `part_views` / `balance_views`)
- * when running a global AI request (`targetNodeIds == null`), so users inspect & refine split parts
- * before committing to orthographic 4-view generation.
+ * Selects target AI pipeline nodes across the full BlenderMCP Auto-AI-Model lifecycle:
+ *   0. `auto_split` (dirty BOM split)
+ *   1. `part_design` (dirty initial split or refinement)
+ *   1.5 `await_confirm` (part_design ready but requireConfirm && !confirmed -> wait for user confirmation!)
+ *   2. `views` (dirty part_views / balance_views whose upstream part_design is confirmed)
+ *   3. `blender_mcp` (ready views -> dirty/unpassed blender_model / model_scorer stages: clay -> coloring -> material)
  */
-export function selectAi2DTargets(graph, targetNodeIds = null) {
+export function selectAiPipelineTargets(graph, targetNodeIds = null) {
   const nodes = graph?.nodes || [];
+  const autoSplitNodes = nodes.filter(n => n.type === 'auto_split');
   const designNodes = nodes.filter(n => n.type === 'part_design');
   const viewNodes = nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
-  const all2d = nodes.filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views');
+  const blenderNodes = nodes.filter(n => n.type === 'blender_model');
+  const scorerNodes = nodes.filter(n => n.type === 'model_scorer');
+  const allAiNodes = nodes.filter(n =>
+    ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer'].includes(n.type)
+  );
 
   if (Array.isArray(targetNodeIds) && targetNodeIds.length > 0) {
     const idSet = new Set(targetNodeIds);
-    const chosen = all2d.filter(n => idSet.has(n.id));
+    const chosen = allAiNodes.filter(n => idSet.has(n.id));
+    if (chosen.some(n => n.type === 'auto_split')) {
+      return {stage: 'auto_split', targets: chosen.filter(n => n.type === 'auto_split'), deferredViewCount: 0, pendingConfirmNodes: []};
+    }
+    if (chosen.some(n => n.type === 'blender_model' || n.type === 'model_scorer')) {
+      const pairIds = new Set();
+      for (const n of chosen) {
+        if (n.type === 'blender_model') {
+          pairIds.add(n.id);
+        } else if (n.type === 'model_scorer') {
+          const up = resolveUpstreamMeshNode(graph, n.id);
+          pairIds.add(up?.type === 'blender_model' ? up.id : n.id);
+        }
+      }
+      const bmTargets = [...pairIds].map(id => getNode(graph, id)).filter(Boolean);
+      return {stage: 'blender_mcp', targets: bmTargets, deferredViewCount: 0, pendingConfirmNodes: []};
+    }
     const hasDesign = chosen.some(n => n.type === 'part_design');
     const hasViews = chosen.some(n => n.type === 'part_views' || n.type === 'balance_views');
     return {
       stage: hasDesign && hasViews ? 'mixed' : hasDesign ? 'part_design' : 'views',
       targets: chosen,
       deferredViewCount: 0,
+      pendingConfirmNodes: [],
     };
   }
 
+  const dirtyAutoSplits = autoSplitNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  if (dirtyAutoSplits.length > 0) {
+    return {stage: 'auto_split', targets: dirtyAutoSplits, deferredViewCount: viewNodes.length, pendingConfirmNodes: []};
+  }
+
   const dirtyDesigns = designNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  const pendingConfirmNodes = designNodes.filter(n => nodeStatus(graph, n.id).needsConfirm);
   const dirtyViews = viewNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
   const waitingOnDesignViews = viewNodes.filter(n => {
     if (nodeStatus(graph, n.id).state !== 'waiting') return false;
@@ -1284,6 +1910,7 @@ export function selectAi2DTargets(graph, targetNodeIds = null) {
       stage: 'part_design',
       targets: dirtyDesigns,
       deferredViewCount: dirtyViews.length + waitingOnDesignViews.length,
+      pendingConfirmNodes,
     };
   }
   if (dirtyViews.length > 0) {
@@ -1291,42 +1918,82 @@ export function selectAi2DTargets(graph, targetNodeIds = null) {
       stage: 'views',
       targets: dirtyViews,
       deferredViewCount: 0,
+      pendingConfirmNodes,
     };
   }
-  if (viewNodes.length > 0) {
+  if (pendingConfirmNodes.length > 0) {
     return {
-      stage: 'views',
-      targets: viewNodes,
-      deferredViewCount: 0,
+      stage: 'await_confirm',
+      targets: [],
+      deferredViewCount: waitingOnDesignViews.length,
+      pendingConfirmNodes,
     };
   }
-  return {
-    stage: 'part_design',
-    targets: designNodes,
-    deferredViewCount: 0,
-  };
+
+  const dirtyBlenderModels = blenderNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  if (dirtyBlenderModels.length > 0) {
+    return {
+      stage: 'blender_mcp',
+      targets: dirtyBlenderModels,
+      deferredViewCount: 0,
+      pendingConfirmNodes: [],
+    };
+  }
+
+  // Fallback when everything is clean or no source uploaded yet
+  if (viewNodes.length > 0) {
+    return {stage: 'views', targets: viewNodes, deferredViewCount: 0, pendingConfirmNodes: []};
+  }
+  if (autoSplitNodes.length > 0) {
+    return {stage: 'auto_split', targets: autoSplitNodes, deferredViewCount: 0, pendingConfirmNodes: []};
+  }
+  if (blenderNodes.length > 0 || scorerNodes.length > 0) {
+    return {stage: 'blender_mcp', targets: blenderNodes.length ? blenderNodes : scorerNodes, deferredViewCount: 0, pendingConfirmNodes: []};
+  }
+  return {stage: 'part_design', targets: designNodes, deferredViewCount: 0, pendingConfirmNodes: []};
+}
+
+export function selectAi2DTargets(graph, targetNodeIds = null) {
+  return selectAiPipelineTargets(graph, targetNodeIds);
 }
 
 /**
- * Lists all Tripo mesh nodes wired into the Assembly node that currently have a valid 3D candidate.
+ * Lists all mesh nodes wired into the Assembly node (including BlenderMCP & Scorer passthrough)
+ * that currently have a valid 3D candidate.
  */
 export function connectedAssemblyMeshes(graph, assemblyNodeId = null) {
   const asm = assemblyNodeId ? getNode(graph, assemblyNodeId) : graph?.nodes?.find(n => n.type === 'assembly_export');
   if (!asm) return [];
   const edges = incomingEdges(graph, asm.id, 'meshes');
   const out = [];
+  const seenProducers = new Set();
   for (const [idx, e] of edges.entries()) {
-    const mn = getNode(graph, e.fromNode);
-    if (!mn || !isMeshNodeType(mn.type)) continue;
+    const directNode = getNode(graph, e.fromNode);
+    if (!directNode || !isMeshNodeType(directNode.type)) continue;
+    const mn = resolveUpstreamMeshNode(graph, directNode.id);
+    if (!mn || seenProducers.has(mn.id)) continue;
     const cands = mn.data?.candidates || [];
     if (!cands.length) continue;
+    seenProducers.add(mn.id);
     const chosen = cands.find(c => c.id === mn.data.selectedId) || cands[0];
     const pvNode = resolveUpstreamViewsNode(graph, mn.id);
+    const scorerNode = directNode.type === 'model_scorer' ? directNode : resolveDownstreamScorerNode(graph, mn.id);
     const partLabel = pvNode?.params?.partName || mn.params?.title || `部件 ${idx + 1}`;
     out.push({
       meshNodeId: mn.id,
+      scorerNodeId: scorerNode?.id || null,
+      sourceType: mn.type,
       partLabel,
       candidate: chosen,
+      scoreInfo: scorerNode
+        ? {
+            stage: scorerNode.data?.evaluatedStage || mn.params?.stage || 'clay',
+            score: scorerNode.data?.currentScore ?? null,
+            targetScore: effectiveThresholdForStage(scorerNode, mn.params?.stage || 'clay'),
+            passed: Boolean(scorerNode.data?.passed),
+            allStagesPassed: Boolean(scorerNode.data?.allStagesPassed),
+          }
+        : null,
       index: idx,
     });
   }
@@ -1360,6 +2027,17 @@ export function collectReferencedGraphPaths(graph) {
   for (const n of graph?.nodes || []) {
     if (n.data?.image?.path) used.add(n.data.image.path);
     if (n.data?.maskImage?.path) used.add(n.data.maskImage.path);
+    if (n.data?.boardImage?.path) used.add(n.data.boardImage.path);
+    if (Array.isArray(n.data?.bomParts)) {
+      for (const bp of n.data.bomParts) {
+        if (bp?.cropImage?.path) used.add(bp.cropImage.path);
+      }
+    }
+    if (Array.isArray(n.data?.history)) {
+      for (const h of n.data.history) {
+        if (h?.boardImage?.path) used.add(h.boardImage.path);
+      }
+    }
     if (Array.isArray(n.data?.revisions)) {
       for (const rev of n.data.revisions) {
         if (rev?.path) used.add(rev.path);
@@ -1399,7 +2077,7 @@ export function pruneUnusedGraphDocuments(p, files) {
 export function validateNodeGraph(p) {
   const g = p?.nodeGraph;
   if (g === undefined) return;
-  if (!g || g.version !== 1 || !Array.isArray(g.nodes) || g.nodes.length > 96 || !Array.isArray(g.edges) || g.edges.length > 256) {
+  if (!g || g.version !== 1 || !Array.isArray(g.nodes) || g.nodes.length > 192 || !Array.isArray(g.edges) || g.edges.length > 512) {
     throw Error('Invalid nodeGraph structure.');
   }
   const docPaths = new Set((p.documents || []).map(d => d.path));
@@ -1414,6 +2092,17 @@ export function validateNodeGraph(p) {
     if (n.data?.runtimeStatus) n.data.runtimeStatus = '';
     if (n.data?.image && !validPath(n.data.image.path)) throw Error('Referenced node image file is missing.');
     if (n.data?.maskImage && !validPath(n.data.maskImage.path)) throw Error('Referenced node mask image file is missing.');
+    if (n.data?.boardImage && !validPath(n.data.boardImage.path)) throw Error('Referenced scorer audit board image is missing.');
+    if (Array.isArray(n.data?.bomParts)) {
+      for (const bp of n.data.bomParts) {
+        if (bp?.cropImage && !validPath(bp.cropImage.path)) throw Error('Referenced BOM crop image is missing.');
+      }
+    }
+    if (Array.isArray(n.data?.history)) {
+      for (const h of n.data.history) {
+        if (h?.boardImage && !validPath(h.boardImage.path)) throw Error('Referenced scorer history board image is missing.');
+      }
+    }
     if (Array.isArray(n.data?.revisions)) {
       for (const rev of n.data.revisions) {
         if (!rev?.path || !validPath(rev.path)) throw Error('Referenced part design revision image is missing.');

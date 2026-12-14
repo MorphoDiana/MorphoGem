@@ -1,0 +1,328 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {fileURLToPath} from 'node:url';
+import {
+  createNewProject,
+  packProject,
+  unpackProject,
+  validateProject,
+} from '../public/mgem-project.mjs';
+import {
+  BUILTIN_BRANCH_PRESETS,
+  connectedAssemblyMeshes,
+  createTemplateGraph,
+  ensureNodeGraph,
+  getNode,
+  getViewKeysForNode,
+  incomingEdges,
+  nodeInputStamp,
+  nodeStatus,
+  pruneUnusedGraphDocuments,
+  registerGraphDocument,
+  resolveDownstreamScorerNode,
+  selectAiPipelineTargets,
+} from '../public/node-graph.mjs';
+import {
+  buildNodeGraphViewsPrompt,
+  computeLockedNodesForViews,
+} from '../public/node-graph-prompts.mjs';
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI_PATH = path.join(REPO_ROOT, 'scripts', 'node-graph-cli.mjs');
+
+const PNG_RED_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
+  'base64'
+);
+const PNG_BLUE_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg==',
+  'base64'
+);
+const PNG_GREEN_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'base64'
+);
+
+// Minimal valid Kaydara FBX Binary header (v7400) for roundtrip tests
+function buildDummyFbxBytes(tag = 'clay') {
+  const buf = Buffer.alloc(128, 0);
+  buf.write('Kaydara FBX Binary  \0', 0, 'ascii');
+  buf[21] = 0x1a;
+  buf[22] = 0x00;
+  buf.writeUInt32LE(7400, 23);
+  buf.write(tag, 40, 'ascii');
+  return buf;
+}
+
+const JP_KR_REGEX = /[\u3040-\u30ff\uac00-\ud7af]/;
+
+test('blender_mcp_auto_pipeline topology & backward compatibility invariants', () => {
+  assert.equal(BUILTIN_BRANCH_PRESETS[0].id, 'builtin_face_hd');
+  assert.ok(BUILTIN_BRANCH_PRESETS.some(b => b.id === 'builtin_blender_mcp_scored_branch'));
+
+  const g = createTemplateGraph('blender_mcp_auto_pipeline');
+  const autoSplits = g.nodes.filter(n => n.type === 'auto_split');
+  const designs = g.nodes.filter(n => n.type === 'part_design');
+  const views = g.nodes.filter(n => n.type === 'part_views');
+  const models = g.nodes.filter(n => n.type === 'blender_model');
+  const scorers = g.nodes.filter(n => n.type === 'model_scorer');
+
+  assert.equal(autoSplits.length, 1);
+  assert.equal(designs.length, 2);
+  assert.equal(views.length, 2);
+  assert.equal(models.length, 2);
+  assert.equal(scorers.length, 2);
+  assert.ok(designs.every(d => d.params.requireConfirm === true));
+  assert.ok(views.every(v => getViewKeysForNode(v).length === 6));
+  assert.ok(models.every(m => m.params.stage === 'clay'));
+  assert.ok(scorers.every(s => s.params.targetScore === 88));
+});
+
+test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -> clay/coloring/material threshold loop', async t => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-bmcp-test-'));
+  t.after(async () => {
+    await fs.rm(tmp, {recursive: true, force: true});
+  });
+
+  const proj = createNewProject({name: 'MechaCannon', preset: 'blender_mcp_auto_pipeline'});
+  const files = new Map();
+  const g = ensureNodeGraph(proj);
+
+  const src = g.nodes.find(n => n.type === 'source_image');
+  const autoSplit = g.nodes.find(n => n.type === 'auto_split');
+
+  // Upload concept art -> Stage 0 prioritizes `auto_split`
+  const srcDoc = await registerGraphDocument(proj, files, 'cannon.png', new Uint8Array(PNG_RED_1X1), 'source_image');
+  src.data.image = {...srcDoc, mime: 'image/png', width: 1, height: 1};
+
+  const sel0 = selectAiPipelineTargets(g, null);
+  assert.equal(sel0.stage, 'auto_split');
+  assert.deepEqual(sel0.targets.map(n => n.id), [autoSplit.id]);
+
+  const reqStub = {id: 'req-bmcp-1'};
+  const zhSplitPrompt = buildNodeGraphViewsPrompt(reqStub, REPO_ROOT, 'http://127.0.0.1:8766', proj, null, 'zh-CN');
+  const enSplitPrompt = buildNodeGraphViewsPrompt(reqStub, REPO_ROOT, 'http://127.0.0.1:8766', proj, null, 'en');
+  assert.ok(zhSplitPrompt.includes('register-auto-split'));
+  assert.ok(zhSplitPrompt.includes('morphogem-auto-split-bom/SKILL.md'));
+  assert.ok(enSplitPrompt.includes('Stage 0: AI Auto Part-Split BOM Planning'));
+  assert.ok(!JP_KR_REGEX.test(zhSplitPrompt));
+  assert.ok(!JP_KR_REGEX.test(enSplitPrompt));
+
+  // Save .mgem and run CLI `register-auto-split` to spawn a 3rd BOM part branch!
+  const mgemPath = path.join(tmp, 'project.mgem');
+  await fs.writeFile(mgemPath, (await packProject(proj, files)).bytes);
+
+  const splitCfgPath = path.join(tmp, 'split.json');
+  await fs.writeFile(splitCfgPath, JSON.stringify({
+    input: mgemPath,
+    nodes: [{
+      nodeId: autoSplit.id,
+      summaryNote: 'Decomposed into 3 mechanical parts',
+      autoSpawn: true,
+      bomParts: [
+        {partId: 'part_hard_surface_a', partName: '主炮管组件', surfaceType: 'hard_surface', symmetryX: true, viewCount: 6},
+        {partId: 'part_module_b', partName: '侧翼护盾', surfaceType: 'hard_surface', symmetryX: true, viewCount: 6},
+        {partId: 'part_reactor_c', partName: '能源核心舱', surfaceType: 'hard_surface', symmetryX: false, viewCount: 6},
+      ],
+    }],
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-auto-split', splitCfgPath, mgemPath]);
+
+  const afterSplit = await unpackProject(await fs.readFile(mgemPath));
+  const g1 = afterSplit.project.nodeGraph;
+  const designs = g1.nodes.filter(n => n.type === 'part_design');
+  assert.equal(designs.length, 3, 'register-auto-split must spawn the 3rd BOM branch cleanly');
+  assert.equal(nodeStatus(g1, autoSplit.id).state, 'ready');
+
+  // Stage 1: register v1 design on all 3 part_design nodes via CLI `register-designs`
+  const v1Png = path.join(tmp, 'design_v1.png');
+  await fs.writeFile(v1Png, PNG_BLUE_1X1);
+  const regDesPath = path.join(tmp, 'reg_designs.json');
+  await fs.writeFile(regDesPath, JSON.stringify({
+    input: mgemPath,
+    nodes: designs.map(d => ({nodeId: d.id, designImage: v1Png, revisionLabel: 'v1'})),
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-designs', regDesPath, mgemPath]);
+
+  const afterDesign = await unpackProject(await fs.readFile(mgemPath));
+  const g2 = afterDesign.project.nodeGraph;
+  const pd0 = g2.nodes.find(n => n.id === designs[0].id);
+  const pv0 = g2.nodes.find(n => n.type === 'part_views' && incomingEdges(g2, n.id, 'source')[0]?.fromNode === pd0.id);
+  const bm0 = g2.nodes.find(n => n.type === 'blender_model' && incomingEdges(g2, n.id, 'views')[0]?.fromNode === pv0.id);
+  const sc0 = resolveDownstreamScorerNode(g2, bm0.id);
+
+  // CONFIRMATION GATE CHECK: unconfirmed part_design MUST hold downstream part_views in waiting!
+  assert.equal(pd0.data.confirmed, false, 'newly registered part_design must start unconfirmed');
+  assert.equal(nodeStatus(g2, pd0.id).needsConfirm, true);
+  assert.equal(nodeStatus(g2, pv0.id).state, 'waiting');
+  assert.match(nodeStatus(g2, pv0.id).label, /确认定稿/);
+
+  // Complete balance_views so global selector hits `await_confirm` cleanly
+  const bal = g2.nodes.find(n => n.type === 'balance_views');
+  for (const k of ['front', 'side', 'back']) {
+    bal.data.views[k] = {...pd0.data.image};
+  }
+  bal.data.completedStamp = nodeInputStamp(g2, bal.id);
+  const selGate = selectAiPipelineTargets(g2, null);
+  assert.equal(selGate.stage, 'await_confirm', 'pipeline must pause for explicit user confirmation before multi-views');
+  assert.equal(selGate.pendingConfirmNodes.length, 3);
+
+  // Confirm all 3 designs -> downstream 6-view part_views unlock immediately!
+  for (const d of g2.nodes.filter(n => n.type === 'part_design')) {
+    d.data.confirmed = true;
+  }
+  assert.equal(nodeStatus(g2, pv0.id).state, 'dirty');
+  assert.equal(selectAiPipelineTargets(g2, null).stage, 'views');
+
+  // Populate 6 views on all part_views nodes -> pipeline automatically advances to `blender_mcp`!
+  for (const pv of g2.nodes.filter(n => n.type === 'part_views')) {
+    for (const vk of getViewKeysForNode(pv)) {
+      pv.data.views[vk] = {...pd0.data.image};
+    }
+    pv.data.completedStamp = nodeInputStamp(g2, pv.id);
+  }
+  const selBmcp = selectAiPipelineTargets(g2, null);
+  assert.equal(selBmcp.stage, 'blender_mcp');
+  assert.ok(selBmcp.targets.some(n => n.id === bm0.id));
+
+  const lockInfo = computeLockedNodesForViews(g2, [bm0.id]);
+  assert.ok(lockInfo.lockedNodeIds.includes(bm0.id));
+  assert.ok(lockInfo.lockedNodeIds.includes(sc0.id), 'paired model_scorer must lock alongside blender_model');
+  assert.ok(lockInfo.lockedNodeIds.includes(pv0.id), 'upstream part_views must lock alongside blender_model');
+
+  // Save updated .mgem and test 3-stage closed-loop scoring progression:
+  // Round 1: Clay fails (76.5% < 88%) -> stays in `clay`, prompt injects RED/ORANGE defect boxes!
+  await fs.writeFile(mgemPath, (await packProject(afterDesign.project, afterDesign.files)).bytes);
+  const fbxClay1 = path.join(tmp, 'blade_clay_r1.fbx');
+  const boardPng = path.join(tmp, 'clay_board.png');
+  await fs.writeFile(fbxClay1, buildDummyFbxBytes('clay_r1'));
+  await fs.writeFile(boardPng, PNG_GREEN_1X1);
+
+  const stageCfg = path.join(tmp, 'stage_reg.json');
+  await fs.writeFile(stageCfg, JSON.stringify({
+    input: mgemPath,
+    nodes: [{
+      nodeId: bm0.id,
+      scorerNodeId: sc0.id,
+      stage: 'clay',
+      fbx: fbxClay1,
+      scoreReport: {
+        score: 76.5,
+        metrics: {sil_pct: 81.2, caliper_16_pct: 78.0, struct_edge_pct: 70.1, surface_shading_pct: 74.0},
+        defects: [{id: '#1', view: 'front', cause: 'MISSING_GEOMETRY', bbox_px: [120, 200, 180, 260]}],
+        surfaceDefects: [{id: 'S1', view: 'front', cause: 'HARD_FACET_OR_EXTRA_CREASE', bbox_px: [140, 140, 200, 200]}],
+        boardPng,
+      },
+    }],
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+
+  const afterR1 = await unpackProject(await fs.readFile(mgemPath));
+  const bmR1 = getNode(afterR1.project.nodeGraph, bm0.id);
+  const scR1 = getNode(afterR1.project.nodeGraph, sc0.id);
+  assert.equal(bmR1.params.stage, 'clay', 'must stay on clay stage when score < targetScore');
+  assert.equal(scR1.data.passed, false);
+  assert.equal(scR1.data.currentScore, 76.5);
+  assert.ok(scR1.data.boardImage?.path, 'audit board PNG must be stored inside .mgem');
+
+  const zhLoopPrompt = buildNodeGraphViewsPrompt(reqStub, REPO_ROOT, 'http://127.0.0.1:8766', afterR1.project, [bm0.id], 'zh-CN');
+  const enLoopPrompt = buildNodeGraphViewsPrompt(reqStub, REPO_ROOT, 'http://127.0.0.1:8766', afterR1.project, [bm0.id], 'en');
+  assert.ok(zhLoopPrompt.includes('76.5%'));
+  assert.ok(zhLoopPrompt.includes('MISSING_GEOMETRY'));
+  assert.ok(zhLoopPrompt.includes('HARD_FACET_OR_EXTRA_CREASE'));
+  assert.ok(zhLoopPrompt.includes('score-blender-node'));
+  assert.ok(enLoopPrompt.includes('HARD_FACET_OR_EXTRA_CREASE'));
+  assert.ok(!JP_KR_REGEX.test(zhLoopPrompt));
+  assert.ok(!JP_KR_REGEX.test(enLoopPrompt));
+
+  // Round 2: Clay passes (90.4% >= 88%) -> auto-advances to `coloring`!
+  const fbxClay2 = path.join(tmp, 'blade_clay_r2.fbx');
+  await fs.writeFile(fbxClay2, buildDummyFbxBytes('clay_r2'));
+  await fs.writeFile(stageCfg, JSON.stringify({
+    input: mgemPath,
+    nodes: [{
+      nodeId: bm0.id,
+      scorerNodeId: sc0.id,
+      stage: 'clay',
+      fbx: fbxClay2,
+      scoreReport: {score: 90.4, metrics: {sil_pct: 93.2}, defects: [], surfaceDefects: [], boardPng},
+    }],
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+  const afterR2 = await unpackProject(await fs.readFile(mgemPath));
+  assert.equal(getNode(afterR2.project.nodeGraph, bm0.id).params.stage, 'coloring', 'Clay pass must unlock Coloring stage');
+  assert.equal(getNode(afterR2.project.nodeGraph, bm0.id).data.completedStages.clay, true);
+
+  // Round 3: Coloring passes (89.1% >= 88%) -> auto-advances to `material`!
+  const fbxCol = path.join(tmp, 'blade_col.fbx');
+  await fs.writeFile(fbxCol, buildDummyFbxBytes('coloring'));
+  await fs.writeFile(stageCfg, JSON.stringify({
+    input: mgemPath,
+    nodes: [{
+      nodeId: bm0.id,
+      scorerNodeId: sc0.id,
+      stage: 'coloring',
+      fbx: fbxCol,
+      resources: [v1Png],
+      scoreReport: {score: 89.1, metrics: {col_pct: 91.0, mean_delta_e: 4.2}, defects: [], boardPng},
+    }],
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+  const afterR3 = await unpackProject(await fs.readFile(mgemPath));
+  assert.equal(getNode(afterR3.project.nodeGraph, bm0.id).params.stage, 'material', 'Coloring pass must unlock Material stage');
+
+  // Round 4: Material passes (92.0% >= 88%) -> allStagesPassed = true & Assembly receives mesh through model_scorer!
+  const fbxMat = path.join(tmp, 'blade_mat.fbx');
+  await fs.writeFile(fbxMat, buildDummyFbxBytes('material_final'));
+  await fs.writeFile(stageCfg, JSON.stringify({
+    input: mgemPath,
+    nodes: [{
+      nodeId: bm0.id,
+      scorerNodeId: sc0.id,
+      stage: 'material',
+      fbx: fbxMat,
+      resources: [v1Png],
+      scoreReport: {score: 92.0, metrics: {sil_pct: 94.0, col_pct: 91.5, spec_pct: 89.2, bump_pct: 90.0}, defects: [], boardPng},
+    }],
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+
+  const finalUnpacked = await unpackProject(await fs.readFile(mgemPath));
+  const fg = finalUnpacked.project.nodeGraph;
+  const fSc = getNode(fg, sc0.id);
+  assert.equal(fSc.data.allStagesPassed, true);
+  assert.equal(fSc.data.history.length, 4);
+
+  const asmMeshes = connectedAssemblyMeshes(fg);
+  assert.equal(asmMeshes.length, 1, 'assembly_export must receive blender_model candidate transparently through model_scorer');
+  assert.equal(asmMeshes[0].meshNodeId, bm0.id);
+  assert.equal(asmMeshes[0].scoreInfo.score, 92.0);
+  assert.equal(asmMeshes[0].scoreInfo.allStagesPassed, true);
+
+  // Prune & validate must preserve scorer boardImage & FBX/texture resources
+  pruneUnusedGraphDocuments(finalUnpacked.project, finalUnpacked.files);
+  assert.doesNotThrow(() => validateProject(finalUnpacked.project));
+  assert.ok(finalUnpacked.files.has(fSc.data.boardImage.path));
+});
+
+test('Zero JP/KR characters & zero hardcoded D:\\ paths across new Skills and atomic_blender_mcp', async () => {
+  const filesToAudit = [
+    path.join(REPO_ROOT, 'skills', 'morphogem-auto-split-bom', 'SKILL.md'),
+    path.join(REPO_ROOT, 'skills', 'morphogem-blender-mcp-modeling', 'SKILL.md'),
+    path.join(REPO_ROOT, 'atomic_blender_mcp', 'blender_bridge.py'),
+    path.join(REPO_ROOT, 'atomic_blender_mcp', 'atomic_blender_addon.py'),
+    path.join(REPO_ROOT, 'atomic_blender_mcp', 'lookdev_pipeline.py'),
+    path.join(REPO_ROOT, 'atomic_blender_mcp', 'mcp_server.py'),
+  ];
+  for (const fp of filesToAudit) {
+    const txt = await fs.readFile(fp, 'utf8');
+    assert.ok(!JP_KR_REGEX.test(txt), `Found forbidden JP/KR characters in ${fp}`);
+    assert.ok(!/d:\\(model_blender|morphogem|ai_tripo)/i.test(txt), `Found hardcoded D:\\ path in ${fp}`);
+  }
+});
