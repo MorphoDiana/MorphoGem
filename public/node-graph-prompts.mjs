@@ -2,6 +2,7 @@
 import {
   GRAPH_VIEWS_4,
   GRAPH_VIEWS_3,
+  getViewKeysForNode,
   ensureNodeGraph,
   ensureGraphProportionSpec,
   getNode,
@@ -156,6 +157,7 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
   const targets = selection.targets;
   const hasDesignTargets = targets.some(n => n.type === 'part_design');
   const hasViewTargets = targets.some(n => n.type === 'part_views' || n.type === 'balance_views');
+  const hasSixViewTargets = targets.some(n => n.type === 'part_views' && getViewKeysForNode(n).length === 6);
   const hasDownstreamFromDesign = targets.some(n => {
     if (n.type !== 'part_views') return false;
     const se = incomingEdges(g, n.id, 'source')[0];
@@ -200,8 +202,13 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
       }
       lines.push('');
     } else {
-      lines.push('### Step 3: Generate Orthographic Views per Node Contract (Front Anchor First -> Left / Right / Back)');
+      lines.push(hasSixViewTargets
+        ? '### Step 3: Generate Orthographic Views per Node Contract (Front Anchor First -> Left / Right / Back -> Top / Bottom)'
+        : '### Step 3: Generate Orthographic Views per Node Contract (Front Anchor First -> Left / Right / Back)');
       lines.push('- **Orientation & Mirror Law**: `front` 0°; `left` **character-left profile facing left (`<--`)**; `right` **character-right profile facing right (`-->`)**; `back` 180° (**horizontally mirrored** relative to `front` for asymmetric accessories!). In T-Pose profiles, the near arm points straight toward the camera — never draw an extra forward-pointing arm.');
+      if (hasSixViewTargets) {
+        lines.push('- **6-View Axial Law (`top` & `bottom`, Blender `NumPad 7` / `Ctrl+NumPad 7` Standard)**: Horizontal X-axis of BOTH `top` and `bottom` MUST match `front` left-to-right WITHOUT horizontal mirroring! In `top` (overhead `-Z`), the object\'s front faces **DOWN (`↓`)** and back faces **UP (`↑`)**. In `bottom` (underside `+Z`), the object\'s front faces **UP (`↑`)** and back faces **DOWN (`↓`)**. Width matches `front` X-span and height matches `left`/`right` Z-depth!');
+      }
       lines.push('- **Pure Albedo & Interior Cutout Law**: Zero perspective, uniform ambient flat lighting (no cast drop-shadows or harsh white specular hotspots), closed dark outer linework on white garments, and punch out enclosed white background pockets inside hair loops, ribbons, and armpit/shoe gaps.');
       lines.push('');
     }
@@ -242,8 +249,13 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
       }
       lines.push('');
     } else {
-      lines.push('### 第 3 步：按节点契约逐一绘制正交多方向视图（先立正面基准，再推左/右/背）');
+      lines.push(hasSixViewTargets
+        ? '### 第 3 步：按节点契约逐一绘制正交多方向视图（先立正面基准，再推左/右/背，六视图再补顶/底）'
+        : '### 第 3 步：按节点契约逐一绘制正交多方向视图（先立正面基准，再推左/右/背）');
       lines.push('- **方向与镜像铁律**：`front` 正面 0°；`left` **角色/物件自身左侧面**（面朝画面左方 `<--`）；`right` **角色/物件自身右侧面**（面朝画面右方 `-->`）；`back` 背面 180°（左右不对称装饰必须与正面严格水平镜像！）。侧面 T-Pose 近端手臂朝镜头方向平伸，严禁多画一条向前伸出的手臂。');
+      if (hasSixViewTargets) {
+        lines.push('- **六视图顶/底正交铁律（Blender `NumPad 7` / `Ctrl+NumPad 7` 坐标系）**：`top`（顶视俯视）与 `bottom`（底视仰视）的**画面左右（X 轴）均与 `front` 正视图严格同向、绝不左右翻转**！`top` 顶视中物体正面朝**下 (`↓`)**、背面朝**上 (`↑`)**；`bottom` 底视中物体正面朝**上 (`↑`)**、背面朝**下 (`↓`)**；水平宽度与 `front` 对齐，前后深度与 `left`/`right` 对齐。');
+      }
       lines.push('- **纯净光影与内孔镂空铁律**：无透视平行投影（Orthographic），360° 均匀漫射平光（无硬边落影/强高光白斑），浅色衣物保持闭合深色外轮廓线；抠为 RGBA 透明底时务必同步清理发环、蝴蝶结、颈侧发隙与双鞋之间的闭合纯白背景孤岛。');
       lines.push('');
     }
@@ -422,7 +434,7 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
       : node.params?.pose === 't'
         ? (isEn ? 'T-Pose (arms 90° horizontal, clear gap between shoes)' : 'T-Pose（双臂水平 90° 展开，双脚微开留出鞋间间隙）')
         : (isEn ? 'Neutral Orthographic Upright Pose (90° vertical axis, zero perspective)' : '物件/局部自然正交标准姿态（主轴 90° 垂直端正、零透视）');
-    const viewKeys = node.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
+    const viewKeys = getViewKeysForNode(node);
     const fromPartDesign = srcNode?.type === 'part_design';
     const srcExt = fileExtOrPng(srcNode?.data?.image?.path);
     const upstreamHardSurfaceRule = fromPartDesign
@@ -433,10 +445,13 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
       lines.push(`${idx + 1}. **Node ID**: \`${node.id}\` | **Target Component**: **"${node.params?.partName || 'Full-Body 3-View Guide'}"**${node.params?.modName ? ` *(Mod: ${node.params.modName})*` : ''}`);
       lines.push(`   - Output Views: ${viewKeys.map(k => `\`${k}\``).join(', ')} (${viewKeys.length} × \`${res}×${res}\` RGBA transparent PNGs)`);
       lines.push(`   - Pose Requirement: ${poseDesc}`);
+      if (viewKeys.length === 6) {
+        lines.push(`   - 📐 **6-View Orthographic Blueprint Contract**: In \`top\` (front facing \`↓\`, X matches \`front\`) clearly depict top crown/shoulder/upper bevels & vents; in \`bottom\` (front facing \`↑\`, X matches \`front\`) cleanly close soles, underside recesses, pommel cap, or mounting sockets.`);
+      }
       if (fromPartDesign) {
         lines.push(`   - 🔒 **LOCKED TO UPSTREAM REFINED PART MASTER (\`${srcNode.id}\`)**:`);
         lines.push(`     * **Read Master Design First**: \`<directory>/work/graph_inputs/${srcNode.id}${srcExt}\` (approved refined design for **"${srcNode.params?.partName || node.params?.partName}"**).`);
-        lines.push(`     * Lock 100% of silhouette, bevels, panel lines, engravings, and color blocks to this master image across all 4 orthographic views — do NOT revert to unrefined concept details or add unrequested attachments!`);
+        lines.push(`     * Lock 100% of silhouette, bevels, panel lines, engravings, and color blocks to this master image across all ${viewKeys.length} orthographic views — do NOT revert to unrefined concept details or add unrequested attachments!`);
         if (upstreamHardSurfaceRule) lines.push(`     * ${upstreamHardSurfaceRule}`);
       }
       if (effectiveNodeRatio) {
@@ -472,10 +487,13 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
       lines.push(`${idx + 1}. **节点 ID**: \`${node.id}\` | **目标拆出部件**: **「${node.params?.partName || '全身比例三视图'}」**${node.params?.modName ? ` *(来自 Mod: ${node.params.modName})*` : ''}`);
       lines.push(`   - 输出规格: ${viewKeys.map(k => `\`${k}\``).join(', ')}（共 ${viewKeys.length} 张 \`${res}×${res}\` 真实 RGBA 透明底 PNG）`);
       lines.push(`   - 姿态标准: ${poseDesc}`);
+      if (viewKeys.length === 6) {
+        lines.push(`   - 📐 **六视图三维工程蓝图契约**：\`top\` 顶视（正面朝下 \`↓\`，X 宽对齐 \`front\`）重点清晰交代顶部轮廓、倒角、顶面开槽与肩/冠结构；\`bottom\` 底视（正面朝上 \`↑\`，X 宽对齐 \`front\`）清晰补全底部收口、鞋底/底座、握柄底盖或插接接口。`);
+      }
       if (fromPartDesign) {
         lines.push(`   - 🔒 **严格锁定上游已细化拆分件母版（\`${srcNode.id}\`）**:`);
         lines.push(`     * **必读唯一外观母版**：\`<directory>/work/graph_inputs/${srcNode.id}${srcExt}\`（已确认定稿的 **「${srcNode.params?.partName || node.params?.partName}」** 细化设计图）。`);
-        lines.push(`     * 正/左/右/背四视图必须 100% 忠实还原该母版的轮廓、倒角、分缝、花纹与配色，**严禁**退回未细化前的旧原画造型或擅自增删结构！`);
+        lines.push(`     * 全部 ${viewKeys.length} 个正交方向视图必须 100% 忠实还原该母版的轮廓、倒角、分缝、花纹与配色，**严禁**退回未细化前的旧原画造型或擅自增删结构！`);
         if (upstreamHardSurfaceRule) lines.push(`     * ${upstreamHardSurfaceRule}`);
       }
       if (effectiveNodeRatio) {
@@ -535,6 +553,8 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
       lines.push(`python "${alignScript}" --single "<directory>/work/${n.id}_raw_design.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
     } else if (n.type === 'balance_views') {
       lines.push(`python "${alignScript}" --front "<directory>/work/${n.id}_raw_front.png" --side "<directory>/work/${n.id}_raw_side.png" --back "<directory>/work/${n.id}_raw_back.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
+    } else if (getViewKeysForNode(n).length === 6) {
+      lines.push(`python "${alignScript}" --front "<directory>/work/${n.id}_raw_front.png" --left "<directory>/work/${n.id}_raw_left.png" --right "<directory>/work/${n.id}_raw_right.png" --back "<directory>/work/${n.id}_raw_back.png" --top "<directory>/work/${n.id}_raw_top.png" --bottom "<directory>/work/${n.id}_raw_bottom.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
     } else {
       lines.push(`python "${alignScript}" --front "<directory>/work/${n.id}_raw_front.png" --left "<directory>/work/${n.id}_raw_left.png" --right "<directory>/work/${n.id}_raw_right.png" --back "<directory>/work/${n.id}_raw_back.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
     }
@@ -570,7 +590,7 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
       return {
         nodeId: n.id,
         views: Object.fromEntries(
-          (n.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4).map(k => [k, `<directory>/images/${n.id}-${k}.png`])
+          getViewKeysForNode(n).map(k => [k, `<directory>/images/${n.id}-${k}.png`])
         ),
       };
     }),

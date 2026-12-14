@@ -1,7 +1,9 @@
 import {
   NODE_SPECS,
+  GRAPH_VIEWS_6,
   GRAPH_VIEWS_4,
   GRAPH_VIEWS_3,
+  getViewKeysForNode,
   HEAD_BODY_RATIO_PRESETS,
   PROPORTION_ARCHETYPES,
   createProportionSpecFromArchetype,
@@ -69,13 +71,15 @@ const KIND_LABELS = {
   guide: '三视图参考尺',
 };
 
-const VIEW_LABELS = {front: '正', left: '左', right: '右', back: '背', side: '右'};
+const VIEW_LABELS = {front: '正', left: '左', right: '右', back: '背', side: '右', top: '顶', bottom: '底'};
 const VIEW_FULL_LABELS = {
   front: ['正面 Front (0°)', 'Front (0°)'],
   left: ['左侧面 Left (<--)', 'Left Profile (<--)'],
   right: ['右侧面 Right (-->)', 'Right Profile (-->)'],
   side: ['右侧面 Side (-->)', 'Right Profile (-->)'],
   back: ['背面 Back (180°)', 'Back (180°)'],
+  top: ['顶视图 Top (俯视·正朝下↓)', 'Top Ortho (Front ↓)'],
+  bottom: ['底视图 Bottom (仰视·正朝上↑)', 'Bottom Ortho (Front ↑)'],
 };
 const DEFAULT_PROJ_NAMES = DEFAULT_PROJECT_NAMES;
 const LOCAL_PRESET_KEY = 'morphogem.nodePresets.v1';
@@ -692,7 +696,7 @@ export function initNodeCanvas(hooks) {
     let exportedSetCount = 0;
 
     const readyChosen = chosenViewNodes.filter(vn => {
-      const keys = vn.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
+      const keys = getViewKeysForNode(vn);
       return keys.some(k => vn.data?.views?.[k]?.path && files.has(vn.data.views[k].path));
     });
 
@@ -700,7 +704,7 @@ export function initNodeCanvas(hooks) {
     const usedFolderNames = new Set();
 
     readyChosen.forEach((vn, idx) => {
-      const keys = vn.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
+      const keys = getViewKeysForNode(vn);
       const rawLabel = vn.type === 'balance_views'
         ? tr('全身比例三视图', 'full_body_guide')
         : (vn.params?.partName || `part_${idx + 1}`);
@@ -825,7 +829,7 @@ export function initNodeCanvas(hooks) {
     const confirmBtn = exportViewsDlg.querySelector('#expViewsConfirmBtn');
 
     const nodeEntries = viewNodes.map(vn => {
-      const keys = vn.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
+      const keys = getViewKeysForNode(vn);
       const loadedKeys = keys.filter(k => vn.data?.views?.[k]?.path && files.has(vn.data.views[k].path));
       return {
         node: vn,
@@ -911,7 +915,7 @@ export function initNodeCanvas(hooks) {
 
         const right = document.createElement('div');
         right.style.cssText = 'display:flex;align-items:center;gap:6px;flex-shrink:0';
-        for (const k of loadedKeys.slice(0, 4)) {
+        for (const k of loadedKeys.slice(0, 6)) {
           const u = fileUrl(vn.data?.views?.[k]);
           if (u) {
             const th = document.createElement('img');
@@ -2320,6 +2324,8 @@ export function initNodeCanvas(hooks) {
           const hasAlpha = transparentCount > 8;
           let topRow = -1;
           let botRow = -1;
+          let leftCol = cw;
+          let rightCol = -1;
           for (let y = 0; y < ch; y++) {
             const rowOff = y * cw * 4;
             let hit = false;
@@ -2328,7 +2334,8 @@ export function initNodeCanvas(hooks) {
               const a = data[idx + 3];
               if (hasAlpha ? a >= 20 : (a >= 20 && (data[idx] < 246 || data[idx + 1] < 246 || data[idx + 2] < 246))) {
                 hit = true;
-                break;
+                if (x < leftCol) leftCol = x;
+                if (x > rightCol) rightCol = x;
               }
             }
             if (hit) {
@@ -2336,15 +2343,23 @@ export function initNodeCanvas(hooks) {
               botRow = y;
             }
           }
-          if (topRow < 0) {
+          if (topRow < 0 || rightCol < 0) {
             resolve(null);
             return;
           }
+          const leftPx = Math.round(leftCol / scale);
+          const rightPx = Math.round(rightCol / scale);
+          const topPx = Math.round(topRow / scale);
+          const botPx = Math.round(botRow / scale);
           resolve({
             width: nw,
             height: nh,
-            topPx: Math.round(topRow / scale),
-            botPx: Math.round(botRow / scale),
+            leftPx,
+            rightPx,
+            topPx,
+            botPx,
+            spanW: Math.max(1, rightPx - leftPx + 1),
+            spanH: Math.max(1, botPx - topPx + 1),
             topPct: (topRow / ch) * 100,
             botPct: ((botRow + 1) / ch) * 100,
             midPct: (((topRow + botRow + 1) * 0.5) / ch) * 100,
@@ -2380,10 +2395,11 @@ export function initNodeCanvas(hooks) {
   }
 
   function buildInspectorRowGrid(g, node, gridEl, {highlightKey = null, activeBg = 'checker'} = {}) {
-    const keys = node.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
+    const keys = getViewKeysForNode(node);
     const locked = isNodeLocked(node.id);
     gridEl.dataset.bg = activeBg;
     gridEl.classList.toggle('cols-3', keys.length === 3);
+    gridEl.classList.toggle('cols-6', keys.length === 6);
     gridEl.replaceChildren();
 
     const urlByKey = new Map();
@@ -2500,22 +2516,34 @@ export function initNodeCanvas(hooks) {
       if (b) boundsMap.set(k, b);
     }
     if (previewDlg.dataset.scanToken !== token) return null;
-    const refKey = boundsMap.has('front') ? 'front' : [...boundsMap.keys()][0];
+    const refKey = boundsMap.has('front')
+      ? 'front'
+      : ([...boundsMap.keys()].find(k => k !== 'top' && k !== 'bottom') || [...boundsMap.keys()][0]);
     const refB = refKey ? boundsMap.get(refKey) : null;
     if (!refB) return {loaded: 0, total: keys.length, maxDiffPx: 0};
 
+    const sideWidths = ['left', 'right', 'side'].map(k => boundsMap.get(k)?.spanW).filter(Boolean);
+    const sideW = sideWidths.length ? Math.round(sideWidths.reduce((a, b) => a + b, 0) / sideWidths.length) : 0;
+
     let maxDiffPx = 0;
     for (const [k, {alignBadge, frame}] of cardByKey) {
+      const isAxial = (k === 'top' || k === 'bottom') && refKey !== 'top' && refKey !== 'bottom';
       const lnTop = frame.querySelector('.mv-laser-line.top');
       const lnMid = frame.querySelector('.mv-laser-line.mid');
       const lnBot = frame.querySelector('.mv-laser-line.bot');
       if (lnTop && lnMid && lnBot) {
-        lnTop.style.top = `${refB.topPct.toFixed(2)}%`;
-        lnMid.style.top = `${refB.midPct.toFixed(2)}%`;
-        lnBot.style.top = `${refB.botPct.toFixed(2)}%`;
-        lnTop.hidden = false;
-        lnMid.hidden = false;
-        lnBot.hidden = false;
+        if (isAxial) {
+          lnTop.hidden = true;
+          lnMid.hidden = true;
+          lnBot.hidden = true;
+        } else {
+          lnTop.style.top = `${refB.topPct.toFixed(2)}%`;
+          lnMid.style.top = `${refB.midPct.toFixed(2)}%`;
+          lnBot.style.top = `${refB.botPct.toFixed(2)}%`;
+          lnTop.hidden = false;
+          lnMid.hidden = false;
+          lnBot.hidden = false;
+        }
       }
       const curB = boundsMap.get(k);
       if (!curB) continue;
@@ -2523,6 +2551,18 @@ export function initNodeCanvas(hooks) {
         alignBadge.hidden = false;
         alignBadge.className = 'mv-align-tag ok';
         alignBadge.textContent = tr(`基准 Y:${curB.topPx}~${curB.botPx}`, `Ref Y:${curB.topPx}~${curB.botPx}`);
+      } else if (isAxial) {
+        const useZ = sideW > 0 && sideW > refB.spanW;
+        const delta = useZ ? Math.abs(curB.spanH - sideW) : Math.abs(curB.spanW - refB.spanW);
+        if (delta > maxDiffPx) maxDiffPx = delta;
+        alignBadge.hidden = false;
+        if (delta <= 6) {
+          alignBadge.className = 'mv-align-tag ok';
+          alignBadge.textContent = tr(`✓ XZ对齐 (Δ${delta}px)`, `✓ XZ OK (Δ${delta}px)`);
+        } else {
+          alignBadge.className = 'mv-align-tag warn';
+          alignBadge.textContent = tr(`⚠ XZ差 Δ${delta}px`, `⚠ XZ Δ${delta}px`);
+        }
       } else {
         const dTop = Math.abs(curB.topPx - refB.topPx);
         const dBot = Math.abs(curB.botPx - refB.botPx);
@@ -2533,7 +2573,6 @@ export function initNodeCanvas(hooks) {
           alignBadge.className = 'mv-align-tag ok';
           alignBadge.textContent = tr(`✓ 对齐 (Δ${worst}px)`, `✓ Aligned (Δ${worst}px)`);
         } else {
-          alignBadge.className = 'mv-align-tag warn';
           alignBadge.className = 'mv-align-tag warn';
           alignBadge.textContent = tr(`⚠ Δ顶${dTop}/底${dBot}px`, `⚠ ΔT${dTop}/B${dBot}px`);
         }
@@ -2557,7 +2596,8 @@ export function initNodeCanvas(hooks) {
 
     const singleBtn = previewDlg.querySelector('#mvScopeSingleBtn');
     const matrixBtn = previewDlg.querySelector('#mvScopeMatrixBtn');
-    singleBtn.textContent = tr('当前部件 (1×4)', 'Single Node (1×4)');
+    const singleCols = getViewKeysForNode(targetSingle || viewNodes[0]).length;
+    singleBtn.textContent = tr(`当前部件 (1×${singleCols})`, `Single Node (1×${singleCols})`);
     matrixBtn.textContent = tr(`📋 全角色所有部件总表 (${viewNodes.length}组)`, `📋 All Parts Matrix (${viewNodes.length} sets)`);
     singleBtn.classList.toggle('active', !isMatrix);
     matrixBtn.classList.toggle('active', isMatrix);
@@ -3219,11 +3259,11 @@ export function initNodeCanvas(hooks) {
           });
           const pv = createNode('part_views', 780, y, {
             partName: pName,
-            promptHint: tr(
-              '严格锁定上游细化部件设计图的全部结构与表面细节，生成正交无透视四视图',
-              'Lock 100% to the upstream refined part design master across all 4 orthographic views'
-            ),
+            promptHint: isSmart
+              ? tr('严格锁定上游细化硬表面设计图的全部倒角与结构细节，生成正/左/右/背/顶/底正交六视图', 'Lock 100% to the upstream refined hard-surface master across all 6 orthographic views')
+              : tr('严格锁定上游细化部件设计图的全部结构与表面细节，生成正交无透视四视图', 'Lock 100% to the upstream refined part design master across all 4 orthographic views'),
             pose: item.pose || 'natural',
+            viewCount: isSmart ? 6 : 4,
             resolution: 1024,
           });
           const tm = createNode('tripo_mesh', 1160, y, {
@@ -3397,9 +3437,10 @@ export function initNodeCanvas(hooks) {
     const pv = createNode('part_views', pd.x + 380, pd.y + offsetY, {
       partName,
       promptHint: isHard
-        ? tr('严格锁定上游细化硬表面母版的全部倒角、分缝与机械结构，生成正交无透视四视图', 'Lock 100% to upstream hard-surface refined master across all 4 orthographic views')
+        ? tr('严格锁定上游细化硬表面母版的全部倒角、分缝与机械结构，生成正/左/右/背/顶/底正交六视图', 'Lock 100% to upstream hard-surface refined master across all 6 orthographic views')
         : tr('严格锁定上游细化部件设计图的全部轮廓与表面细节，生成正交无透视四视图', 'Lock 100% to upstream refined part design master across all 4 orthographic views'),
       pose: 'natural',
+      viewCount: isHard ? 6 : 4,
       resolution: pd.params?.resolution === 2048 ? 2048 : 1024,
     });
     const tm = createNode('tripo_mesh', pv.x + 380, pv.y, {
@@ -4213,10 +4254,27 @@ export function initNodeCanvas(hooks) {
       row.append(poseField, resField);
       body.append(hintField, row);
 
-      const keys = node.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
+      if (node.type === 'part_views') {
+        const vcField = document.createElement('label');
+        vcField.className = 'ng-field';
+        vcField.innerHTML = `<span>${tr('视图数量（四视图 / 六视图）', 'View Layout (4-View / 6-View)')}</span><select class="ng-viewcount-select">
+          <option value="4">${tr('四视图（正 / 左 / 右 / 背 · 常规角色与 Tripo）', '4-Views (Front / Left / Right / Back)')}</option>
+          <option value="6">${tr('六视图（+ 顶视 / 底视 · 硬表面与 BlenderMCP 推荐）', '6-Views (+ Top / Bottom · Hard-Surface / Blender)')}</option>
+        </select>`;
+        const vcSel = vcField.querySelector('select');
+        vcSel.value = Number(node.params?.viewCount) === 6 ? '6' : '4';
+        vcSel.onchange = () => {
+          node.params.viewCount = Number(vcSel.value) === 6 ? 6 : 4;
+          hooks.changed();
+          render();
+        };
+        body.append(vcField);
+      }
+
+      const keys = getViewKeysForNode(node);
       let loadedViewCount = 0;
       const grid = document.createElement('div');
-      grid.className = 'ng-views-grid' + (keys.length === 3 ? ' cols-3' : '');
+      grid.className = 'ng-views-grid' + (keys.length === 3 ? ' cols-3' : keys.length === 6 ? ' cols-6' : '');
       for (const k of keys) {
         const cell = document.createElement('div');
         cell.className = 'ng-view-cell';
@@ -4259,6 +4317,16 @@ export function initNodeCanvas(hooks) {
       }
       body.append(grid);
 
+      if (keys.length === 6) {
+        const sixTip = document.createElement('div');
+        sixTip.style.cssText = 'font-size:10px;color:#5eead4;line-height:1.35';
+        sixTip.textContent = tr(
+          '📐 六视图模式：含顶视(NumPad 7)与底视(Ctrl+7)；下游 Tripo 自动取正左右背建模，全部 6 图均可导出供硬表面/BlenderMCP 建模。',
+          '📐 6-View Mode: includes Top & Bottom ortho; Tripo uses F/L/R/B automatically while all 6 views export for BlenderMCP.'
+        );
+        body.append(sixTip);
+      }
+
       const expandAllBtn = document.createElement('button');
       expandAllBtn.type = 'button';
       expandAllBtn.className = 'ng-btn cyan';
@@ -4266,7 +4334,9 @@ export function initNodeCanvas(hooks) {
       expandAllBtn.style.justifyContent = 'center';
       expandAllBtn.textContent = keys.length === 3
         ? tr(`🔍 同屏展开三视图对比 (${loadedViewCount}/3)`, `🔍 Inspect All 3 Views (${loadedViewCount}/3)`)
-        : tr(`🔍 同屏展开四视图对比 (${loadedViewCount}/4)`, `🔍 Inspect All 4 Views (${loadedViewCount}/4)`);
+        : keys.length === 6
+          ? tr(`🔍 同屏展开六视图对比 (${loadedViewCount}/6)`, `🔍 Inspect All 6 Views (${loadedViewCount}/6)`)
+          : tr(`🔍 同屏展开四视图对比 (${loadedViewCount}/4)`, `🔍 Inspect All 4 Views (${loadedViewCount}/4)`);
       expandAllBtn.onclick = () => openMultiViewInspector(node.id, null);
 
       const actRow = document.createElement('div');

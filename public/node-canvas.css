@@ -758,6 +758,12 @@ body.node-graph-active #nodeGraphWorkspace {
 .ng-views-grid.cols-3 {
   grid-template-columns: repeat(3, 1fr);
 }
+.ng-views-grid.cols-6 {
+  grid-template-columns: repeat(3, 1fr);
+}
+.ng-views-grid.cols-6 .ng-view-cell {
+  aspect-ratio: 5 / 4;
+}
 .ng-view-cell {
   aspect-ratio: 1 / 1;
   background: #090e1a;
@@ -1336,6 +1342,16 @@ dialog#ngImagePreviewDialog {
 
 .mv-sheet-grid.cols-3 {
   grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.mv-sheet-grid.cols-6 {
+  grid-template-columns: repeat(6, minmax(170px, 1fr));
+}
+
+@media (max-width: 1200px) {
+  .mv-sheet-grid.cols-6 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .mv-slot-card {

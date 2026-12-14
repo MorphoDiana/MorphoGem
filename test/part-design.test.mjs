@@ -14,9 +14,11 @@ import {
 } from '../public/mgem-project.mjs';
 import {
   BUILTIN_BRANCH_PRESETS,
+  GRAPH_VIEWS_6,
   createTemplateGraph,
   ensureNodeGraph,
   getNode,
+  getViewKeysForNode,
   incomingEdges,
   nodeInputStamp,
   nodeStatus,
@@ -68,6 +70,10 @@ test('split_refine_pipeline template & existing template node count invariants',
   assert.equal(designs.length, 2);
   assert.equal(views.length, 2);
   assert.equal(designs[0].params.surfaceType, 'hard_surface');
+  assert.equal(views[0].params.viewCount, 6, 'hard-surface branch should default to 6 orthographic views');
+  assert.equal(getViewKeysForNode(views[0]).length, 6);
+  assert.equal(views[1].params.viewCount, 4, 'general branch should default to 4 orthographic views');
+  assert.equal(getViewKeysForNode(views[1]).length, 4);
 
   for (const pv of views) {
     const se = incomingEdges(staged, pv.id, 'source')[0];
@@ -129,18 +135,41 @@ test('two-stage nodeStatus, selectAi2DTargets priority, revision rollback invali
   assert.equal(stage2Sel.stage, 'views');
   assert.ok(stage2Sel.targets.some(n => n.id === pv1.id));
 
-  // Mark pv1 ready, then add v2 and rollback v2 -> v1 on pd1: pv1 MUST flip dirty!
+  // Populate 4 horizontal views first on 6-view pv1:
+  // pv1 must report dirty (`待补齐六视图 (4/6)`), while downstream tripo_mesh ALREADY sees 4 horizontal views ready!
+  const tm1 = g.nodes.find(n => n.type === 'tripo_mesh' && incomingEdges(g, n.id, 'views')[0]?.fromNode === pv1.id);
   for (const k of ['front', 'left', 'right', 'back']) {
+    pv1.data.views[k] = {...d1v1, mime: 'image/png', width: 1, height: 1};
+  }
+  assert.equal(nodeStatus(g, pv1.id).state, 'dirty');
+  assert.match(nodeStatus(g, pv1.id).label, /4\/6/);
+  assert.equal(nodeStatus(g, tm1.id).state, 'dirty', 'Tripo mesh must accept 4 horizontal views even when part_views is in 6-view mode');
+  assert.match(nodeStatus(g, tm1.id).label, /待建模/);
+
+  // Complete top & bottom views -> pv1 turns ready (`六视图已就绪`), then switching pd1 revision flips pv1 dirty!
+  for (const k of ['top', 'bottom']) {
     pv1.data.views[k] = {...d1v1, mime: 'image/png', width: 1, height: 1};
   }
   pv1.data.completedStamp = nodeInputStamp(g, pv1.id);
   assert.equal(nodeStatus(g, pv1.id).state, 'ready');
+  assert.match(nodeStatus(g, pv1.id).label, /六视图已就绪/);
 
   const d1v2 = await registerGraphDocument(proj, files, 'pd1-v2.png', new Uint8Array(PNG_GREEN_1X1), 'part_design');
   pd1.data.revisions.push({id: 'rev_2', label: 'v2', note: 'bevel refine', ...d1v2, mime: 'image/png', width: 1, height: 1});
   pd1.data.selectedRevisionId = 'rev_2';
   pd1.data.image = {...d1v2, mime: 'image/png', width: 1, height: 1};
   assert.equal(nodeStatus(g, pv1.id).state, 'dirty', 'switching part_design revision must invalidate downstream part_views');
+
+  // Also test toggling viewCount 4 -> 6 on an already-ready 4-view part_views node invalidates stamp cleanly
+  const pv2 = g.nodes.find(n => n.type === 'part_views' && incomingEdges(g, n.id, 'source')[0]?.fromNode === pd2.id);
+  for (const k of ['front', 'left', 'right', 'back']) {
+    pv2.data.views[k] = {...d2v1, mime: 'image/png', width: 1, height: 1};
+  }
+  pv2.data.completedStamp = nodeInputStamp(g, pv2.id);
+  assert.equal(nodeStatus(g, pv2.id).state, 'ready');
+  pv2.params.viewCount = 6;
+  assert.equal(nodeStatus(g, pv2.id).state, 'dirty');
+  assert.match(nodeStatus(g, pv2.id).label, /4\/6/);
 
   // Editing refinePrompt on pd1 turns ONLY pd1 dirty and returns Stage 1 for pd1 alone
   pd1.params.refinePrompt = 'Add crisp hexagonal rivets and sharper bevels';
@@ -229,25 +258,42 @@ test('CLI export-inputs + register-designs/register-views v1->v2 roundtrip & bil
   assert.ok(!JP_KR_REGEX.test(zhPhaseB));
   assert.ok(!JP_KR_REGEX.test(enPhaseB));
 
-  // Verify Stage 2 downstream part_views prompt locks 100% to `<pd1.id>.png` + Hard-Surface multi-view rule
+  // Verify Stage 2 downstream 6-view part_views prompt locks 100% to `<pd1.id>.png` + Blender NumPad 7 / --top / --bottom
   const zhStage2 = buildNodeGraphViewsPrompt(reqStub, REPO_ROOT, 'http://127.0.0.1:8766', afterV1.project, [pv1.id], 'zh-CN');
   const enStage2 = buildNodeGraphViewsPrompt(reqStub, REPO_ROOT, 'http://127.0.0.1:8766', afterV1.project, [pv1.id], 'en');
   assert.ok(zhStage2.includes(`${pd1.id}.png`));
   assert.ok(zhStage2.includes('严格锁定上游已细化拆分件母版'));
+  assert.ok(zhStage2.includes('NumPad 7'));
+  assert.ok(zhStage2.includes('--top'));
+  assert.ok(zhStage2.includes('--bottom'));
+  assert.ok(zhStage2.includes(`${pv1.id}-top.png`));
+  assert.ok(zhStage2.includes(`${pv1.id}-bottom.png`));
+  assert.ok(!JP_KR_REGEX.test(zhStage2));
   assert.ok(enStage2.includes('LOCKED TO UPSTREAM REFINED PART MASTER'));
   assert.ok(enStage2.includes(`${pd1.id}.png`));
+  assert.ok(enStage2.includes('NumPad 7'));
+  assert.ok(enStage2.includes('--top'));
+  assert.ok(enStage2.includes('--bottom'));
+  assert.ok(!JP_KR_REGEX.test(enStage2));
 
-  // Register v2 via `register-views` (testing unified command compatibility)
-  const reg2Json = path.join(tmp, 'register-v2.json');
+  // Register v2 on pd1 AND all 6 orthographic views on pv1 via `register-views`
+  const reg2Json = path.join(tmp, 'register-v2-and-6views.json');
   await fs.writeFile(reg2Json, JSON.stringify({
     input: mgemPath,
-    nodes: [{nodeId: pd1.id, designImage: v2Png, revisionLabel: 'v2', revisionNote: 'Sharpened bolts'}],
+    nodes: [
+      {nodeId: pd1.id, designImage: v2Png, revisionLabel: 'v2', revisionNote: 'Sharpened bolts'},
+      {
+        nodeId: pv1.id,
+        views: Object.fromEntries(GRAPH_VIEWS_6.map((k, idx) => [k, idx % 2 === 0 ? v1Png : v2Png])),
+      },
+    ],
   }));
   await execFileAsync(process.execPath, [CLI_PATH, 'register-views', reg2Json, mgemPath]);
 
   const afterV2 = await unpackProject(await fs.readFile(mgemPath));
   assert.doesNotThrow(() => validateProject(afterV2.project));
   const pd1Final = getNode(afterV2.project.nodeGraph, pd1.id);
+  const pv1Final = getNode(afterV2.project.nodeGraph, pv1.id);
   assert.equal(pd1Final.data.revisions.length, 2);
   assert.equal(pd1Final.data.revisions[0].label, 'v1');
   assert.equal(pd1Final.data.revisions[1].label, 'v2');
@@ -255,4 +301,9 @@ test('CLI export-inputs + register-designs/register-views v1->v2 roundtrip & bil
   assert.equal(pd1Final.data.image.sha256, pd1Final.data.revisions[1].sha256);
   assert.ok(afterV2.files.has(pd1Final.data.revisions[0].path), 'v1 binary must stay packed in .mgem');
   assert.ok(afterV2.files.has(pd1Final.data.revisions[1].path), 'v2 binary must stay packed in .mgem');
+  for (const k of GRAPH_VIEWS_6) {
+    assert.ok(pv1Final.data.views[k]?.sha256, `6-view slot "${k}" must be registered`);
+    assert.ok(afterV2.files.has(pv1Final.data.views[k].path), `6-view binary "${k}" must stay packed in .mgem`);
+  }
+  assert.equal(nodeStatus(afterV2.project.nodeGraph, pv1.id).state, 'ready');
 });

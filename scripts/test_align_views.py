@@ -110,6 +110,71 @@ class AlignViewsTests(unittest.TestCase):
                 # Aspect ratio preserved (original 80x50 -> wider than tall)
                 self.assertGreater(x1 - x0, y1 - y0)
 
+    def test_six_view_orthographic_xz_scale_alignment(self):
+        script = Path(__file__).resolve().parent / 'align_views.py'
+        cases = [
+            # (label, X_width, Y_height, Z_depth)
+            ('wide_shield', 60, 120, 30),
+            ('deep_blade', 16, 120, 56),
+        ]
+        for label, wx, wy, wz in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                # Deliberately draw each raw view at different raw zoom levels to verify unified 3D scaling
+                def write_rect(name, rw, rh):
+                    p = root / name
+                    im = Image.new('RGB', (rw + 24, rh + 24), (255, 255, 255))
+                    im.paste((30, 140, 210), (12, 12, 12 + rw, 12 + rh))
+                    im.save(p)
+                    return p
+
+                raw_front = write_rect('front.png', wx, wy)
+                raw_back = write_rect('back.png', int(wx * 1.5), int(wy * 1.5))
+                raw_left = write_rect('left.png', int(wz * 0.75), int(wy * 0.75))
+                raw_right = write_rect('right.png', int(wz * 1.25), int(wy * 1.25))
+                # Raw top & bottom zoomed 2x larger than world scale
+                raw_top = write_rect('top.png', wx * 2, wz * 2)
+                raw_bottom = write_rect('bottom.png', int(wx * 1.5), int(wz * 1.5))
+
+                out_dir = root / 'out'
+                proc = subprocess.run(
+                    [
+                        sys.executable, str(script),
+                        '--front', str(raw_front),
+                        '--left', str(raw_left),
+                        '--right', str(raw_right),
+                        '--back', str(raw_back),
+                        '--top', str(raw_top),
+                        '--bottom', str(raw_bottom),
+                        '--out-dir', str(out_dir),
+                        '--size', '256',
+                        '--prefix', label,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                aligned = json.loads(proc.stdout)['aligned']
+                self.assertEqual(set(aligned.keys()), {'front', 'left', 'right', 'back', 'top', 'bottom'})
+
+                # 1. All 4 horizontal views must share identical topY and bottomY
+                ref_top = aligned['front']['topY']
+                ref_bot = aligned['front']['bottomY']
+                for k in ('left', 'right', 'back'):
+                    self.assertAlmostEqual(aligned[k]['topY'], ref_top, delta=1)
+                    self.assertAlmostEqual(aligned[k]['bottomY'], ref_bot, delta=1)
+
+                # 2. Top & bottom must match front's X-width and left/right's Z-depth (NOT stretched to Y!)
+                front_w = aligned['front']['rightX'] - aligned['front']['leftX']
+                side_z = aligned['left']['rightX'] - aligned['left']['leftX']
+                front_h = ref_bot - ref_top
+                for k in ('top', 'bottom'):
+                    tw = aligned[k]['rightX'] - aligned[k]['leftX']
+                    th = aligned[k]['bottomY'] - aligned[k]['topY']
+                    self.assertAlmostEqual(tw, front_w, delta=2)
+                    self.assertAlmostEqual(th, side_z, delta=2)
+                    self.assertLess(th, front_h - 40, f'{k} must not stretch to standing height Y')
+
 
 if __name__ == '__main__':
     unittest.main()

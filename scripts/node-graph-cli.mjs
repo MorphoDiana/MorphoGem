@@ -15,8 +15,10 @@ import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {unpackProject, packProject, checkFBX, inspectImage} from '../public/mgem-project.mjs';
 import {
+  GRAPH_VIEWS_6,
   GRAPH_VIEWS_4,
   GRAPH_VIEWS_3,
+  getViewKeysForNode,
   ensureNodeGraph,
   ensureGraphProportionSpec,
   getNode,
@@ -359,9 +361,13 @@ async function main() {
         node.data.completedStamp = nodeInputStamp(g, node.id);
         continue;
       }
-      const keys = node.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
+      if (node.type === 'part_views' && Number(item.viewCount) === 6) {
+        node.params.viewCount = 6;
+      }
+      const requiredKeys = getViewKeysForNode(node);
+      const allowedKeys = node.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_6;
       node.data.views ??= {};
-      for (const k of keys) {
+      for (const k of allowedKeys) {
         if (!item.views?.[k]) continue;
         const imgAbs = path.resolve(baseDir, item.views[k]);
         const imgBytes = new Uint8Array(await fs.readFile(imgAbs));
@@ -370,7 +376,7 @@ async function main() {
         const doc = await registerGraphDocument(p, files, path.basename(imgAbs), imgBytes, `${node.id}-${k}`);
         node.data.views[k] = {...doc, mime: info.mime, width: info.width, height: info.height};
       }
-      if (keys.every(k => node.data.views?.[k]?.sha256)) {
+      if (requiredKeys.every(k => node.data.views?.[k]?.sha256)) {
         node.data.completedStamp = nodeInputStamp(g, node.id);
       }
     }

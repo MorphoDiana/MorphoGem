@@ -9,8 +9,15 @@ import {
 
 export {PROPORTION_ARCHETYPES, createProportionSpecFromArchetype, normalizeProportionSpec, proportionSpecStamp};
 
+export const GRAPH_VIEWS_6 = Object.freeze(['front', 'left', 'right', 'back', 'top', 'bottom']);
 export const GRAPH_VIEWS_4 = Object.freeze(['front', 'left', 'right', 'back']);
 export const GRAPH_VIEWS_3 = Object.freeze(['front', 'side', 'back']);
+
+export function getViewKeysForNode(node) {
+  if (node?.type === 'balance_views') return GRAPH_VIEWS_3;
+  if (node?.type === 'part_views' && Number(node.params?.viewCount) === 6) return GRAPH_VIEWS_6;
+  return GRAPH_VIEWS_4;
+}
 
 export const HEAD_BODY_RATIO_PRESETS = PROPORTION_ARCHETYPES;
 
@@ -89,7 +96,7 @@ export const NODE_SPECS = Object.freeze({
       {id: 'mask', label: 'Mask 遮罩（可选）', kind: 'mask'},
       {id: 'style', label: '画风参考（可选）', kind: 'style'},
     ],
-    outputs: [{id: 'views', label: '四方向视图', kind: 'views'}],
+    outputs: [{id: 'views', label: '多方向视图', kind: 'views'}],
   },
   balance_views: {
     type: 'balance_views',
@@ -235,6 +242,7 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       partName: overrides.partName || '新部件',
       promptHint: overrides.promptHint || '',
       pose: overrides.pose || 't', // 't' | 'a' | 'natural'
+      viewCount: Number(overrides.viewCount) === 6 ? 6 : 4, // 4 | 6
       resolution: overrides.resolution === 2048 ? 2048 : 1024,
       headBodyRatio: overrides.headBodyRatio || 'keep',
       customHeadBodyRatio: Number.isFinite(overrides.customHeadBodyRatio) ? overrides.customHeadBodyRatio : 6.8,
@@ -244,7 +252,7 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
     };
     base.data = {
       maskImage: null,
-      views: {front: null, left: null, right: null, back: null},
+      views: {front: null, left: null, right: null, back: null, top: null, bottom: null},
       completedStamp: '',
     };
   } else if (type === 'balance_views') {
@@ -334,8 +342,9 @@ export function createTemplateGraph(preset = 'standard_split') {
         partName: '硬表面部件 A（武器/护甲）',
         surfaceType: 'hard_surface',
         splitHint: '从主立绘中独立拆出该硬表面部件，补全被手部或衣料遮挡的完整轮廓、倒角与分件接缝',
-        promptHint: '严格锁定上游细化部件设计图的全部结构与表面细节，生成正交无透视四视图',
+        promptHint: '严格锁定上游细化部件设计图的全部结构与表面细节，生成正/左/右/背/顶/底正交六视图',
         pose: 'natural',
+        viewCount: 6,
         quality: 'smart',
         polyFaces: 20000,
         tex: 4096,
@@ -347,6 +356,7 @@ export function createTemplateGraph(preset = 'standard_split') {
         splitHint: '剥离外层已拆出的武器/装备遮挡，补全内层完整服饰结构与对称细节',
         promptHint: '严格锁定上游细化部件设计图，保持正交无透视四视图与清晰结构边界',
         pose: 't',
+        viewCount: 4,
         quality: 'high',
         polyFaces: 2000000,
         tex: 4096,
@@ -366,6 +376,7 @@ export function createTemplateGraph(preset = 'standard_split') {
         partName: def.partName,
         promptHint: def.promptHint,
         pose: def.pose,
+        viewCount: def.viewCount === 6 ? 6 : 4,
         resolution: 1024,
       });
       const tm = createNode('tripo_mesh', 1150, y, {
@@ -680,11 +691,11 @@ export const BUILTIN_BRANCH_PRESETS = Object.freeze([
   {
     id: 'builtin_split_refine_hard_surface',
     builtin: true,
-    name: '先拆件细化 → 四视图 → 硬表面建模（两阶段工作流）',
-    description: '先单独拆出硬表面部件并迭代细化倒角/分缝/机械结构，满意后再生成正交四视图（兼容未来 BlenderMCP 建模）',
+    name: '先拆件细化 → 六视图 → 硬表面建模（两阶段工作流）',
+    description: '先单独拆出硬表面部件并迭代细化倒角/分缝/机械结构，满意后再生成含顶/底视图的正交六视图（兼容未来 BlenderMCP 建模）',
     nodes: [
       {relId: 'n0', type: 'part_design', dx: 0, dy: 0, params: {partName: '硬表面部件', surfaceType: 'hard_surface', splitHint: '从主设计图中单独拆出该硬表面部件，补全被遮挡区域，明确倒角、分件接缝与对称机械结构', refinePrompt: '', refineMode: 'enhance_detail', resolution: 1024}},
-      {relId: 'n1', type: 'part_views', dx: 380, dy: 0, params: {partName: '硬表面部件', promptHint: '严格锁定上游细化部件设计图的全部倒角、分缝与表面细节，生成正交无透视四视图', pose: 'natural', resolution: 1024}},
+      {relId: 'n1', type: 'part_views', dx: 380, dy: 0, params: {partName: '硬表面部件', promptHint: '严格锁定上游细化部件设计图的全部倒角、分缝与表面细节，生成正/左/右/背/顶/底正交六视图', pose: 'natural', viewCount: 6, resolution: 1024}},
       {relId: 'n2', type: 'tripo_mesh', dx: 760, dy: 0, params: {title: 'Tripo · 硬表面部件', quality: 'smart', aiModel: 'P2.0', smartTopology: 'quad', smartUv: true, autoRetexture: true, polyFaces: 20000, textureSize: 4096, pbr: true, removeLighting: false, candidateCount: 1}},
     ],
     edges: [
@@ -1068,6 +1079,9 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
     if (srcNode && srcNode.type !== 'source_image') {
       baseStamp.push(srcNode.data?.image?.sha256 || null);
     }
+    if (node.type === 'part_views' && Number(node.params?.viewCount) === 6) {
+      baseStamp.push('views6');
+    }
     return JSON.stringify(baseStamp);
   }
   if (node.type === 'tripo_mesh') {
@@ -1159,21 +1173,27 @@ export function nodeStatus(graph, nodeId) {
   }
 
   if (node.type === 'part_views' || node.type === 'balance_views') {
-    const keys = node.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_4;
-    const hasAll = keys.every(k => node.data?.views?.[k]?.sha256);
+    const keys = getViewKeysForNode(node);
+    const loadedCount = keys.filter(k => node.data?.views?.[k]?.sha256).length;
+    const hasAll = loadedCount === keys.length;
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
     const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
     if (!srcNode?.data?.image?.sha256) {
       return hasAll
-        ? {state: 'ready', label: '视图已就绪'}
+        ? {state: 'ready', label: keys.length === 6 ? '六视图已就绪' : '视图已就绪'}
         : {state: 'waiting', label: srcNode?.type === 'part_design' ? '等待上游拆分件完成' : '等待主立绘输入'};
     }
-    if (!hasAll) return {state: 'dirty', label: '待 AI 拆图'};
+    if (!hasAll) {
+      if (keys.length === 6 && loadedCount >= 4) {
+        return {state: 'dirty', label: `待补齐六视图 (${loadedCount}/6)`};
+      }
+      return {state: 'dirty', label: keys.length === 6 ? '待 AI 拆六视图' : '待 AI 拆图'};
+    }
     const curStamp = nodeInputStamp(graph, nodeId);
     if (node.data?.completedStamp && node.data.completedStamp !== curStamp) {
       return {state: 'dirty', label: '上游已改 · 待重拆'};
     }
-    return {state: 'ready', label: '视图已就绪'};
+    return {state: 'ready', label: keys.length === 6 ? '六视图已就绪' : '视图已就绪'};
   }
 
   if (node.type === 'tripo_mesh') {

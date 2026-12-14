@@ -150,35 +150,65 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
     if not crops:
         raise ValueError('No input views provided.')
 
-    anchor_key = 'front' if 'front' in crops else next(iter(crops.keys()))
-    _, anchor_h = raw_sizes[anchor_key]
+    anchor_key = 'front' if 'front' in crops else next((k for k in crops if k not in ('top', 'bottom')), next(iter(crops.keys())))
+    anchor_w, anchor_h = raw_sizes[anchor_key]
 
-    # Step 1: Match every view's vertical height to anchor_h so all views share identical orthographic scale
+    # Step 1: Unified 3D orthographic world-scale normalization:
+    # - Horizontal elevation views (front/back/left/right/side) share vertical world height Y (`anchor_h`).
+    # - Axial plan views (top/bottom) project onto the horizontal XZ plane (width = X matching `front`,
+    #   height = Z matching `left`/`right`), scaled uniformly on the dominant XZ axis to preserve aspect ratio.
     norm_dims = {}
-    for key, (cw, ch) in raw_sizes.items():
-        rel_scale = anchor_h / max(1, ch)
-        norm_dims[key] = (cw * rel_scale, float(anchor_h))
+    if anchor_key not in ('top', 'bottom'):
+        for key, (cw, ch) in raw_sizes.items():
+            if key in ('top', 'bottom'):
+                continue
+            rel_scale = anchor_h / max(1, ch)
+            norm_dims[key] = (cw * rel_scale, float(anchor_h))
+
+        side_keys = [k for k in ('left', 'right', 'side') if k in norm_dims]
+        world_x = float(anchor_w)
+        world_z = (sum(norm_dims[k][0] for k in side_keys) / len(side_keys)) if side_keys else None
+
+        for key in ('top', 'bottom'):
+            if key not in raw_sizes:
+                continue
+            cw, ch = raw_sizes[key]
+            if world_z is not None and world_z > world_x:
+                rel_scale = world_z / max(1, ch)
+            else:
+                rel_scale = world_x / max(1, cw)
+            norm_dims[key] = (cw * rel_scale, ch * rel_scale)
+    else:
+        for key, (cw, ch) in raw_sizes.items():
+            rel_scale = anchor_h / max(1, ch)
+            norm_dims[key] = (cw * rel_scale, float(anchor_h))
 
     # Step 2: Fit the widest/tallest normalized extent cleanly inside canvas `size * (1 - 2 * margin)`
     usable = size * (1.0 - 2.0 * margin)
-    max_extent = max([float(anchor_h)] + [nw for nw, _ in norm_dims.values()])
+    max_extent = max(max(nw, nh) for nw, nh in norm_dims.values())
     global_fit = usable / max(1.0, max_extent)
 
     # Keep each dimension within the canvas even when rounding a very small usable area.
-    target_h = max(1, min(size, int(round(anchor_h * global_fit))))
-    locked_top_y = (size - target_h) // 2
+    locked_elev_h = max(1, min(size, int(round(anchor_h * global_fit))))
+    locked_top_y = (size - locked_elev_h) // 2
 
     results = {}
     for key, cropped in crops.items():
-        cw, ch = cropped.size
-        target_w = max(1, min(size, int(round(cw * global_fit))))
+        nw, nh = norm_dims[key]
+        target_w = max(1, min(size, int(round(nw * global_fit))))
+        if key in ('top', 'bottom') and anchor_key not in ('top', 'bottom'):
+            target_h = max(1, min(size, int(round(nh * global_fit))))
+            paste_y = (size - target_h) // 2
+        else:
+            target_h = locked_elev_h
+            paste_y = locked_top_y
         resized = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
         canvas = Image.new('RGBA', (size, size), (0, 0, 0, 0))
         paste_x = (size - target_w) // 2
         # Pasting an RGBA image with itself as the mask multiplies alpha twice in Pillow.
         # Omit the mask so resized antialiased edge alpha is preserved exactly.
-        canvas.paste(resized, (paste_x, locked_top_y))
+        canvas.paste(resized, (paste_x, paste_y))
 
         out_file = out_dir / f'{prefix}-{key}.png'
         canvas.save(out_file, format='PNG')
@@ -188,6 +218,8 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
             'width': size,
             'height': size,
             'bbox': [fx0, fy0, fx1, fy1],
+            'leftX': fx0,
+            'rightX': fx1,
             'topY': fy0,
             'bottomY': fy1,
         }
@@ -203,6 +235,8 @@ def main():
     parser.add_argument('--right', default='', help='Character-right / side view PNG/JPG')
     parser.add_argument('--back', default='', help='Back view PNG/JPG (required unless --single is provided)')
     parser.add_argument('--side', default='', help='Optional 3-view side alias')
+    parser.add_argument('--top', default='', help='Optional top orthographic view PNG/JPG (6-view mode)')
+    parser.add_argument('--bottom', default='', help='Optional bottom orthographic view PNG/JPG (6-view mode)')
     parser.add_argument('--out-dir', required=True, help='Destination folder for aligned RGBA PNGs')
     parser.add_argument('--size', type=int, default=1024, help='Output square resolution (1024 or 2048)')
     parser.add_argument('--prefix', default='part', help='Output filename prefix (<prefix>-front.png or <prefix>-design.png)')
@@ -222,6 +256,10 @@ def main():
             view_map['right'] = args.right
         if args.side and 'side' not in view_map:
             view_map['side'] = args.side
+        if args.top:
+            view_map['top'] = args.top
+        if args.bottom:
+            view_map['bottom'] = args.bottom
 
     summary = align_orthographic_views(
         view_paths=view_map,

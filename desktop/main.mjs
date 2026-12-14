@@ -1430,14 +1430,17 @@ app.whenReady().then(async () => {
         return { propOk: sliderRows.length === 10 && editBtnTxt.includes('1.88') };
       })()`);
       await new Promise(r => setTimeout(r, 250));
-      const splitRefineDesignNodes = await workbenchView.webContents.executeJavaScript(`(() => {
+      const splitRefineCheck = await workbenchView.webContents.executeJavaScript(`(() => {
         const cnt = document.querySelectorAll('#ngNodesLayer .ng-node[data-type="part_design"]').length;
+        const firstPv = document.querySelector('#ngNodesLayer .ng-node[data-type="part_views"]');
+        const sixViewCells = firstPv ? firstPv.querySelectorAll('.ng-views-grid .ng-view-cell').length : 0;
         const tplSel = document.getElementById('ngTemplateSelect');
         tplSel.value = 'mask_custom_split';
         tplSel.dispatchEvent(new Event('change', { bubbles: true }));
-        return cnt;
+        return { cnt, sixViewCells };
       })()`);
-      wbCheck.splitRefineDesignNodes = splitRefineDesignNodes;
+      wbCheck.splitRefineDesignNodes = splitRefineCheck.cnt;
+      wbCheck.splitRefineSixViewCells = splitRefineCheck.sixViewCells;
       await new Promise(r => setTimeout(r, 550));
       // Test real end-to-end lock -> per-node buttons stay enabled -> single-node unlock clears lock!
       const curBytes = await (await fetch(`${workbenchSrv.url}/api/session/file`, { headers: { host: new URL(workbenchSrv.url).host } })).arrayBuffer();
@@ -1607,6 +1610,7 @@ app.whenReady().then(async () => {
         !wbCheck.smartUvRetexRendered ||
         !wbCheck.parametricRatioReady ||
         wbCheck.splitRefineDesignNodes !== 2 ||
+        wbCheck.splitRefineSixViewCells !== 6 ||
         !wbCheck.hasMaskNode ||
         !wbCheck.hasImportTripoBtn ||
         !wbCheck.hasVpRigBtn ||
