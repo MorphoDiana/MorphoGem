@@ -24,23 +24,60 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-import bpy
 import numpy as np
-from mathutils import Euler, Vector
-from mathutils.bvhtree import BVHTree
+
+try:
+    import bpy
+    from mathutils import Euler, Vector
+    from mathutils.bvhtree import BVHTree
+except ImportError:  # Allow pure-Python tests to inspect ORTHO_VIEW_DIRS & UV projection outside Blender
+    bpy = None  # type: ignore[assignment]
+    Euler = None  # type: ignore[assignment]
+    Vector = None  # type: ignore[assignment]
+    BVHTree = None  # type: ignore[assignment]
 
 
-# MorphoGem Orthographic 6-View Camera Directions (Blender Z-up, object front facing -Y)
+# MorphoGem Orthographic 6-View Camera Directions (Blender Z-up, object front facing -Y):
+#   left  = anatomical left  (+X looking -X -> object front -Y faces screen LEFT  <--)
+#   right = anatomical right (-X looking +X -> object front -Y faces screen RIGHT -->)
+#   side  = character-right profile alias matching `right` (front -Y faces screen RIGHT -->)
 ORTHO_VIEW_DIRS: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {
     # view_name: (unit_offset_dir_from_center, euler_xyz_deg)
     "front":  ((0.0, -1.0, 0.0), (90.0, 0.0, 0.0)),
     "back":   ((0.0,  1.0, 0.0), (90.0, 0.0, 180.0)),
-    "left":   ((-1.0, 0.0, 0.0), (90.0, 0.0, -90.0)),
-    "right":  (( 1.0, 0.0, 0.0), (90.0, 0.0, 90.0)),
-    "side":   (( 1.0, 0.0, 0.0), (90.0, 0.0, 90.0)),
+    "left":   (( 1.0, 0.0, 0.0), (90.0, 0.0, 90.0)),
+    "right":  ((-1.0, 0.0, 0.0), (90.0, 0.0, -90.0)),
+    "side":   ((-1.0, 0.0, 0.0), (90.0, 0.0, -90.0)),
     "top":    ((0.0, 0.0,  1.0), (0.0, 0.0, 0.0)),
     "bottom": ((0.0, 0.0, -1.0), (180.0, 0.0, 0.0)),
 }
+
+
+def project_norm_coords_to_view_uv(nx: float, ny: float, nz: float, vname: str) -> Tuple[float, float]:
+    """Map normalized world bbox coords `(nx, ny, nz)` in `[0, 1]^3` to 2D view `(fu, fv)` (`0=left/top .. 1=right/bottom`).
+
+    Matches MorphoGem's Blender Z-up (`front=-Y`, `back=+Y`, anatomical `left=+X`, anatomical `right=-X`, `up=+Z`)
+    orthographic 6-view camera conventions:
+      - `front`        : `-X -> +X` left-to-right, `+Z` up
+      - `back`         : `+X -> -X` left-to-right, `+Z` up
+      - `left`         : front `-Y` (`ny=0`) on screen LEFT (`fu=0`, `<--`), back `+Y` (`ny=1`) on screen RIGHT (`fu=1`)
+      - `right`/`side` : back `+Y` (`ny=1`) on screen LEFT (`fu=0`), front `-Y` (`ny=0`) on screen RIGHT (`fu=1`, `-->`)
+      - `top`          : `-X -> +X` left-to-right, back `+Y` (`ny=1`) on screen TOP (`fv=0`), front `-Y` (`ny=0`) on BOTTOM (`fv=1`)
+      - `bottom`       : `-X -> +X` left-to-right, front `-Y` (`ny=0`) on screen TOP (`fv=0`), back `+Y` (`ny=1`) on BOTTOM (`fv=1`)
+    """
+    if vname == "front":
+        return nx, 1.0 - nz
+    if vname == "back":
+        return 1.0 - nx, 1.0 - nz
+    if vname == "left":
+        return ny, 1.0 - nz
+    if vname in ("right", "side"):
+        return 1.0 - ny, 1.0 - nz
+    if vname == "top":
+        return nx, 1.0 - ny
+    if vname == "bottom":
+        return nx, ny
+    return nx, 1.0 - nz
 
 
 def _enable_fast_render_engine(scene: bpy.types.Scene, samples: int = 24, prefer_cycles: bool = False) -> str:
@@ -390,6 +427,7 @@ def ensure_compact_uv_lookdev(mesh_objs: Sequence[bpy.types.Object], island_marg
             continue
         uv_layer = obj.data.uv_layers.get("UV_LookDev") or obj.data.uv_layers.new(name="UV_LookDev")
         obj.data.uv_layers.active = uv_layer
+        uv_layer.active_render = True
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
         try:
@@ -418,7 +456,7 @@ def project_multiview_albedo_texture(
     """Stage 2 Coloring: Project upstream multi-view RGBA blueprints onto `UV_LookDev` via 3D Z-buffer
     visibility raycasting (`BVHTree`) + directional normal weighting to synthesize `T_Albedo_<part>.png`.
     """
-    from PIL import Image
+    from PIL import Image, ImageDraw
 
     loaded_views = {}
     for vname, vpath in ref_view_paths.items():
@@ -476,21 +514,7 @@ def project_multiview_albedo_texture(
         nx = (pt.x - vmin.x) / dx
         ny = (pt.y - vmin.y) / dy
         nz = (pt.z - vmin.z) / dz
-        if vname == "front":
-            return nx, 1.0 - nz
-        if vname == "back":
-            return 1.0 - nx, 1.0 - nz
-        if vname == "left":
-            return 1.0 - ny, 1.0 - nz
-        if vname in ("right", "side"):
-            return ny, 1.0 - nz
-        if vname == "top":
-            return nx, 1.0 - ny
-        if vname == "bottom":
-            return nx, ny
-        return nx, 1.0 - nz
-
-    import cv2
+        return project_norm_coords_to_view_uv(nx, ny, nz, vname)
 
     for obj in mesh_objs:
         if obj.type != "MESH":
@@ -538,32 +562,53 @@ def project_multiview_albedo_texture(
                 uv = uv_layer.data[li].uv
                 ux = int(round(max(0.0, min(1.0, uv.x)) * (tex_size - 1)))
                 uy = int(round((1.0 - max(0.0, min(1.0, uv.y))) * (tex_size - 1)))
-                uv_pts.append([ux, uy])
+                uv_pts.append((ux, uy))
             if len(uv_pts) >= 3:
-                poly_np = np.array([uv_pts], dtype=np.int32)
-                mask_p = np.zeros((tex_size, tex_size), dtype=np.uint8)
-                cv2.fillPoly(mask_p, poly_np, 1)
-                sel = mask_p > 0
-                tex_acc[sel] += avg_col
-                tex_wt[sel] += 1.0
+                xs_p = [pt[0] for pt in uv_pts]
+                ys_p = [pt[1] for pt in uv_pts]
+                bx0, bx1 = max(0, min(xs_p)), min(tex_size - 1, max(xs_p))
+                by0, by1 = max(0, min(ys_p)), min(tex_size - 1, max(ys_p))
+                bw, bh = bx1 - bx0 + 1, by1 - by0 + 1
+                if bw <= 0 or bh <= 0:
+                    continue
+                if bw == 1 and bh == 1:
+                    tex_acc[by0, bx0] += avg_col
+                    tex_wt[by0, bx0] += 1.0
+                else:
+                    local_pts = [(pt[0] - bx0, pt[1] - by0) for pt in uv_pts]
+                    poly_im = Image.new("L", (bw, bh), 0)
+                    ImageDraw.Draw(poly_im).polygon(local_pts, fill=1, outline=1)
+                    sel = np.asarray(poly_im, dtype=np.uint8) > 0
+                    tex_acc[by0:by1 + 1, bx0:bx1 + 1][sel] += avg_col
+                    tex_wt[by0:by1 + 1, bx0:bx1 + 1][sel] += 1.0
 
-    # Dilate painted islands slightly to prevent UV seam bleeding
+    # Dilate painted islands slightly to prevent UV seam bleeding (pure NumPy, zero cv2 dependency in Blender Python)
     valid = tex_wt > 0
     rgb_out = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     if np.any(valid):
         rgb_out[valid] = tex_acc[valid] / tex_wt[valid, None]
         mean_fg = rgb_out[valid].mean(axis=0)
         rgb_out[~valid] = mean_fg
-        # 4-pass seam padding
+        # 6-pass neighbor-averaged seam padding
         u8 = np.clip(rgb_out * 255.0, 0, 255).astype(np.uint8)
-        v_mask = valid.astype(np.uint8)
-        k3 = np.ones((3, 3), dtype=np.uint8)
+        v_mask = valid.copy()
         for _ in range(6):
-            dil = cv2.dilate(u8, k3)
-            nv = cv2.dilate(v_mask, k3)
-            fill = (nv > 0) & (v_mask == 0)
-            u8[fill] = dil[fill]
-            v_mask = nv
+            pad_rgb = np.pad(u8, ((1, 1), (1, 1), (0, 0)), mode="edge")
+            pad_v = np.pad(v_mask, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+            acc_sum = np.zeros((tex_size, tex_size, 3), dtype=np.int32)
+            acc_cnt = np.zeros((tex_size, tex_size), dtype=np.int32)
+            for dy_k in (-1, 0, 1):
+                for dx_k in (-1, 0, 1):
+                    if dy_k == 0 and dx_k == 0:
+                        continue
+                    nv_s = pad_v[1 + dy_k:1 + dy_k + tex_size, 1 + dx_k:1 + dx_k + tex_size]
+                    acc_sum += pad_rgb[1 + dy_k:1 + dy_k + tex_size, 1 + dx_k:1 + dx_k + tex_size] * nv_s[:, :, None]
+                    acc_cnt += nv_s
+            fill = (~v_mask) & (acc_cnt > 0)
+            if not np.any(fill):
+                break
+            u8[fill] = (acc_sum[fill] // acc_cnt[fill, None]).astype(np.uint8)
+            v_mask[fill] = True
     else:
         u8 = np.full((tex_size, tex_size, 3), 186, dtype=np.uint8)
 
@@ -593,6 +638,40 @@ def project_multiview_albedo_texture(
     return os.path.abspath(out_png_path)
 
 
+def _build_flat_albedo_override_material(src_mat: Optional[bpy.types.Material], idx: int) -> bpy.types.Material:
+    """Temporary unlit Emission(1.0) material preserving Base Color texture or RGB for `coloring` audit renders."""
+    tmp = bpy.data.materials.new(f"_MG_FlatAlbedoTmp_{idx}")
+    tmp.use_nodes = True
+    nt = tmp.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    emi = nt.nodes.new("ShaderNodeEmission")
+    emi.inputs["Strength"].default_value = 1.0
+    nt.links.new(emi.outputs["Emission"], out.inputs["Surface"])
+
+    tex_img = None
+    base_col = (0.72, 0.72, 0.75, 1.0)
+    if src_mat is not None and src_mat.use_nodes and src_mat.node_tree is not None:
+        for n in src_mat.node_tree.nodes:
+            if n.type == "TEX_IMAGE" and getattr(n, "image", None) is not None and tex_img is None:
+                tex_img = n.image
+            elif n.type == "BSDF_PRINCIPLED":
+                try:
+                    base_col = tuple(n.inputs["Base Color"].default_value)
+                except Exception:
+                    pass
+    elif src_mat is not None:
+        base_col = tuple(src_mat.diffuse_color)
+
+    if tex_img is not None:
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = tex_img
+        nt.links.new(tex.outputs["Color"], emi.inputs["Color"])
+    else:
+        emi.inputs["Color"].default_value = base_col
+    return tmp
+
+
 def render_orthographic_stage_views(
     mesh_objs: Sequence[bpy.types.Object],
     out_dir: str,
@@ -609,16 +688,44 @@ def render_orthographic_stage_views(
     vmin, vmax, center, max_dim = compute_meshes_world_bounds(mesh_objs)
     setup_blender52_studio_lighting_and_compositor(scene, center, max_dim, stage=stage)
 
-    # Save & apply stage-specific temporary material overrides (never destructively mutate user materials on clay)
-    saved_mats = []
+    # Save & apply stage-specific temporary material overrides in-place per slot (preserves polygon material_index!)
+    saved_slot_mats = []
+    temp_created_mats = []
     if stage == "clay":
         clay_mat = build_clay_override_material()
         for obj in mesh_objs:
             if obj.type != "MESH":
                 continue
-            saved_mats.append((obj, [s.material for s in obj.material_slots]))
-            obj.data.materials.clear()
-            obj.data.materials.append(clay_mat)
+            had_slots = len(obj.material_slots) > 0
+            orig_mats = [s.material for s in obj.material_slots]
+            saved_slot_mats.append((obj, had_slots, orig_mats))
+            if had_slots:
+                for slot in obj.material_slots:
+                    slot.material = clay_mat
+            else:
+                obj.data.materials.append(clay_mat)
+    elif stage == "coloring":
+        flat_cache: Dict[Optional[bpy.types.Material], bpy.types.Material] = {}
+        for obj in mesh_objs:
+            if obj.type != "MESH":
+                continue
+            had_slots = len(obj.material_slots) > 0
+            orig_mats = [s.material for s in obj.material_slots]
+            saved_slot_mats.append((obj, had_slots, orig_mats))
+            if had_slots:
+                for slot in obj.material_slots:
+                    sm = slot.material
+                    if sm not in flat_cache:
+                        fm = _build_flat_albedo_override_material(sm, len(temp_created_mats))
+                        flat_cache[sm] = fm
+                        temp_created_mats.append(fm)
+                    slot.material = flat_cache[sm]
+            else:
+                if None not in flat_cache:
+                    fm = _build_flat_albedo_override_material(None, len(temp_created_mats))
+                    flat_cache[None] = fm
+                    temp_created_mats.append(fm)
+                obj.data.materials.append(flat_cache[None])
 
     cam_data = bpy.data.cameras.new("_MG_AuditOrthoCam")
     cam_data.type = "ORTHO"
@@ -654,11 +761,18 @@ def render_orthographic_stage_views(
         scene.camera = prev_cam
         bpy.data.objects.remove(cam_obj, do_unlink=True)
         bpy.data.cameras.remove(cam_data, do_unlink=True)
-        if saved_mats:
-            for obj, mats in saved_mats:
+        for obj, had_slots, orig_mats in saved_slot_mats:
+            if had_slots:
+                for s_idx, orig_m in enumerate(orig_mats):
+                    if s_idx < len(obj.material_slots):
+                        obj.material_slots[s_idx].material = orig_m
+            else:
                 obj.data.materials.clear()
-                for m in mats:
-                    obj.data.materials.append(m)
+        for tm in temp_created_mats:
+            try:
+                bpy.data.materials.remove(tm, do_unlink=True)
+            except Exception:
+                pass
     return rendered
 
 

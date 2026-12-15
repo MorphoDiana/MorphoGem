@@ -102,12 +102,21 @@ class OrthoZBufferRasterizer:
         if view == "front":
             u, v = self.cam.world_to_px_front(verts[:, 0], verts[:, 2])
             depth = -verts[:, 1]
-        elif view == "side":
-            u, v = self.cam.world_to_px_side(verts[:, 1], verts[:, 2])
+        elif view == "back":
+            u, v = self.cam.world_to_px_back(verts[:, 0], verts[:, 2])
+            depth = verts[:, 1]
+        elif view == "left":
+            u, v = self.cam.world_to_px_left(verts[:, 1], verts[:, 2])
             depth = verts[:, 0]
+        elif view in ("right", "side"):
+            u, v = self.cam.world_to_px_right(verts[:, 1], verts[:, 2])
+            depth = -verts[:, 0]
         elif view == "top":
             u, v = self.cam.world_to_px_top(verts[:, 0], verts[:, 1])
             depth = verts[:, 2]
+        elif view == "bottom":
+            u, v = self.cam.world_to_px_bottom(verts[:, 0], verts[:, 1])
+            depth = -verts[:, 2]
         else:
             raise ValueError(f"Unsupported view: {view}")
         return u * inv_ds, v * inv_ds, depth

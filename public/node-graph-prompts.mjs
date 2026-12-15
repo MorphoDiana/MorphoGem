@@ -348,6 +348,7 @@ function buildBlenderMcpPrompt(request, normRoot, origin, g, targets, isEn) {
     lines.push('### Core Rule: Strict Stage Order, Per-Part Coloring & Target Score Threshold Loop');
     lines.push('- **Mandatory Sequence**: **Stage 1 `clay` (Per-Part White-Mesh Geometry)** -> **Stage 2 `clay_assembly` (Non-Merging Multi-Part Clay Fit Alignment)** -> **Stage 3 `coloring` (Strictly PER-PART UV_LookDev + 3D Z-Buffer Delighted Albedo Projection)** -> **Stage 4 `material` (Per-Part Stylized PBR + Dual-Scale Colored AO `0.09m × 0.48m` + Blender 5.2 Compositor)**.');
     lines.push('- **Per-Part Coloring Rule**: Even after Clay Assembly (`clay_assembly`) calibrates multi-part placements, Stage 3 `coloring` and Stage 4 `material` ALWAYS run on each individual part separately so UV unwrap and projection stay 100% occlusion-free!');
+    lines.push('- **Blender Z-up Axial Alignment**: Keep every part facing **`-Y` (front)** with **`+Z` up**, anatomical **`left = +X`** (`left` ortho view faces screen left `<--`), and anatomical **`right = -X`** (`right` ortho view faces screen right `-->`), matching Stage-2 6-view blueprints and `lookdev_pipeline.py`.');
     lines.push('- **Threshold Gate**: After building or refining a stage, ALWAYS run `score-blender-node` (or MCP `part_render_and_score_stage`). While `score < targetScore` (up to `maxIterations`), inspect the 4-column diagnostic audit board & Red/Orange defect boxes, patch BMesh/UV/PBR parameters directly at the flagged coordinates, and re-score until `score >= targetScore`!');
     lines.push('');
     lines.push('### Step 1: Begin Session & Export Multi-View Blueprints');
@@ -364,6 +365,7 @@ function buildBlenderMcpPrompt(request, normRoot, origin, g, targets, isEn) {
     lines.push('### 核心铁律：先白模 → 白模预拼接对位 → 分件独立上色 → 分件材质，严格达标再晋级');
     lines.push('- **严格四阶顺序**：**阶段 1 `clay`（单件白模纯几何结构锁定，V2 红框轮廓 + 橙框曲面双检）** → **阶段 2 `clay_assembly`（多部件白模预拼接与防穿模对位，保持独立分件不合并）** → **阶段 3 `coloring`（严格分件独立上色：`UV_LookDev` + 3D Z-Buffer 多视图去光影反照率投射）** → **阶段 4 `material`（分件风格化 PBR + `0.09m × 0.48m` 双尺度有色 AO 5D 评测）**。');
     lines.push('- **分件上色铁律**：白模拼接阶段仅校准各部件空间位置/比例与接口，**严禁合并网格**；进入 `coloring` 与 `material` 阶段后，仍必须对每个独立部件单独上色与打分（已校准的拼接坐标 `placements` 会自动保留至最终合体导出）。');
+    lines.push('- **Blender Z-up 朝向对齐**：全部部件严格保持**正面朝 `-Y`、背面朝 `+Y`、顶部朝 `+Z`**，部件自身左侧为 `+X`（`left` 视图正面朝左 `<--`）、自身右侧为 `-X`（`right` 视图正面朝右 `-->`），与阶段二正交六视图及 `lookdev_pipeline.py` 相机严格同向。');
     lines.push('- **阈值闭环门控**：每轮产出 `.fbx` 后必须调用 `score-blender-node`（或 MCP `part_render_and_score_stage`）获取客观分数与 4 列诊断看板图。只要 `score < 目标阈值` 且未超 `maxIterations`，必须根据红框/橙框缺陷坐标定点修改 BMesh 几何或材质参数并重跑打分，**直到 `score >= 目标阈值` 才可晋级下一阶段或完成会话！**');
     lines.push('');
     lines.push('### 第 1 步：开始会话并导出多视图参考图与上一轮缺陷报告');

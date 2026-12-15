@@ -66,26 +66,60 @@ class OrthoCameraSpec:
         v = self.gy - z * self.px_per_m
         return u, v
 
-    def world_to_px_side(self, y: np.ndarray, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Side camera at (+D, 0, z_center) looking -X: screen +u = +Y (bow -Y on left), screen -v = +Z."""
+    def world_to_px_back(self, x: np.ndarray, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Back camera at (0, +D, z_center) looking -Y: screen +u = -X, screen -v = +Z."""
+        u = self.cx - x * self.px_per_m
+        v = self.gy - z * self.px_per_m
+        return u, v
+
+    def world_to_px_left(self, y: np.ndarray, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Anatomical left camera at (+D, 0, z_center) looking -X: screen +u = +Y (front -Y on left <--), screen -v = +Z."""
         u = self.cx + y * self.px_per_m
         v = self.gy - z * self.px_per_m
         return u, v
 
+    def world_to_px_right(self, y: np.ndarray, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Anatomical right camera at (-D, 0, z_center) looking +X: screen +u = -Y (front -Y on right -->), screen -v = +Z."""
+        u = self.cx - y * self.px_per_m
+        v = self.gy - z * self.px_per_m
+        return u, v
+
+    def world_to_px_side(self, y: np.ndarray, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Character-right profile alias matching `right`: camera at (-D, 0) looking +X, front -Y faces screen right (-->)."""
+        return self.world_to_px_right(y, z)
+
     def world_to_px_top(self, x: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Top camera at (0, 0, +D) rotZ=90deg: screen +u = +Y (bow -Y on left), screen +v = +X."""
-        u = self.cx + y * self.px_per_m
-        v = self.cy + x * self.px_per_m
+        """Top camera at (0, 0, +D) Euler(0,0,0): screen +u = +X (matches front), screen -v = +Y (front -Y faces down)."""
+        u = self.cx + x * self.px_per_m
+        v = self.cy - y * self.px_per_m
+        return u, v
+
+    def world_to_px_bottom(self, x: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Bottom camera at (0, 0, -D) Euler(180,0,0): screen +u = +X (matches front), screen -v = -Y (front -Y faces up)."""
+        u = self.cx + x * self.px_per_m
+        v = self.cy + y * self.px_per_m
         return u, v
 
     def px_to_world_front(self, u: float, v: float) -> Tuple[float, float]:
         return (u - self.cx) / self.px_per_m, (self.gy - v) / self.px_per_m
 
-    def px_to_world_side(self, u: float, v: float) -> Tuple[float, float]:
+    def px_to_world_back(self, u: float, v: float) -> Tuple[float, float]:
+        return (self.cx - u) / self.px_per_m, (self.gy - v) / self.px_per_m
+
+    def px_to_world_left(self, u: float, v: float) -> Tuple[float, float]:
         return (u - self.cx) / self.px_per_m, (self.gy - v) / self.px_per_m
 
+    def px_to_world_right(self, u: float, v: float) -> Tuple[float, float]:
+        return (self.cx - u) / self.px_per_m, (self.gy - v) / self.px_per_m
+
+    def px_to_world_side(self, u: float, v: float) -> Tuple[float, float]:
+        return self.px_to_world_right(u, v)
+
     def px_to_world_top(self, u: float, v: float) -> Tuple[float, float]:
-        return (v - self.cy) / self.px_per_m, (u - self.cx) / self.px_per_m
+        return (u - self.cx) / self.px_per_m, (self.cy - v) / self.px_per_m
+
+    def px_to_world_bottom(self, u: float, v: float) -> Tuple[float, float]:
+        return (u - self.cx) / self.px_per_m, (v - self.cy) / self.px_per_m
 
     def world_bbox_to_px_roi(
         self,
@@ -98,12 +132,21 @@ class OrthoCameraSpec:
         if view == "front":
             u0, v1 = self.world_to_px_front(np.array(x_range[0]), np.array(z_range[0]))
             u1, v0 = self.world_to_px_front(np.array(x_range[1]), np.array(z_range[1]))
-        elif view == "side":
-            u0, v1 = self.world_to_px_side(np.array(y_range[0]), np.array(z_range[0]))
-            u1, v0 = self.world_to_px_side(np.array(y_range[1]), np.array(z_range[1]))
+        elif view == "back":
+            u0, v1 = self.world_to_px_back(np.array(x_range[0]), np.array(z_range[0]))
+            u1, v0 = self.world_to_px_back(np.array(x_range[1]), np.array(z_range[1]))
+        elif view == "left":
+            u0, v1 = self.world_to_px_left(np.array(y_range[0]), np.array(z_range[0]))
+            u1, v0 = self.world_to_px_left(np.array(y_range[1]), np.array(z_range[1]))
+        elif view in ("right", "side"):
+            u0, v1 = self.world_to_px_right(np.array(y_range[0]), np.array(z_range[0]))
+            u1, v0 = self.world_to_px_right(np.array(y_range[1]), np.array(z_range[1]))
         elif view == "top":
             u0, v0 = self.world_to_px_top(np.array(x_range[0]), np.array(y_range[0]))
             u1, v1 = self.world_to_px_top(np.array(x_range[1]), np.array(y_range[1]))
+        elif view == "bottom":
+            u0, v0 = self.world_to_px_bottom(np.array(x_range[0]), np.array(y_range[0]))
+            u1, v1 = self.world_to_px_bottom(np.array(x_range[1]), np.array(y_range[1]))
         else:
             return (0, 0, self.canvas_w, self.canvas_h)
 
@@ -462,28 +505,58 @@ def extract_part_ref_bounds_from_roi(
             w1, z0 = cam.px_to_world_front(gx1, gy1)
             cw, cz = cam.px_to_world_front(gcx, gcy)
             out[view] = {
-                "x_range": [round(w0, 4), round(w1, 4)],
-                "z_range": [round(z0, 4), round(z1, 4)],
+                "x_range": [round(min(w0, w1), 4), round(max(w0, w1), 4)],
+                "z_range": [round(min(z0, z1), 4), round(max(z0, z1), 4)],
                 "center_xz": [round(cw, 4), round(cz, 4)],
                 "area_px": int(len(xs)),
             }
-        elif view == "side":
-            y_min, z1 = cam.px_to_world_side(gx0, gy0)
-            y_max, z0 = cam.px_to_world_side(gx1, gy1)
-            cy_m, cz = cam.px_to_world_side(gcx, gcy)
+        elif view == "back":
+            w0, z1 = cam.px_to_world_back(gx0, gy0)
+            w1, z0 = cam.px_to_world_back(gx1, gy1)
+            cw, cz = cam.px_to_world_back(gcx, gcy)
             out[view] = {
-                "y_range": [round(y_min, 4), round(y_max, 4)],
-                "z_range": [round(z0, 4), round(z1, 4)],
+                "x_range": [round(min(w0, w1), 4), round(max(w0, w1), 4)],
+                "z_range": [round(min(z0, z1), 4), round(max(z0, z1), 4)],
+                "center_xz": [round(cw, 4), round(cz, 4)],
+                "area_px": int(len(xs)),
+            }
+        elif view == "left":
+            y0_w, z1 = cam.px_to_world_left(gx0, gy0)
+            y1_w, z0 = cam.px_to_world_left(gx1, gy1)
+            cy_m, cz = cam.px_to_world_left(gcx, gcy)
+            out[view] = {
+                "y_range": [round(min(y0_w, y1_w), 4), round(max(y0_w, y1_w), 4)],
+                "z_range": [round(min(z0, z1), 4), round(max(z0, z1), 4)],
+                "center_yz": [round(cy_m, 4), round(cz, 4)],
+                "area_px": int(len(xs)),
+            }
+        elif view in ("right", "side"):
+            y0_w, z1 = cam.px_to_world_right(gx0, gy0)
+            y1_w, z0 = cam.px_to_world_right(gx1, gy1)
+            cy_m, cz = cam.px_to_world_right(gcx, gcy)
+            out[view] = {
+                "y_range": [round(min(y0_w, y1_w), 4), round(max(y0_w, y1_w), 4)],
+                "z_range": [round(min(z0, z1), 4), round(max(z0, z1), 4)],
                 "center_yz": [round(cy_m, 4), round(cz, 4)],
                 "area_px": int(len(xs)),
             }
         elif view == "top":
-            x_min, y_min = cam.px_to_world_top(gx0, gy0)
-            x_max, y_max = cam.px_to_world_top(gx1, gy1)
+            x0_w, y0_w = cam.px_to_world_top(gx0, gy0)
+            x1_w, y1_w = cam.px_to_world_top(gx1, gy1)
             cx_m, cy_m = cam.px_to_world_top(gcx, gcy)
             out[view] = {
-                "x_range": [round(x_min, 4), round(x_max, 4)],
-                "y_range": [round(y_min, 4), round(y_max, 4)],
+                "x_range": [round(min(x0_w, x1_w), 4), round(max(x0_w, x1_w), 4)],
+                "y_range": [round(min(y0_w, y1_w), 4), round(max(y0_w, y1_w), 4)],
+                "center_xy": [round(cx_m, 4), round(cy_m, 4)],
+                "area_px": int(len(xs)),
+            }
+        elif view == "bottom":
+            x0_w, y0_w = cam.px_to_world_bottom(gx0, gy0)
+            x1_w, y1_w = cam.px_to_world_bottom(gx1, gy1)
+            cx_m, cy_m = cam.px_to_world_bottom(gcx, gcy)
+            out[view] = {
+                "x_range": [round(min(x0_w, x1_w), 4), round(max(x0_w, x1_w), 4)],
+                "y_range": [round(min(y0_w, y1_w), 4), round(max(y0_w, y1_w), 4)],
                 "center_xy": [round(cx_m, 4), round(cy_m, 4)],
                 "area_px": int(len(xs)),
             }

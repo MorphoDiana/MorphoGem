@@ -11,6 +11,7 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
 1. **绝对禁止跳过白模直接上色**：必须在第一阶段 `clay`（中性粘土白模，零色彩干扰）下把外轮廓、卡尺宽度、倒角棱线和曲面法线做到 `score >= targetScore`，系统自动解锁后才允许进入 `coloring`（上色阶段）与 `material`（材质阶段）。
 2. **禁止低分强行过关**：每一轮建模或材质修改后，必须调用 `score-blender-node`（或 MCP 工具 `part_render_and_score_stage`）获取真实分数与 4 列诊断看板图。只要 `score < targetScore` 且未达最大迭代轮数 `maxIterations`，必须读取红框/橙框缺陷报告定点修补后重跑打分，**直到 `score >= targetScore` 为止**！
 3. **支持实时观察与无头兜底**：若用户已通过 MorphoGem 顶栏开启了 Blender 实时桥接窗口（`127.0.0.1:9879`），`atomic_blender_mcp` 会自动实时推流至用户眼前的 Blender 视口；若未开启，则自动无头调用本机 `blender.exe --background`。
+4. **Blender Z-up 六视图朝向铁律（防止左右侧打分与上色反向）**：所有建模部件必须保持**正面朝 `-Y`、背面朝 `+Y`、顶部朝 `+Z`**；角色/部件**自身左侧为世界 `+X`**（`left` 相机位于 `+X` 看向 `-X`，`Euler(90°,0°,+90°)`，正面 `-Y` 朝画面**左方 `<--`**），**自身右侧为世界 `-X`**（`right`/`side` 相机位于 `-X` 看向 `+X`，`Euler(90°,0°,-90°)`，正面 `-Y` 朝画面**右方 `-->`**），与阶段二正交六视图及 `lookdev_pipeline.py` 100% 一致。
 
 ---
 

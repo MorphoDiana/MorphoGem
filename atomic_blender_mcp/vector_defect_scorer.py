@@ -254,15 +254,24 @@ def score_view_vector_5d(
         }
 
         world_coord = None
-        if cam is not None and view_name in ("front", "side", "top"):
+        if cam is not None and view_name in ("front", "back", "left", "right", "side", "top", "bottom"):
             if view_name == "front":
                 wx, wz = cam.px_to_world_front(cx_p, cy_p)
                 world_coord = {"x": round(wx, 3), "z": round(wz, 3)}
-            elif view_name == "side":
-                wy, wz = cam.px_to_world_side(cx_p, cy_p)
+            elif view_name == "back":
+                wx, wz = cam.px_to_world_back(cx_p, cy_p)
+                world_coord = {"x": round(wx, 3), "z": round(wz, 3)}
+            elif view_name == "left":
+                wy, wz = cam.px_to_world_left(cx_p, cy_p)
+                world_coord = {"y": round(wy, 3), "z": round(wz, 3)}
+            elif view_name in ("right", "side"):
+                wy, wz = cam.px_to_world_right(cx_p, cy_p)
                 world_coord = {"y": round(wy, 3), "z": round(wz, 3)}
             elif view_name == "top":
                 wx, wy = cam.px_to_world_top(cx_p, cy_p)
+                world_coord = {"x": round(wx, 3), "y": round(wy, 3)}
+            elif view_name == "bottom":
+                wx, wy = cam.px_to_world_bottom(cx_p, cy_p)
                 world_coord = {"x": round(wx, 3), "y": round(wy, 3)}
 
         defects.append({
