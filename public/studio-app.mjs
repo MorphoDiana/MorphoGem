@@ -393,6 +393,9 @@ async function mergeCompletedAiViewsFromServer(targetNodeIds = []) {
   updateLockStateFromRequest(null);
   canvasCtrl.clearBlobUrls();
   canvasCtrl.render();
+  if (addedNodeCount > 0 || mergedDesignCount > 0 || mergedViewCount > 0 || mergedBlenderCount > 0) {
+    requestAnimationFrame(() => canvasCtrl.resolveOverlaps?.({fit: addedNodeCount > 0}));
+  }
   if (mergedBlenderCount > 0) {
     void viewportCtrl.sync();
   }
@@ -947,6 +950,10 @@ function applyLocaleToDOM() {
   setTxt('#ngRedoBtn .bl-menu-label', '↪ 重做', '↪ Redo');
   setTxt('#ngModsBtn .bl-menu-label', '🧩 社区 Mod 扩展…', '🧩 Community Mods...');
   setTxt('#ngFitCanvas', '适应视图', 'Fit View');
+  setTxt('#ngAutoLayoutBtn', '📐 整理', '📐 Layout');
+  setTxt('#ngGalleryBtn', '🖼️ 效果总览', '🖼️ Gallery');
+  setTxt('#ngMenuAutoLayout .bl-menu-label', '📐 自动整理节点排版', '📐 Auto-Layout Nodes');
+  setTxt('#ngMenuToggleCompact .bl-menu-label', '👁️ 切换紧凑看图模式', '👁️ Toggle Compact Preview');
   setTxt('#ngInspectAllViewsBtn .bl-menu-label', '🔍 全图多视图总览', '🔍 All-Views Matrix');
   setTxt('#ngExportViewsBtn .bl-menu-label', '📤 导出部件多视图 (.zip)…', '📤 Export Part Views (.zip)...');
   setTxt('#ngBlenderMcpBtn', '🔌 BlenderMCP', '🔌 BlenderMCP');

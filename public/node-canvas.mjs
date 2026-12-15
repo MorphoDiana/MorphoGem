@@ -15,6 +15,9 @@ import {
   BUILTIN_BRANCH_PRESETS,
   ensureNodeGraph,
   createNode,
+  estimateNodeSize,
+  autoLayoutNodeGraph,
+  resolveNodeOverlaps,
   isDirectMeshProducerType,
   isMeshNodeType,
   resolveUpstreamViewsNode,
@@ -57,6 +60,7 @@ import {
   hexToRgb,
 } from './mask-color-analyzer.mjs';
 import {tr, onLocaleChange, isEn} from './i18n.mjs';
+import {createPartModelPreviewController} from './part-model-preview.mjs';
 
 const KIND_COLORS = {
   image: '#38bdf8',
@@ -158,8 +162,11 @@ export function initNodeCanvas(hooks) {
         <span class="ng-sep"></span>
         <button type="button" id="ngQuickAddBtn" class="ng-btn amber" title="搜索并添加节点或自定义分支 (快捷键 Shift+A / Space)">+ 添加 <span class="ng-kbd">Shift+A</span></button>
         <button type="button" id="ngFitCanvas" class="ng-btn" title="聚焦选中节点或适应全图 (F / Home)">适应视图</button>
+        <button type="button" id="ngAutoLayoutBtn" class="ng-btn" title="自动按拓扑整理全部节点排版，彻底消除节点重叠 (快捷键 L)">📐 整理</button>
+        <button type="button" id="ngCompactModeBtn" class="ng-btn" title="折叠繁琐参数，仅保留生成效果图与核心按钮，一屏对比多部件 (快捷键 H)">👁️ 紧凑看图</button>
       </div>
       <div class="ng-toolbar-group">
+        <button type="button" id="ngGalleryBtn" class="ng-btn cyan" title="同屏展开全角色所有拆分件与正交多视图效果图总览画廊">🖼️ 效果总览</button>
         <button type="button" id="ngBlenderMcpBtn" class="ng-btn emerald" title="查看 BlenderMCP 实时建模桥接状态、一键启动可视化 Blender 窗口或复制 MCP 配置">🔌 BlenderMCP</button>
         <button type="button" id="ngRequestViews" class="ng-btn primary">✨ 复制 AI 拆图指令</button>
       </div>
@@ -202,6 +209,7 @@ export function initNodeCanvas(hooks) {
       <div class="ng-ctx-header" id="ngCtxHeader">画布操作</div>
       <button type="button" class="ng-ctx-btn" data-ctx="add-node" id="ngCtxAddNodeBtn"><span>➕ 添加节点 / 分支…</span><span class="ng-kbd">Shift+A</span></button>
       <div class="ng-ctx-sep" id="ngCtxAiSep"></div>
+      <button type="button" class="ng-ctx-btn" data-ctx="preview-part-model" id="ngCtxPreviewModelBtn" hidden><span>🗿 展开预览：视图 + 3D 白模</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="ai-request" id="ngCtxAiReqBtn" hidden><span>✨ 复制选中节点 AI 指令</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="confirm-designs" id="ngCtxConfirmDesignsBtn" hidden><span>✓ 批量确认选中拆件定稿</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="unlock" id="ngCtxUnlockBtn" hidden><span>🔓 解锁选中节点</span></button>
@@ -212,6 +220,8 @@ export function initNodeCanvas(hooks) {
       <div class="ng-ctx-sep" id="ngCtxEditSep"></div>
       <button type="button" class="ng-ctx-btn" data-ctx="clone" id="ngCtxCloneBtn"><span>📋 克隆选中节点</span><span class="ng-kbd">Shift+D</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="grab" id="ngCtxGrabBtn"><span>✥ 抓取自由移动</span><span class="ng-kbd">G</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="toggle-collapse" id="ngCtxCollapseBtn"><span>👁️ 折叠 / 展开节点参数</span><span class="ng-kbd">H</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="auto-layout" id="ngCtxAutoLayoutBtn"><span>📐 自动整理全部节点排版</span><span class="ng-kbd">L</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="focus" id="ngCtxFocusBtn"><span>🎯 聚焦选中 / 适应视图</span><span class="ng-kbd">F</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="select-all" id="ngCtxSelectAllBtn"><span>⬚ 全选所有节点</span><span class="ng-kbd">A</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="unlink" id="ngCtxUnlinkBtn"><span>✂ 断开选中节点连线</span></button>
@@ -248,8 +258,16 @@ export function initNodeCanvas(hooks) {
       <span class="bl-kbd">Ctrl+Y</span>
     </button>
     <div class="bl-menu-sep"></div>
-    <button type="button" id="ngInspectAllViewsBtn" class="bl-menu-item" role="menuitem" title="将画布中所有部件的视图按行排开，一屏总览对比">
+    <button type="button" id="ngInspectAllViewsBtn" class="bl-menu-item" role="menuitem" title="将画布中所有部件的拆分图与正交多视图按行排开，一屏总览对比">
       <span class="bl-menu-label">🔍 全图多视图总览</span>
+    </button>
+    <button type="button" id="ngMenuAutoLayout" class="bl-menu-item" role="menuitem" title="按拓扑列自动整理所有节点间距，避免节点互相遮挡 (L)">
+      <span class="bl-menu-label">📐 自动整理节点排版</span>
+      <span class="bl-kbd">L</span>
+    </button>
+    <button type="button" id="ngMenuToggleCompact" class="bl-menu-item" role="menuitem" title="折叠繁琐参数，仅显示生成效果图与核心按钮 (H)">
+      <span class="bl-menu-label">👁️ 切换紧凑看图模式</span>
+      <span class="bl-kbd">H</span>
     </button>
     <div class="bl-menu-sep"></div>
     <button type="button" id="ngSaveTemplate" class="bl-menu-item" role="menuitem" title="将当前画布或框选节点的拓扑与参数保存为模板">
@@ -800,8 +818,97 @@ export function initNodeCanvas(hooks) {
   let pendingUploadTarget = null; // { nodeId, viewKey? }
   let activeMode = 'canvas'; // 'canvas' | 'viewport'
   let canvasLeftTool = 'box'; // 'box' (Blender default left-drag marquee) | 'pan'
+  let frontNodeId = '';
   let lastMouseClient = {x: 560, y: 340};
   let ctxOpenClient = {x: 560, y: 340};
+
+  function bringNodeToFront(nodeId) {
+    if (!nodeId) return;
+    frontNodeId = nodeId;
+    for (const el of nodesLayer.querySelectorAll('.ng-node')) {
+      el.classList.toggle('is-front', el.dataset.nodeId === frontNodeId);
+    }
+  }
+
+  function measureDomNodeSizes() {
+    const map = new Map();
+    for (const el of nodesLayer.querySelectorAll('.ng-node')) {
+      const nid = el.dataset.nodeId;
+      if (!nid) continue;
+      if (el.offsetWidth > 80 && el.offsetHeight > 60) {
+        map.set(nid, {width: el.offsetWidth, height: el.offsetHeight});
+      }
+    }
+    return map;
+  }
+
+  function autoLayoutCanvas({fit = true, pushUndoSnap = true, silent = false} = {}) {
+    const g = currentGraph();
+    if (!g.nodes.length) return;
+    if (pushUndoSnap) pushUndo();
+    const measured = measureDomNodeSizes();
+    const compact = Boolean(g.compactPreviewMode);
+    autoLayoutNodeGraph(g, {
+      measuredSizes: measured,
+      compact,
+      colGap: compact ? 64 : 76,
+      rowGap: compact ? 30 : 44,
+    });
+    hooks.changed();
+    render();
+    if (fit) {
+      requestAnimationFrame(() => fitCanvas(false));
+    }
+    if (!silent) {
+      hooks.toast(tr('📐 已自动按流水线列整理全部节点，彻底消除重叠！', '📐 Auto-arranged all nodes with zero overlap!'), 2400);
+    }
+  }
+
+  function resolveCanvasOverlaps({fit = false} = {}) {
+    const g = currentGraph();
+    if (g.nodes.length < 2) return 0;
+    const measured = measureDomNodeSizes();
+    const compact = Boolean(g.compactPreviewMode);
+    const moved = resolveNodeOverlaps(g, {
+      measuredSizes: measured,
+      compact,
+      minGapY: compact ? 26 : 38,
+    });
+    if (moved > 0) {
+      hooks.changed();
+      render();
+    }
+    if (fit) {
+      requestAnimationFrame(() => fitCanvas(false));
+    }
+    return moved;
+  }
+
+  function toggleCompactPreviewMode(forceVal = null) {
+    const g = currentGraph();
+    const next = forceVal === null ? !Boolean(g.compactPreviewMode) : Boolean(forceVal);
+    g.compactPreviewMode = next;
+    hooks.changed();
+    render();
+    requestAnimationFrame(() => {
+      const measured = measureDomNodeSizes();
+      autoLayoutNodeGraph(g, {
+        measuredSizes: measured,
+        compact: next,
+        colGap: next ? 64 : 76,
+        rowGap: next ? 30 : 44,
+      });
+      hooks.changed();
+      render();
+      requestAnimationFrame(() => fitCanvas(false));
+    });
+    hooks.toast(
+      next
+        ? tr('👁️ 已切换为「紧凑看图模式」：隐藏参数表单，一屏清晰对比全部生成效果图！', '👁️ Compact Preview Mode ON: forms hidden to inspect all generated previews cleanly!')
+        : tr('📝 已恢复完整参数编辑模式并自动排开节点间距', '📝 Full parameter view restored & rows spaced cleanly'),
+      2800
+    );
+  }
 
   if (navToggleEl) {
     navToggleEl.addEventListener('pointerdown', ev => ev.stopPropagation());
@@ -1550,11 +1657,20 @@ export function initNodeCanvas(hooks) {
     return u;
   }
 
+  let partModelPreview = null;
+
   function clearBlobUrls() {
     for (const u of blobUrls.values()) URL.revokeObjectURL(u);
     blobUrls.clear();
     decodedImgCache.clear();
+    partModelPreview?.clearCache?.();
   }
+
+  partModelPreview = createPartModelPreviewController({
+    hooks,
+    fileUrl,
+    onOpenAssemblyViewport: () => setWorkspaceMode('viewport'),
+  });
 
   function decodeSmallImage(docRef, maxDim = 240, {withColorBlocks = false} = {}) {
     if (!docRef?.path) return Promise.resolve(null);
@@ -1958,6 +2074,7 @@ export function initNodeCanvas(hooks) {
       ['part_views', '✂️ 部件正交六/四视图拆图', '锁定上游细化母版生成正/左/右/背/顶/底正交蓝图（支持 Mask 遮罩边界）', 'part views split mask 拆图 部件 六视图 四视图 遮罩'],
       ['blender_model', '🧊 BlenderMCP 三阶建模节点', '按「1.白模 Clay → 2.上色 Coloring → 3.材质 Material」三阶段执行 BMesh/SubD/Z-Buffer 投射/双尺度 AO 建模', 'blender mcp model clay coloring material bmesh subd 三阶 建模 白模 上色 材质'],
       ['model_scorer', '🎯 三维质量打分与阈值闭环', '配置目标分数阈值（如 88%），执行白模 V2 红橙双框检测与 5D 材质评估，未达标自动闭环迭代直至达标', 'model scorer target score threshold audit 闭环 打分 阈值 评分 诊断看板'],
+      ['model_preview', '🗿 单件视图与白模预览（组装前预检）', '轻量级零常驻 WebGL 单件预览节点：无需先接入合体，即可展开 2D 参考视图与 3D 白模/原材质/线框同屏对照', 'model preview clay white model inspect 预览 白模 单件 视图 对照 3d'],
       ['mask_ref', '🎭 Mask 分区遮罩图', '上传黑白遮罩、半透明涂鸦或多色 ID Mask，连入拆件/拆图节点精准指定边界', 'mask id segmentation 遮罩 蒙版 抠图 分区'],
       ['style_ref', '🎨 画风参考立绘', '提供赛璐璐/厚涂/写实渲染画风与材质色调参考', 'style ref 画风 上色 参考'],
       ['balance_views', '📐 全身合体比例三视图', '生成正/侧/背全身比例标尺，配合参数化头身比校准 3D 合体', 'balance guide three views 三视图 比例尺 头身比'],
@@ -2010,7 +2127,7 @@ export function initNodeCanvas(hooks) {
                 const sty = g.nodes.find(x => x.type === 'style_ref');
                 if (sty) try { connectPorts(g, sty.id, 'style', n.id, 'style'); } catch {}
               }
-            } else if (isMeshNodeType(type)) {
+            } else if (isMeshNodeType(type) && type !== 'model_preview') {
               const asm = g.nodes.find(x => x.type === 'assembly_export');
               if (asm) try { connectPorts(g, n.id, 'mesh', asm.id, 'meshes'); } catch {}
             }
@@ -2024,8 +2141,8 @@ export function initNodeCanvas(hooks) {
               const src = g.nodes.find(x => x.type === 'source_image');
               if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
             }
-            // Splice model_scorer or tripo_retexture cleanly between upstream mesh node and assembly_export
-            if ((type === 'model_scorer' || type === 'tripo_retexture') && wireFrom.dir === 'out' && wireFrom.kind === 'mesh') {
+            // Splice model_scorer, tripo_retexture, or model_preview cleanly between upstream mesh node and assembly_export
+            if ((type === 'model_scorer' || type === 'tripo_retexture' || type === 'model_preview') && wireFrom.dir === 'out' && wireFrom.kind === 'mesh') {
               const asmEdge = g.edges.find(
                 e => e.fromNode === wireFrom.nodeId && e.fromPort === 'mesh' && getNode(g, e.toNode)?.type === 'assembly_export'
               );
@@ -2034,7 +2151,7 @@ export function initNodeCanvas(hooks) {
                 disconnectEdge(g, asmEdge.id);
                 try { connectPorts(g, n.id, 'mesh', asmId, 'meshes'); } catch {}
               }
-              if (type === 'model_scorer') {
+              if (type === 'model_scorer' || type === 'model_preview') {
                 const upPv = resolveUpstreamViewsNode(g, wireFrom.nodeId);
                 if (upPv) try { connectPorts(g, upPv.id, 'views', n.id, 'views'); } catch {}
               }
@@ -2247,6 +2364,7 @@ export function initNodeCanvas(hooks) {
     }
 
     const addBtn = ctxMenuEl.querySelector('#ngCtxAddNodeBtn');
+    const previewModelBtn = ctxMenuEl.querySelector('#ngCtxPreviewModelBtn');
     const aiReqBtn = ctxMenuEl.querySelector('#ngCtxAiReqBtn');
     const confirmBtn = ctxMenuEl.querySelector('#ngCtxConfirmDesignsBtn');
     const unlockBtn = ctxMenuEl.querySelector('#ngCtxUnlockBtn');
@@ -2255,6 +2373,8 @@ export function initNodeCanvas(hooks) {
     const saveTplBtn = ctxMenuEl.querySelector('#ngCtxSaveTemplateBtn');
     const cloneBtn = ctxMenuEl.querySelector('#ngCtxCloneBtn');
     const grabBtn = ctxMenuEl.querySelector('#ngCtxGrabBtn');
+    const collapseBtn = ctxMenuEl.querySelector('#ngCtxCollapseBtn');
+    const autoLayoutBtn = ctxMenuEl.querySelector('#ngCtxAutoLayoutBtn');
     const focusBtn = ctxMenuEl.querySelector('#ngCtxFocusBtn');
     const selectAllBtn = ctxMenuEl.querySelector('#ngCtxSelectAllBtn');
     const unlinkBtn = ctxMenuEl.querySelector('#ngCtxUnlinkBtn');
@@ -2262,8 +2382,14 @@ export function initNodeCanvas(hooks) {
     const aiSep = ctxMenuEl.querySelector('#ngCtxAiSep');
     const dangerSep = ctxMenuEl.querySelector('#ngCtxDangerSep');
 
+    const previewTargetNode = selNodes.find(n => isMeshNodeType(n.type)) || null;
+
     if (addBtn) {
       addBtn.querySelector('span').textContent = tr('➕ 添加节点 / 分支…', '➕ Add Node / Branch...');
+    }
+    if (previewModelBtn) {
+      previewModelBtn.hidden = !previewTargetNode;
+      previewModelBtn.querySelector('span').textContent = tr('🗿 展开预览：视图 + 3D 白模', '🗿 Preview Views + 3D Clay');
     }
     if (aiReqBtn) {
       aiReqBtn.hidden = aiTargetIds.length === 0;
@@ -2290,7 +2416,7 @@ export function initNodeCanvas(hooks) {
         : tr('📤 导出此节点视图 (.zip)', '📤 Export Node Views (.zip)');
     }
     if (aiSep) {
-      aiSep.hidden = !(aiTargetIds.length > 0 || unconfirmedDesigns.length > 0 || hasLocked || hasViewNode);
+      aiSep.hidden = !(previewTargetNode || aiTargetIds.length > 0 || unconfirmedDesigns.length > 0 || hasLocked || hasViewNode);
     }
     if (saveBranchBtn) {
       saveBranchBtn.hidden = !hasSel;
@@ -2306,6 +2432,14 @@ export function initNodeCanvas(hooks) {
     }
     if (cloneBtn) cloneBtn.hidden = !hasSel;
     if (grabBtn) grabBtn.hidden = !hasSel;
+    if (collapseBtn) {
+      collapseBtn.hidden = !hasSel;
+      const anyExpanded = selNodes.some(n => !n.params?.collapsed);
+      collapseBtn.querySelector('span').textContent = anyExpanded
+        ? tr('👁️ 折叠选中节点参数（仅看图）', '👁️ Collapse Selected Nodes')
+        : tr('📝 展开选中节点参数', '📝 Expand Selected Nodes');
+    }
+    if (autoLayoutBtn) autoLayoutBtn.hidden = false;
     if (unlinkBtn) unlinkBtn.hidden = !hasSel;
     if (focusBtn) {
       focusBtn.querySelector('span').textContent = hasSel
@@ -2339,6 +2473,10 @@ export function initNodeCanvas(hooks) {
     closeCtxMenu();
     if (act === 'add-node') {
       openQuickMenu(pos.x, pos.y);
+    } else if (act === 'preview-part-model') {
+      const g = currentGraph();
+      const target = [...selectedNodeIds].map(id => getNode(g, id)).find(n => n && isMeshNodeType(n.type));
+      if (target) partModelPreview?.open(target.id);
     } else if (act === 'ai-request') {
       const g = currentGraph();
       const ids = [...selectedNodeIds].filter(id => {
@@ -2375,6 +2513,18 @@ export function initNodeCanvas(hooks) {
       cloneSelectedNodes({startGrab: true});
     } else if (act === 'grab') {
       beginGrabMove(pos.x, pos.y);
+    } else if (act === 'toggle-collapse') {
+      const g = currentGraph();
+      const targets = [...selectedNodeIds].map(id => getNode(g, id)).filter(Boolean);
+      if (targets.length) {
+        const shouldCollapse = targets.some(n => !n.params?.collapsed);
+        for (const n of targets) n.params.collapsed = shouldCollapse;
+        hooks.changed();
+        render();
+        requestAnimationFrame(() => resolveCanvasOverlaps({fit: false}));
+      }
+    } else if (act === 'auto-layout') {
+      autoLayoutCanvas({fit: true});
     } else if (act === 'focus') {
       fitCanvas(selectedNodeIds.size > 0);
     } else if (act === 'select-all') {
@@ -2993,24 +3143,147 @@ export function initNodeCanvas(hooks) {
     return {loaded: boundsMap.size, total: keys.length, maxDiffPx};
   }
 
+  let galleryFilterMode = 'all'; // 'all' | 'ready' | 'pending'
+  let galleryCompactGrid = false;
+
+  function buildDesignMasterSlotCard(designNode) {
+    const card = document.createElement('div');
+    card.className = 'mv-slot-card mv-design-master-slot';
+    const doc = designNode?.data?.image;
+    const u = fileUrl(doc);
+    const revs = Array.isArray(designNode?.data?.revisions) ? designNode.data.revisions : [];
+    const curRev = revs.find(r => r.id === designNode?.data?.selectedRevisionId) || revs[revs.length - 1] || null;
+    const confirmed = Boolean(designNode?.data?.confirmed);
+
+    const head = document.createElement('div');
+    head.className = 'mv-slot-head';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = `🎨 ${tr('拆分细化母版', 'Split Master')} ${curRev?.label || ''}`.trim();
+    const tag = document.createElement('span');
+    tag.className = 'mv-align-tag ' + (confirmed ? 'ok' : u ? 'warn' : '');
+    tag.textContent = confirmed ? tr('✓ 已定稿', '✓ Confirmed') : u ? tr('待确认', 'Pending') : tr('待生成', 'Empty');
+    head.append(titleSpan, tag);
+
+    const frame = document.createElement('div');
+    frame.className = 'mv-img-frame';
+    if (u) {
+      const img = document.createElement('img');
+      img.src = u;
+      img.alt = designNode.params?.partName || 'master';
+      frame.style.cursor = 'zoom-in';
+      frame.title = tr('点击放大检视拆分件高清母版图', 'Click to inspect high-res part design master');
+      frame.onclick = () => openDesignPreview(designNode.id);
+      frame.append(img);
+    } else {
+      const empty = document.createElement('div');
+      empty.className = 'mv-empty-hint';
+      empty.textContent = tr('尚未生成拆分件母版图', 'Master design not generated yet');
+      frame.append(empty);
+    }
+
+    const foot = document.createElement('div');
+    foot.className = 'mv-slot-foot';
+    const dimSpan = document.createElement('span');
+    dimSpan.textContent = doc?.width ? `${doc.width}×${doc.height} px` : tr('未上传', 'Empty');
+    const actSpan = document.createElement('div');
+    actSpan.style.cssText = 'display:flex;gap:5px';
+    if (u) {
+      const zoomBtn = document.createElement('button');
+      zoomBtn.type = 'button';
+      zoomBtn.className = 'ng-btn';
+      zoomBtn.style.cssText = 'height:22px;padding:0 7px;font-size:10.5px';
+      zoomBtn.textContent = tr('🔍 大图', '🔍 Zoom');
+      zoomBtn.onclick = () => openDesignPreview(designNode.id);
+      actSpan.append(zoomBtn);
+    }
+    foot.append(dimSpan, actSpan);
+    card.append(head, frame, foot);
+    return card;
+  }
+
   function openMultiViewInspector(nodeId = null, highlightKey = null, {matrixAll = false} = {}) {
     const g = currentGraph();
+    const {files} = hooks.get();
     const viewNodes = g.nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
-    if (!viewNodes.length) {
-      hooks.toast(tr('当前画布没有拆图或三视图节点', 'No view nodes on canvas'));
+    const designNodes = g.nodes.filter(n => n.type === 'part_design');
+    if (!viewNodes.length && !designNodes.length) {
+      hooks.toast(tr('当前画布没有拆件或视图节点', 'No split or view nodes on canvas'));
       return;
     }
-    const targetSingle = nodeId ? getNode(g, nodeId) : viewNodes[0];
+
+    // Build unified gallery entries pairing part_design + part_views, plus standalone part_design & balance_views
+    const pairedDesignIds = new Set();
+    const galleryEntries = [];
+    for (const vn of viewNodes) {
+      if (vn.type === 'balance_views') continue;
+      const se = incomingEdges(g, vn.id, 'source')[0];
+      const up = se ? getNode(g, se.fromNode) : null;
+      const pd = up?.type === 'part_design' ? up : null;
+      if (pd) pairedDesignIds.add(pd.id);
+      const keys = getViewKeysForNode(vn);
+      const loadedCnt = keys.filter(k => vn.data?.views?.[k]?.path && files.has(vn.data.views[k].path)).length;
+      const hasDesignImg = Boolean(pd?.data?.image?.path && files.has(pd.data.image.path));
+      galleryEntries.push({
+        keyId: vn.id,
+        primaryNode: vn,
+        designNode: pd,
+        viewsNode: vn,
+        label: vn.params?.partName || pd?.params?.partName || vn.id,
+        loadedCnt,
+        totalSlots: keys.length,
+        hasDesignImg,
+        hasAnyResult: loadedCnt > 0 || hasDesignImg,
+        needsAttention: Boolean((pd && hasDesignImg && !pd.data?.confirmed) || (!loadedCnt && !hasDesignImg)),
+      });
+    }
+    for (const pd of designNodes) {
+      if (pairedDesignIds.has(pd.id)) continue;
+      const hasDesignImg = Boolean(pd.data?.image?.path && files.has(pd.data.image.path));
+      galleryEntries.push({
+        keyId: pd.id,
+        primaryNode: pd,
+        designNode: pd,
+        viewsNode: null,
+        label: pd.params?.partName || pd.id,
+        loadedCnt: 0,
+        totalSlots: 0,
+        hasDesignImg,
+        hasAnyResult: hasDesignImg,
+        needsAttention: Boolean(!hasDesignImg || !pd.data?.confirmed),
+      });
+    }
+    for (const bn of viewNodes.filter(n => n.type === 'balance_views')) {
+      const keys = getViewKeysForNode(bn);
+      const loadedCnt = keys.filter(k => bn.data?.views?.[k]?.path && files.has(bn.data.views[k].path)).length;
+      galleryEntries.push({
+        keyId: bn.id,
+        primaryNode: bn,
+        designNode: null,
+        viewsNode: bn,
+        label: tr('全身合体比例三视图', 'Full-Body 3-View Guide'),
+        loadedCnt,
+        totalSlots: keys.length,
+        hasDesignImg: false,
+        hasAnyResult: loadedCnt > 0,
+        needsAttention: loadedCnt === 0,
+      });
+    }
+
+    const rawSingle = nodeId ? getNode(g, nodeId) : viewNodes[0];
+    const targetSingle = rawSingle && (rawSingle.type === 'part_views' || rawSingle.type === 'balance_views')
+      ? rawSingle
+      : (viewNodes[0] || null);
     const isMatrix = matrixAll || !targetSingle;
 
-    previewDlg.dataset.nodeId = targetSingle?.id || viewNodes[0].id;
+    previewDlg.dataset.nodeId = targetSingle?.id || galleryEntries[0]?.keyId || '';
     previewDlg.dataset.matrixMode = isMatrix ? '1' : '0';
 
     const singleBtn = previewDlg.querySelector('#mvScopeSingleBtn');
     const matrixBtn = previewDlg.querySelector('#mvScopeMatrixBtn');
-    const singleCols = getViewKeysForNode(targetSingle || viewNodes[0]).length;
+    const singleCols = targetSingle ? getViewKeysForNode(targetSingle).length : 4;
+    singleBtn.hidden = !targetSingle;
     singleBtn.textContent = tr(`当前部件 (1×${singleCols})`, `Single Node (1×${singleCols})`);
-    matrixBtn.textContent = tr(`📋 全角色所有部件总表 (${viewNodes.length}组)`, `📋 All Parts Matrix (${viewNodes.length} sets)`);
+    matrixBtn.textContent = tr(`🖼️ 全部拆件与视图总览 (${galleryEntries.length}组)`, `🖼️ All Parts Gallery (${galleryEntries.length} sets)`);
     singleBtn.classList.toggle('active', !isMatrix);
     matrixBtn.classList.toggle('active', isMatrix);
     singleBtn.onclick = () => openMultiViewInspector(previewDlg.dataset.nodeId, null, {matrixAll: false});
@@ -3022,8 +3295,8 @@ export function initNodeCanvas(hooks) {
     );
     previewDlg.querySelector('#mvBgLabel').textContent = tr('检视底色:', 'Backdrop:');
     previewDlg.querySelector('#mvFooterTip').textContent = tr(
-      '提示：可直接将本地图片拖拽到任意视角槽位上进行替换',
-      'Tip: Drag & drop an image onto any view slot to replace it'
+      '提示：可直接拖拽本地图片替换槽位，或点击部件右侧「🎯 定位节点」在画布居中聚焦',
+      'Tip: Drag images onto any slot to replace, or click "🎯 Locate" to focus the node on canvas'
     );
     previewDlg.querySelector('#ngClosePreviewBtn').textContent = tr('关闭检视窗', 'Close Inspector');
 
@@ -3040,7 +3313,7 @@ export function initNodeCanvas(hooks) {
         ? tr('📤 批量导出全角色所有视图 (.zip)', '📤 Export All Character Views (.zip)')
         : tr('📤 打包导出当前部件视图 (.zip)', '📤 Export Current Part Views (.zip)');
       mvExpBtn.onclick = () => {
-        if (isMatrix) exportViewNodesZip(viewNodes.map(n => n.id));
+        if (isMatrix) exportViewNodesZip(galleryEntries.map(e => e.viewsNode?.id || e.designNode?.id).filter(Boolean), {includeInputs: true});
         else if (targetSingle) exportViewNodesZip([targetSingle.id]);
       };
     }
@@ -3071,21 +3344,107 @@ export function initNodeCanvas(hooks) {
       return;
     }
 
-    // N x 4 Matrix Overview across ALL view nodes!
+    // Unified All-Parts Split + Multi-View Visual Gallery!
     gridEl.hidden = true;
     stackEl.hidden = false;
     stackEl.replaceChildren();
     previewDlg.querySelector('#ngPreviewTitle').textContent = tr(
-      `📋 全角色多部件识图总览（共 ${viewNodes.length} 组视图）`,
-      `📋 All-Parts Multi-View Matrix Overview (${viewNodes.length} Node Sets)`
+      `🖼️ 全角色拆件与多视图效果总览（共 ${galleryEntries.length} 组部件）`,
+      `🖼️ All-Parts Split & Multi-View Gallery (${galleryEntries.length} Parts)`
     );
-    summaryEl.textContent = tr(`正在扫描全角色 ${viewNodes.length} 组视图…`, `Scanning all ${viewNodes.length} view sets…`);
+    summaryEl.textContent = tr(`正在扫描全角色 ${galleryEntries.length} 组部件…`, `Scanning all ${galleryEntries.length} parts…`);
+
+    const readyEntryCnt = galleryEntries.filter(e => e.hasAnyResult).length;
+    const pendingEntryCnt = galleryEntries.filter(e => e.needsAttention).length;
+
+    // Sticky Quick Filter + Density + Quick-Jump Part Chips Bar
+    const navBar = document.createElement('div');
+    navBar.className = 'mv-gallery-nav';
+    const navTop = document.createElement('div');
+    navTop.className = 'mv-gallery-nav-top';
+
+    const filterGroup = document.createElement('div');
+    filterGroup.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;align-items:center';
+    const filters = [
+      ['all', tr(`全部部件 (${galleryEntries.length})`, `All (${galleryEntries.length})`)],
+      ['ready', tr(`✓ 已有效果图 (${readyEntryCnt})`, `✓ Ready (${readyEntryCnt})`)],
+      ['pending', tr(`⏳ 待确认/待生成 (${pendingEntryCnt})`, `⏳ Pending (${pendingEntryCnt})`)],
+    ];
+    for (const [fKey, fLabel] of filters) {
+      const fb = document.createElement('button');
+      fb.type = 'button';
+      fb.className = 'ng-pill' + (galleryFilterMode === fKey ? ' active' : '');
+      fb.dataset.galFilter = fKey;
+      fb.textContent = fLabel;
+      fb.onclick = () => {
+        galleryFilterMode = fKey;
+        for (const b of filterGroup.querySelectorAll('[data-gal-filter]')) {
+          b.classList.toggle('active', b === fb);
+        }
+        applyGalleryFilter();
+      };
+      filterGroup.append(fb);
+    }
+
+    const densityBtn = document.createElement('button');
+    densityBtn.type = 'button';
+    densityBtn.id = 'mvGalleryDensityBtn';
+    densityBtn.className = 'ng-pill' + (galleryCompactGrid ? ' active' : '');
+    densityBtn.textContent = galleryCompactGrid
+      ? tr('▦ 紧凑双列画廊（点击切大图）', '▦ Compact 2-Col (Switch Large)')
+      : tr('▤ 标准大图行（点击切双列总览）', '▤ Large Rows (Switch 2-Col)');
+    navTop.append(filterGroup, densityBtn);
+
+    const chipsStrip = document.createElement('div');
+    chipsStrip.className = 'mv-gallery-chips';
+    navBar.append(navTop, chipsStrip);
+    stackEl.append(navBar);
+
+    const cardsWrap = document.createElement('div');
+    cardsWrap.id = 'mvMatrixCardsWrap';
+    cardsWrap.className = 'mv-matrix-cards-wrap' + (galleryCompactGrid ? ' compact-grid' : '');
+    stackEl.append(cardsWrap);
+
+    densityBtn.onclick = () => {
+      galleryCompactGrid = !galleryCompactGrid;
+      cardsWrap.classList.toggle('compact-grid', galleryCompactGrid);
+      densityBtn.classList.toggle('active', galleryCompactGrid);
+      densityBtn.textContent = galleryCompactGrid
+        ? tr('▦ 紧凑双列画廊（点击切大图）', '▦ Compact 2-Col (Switch Large)')
+        : tr('▤ 标准大图行（点击切双列总览）', '▤ Large Rows (Switch 2-Col)');
+    };
 
     const srcDoc = g.nodes.find(x => x.type === 'source_image')?.data?.image || null;
     const rowSpecs = [];
-    for (const vn of viewNodes) {
+    const blockRefs = [];
+
+    galleryEntries.forEach((entry, idx) => {
+      const {viewsNode: vn, designNode: pd, primaryNode} = entry;
       const block = document.createElement('div');
       block.className = 'mv-matrix-row-block';
+      block.dataset.entryKey = entry.keyId;
+      block.dataset.hasResult = entry.hasAnyResult ? '1' : '0';
+      block.dataset.needsAttention = entry.needsAttention ? '1' : '0';
+
+      // Quick-jump chip
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'mv-jump-chip' + (entry.hasAnyResult ? ' ready' : '');
+      chip.textContent = `${idx + 1}. ${entry.label}`;
+      chip.onclick = () => {
+        if (block.hidden) {
+          galleryFilterMode = 'all';
+          for (const b of filterGroup.querySelectorAll('[data-gal-filter]')) {
+            b.classList.toggle('active', b.dataset.galFilter === 'all');
+          }
+          applyGalleryFilter();
+        }
+        block.scrollIntoView({behavior: 'smooth', block: 'start'});
+        block.classList.add('mv-row-highlight');
+        setTimeout(() => block.classList.remove('mv-row-highlight'), 1200);
+      };
+      chipsStrip.append(chip);
+
       const rHead = document.createElement('div');
       rHead.className = 'mv-matrix-row-head';
 
@@ -3093,59 +3452,137 @@ export function initNodeCanvas(hooks) {
       badge.className = 'mv-matrix-part-badge';
 
       // Show color dot + live mini highlight if masked!
-      const mEdge = incomingEdges(g, vn.id).find(e => e.toPort === 'mask');
+      const maskOwner = vn || pd;
+      const mEdge = maskOwner ? incomingEdges(g, maskOwner.id).find(e => e.toPort === 'mask') : null;
       const mNode = mEdge ? getNode(g, mEdge.fromNode) : null;
-      const mDoc = mNode?.data?.image || vn.data?.maskImage || null;
-      if (mDoc) {
+      const mDoc = mNode?.data?.image || maskOwner?.data?.maskImage || null;
+      if (mDoc && maskOwner) {
         const miniM = document.createElement('canvas');
         miniM.width = 34;
         miniM.height = 34;
-        miniM.style.cssText = 'width:30px;height:30px;border-radius:5px;border:1px solid #38bdf8;background:#090d16';
-        void paintLiveMaskHighlightThumb(miniM, srcDoc, mDoc, vn.params?.maskMode || 'auto', vn.params?.maskColor || '#ff3b30', 48);
+        miniM.style.cssText = 'width:28px;height:28px;border-radius:4px;border:1px solid #4772b3;background:#161616';
+        void paintLiveMaskHighlightThumb(miniM, srcDoc, mDoc, maskOwner.params?.maskMode || 'auto', maskOwner.params?.maskColor || '#ff3b30', 48);
         badge.append(miniM);
-        if (vn.params?.maskMode === 'color' && vn.params?.maskColor) {
+        if (maskOwner.params?.maskMode === 'color' && maskOwner.params?.maskColor) {
           const sw = document.createElement('span');
           sw.className = 'ng-mask-chip';
-          sw.innerHTML = `<span class="ng-mask-chip-dot" style="background:${vn.params.maskColor}"></span>${vn.params.maskColor}`;
+          sw.innerHTML = `<span class="ng-mask-chip-dot" style="background:${maskOwner.params.maskColor}"></span>${maskOwner.params.maskColor}`;
           badge.append(sw);
         }
       }
 
       const nameTxt = document.createElement('span');
-      nameTxt.textContent = vn.type === 'balance_views'
-        ? `📐 ${tr('全身合体比例三视图', 'Full-Body 3-View Guide')}`
-        : `✂️ ${vn.params?.partName || vn.id}`;
+      nameTxt.textContent = vn?.type === 'balance_views'
+        ? `📐 ${entry.label}`
+        : `✂️ ${entry.label}`;
       badge.append(nameTxt);
 
+      const progTag = document.createElement('span');
+      progTag.className = 'mv-align-tag ' + (entry.hasAnyResult ? 'ok' : '');
+      const partsStat = [];
+      if (pd) partsStat.push(entry.hasDesignImg ? (pd.data?.confirmed ? tr('母版已定稿', 'Master ✓') : tr('母版待确认', 'Master Ready')) : tr('母版待出', 'No Master'));
+      if (vn) partsStat.push(`${entry.loadedCnt}/${entry.totalSlots}${tr('视', 'v')}`);
+      progTag.textContent = partsStat.join(' · ');
+      badge.append(progTag);
+
       const rowActWrap = document.createElement('div');
-      rowActWrap.style.cssText = 'display:flex;gap:6px;align-items:center';
+      rowActWrap.style.cssText = 'display:flex;gap:5px;align-items:center;flex-wrap:wrap';
+
+      if (pd && entry.hasDesignImg && !isNodeLocked(pd.id)) {
+        const cfmBtn = document.createElement('button');
+        cfmBtn.type = 'button';
+        cfmBtn.className = 'ng-btn ' + (pd.data?.confirmed ? 'emerald' : 'amber');
+        cfmBtn.style.cssText = 'height:24px;padding:0 8px;font-size:11px';
+        cfmBtn.textContent = pd.data?.confirmed ? tr('✅ 已定稿', '✅ Confirmed') : tr('✓ 确认定稿', '✓ Confirm');
+        cfmBtn.onclick = () => {
+          pushUndo();
+          pd.params.requireConfirm = true;
+          pd.data.confirmed = !Boolean(pd.data.confirmed);
+          pd.data.confirmedRevisionId = pd.data.confirmed ? (pd.data.selectedRevisionId || '') : '';
+          hooks.changed();
+          render();
+          openMultiViewInspector(previewDlg.dataset.nodeId, null, {matrixAll: true});
+        };
+        rowActWrap.append(cfmBtn);
+      }
+
+      const locateBtn = document.createElement('button');
+      locateBtn.type = 'button';
+      locateBtn.className = 'ng-btn';
+      locateBtn.style.cssText = 'height:24px;padding:0 8px;font-size:11px';
+      locateBtn.title = tr('关闭总览并在画布中居中聚焦此节点', 'Locate & center this node on the canvas');
+      locateBtn.textContent = tr('🎯 定位节点', '🎯 Locate');
+      locateBtn.onclick = () => {
+        if (previewDlg.open) previewDlg.close();
+        setSingleSelection(primaryNode.id);
+        bringNodeToFront(primaryNode.id);
+        fitCanvas(true);
+      };
+      rowActWrap.append(locateBtn);
 
       const expRowBtn = document.createElement('button');
       expRowBtn.type = 'button';
       expRowBtn.className = 'ng-btn';
       expRowBtn.style.cssText = 'height:24px;padding:0 8px;font-size:11px';
-      expRowBtn.textContent = tr('📤 导出此组', '📤 Export Set');
-      expRowBtn.onclick = () => exportViewNodesZip([vn.id]);
+      expRowBtn.textContent = tr('📤 导出', '📤 Export');
+      expRowBtn.onclick = () => exportViewNodesZip([vn?.id, pd?.id].filter(Boolean));
+      rowActWrap.append(expRowBtn);
 
-      const focusOneBtn = document.createElement('button');
-      focusOneBtn.type = 'button';
-      focusOneBtn.className = 'ng-btn';
-      focusOneBtn.style.cssText = 'height:24px;padding:0 8px;font-size:11px';
-      focusOneBtn.textContent = tr('仅看此部件', 'Focus Node');
-      focusOneBtn.onclick = () => openMultiViewInspector(vn.id, null, {matrixAll: false});
+      if (vn) {
+        const focusOneBtn = document.createElement('button');
+        focusOneBtn.type = 'button';
+        focusOneBtn.className = 'ng-btn';
+        focusOneBtn.style.cssText = 'height:24px;padding:0 8px;font-size:11px';
+        focusOneBtn.textContent = tr('仅看此部件', 'Focus');
+        focusOneBtn.onclick = () => openMultiViewInspector(vn.id, null, {matrixAll: false});
+        rowActWrap.append(focusOneBtn);
+      }
 
-      rowActWrap.append(expRowBtn, focusOneBtn);
       rHead.append(badge, rowActWrap);
+
       const subGrid = document.createElement('div');
       subGrid.className = 'mv-sheet-grid';
-      const spec = buildInspectorRowGrid(g, vn, subGrid, {
-        highlightKey: vn.id === nodeId ? highlightKey : null,
-        activeBg,
-      });
+      if (vn) {
+        const spec = buildInspectorRowGrid(g, vn, subGrid, {
+          highlightKey: vn.id === nodeId ? highlightKey : null,
+          activeBg,
+        });
+        if (pd) {
+          subGrid.prepend(buildDesignMasterSlotCard(pd));
+          subGrid.classList.add('has-master');
+        }
+        rowSpecs.push(spec);
+      } else if (pd) {
+        subGrid.dataset.bg = activeBg;
+        subGrid.classList.add('design-only-grid');
+        subGrid.append(buildDesignMasterSlotCard(pd));
+      }
+
       block.append(rHead, subGrid);
-      stackEl.append(block);
-      rowSpecs.push(spec);
+      cardsWrap.append(block);
+      blockRefs.push({block, chip, entry});
+    });
+
+    function applyGalleryFilter() {
+      let visibleCount = 0;
+      for (const {block, chip, entry} of blockRefs) {
+        const show = galleryFilterMode === 'all'
+          || (galleryFilterMode === 'ready' && entry.hasAnyResult)
+          || (galleryFilterMode === 'pending' && entry.needsAttention);
+        block.hidden = !show;
+        chip.classList.toggle('dimmed', !show);
+        if (show) visibleCount++;
+      }
+      const oldEmpty = cardsWrap.querySelector('.mv-gallery-empty-filter');
+      if (oldEmpty) oldEmpty.remove();
+      if (visibleCount === 0) {
+        const emp = document.createElement('div');
+        emp.className = 'mv-gallery-empty-filter';
+        emp.textContent = tr('当前筛选条件下没有匹配的部件，请切回「全部部件」查看。', 'No matching parts under this filter.');
+        cardsWrap.append(emp);
+      }
     }
+    applyGalleryFilter();
 
     if (!previewDlg.open) previewDlg.showModal();
     void (async () => {
@@ -3160,9 +3597,10 @@ export function initNodeCanvas(hooks) {
         if (r.maxDiffPx > worstPx) worstPx = r.maxDiffPx;
       }
       syncInspectorLaserVisibility();
+      const masterCnt = galleryEntries.filter(e => e.hasDesignImg).length;
       summaryEl.textContent = tr(
-        `✓ 共展开 ${viewNodes.length} 组部件（已就绪 ${totalLoaded}/${totalSlots} 张视图${totalLoaded ? ` · 最大对齐偏差 ${worstPx}px` : ''}）`,
-        `✓ Expanded ${viewNodes.length} sets (${totalLoaded}/${totalSlots} views loaded)`
+        `✓ 共展开 ${galleryEntries.length} 组部件（母版已出 ${masterCnt} 件 · 视图已就绪 ${totalLoaded}/${totalSlots} 张${totalLoaded ? ` · 最大对齐偏差 ${worstPx}px` : ''}）`,
+        `✓ ${galleryEntries.length} parts (${masterCnt} masters · ${totalLoaded}/${totalSlots} views ready)`
       );
     })();
   }
@@ -3732,14 +4170,8 @@ export function initNodeCanvas(hooks) {
         }
       });
 
-      // Position balance_views nicely below all part_views & center assembly_export
-      const balN = pg.nodes.find(n => n.type === 'balance_views');
-      const allPartYs = pg.nodes.filter(n => n.type === 'part_views').map(n => n.y);
-      if (allPartYs.length) {
-        const maxPy = Math.max(...allPartYs);
-        if (balN && balN.y <= maxPy + 180) balN.y = maxPy + rowGap;
-        if (asmN) asmN.y = Math.round((Math.min(...allPartYs) + maxPy) * 0.5);
-      }
+      // Position balance_views nicely below all part_views & center assembly_export, with zero overlaps
+      autoLayoutNodeGraph(pg, {compact: Boolean(pg.compactPreviewMode)});
 
       // Also record helpful legend summary into maskNode.params.note if empty
       if (mskN && !(mskN.params?.note || '').trim().includes('=')) {
@@ -3842,11 +4274,11 @@ export function initNodeCanvas(hooks) {
     const existingDown = outgoingEdges(g, pd.id, 'image')
       .map(e => getNode(g, e.toNode))
       .filter(n => n?.type === 'part_views');
-    const offsetY = existingDown.length * 290;
+    const offsetY = existingDown.length * 640;
     const isHard = pd.params?.surfaceType === 'hard_surface';
     const partName = pd.params?.partName || '新拆分部件';
 
-    const pv = createNode('part_views', pd.x + 380, pd.y + offsetY, {
+    const pv = createNode('part_views', pd.x + 392, pd.y + offsetY, {
       partName,
       promptHint: isHard
         ? tr('严格锁定上游细化硬表面母版的全部倒角、分缝与机械结构，生成正/左/右/背/顶/底正交六视图', 'Lock 100% to upstream hard-surface refined master across all 6 orthographic views')
@@ -3877,6 +4309,7 @@ export function initNodeCanvas(hooks) {
       try { connectPorts(g, tm.id, 'mesh', asm.id, 'meshes'); } catch {}
     }
     setSingleSelection(pv.id);
+    resolveNodeOverlaps(g, {compact: Boolean(g.compactPreviewMode)});
     hooks.changed();
     render();
     hooks.toast(tr(`✓ 已派生下游正交四视图 + 3D 建模节点「${partName}」`, `✓ Spawned downstream 4-Views + 3D node "${partName}"`));
@@ -3957,6 +4390,7 @@ export function initNodeCanvas(hooks) {
     }
 
     setSingleSelection(pd.id);
+    resolveNodeOverlaps(g, {compact: Boolean(g.compactPreviewMode)});
     hooks.changed();
     render();
     hooks.toast(tr(`✓ 已在「${pd.params.partName}」上游插入「拆分件与设计细化」前置节点！`, `✓ Spliced upstream Part Split & Refine node for "${pd.params.partName}"!`));
@@ -4121,6 +4555,7 @@ export function initNodeCanvas(hooks) {
     if (node.type === 'source_image' || node.type === 'mask_ref' || node.type === 'style_ref' || node.type === 'ratio_ref') {
       const drop = document.createElement('div');
       drop.className = 'ng-img-drop';
+      drop.dataset.compactKeep = '1';
       const u = fileUrl(node.data?.image);
       if (u) {
         const img = document.createElement('img');
@@ -4180,6 +4615,7 @@ export function initNodeCanvas(hooks) {
         const splitBtn = document.createElement('button');
         splitBtn.type = 'button';
         splitBtn.className = 'ng-btn primary';
+        splitBtn.dataset.compactKeep = '1';
         splitBtn.style.justifyContent = 'center';
         splitBtn.textContent = tr('🪄 按色块一键生成拆件分支…', '🪄 Auto-Split Color Regions...');
         splitBtn.onclick = () => void openMultiMaskSplitDialog(node.id);
@@ -4298,6 +4734,7 @@ export function initNodeCanvas(hooks) {
       // BOM Part List preview & quick editor
       const bomBox = document.createElement('div');
       bomBox.className = 'ng-bom-list';
+      bomBox.dataset.compactKeep = '1';
       const bomHead = document.createElement('div');
       bomHead.className = 'ng-bom-head';
       const bomParts = Array.isArray(node.data?.bomParts) ? node.data.bomParts : [];
@@ -4363,6 +4800,7 @@ export function initNodeCanvas(hooks) {
 
       const actCol = document.createElement('div');
       actCol.style.cssText = 'display:flex;flex-direction:column;gap:5px';
+      actCol.dataset.compactKeep = '1';
       const reqBomBtn = document.createElement('button');
       reqBomBtn.type = 'button';
       reqBomBtn.className = 'ng-btn primary ng-single-req-btn';
@@ -4488,6 +4926,7 @@ export function initNodeCanvas(hooks) {
 
       const drop = document.createElement('div');
       drop.className = 'ng-design-drop';
+      drop.dataset.compactKeep = '1';
       if (hasDesign) {
         const img = document.createElement('img');
         img.src = designUrl;
@@ -4632,6 +5071,7 @@ export function initNodeCanvas(hooks) {
         const confirmBtn = document.createElement('button');
         confirmBtn.type = 'button';
         confirmBtn.className = 'ng-btn ng-confirm-design-btn ' + (isConfirmed ? 'emerald' : 'amber');
+        confirmBtn.dataset.compactKeep = '1';
         confirmBtn.style.justifyContent = 'center';
         confirmBtn.disabled = !hasDesign;
         confirmBtn.textContent = isConfirmed
@@ -4659,6 +5099,7 @@ export function initNodeCanvas(hooks) {
       // Action buttons row (Prompt Copy + Manual Upload + Export PNG)
       const actRow = document.createElement('div');
       actRow.style.cssText = 'display:grid;grid-template-columns:1fr auto auto;gap:5px';
+      actRow.dataset.compactKeep = '1';
 
       const singleReqBtn = document.createElement('button');
       singleReqBtn.type = 'button';
@@ -4830,6 +5271,7 @@ export function initNodeCanvas(hooks) {
         const pSpec = ensureGraphProportionSpec(g);
         const miniCard = document.createElement('div');
         miniCard.className = 'ng-prop-mini-card';
+        miniCard.dataset.compactKeep = '1';
         miniCard.title = tr('点击打开可视化体型比例设计器，实时拖动滑块调整头身比、肩宽、腰胯与腿长', 'Click to open Live Body Proportion Studio');
 
         const miniCvs = document.createElement('canvas');
@@ -4916,6 +5358,7 @@ export function initNodeCanvas(hooks) {
       let loadedViewCount = 0;
       const grid = document.createElement('div');
       grid.className = 'ng-views-grid' + (keys.length === 3 ? ' cols-3' : keys.length === 6 ? ' cols-6' : '');
+      grid.dataset.compactKeep = '1';
       for (const k of keys) {
         const cell = document.createElement('div');
         cell.className = 'ng-view-cell';
@@ -4972,6 +5415,7 @@ export function initNodeCanvas(hooks) {
       expandAllBtn.type = 'button';
       expandAllBtn.className = 'ng-btn cyan';
       expandAllBtn.dataset.allowWhenLocked = '1';
+      expandAllBtn.dataset.compactKeep = '1';
       expandAllBtn.style.justifyContent = 'center';
       expandAllBtn.textContent = keys.length === 3
         ? tr(`🔍 同屏展开三视图对比 (${loadedViewCount}/3)`, `🔍 Inspect All 3 Views (${loadedViewCount}/3)`)
@@ -5029,6 +5473,7 @@ export function initNodeCanvas(hooks) {
       // 3-Stage Stepper Bar: [1. 白模 Clay] -> [2. 上色 Coloring] -> [3. 材质 Material]
       const stepper = document.createElement('div');
       stepper.className = 'ng-stage-stepper';
+      stepper.dataset.compactKeep = '1';
       const stageMeta = [
         ['clay', tr('1.白模', '1.Clay')],
         ['coloring', tr('2.上色', '2.Color')],
@@ -5127,20 +5572,24 @@ export function initNodeCanvas(hooks) {
       body.append(noteField);
 
       const cands = node.data?.candidates || [];
-      if (cands.length) {
-        const previewBtn = document.createElement('button');
-        previewBtn.type = 'button';
-        previewBtn.className = 'ng-btn cyan';
-        previewBtn.style.justifyContent = 'center';
-        previewBtn.textContent = tr(`🧍 已产出网格 (${cands[0].name || stage}) · 在 3D 视口检视`, `🧍 Preview 3D Mesh (${cands[0].name || stage})`);
-        previewBtn.onclick = () => setWorkspaceMode('viewport');
-        body.append(previewBtn);
-      }
+      const previewBtn = document.createElement('button');
+      previewBtn.type = 'button';
+      previewBtn.className = `ng-btn ${cands.length ? 'cyan' : 'subtle'} ng-open-part-preview-btn`;
+      previewBtn.dataset.compactKeep = '1';
+      previewBtn.dataset.allowWhenLocked = '1';
+      previewBtn.style.justifyContent = 'center';
+      previewBtn.textContent = cands.length
+        ? tr(`🗿 展开预览：视图 + 3D 白模 (${cands.length} 候选)`, `🗿 Preview Views + 3D Clay (${cands.length})`)
+        : tr('🗿 展开预览：视图 + 3D 白模（预检）', '🗿 Preview Views + 3D Clay');
+      previewBtn.title = tr('无需先接入合体节点：立即同屏展开 2D 参考视图与单件 3D 白模/原材质/线框（按需渲染，零后台占用）', 'Open side-by-side 2D views & 3D clay preview without assembly (on-demand rendering)');
+      previewBtn.onclick = () => partModelPreview?.open(node.id);
+      body.append(previewBtn);
 
       const reqBtn = document.createElement('button');
       reqBtn.type = 'button';
       reqBtn.className = 'ng-btn primary ng-single-req-btn';
       reqBtn.dataset.allowWhenLocked = '1';
+      reqBtn.dataset.compactKeep = '1';
       reqBtn.style.justifyContent = 'center';
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       reqBtn.textContent = tr('🧊 复制此节点 BlenderMCP 建模指令', '🧊 Copy BlenderMCP Modeling Prompt');
@@ -5280,6 +5729,7 @@ export function initNodeCanvas(hooks) {
           ? 'fail'
           : 'idle';
       gauge.className = `ng-scorer-gauge ${gaugeCls}`;
+      gauge.dataset.compactKeep = '1';
       const stgName = activeStage === 'clay' ? tr('白模 Clay', 'Clay') : activeStage === 'coloring' ? tr('上色 Color', 'Coloring') : tr('材质 Mat', 'Material');
       const pctBar = curScore != null ? Math.max(0, Math.min(100, Number(curScore))) : 0;
       const thrBar = Math.max(0, Math.min(100, effTarget));
@@ -5323,6 +5773,7 @@ export function initNodeCanvas(hooks) {
       if (boardUrl) {
         const thumbWrap = document.createElement('div');
         thumbWrap.className = 'ng-scorer-board-thumb';
+        thumbWrap.dataset.compactKeep = '1';
         thumbWrap.title = tr('点击展开高清 4 列三维打分诊断看板与红/橙框缺陷清单', 'Click to open full 4-column 3D Audit Board & defect list');
         const img = document.createElement('img');
         img.src = boardUrl;
@@ -5334,8 +5785,20 @@ export function initNodeCanvas(hooks) {
         body.append(thumbWrap);
       }
 
+      const previewBtn = document.createElement('button');
+      previewBtn.type = 'button';
+      previewBtn.className = `ng-btn ${upModel?.data?.candidates?.length ? 'cyan' : 'subtle'} ng-open-part-preview-btn`;
+      previewBtn.dataset.compactKeep = '1';
+      previewBtn.dataset.allowWhenLocked = '1';
+      previewBtn.style.justifyContent = 'center';
+      previewBtn.textContent = tr('🗿 展开预览：视图 + 3D 白模', '🗿 Preview Views + 3D Clay');
+      previewBtn.title = tr('无需组装：立即展开上游参考视图与 3D 白模/材质同屏对照检视', 'Inspect 2D reference views & 3D clay/textured model side-by-side before assembly');
+      previewBtn.onclick = () => partModelPreview?.open(node.id);
+      body.append(previewBtn);
+
       const btnRow = document.createElement('div');
       btnRow.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:5px';
+      btnRow.dataset.compactKeep = '1';
       const localBtn = document.createElement('button');
       localBtn.type = 'button';
       localBtn.className = 'ng-btn emerald ng-run-local-scorer-btn';
@@ -5535,9 +5998,24 @@ export function initNodeCanvas(hooks) {
         body.append(candRow);
       }
 
+      const hasMeshCands = Array.isArray(node.data?.candidates) && node.data.candidates.length > 0;
+      const previewBtn = document.createElement('button');
+      previewBtn.type = 'button';
+      previewBtn.className = `ng-btn ${hasMeshCands ? 'cyan' : 'subtle'} ng-open-part-preview-btn`;
+      previewBtn.dataset.compactKeep = '1';
+      previewBtn.dataset.allowWhenLocked = '1';
+      previewBtn.style.justifyContent = 'center';
+      previewBtn.textContent = hasMeshCands
+        ? tr(`🗿 展开预览：视图 + 3D 白模 (${node.data.candidates.length} 候选)`, `🗿 Preview Views + 3D Clay (${node.data.candidates.length})`)
+        : tr('🗿 展开预览：视图 + 3D 白模', '🗿 Preview Views + 3D Clay');
+      previewBtn.title = tr('组装前单件检视：同屏展开上游视图与当前 3D 白模/贴图/线框', 'Inspect upstream views & generated 3D clay/textured mesh before assembly');
+      previewBtn.onclick = () => partModelPreview?.open(node.id);
+      body.append(previewBtn);
+
       const runBtn = document.createElement('button');
       runBtn.type = 'button';
       runBtn.className = 'ng-btn emerald';
+      runBtn.dataset.compactKeep = '1';
       runBtn.style.justifyContent = 'center';
       const vEdge = incomingEdges(g, node.id, 'views')[0];
       const pv = vEdge ? getNode(g, vEdge.fromNode) : null;
@@ -5633,9 +6111,22 @@ export function initNodeCanvas(hooks) {
       const canRun = upReady && (!needRetex || viewsReady) && (needRetex || node.params.smartUv !== false);
       const busy = tripoExecutingIds.has(node.id) || isNodeLocked(node.id);
 
+      const hasRetexCands = Array.isArray(node.data?.candidates) && node.data.candidates.length > 0;
+      const previewBtn = document.createElement('button');
+      previewBtn.type = 'button';
+      previewBtn.className = `ng-btn ${hasRetexCands || upReady ? 'cyan' : 'subtle'} ng-open-part-preview-btn`;
+      previewBtn.dataset.compactKeep = '1';
+      previewBtn.dataset.allowWhenLocked = '1';
+      previewBtn.style.justifyContent = 'center';
+      previewBtn.textContent = tr('🗿 展开预览：视图 + 3D 白模', '🗿 Preview Views + 3D Clay');
+      previewBtn.title = tr('组装前单件检视：同屏展开参考视图与白模/上色贴图', 'Inspect views & 3D clay/textured model before assembly');
+      previewBtn.onclick = () => partModelPreview?.open(node.id, {defaultShading: hasRetexCands ? 'textured' : 'clay'});
+      body.append(previewBtn);
+
       const runBtn = document.createElement('button');
       runBtn.type = 'button';
       runBtn.className = 'ng-btn violet';
+      runBtn.dataset.compactKeep = '1';
       runBtn.style.justifyContent = 'center';
       runBtn.disabled = busy || !canRun;
       runBtn.textContent = tripoExecutingIds.has(node.id)
@@ -5658,6 +6149,93 @@ export function initNodeCanvas(hooks) {
       impBtn.textContent = tr('📥 从 Tripo 导入已生成模型（免重跑）', '📥 Import Ready Model from Tripo');
       impBtn.onclick = () => void openImportTripoDialog(node.id);
       body.append(impBtn);
+      return body;
+    }
+
+    if (node.type === 'model_preview') {
+      const upMesh = resolveUpstreamMeshNode(g, node.id);
+      const cands = Array.isArray(upMesh?.data?.candidates) ? upMesh.data.candidates : [];
+      const pv = resolveUpstreamViewsNode(g, node.id);
+      const viewKeys = pv ? getViewKeysForNode(pv) : GRAPH_VIEWS_4;
+      const loadedViews = pv?.data?.views
+        ? viewKeys.map(k => ({key: k, doc: pv.data.views[k]})).filter(x => x.doc?.path)
+        : [];
+
+      // Lightweight pure-DOM 2D view thumbnail strip (zero WebGL on canvas card!)
+      const strip = document.createElement('div');
+      strip.className = `ng-preview-mini-strip${loadedViews.length > 4 ? ' cols-6' : ''}`;
+      strip.dataset.compactKeep = '1';
+      if (loadedViews.length) {
+        for (const v of loadedViews) {
+          const tile = document.createElement('button');
+          tile.type = 'button';
+          tile.className = 'ng-preview-mini-tile';
+          tile.dataset.allowWhenLocked = '1';
+          tile.title = tr(`点击以 ${VIEW_LABELS[v.key] || v.key} 视图展开 2D × 3D 白模预览`, `Open 2D × 3D clay preview snapped to ${v.key}`);
+          const url = fileUrl(v.doc);
+          if (url) {
+            const img = document.createElement('img');
+            img.src = url;
+            img.alt = v.key;
+            img.loading = 'lazy';
+            img.decoding = 'async';
+            tile.append(img);
+          }
+          const lbl = document.createElement('span');
+          lbl.textContent = VIEW_LABELS[v.key] || v.key;
+          tile.append(lbl);
+          tile.onclick = () => partModelPreview?.open(node.id, {
+            defaultShading: node.params?.defaultShading || 'clay',
+            camera: v.key,
+          });
+          strip.append(tile);
+        }
+      } else {
+        const emptyHint = document.createElement('div');
+        emptyHint.className = 'ng-preview-mini-empty';
+        emptyHint.textContent = tr('连入上游建模节点或视图后自动汇总缩略图（零常驻 GPU 占用）', 'Wire upstream mesh or views to preview (0 idle GPU)');
+        strip.append(emptyHint);
+      }
+      body.append(strip);
+
+      const metaBox = document.createElement('div');
+      metaBox.className = 'ng-preview-meta-pill';
+      metaBox.dataset.compactKeep = '1';
+      const partName = pv?.params?.partName || upMesh?.params?.title || tr('未接入上游部件', 'No upstream part');
+      const meshSummary = cands.length
+        ? tr(`✓ 3D 模型就绪（${cands.length} 候选）`, `✓ 3D Mesh Ready (${cands.length})`)
+        : tr('⏳ 暂无 3D 网格（仍可看 2D 视图）', '⏳ Waiting for 3D mesh');
+      metaBox.innerHTML = `<span class="ng-preview-part-name"></span><span class="ng-preview-mesh-tag${cands.length ? ' ready' : ''}"></span>`;
+      metaBox.querySelector('.ng-preview-part-name').textContent = partName;
+      metaBox.querySelector('.ng-preview-mesh-tag').textContent = meshSummary;
+      body.append(metaBox);
+
+      const shadeField = document.createElement('label');
+      shadeField.className = 'ng-field';
+      shadeField.innerHTML = `<span>${tr('展开默认着色模式', 'Default Preview Shading')}</span><select>
+        <option value="clay">${tr('🗿 纯白雕塑白模（推荐检视结构）', '🗿 Clay White-Mesh (Structure)')}</option>
+        <option value="textured">${tr('🎨 原材质 / 烘焙贴图', '🎨 Textured / Original Material')}</option>
+        <option value="wireframe">${tr('🕸️ 白模 + 拓扑线框', '🕸️ Clay + Wireframe')}</option>
+      </select>`;
+      const shadeSel = shadeField.querySelector('select');
+      shadeSel.value = node.params?.defaultShading || 'clay';
+      shadeSel.onchange = () => {
+        node.params.defaultShading = shadeSel.value;
+        hooks.changed();
+      };
+      body.append(shadeField);
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'ng-btn cyan ng-open-part-preview-btn';
+      openBtn.dataset.compactKeep = '1';
+      openBtn.dataset.allowWhenLocked = '1';
+      openBtn.style.justifyContent = 'center';
+      openBtn.textContent = tr('🗿 展开预览：视图 + 3D 白模', '🗿 Expand Preview: Views + 3D Clay');
+      openBtn.onclick = () => partModelPreview?.open(node.id, {
+        defaultShading: node.params?.defaultShading || 'clay',
+      });
+      body.append(openBtn);
       return body;
     }
 
@@ -5691,6 +6269,7 @@ export function initNodeCanvas(hooks) {
       const btn3d = document.createElement('button');
       btn3d.type = 'button';
       btn3d.className = 'ng-btn primary';
+      btn3d.dataset.compactKeep = '1';
       btn3d.style.justifyContent = 'center';
       btn3d.textContent = '🧍 打开 3D 视口调整各部件比例与位置';
       btn3d.onclick = () => setWorkspaceMode('viewport');
@@ -5698,6 +6277,7 @@ export function initNodeCanvas(hooks) {
       const btnExp = document.createElement('button');
       btnExp.type = 'button';
       btnExp.className = 'ng-btn emerald';
+      btnExp.dataset.compactKeep = '1';
       btnExp.style.justifyContent = 'center';
       btnExp.disabled = connected.length === 0;
       btnExp.textContent = '📦 合并导出最终模型 (FBX / GLB / Blend)';
@@ -5745,6 +6325,15 @@ export function initNodeCanvas(hooks) {
 
   function render() {
     const g = currentGraph();
+    const isCompactMode = Boolean(g.compactPreviewMode);
+    root.classList.toggle('ng-compact-preview', isCompactMode);
+    const compactBtn = $('#ngCompactModeBtn');
+    if (compactBtn) {
+      compactBtn.classList.toggle('active', isCompactMode);
+      compactBtn.textContent = isCompactMode
+        ? tr('📝 展开参数', '📝 Expand Params')
+        : tr('👁️ 紧凑看图', '👁️ Compact');
+    }
     refreshTemplateSelect();
     refreshGlobalRatioSelect();
     applyWorldTransform();
@@ -5754,8 +6343,13 @@ export function initNodeCanvas(hooks) {
       const spec = NODE_SPECS[node.type];
       if (!spec) continue;
       const nodeLocked = isNodeLocked(node.id);
+      const isCollapsed = Boolean(node.params?.collapsed);
       const card = document.createElement('div');
-      card.className = 'ng-node' + (selectedNodeIds.has(node.id) ? ' selected' : '') + (nodeLocked ? ' locked' : '');
+      card.className = 'ng-node'
+        + (selectedNodeIds.has(node.id) ? ' selected' : '')
+        + (nodeLocked ? ' locked' : '')
+        + (isCollapsed ? ' collapsed' : '')
+        + (frontNodeId === node.id ? ' is-front' : '');
       card.dataset.nodeId = node.id;
       card.dataset.type = node.type;
       card.dataset.category = spec.category;
@@ -5763,6 +6357,7 @@ export function initNodeCanvas(hooks) {
       card.style.top = `${node.y}px`;
 
       card.onpointerdown = ev => {
+        bringNodeToFront(node.id);
         if (ev.button === 2) return; // handled by right-click logic
         const additive = ev.shiftKey || ev.ctrlKey || ev.metaKey;
         if (additive) {
@@ -5788,9 +6383,29 @@ export function initNodeCanvas(hooks) {
           ? `拆件：${node.params?.partName || '未命名'}`
           : (node.params?.title || spec.defaultTitle);
       const badgeText = node.params?.modBadge || spec.badge;
-      head.innerHTML = `<span class="ng-badge${node.params?.modId ? ' mod-badge' : ''}"></span><span class="ng-head-title"></span>`;
-      head.querySelector('.ng-badge').textContent = badgeText;
-      head.querySelector('.ng-head-title').textContent = titleText;
+
+      const collapseBtn = document.createElement('button');
+      collapseBtn.type = 'button';
+      collapseBtn.className = 'ng-collapse-btn';
+      collapseBtn.textContent = isCollapsed ? '▸' : '▾';
+      collapseBtn.title = isCollapsed
+        ? tr('展开全部参数设置 (快捷键 H)', 'Expand node parameters (H)')
+        : tr('折叠繁琐参数，仅保留生成效果图预览 (快捷键 H)', 'Collapse parameters to image-only preview (H)');
+      collapseBtn.onclick = ev => {
+        ev.stopPropagation();
+        node.params.collapsed = !Boolean(node.params?.collapsed);
+        hooks.changed();
+        render();
+        requestAnimationFrame(() => resolveCanvasOverlaps({fit: false}));
+      };
+
+      const badgeSpan = document.createElement('span');
+      badgeSpan.className = `ng-badge${node.params?.modId ? ' mod-badge' : ''}`;
+      badgeSpan.textContent = badgeText;
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'ng-head-title';
+      titleSpan.textContent = titleText;
+      head.append(collapseBtn, badgeSpan, titleSpan);
 
       if (nodeLocked) {
         const lockTag = document.createElement('button');
@@ -5819,6 +6434,7 @@ export function initNodeCanvas(hooks) {
       head.onpointerdown = ev => {
         if (ev.button !== 0 || ev.target.closest('button')) return;
         ev.stopPropagation();
+        bringNodeToFront(node.id);
         closeQuickMenu();
         closeCtxMenu();
         if (document.activeElement && document.activeElement !== document.body) {
@@ -6465,6 +7081,30 @@ export function initNodeCanvas(hooks) {
       return;
     }
 
+    // L: Auto-Layout all nodes cleanly without overlap
+    if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.toLowerCase() === 'l') {
+      ev.preventDefault();
+      autoLayoutCanvas({fit: true});
+      return;
+    }
+
+    // H (Blender Hide/Collapse Node): Collapse selected nodes, or toggle global Compact Preview if none selected
+    if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.toLowerCase() === 'h') {
+      ev.preventDefault();
+      const g = currentGraph();
+      if (selectedNodeIds.size) {
+        const targets = [...selectedNodeIds].map(id => getNode(g, id)).filter(Boolean);
+        const shouldCollapse = targets.some(n => !n.params?.collapsed);
+        for (const n of targets) n.params.collapsed = shouldCollapse;
+        hooks.changed();
+        render();
+        requestAnimationFrame(() => resolveCanvasOverlaps({fit: false}));
+      } else {
+        toggleCompactPreviewMode();
+      }
+      return;
+    }
+
     // F / Home / . : Focus selected or Fit all
     if (!ev.ctrlKey && !ev.metaKey && (ev.key.toLowerCase() === 'f' || ev.key === 'Home' || ev.key === '.')) {
       ev.preventDefault();
@@ -6482,7 +7122,7 @@ export function initNodeCanvas(hooks) {
     const my = ev.clientY - rect.top;
     const prevZoom = vp.zoom || 1;
     const factor = ev.deltaY < 0 ? 1.09 : 0.91;
-    const nextZoom = Math.max(0.35, Math.min(1.65, prevZoom * factor));
+    const nextZoom = Math.max(0.18, Math.min(1.8, prevZoom * factor));
     vp.panX = Math.round(mx - ((mx - vp.panX) / prevZoom) * nextZoom);
     vp.panY = Math.round(my - ((my - vp.panY) / prevZoom) * nextZoom);
     vp.zoom = Number(nextZoom.toFixed(3));
@@ -6498,13 +7138,16 @@ export function initNodeCanvas(hooks) {
     if (!pool.length) return;
     const rect = stageEl.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
+    const measured = measureDomNodeSizes();
+    const compact = Boolean(g.compactPreviewMode);
+    const dimOf = n => measured.get(n.id) || estimateNodeSize(n, {compact});
     const minX = Math.min(...pool.map(n => n.x)) - 50;
     const minY = Math.min(...pool.map(n => n.y)) - 50;
-    const maxX = Math.max(...pool.map(n => n.x + 340)) + 50;
-    const maxY = Math.max(...pool.map(n => n.y + 320)) + 50;
+    const maxX = Math.max(...pool.map(n => n.x + dimOf(n).width)) + 50;
+    const maxY = Math.max(...pool.map(n => n.y + dimOf(n).height)) + 50;
     const bw = Math.max(400, maxX - minX);
     const bh = Math.max(300, maxY - minY);
-    const zoom = Math.max(0.38, Math.min(1.08, Math.min(rect.width / bw, rect.height / bh)));
+    const zoom = Math.max(0.18, Math.min(1.08, Math.min(rect.width / bw, rect.height / bh)));
     g.viewport = {
       zoom: Number(zoom.toFixed(3)),
       panX: Math.round((rect.width - bw * zoom) / 2 - minX * zoom),
@@ -6862,6 +7505,13 @@ export function initNodeCanvas(hooks) {
   $('#ngRedoBtn').onclick = redo;
   $('#ngDeleteSelected').onclick = () => deleteNodesByIds([...selectedNodeIds]);
   $('#ngFitCanvas').onclick = () => fitCanvas(selectedNodeIds.size > 0);
+  $('#ngAutoLayoutBtn').onclick = () => autoLayoutCanvas({fit: true});
+  $('#ngCompactModeBtn').onclick = () => toggleCompactPreviewMode();
+  $('#ngGalleryBtn').onclick = () => openMultiViewInspector(null, null, {matrixAll: true});
+  const menuAutoLayout = $('#ngMenuAutoLayout');
+  if (menuAutoLayout) menuAutoLayout.onclick = () => autoLayoutCanvas({fit: true});
+  const menuToggleCompact = $('#ngMenuToggleCompact');
+  if (menuToggleCompact) menuToggleCompact.onclick = () => toggleCompactPreviewMode();
   $('#ngInspectAllViewsBtn').onclick = () => openMultiViewInspector(null, null, {matrixAll: true});
   $('#ngExportViewsBtn').onclick = () => openExportViewsModal();
   $('#ngBlenderMcpBtn').onclick = () => void openBlenderMcpModal();
@@ -7000,6 +7650,8 @@ export function initNodeCanvas(hooks) {
     render,
     clearBlobUrls,
     fitCanvas: () => fitCanvas(false),
+    autoLayout: opts => autoLayoutCanvas(opts),
+    resolveOverlaps: opts => resolveCanvasOverlaps(opts),
     setWorkspaceMode,
     getWorkspaceMode: () => activeMode,
   };

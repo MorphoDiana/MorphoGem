@@ -1414,8 +1414,23 @@ app.whenReady().then(async () => {
         sel.dispatchEvent(new Event('change', { bubbles: true }));
       })()`);
       await new Promise(r => setTimeout(r, 250));
-      const deluxeNodeCount = await workbenchView.webContents.executeJavaScript(`document.querySelectorAll('#ngNodesLayer .ng-node').length`);
-      wbCheck.deluxeTemplateNodes = deluxeNodeCount;
+      const deluxeCheck = await workbenchView.webContents.executeJavaScript(`(() => {
+        const cards = [...document.querySelectorAll('#ngNodesLayer .ng-node')];
+        const rects = cards.map(el => ({ id: el.dataset.nodeId, r: el.getBoundingClientRect() }));
+        let domOverlaps = 0;
+        for (let i = 0; i < rects.length; i++) {
+          for (let j = i + 1; j < rects.length; j++) {
+            const a = rects[i].r;
+            const b = rects[j].r;
+            const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+            const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+            if (ox > 2 && oy > 2) domOverlaps++;
+          }
+        }
+        return { count: cards.length, domOverlaps };
+      })()`);
+      wbCheck.deluxeTemplateNodes = deluxeCheck.count;
+      wbCheck.deluxeZeroOverlap = deluxeCheck.domOverlaps === 0;
       // Verify Smart Mesh UV/Retexture controls render when switching a tripo_mesh node to 'smart'
       const smartCheck = await workbenchView.webContents.executeJavaScript(`(() => {
         const meshCard = document.querySelector('#ngNodesLayer .ng-node[data-type="tripo_mesh"]');
@@ -1473,10 +1488,86 @@ app.whenReady().then(async () => {
         const hasModelScorer = !!document.querySelector('#ngNodesLayer .ng-node[data-type="model_scorer"]');
         const hasThresholdInput = !!document.querySelector('#ngNodesLayer .ng-node[data-type="model_scorer"] .ng-scorer-threshold-input');
         const hasBlenderMcpToolbarBtn = !!document.getElementById('ngBlenderMcpBtn');
+
+        // Verify v2.5.0-beta.3 Pre-Assembly Single-Part Views x 3D Clay Preview (0 canvases on node cards!)
+        const cardCanvasesBefore = document.querySelectorAll('#ngNodesLayer canvas').length;
+        const openPreviewBtn = document.querySelector('#ngNodesLayer .ng-node[data-type="blender_model"] .ng-open-part-preview-btn');
+        openPreviewBtn?.click();
+        const pmpDlg = document.getElementById('ngPartModelPreviewDialog');
+        const pmpOpened = Boolean(pmpDlg?.open);
+        const clayBtn = document.getElementById('pmpClayBtn');
+        const texBtn = document.getElementById('pmpTexBtn');
+        const wireBtn = document.getElementById('pmpWireBtn');
+        const pmpCanvas = document.querySelector('#pmpCanvasHost canvas.pmp-webgl-canvas');
+        const clayDefaultActive = Boolean(clayBtn?.classList.contains('active'));
+        texBtn?.click();
+        const texSwitched = Boolean(texBtn?.classList.contains('active'));
+        wireBtn?.click();
+        const wireSwitched = Boolean(wireBtn?.classList.contains('active'));
+        clayBtn?.click();
+        const clayBack = Boolean(clayBtn?.classList.contains('active'));
+        const frontCamBtn = document.querySelector('#pmpCamBar .pmp-cam-btn[data-cam="front"]');
+        frontCamBtn?.click();
+        const frontCamActive = Boolean(frontCamBtn?.classList.contains('active'));
+        document.getElementById('pmpCloseBtn')?.click();
+        const pmpClosed = Boolean(pmpDlg && !pmpDlg.open);
+
+        // Spawn a dedicated model_preview node via Shift+A quick palette and verify zero WebGL canvases on cards
+        document.activeElement?.blur?.();
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'A', code: 'KeyA', shiftKey: true, bubbles: true }));
+        const quickMenuVisible = !document.getElementById('ngQuickMenu')?.hidden;
+        const quickSearch = document.getElementById('ngQuickSearch');
+        if (quickSearch) {
+          quickSearch.value = 'model_preview';
+          quickSearch.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const firstQuickItem = document.querySelector('#ngQuickList .ng-quick-item');
+        firstQuickItem?.click();
+        const hasModelPreviewNodeBtn = !!document.querySelector('#ngNodesLayer .ng-node[data-type="model_preview"] .ng-open-part-preview-btn');
+        const cardCanvasesAfter = document.querySelectorAll('#ngNodesLayer canvas').length;
+        const modelCardCanvases = document.querySelectorAll('#ngNodesLayer .ng-node[data-type="model_preview"] canvas, #ngNodesLayer .ng-node[data-type="blender_model"] canvas, #ngNodesLayer .ng-node[data-type="model_scorer"] canvas').length;
+
         const tplSel = document.getElementById('ngTemplateSelect');
         tplSel.value = 'mask_custom_split';
         tplSel.dispatchEvent(new Event('change', { bubbles: true }));
-        return { hasAutoSplit, hasConfirmBtn, hasBlenderModel, stageStepCount, hasModelScorer, hasThresholdInput, hasBlenderMcpToolbarBtn };
+        const pmpDebug = {
+          cardCanvasesBefore,
+          cardCanvasesAfter,
+          modelCardCanvases,
+          pmpOpened,
+          hasPmpCanvas: Boolean(pmpCanvas),
+          clayDefaultActive,
+          texSwitched,
+          wireSwitched,
+          clayBack,
+          frontCamActive,
+          pmpClosed,
+          quickMenuVisible,
+          hasModelPreviewNodeBtn,
+        };
+        return {
+          hasAutoSplit,
+          hasConfirmBtn,
+          hasBlenderModel,
+          stageStepCount,
+          hasModelScorer,
+          hasThresholdInput,
+          hasBlenderMcpToolbarBtn,
+          pmpDebug,
+          preAssemblyClayPreviewOk: Boolean(
+            modelCardCanvases === 0 &&
+            cardCanvasesAfter === cardCanvasesBefore &&
+            pmpOpened &&
+            pmpCanvas &&
+            clayDefaultActive &&
+            texSwitched &&
+            wireSwitched &&
+            clayBack &&
+            frontCamActive &&
+            pmpClosed &&
+            hasModelPreviewNodeBtn
+          ),
+        };
       })()`);
       wbCheck.blenderMcpPipelineOk = Boolean(
         blenderMcpCheck.hasAutoSplit &&
@@ -1487,6 +1578,8 @@ app.whenReady().then(async () => {
         blenderMcpCheck.hasThresholdInput &&
         blenderMcpCheck.hasBlenderMcpToolbarBtn
       );
+      wbCheck.preAssemblyClayPreviewOk = Boolean(blenderMcpCheck.preAssemblyClayPreviewOk);
+      if (!wbCheck.preAssemblyClayPreviewOk) wbCheck.pmpDebug = blenderMcpCheck.pmpDebug;
       await new Promise(r => setTimeout(r, 550));
       // Test real end-to-end lock -> per-node buttons stay enabled -> single-node unlock clears lock!
       const curBytes = await (await fetch(`${workbenchSrv.url}/api/session/file`, { headers: { host: new URL(workbenchSrv.url).host } })).arrayBuffer();
@@ -1621,9 +1714,27 @@ app.whenReady().then(async () => {
         const saveDlgOpen = Boolean(saveDlg?.open);
         if (saveDlg?.open) saveDlg.close();
 
+        const hasAutoLayoutBtn = !!document.getElementById('ngAutoLayoutBtn');
+        const hasCompactModeBtn = !!document.getElementById('ngCompactModeBtn');
+        const hasGalleryBtn = !!document.getElementById('ngGalleryBtn');
+        const expandedAvgH = (() => {
+          const pvCards = [...document.querySelectorAll('#ngNodesLayer .ng-node[data-type="part_views"]')];
+          return pvCards.length ? Math.round(pvCards.reduce((s, c) => s + c.offsetHeight, 0) / pvCards.length) : 0;
+        })();
+        document.getElementById('ngCompactModeBtn')?.click();
+        const compactClassOn = document.getElementById('nodeGraphWorkspace')?.classList.contains('ng-compact-preview') || false;
+        const compactAvgH = (() => {
+          const pvCards = [...document.querySelectorAll('#ngNodesLayer .ng-node[data-type="part_views"]')];
+          return pvCards.length ? Math.round(pvCards.reduce((s, c) => s + c.offsetHeight, 0) / pvCards.length) : 0;
+        })();
+        document.getElementById('ngCompactModeBtn')?.click();
+
         return {
-          blenderUiMenusOk: hasFileMenu && hasEditMenu && saveTplInEditMenu && hasCanvasTab && hasViewportTab && slimToolbarBtns <= 8,
+          blenderUiMenusOk: hasFileMenu && hasEditMenu && saveTplInEditMenu && hasCanvasTab && hasViewportTab && slimToolbarBtns <= 11 && hasAutoLayoutBtn && hasCompactModeBtn && hasGalleryBtn,
           slimToolbarBtns,
+          compactModeWorked: compactClassOn && expandedAvgH > 0 && compactAvgH < expandedAvgH * 0.72,
+          expandedAvgH,
+          compactAvgH,
           boxVisibleDuringDrag,
           boxSelectedCount,
           ctxOpen,
@@ -1633,6 +1744,7 @@ app.whenReady().then(async () => {
         };
       })()`);
       wbCheck.blenderUiMenusOk = blenderUiCheck.blenderUiMenusOk;
+      wbCheck.compactModeWorked = blenderUiCheck.compactModeWorked;
       wbCheck.boxSelectedCount = blenderUiCheck.boxSelectedCount;
       wbCheck.boxSelectAndContextMenuOk = Boolean(
         blenderUiCheck.boxVisibleDuringDrag &&
@@ -1727,11 +1839,13 @@ app.whenReady().then(async () => {
         !wbCheck.headerNoOverlap ||
         wbCheck.renderedNodeCardsAfterAdd <= wbCheck.renderedNodeCardsBefore ||
         wbCheck.deluxeTemplateNodes !== 16 ||
+        !wbCheck.deluxeZeroOverlap ||
         !wbCheck.smartUvRetexRendered ||
         !wbCheck.parametricRatioReady ||
         wbCheck.splitRefineDesignNodes !== 2 ||
         wbCheck.splitRefineSixViewCells !== 6 ||
         !wbCheck.blenderMcpPipelineOk ||
+        !wbCheck.preAssemblyClayPreviewOk ||
         !wbCheck.hasMaskNode ||
         !wbCheck.hasImportTripoBtn ||
         !wbCheck.hasVpRigBtn ||
@@ -1747,6 +1861,7 @@ app.whenReady().then(async () => {
         !wbCheck.nativeAppMenuRemoved ||
         !wbCheck.singleTopbarNoSeam ||
         !wbCheck.blenderUiMenusOk ||
+        !wbCheck.compactModeWorked ||
         !wbCheck.boxSelectAndContextMenuOk
       ) {
         throw new Error('Workbench UI layout, Blender UI, box-select/context-menu, template-switch, or tab-switch check failed: ' + JSON.stringify(wbCheck));

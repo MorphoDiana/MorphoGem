@@ -14,18 +14,28 @@ import {
 } from '../public/mgem-project.mjs';
 import {
   BUILTIN_BRANCH_PRESETS,
+  autoLayoutNodeGraph,
+  connectPorts,
   connectedAssemblyMeshes,
+  createNode,
   createTemplateGraph,
+  disconnectEdge,
   ensureNodeGraph,
+  estimateNodeSize,
   getNode,
   getViewKeysForNode,
   incomingEdges,
+  isMeshNodeType,
   nodeInputStamp,
   nodeStatus,
   pruneUnusedGraphDocuments,
   registerGraphDocument,
   resolveDownstreamScorerNode,
+  resolveNodeOverlaps,
+  resolveUpstreamMeshNode,
+  resolveUpstreamViewsNode,
   selectAiPipelineTargets,
+  syncAutoSplitDownstreamBranches,
 } from '../public/node-graph.mjs';
 import {
   buildNodeGraphViewsPrompt,
@@ -325,4 +335,117 @@ test('Zero JP/KR characters & zero hardcoded D:\\ paths across new Skills and at
     assert.ok(!JP_KR_REGEX.test(txt), `Found forbidden JP/KR characters in ${fp}`);
     assert.ok(!/d:\\(model_blender|morphogem|ai_tripo)/i.test(txt), `Found hardcoded D:\\ path in ${fp}`);
   }
+});
+
+function countOverlappingPairs(graph, {compact = false} = {}) {
+  const boxes = graph.nodes.map(n => {
+    const sz = estimateNodeSize(n, {compact});
+    return {id: n.id, x1: n.x, y1: n.y, x2: n.x + sz.width, y2: n.y + sz.height};
+  });
+  let overlaps = 0;
+  for (let i = 0; i < boxes.length; i++) {
+    for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i];
+      const b = boxes[j];
+      const ox = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+      const oy = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+      if (ox > 0 && oy > 0) overlaps++;
+    }
+  }
+  return overlaps;
+}
+
+test('All templates, 8-part BOM spawn, and autoLayoutNodeGraph produce zero overlapping node bounding boxes', () => {
+  const presets = [
+    'blender_mcp_auto_pipeline',
+    'split_refine_pipeline',
+    'deluxe_composite',
+    'standard_split',
+    'mask_custom_split',
+    'single_prop',
+  ];
+  for (const p of presets) {
+    const g = createTemplateGraph(p);
+    assert.equal(countOverlappingPairs(g), 0, `Template ${p} must start with 0 overlapping node boxes`);
+  }
+
+  // Spawn 8 BOM parts into blender_mcp_auto_pipeline and verify zero overlaps!
+  const big = createTemplateGraph('blender_mcp_auto_pipeline');
+  const autoNode = big.nodes.find(n => n.type === 'auto_split');
+  autoNode.data.bomParts = Array.from({length: 8}, (_, i) => ({
+    partId: `bom_part_${i + 1}`,
+    partName: `硬表面组件 ${i + 1}`,
+    surfaceType: 'hard_surface',
+    symmetryX: i % 2 === 0,
+    viewCount: 6,
+    splitHint: '独立拆出',
+  }));
+  syncAutoSplitDownstreamBranches(big, autoNode.id);
+  assert.equal(countOverlappingPairs(big), 0, '8-part BOM pipeline must have 0 overlapping node boxes');
+
+  // Intentionally stack all nodes onto the exact same coordinate, then test resolveNodeOverlaps & autoLayoutNodeGraph
+  for (const n of big.nodes) { n.x = 400; n.y = 100; }
+  assert.ok(countOverlappingPairs(big) > 0);
+  resolveNodeOverlaps(big);
+  assert.equal(countOverlappingPairs(big), 0, 'resolveNodeOverlaps must eliminate all vertical collisions');
+
+  for (const n of big.nodes) { n.x = 200; n.y = 200; }
+  autoLayoutNodeGraph(big, {compact: true});
+  assert.equal(countOverlappingPairs(big, {compact: true}), 0, 'compact autoLayoutNodeGraph must produce 0 overlaps');
+});
+
+test('Pre-assembly model_preview node resolves upstream views/mesh, passes through to assembly_export, validates, and auto-layouts with 0 overlaps', async () => {
+  const project = createNewProject({name: 'PreviewNodeTest', preset: 'blender_mcp_auto_pipeline'});
+  const files = new Map();
+  const g = ensureNodeGraph(project);
+
+  const pv = g.nodes.find(n => n.type === 'part_views');
+  const bm = g.nodes.find(n => n.type === 'blender_model');
+  const sc = resolveDownstreamScorerNode(g, bm.id);
+  const asm = g.nodes.find(n => n.type === 'assembly_export');
+  assert.ok(pv && bm && sc && asm);
+
+  // Populate 6 views + 3D mesh candidate
+  for (const k of getViewKeysForNode(pv)) {
+    pv.data.views[k] = await registerGraphDocument(project, files, `${k}.png`, new Uint8Array(PNG_RED_1X1), 'pv');
+  }
+  const meshDoc = await registerGraphDocument(project, files, 'clay_part.fbx', new Uint8Array(Buffer.from('Kaydara FBX Binary  \0', 'utf8')), 'bm');
+  bm.data.candidates = [{id: 'cand_1', name: 'clay_part.fbx', stage: 'clay', ...meshDoc, resources: []}];
+  bm.data.selectedId = 'cand_1';
+
+  // Disconnect branch from assembly_export (pre-assembly state!)
+  const asmEdge = g.edges.find(e => e.fromNode === sc.id && e.toNode === asm.id);
+  assert.ok(asmEdge);
+  disconnectEdge(g, asmEdge.id);
+  assert.equal(connectedAssemblyMeshes(g).length, 0, 'Disconnected branch must not appear in assembly_export yet');
+
+  // Wire into standalone model_preview node (no assembly wire, no explicit views wire!)
+  const preview = createNode('model_preview', 2000, 120, {title: '单件白模预检'});
+  g.nodes.push(preview);
+  connectPorts(g, sc.id, 'mesh', preview.id, 'mesh');
+
+  assert.equal(isMeshNodeType('model_preview'), true);
+  assert.equal(resolveUpstreamMeshNode(g, preview.id)?.id, bm.id);
+  assert.equal(resolveUpstreamViewsNode(g, preview.id)?.id, pv.id);
+  assert.equal(nodeStatus(g, preview.id).state, 'ready');
+  assert.ok(nodeInputStamp(g, preview.id).includes(meshDoc.sha256));
+
+  // Connect model_preview downstream to assembly_export -> passthrough must preserve mesh + scorer
+  connectPorts(g, preview.id, 'mesh', asm.id, 'meshes');
+  const connected = connectedAssemblyMeshes(g);
+  assert.equal(connected.length, 1);
+  assert.equal(connected[0].meshNodeId, bm.id);
+  assert.equal(connected[0].scorerNodeId, sc.id);
+
+  // Auto-layout must place model_preview in its own preview column with 0 overlaps
+  autoLayoutNodeGraph(g);
+  assert.equal(countOverlappingPairs(g), 0, 'Pipeline with model_preview must have 0 overlaps');
+  assert.ok(preview.x > sc.x, 'model_preview should sit to the right of model_scorer');
+  assert.ok(asm.x > preview.x, 'assembly_export should sit to the right of model_preview');
+
+  // Validate & pack/unpack roundtrip
+  await validateProject(project, files);
+  const packed = await packProject(project, files);
+  const unpacked = await unpackProject(packed.bytes);
+  assert.ok(unpacked.project.nodeGraph.nodes.some(n => n.type === 'model_preview'));
 });

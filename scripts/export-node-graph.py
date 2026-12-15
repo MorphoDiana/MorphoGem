@@ -153,7 +153,7 @@ def run(source_mgem, out_dir, assembly_node_id=''):
             return None
         if nd.get('type') in ('tripo_mesh', 'tripo_retexture', 'blender_model'):
             return nd
-        if nd.get('type') == 'model_scorer':
+        if nd.get('type') in ('model_scorer', 'model_preview'):
             m_e = next((x for x in edges if x.get('toNode') == nid and x.get('toPort') == 'mesh'), None)
             if m_e:
                 return resolve_upstream_mesh_node(m_e['fromNode'], seen)

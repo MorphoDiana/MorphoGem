@@ -172,6 +172,17 @@ export const NODE_SPECS = Object.freeze({
     ],
     outputs: [{id: 'mesh', label: '已上色 3D 网格', kind: 'mesh'}],
   },
+  model_preview: {
+    type: 'model_preview',
+    category: 'preview',
+    badge: '白模预览',
+    defaultTitle: '单件视图与白模预览',
+    inputs: [
+      {id: 'mesh', label: '待检视 3D 网格', kind: 'mesh'},
+      {id: 'views', label: '对照多视图（可选）', kind: 'views'},
+    ],
+    outputs: [{id: 'mesh', label: '透传 3D 网格', kind: 'mesh'}],
+  },
   assembly_export: {
     type: 'assembly_export',
     category: 'output',
@@ -424,6 +435,12 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       completedStamp: '',
       runtimeStatus: '',
     };
+  } else if (type === 'model_preview') {
+    base.params = {
+      title: overrides.title || spec.defaultTitle,
+      defaultShading: overrides.defaultShading === 'textured' || overrides.defaultShading === 'wireframe' ? overrides.defaultShading : 'clay',
+    };
+    base.data = {};
   } else if (type === 'assembly_export') {
     base.params = {
       title: overrides.title || spec.defaultTitle,
@@ -435,6 +452,344 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
     };
   }
   return base;
+}
+
+/**
+ * Estimates rendered DOM width & height for any node card (expanded or collapsed/compact)
+ * so auto-layout and spawn routines never stack cards on top of each other.
+ */
+export function estimateNodeSize(node, {compact = false} = {}) {
+  const type = node?.type || 'part_views';
+  const width = (type === 'source_image' || type === 'style_ref' || type === 'ratio_ref')
+    ? 280
+    : type === 'part_design'
+      ? 326
+      : type === 'assembly_export'
+        ? 330
+        : 316;
+
+  const isCompact = Boolean(compact || node?.params?.collapsed);
+  if (isCompact) {
+    if (type === 'source_image' || type === 'style_ref' || type === 'ratio_ref' || type === 'mask_ref') {
+      return {width, height: 265};
+    }
+    if (type === 'auto_split') return {width, height: 245};
+    if (type === 'part_design') return {width, height: 345};
+    if (type === 'part_views') {
+      return {width, height: Number(node?.params?.viewCount) === 6 ? 355 : 270};
+    }
+    if (type === 'balance_views') return {width, height: 325};
+    if (type === 'blender_model') return {width, height: 225};
+    if (type === 'model_scorer') return {width, height: node?.data?.boardImage ? 335 : 225};
+    if (type === 'tripo_mesh' || type === 'tripo_retexture') return {width, height: 215};
+    if (type === 'model_preview') return {width, height: 235};
+    if (type === 'assembly_export') return {width, height: 245};
+    return {width, height: 240};
+  }
+
+  if (type === 'source_image') return {width, height: 310};
+  if (type === 'style_ref' || type === 'ratio_ref') return {width, height: 365};
+  if (type === 'mask_ref') return {width, height: node?.data?.image ? 450 : 375};
+  if (type === 'auto_split') {
+    const bomLen = Array.isArray(node?.data?.bomParts) ? node.data.bomParts.length : 0;
+    return {width, height: 470 + Math.min(10, bomLen) * 32};
+  }
+  if (type === 'part_design') {
+    const hasImg = Boolean(node?.data?.image?.path);
+    const hasRevs = Array.isArray(node?.data?.revisions) && node.data.revisions.length > 0;
+    return {width, height: (hasImg ? 790 : 650) + (hasRevs ? 34 : 0)};
+  }
+  if (type === 'part_views') {
+    const is6 = Number(node?.params?.viewCount) === 6;
+    return {width, height: is6 ? 710 : 600};
+  }
+  if (type === 'balance_views') return {width, height: 590};
+  if (type === 'blender_model') return {width, height: 485};
+  if (type === 'model_scorer') return {width, height: node?.data?.boardImage ? 640 : 475};
+  if (type === 'tripo_mesh') return {width, height: 615};
+  if (type === 'tripo_retexture') return {width, height: 445};
+  if (type === 'model_preview') return {width, height: 320};
+  if (type === 'assembly_export') return {width, height: 420};
+  return {width, height: 480};
+}
+
+function resolveNodeDim(node, measuredSizes, compact) {
+  const est = estimateNodeSize(node, {compact});
+  if (measuredSizes && typeof measuredSizes.get === 'function') {
+    const m = measuredSizes.get(node.id);
+    if (m && Number.isFinite(m.width) && Number.isFinite(m.height) && m.width > 80 && m.height > 60) {
+      return {width: Math.ceil(m.width), height: Math.ceil(m.height)};
+    }
+  }
+  return est;
+}
+
+/**
+ * Sweeps nodes top-to-bottom and pushes down any vertically colliding cards sharing an X band
+ * without disturbing custom horizontal column arrangement.
+ */
+export function resolveNodeOverlaps(graph, {measuredSizes = null, compact = false, minGapY = 38} = {}) {
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  if (nodes.length < 2) return 0;
+
+  const sorted = [...nodes].sort((a, b) => (a.y - b.y) || (a.x - b.x) || String(a.id).localeCompare(String(b.id)));
+  const placed = [];
+  let movedCount = 0;
+
+  for (const node of sorted) {
+    const dim = resolveNodeDim(node, measuredSizes, compact);
+    let nextY = Math.round(Number(node.y) || 0);
+    for (const prev of placed) {
+      const overlapX = Math.min(node.x + dim.width, prev.x + prev.w) - Math.max(node.x, prev.x);
+      if (overlapX > 16) {
+        const minAllowedY = prev.y + prev.h + minGapY;
+        if (nextY < minAllowedY) {
+          nextY = minAllowedY;
+        }
+      }
+    }
+    if (nextY !== Math.round(Number(node.y) || 0)) {
+      node.y = nextY;
+      movedCount++;
+    }
+    placed.push({x: node.x, y: node.y, w: dim.width, h: dim.height});
+  }
+  return movedCount;
+}
+
+/**
+ * Organizes the entire node graph into clean, zero-overlap topological columns & horizontal part lanes.
+ * Respects BOM order when `auto_split` is present and real DOM dimensions when `measuredSizes` is passed.
+ */
+export function autoLayoutNodeGraph(graph, {measuredSizes = null, compact = false, colGap = 76, rowGap = 44} = {}) {
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  if (!nodes.length) return graph;
+
+  const sizeOf = n => resolveNodeDim(n, measuredSizes, compact);
+  const visited = new Set();
+
+  // 1. Left Reference Column (`x = 50`)
+  const refOrder = ['source_image', 'mask_ref', 'style_ref', 'ratio_ref'];
+  const refNodes = nodes
+    .filter(n => refOrder.includes(n.type))
+    .sort((a, b) => (refOrder.indexOf(a.type) - refOrder.indexOf(b.type)) || (a.y - b.y));
+
+  let refY = 50;
+  let refMaxW = 280;
+  for (const rn of refNodes) {
+    const sz = sizeOf(rn);
+    rn.x = 50;
+    rn.y = Math.round(refY);
+    refY += sz.height + Math.min(rowGap, 36);
+    refMaxW = Math.max(refMaxW, sz.width);
+    visited.add(rn.id);
+  }
+
+  // 2. Stage 0 Auto-Split Column (if present)
+  const autoSplitNodes = nodes
+    .filter(n => n.type === 'auto_split')
+    .sort((a, b) => (a.y - b.y) || String(a.id).localeCompare(String(b.id)));
+  const autoSplitX = refNodes.length ? (50 + refMaxW + colGap) : 50;
+  let autoMaxW = 0;
+  for (const an of autoSplitNodes) {
+    an.x = Math.round(autoSplitX);
+    autoMaxW = Math.max(autoMaxW, sizeOf(an).width);
+    visited.add(an.id);
+  }
+
+  const partStartX = autoSplitNodes.length
+    ? Math.round(autoSplitX + autoMaxW + colGap)
+    : refNodes.length
+      ? Math.round(50 + refMaxW + colGap)
+      : 50;
+
+  // 3. Determine active stage columns for horizontal part lanes
+  const stageOf = n => {
+    if (n.type === 'part_design') return 'design';
+    if (n.type === 'part_views' || n.type === 'balance_views') return 'views';
+    if (n.type === 'blender_model' || n.type === 'tripo_mesh') return 'mesh';
+    if (n.type === 'model_scorer' || n.type === 'tripo_retexture') return 'post';
+    if (n.type === 'model_preview') return 'preview';
+    return 'extra';
+  };
+  const stageOrder = ['design', 'views', 'mesh', 'post', 'preview'];
+  const activeStages = stageOrder.filter(st => nodes.some(n => stageOf(n) === st));
+  const colX = {};
+  let cx = partStartX;
+  for (const st of activeStages) {
+    colX[st] = Math.round(cx);
+    const maxW = Math.max(316, ...nodes.filter(n => stageOf(n) === st).map(n => sizeOf(n).width));
+    cx += maxW + colGap;
+  }
+
+  // 4. Build ordered part roots (BOM order first, then existing Y order)
+  const bomDesignOrder = new Map();
+  let bomRank = 0;
+  for (const an of autoSplitNodes) {
+    for (const br of an.data?.spawnedBranches || []) {
+      if (br?.designNodeId && !bomDesignOrder.has(br.designNodeId)) {
+        bomDesignOrder.set(br.designNodeId, bomRank++);
+      }
+    }
+  }
+  const designRoots = nodes
+    .filter(n => n.type === 'part_design' && !visited.has(n.id))
+    .sort((a, b) => {
+      const ra = bomDesignOrder.has(a.id) ? bomDesignOrder.get(a.id) : 99999;
+      const rb = bomDesignOrder.has(b.id) ? bomDesignOrder.get(b.id) : 99999;
+      return (ra - rb) || (a.y - b.y) || String(a.id).localeCompare(String(b.id));
+    });
+
+  const standaloneViewRoots = nodes
+    .filter(n => {
+      if (n.type !== 'part_views' || visited.has(n.id)) return false;
+      const se = incomingEdges(graph, n.id, 'source')[0];
+      const up = se ? getNode(graph, se.fromNode) : null;
+      return up?.type !== 'part_design';
+    })
+    .sort((a, b) => (a.y - b.y) || String(a.id).localeCompare(String(b.id)));
+
+  // Trace each root into 1+ cleanly aligned horizontal sub-rows
+  const laneStartY = 50;
+  let curY = laneStartY;
+
+  const collectDownstreamSubRows = (startNode) => {
+    visited.add(startNode.id);
+    if (startNode.type === 'part_design') {
+      const downViews = outgoingEdges(graph, startNode.id, 'image')
+        .map(e => getNode(graph, e.toNode))
+        .filter(n => n?.type === 'part_views' && !visited.has(n.id));
+      if (!downViews.length) return [[startNode]];
+      const rows = [];
+      downViews.forEach((pv, idx) => {
+        const sub = collectDownstreamSubRows(pv);
+        if (idx === 0) {
+          sub[0].unshift(startNode);
+        }
+        rows.push(...sub);
+      });
+      return rows;
+    }
+    if (startNode.type === 'part_views') {
+      const downMeshes = outgoingEdges(graph, startNode.id, 'views')
+        .map(e => getNode(graph, e.toNode))
+        .filter(n => (n?.type === 'blender_model' || n?.type === 'tripo_mesh') && !visited.has(n.id));
+      if (!downMeshes.length) return [[startNode]];
+      const rows = [];
+      downMeshes.forEach((mn, idx) => {
+        const sub = collectDownstreamSubRows(mn);
+        if (idx === 0) {
+          sub[0].unshift(startNode);
+        }
+        rows.push(...sub);
+      });
+      return rows;
+    }
+    if (startNode.type === 'blender_model' || startNode.type === 'tripo_mesh') {
+      const downPosts = outgoingEdges(graph, startNode.id, 'mesh')
+        .map(e => getNode(graph, e.toNode))
+        .filter(n => (n?.type === 'model_scorer' || n?.type === 'tripo_retexture' || n?.type === 'model_preview') && !visited.has(n.id));
+      if (!downPosts.length) return [[startNode]];
+      const rows = [];
+      downPosts.forEach((pn, idx) => {
+        const sub = collectDownstreamSubRows(pn);
+        if (idx === 0) sub[0].unshift(startNode);
+        rows.push(...sub);
+      });
+      return rows;
+    }
+    if (startNode.type === 'model_scorer' || startNode.type === 'tripo_retexture') {
+      const downPreviews = outgoingEdges(graph, startNode.id, 'mesh')
+        .map(e => getNode(graph, e.toNode))
+        .filter(n => n?.type === 'model_preview' && !visited.has(n.id));
+      if (!downPreviews.length) return [[startNode]];
+      const rows = [];
+      downPreviews.forEach((pr, idx) => {
+        visited.add(pr.id);
+        if (idx === 0) rows.push([startNode, pr]);
+        else rows.push([pr]);
+      });
+      return rows;
+    }
+    return [[startNode]];
+  };
+
+  for (const rootNode of [...designRoots, ...standaloneViewRoots]) {
+    if (visited.has(rootNode.id)) continue;
+    const subRows = collectDownstreamSubRows(rootNode);
+    for (const rowNodes of subRows) {
+      let rowMaxH = 0;
+      for (const rn of rowNodes) {
+        const st = stageOf(rn);
+        rn.x = colX[st] ?? partStartX;
+        rn.y = Math.round(curY);
+        rowMaxH = Math.max(rowMaxH, sizeOf(rn).height);
+      }
+      curY += rowMaxH + rowGap;
+    }
+  }
+
+  // 5. Place balance_views cleanly below the part lanes
+  const balanceNodes = nodes
+    .filter(n => n.type === 'balance_views' && !visited.has(n.id))
+    .sort((a, b) => (a.y - b.y));
+  for (const bn of balanceNodes) {
+    bn.x = colX.views ?? partStartX;
+    bn.y = Math.round(curY);
+    curY += sizeOf(bn).height + rowGap;
+    visited.add(bn.id);
+  }
+
+  // 6. Place any remaining unvisited non-assembly nodes cleanly so nothing is stranded or overlapping
+  const orphans = nodes
+    .filter(n => n.type !== 'assembly_export' && !visited.has(n.id))
+    .sort((a, b) => (a.y - b.y) || (a.x - b.x));
+  for (const on of orphans) {
+    const st = stageOf(on);
+    on.x = colX[st] ?? partStartX;
+    on.y = Math.round(curY);
+    curY += sizeOf(on).height + rowGap;
+    visited.add(on.id);
+  }
+
+  const partBandBottom = Math.max(curY - rowGap, laneStartY + 340);
+
+  // 7. Vertically center auto_split (or stack if multiple)
+  if (autoSplitNodes.length === 1) {
+    const an = autoSplitNodes[0];
+    const sz = sizeOf(an);
+    an.y = Math.max(50, Math.round(laneStartY + (partBandBottom - laneStartY - sz.height) / 2));
+  } else if (autoSplitNodes.length > 1) {
+    let ay = 50;
+    for (const an of autoSplitNodes) {
+      an.y = Math.round(ay);
+      ay += sizeOf(an).height + rowGap;
+    }
+  }
+
+  // 8. Place assembly_export to the right of the rightmost pipeline column
+  const nonAsmNodes = nodes.filter(n => n.type !== 'assembly_export');
+  const maxRightX = nonAsmNodes.length
+    ? Math.max(...nonAsmNodes.map(n => n.x + sizeOf(n).width))
+    : partStartX;
+  const asmX = Math.round(maxRightX + colGap);
+  const asmNodes = nodes.filter(n => n.type === 'assembly_export');
+  if (asmNodes.length === 1) {
+    const asm = asmNodes[0];
+    const sz = sizeOf(asm);
+    asm.x = asmX;
+    asm.y = Math.max(50, Math.round(laneStartY + (partBandBottom - laneStartY - sz.height) / 2));
+  } else {
+    let ay = 50;
+    for (const asm of asmNodes) {
+      asm.x = asmX;
+      asm.y = Math.round(ay);
+      ay += sizeOf(asm).height + rowGap;
+    }
+  }
+
+  resolveNodeOverlaps(graph, {measuredSizes, compact, minGapY: Math.min(rowGap, 36)});
+  return graph;
 }
 
 export function createTemplateGraph(preset = 'standard_split') {
@@ -552,17 +907,18 @@ export function createTemplateGraph(preset = 'standard_split') {
     connect(bal.id, 'guide', assembly.id, 'guide');
     assembly.y = Math.round((40 + (defaultBom.length - 1) * rowGap) / 2);
     nodes.push(assembly);
-    return {
+    const graph = {
       version: 1,
       preset,
       headBodyRatio: 'keep',
       customHeadBodyRatio: 6.8,
       proportionSpec: createProportionSpecFromArchetype('keep'),
       activeWorkspace: 'canvas',
-      viewport: {panX: 18, panY: 20, zoom: 0.66},
+      viewport: {panX: 18, panY: 20, zoom: 0.56},
       nodes,
       edges,
     };
+    return autoLayoutNodeGraph(graph);
   }
 
   if (preset === 'split_refine_pipeline') {
@@ -631,17 +987,18 @@ export function createTemplateGraph(preset = 'standard_split') {
     connect(bal.id, 'guide', assembly.id, 'guide');
     assembly.y = Math.round((60 + (stagedDefs.length - 1) * rowGap) / 2);
     nodes.push(assembly);
-    return {
+    const graph = {
       version: 1,
       preset,
       headBodyRatio: 'keep',
       customHeadBodyRatio: 6.8,
       proportionSpec: createProportionSpecFromArchetype('keep'),
       activeWorkspace: 'canvas',
-      viewport: {panX: 24, panY: 20, zoom: 0.78},
+      viewport: {panX: 24, panY: 20, zoom: 0.65},
       nodes,
       edges,
     };
+    return autoLayoutNodeGraph(graph);
   }
 
   const partDefs = preset === 'single_prop'
@@ -706,17 +1063,18 @@ export function createTemplateGraph(preset = 'standard_split') {
   }
 
   nodes.push(assembly);
-  return {
+  const graph = {
     version: 1,
     preset,
     headBodyRatio: 'keep',
     customHeadBodyRatio: 6.8,
     proportionSpec: createProportionSpecFromArchetype('keep'),
     activeWorkspace: 'canvas', // 'canvas' | 'viewport'
-    viewport: {panX: 24, panY: 20, zoom: 0.86},
+    viewport: {panX: 24, panY: 20, zoom: 0.72},
     nodes,
     edges,
   };
+  return autoLayoutNodeGraph(graph);
 }
 
 const VALID_TEMPLATE_PRESETS = new Set([
@@ -748,7 +1106,7 @@ export function isDirectMeshProducerType(type) {
 }
 
 export function isMeshNodeType(type) {
-  return isDirectMeshProducerType(type) || type === 'model_scorer';
+  return isDirectMeshProducerType(type) || type === 'model_scorer' || type === 'model_preview';
 }
 
 export function resolveUpstreamMeshNode(graph, nodeId, visited = new Set()) {
@@ -757,7 +1115,7 @@ export function resolveUpstreamMeshNode(graph, nodeId, visited = new Set()) {
   const node = getNode(graph, nodeId);
   if (!node) return null;
   if (isDirectMeshProducerType(node.type)) return node;
-  if (node.type === 'model_scorer') {
+  if (node.type === 'model_scorer' || node.type === 'model_preview') {
     const mEdge = incomingEdges(graph, nodeId, 'mesh')[0];
     if (mEdge) return resolveUpstreamMeshNode(graph, mEdge.fromNode, visited);
   }
@@ -822,9 +1180,9 @@ export function syncAutoSplitDownstreamBranches(graph, autoSplitNodeId) {
     }
   }
 
-  const baseX = Math.round((autoNode.x || 360) + 360);
-  const startY = Math.round(Math.max(40, (autoNode.y || 120) - 80));
-  const rowGap = 390;
+  const baseX = Math.round((autoNode.x || 406) + 392);
+  const startY = 50;
+  const rowGap = 760;
   const created = [];
   const updated = [];
   const nextBranches = [];
@@ -925,6 +1283,11 @@ export function syncAutoSplitDownstreamBranches(graph, autoSplitNodeId) {
   });
 
   autoNode.data.spawnedBranches = nextBranches;
+  if (created.length > 0) {
+    autoLayoutNodeGraph(graph, {compact: Boolean(graph.compactPreviewMode)});
+  } else {
+    resolveNodeOverlaps(graph, {compact: Boolean(graph.compactPreviewMode)});
+  }
   return {created, updated, branches: nextBranches};
 }
 
@@ -1015,13 +1378,13 @@ export function removeNode(graph, p, nodeId) {
 }
 
 export function addPartPipelineBranch(graph, {partName = '新拆分部件', promptHint = '', pose = 'natural', resolution = 1024, quality = 'high', aiModel = '', smartTopology = 'quad', polyFaces = 2000000, textureSize = 4096, pbr = true, removeLighting = false, candidateCount = 1, x = null, y = null} = {}) {
-  const partNodes = graph.nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
-  const maxY = partNodes.reduce((m, n) => Math.max(m, n.y), -180);
+  const partNodes = graph.nodes.filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views');
+  const maxBottom = partNodes.reduce((m, n) => Math.max(m, n.y + estimateNodeSize(n, {compact: Boolean(graph.compactPreviewMode)}).height), 10);
   const baseX = Number.isFinite(x) ? Math.round(x) : 410;
-  const nextY = Number.isFinite(y) ? Math.round(y) : Math.max(60, maxY + 270);
+  const nextY = Number.isFinite(y) ? Math.round(y) : Math.max(50, maxBottom + 44);
 
   const pv = createNode('part_views', baseX, nextY, {partName, promptHint, pose, resolution});
-  const tm = createNode('tripo_mesh', baseX + 380, nextY, {
+  const tm = createNode('tripo_mesh', baseX + 392, nextY, {
     title: `Tripo · ${partName}`,
     quality,
     aiModel: aiModel || (quality === 'smart' ? 'P2.0' : 'H3.5'),
@@ -1044,6 +1407,9 @@ export function addPartPipelineBranch(graph, {partName = '新拆分部件', prom
   if (ratio && pose !== 'natural') connectPorts(graph, ratio.id, 'ratio', pv.id, 'ratio');
   connectPorts(graph, pv.id, 'views', tm.id, 'views');
   if (asm) connectPorts(graph, tm.id, 'mesh', asm.id, 'meshes');
+  if (!Number.isFinite(x) && !Number.isFinite(y)) {
+    resolveNodeOverlaps(graph, {compact: Boolean(graph.compactPreviewMode)});
+  }
   return {partViewsNode: pv, tripoMeshNode: tm};
 }
 
@@ -1269,8 +1635,8 @@ export function extractBranchPreset(graph, selectedIds = [], {id = '', name = ''
           if (sc) chosenSet.add(sc.id);
         }
       }
-    } else if (onlyNode?.type === 'tripo_mesh' || onlyNode?.type === 'blender_model' || onlyNode?.type === 'model_scorer') {
-      const bm = onlyNode.type === 'model_scorer' ? resolveUpstreamMeshNode(graph, onlyId) : onlyNode;
+    } else if (onlyNode?.type === 'tripo_mesh' || onlyNode?.type === 'blender_model' || onlyNode?.type === 'model_scorer' || onlyNode?.type === 'model_preview') {
+      const bm = (onlyNode.type === 'model_scorer' || onlyNode.type === 'model_preview') ? resolveUpstreamMeshNode(graph, onlyId) : onlyNode;
       if (bm) {
         chosenSet.add(bm.id);
         const sc = resolveDownstreamScorerNode(graph, bm.id);
@@ -1374,9 +1740,9 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
     throw Error('无效的分支预设数据');
   }
   const existingMid = graph.nodes.filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views' || isMeshNodeType(n.type));
-  const maxY = existingMid.reduce((m, n) => Math.max(m, n.y), -180);
+  const maxBottom = existingMid.reduce((m, n) => Math.max(m, n.y + estimateNodeSize(n, {compact: Boolean(graph.compactPreviewMode)}).height), 10);
   const baseX = Number.isFinite(x) ? Math.round(x) : 410;
-  const baseY = Number.isFinite(y) ? Math.round(y) : Math.max(60, maxY + 270);
+  const baseY = Number.isFinite(y) ? Math.round(y) : Math.max(50, maxBottom + 44);
 
   const realIdMap = new Map();
   const createdNodes = [];
@@ -1434,6 +1800,9 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
     }
   }
 
+  if (!Number.isFinite(x) && !Number.isFinite(y)) {
+    resolveNodeOverlaps(graph, {compact: Boolean(graph.compactPreviewMode)});
+  }
   return createdNodes;
 }
 
@@ -1643,6 +2012,20 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
     ]);
   }
 
+  if (node.type === 'model_preview') {
+    const upMesh = resolveUpstreamMeshNode(graph, nodeId);
+    const selMesh = upMesh?.data?.candidates?.find(c => c.id === upMesh?.data?.selectedId) || upMesh?.data?.candidates?.[0] || null;
+    const pvNode = resolveUpstreamViewsNode(graph, nodeId);
+    const keys = pvNode ? getViewKeysForNode(pvNode) : GRAPH_VIEWS_4;
+    const viewHashes = pvNode?.data?.views ? keys.map(v => pvNode.data.views[v]?.sha256 || null) : [];
+    return JSON.stringify([
+      'model_preview',
+      selMesh?.sha256 || null,
+      viewHashes,
+      node.params?.defaultShading || 'clay',
+    ]);
+  }
+
   if (node.type === 'assembly_export') {
     const meshEdges = incomingEdges(graph, nodeId, 'meshes');
     const selectedMeshes = meshEdges.map(e => {
@@ -1828,6 +2211,24 @@ export function nodeStatus(graph, nodeId) {
       return {state: 'dirty', label: '上游/参数已改 · 待重跑'};
     }
     return {state: 'ready', label: 'UV与贴图已完成'};
+  }
+
+  if (node.type === 'model_preview') {
+    const upMesh = resolveUpstreamMeshNode(graph, nodeId);
+    const cands = Array.isArray(upMesh?.data?.candidates) ? upMesh.data.candidates : [];
+    const pv = resolveUpstreamViewsNode(graph, nodeId);
+    const viewKeys = pv ? getViewKeysForNode(pv) : GRAPH_VIEWS_4;
+    const viewCount = pv?.data?.views ? viewKeys.filter(k => pv.data.views[k]?.sha256).length : 0;
+    if (cands.length > 0) {
+      return {
+        state: 'ready',
+        label: viewCount > 0 ? `可展开预览 · 3D 白模 + ${viewCount} 视图` : '可展开预览 · 3D 白模就绪',
+      };
+    }
+    if (viewCount > 0) {
+      return {state: 'waiting', label: `已有 ${viewCount} 视图 · 等待上游 3D 模型`};
+    }
+    return {state: 'waiting', label: '等待接入 3D 模型或视图'};
   }
 
   if (node.type === 'assembly_export') {
