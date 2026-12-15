@@ -82,6 +82,124 @@ export function createSessionManager(options = {}) {
     request: null, // { id, projectId, status, locale, targetNodeIds, lockedNodeIds, progress, error, createdAt, updatedAt, completedSha256 }
   };
 
+  let lastKnownMtimeMs = 0;
+  let lastKnownSize = -1;
+  const sseClients = new Set();
+  let watchedDir = '';
+  let dirWatcher = null;
+  let watchDebounceTimer = null;
+
+  function broadcastSessionEvent(reason = 'update') {
+    if (!sseClients.size) return;
+    const payload = `data: ${JSON.stringify({
+      ok: true,
+      reason,
+      active: state.active,
+      request: state.request,
+    })}\n\n`;
+    for (const client of [...sseClients]) {
+      try {
+        client.write(payload);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }
+
+  function closeWatcher() {
+    if (watchDebounceTimer) {
+      clearTimeout(watchDebounceTimer);
+      watchDebounceTimer = null;
+    }
+    if (dirWatcher) {
+      try { dirWatcher.close(); } catch {}
+      dirWatcher = null;
+    }
+    watchedDir = '';
+  }
+
+  function ensureActiveDirectoryWatcher() {
+    if (!state.active?.path) {
+      closeWatcher();
+      return;
+    }
+    const dir = path.dirname(state.active.path);
+    if (dir === watchedDir && dirWatcher) return;
+    closeWatcher();
+    try {
+      dirWatcher = fsSync.watch(dir, {persistent: false}, (_eventType, filename) => {
+        if (filename && String(filename).includes('.tmp-')) return;
+        if (watchDebounceTimer) clearTimeout(watchDebounceTimer);
+        watchDebounceTimer = setTimeout(() => {
+          watchDebounceTimer = null;
+          void syncActiveFromDiskIfChanged({broadcast: true});
+        }, 90);
+        watchDebounceTimer.unref?.();
+      });
+      dirWatcher.on?.('error', () => {
+        closeWatcher();
+      });
+      watchedDir = dir;
+    } catch {
+      watchedDir = '';
+      dirWatcher = null;
+    }
+  }
+
+  async function refreshActiveDiskStat(filePath) {
+    try {
+      const st = await fs.stat(filePath);
+      if (st.isFile()) {
+        lastKnownMtimeMs = st.mtimeMs;
+        lastKnownSize = st.size;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function syncActiveFromDiskIfChanged({broadcast = false} = {}) {
+    if (!state.active?.path) return false;
+    let st;
+    try {
+      st = await fs.stat(state.active.path);
+    } catch {
+      return false;
+    }
+    if (!st.isFile()) return false;
+    ensureActiveDirectoryWatcher();
+    if (st.mtimeMs === lastKnownMtimeMs && st.size === lastKnownSize) return false;
+
+    let diskBytes;
+    try {
+      diskBytes = await fs.readFile(state.active.path);
+    } catch {
+      return false;
+    }
+    let manifest;
+    try {
+      manifest = readProjectManifestFast(diskBytes);
+    } catch {
+      // Transient partial write — keep lastKnownMtimeMs unchanged so next check retries cleanly.
+      return false;
+    }
+    const newSha = await sha256BufferAsync(diskBytes);
+    lastKnownMtimeMs = st.mtimeMs;
+    lastKnownSize = st.size;
+    if (newSha === state.active.sha256) return false;
+
+    state.active = {
+      ...state.active,
+      id: manifest.id || state.active.id,
+      name: manifest.name || state.active.name,
+      sha256: newSha,
+      updatedAt: new Date().toISOString(),
+    };
+    await persistState();
+    if (broadcast) broadcastSessionEvent('disk-changed');
+    return true;
+  }
+
   try {
     if (fsSync.existsSync(stateFile)) {
       const loaded = JSON.parse(fsSync.readFileSync(stateFile, 'utf8'));
@@ -95,6 +213,19 @@ export function createSessionManager(options = {}) {
     }
   } catch {
     // start clean
+  }
+
+  if (state.active?.path && fsSync.existsSync(state.active.path)) {
+    try {
+      const st = fsSync.statSync(state.active.path);
+      if (st.isFile()) {
+        lastKnownMtimeMs = st.mtimeMs;
+        lastKnownSize = st.size;
+      }
+      ensureActiveDirectoryWatcher();
+    } catch {
+      // ignore
+    }
   }
 
   async function persistState() {
@@ -141,6 +272,7 @@ export function createSessionManager(options = {}) {
     await fs.mkdir(path.join(projFolder, 'images'), {recursive: true});
     await fs.mkdir(path.join(projFolder, 'exports'), {recursive: true});
     await atomicWrite(destFile, rawBuffer);
+    await refreshActiveDiskStat(destFile);
     const digest = await sha256BufferAsync(rawBuffer);
     if (clearRequest || state.request?.projectId !== project.id) state.request = null;
     state.active = {
@@ -152,6 +284,7 @@ export function createSessionManager(options = {}) {
       updatedAt: new Date().toISOString(),
     };
     await persistState();
+    ensureActiveDirectoryWatcher();
     return {project, active: state.active};
   }
 
@@ -224,13 +357,49 @@ export function createSessionManager(options = {}) {
         if (state.active?.path && !fsSync.existsSync(state.active.path)) {
           state.active = null;
           state.request = null;
+          lastKnownMtimeMs = 0;
+          lastKnownSize = -1;
+          closeWatcher();
           await persistState();
+        } else {
+          await syncActiveFromDiskIfChanged({broadcast: false});
         }
         sendJson(200, {
           ok: true,
           directory: projectsDir,
           active: state.active,
           request: state.request,
+        });
+        return true;
+      }
+
+      // 1b. Real-time Server-Sent Events stream for instant Agent write-back & lock refresh
+      if (pathname === '/api/session/events' && req.method === 'GET') {
+        await syncActiveFromDiskIfChanged({broadcast: false});
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          'Connection': 'keep-alive',
+        });
+        res.write(`data: ${JSON.stringify({
+          ok: true,
+          reason: 'init',
+          active: state.active,
+          request: state.request,
+        })}\n\n`);
+        sseClients.add(res);
+        const pingTimer = setInterval(() => {
+          try {
+            res.write(': ping\n\n');
+          } catch {
+            clearInterval(pingTimer);
+            sseClients.delete(res);
+          }
+        }, 25000);
+        pingTimer.unref?.();
+        req.on('close', () => {
+          clearInterval(pingTimer);
+          sseClients.delete(res);
         });
         return true;
       }
@@ -242,10 +411,17 @@ export function createSessionManager(options = {}) {
           return true;
         }
         const bytes = await fs.readFile(state.active.path);
+        const fileSha = sha256Hex(bytes);
+        if (state.active && state.active.sha256 !== fileSha) {
+          state.active.sha256 = fileSha;
+          state.active.updatedAt = new Date().toISOString();
+          await refreshActiveDiskStat(state.active.path);
+          await persistState();
+        }
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
           'Content-Length': bytes.length,
-          'X-Project-Sha256': sha256Hex(bytes),
+          'X-Project-Sha256': fileSha,
           'Cache-Control': 'no-store',
         });
         res.end(bytes);
@@ -254,7 +430,21 @@ export function createSessionManager(options = {}) {
 
       // 3. Save current frontend project to disk (`Projects/<Name>_<id8>/project.mgem`)
       if (pathname === '/api/session/save' && (req.method === 'PUT' || req.method === 'POST')) {
+        await syncActiveFromDiskIfChanged({broadcast: false});
         const raw = await readBodyBuffer(req);
+        const baseSha = String(req.headers['x-base-sha256'] || '').trim().toLowerCase();
+        if (baseSha && state.active?.sha256) {
+          const incomingManifest = readProjectManifestFast(raw);
+          if (state.active.id === incomingManifest.id && state.active.sha256.toLowerCase() !== baseSha) {
+            sendJson(409, {
+              error: 'Active project on disk was updated externally by AI Agent.',
+              code: 'DISK_UPDATED_EXTERNALLY',
+              active: state.active,
+              request: state.request,
+            });
+            return true;
+          }
+        }
         const {active} = await saveArchiveBytes(raw);
         sendJson(200, {ok: true, active, request: state.request});
         return true;
@@ -262,6 +452,7 @@ export function createSessionManager(options = {}) {
 
       // 3b. Fast manifest-only update (`project.json` ~4 KB) when binary documents are unchanged — zero UI-thread zipSync!
       if (pathname === '/api/session/save-manifest' && req.method === 'PATCH') {
+        await syncActiveFromDiskIfChanged({broadcast: false});
         const rawJson = await readBodyBuffer(req, 8 * 1024 * 1024);
         const incoming = JSON.parse(rawJson.toString('utf8'));
         incoming.format = 'morphogem-project';
@@ -270,6 +461,16 @@ export function createSessionManager(options = {}) {
         validateProject(incoming);
         if (!state.active?.path || state.active.id !== incoming.id || !fsSync.existsSync(state.active.path)) {
           sendJson(409, {error: 'Active project mismatch; full archive save required.'});
+          return true;
+        }
+        const baseSha = String(req.headers['x-base-sha256'] || '').trim().toLowerCase();
+        if (baseSha && state.active.sha256 && state.active.sha256.toLowerCase() !== baseSha) {
+          sendJson(409, {
+            error: 'Active project on disk was updated externally by AI Agent.',
+            code: 'DISK_UPDATED_EXTERNALLY',
+            active: state.active,
+            request: state.request,
+          });
           return true;
         }
         const diskBytes = await fs.readFile(state.active.path);
@@ -300,6 +501,7 @@ export function createSessionManager(options = {}) {
       if (pathname === '/api/session/open' && req.method === 'POST') {
         const raw = await readBodyBuffer(req);
         const {active} = await saveArchiveBytes(raw, {validateFull: true, clearRequest: true});
+        broadcastSessionEvent('open');
         sendJson(200, {ok: true, active, request: null});
         return true;
       }
@@ -321,6 +523,7 @@ export function createSessionManager(options = {}) {
         }
         const raw = await fs.readFile(targetPath);
         const {project} = await unpackProject(raw);
+        await refreshActiveDiskStat(targetPath);
         state.active = {
           id: project.id,
           name: project.name,
@@ -331,6 +534,8 @@ export function createSessionManager(options = {}) {
         };
         state.request = null;
         await persistState();
+        ensureActiveDirectoryWatcher();
+        broadcastSessionEvent('open-recent');
         sendJson(200, {ok: true, active: state.active});
         return true;
       }
@@ -364,6 +569,7 @@ export function createSessionManager(options = {}) {
         };
         state.request = reqObj;
         await persistState();
+        broadcastSessionEvent('request');
 
         const prompt = buildNodeGraphViewsPrompt(reqObj, root, origin, project, targetNodeIds, locale);
         sendJson(200, {
@@ -391,6 +597,7 @@ export function createSessionManager(options = {}) {
             : 'AI 会话已连接，正在读取参考立绘与节点契约…';
           state.request.updatedAt = new Date().toISOString();
           await persistState();
+          broadcastSessionEvent('begin');
         }
         sendJson(200, {
           ok: true,
@@ -411,11 +618,13 @@ export function createSessionManager(options = {}) {
         const body = JSON.parse((await readBodyBuffer(req, 65536)).toString('utf8'));
         const reqId = String(body.id || '').trim();
         if (staleRequest(reqId)) return true;
+        await syncActiveFromDiskIfChanged({broadcast: false});
         if (state.request) {
           state.request.status = 'running';
           state.request.progress = String(body.message || '').trim().slice(0, 240);
           state.request.updatedAt = new Date().toISOString();
           await persistState();
+          broadcastSessionEvent('progress');
         }
         sendJson(200, {ok: true, request: state.request});
         return true;
@@ -434,6 +643,7 @@ export function createSessionManager(options = {}) {
         const {project} = await unpackProject(diskBytes);
         if (staleRequest(reqId)) return true;
         const newSha = sha256Hex(diskBytes);
+        await refreshActiveDiskStat(state.active.path);
         state.active.sha256 = newSha;
         state.active.name = project.name;
         state.active.updatedAt = new Date().toISOString();
@@ -445,6 +655,7 @@ export function createSessionManager(options = {}) {
           state.request.updatedAt = new Date().toISOString();
         }
         await persistState();
+        broadcastSessionEvent('complete');
         sendJson(200, {ok: true, completed: true, path: state.active.path, sha256: newSha});
         return true;
       }
@@ -458,6 +669,7 @@ export function createSessionManager(options = {}) {
         if (state.request) {
           state.request = null;
           await persistState();
+          broadcastSessionEvent('fail');
         }
         sendJson(200, {ok: true, unlocked: !state.request, reason});
         return true;
@@ -467,6 +679,7 @@ export function createSessionManager(options = {}) {
       if ((pathname === '/api/session/cancel' || pathname === '/api/session/ack') && req.method === 'POST') {
         state.request = null;
         await persistState();
+        broadcastSessionEvent('ack');
         sendJson(200, {ok: true, request: null});
         return true;
       }
@@ -481,6 +694,7 @@ export function createSessionManager(options = {}) {
         if (!state.request || !unlockIds.length) {
           state.request = null;
           await persistState();
+          broadcastSessionEvent('unlock');
           sendJson(200, {ok: true, request: null});
           return true;
         }
@@ -513,6 +727,7 @@ export function createSessionManager(options = {}) {
           };
         }
         await persistState();
+        broadcastSessionEvent('unlock');
         sendJson(200, {ok: true, request: state.request});
         return true;
       }
@@ -525,10 +740,19 @@ export function createSessionManager(options = {}) {
     }
   }
 
+  function close() {
+    closeWatcher();
+    for (const client of [...sseClients]) {
+      try { client.end(); } catch {}
+    }
+    sseClients.clear();
+  }
+
   return {
     projectsDir,
     stateFile,
     getState: () => state,
     handleSessionRequest,
+    close,
   };
 }

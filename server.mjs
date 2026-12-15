@@ -73,7 +73,7 @@ export async function startMorphoGemServer({
         const blenderPath = await findBlender();
         return sendJson(200, {
           ok: true,
-          version: '2.5.0-beta.3',
+          version: '2.5.0-beta.4',
           blenderAvailable: Boolean(blenderPath),
           blenderPath: blenderPath || null,
         });
@@ -186,6 +186,9 @@ export async function startMorphoGemServer({
   server.headersTimeout = 0;
   server.timeout = 0;
   server.keepAliveTimeout = 65000;
+  server.on('close', () => {
+    sessionMgr.close?.();
+  });
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);

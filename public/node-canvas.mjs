@@ -4,6 +4,9 @@ import {
   GRAPH_VIEWS_4,
   GRAPH_VIEWS_3,
   BLENDER_MODEL_STAGES,
+  shouldUseClayAssemblyStage,
+  connectedClayAssemblyParts,
+  confirmClayAssemblyAndAdvanceToColoring,
   effectiveThresholdForStage,
   getViewKeysForNode,
   HEAD_BODY_RATIO_PRESETS,
@@ -212,6 +215,7 @@ export function initNodeCanvas(hooks) {
       <button type="button" class="ng-ctx-btn" data-ctx="preview-part-model" id="ngCtxPreviewModelBtn" hidden><span>🗿 展开预览：视图 + 3D 白模</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="ai-request" id="ngCtxAiReqBtn" hidden><span>✨ 复制选中节点 AI 指令</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="confirm-designs" id="ngCtxConfirmDesignsBtn" hidden><span>✓ 批量确认选中拆件定稿</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="confirm-clay-assembly" id="ngCtxConfirmClayAsmBtn" hidden><span>✓ 确认白模拼接 · 进入分件上色</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="unlock" id="ngCtxUnlockBtn" hidden><span>🔓 解锁选中节点</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="export-views" id="ngCtxExportViewsBtn" hidden><span>📤 导出选中节点视图 (.zip)</span></button>
       <div class="ng-ctx-sep" id="ngCtxPresetSep"></div>
@@ -2072,8 +2076,9 @@ export function initNodeCanvas(hooks) {
       ['auto_split', '🧩 AI 自动拆件规划 (BOM)', '分析主立绘并自动拆出独立部件清单，一键派生下游拆件→确认→六视图→BlenderMCP建模打分链', 'auto split bom parts 自动拆件 规划 拆解清单'],
       ['part_design', '✨ 拆分件与设计细化（含确认门控）', '独立拆出单个部件并支持多轮设计细化（v1/v2…），手动确认定稿后再解锁下游多视图', 'part design split refine confirm hard surface 拆分件 细化 确认 迭代 硬表面 武器 护甲 部件'],
       ['part_views', '✂️ 部件正交六/四视图拆图', '锁定上游细化母版生成正/左/右/背/顶/底正交蓝图（支持 Mask 遮罩边界）', 'part views split mask 拆图 部件 六视图 四视图 遮罩'],
-      ['blender_model', '🧊 BlenderMCP 三阶建模节点', '按「1.白模 Clay → 2.上色 Coloring → 3.材质 Material」三阶段执行 BMesh/SubD/Z-Buffer 投射/双尺度 AO 建模', 'blender mcp model clay coloring material bmesh subd 三阶 建模 白模 上色 材质'],
+      ['blender_model', '🧊 BlenderMCP 四阶建模节点', '按「1.白模 → 2.白模拼接 → 3.分件上色 → 4.材质」四阶段执行 BMesh/SubD/Z-Buffer 投射/双尺度 AO 建模', 'blender mcp model clay assembly coloring material bmesh subd 四阶 三阶 建模 白模 拼接 分件上色 材质'],
       ['model_scorer', '🎯 三维质量打分与阈值闭环', '配置目标分数阈值（如 88%），执行白模 V2 红橙双框检测与 5D 材质评估，未达标自动闭环迭代直至达标', 'model scorer target score threshold audit 闭环 打分 阈值 评分 诊断看板'],
+      ['clay_assembly', '🧩 白模预拼接对位（保持分件上色）', '在白模达标后、分件上色前汇总各部件白模对齐空间比例与防穿模；确认后保持独立分件网格进入分件上色', 'clay assembly fit stitch pre-assembly 白模 拼接 拼装 对位 预拼 防穿模 分件上色'],
       ['model_preview', '🗿 单件视图与白模预览（组装前预检）', '轻量级零常驻 WebGL 单件预览节点：无需先接入合体，即可展开 2D 参考视图与 3D 白模/原材质/线框同屏对照', 'model preview clay white model inspect 预览 白模 单件 视图 对照 3d'],
       ['mask_ref', '🎭 Mask 分区遮罩图', '上传黑白遮罩、半透明涂鸦或多色 ID Mask，连入拆件/拆图节点精准指定边界', 'mask id segmentation 遮罩 蒙版 抠图 分区'],
       ['style_ref', '🎨 画风参考立绘', '提供赛璐璐/厚涂/写实渲染画风与材质色调参考', 'style ref 画风 上色 参考'],
@@ -2141,8 +2146,8 @@ export function initNodeCanvas(hooks) {
               const src = g.nodes.find(x => x.type === 'source_image');
               if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
             }
-            // Splice model_scorer, tripo_retexture, or model_preview cleanly between upstream mesh node and assembly_export
-            if ((type === 'model_scorer' || type === 'tripo_retexture' || type === 'model_preview') && wireFrom.dir === 'out' && wireFrom.kind === 'mesh') {
+            // Splice model_scorer, tripo_retexture, model_preview, or clay_assembly cleanly between upstream mesh node and assembly_export
+            if ((type === 'model_scorer' || type === 'tripo_retexture' || type === 'model_preview' || type === 'clay_assembly') && wireFrom.dir === 'out' && wireFrom.kind === 'mesh') {
               const asmEdge = g.edges.find(
                 e => e.fromNode === wireFrom.nodeId && e.fromPort === 'mesh' && getNode(g, e.toNode)?.type === 'assembly_export'
               );
@@ -2346,9 +2351,12 @@ export function initNodeCanvas(hooks) {
     const hasLocked = selList.some(id => isNodeLocked(id));
     const hasViewNode = selNodes.some(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views');
     const aiTargetIds = selNodes
-      .filter(n => ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer'].includes(n.type))
+      .filter(n => ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer', 'clay_assembly'].includes(n.type))
       .map(n => n.id);
     const unconfirmedDesigns = selNodes.filter(n => n.type === 'part_design' && n.data?.image?.path && !n.data?.confirmed);
+    const clayAsmConfirmTargets = selNodes.filter(
+      n => n.type === 'clay_assembly' || (n.type === 'blender_model' && (n.params?.stage === 'clay_assembly' || (n.data?.completedStages?.clay && !n.data?.completedStages?.clay_assembly)))
+    );
 
     const headerEl = ctxMenuEl.querySelector('#ngCtxHeader');
     if (headerEl) {
@@ -2367,6 +2375,7 @@ export function initNodeCanvas(hooks) {
     const previewModelBtn = ctxMenuEl.querySelector('#ngCtxPreviewModelBtn');
     const aiReqBtn = ctxMenuEl.querySelector('#ngCtxAiReqBtn');
     const confirmBtn = ctxMenuEl.querySelector('#ngCtxConfirmDesignsBtn');
+    const confirmClayAsmBtn = ctxMenuEl.querySelector('#ngCtxConfirmClayAsmBtn');
     const unlockBtn = ctxMenuEl.querySelector('#ngCtxUnlockBtn');
     const expBtn = ctxMenuEl.querySelector('#ngCtxExportViewsBtn');
     const saveBranchBtn = ctxMenuEl.querySelector('#ngCtxSaveBranchBtn');
@@ -2403,6 +2412,10 @@ export function initNodeCanvas(hooks) {
         ? tr(`✓ 批量确认 ${unconfirmedDesigns.length} 个拆件定稿`, `✓ Confirm ${unconfirmedDesigns.length} Split Designs`)
         : tr('✓ 确认此拆分件定稿', '✓ Confirm Split Design');
     }
+    if (confirmClayAsmBtn) {
+      confirmClayAsmBtn.hidden = clayAsmConfirmTargets.length === 0;
+      confirmClayAsmBtn.querySelector('span').textContent = tr('✓ 确认白模拼接 · 进入分件上色', '✓ Confirm Clay Fit → Per-Part Color');
+    }
     if (unlockBtn) {
       unlockBtn.hidden = !hasLocked;
       unlockBtn.querySelector('span').textContent = selList.length > 1
@@ -2416,7 +2429,7 @@ export function initNodeCanvas(hooks) {
         : tr('📤 导出此节点视图 (.zip)', '📤 Export Node Views (.zip)');
     }
     if (aiSep) {
-      aiSep.hidden = !(previewTargetNode || aiTargetIds.length > 0 || unconfirmedDesigns.length > 0 || hasLocked || hasViewNode);
+      aiSep.hidden = !(previewTargetNode || aiTargetIds.length > 0 || unconfirmedDesigns.length > 0 || clayAsmConfirmTargets.length > 0 || hasLocked || hasViewNode);
     }
     if (saveBranchBtn) {
       saveBranchBtn.hidden = !hasSel;
@@ -2481,9 +2494,19 @@ export function initNodeCanvas(hooks) {
       const g = currentGraph();
       const ids = [...selectedNodeIds].filter(id => {
         const n = getNode(g, id);
-        return n && ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer'].includes(n.type);
+        return n && ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer', 'clay_assembly'].includes(n.type);
       });
       if (ids.length) void hooks.requestGraphViews(ids);
+    } else if (act === 'confirm-clay-assembly') {
+      const g = currentGraph();
+      pushUndo();
+      const res = confirmClayAssemblyAndAdvanceToColoring(g, [...selectedNodeIds], {allowWithoutMesh: true});
+      hooks.changed();
+      render();
+      hooks.toast(tr(
+        `✓ 已确认白模拼接！${res.advancedCount} 个部件保持独立分件，已进入「3.分件上色」阶段！`,
+        `✓ Clay assembly confirmed! ${res.advancedCount} separate parts advanced to Stage 3 Per-Part Coloring!`
+      ));
     } else if (act === 'confirm-designs') {
       const g = currentGraph();
       let cnt = 0;
@@ -5469,17 +5492,25 @@ export function initNodeCanvas(hooks) {
       const stage = BLENDER_MODEL_STAGES.includes(node.params?.stage) ? node.params.stage : 'clay';
       const completed = node.data?.completedStages || {};
       const stageScores = node.data?.stageScores || {};
+      const useClayAsm = shouldUseClayAssemblyStage(g, node);
 
-      // 3-Stage Stepper Bar: [1. 白模 Clay] -> [2. 上色 Coloring] -> [3. 材质 Material]
+      // 4-Stage Stepper Bar: [1.白模] -> [2.白模拼接] -> [3.分件上色] -> [4.材质]
       const stepper = document.createElement('div');
-      stepper.className = 'ng-stage-stepper';
+      stepper.className = `ng-stage-stepper${useClayAsm ? ' cols-4' : ''}`;
       stepper.dataset.compactKeep = '1';
-      const stageMeta = [
-        ['clay', tr('1.白模', '1.Clay')],
-        ['coloring', tr('2.上色', '2.Color')],
-        ['material', tr('3.材质', '3.Mat')],
-      ];
-      stageMeta.forEach(([sKey, sLbl], sIdx) => {
+      const stageMeta = useClayAsm
+        ? [
+            ['clay', tr('1.白模', '1.Clay')],
+            ['clay_assembly', tr('2.白模拼接', '2.ClayFit')],
+            ['coloring', tr('3.分件上色', '3.Color')],
+            ['material', tr('4.材质', '4.Mat')],
+          ]
+        : [
+            ['clay', tr('1.白模', '1.Clay')],
+            ['coloring', tr('2.分件上色', '2.Color')],
+            ['material', tr('3.材质', '3.Mat')],
+          ];
+      stageMeta.forEach(([sKey, sLbl]) => {
         const btn = document.createElement('button');
         btn.type = 'button';
         const isDone = Boolean(completed[sKey]);
@@ -5487,18 +5518,24 @@ export function initNodeCanvas(hooks) {
         btn.className = 'ng-stage-step' + (isCur ? ' active' : '') + (isDone ? ' done' : '');
         btn.dataset.stage = sKey;
         const scVal = stageScores[sKey];
-        btn.textContent = `${isDone ? '✓ ' : ''}${sLbl}${scVal != null ? ` ${scVal}%` : ''}`;
-        btn.title = sIdx === 0
-          ? tr('阶段 1：白模阶段（纯几何结构 + V2 红橙双框打分）', 'Stage 1: Clay White-Mesh (V2 Structure Audit)')
-          : sIdx === 1
-            ? tr('阶段 2：上色阶段（UV_LookDev + 3D Z-Buffer 去光影残差投射）', 'Stage 2: Coloring (UV_LookDev + 3D Z-Buffer Albedo)')
-            : tr('阶段 3：材质阶段（风格化 PBR + 0.09m×0.48m 双尺度有色 AO）', 'Stage 3: Material (Stylized PBR + Dual-Scale Colored AO)');
+        btn.textContent = `${isDone ? '✓' : ''}${sLbl}${scVal != null ? ` ${scVal}%` : ''}`;
+        btn.title = sKey === 'clay'
+          ? tr('阶段 1：单件白模（纯几何结构 + V2 红橙双框打分）', 'Stage 1: Per-Part Clay White-Mesh (V2 Structure Audit)')
+          : sKey === 'clay_assembly'
+            ? tr('阶段 2：白模预拼接对位（多部件拼装校准比例与防穿模，保持分件不合并）', 'Stage 2: Non-Merging Multi-Part Clay Assembly Fit')
+            : sKey === 'coloring'
+              ? tr('阶段 3：分件独立上色（保持独立分件展开 UV_LookDev + 3D Z-Buffer 反照率投射）', 'Stage 3: Per-Part Coloring (UV_LookDev + 3D Z-Buffer Albedo)')
+              : tr('阶段 4：分件材质（风格化 PBR + 0.09m×0.48m 双尺度有色 AO）', 'Stage 4: Per-Part Material (Stylized PBR + Dual-Scale Colored AO)');
         btn.onclick = () => {
           if (isNodeLocked(node.id)) return;
-          if (sKey === 'coloring' && !completed.clay) {
-            hooks.toast(tr('提示：推荐先在「1.白模阶段」打分达标后再进入上色阶段（已为您手动切换）', 'Tip: Passing Stage 1 Clay first is recommended (switched manually)'));
+          if (sKey === 'clay_assembly' && !completed.clay) {
+            hooks.toast(tr('提示：推荐先在「1.白模」打分达标后再进行白模拼接（已手动切换）', 'Tip: Passing Stage 1 Clay first is recommended (switched manually)'));
+          } else if (sKey === 'coloring' && useClayAsm && !completed.clay_assembly) {
+            hooks.toast(tr('提示：推荐先确认「2.白模拼接」对位后再进行分件上色（已手动切换，仍保持分件独立上色）', 'Tip: Confirming Stage 2 Clay Fit first is recommended (switched to per-part coloring)'));
+          } else if (sKey === 'coloring' && !completed.clay) {
+            hooks.toast(tr('提示：推荐先在「1.白模」打分达标后再进入分件上色（已手动切换）', 'Tip: Passing Stage 1 Clay first is recommended (switched manually)'));
           } else if (sKey === 'material' && (!completed.clay || !completed.coloring)) {
-            hooks.toast(tr('提示：推荐先完成白模与上色阶段达标后再进入材质阶段（已为您手动切换）', 'Tip: Passing Clay & Coloring first is recommended (switched manually)'));
+            hooks.toast(tr('提示：推荐先完成白模与分件上色达标后再进入材质阶段（已手动切换）', 'Tip: Passing Clay & Coloring first is recommended (switched manually)'));
           }
           node.params.stage = sKey;
           hooks.changed();
@@ -5543,17 +5580,26 @@ export function initNodeCanvas(hooks) {
 
       const flagRow = document.createElement('div');
       flagRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;font-size:11px;color:#cbd5e1';
-      const mkChk = (label, key, defVal) => {
+      const mkChk = (label, key, defVal, rerender = false) => {
         const l = document.createElement('label');
         l.style.cssText = 'display:inline-flex;align-items:center;gap:4px;cursor:pointer';
         const c = document.createElement('input');
         c.type = 'checkbox';
         c.checked = node.params?.[key] !== undefined ? Boolean(node.params[key]) : defVal;
-        c.onchange = () => { node.params[key] = c.checked; hooks.changed(); updateStatusesOnly(); };
+        c.onchange = () => {
+          node.params[key] = c.checked;
+          if (key === 'enableClayAssembly' && !c.checked && node.params.stage === 'clay_assembly') {
+            node.params.stage = 'coloring';
+          }
+          hooks.changed();
+          if (rerender) render();
+          else updateStatusesOnly();
+        };
         l.append(c, label);
         return l;
       };
       flagRow.append(
+        mkChk(tr('白模拼接阶段', 'Clay Fit Stage'), 'enableClayAssembly', useClayAsm, true),
         mkChk(tr('X轴对称', 'Symmetry X'), 'symmetryX', false),
         mkChk(tr('残差上色', 'Z-Buf Albedo'), 'residualProjection', true),
         mkChk(tr('双尺度有色AO', 'Dual-Scale AO'), 'dualScaleAo', true)
@@ -5585,6 +5631,41 @@ export function initNodeCanvas(hooks) {
       previewBtn.onclick = () => partModelPreview?.open(node.id);
       body.append(previewBtn);
 
+      if (stage === 'clay_assembly') {
+        const fitRow = document.createElement('div');
+        fitRow.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:5px';
+        fitRow.dataset.compactKeep = '1';
+
+        const vpFitBtn = document.createElement('button');
+        vpFitBtn.type = 'button';
+        vpFitBtn.className = 'ng-btn cyan ng-open-clay-assembly-vp-btn';
+        vpFitBtn.dataset.allowWhenLocked = '1';
+        vpFitBtn.style.justifyContent = 'center';
+        vpFitBtn.textContent = tr('🗿 3D 白模拼接', '🗿 3D Clay Fit');
+        vpFitBtn.title = tr('在 3D 视口以分件识别色/纯白模检视全部件拼接对位（不合并网格）', 'Open 3D Viewport in Clay/Part-ID mode to check multi-part fit');
+        vpFitBtn.onclick = () => {
+          setWorkspaceMode('viewport');
+          window.dispatchEvent(new CustomEvent('morphogem-open-clay-assembly-vp', {detail: {shading: 'part_clay'}}));
+        };
+
+        const doneFitBtn = document.createElement('button');
+        doneFitBtn.type = 'button';
+        doneFitBtn.className = 'ng-btn emerald ng-confirm-clay-assembly-btn';
+        doneFitBtn.style.justifyContent = 'center';
+        doneFitBtn.textContent = tr('✓ 确认→分件上色', '✓ Confirm→Color');
+        doneFitBtn.title = tr('确认白模拼接对位并保持分件独立进入「3.分件上色」', 'Confirm clay fit and unlock Stage 3 Per-Part Coloring');
+        doneFitBtn.onclick = () => {
+          if (isNodeLocked(node.id)) return;
+          pushUndo();
+          confirmClayAssemblyAndAdvanceToColoring(g, [node.id], {allowWithoutMesh: true});
+          hooks.changed();
+          render();
+          hooks.toast(tr('✓ 白模拼接已确认！该部件保持独立分件，已进入「3.分件上色」阶段！', '✓ Clay fit confirmed! Advanced to Stage 3 Per-Part Coloring!'));
+        };
+        fitRow.append(vpFitBtn, doneFitBtn);
+        body.append(fitRow);
+      }
+
       const reqBtn = document.createElement('button');
       reqBtn.type = 'button';
       reqBtn.className = 'ng-btn primary ng-single-req-btn';
@@ -5592,7 +5673,11 @@ export function initNodeCanvas(hooks) {
       reqBtn.dataset.compactKeep = '1';
       reqBtn.style.justifyContent = 'center';
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      reqBtn.textContent = tr('🧊 复制此节点 BlenderMCP 建模指令', '🧊 Copy BlenderMCP Modeling Prompt');
+      reqBtn.textContent = stage === 'clay_assembly'
+        ? tr('🧩 复制 BlenderMCP 白模拼接对位指令', '🧩 Copy BlenderMCP Clay Fit Prompt')
+        : stage === 'coloring'
+          ? tr('🎨 复制此节点「分件上色」建模指令', '🎨 Copy Per-Part Coloring Prompt')
+          : tr('🧊 复制此节点 BlenderMCP 建模指令', '🧊 Copy BlenderMCP Modeling Prompt');
       reqBtn.onclick = () => hooks.requestGraphViews([node.id]);
       body.append(reqBtn);
 
@@ -6236,6 +6321,137 @@ export function initNodeCanvas(hooks) {
         defaultShading: node.params?.defaultShading || 'clay',
       });
       body.append(openBtn);
+      return body;
+    }
+
+    if (node.type === 'clay_assembly') {
+      const tip = document.createElement('div');
+      tip.className = 'ng-clay-asm-tip';
+      tip.dataset.compactKeep = '1';
+      tip.textContent = tr(
+        '💡 白模预拼接仅校准各部件空间比例与防穿模接口（不合并网格），确认后仍保持各部件独立进入「3.分件上色」。',
+        '💡 Aligns clay proportions & socket fit WITHOUT merging meshes — parts remain independent for per-part coloring.'
+      );
+      body.append(tip);
+
+      const parts = connectedClayAssemblyParts(g, node.id);
+      const list = document.createElement('div');
+      list.className = 'ng-part-list';
+      list.dataset.compactKeep = '1';
+      if (!parts.length) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'color:#94a3b8;font-size:11px;padding:6px 0';
+        empty.textContent = tr('请将左侧各部件的建模 / 打分节点连入本节点', 'Wire upstream part model / scorer nodes here');
+        list.append(empty);
+      } else {
+        for (const pt of parts) {
+          const row = document.createElement('div');
+          row.className = 'ng-part-item';
+          const tagText = pt.clayAssemblyDone
+            ? tr('✓ 已确认分件', '✓ Fit Locked')
+            : pt.hasClayMesh
+              ? tr('🗿 白模就绪', '🗿 Clay Ready')
+              : tr('⏳ 待白模', '⏳ Pending');
+          const tagColor = pt.clayAssemblyDone ? '#6ee7b7' : pt.hasClayMesh ? '#7dd3fc' : '#94a3b8';
+          row.innerHTML = `<span>${pt.partLabel.replace(/</g, '&lt;')}</span><small style="color:${tagColor}">${tagText}</small>`;
+          list.append(row);
+        }
+      }
+      body.append(list);
+
+      const prevUrl = fileUrl(node.data?.previewImage);
+      if (prevUrl) {
+        const thumbWrap = document.createElement('div');
+        thumbWrap.className = 'ng-scorer-board-thumb';
+        thumbWrap.dataset.compactKeep = '1';
+        const img = document.createElement('img');
+        img.src = prevUrl;
+        img.alt = 'Clay Assembly Preview';
+        const cap = document.createElement('span');
+        cap.textContent = node.data?.summaryNote || tr('🗿 白模拼接对位校验图', '🗿 Clay Assembly Check Render');
+        thumbWrap.append(img, cap);
+        body.append(thumbWrap);
+      }
+
+      const shadeField = document.createElement('label');
+      shadeField.className = 'ng-field';
+      shadeField.innerHTML = `<span>${tr('3D 白模拼接着色模式', '3D Clay Fit Shading')}</span><select>
+        <option value="part_clay">${tr('🌈 分件识别色白模（推荐排查穿模/缝隙）', '🌈 Part-ID Clay Tint (Clipping Check)')}</option>
+        <option value="clay">${tr('🗿 统一纯白雕塑泥（检视整体剪影）', '🗿 Uniform Sculpt Clay (Silhouette)')}</option>
+      </select>`;
+      const shadeSel = shadeField.querySelector('select');
+      shadeSel.value = node.params?.shadingPreview === 'clay' ? 'clay' : 'part_clay';
+      shadeSel.onchange = () => { node.params.shadingPreview = shadeSel.value; hooks.changed(); };
+      body.append(shadeField);
+
+      const noteField = document.createElement('label');
+      noteField.className = 'ng-field';
+      noteField.innerHTML = `<span>${tr('拼接对位要求（可选）', 'Assembly Alignment Note')}</span>`;
+      const noteInp = document.createElement('input');
+      noteInp.className = 'ng-input';
+      noteInp.value = node.params?.assemblyNote || '';
+      noteInp.placeholder = tr('如：头与颈柱居中插接、肩甲与胸甲留 2mm 间隙防穿模', 'e.g. Center head on neck plug, keep 2mm clearance on pauldrons');
+      noteInp.onchange = () => { node.params.assemblyNote = noteInp.value.trim(); hooks.changed(); };
+      noteField.append(noteInp);
+      body.append(noteField);
+
+      const openVpBtn = document.createElement('button');
+      openVpBtn.type = 'button';
+      openVpBtn.className = 'ng-btn cyan ng-open-clay-assembly-vp-btn';
+      openVpBtn.dataset.compactKeep = '1';
+      openVpBtn.dataset.allowWhenLocked = '1';
+      openVpBtn.style.justifyContent = 'center';
+      openVpBtn.textContent = tr('🗿 打开 3D 视口白模拼接（全白模 / 分件色）', '🗿 Open 3D Clay Assembly Viewport');
+      openVpBtn.onclick = () => {
+        setWorkspaceMode('viewport');
+        window.dispatchEvent(new CustomEvent('morphogem-open-clay-assembly-vp', {
+          detail: {shading: node.params?.shadingPreview === 'clay' ? 'clay' : 'part_clay'},
+        }));
+      };
+      body.append(openVpBtn);
+
+      const confirmBtn = document.createElement('button');
+      confirmBtn.type = 'button';
+      confirmBtn.className = `ng-btn ${node.data?.confirmed ? 'subtle' : 'emerald'} ng-confirm-clay-assembly-btn`;
+      confirmBtn.dataset.compactKeep = '1';
+      confirmBtn.style.justifyContent = 'center';
+      confirmBtn.textContent = node.data?.confirmed
+        ? tr('✓ 已确认白模拼接（保持分件进入上色）', '✓ Clay Fit Confirmed (Per-Part Coloring)')
+        : tr('✓ 确认白模拼接 · 全部进入「分件上色」', '✓ Confirm Clay Fit → Per-Part Coloring');
+      confirmBtn.onclick = () => {
+        if (isNodeLocked(node.id)) return;
+        pushUndo();
+        const res = confirmClayAssemblyAndAdvanceToColoring(g, [node.id], {allowWithoutMesh: true});
+        hooks.changed();
+        render();
+        hooks.toast(tr(
+          `✓ 已确认白模拼接！${res.advancedCount} 个部件保持独立分件，已全部进入「3.分件上色」阶段！`,
+          `✓ Clay assembly confirmed! ${res.advancedCount} independent parts advanced to Stage 3 Per-Part Coloring!`
+        ));
+      };
+      body.append(confirmBtn);
+
+      const aiFitBtn = document.createElement('button');
+      aiFitBtn.type = 'button';
+      aiFitBtn.className = 'ng-btn primary ng-single-req-btn';
+      aiFitBtn.dataset.compactKeep = '1';
+      aiFitBtn.dataset.allowWhenLocked = '1';
+      aiFitBtn.style.justifyContent = 'center';
+      aiFitBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+      aiFitBtn.textContent = tr('🧩 复制 BlenderMCP 白模自动拼接指令', '🧩 Copy BlenderMCP Clay Assembly Prompt');
+      aiFitBtn.onclick = () => hooks.requestGraphViews([node.id]);
+      body.append(aiFitBtn);
+
+      if (isNodeLocked(node.id)) {
+        const unlockBtn = document.createElement('button');
+        unlockBtn.type = 'button';
+        unlockBtn.className = 'ng-btn danger ng-unlock-node-btn';
+        unlockBtn.dataset.allowWhenLocked = '1';
+        unlockBtn.style.justifyContent = 'center';
+        unlockBtn.textContent = tr('🔓 解锁此节点', '🔓 Unlock Node');
+        unlockBtn.onclick = () => void unlockSpecificNodes([node.id]);
+        body.append(unlockBtn);
+      }
       return body;
     }
 
@@ -7645,10 +7861,12 @@ export function initNodeCanvas(hooks) {
 
   void loadUserPresets();
   setWorkspaceMode('canvas');
+  window.addEventListener('morphogem-clay-assembly-confirmed', () => render());
 
   return {
     render,
     clearBlobUrls,
+    refreshOpenPreview: () => partModelPreview?.refreshIfOpen?.(),
     fitCanvas: () => fitCanvas(false),
     autoLayout: opts => autoLayoutCanvas(opts),
     resolveOverlaps: opts => resolveCanvasOverlaps(opts),

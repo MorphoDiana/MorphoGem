@@ -1011,9 +1011,16 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     modelCache.clear();
   }
 
+  function refreshIfOpen() {
+    if (!isOpen || !currentNodeId) return;
+    const curShading = showWireframe && shadingMode === 'clay' ? 'wireframe' : shadingMode;
+    open(currentNodeId, {defaultShading: curShading, camera: activeCamMode});
+  }
+
   return {
     open,
     close,
+    refreshIfOpen,
     clearCache,
     isOpen: () => isOpen,
     getCacheSize: () => modelCache.size,

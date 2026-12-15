@@ -2201,6 +2201,14 @@ dialog#ngMultiMaskSplitDialog {
   grid-template-columns: repeat(3, 1fr);
   gap: 4px;
 }
+.ng-stage-stepper.cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
+}
+.ng-stage-stepper.cols-4 .ng-stage-step {
+  padding: 5px 2px;
+  font-size: 9.8px;
+}
 .ng-stage-step {
   padding: 5px 4px;
   border-radius: 6px;
@@ -2862,4 +2870,32 @@ dialog.pmp-dialog[open] {
 }
 .pmp-kbd-hint {
   color: #8b93a2;
+}
+
+/* --- Pre-Coloring Clay Assembly Stage Node & 3D Viewport Gate Card --- */
+.ng-node[data-type="clay_assembly"] {
+  border-color: rgba(251, 191, 36, 0.58);
+}
+.ng-node[data-type="clay_assembly"] .ng-badge {
+  background: rgba(251, 191, 36, 0.22);
+  color: #fde68a;
+}
+.ng-clay-asm-tip {
+  font-size: 11px;
+  line-height: 1.45;
+  color: #fef3c7;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+}
+.vp-clay-asm-card {
+  border-color: rgba(251, 191, 36, 0.55) !important;
+  background: rgba(44, 36, 18, 0.88) !important;
+}
+.vp-clay-asm-desc {
+  margin: 4px 0 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #fde68a;
 }

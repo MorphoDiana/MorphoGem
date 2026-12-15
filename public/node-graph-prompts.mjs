@@ -3,6 +3,7 @@ import {
   GRAPH_VIEWS_4,
   GRAPH_VIEWS_3,
   BLENDER_MODEL_STAGES,
+  shouldUseClayAssemblyStage,
   effectiveThresholdForStage,
   getViewKeysForNode,
   ensureNodeGraph,
@@ -136,6 +137,9 @@ export function computeLockedNodesForViews(graph, targetNodeIds = null) {
   const selection = selectAiPipelineTargets(graph, targetNodeIds);
   const targets = selection.targets;
   const locked = new Set();
+  if (selection.clayAssemblyNode?.id) {
+    locked.add(selection.clayAssemblyNode.id);
+  }
   for (const t of targets) {
     locked.add(t.id);
     for (const ie of incomingEdges(graph, t.id)) {
@@ -239,18 +243,111 @@ function buildAutoSplitPrompt(request, normRoot, origin, g, targets, isEn) {
   return lines.join('\n');
 }
 
+function buildClayAssemblyPrompt(request, normRoot, origin, p, g, targets, clayAsmNode, isEn) {
+  const sessionScript = `${normRoot}/scripts/mgem-session.mjs`;
+  const cliScript = `${normRoot}/scripts/node-graph-cli.mjs`;
+  const lines = [];
+  const note = String(clayAsmNode?.params?.assemblyNote || '').trim();
+  const targetH = Number(p?.targetHeight) || 1.65;
+
+  if (isEn) {
+    lines.push('Please complete **Stage 2: Multi-Part Clay Assembly & Fit Alignment (`clay_assembly`)** for MorphoGem (`Auto_AI_Model` BlenderMCP pipeline). Report progress and final alignment metrics in **English**.');
+    lines.push('');
+    lines.push('### Required Skill (Read First)');
+    lines.push(`1. **BlenderMCP 4-Stage Modeling & Clay Assembly SOP**: \`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
+    lines.push('');
+    lines.push('### Core Iron Rule: Align Clay Parts Together, NEVER Merge Meshes (Subsequent Coloring MUST Remain Per-Part!)');
+    lines.push('- **Non-Destructive Assembly**: Load all individual clay `.fbx` parts into one Blender verification scene alongside the reference concept / full-body guide, calibrate each part\'s `position [x, y, z]`, `rotation [rx, ry, rz]`, and `scale` (Blender Z-up meters, total height ~`' + targetH.toFixed(2) + 'm`), and eliminate inter-part clipping or floating socket gaps.');
+    lines.push('- **STRICT PER-PART PRESERVATION**: **DO NOT boolean-union or join parts into one single mesh!** If any part\'s contact socket requires minor clay BMesh adjustment, export that part back as **its own separate `.fbx`**. After confirming `clay_assembly`, every part will automatically unlock **Stage 3: Per-Part Coloring (`coloring`)** individually.');
+    lines.push('');
+    lines.push('### Step 1: Begin Session & Export Current Clay FBX Parts + Reference Guides');
+    lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
+    lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
+    lines.push('');
+    lines.push('### Step 2: Participating Independent Clay Parts to Align');
+  } else {
+    lines.push('请完成 MorphoGem × Auto_AI_Model 管线的「**阶段 2：多部件白模预拼接与防穿模对位（`clay_assembly`）**」。请全程使用**简体中文**汇报各部件空间对位与接口校验结果。');
+    lines.push('');
+    lines.push('### 必读技能规范（动手前必读）');
+    lines.push(`1. **BlenderMCP 四阶建模与白模拼接规范**：\`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
+    lines.push('');
+    lines.push('### 核心铁律：白模阶段拼装对位，严禁合并网格（后续白模上色必须严格保持「分件上色」！）');
+    lines.push(`- **无损预拼装**：在同一个 Blender 校验场景中同时载入全部件的当前白模 \`.fbx\` 与原画 / 全身比例三视图，校准每个独立部件的 \`position [x, y, z]\`、\`rotation [rx, ry, rz]\` 与 \`scale\`（Blender Z-up 米制，目标总高约 **${targetH.toFixed(2)}m**），消除部件间的穿模、错位与悬空缝隙。`);
+    lines.push('- **严格保持独立分件**：**绝对禁止将多个部件布尔合并或 Join 为单一网格！** 如需对某个部件的插接面/接口做白模修形避让，请将其仍作为**独立单件 `.fbx`** 导出并在下方 `parts[].fbx` 填回。确认拼接达标后，系统将自动解锁各节点的「**阶段 3：分件上色 (`coloring`)**」独立逐件上色！');
+    lines.push('');
+    lines.push('### 第 1 步：开始会话并导出全部件当前白模 FBX 与比例参考图');
+    lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
+    lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
+    lines.push('');
+    lines.push('### 第 2 步：参与白模预拼接对位的独立部件清单');
+  }
+
+  targets.forEach((node, idx) => {
+    const pv = resolveUpstreamViewsNode(g, node.id);
+    const partName = pv?.params?.partName || node.params?.title || node.id;
+    const pl = p?.placements?.[node.id] || {position: [0, 0, 0.8], rotation: [0, 0, 0], scale: 1};
+    const hasMesh = Array.isArray(node.data?.candidates) && node.data.candidates.length > 0;
+    if (isEn) {
+      lines.push(`${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | Clay Ready: ${hasMesh ? 'YES' : 'PENDING'} | Current Placement: pos=${JSON.stringify(pl.position)}, rot=${JSON.stringify(pl.rotation)}, scale=${pl.scale}`);
+    } else {
+      lines.push(`${idx + 1}. **建模节点**: \`${node.id}\` | **独立部件**: **「${partName}」** | 白模就绪: ${hasMesh ? '✓ 已就绪' : '待生成'} | 当前对位: pos=${JSON.stringify(pl.position)}, rot=${JSON.stringify(pl.rotation)}, scale=${pl.scale}`);
+    }
+  });
+  if (note) {
+    lines.push('');
+    lines.push(isEn ? `- **User Assembly Requirement**: ${note}` : `- **用户拼接对位补充要求**: ${note}`);
+  }
+  lines.push('');
+  if (isEn) {
+    lines.push('### Step 3: Register Calibrated Placements & Unlock Per-Part Coloring (`register-clay-assembly`)');
+    lines.push('Write `<directory>/work/register-clay-assembly.json` (leave `fbx` omitted unless that specific part\'s clay socket geometry was refined) and execute:');
+  } else {
+    lines.push('### 第 3 步：写回校准后的分件空间对位并解锁「3. 分件上色」（`register-clay-assembly`）');
+    lines.push('写出 `<directory>/work/register-clay-assembly.json`（若未修改单件几何可省略 `fbx`，仅更新 `position/rotation/scale`；可选附带 `previewPng` 渲染整机白模拼接校验图）并执行：');
+  }
+  lines.push('```json');
+  lines.push(JSON.stringify({
+    input: '<path>',
+    clayAssemblyNodeId: clayAsmNode?.id || '',
+    targetHeight: targetH,
+    confirm: true,
+    summaryNote: isEn ? 'Aligned all clay parts with zero clipping; parts remain separate for per-part coloring.' : '已完成全部件白模空间比例对位与防穿模校验，保持独立分件进入分件上色。',
+    previewPng: '<directory>/work/clay_assembly_preview.png',
+    parts: targets.map(n => {
+      const pl = p?.placements?.[n.id] || {position: [0, 0, 0.85], rotation: [0, 0, 0], scale: 1};
+      return {
+        nodeId: n.id,
+        position: pl.position,
+        rotation: pl.rotation,
+        scale: pl.scale,
+      };
+    }),
+  }, null, 2));
+  lines.push('```');
+  lines.push('```bash');
+  lines.push(`node "${cliScript}" register-clay-assembly "<directory>/work/register-clay-assembly.json" "<path>"`);
+  lines.push(`node "${sessionScript}" complete ${origin} ${request.id}`);
+  lines.push('```');
+  lines.push('');
+  lines.push(isEn
+    ? `Abort & unlock on error: node "${sessionScript}" fail ${origin} ${request.id} "Reason"`
+    : `异常中止（务必调用以解锁节点）：node "${sessionScript}" fail ${origin} ${request.id} "失败原因"`);
+  return lines.join('\n');
+}
+
 function buildBlenderMcpPrompt(request, normRoot, origin, g, targets, isEn) {
   const sessionScript = `${normRoot}/scripts/mgem-session.mjs`;
   const cliScript = `${normRoot}/scripts/node-graph-cli.mjs`;
   const lines = [];
   if (isEn) {
-    lines.push('Please complete the **BlenderMCP 3-Stage Modeling & Quantitative Score Threshold Closed-Loop** task for MorphoGem (`Auto_AI_Model` architecture). Report progress and final scores in **English**.');
+    lines.push('Please complete the **BlenderMCP 4-Stage Modeling & Quantitative Score Threshold Closed-Loop** task for MorphoGem (`Auto_AI_Model` architecture). Report progress and final scores in **English**.');
     lines.push('');
     lines.push('### Required Skill (MUST read before touching Blender!)');
-    lines.push(`1. **BlenderMCP 3-Stage Closed-Loop Modeling & Scoring SOP**: \`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
+    lines.push(`1. **BlenderMCP 4-Stage Closed-Loop Modeling & Scoring SOP**: \`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
     lines.push('');
-    lines.push('### Core Rule: Strict Stage Order & Target Score Threshold Loop');
-    lines.push('- **Mandatory Sequence**: **Stage 1 `clay` (White-Mesh Pure Geometry)** -> **Stage 2 `coloring` (UV_LookDev + 3D Z-Buffer Delighted Albedo Projection)** -> **Stage 3 `material` (Stylized PBR + Dual-Scale Colored AO `0.09m × 0.48m` + Blender 5.2 Compositor)**.');
+    lines.push('### Core Rule: Strict Stage Order, Per-Part Coloring & Target Score Threshold Loop');
+    lines.push('- **Mandatory Sequence**: **Stage 1 `clay` (Per-Part White-Mesh Geometry)** -> **Stage 2 `clay_assembly` (Non-Merging Multi-Part Clay Fit Alignment)** -> **Stage 3 `coloring` (Strictly PER-PART UV_LookDev + 3D Z-Buffer Delighted Albedo Projection)** -> **Stage 4 `material` (Per-Part Stylized PBR + Dual-Scale Colored AO `0.09m × 0.48m` + Blender 5.2 Compositor)**.');
+    lines.push('- **Per-Part Coloring Rule**: Even after Clay Assembly (`clay_assembly`) calibrates multi-part placements, Stage 3 `coloring` and Stage 4 `material` ALWAYS run on each individual part separately so UV unwrap and projection stay 100% occlusion-free!');
     lines.push('- **Threshold Gate**: After building or refining a stage, ALWAYS run `score-blender-node` (or MCP `part_render_and_score_stage`). While `score < targetScore` (up to `maxIterations`), inspect the 4-column diagnostic audit board & Red/Orange defect boxes, patch BMesh/UV/PBR parameters directly at the flagged coordinates, and re-score until `score >= targetScore`!');
     lines.push('');
     lines.push('### Step 1: Begin Session & Export Multi-View Blueprints');
@@ -259,13 +356,14 @@ function buildBlenderMcpPrompt(request, normRoot, origin, g, targets, isEn) {
     lines.push('');
     lines.push('### Step 2: Target BlenderMCP Modeling & Scorer Nodes');
   } else {
-    lines.push('请完成 MorphoGem × Auto_AI_Model 管线的「**BlenderMCP 三阶建模与目标分数阈值闭环打分**」任务。请全程使用**简体中文**汇报每轮得分与修补进展。');
+    lines.push('请完成 MorphoGem × Auto_AI_Model 管线的「**BlenderMCP 四阶建模（含白模拼接与分件上色）及阈值闭环打分**」任务。请全程使用**简体中文**汇报每轮得分与修补进展。');
     lines.push('');
     lines.push('### 必读技能规范（调用 BlenderMCP 建模前必须先阅读！）');
-    lines.push(`1. **BlenderMCP 三阶建模与阈值闭环规范（必读）**：\`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
+    lines.push(`1. **BlenderMCP 四阶建模与阈值闭环规范（必读）**：\`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
     lines.push('');
-    lines.push('### 核心铁律：先白模、后上色、再材质，严格循环打分直至达到目标分数阈值');
-    lines.push('- **严格三阶顺序**：**阶段 1 `clay`（白模纯几何结构锁定，V2 红框轮廓 + 橙框曲面/伪折痕双检）** → **阶段 2 `coloring`（`UV_LookDev` + 3D Z-Buffer 多视图去光影反照率上色，CIELAB `ΔE` 校色）** → **阶段 3 `material`（风格化 PBR + `0.09m × 0.48m` 双尺度有色 AO + Blender 5.2 合成器摄影棚 5D 评测）**。');
+    lines.push('### 核心铁律：先白模 → 白模预拼接对位 → 分件独立上色 → 分件材质，严格达标再晋级');
+    lines.push('- **严格四阶顺序**：**阶段 1 `clay`（单件白模纯几何结构锁定，V2 红框轮廓 + 橙框曲面双检）** → **阶段 2 `clay_assembly`（多部件白模预拼接与防穿模对位，保持独立分件不合并）** → **阶段 3 `coloring`（严格分件独立上色：`UV_LookDev` + 3D Z-Buffer 多视图去光影反照率投射）** → **阶段 4 `material`（分件风格化 PBR + `0.09m × 0.48m` 双尺度有色 AO 5D 评测）**。');
+    lines.push('- **分件上色铁律**：白模拼接阶段仅校准各部件空间位置/比例与接口，**严禁合并网格**；进入 `coloring` 与 `material` 阶段后，仍必须对每个独立部件单独上色与打分（已校准的拼接坐标 `placements` 会自动保留至最终合体导出）。');
     lines.push('- **阈值闭环门控**：每轮产出 `.fbx` 后必须调用 `score-blender-node`（或 MCP `part_render_and_score_stage`）获取客观分数与 4 列诊断看板图。只要 `score < 目标阈值` 且未超 `maxIterations`，必须根据红框/橙框缺陷坐标定点修改 BMesh 几何或材质参数并重跑打分，**直到 `score >= 目标阈值` 才可晋级下一阶段或完成会话！**');
     lines.push('');
     lines.push('### 第 1 步：开始会话并导出多视图参考图与上一轮缺陷报告');
@@ -279,20 +377,33 @@ function buildBlenderMcpPrompt(request, normRoot, origin, g, targets, isEn) {
     const pv = resolveUpstreamViewsNode(g, node.id);
     const sc = resolveDownstreamScorerNode(g, node.id);
     const stage = BLENDER_MODEL_STAGES.includes(node.params?.stage) ? node.params.stage : 'clay';
-    const stageLabelZh = stage === 'clay' ? '1. 白模阶段 (clay)' : stage === 'coloring' ? '2. 上色阶段 (coloring)' : '3. 材质阶段 (material)';
-    const stageLabelEn = stage === 'clay' ? 'Stage 1: Clay White-Mesh (clay)' : stage === 'coloring' ? 'Stage 2: Coloring & Albedo (coloring)' : 'Stage 3: Stylized PBR Material (material)';
+    const stageLabelZh = stage === 'clay'
+      ? '1. 白模阶段 (clay)'
+      : stage === 'clay_assembly'
+        ? '2. 白模拼接阶段 (clay_assembly)'
+        : stage === 'coloring'
+          ? '3. 分件上色阶段 (coloring · 保持分件独立)'
+          : '4. 分件材质阶段 (material)';
+    const stageLabelEn = stage === 'clay'
+      ? 'Stage 1: Clay White-Mesh (clay)'
+      : stage === 'clay_assembly'
+        ? 'Stage 2: Non-Merging Clay Assembly Fit (clay_assembly)'
+        : stage === 'coloring'
+          ? 'Stage 3: Per-Part Coloring & Albedo (coloring)'
+          : 'Stage 4: Per-Part Stylized PBR Material (material)';
     const threshold = sc ? effectiveThresholdForStage(sc, stage) : 88;
     const maxIter = sc?.params?.maxIterations || 5;
     const viewKeys = pv ? getViewKeysForNode(pv) : GRAPH_VIEWS_4;
     const partName = pv?.params?.partName || node.params?.title || node.id;
     const completed = node.data?.completedStages || {};
+    const useClayAsm = shouldUseClayAssemblyStage(g, node);
     const prevScore = sc?.data?.currentScore;
     const prevDefects = Array.isArray(sc?.data?.defects) ? sc.data.defects.slice(0, 3) : [];
     const prevSurfDefects = Array.isArray(sc?.data?.surfaceDefects) ? sc.data.surfaceDefects.slice(0, 3) : [];
 
     if (isEn) {
       lines.push(`${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | **Scorer Node**: \`${sc?.id || 'none'}\``);
-      lines.push(`   - **Current Stage**: **${stageLabelEn}** (Completed: clay=${Boolean(completed.clay)}, coloring=${Boolean(completed.coloring)}, material=${Boolean(completed.material)})`);
+      lines.push(`   - **Current Stage**: **${stageLabelEn}** (Completed: clay=${Boolean(completed.clay)}, clay_assembly=${useClayAsm ? Boolean(completed.clay_assembly) : 'skipped'}, coloring=${Boolean(completed.coloring)}, material=${Boolean(completed.material)})`);
       lines.push(`   - **Target Score Threshold**: **>= ${threshold}%** | **Max Iterations**: ${maxIter} | Auto-Advance on Pass: ${sc?.params?.autoAdvanceStage !== false}`);
       lines.push(`   - **Modeling Config**: mode=\`${node.params?.modelingMode || 'procedural_bmesh'}\`, symmetryX=${Boolean(node.params?.symmetryX)}, subdiv=${node.params?.subdivLevels ?? 2}, bevel=${node.params?.bevelWidth ?? 0.004}, dualScaleAO=${node.params?.dualScaleAo !== false}, residualProjection=${node.params?.residualProjection !== false}`);
       lines.push(`   - **Reference Blueprints**: ${viewKeys.map(vk => `\`<directory>/work/graph_inputs/${pv?.id || 'views'}_${vk}.png\``).join(', ')}`);
@@ -308,7 +419,7 @@ function buildBlenderMcpPrompt(request, normRoot, origin, g, targets, isEn) {
       }
     } else {
       lines.push(`${idx + 1}. **建模节点**: \`${node.id}\` | **目标部件**: **「${partName}」** | **打分节点**: \`${sc?.id || '未连接'}\``);
-      lines.push(`   - **当前所处阶段**: **${stageLabelZh}**（已完成状态：白模=${completed.clay ? '✓' : '待达标'}，上色=${completed.coloring ? '✓' : '待达标'}，材质=${completed.material ? '✓' : '待达标'}）`);
+      lines.push(`   - **当前所处阶段**: **${stageLabelZh}**（已完成：白模=${completed.clay ? '✓' : '待达标'}，白模拼接=${useClayAsm ? (completed.clay_assembly ? '✓' : '待确认') : '已跳过'}，分件上色=${completed.coloring ? '✓' : '待达标'}，分件材质=${completed.material ? '✓' : '待达标'}）`);
       lines.push(`   - **目标分数阈值**: **≥ ${threshold}%** | **最大自动迭代轮数**: ${maxIter} 轮 | 达标自动晋级下一阶段: ${sc?.params?.autoAdvanceStage !== false ? '开启' : '关闭'}`);
       lines.push(`   - **建模与材质参数**: 模式=\`${node.params?.modelingMode || 'procedural_bmesh'}\` · X对称=${Boolean(node.params?.symmetryX)} · 细分=${node.params?.subdivLevels ?? 2} · 倒角=${node.params?.bevelWidth ?? 0.004} · 残差上色=${node.params?.residualProjection !== false} · 双尺度有色AO=${node.params?.dualScaleAo !== false}`);
       lines.push(`   - **基准正交多视图**: ${viewKeys.map(vk => `\`<directory>/work/graph_inputs/${pv?.id || 'views'}_${vk}.png\``).join('、')}`);
@@ -328,10 +439,10 @@ function buildBlenderMcpPrompt(request, normRoot, origin, g, targets, isEn) {
 
   if (isEn) {
     lines.push('### Step 3: Closed-Loop Build -> Register -> Score -> Iterate Until Target Score Reached');
-    lines.push('For each target part, repeat inside the current stage until `score >= targetScore` (then proceed seamlessly through `clay -> coloring -> material` if `autoAdvanceStage` is enabled):');
+    lines.push('For each target part, repeat inside the current stage until `score >= targetScore` (then advance cleanly through `clay -> clay_assembly -> per-part coloring -> material`):');
   } else {
     lines.push('### 第 3 步：执行建模 → 注册阶段 FBX → 自动渲染打分 → 未达标则循环修补');
-    lines.push('对每个部件按当前阶段执行 BlenderMCP 建模/上色/材质构建，导出二进制 `.fbx` 与贴图后执行以下注册与打分闭环命令（若达标将自动推进至下一阶段 `clay → coloring → material`）：');
+    lines.push('对每个独立部件按当前阶段执行 BlenderMCP 建模/分件上色/材质构建，导出二进制 `.fbx` 与贴图后执行以下注册与打分闭环命令（达标将自动按 `clay → clay_assembly（白模拼接）→ coloring（分件上色）→ material` 推进）：');
   }
   lines.push('```json');
   lines.push(JSON.stringify({
@@ -372,6 +483,9 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
   const selection = selectAiPipelineTargets(g, targetNodeIds);
   if (selection.stage === 'auto_split' && selection.targets.length > 0) {
     return buildAutoSplitPrompt(request, normRoot, origin, g, selection.targets, isEn);
+  }
+  if (selection.stage === 'clay_assembly' && selection.targets.length > 0) {
+    return buildClayAssemblyPrompt(request, normRoot, origin, p, g, selection.targets, selection.clayAssemblyNode || null, isEn);
   }
   if (selection.stage === 'blender_mcp' && selection.targets.length > 0) {
     return buildBlenderMcpPrompt(request, normRoot, origin, g, selection.targets, isEn);

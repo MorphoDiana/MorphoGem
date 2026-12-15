@@ -8,6 +8,8 @@ import {
   ensureGraphProportionSpec,
   connectedAssemblyMeshes,
   connectedAssemblyGuide,
+  confirmClayAssemblyAndAdvanceToColoring,
+  shouldUseClayAssemblyStage,
   resolveGraphHeadBodyRatio,
   defaultPlacementForPartName,
   defaultHeightForPartName,
@@ -85,6 +87,27 @@ export function initViewport3D(hooks) {
   scene.add(guideGroup);
   let showGuides = true;
   let showWireframe = false;
+  let vpShadingMode = 'textured'; // 'textured' | 'clay' | 'part_clay'
+
+  // Pre-allocated shared Clay & Part-ID Clay materials (< 0.1ms zero-clone shading swap)
+  const VP_CLAY_MAT = new THREE.MeshStandardMaterial({
+    color: 0xd8dadf,
+    roughness: 0.56,
+    metalness: 0.06,
+    side: THREE.DoubleSide,
+  });
+  const VP_PART_CLAY_MATS = [
+    0x93c5fd, 0xfca5a5, 0x86efac, 0xfcd34d, 0xc4b5fd, 0x67e8f9, 0xfdba74, 0xf9a8d4,
+  ].map(hex => new THREE.MeshStandardMaterial({
+    color: hex,
+    roughness: 0.54,
+    metalness: 0.05,
+    side: THREE.DoubleSide,
+  }));
+
+  const clayAsmBanner = document.querySelector('#vpClayAssemblyBanner');
+  const clayAsmDesc = document.querySelector('#vpClayAssemblyDesc');
+  const confirmClayAsmBtn = document.querySelector('#vpConfirmClayAssemblyBtn');
 
   // Selection bounding box helper (O(1) 8-corner Box3Helper — never re-scans millions of vertices!)
   const selectionWorldBox = new THREE.Box3();
@@ -175,14 +198,73 @@ export function initViewport3D(hooks) {
     return B_TO_T.clone().multiply(mBlender).multiply(T_TO_B);
   }
 
-  function applyWireframeState(rootObj) {
+  function applyShadingToPartObj(rootObj, partIndex = 0) {
+    VP_CLAY_MAT.wireframe = showWireframe;
+    const partMat = VP_PART_CLAY_MATS[partIndex % VP_PART_CLAY_MATS.length];
+    partMat.wireframe = showWireframe;
     rootObj.traverse(obj => {
-      if (!obj.isMesh || !obj.material) return;
-      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const m of mats) {
-        m.wireframe = showWireframe;
+      if (!obj.isMesh) return;
+      if (!obj.userData.__origMat && obj.material) {
+        obj.userData.__origMat = obj.material;
+      }
+      if (vpShadingMode === 'clay') {
+        obj.material = VP_CLAY_MAT;
+      } else if (vpShadingMode === 'part_clay') {
+        obj.material = partMat;
+      } else if (obj.userData.__origMat) {
+        obj.material = obj.userData.__origMat;
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          if (m && 'wireframe' in m) m.wireframe = showWireframe;
+        }
       }
     });
+  }
+
+  function applyWireframeState(rootObj, partIndex = 0) {
+    applyShadingToPartObj(rootObj, partIndex);
+  }
+
+  function syncClayAssemblyBannerUI() {
+    if (!clayAsmBanner) return;
+    const {project} = hooks.get();
+    const g = ensureNodeGraph(project);
+    const bms = g.nodes.filter(n => n.type === 'blender_model');
+    const clayAsmNode = g.nodes.find(n => n.type === 'clay_assembly') || null;
+    const pendingClayFit = bms.filter(
+      bm => shouldUseClayAssemblyStage(g, bm) && !bm.data?.completedStages?.clay_assembly
+    );
+    const inClayStage = bms.some(bm => bm.params?.stage === 'clay_assembly') || Boolean(clayAsmNode && !clayAsmNode.data?.confirmed);
+    const shouldShow = Boolean(
+      bms.length > 0 && (inClayStage || pendingClayFit.length > 0 || vpShadingMode !== 'textured')
+    );
+    clayAsmBanner.hidden = !shouldShow;
+    if (!shouldShow) return;
+    const readyCount = bms.filter(bm => Array.isArray(bm.data?.candidates) && bm.data.candidates.length > 0).length;
+    if (clayAsmDesc) {
+      clayAsmDesc.textContent = tr(
+        `已就绪 ${readyCount}/${bms.length} 个独立白模部件（保持独立分件不合并）。调整好比例与位置确认无穿模后，点击下方即可全部进入「3.分件上色」。`,
+        `${readyCount}/${bms.length} separate clay parts ready (parts stay independent). Adjust fit & proportions, then confirm to advance all to Stage 3 Per-Part Coloring.`
+      );
+    }
+    if (confirmClayAsmBtn) {
+      const allDone = pendingClayFit.length === 0 && Boolean(!clayAsmNode || clayAsmNode.data?.confirmed);
+      confirmClayAsmBtn.textContent = allDone
+        ? tr('✓ 白模拼接已确认（各部件已进入分件上色）', '✓ Clay Assembly Confirmed (Per-Part Coloring Unlocked)')
+        : tr('✓ 确认白模拼接 · 进入分件上色', '✓ Confirm Clay Fit → Per-Part Coloring');
+    }
+  }
+
+  function setShadingMode(mode) {
+    vpShadingMode = (mode === 'clay' || mode === 'part_clay') ? mode : 'textured';
+    for (const btn of stageWrap.querySelectorAll('.vp-cam-btn[data-vp-shade]')) {
+      btn.classList.toggle('active', btn.dataset.vpShade === vpShadingMode);
+    }
+    let idx = 0;
+    for (const info of partGroups.values()) {
+      applyShadingToPartObj(info.outerGroup, idx++);
+    }
+    syncClayAssemblyBannerUI();
   }
 
   async function loadCandidateObject3D(cand, partLabel, filesMap) {
@@ -431,7 +513,7 @@ export function initViewport3D(hooks) {
       try {
         const {obj, localBox} = await loadCandidateObject3D(item.candidate, item.partLabel, files);
         if (myToken !== syncToken) return;
-        applyWireframeState(obj);
+        applyShadingToPartObj(obj, item.index);
 
         const totalCharH = Number(project.targetHeight) || 1.60;
         project.placements ??= {};
@@ -469,6 +551,7 @@ export function initViewport3D(hooks) {
     syncTransformInputsFromSelected();
     updateTotalHeightMetric();
     refreshSelectionOutline();
+    syncClayAssemblyBannerUI();
   }
 
   function renderPartsListUI() {
@@ -746,11 +829,37 @@ export function initViewport3D(hooks) {
     syncGuideVisibilityForCamera();
     ev.currentTarget.classList.toggle('active', showGuides);
   };
+  stageWrap.querySelectorAll('.vp-cam-btn[data-vp-shade]').forEach(btn => {
+    btn.onclick = () => setShadingMode(btn.dataset.vpShade);
+  });
+
+  if (confirmClayAsmBtn) {
+    confirmClayAsmBtn.onclick = () => {
+      const {project} = hooks.get();
+      const g = ensureNodeGraph(project);
+      const res = confirmClayAssemblyAndAdvanceToColoring(g, null, {allowWithoutMesh: true});
+      hooks.changed();
+      syncClayAssemblyBannerUI();
+      window.dispatchEvent(new CustomEvent('morphogem-clay-assembly-confirmed', {detail: res}));
+      hooks.toast(tr(
+        `✓ 已确认白模拼接对位！${res.advancedCount} 个部件保持独立分件，已全部进入「3.分件上色」阶段！`,
+        `✓ Clay assembly confirmed! ${res.advancedCount} separate parts advanced to Stage 3 Per-Part Coloring!`
+      ));
+    };
+  }
+
+  window.addEventListener('morphogem-open-clay-assembly-vp', ev => {
+    const mode = ev.detail?.shading === 'clay' ? 'clay' : 'part_clay';
+    setShadingMode(mode);
+    void syncSceneFromProject();
+  });
+
   document.querySelector('#vpWireframeBtn').onclick = ev => {
     showWireframe = !showWireframe;
     ev.currentTarget.classList.toggle('active', showWireframe);
+    let idx = 0;
     for (const info of partGroups.values()) {
-      applyWireframeState(info.outerGroup);
+      applyShadingToPartObj(info.outerGroup, idx++);
     }
   };
 
@@ -796,6 +905,7 @@ export function initViewport3D(hooks) {
   return {
     sync: syncSceneFromProject,
     resize: resizeViewport,
+    setShadingMode,
     getOrthoCameraPosition: () => ({x: orthoCam.position.x, y: orthoCam.position.y, z: orthoCam.position.z, mode: activeCamMode}),
     refreshLabels: () => {
       renderPartsListUI();

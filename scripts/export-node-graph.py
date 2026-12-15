@@ -143,26 +143,37 @@ def run(source_mgem, out_dir, assembly_node_id=''):
             return find_upstream_part_views(m_e['fromNode'], seen)
         return None
 
-    def resolve_upstream_mesh_node(nid, seen=None):
-        seen = seen or set()
+    def resolve_upstream_mesh_nodes(nid, seen=None):
+        seen = set() if seen is None else seen
         if not nid or nid in seen:
-            return None
+            return []
         seen.add(nid)
         nd = nodes.get(nid)
         if not nd:
-            return None
-        if nd.get('type') in ('tripo_mesh', 'tripo_retexture', 'blender_model'):
-            return nd
-        if nd.get('type') in ('model_scorer', 'model_preview'):
+            return []
+        ntype = nd.get('type')
+        if ntype in ('tripo_mesh', 'tripo_retexture', 'blender_model'):
+            return [nd]
+        if ntype in ('model_scorer', 'model_preview'):
             m_e = next((x for x in edges if x.get('toNode') == nid and x.get('toPort') == 'mesh'), None)
             if m_e:
-                return resolve_upstream_mesh_node(m_e['fromNode'], seen)
-        return None
+                return resolve_upstream_mesh_nodes(m_e['fromNode'], seen)
+        if ntype == 'clay_assembly':
+            out_nodes = []
+            for m_e in (x for x in edges if x.get('toNode') == nid and x.get('toPort') == 'meshes'):
+                out_nodes.extend(resolve_upstream_mesh_nodes(m_e['fromNode'], set(seen)))
+            return out_nodes
+        return []
 
-    for idx, edge in enumerate(mesh_edges):
-        mn = resolve_upstream_mesh_node(edge['fromNode'])
-        if not mn:
-            continue
+    resolved_mesh_nodes = []
+    seen_mesh_ids = set()
+    for edge in mesh_edges:
+        for mn in resolve_upstream_mesh_nodes(edge['fromNode']):
+            if mn['id'] not in seen_mesh_ids:
+                seen_mesh_ids.add(mn['id'])
+                resolved_mesh_nodes.append(mn)
+
+    for idx, mn in enumerate(resolved_mesh_nodes):
         cands = (mn.get('data') or {}).get('candidates') or []
         if not cands:
             continue

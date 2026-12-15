@@ -82,15 +82,17 @@ test('blender_mcp_auto_pipeline topology & backward compatibility invariants', (
   const views = g.nodes.filter(n => n.type === 'part_views');
   const models = g.nodes.filter(n => n.type === 'blender_model');
   const scorers = g.nodes.filter(n => n.type === 'model_scorer');
+  const clayAssemblies = g.nodes.filter(n => n.type === 'clay_assembly');
 
   assert.equal(autoSplits.length, 1);
   assert.equal(designs.length, 2);
   assert.equal(views.length, 2);
   assert.equal(models.length, 2);
   assert.equal(scorers.length, 2);
+  assert.equal(clayAssemblies.length, 1, 'blender_mcp_auto_pipeline must include the pre-coloring clay_assembly checkpoint node');
   assert.ok(designs.every(d => d.params.requireConfirm === true));
   assert.ok(views.every(v => getViewKeysForNode(v).length === 6));
-  assert.ok(models.every(m => m.params.stage === 'clay'));
+  assert.ok(models.every(m => m.params.stage === 'clay' && m.params.enableClayAssembly === true));
   assert.ok(scorers.every(s => s.params.targetScore === 88));
 });
 
@@ -251,7 +253,7 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
   assert.ok(!JP_KR_REGEX.test(zhLoopPrompt));
   assert.ok(!JP_KR_REGEX.test(enLoopPrompt));
 
-  // Round 2: Clay passes (90.4% >= 88%) -> auto-advances to `coloring`!
+  // Round 2: Clay passes (90.4% >= 88%) -> auto-advances to Stage 2 `clay_assembly` (Pre-Coloring Clay Assembly)!
   const fbxClay2 = path.join(tmp, 'blade_clay_r2.fbx');
   await fs.writeFile(fbxClay2, buildDummyFbxBytes('clay_r2'));
   await fs.writeFile(stageCfg, JSON.stringify({
@@ -266,10 +268,44 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
   }));
   await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
   const afterR2 = await unpackProject(await fs.readFile(mgemPath));
-  assert.equal(getNode(afterR2.project.nodeGraph, bm0.id).params.stage, 'coloring', 'Clay pass must unlock Coloring stage');
+  assert.equal(getNode(afterR2.project.nodeGraph, bm0.id).params.stage, 'clay_assembly', 'Clay pass must unlock Stage 2 Clay Assembly before per-part coloring');
   assert.equal(getNode(afterR2.project.nodeGraph, bm0.id).data.completedStages.clay, true);
 
-  // Round 3: Coloring passes (89.1% >= 88%) -> auto-advances to `material`!
+  // Stage 2: Verify Clay Assembly prompt explicitly forbids merging meshes & calls `register-clay-assembly`, then register placements & advance to per-part coloring!
+  const clayAsmNode = afterR2.project.nodeGraph.nodes.find(n => n.type === 'clay_assembly');
+  assert.ok(clayAsmNode);
+  const zhClayAsmPrompt = buildNodeGraphViewsPrompt(reqStub, REPO_ROOT, 'http://127.0.0.1:8766', afterR2.project, [clayAsmNode.id], 'zh-CN');
+  const enClayAsmPrompt = buildNodeGraphViewsPrompt(reqStub, REPO_ROOT, 'http://127.0.0.1:8766', afterR2.project, [clayAsmNode.id], 'en');
+  assert.ok(zhClayAsmPrompt.includes('register-clay-assembly'));
+  assert.ok(zhClayAsmPrompt.includes('分件上色'));
+  assert.ok(enClayAsmPrompt.includes('register-clay-assembly'));
+  assert.ok(!JP_KR_REGEX.test(zhClayAsmPrompt));
+  assert.ok(!JP_KR_REGEX.test(enClayAsmPrompt));
+
+  const clayAsmCfg = path.join(tmp, 'clay_asm.json');
+  await fs.writeFile(clayAsmCfg, JSON.stringify({
+    input: mgemPath,
+    clayAssemblyNodeId: clayAsmNode.id,
+    targetHeight: 1.72,
+    confirm: true,
+    summaryNote: '主炮管与侧翼白模接口对齐完成，保持独立分件进入分件上色',
+    previewPng: boardPng,
+    parts: [{
+      nodeId: bm0.id,
+      position: [0.02, -0.01, 1.18],
+      rotation: [0, 0, 5],
+      scale: 1.04,
+    }],
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-clay-assembly', clayAsmCfg, mgemPath]);
+  const afterClayAsm = await unpackProject(await fs.readFile(mgemPath));
+  assert.equal(getNode(afterClayAsm.project.nodeGraph, bm0.id).params.stage, 'coloring', 'Confirming clay_assembly must advance independent part to Stage 3 Per-Part Coloring');
+  assert.equal(getNode(afterClayAsm.project.nodeGraph, bm0.id).data.completedStages.clay_assembly, true);
+  assert.deepEqual(afterClayAsm.project.placements[bm0.id].position, [0.02, -0.01, 1.18]);
+  assert.equal(getNode(afterClayAsm.project.nodeGraph, clayAsmNode.id).data.confirmed, true);
+  assert.ok(getNode(afterClayAsm.project.nodeGraph, clayAsmNode.id).data.previewImage?.path);
+
+  // Round 3: Per-Part Coloring passes (89.1% >= 88%) -> auto-advances to `material`!
   const fbxCol = path.join(tmp, 'blade_col.fbx');
   await fs.writeFile(fbxCol, buildDummyFbxBytes('coloring'));
   await fs.writeFile(stageCfg, JSON.stringify({
@@ -287,7 +323,7 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
   const afterR3 = await unpackProject(await fs.readFile(mgemPath));
   assert.equal(getNode(afterR3.project.nodeGraph, bm0.id).params.stage, 'material', 'Coloring pass must unlock Material stage');
 
-  // Round 4: Material passes (92.0% >= 88%) -> allStagesPassed = true & Assembly receives mesh through model_scorer!
+  // Round 4: Material passes (92.0% >= 88%) -> allStagesPassed = true & Assembly receives mesh through model_scorer -> clay_assembly!
   const fbxMat = path.join(tmp, 'blade_mat.fbx');
   await fs.writeFile(fbxMat, buildDummyFbxBytes('material_final'));
   await fs.writeFile(stageCfg, JSON.stringify({
@@ -413,10 +449,10 @@ test('Pre-assembly model_preview node resolves upstream views/mesh, passes throu
   bm.data.candidates = [{id: 'cand_1', name: 'clay_part.fbx', stage: 'clay', ...meshDoc, resources: []}];
   bm.data.selectedId = 'cand_1';
 
-  // Disconnect branch from assembly_export (pre-assembly state!)
-  const asmEdge = g.edges.find(e => e.fromNode === sc.id && e.toNode === asm.id);
-  assert.ok(asmEdge);
-  disconnectEdge(g, asmEdge.id);
+  // Disconnect branch from downstream clay_assembly / assembly_export (pre-assembly state!)
+  const outMeshEdges = g.edges.filter(e => e.fromNode === sc.id && e.fromPort === 'mesh');
+  assert.ok(outMeshEdges.length >= 1);
+  for (const e of outMeshEdges) disconnectEdge(g, e.id);
   assert.equal(connectedAssemblyMeshes(g).length, 0, 'Disconnected branch must not appear in assembly_export yet');
 
   // Wire into standalone model_preview node (no assembly wire, no explicit views wire!)

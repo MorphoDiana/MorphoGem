@@ -1487,7 +1487,31 @@ app.whenReady().then(async () => {
         const stageStepCount = document.querySelectorAll('#ngNodesLayer .ng-node[data-type="blender_model"] .ng-stage-stepper .ng-stage-step').length;
         const hasModelScorer = !!document.querySelector('#ngNodesLayer .ng-node[data-type="model_scorer"]');
         const hasThresholdInput = !!document.querySelector('#ngNodesLayer .ng-node[data-type="model_scorer"] .ng-scorer-threshold-input');
+        const hasClayAssemblyNode = !!document.querySelector('#ngNodesLayer .ng-node[data-type="clay_assembly"]');
         const hasBlenderMcpToolbarBtn = !!document.getElementById('ngBlenderMcpBtn');
+
+        // Verify v2.5.0-beta.4 Pre-Coloring Clay Assembly Stage (open 3D Clay Viewport -> Part-ID Tint -> Confirm -> Per-Part Coloring!)
+        const openClayVpBtn = document.querySelector('#ngNodesLayer .ng-node[data-type="clay_assembly"] .ng-open-clay-assembly-vp-btn');
+        openClayVpBtn?.click();
+        const inViewportMode = !document.body.classList.contains('node-graph-active');
+        const vpClayShadeActive = Boolean(
+          document.getElementById('vpShadePartClayBtn')?.classList.contains('active') ||
+          document.getElementById('vpShadeClayBtn')?.classList.contains('active')
+        );
+        const vpClayBannerVisible = !document.getElementById('vpClayAssemblyBanner')?.hidden;
+        document.getElementById('vpConfirmClayAssemblyBtn')?.click();
+        document.querySelector('.workspace-mode-btn[data-ws-mode="canvas"]')?.click();
+        const backToCanvas = document.body.classList.contains('node-graph-active');
+        const coloringActiveCount = document.querySelectorAll('#ngNodesLayer .ng-node[data-type="blender_model"] .ng-stage-step.active[data-stage="coloring"]').length;
+        const clayAssemblyPipelineOk = Boolean(
+          hasClayAssemblyNode &&
+          stageStepCount === 8 &&
+          inViewportMode &&
+          vpClayShadeActive &&
+          vpClayBannerVisible &&
+          backToCanvas &&
+          coloringActiveCount === 2
+        );
 
         // Verify v2.5.0-beta.3 Pre-Assembly Single-Part Views x 3D Clay Preview (0 canvases on node cards!)
         const cardCanvasesBefore = document.querySelectorAll('#ngNodesLayer canvas').length;
@@ -1553,6 +1577,7 @@ app.whenReady().then(async () => {
           hasModelScorer,
           hasThresholdInput,
           hasBlenderMcpToolbarBtn,
+          clayAssemblyPipelineOk,
           pmpDebug,
           preAssemblyClayPreviewOk: Boolean(
             modelCardCanvases === 0 &&
@@ -1578,6 +1603,7 @@ app.whenReady().then(async () => {
         blenderMcpCheck.hasThresholdInput &&
         blenderMcpCheck.hasBlenderMcpToolbarBtn
       );
+      wbCheck.clayAssemblyPipelineOk = Boolean(blenderMcpCheck.clayAssemblyPipelineOk);
       wbCheck.preAssemblyClayPreviewOk = Boolean(blenderMcpCheck.preAssemblyClayPreviewOk);
       if (!wbCheck.preAssemblyClayPreviewOk) wbCheck.pmpDebug = blenderMcpCheck.pmpDebug;
       await new Promise(r => setTimeout(r, 550));
@@ -1819,6 +1845,64 @@ app.whenReady().then(async () => {
         !isGoogleAuthPopupUrl('https://studio.tripo3d.ai/workspace/generate')
       );
 
+      // Verify external Agent disk write-back auto-refreshes UI without lock AND survives concurrent local auto-save!
+      await fetch(`${workbenchSrv.url}/api/session/cancel`, {
+        method: 'POST',
+        headers: { host: new URL(workbenchSrv.url).host },
+      });
+      await new Promise(r => setTimeout(r, 180));
+      const preExtSess = await (await fetch(`${workbenchSrv.url}/api/session`, {
+        headers: { host: new URL(workbenchSrv.url).host },
+      })).json();
+      let externalAgentSyncAndAutosaveSafeOk = false;
+      if (preExtSess?.active?.path && fsSync.existsSync(preExtSess.active.path)) {
+        const { unpackProject, packProject } = await import(
+          pathToFileURL(path.join(paths.appCoreDir, 'public', 'mgem-project.mjs')).href
+        );
+        const { registerGraphDocument } = await import(
+          pathToFileURL(path.join(paths.appCoreDir, 'public', 'node-graph.mjs')).href
+        );
+        const { atomicWrite } = await import(
+          pathToFileURL(path.join(paths.appCoreDir, 'server-blender.mjs')).href
+        );
+        const png1x1 = new Uint8Array(Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
+          'base64'
+        ));
+        const diskBefore = await unpackProject(await fs.readFile(preExtSess.active.path));
+        const targetPv = diskBefore.project.nodeGraph.nodes.find(n => n.type === 'part_views');
+        if (targetPv) {
+          const docRef = await registerGraphDocument(diskBefore.project, diskBefore.files, 'agent_front.png', png1x1, `${targetPv.id}-front`);
+          targetPv.data.views.front = { ...docRef, mime: 'image/png', width: 1, height: 1 };
+          const repacked = await packProject(diskBefore.project, diskBefore.files);
+          await atomicWrite(preExtSess.active.path, Buffer.from(repacked.bytes));
+
+          // Immediately trigger a concurrent local user edit + auto-save before waiting!
+          await workbenchView.webContents.executeJavaScript(`(() => {
+            const inp = document.getElementById('projectNameInput');
+            if (inp) {
+              inp.value = 'AutoSaveRaceSafe';
+              inp.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+          })()`);
+
+          await new Promise(r => setTimeout(r, 1100));
+
+          const uiAutoRefreshed = await workbenchView.webContents.executeJavaScript(`Boolean(
+            document.querySelector('#ngNodesLayer .ng-node[data-node-id="${targetPv.id}"] .ng-view-cell img')
+          )`);
+          const diskAfter = await unpackProject(await fs.readFile(preExtSess.active.path));
+          const pvAfter = diskAfter.project.nodeGraph.nodes.find(n => n.id === targetPv.id);
+          const diskKeptAgentAsset = pvAfter?.data?.views?.front?.sha256 === docRef.sha256;
+          const diskKeptUserEdit = diskAfter.project.name === 'AutoSaveRaceSafe';
+          externalAgentSyncAndAutosaveSafeOk = Boolean(uiAutoRefreshed && diskKeptAgentAsset && diskKeptUserEdit);
+          if (!externalAgentSyncAndAutosaveSafeOk) {
+            wbCheck.externalSyncDebug = { uiAutoRefreshed, diskKeptAgentAsset, diskKeptUserEdit, nameOnDisk: diskAfter.project.name };
+          }
+        }
+      }
+      wbCheck.externalAgentSyncAndAutosaveSafeOk = externalAgentSyncAndAutosaveSafeOk;
+
       const sessRes = await fetch(`${workbenchSrv.url}/api/session`, { headers: { host: new URL(workbenchSrv.url).host } });
       const sessJson = await sessRes.json();
       const smokeResult = {
@@ -1845,6 +1929,7 @@ app.whenReady().then(async () => {
         wbCheck.splitRefineDesignNodes !== 2 ||
         wbCheck.splitRefineSixViewCells !== 6 ||
         !wbCheck.blenderMcpPipelineOk ||
+        !wbCheck.clayAssemblyPipelineOk ||
         !wbCheck.preAssemblyClayPreviewOk ||
         !wbCheck.hasMaskNode ||
         !wbCheck.hasImportTripoBtn ||
@@ -1862,7 +1947,8 @@ app.whenReady().then(async () => {
         !wbCheck.singleTopbarNoSeam ||
         !wbCheck.blenderUiMenusOk ||
         !wbCheck.compactModeWorked ||
-        !wbCheck.boxSelectAndContextMenuOk
+        !wbCheck.boxSelectAndContextMenuOk ||
+        !wbCheck.externalAgentSyncAndAutosaveSafeOk
       ) {
         throw new Error('Workbench UI layout, Blender UI, box-select/context-menu, template-switch, or tab-switch check failed: ' + JSON.stringify(wbCheck));
       }

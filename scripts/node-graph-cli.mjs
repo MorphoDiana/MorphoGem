@@ -19,6 +19,9 @@ import {
   GRAPH_VIEWS_4,
   GRAPH_VIEWS_3,
   BLENDER_MODEL_STAGES,
+  shouldUseClayAssemblyStage,
+  confirmClayAssemblyAndAdvanceToColoring,
+  connectedClayAssemblyParts,
   effectiveThresholdForStage,
   getViewKeysForNode,
   ensureNodeGraph,
@@ -294,9 +297,9 @@ export async function applyBlenderStageRegistration(p, files, items = [], baseDi
     if (typeof item.builderScript === 'string' && item.builderScript.trim()) {
       modelNode.data.builderScript = item.builderScript.slice(0, 64000);
     }
-    modelNode.data.completedStages ??= {clay: false, coloring: false, material: false};
-    modelNode.data.stageScores ??= {clay: null, coloring: null, material: null};
-    modelNode.data.stageHistory ??= {clay: null, coloring: null, material: null};
+    modelNode.data.completedStages ??= {clay: false, clay_assembly: false, coloring: false, material: false};
+    modelNode.data.stageScores ??= {clay: null, clay_assembly: null, coloring: null, material: null};
+    modelNode.data.stageHistory ??= {clay: null, clay_assembly: null, coloring: null, material: null};
 
     let stagePassed = false;
     let advancedToStage = stage;
@@ -363,14 +366,20 @@ export async function applyBlenderStageRegistration(p, files, items = [], baseDi
           modelNode.data.completedStages[stage] = true;
           const autoAdv = scorerNode.params?.autoAdvanceStage !== false;
           if (stage === 'clay' && autoAdv) {
+            const nextSt = shouldUseClayAssemblyStage(g, modelNode) ? 'clay_assembly' : 'coloring';
+            advancedToStage = nextSt;
+            modelNode.params.stage = nextSt;
+          } else if (stage === 'clay_assembly' && autoAdv) {
             advancedToStage = 'coloring';
             modelNode.params.stage = 'coloring';
           } else if (stage === 'coloring' && autoAdv) {
             advancedToStage = 'material';
             modelNode.params.stage = 'material';
           } else if (stage === 'material') {
+            const needClayAsm = shouldUseClayAssemblyStage(g, modelNode);
             scorerNode.data.allStagesPassed = Boolean(
               modelNode.data.completedStages.clay &&
+              (!needClayAsm || modelNode.data.completedStages.clay_assembly) &&
               modelNode.data.completedStages.coloring &&
               modelNode.data.completedStages.material
             );
@@ -401,6 +410,84 @@ export async function applyBlenderStageRegistration(p, files, items = [], baseDi
     });
   }
   return summaries;
+}
+
+export async function applyClayAssemblyRegistration(p, files, cfg = {}, baseDir = process.cwd(), {waitPreviewGlb = false} = {}) {
+  const g = ensureNodeGraph(p);
+  if (Number.isFinite(Number(cfg.targetHeight)) && Number(cfg.targetHeight) >= 0.1) {
+    p.targetHeight = Number(cfg.targetHeight);
+  }
+  p.placements ??= {};
+  const updatedPartIds = [];
+
+  for (const part of cfg.parts || []) {
+    const rawTarget = getNode(g, part.nodeId);
+    const modelNode = rawTarget?.type === 'model_scorer' || rawTarget?.type === 'model_preview'
+      ? resolveUpstreamMeshNode(g, rawTarget.id)
+      : rawTarget;
+    if (!modelNode || !isDirectMeshProducerType(modelNode.type)) {
+      throw Error(`3D mesh node not found for clay assembly: ${part.nodeId}`);
+    }
+    if (part.fbx) {
+      const fbxAbs = path.resolve(baseDir, part.fbx);
+      const resPaths = (part.resources || []).map(r => path.resolve(baseDir, r));
+      await registerMeshCandidatesIntoNode(
+        p,
+        files,
+        modelNode.id,
+        [{
+          fbx: fbxAbs,
+          name: part.candidateName || `clay_fit_${path.basename(fbxAbs)}`,
+          resources: resPaths,
+        }],
+        {replace: true, waitPreviewGlb}
+      );
+    }
+    const prevPl = p.placements[modelNode.id] || {position: [0, 0, 0.85], rotation: [0, 0, 0], scale: 1};
+    const pos = Array.isArray(part.position) && part.position.length === 3
+      ? part.position.map(v => Number(v) || 0)
+      : prevPl.position;
+    const rot = Array.isArray(part.rotation) && part.rotation.length === 3
+      ? part.rotation.map(v => Number(v) || 0)
+      : prevPl.rotation;
+    const sc = Number.isFinite(Number(part.scale)) && Number(part.scale) > 0.005
+      ? Number(part.scale)
+      : prevPl.scale;
+    p.placements[modelNode.id] = {position: pos, rotation: rot, scale: sc};
+    updatedPartIds.push(modelNode.id);
+  }
+
+  const clayAsmNode = (cfg.clayAssemblyNodeId ? getNode(g, cfg.clayAssemblyNodeId) : null)
+    || g.nodes.find(n => n.type === 'clay_assembly')
+    || null;
+  if (clayAsmNode) {
+    clayAsmNode.data ??= {};
+    if (typeof cfg.summaryNote === 'string') {
+      clayAsmNode.data.summaryNote = cfg.summaryNote.trim().slice(0, 400);
+    }
+    if (cfg.previewPng) {
+      const imgAbs = path.resolve(baseDir, cfg.previewPng);
+      const imgBytes = new Uint8Array(await fs.readFile(imgAbs));
+      const info = await inspectImage(imgBytes, path.extname(imgAbs).slice(1) || 'png');
+      const doc = await registerGraphDocument(p, files, path.basename(imgAbs), imgBytes, `${clayAsmNode.id}-preview`);
+      clayAsmNode.data.previewImage = {...doc, mime: info.mime, width: info.width, height: info.height};
+    }
+    clayAsmNode.data.runtimeStatus = '';
+  }
+
+  let advanced = {advancedCount: 0, advancedNodeIds: []};
+  if (cfg.confirm !== false) {
+    const ids = updatedPartIds.length ? updatedPartIds : (clayAsmNode ? [clayAsmNode.id] : null);
+    advanced = confirmClayAssemblyAndAdvanceToColoring(g, ids);
+  }
+
+  return {
+    clayAssemblyNodeId: clayAsmNode?.id || null,
+    updatedPartIds,
+    confirmed: cfg.confirm !== false,
+    advancedToColoringIds: advanced.advancedNodeIds,
+    targetHeight: p.targetHeight || null,
+  };
 }
 
 export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, outputMgemPath = '') {
@@ -681,6 +768,25 @@ async function main() {
           previousSurfaceDefects: sc?.data?.surfaceDefects || [],
         });
       }
+      if (n.type === 'clay_assembly') {
+        const parts = connectedClayAssemblyParts(g, n.id);
+        exported.push({
+          nodeId: n.id,
+          type: 'clay_assembly',
+          title: n.params?.title || '',
+          confirmed: Boolean(n.data?.confirmed),
+          checkClipping: n.params?.checkClipping !== false,
+          assemblyNote: n.params?.assemblyNote || '',
+          targetHeight: Number(p.targetHeight) || 1.65,
+          parts: parts.map(pt => ({
+            nodeId: pt.meshNodeId,
+            partLabel: pt.partLabel,
+            hasClayMesh: pt.hasClayMesh,
+            stage: pt.stage,
+            placement: p.placements?.[pt.meshNodeId] || null,
+          })),
+        });
+      }
     }
 
     // Generate Mask Highlight Overlays (`<partNodeId>_mask_overlay.png`) for all masked part_design & part_views nodes
@@ -854,6 +960,23 @@ async function main() {
     const packed = await packProject(p, files);
     await atomicWrite(outKit, Buffer.from(packed.bytes));
     console.log(JSON.stringify({ok: true, output: outKit, results: summary}, null, 2));
+    return;
+  }
+
+  if (cmd === 'register-clay-assembly') {
+    if (!arg1 || !arg2) throw Error('Usage: node scripts/node-graph-cli.mjs register-clay-assembly <config.json> <output.mgem>');
+    const cfgPath = path.resolve(arg1);
+    const baseDir = path.dirname(cfgPath);
+    const cfg = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
+    const srcKit = path.resolve(baseDir, cfg.input);
+    const outKit = path.resolve(arg2);
+    const origBytes = await fs.readFile(srcKit);
+    const {project: p, files} = await unpackProject(origBytes);
+    const summary = await applyClayAssemblyRegistration(p, files, cfg, baseDir, {waitPreviewGlb: false});
+    pruneUnusedGraphDocuments(p, files);
+    const packed = await packProject(p, files);
+    await atomicWrite(outKit, Buffer.from(packed.bytes));
+    console.log(JSON.stringify({ok: true, output: outKit, result: summary}, null, 2));
     return;
   }
 

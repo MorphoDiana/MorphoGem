@@ -55,6 +55,9 @@ const UI_STRINGS = {
   camTop: ['顶视', 'Top'],
   vpFit: ['居中适应', 'Fit View'],
   vpGuide: ['比例垫图', 'Ref Guide'],
+  vpShadeTex: ['🎨 原材质', '🎨 Textured'],
+  vpShadeClay: ['🗿 全白模', '🗿 Clay'],
+  vpShadePartClay: ['🌈 分件色', '🌈 Part ID'],
   vpWireframe: ['网格线框', 'Wireframe'],
   vpEmptyTitle: ['尚未接入已生成的 3D 部件网格', 'No Generated 3D Part Meshes Connected Yet'],
   vpEmptyDesc: [
@@ -168,6 +171,10 @@ let savingPromise = null;
 let rigExportInFlight = false;
 let viewsRequestInFlight = false;
 let lastSavedDocsKey = '';
+let lastSyncedDiskSha256 = '';
+let lastSyncedProjectSnap = null;
+let hasUnsavedLocalEdits = false;
+let externalSyncPromise = null;
 
 function computeProjectDocsKey(proj) {
   if (!proj?.id) return '';
@@ -175,10 +182,31 @@ function computeProjectDocsKey(proj) {
   return `${proj.id}|` + docs.map(d => `${d.path}:${d.sha256}`).sort().join(',');
 }
 
+function recordSyncedSnapshot(proj, diskSha = '') {
+  const normSha = String(diskSha || '').trim().toLowerCase();
+  if (normSha) lastSyncedDiskSha256 = normSha;
+  if (proj) lastSyncedProjectSnap = structuredClone(proj);
+}
+
+function hasAnyNodeOutput(n) {
+  const d = n?.data;
+  if (!d || typeof d !== 'object') return false;
+  if (d.image?.path || d.maskImage?.path || d.boardImage?.path || d.previewImage?.path) return true;
+  if (Array.isArray(d.bomParts) && d.bomParts.length > 0) return true;
+  if (Array.isArray(d.revisions) && d.revisions.length > 0) return true;
+  if (Array.isArray(d.candidates) && d.candidates.length > 0) return true;
+  if (d.currentScore != null || d.confirmed) return true;
+  if (d.views && Object.values(d.views).some(v => Boolean(v?.path))) return true;
+  return false;
+}
+
 async function flushSaveNow() {
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
+  }
+  if (externalSyncPromise) {
+    await externalSyncPromise.catch(() => {});
   }
   if (savingPromise) {
     await savingPromise.catch(() => {});
@@ -188,38 +216,69 @@ async function flushSaveNow() {
       setSaveBadge('saving');
       pruneUnusedGraphDocuments(state.project, state.files);
       const curDocsKey = computeProjectDocsKey(state.project);
+      const isSameActiveProject = Boolean(state.activeMeta?.id && state.activeMeta.id === state.project.id);
 
       // Fast path: when binary documents are unchanged, send ONLY the ~4 KB `project.json`
       // so the renderer UI thread NEVER stalls on multi-hundred-MB `zipSync` during edits/sliders!
-      if (state.activeMeta?.id === state.project.id && lastSavedDocsKey && curDocsKey === lastSavedDocsKey) {
+      if (isSameActiveProject && lastSavedDocsKey && curDocsKey === lastSavedDocsKey) {
         const cloned = structuredClone(state.project);
         cloned.format = 'morphogem-project';
         cloned.version = 2;
         cloned.updatedAt = new Date().toISOString();
         validateProject(cloned);
+        const fastHeaders = {'Content-Type': 'application/json; charset=utf-8'};
+        if (lastSyncedDiskSha256) fastHeaders['X-Base-Sha256'] = lastSyncedDiskSha256;
         const fastRes = await fetch('/api/session/save-manifest', {
           method: 'PATCH',
-          headers: {'Content-Type': 'application/json; charset=utf-8'},
+          headers: fastHeaders,
           body: JSON.stringify(cloned),
         });
         if (fastRes.ok) {
           const data = await fastRes.json();
+          hasUnsavedLocalEdits = false;
           state.activeMeta = data.active || state.activeMeta;
+          recordSyncedSnapshot(cloned, data.active?.sha256);
           setSaveBadge('saved');
           return;
         }
+        if (fastRes.status === 409) {
+          const errData = await fastRes.json().catch(() => ({}));
+          if (errData?.code === 'DISK_UPDATED_EXTERNALLY') {
+            await syncExternalDiskChangesFromServer({sessionData: errData, fromSaveConflict: true});
+          }
+        }
       }
 
-      const packed = await packProject(state.project, state.files);
-      const res = await fetch('/api/session/save', {
-        method: 'PUT',
-        headers: {'Content-Type': 'application/octet-stream'},
-        body: packed.bytes,
-      });
+      const sendFullSave = async () => {
+        pruneUnusedGraphDocuments(state.project, state.files);
+        const packed = await packProject(state.project, state.files);
+        const headers = {'Content-Type': 'application/octet-stream'};
+        if (lastSyncedDiskSha256 && state.activeMeta?.id === state.project.id) {
+          headers['X-Base-Sha256'] = lastSyncedDiskSha256;
+        }
+        const res = await fetch('/api/session/save', {
+          method: 'PUT',
+          headers,
+          body: packed.bytes,
+        });
+        return {res, packed};
+      };
+
+      let {res, packed} = await sendFullSave();
+      if (res.status === 409) {
+        const errData = await res.json().catch(() => ({}));
+        if (errData?.code === 'DISK_UPDATED_EXTERNALLY') {
+          await syncExternalDiskChangesFromServer({sessionData: errData, fromSaveConflict: true});
+          ({res, packed} = await sendFullSave());
+        }
+      }
+
       if (res.ok) {
         const data = await res.json();
+        hasUnsavedLocalEdits = false;
         state.activeMeta = data.active || state.activeMeta;
         lastSavedDocsKey = computeProjectDocsKey(packed.project);
+        recordSyncedSnapshot(packed.project, data.active?.sha256);
         setSaveBadge('saved');
       } else {
         setSaveBadge('idle', tr('本地暂存', 'In-Memory'));
@@ -235,6 +294,7 @@ async function flushSaveNow() {
 }
 
 function scheduleSave() {
+  hasUnsavedLocalEdits = true;
   setSaveBadge('saving');
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
@@ -273,141 +333,226 @@ function updateLockStateFromRequest(reqObj) {
   }
 }
 
-async function mergeCompletedAiViewsFromServer(targetNodeIds = []) {
-  const res = await fetch('/api/session/file');
-  if (!res.ok) return;
-  const buf = new Uint8Array(await res.arrayBuffer());
-  const {project: diskProj, files: diskFiles} = await unpackProject(buf);
-  const diskGraph = ensureNodeGraph(diskProj);
-  const liveGraph = ensureNodeGraph(state.project);
+async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveConflict = false} = {}) {
+  if (externalSyncPromise) return externalSyncPromise;
+  externalSyncPromise = (async () => {
+    try {
+      const res = await fetch('/api/session/file', {cache: 'no-store'});
+      if (!res.ok) return false;
+      const diskSha = String(res.headers.get('X-Project-Sha256') || sessionData?.active?.sha256 || '').trim().toLowerCase();
+      const buf = new Uint8Array(await res.arrayBuffer());
+      const {project: diskProj, files: diskFiles} = await unpackProject(buf);
+      if (diskProj.id !== state.project.id) return false;
 
-  const existingDocPaths = new Set((state.project.documents || []).map(d => d.path));
-  const copyDocIfNeeded = docRef => {
-    if (!docRef?.path) return;
-    const bytes = diskFiles.get(docRef.path);
-    if (bytes) {
-      state.files.set(docRef.path, bytes);
-      if (!existingDocPaths.has(docRef.path)) {
-        state.project.documents ??= [];
-        state.project.documents.push({path: docRef.path, sha256: docRef.sha256});
-        existingDocPaths.add(docRef.path);
+      const diskGraph = ensureNodeGraph(diskProj);
+      const liveGraph = ensureNodeGraph(state.project);
+      const baseProj = lastSyncedProjectSnap?.id === diskProj.id ? lastSyncedProjectSnap : null;
+      const baseGraph = baseProj ? ensureNodeGraph(baseProj) : null;
+
+      const existingDocPaths = new Set((state.project.documents || []).map(d => d.path));
+      const copyDocIfNeeded = docRef => {
+        if (!docRef?.path) return;
+        const bytes = diskFiles.get(docRef.path);
+        if (bytes) {
+          state.files.set(docRef.path, bytes);
+          if (!existingDocPaths.has(docRef.path)) {
+            state.project.documents ??= [];
+            state.project.documents.push({path: docRef.path, sha256: docRef.sha256});
+            existingDocPaths.add(docRef.path);
+          }
+        }
+      };
+
+      const adoptNodeDocs = nodeObj => {
+        const d = nodeObj?.data;
+        if (!d) return;
+        copyDocIfNeeded(d.image);
+        copyDocIfNeeded(d.maskImage);
+        copyDocIfNeeded(d.boardImage);
+        copyDocIfNeeded(d.previewImage);
+        for (const bp of d.bomParts || []) copyDocIfNeeded(bp?.cropImage);
+        for (const h of d.history || []) copyDocIfNeeded(h?.boardImage);
+        for (const rev of d.revisions || []) copyDocIfNeeded(rev);
+        if (d.views) {
+          for (const vDoc of Object.values(d.views)) copyDocIfNeeded(vDoc);
+        }
+        for (const c of d.candidates || []) {
+          copyDocIfNeeded(c);
+          for (const r of c?.resources || []) copyDocIfNeeded(r);
+        }
+      };
+
+      const baseNodeMap = new Map((baseGraph?.nodes || []).map(n => [n.id, n]));
+      const liveNodeMap = new Map(liveGraph.nodes.map(n => [n.id, n]));
+
+      // 1. Add nodes created externally on disk (e.g. from `register-auto-split`)
+      let addedNodeCount = 0;
+      for (const dn of diskGraph.nodes) {
+        if (!liveNodeMap.has(dn.id) && (!baseGraph || !baseNodeMap.has(dn.id))) {
+          const cloned = structuredClone(dn);
+          if (cloned.data?.runtimeStatus) cloned.data.runtimeStatus = '';
+          liveGraph.nodes.push(cloned);
+          liveNodeMap.set(cloned.id, cloned);
+          adoptNodeDocs(cloned);
+          addedNodeCount++;
+        }
       }
-    }
-  };
 
-  // Merge any newly spawned nodes & edges (e.g. from `register-auto-split`) cleanly into liveGraph
-  const liveNodeIds = new Set(liveGraph.nodes.map(n => n.id));
-  let addedNodeCount = 0;
-  for (const dn of diskGraph.nodes) {
-    if (!liveNodeIds.has(dn.id)) {
-      liveGraph.nodes.push(structuredClone(dn));
-      liveNodeIds.add(dn.id);
-      addedNodeCount++;
-    }
-  }
-  const liveEdgeKeys = new Set(liveGraph.edges.map(e => `${e.fromNode}:${e.fromPort}->${e.toNode}:${e.toPort}`));
-  for (const de of diskGraph.edges) {
-    const k = `${de.fromNode}:${de.fromPort}->${de.toNode}:${de.toPort}`;
-    if (!liveEdgeKeys.has(k) && liveNodeIds.has(de.fromNode) && liveNodeIds.has(de.toNode)) {
-      liveGraph.edges.push(structuredClone(de));
-      liveEdgeKeys.add(k);
-    }
-  }
+      // 2. Add edges created externally on disk
+      const baseEdgeKeys = baseGraph
+        ? new Set(baseGraph.edges.map(e => `${e.fromNode}:${e.fromPort}->${e.toNode}:${e.toPort}`))
+        : null;
+      const liveEdgeKeys = new Set(liveGraph.edges.map(e => `${e.fromNode}:${e.fromPort}->${e.toNode}:${e.toPort}`));
+      for (const de of diskGraph.edges) {
+        const k = `${de.fromNode}:${de.fromPort}->${de.toNode}:${de.toPort}`;
+        if (!liveEdgeKeys.has(k) && (!baseEdgeKeys || !baseEdgeKeys.has(k)) && liveNodeMap.has(de.fromNode) && liveNodeMap.has(de.toNode)) {
+          liveGraph.edges.push(structuredClone(de));
+          liveEdgeKeys.add(k);
+        }
+      }
 
-  const targetSet = new Set(
-    Array.isArray(targetNodeIds) && targetNodeIds.length
-      ? targetNodeIds
-      : diskGraph.nodes
-          .filter(n => ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer'].includes(n.type))
-          .map(n => n.id)
+      // 3. 3-way merge node params & outputs (preserving local edits on untouched nodes!)
+      let mergedAutoSplit = 0;
+      let mergedDesignCount = 0;
+      let mergedViewCount = 0;
+      let mergedBlenderCount = 0;
+      let mergedMeshCount = 0;
+      const mergedStampNodes = [];
+
+      for (const dn of diskGraph.nodes) {
+        const ln = liveNodeMap.get(dn.id);
+        if (!ln) continue;
+        const bn = baseNodeMap.get(dn.id) || null;
+
+        if (dn.params && typeof dn.params === 'object') {
+          ln.params ??= {};
+          for (const [pk, pv] of Object.entries(dn.params)) {
+            if (bn && JSON.stringify(pv) !== JSON.stringify(bn.params?.[pk])) {
+              ln.params[pk] = structuredClone(pv);
+            }
+          }
+        }
+        if (addedNodeCount > 0 && bn && ln.x === bn.x && ln.y === bn.y) {
+          ln.x = dn.x;
+          ln.y = dn.y;
+        }
+
+        const diskDataChanged = bn
+          ? JSON.stringify(dn.data) !== JSON.stringify(bn.data)
+          : (hasAnyNodeOutput(dn) && JSON.stringify(dn.data) !== JSON.stringify(ln.data));
+        if (!diskDataChanged) continue;
+
+        const diskWasClean = Boolean(dn.data?.completedStamp && dn.data.completedStamp === nodeInputStamp(diskGraph, dn.id));
+        ln.data = structuredClone(dn.data || {});
+        if (ln.data.runtimeStatus) ln.data.runtimeStatus = '';
+        adoptNodeDocs(ln);
+        if (diskWasClean) mergedStampNodes.push(ln);
+
+        if (ln.type === 'auto_split') mergedAutoSplit++;
+        else if (ln.type === 'part_design') mergedDesignCount++;
+        else if (ln.type === 'part_views' || ln.type === 'balance_views') mergedViewCount++;
+        else if (ln.type === 'blender_model' || ln.type === 'model_scorer' || ln.type === 'clay_assembly') mergedBlenderCount++;
+        else if (ln.type === 'tripo_mesh' || ln.type === 'tripo_retexture') mergedMeshCount++;
+      }
+
+      for (const ln of mergedStampNodes) {
+        ln.data.completedStamp = nodeInputStamp(liveGraph, ln.id);
+      }
+
+      // 4. 3-way merge 3D placements updated externally
+      for (const [nid, pl] of Object.entries(diskProj.placements || {})) {
+        const basePl = baseProj?.placements?.[nid];
+        if (!basePl || JSON.stringify(pl) !== JSON.stringify(basePl)) {
+          state.project.placements ??= {};
+          if (!state.project.placements[nid] || JSON.stringify(state.project.placements[nid]) === JSON.stringify(basePl)) {
+            state.project.placements[nid] = structuredClone(pl);
+          }
+        }
+      }
+
+      pruneUnusedGraphDocuments(state.project, state.files);
+      if (diskSha) {
+        lastSyncedDiskSha256 = diskSha;
+        if (state.activeMeta) state.activeMeta.sha256 = diskSha;
+      }
+
+      if (!hasUnsavedLocalEdits && !fromSaveConflict) {
+        lastSyncedProjectSnap = structuredClone(state.project);
+        lastSavedDocsKey = computeProjectDocsKey(state.project);
+        setSaveBadge('saved');
+      } else {
+        // Keep base aligned with disk so the pending save reflects only user's local diff
+        lastSyncedProjectSnap = structuredClone(diskProj);
+      }
+
+      const req = sessionData?.request;
+      const wasCompleted = Boolean(req?.status === 'completed' && req.projectId === state.project.id);
+      if (wasCompleted) {
+        await fetch('/api/session/ack', {method: 'POST'}).catch(() => {});
+        updateLockStateFromRequest(null);
+      } else if (sessionData && 'request' in sessionData) {
+        updateLockStateFromRequest(req || null);
+      }
+
+      const totalMerged = mergedAutoSplit + mergedDesignCount + mergedViewCount + mergedBlenderCount + mergedMeshCount;
+      nameInput.value = state.project.name || nameInput.value;
+      canvasCtrl.clearBlobUrls();
+      canvasCtrl.render();
+      canvasCtrl.refreshOpenPreview?.();
+      if (addedNodeCount > 0 || totalMerged > 0) {
+        requestAnimationFrame(() => canvasCtrl.resolveOverlaps?.({fit: addedNodeCount > 0}));
+      }
+      if (mergedBlenderCount > 0 || mergedMeshCount > 0) {
+        void viewportCtrl.sync();
+      }
+
+      if (totalMerged > 0 || addedNodeCount > 0 || wasCompleted) {
+        const toastMsg = mergedAutoSplit > 0
+          ? tr(`✨ 自动拆件规划已完成并热同步到画布（新增 ${addedNodeCount} 个下游节点）！`, `✨ Auto-Split BOM synced to canvas (${addedNodeCount} new downstream nodes)!`)
+          : mergedBlenderCount > 0
+            ? tr('🧊 BlenderMCP 建模与打分结果已自动热刷新回画布与 3D 视口！', '🧊 BlenderMCP mesh & score report hot-reloaded to canvas & 3D viewport!')
+            : mergedMeshCount > 0
+              ? tr('🧊 Agent 回写的 3D 部件网格已自动热刷新到画布！', '🧊 Agent 3D mesh write-back synced to canvas!')
+              : mergedDesignCount > 0 && mergedViewCount === 0
+                ? tr('✨ 拆分件/细化稿已自动热刷新！请检视并点击「✓ 确认定稿」以解锁下游多视图。', '✨ Part split/refinement hot-reloaded! Inspect and confirm to unlock multi-views.')
+                : tr('✨ AI 新生成资源已自动热刷新并无损合并回画布！', '✨ New AI assets hot-reloaded & merged seamlessly!');
+        showToast(toastMsg, 5000);
+      }
+
+      if (!fromSaveConflict && hasUnsavedLocalEdits) {
+        void flushSaveNow();
+      }
+      return true;
+    } catch (err) {
+      console.warn('External disk sync warning:', err);
+      return false;
+    } finally {
+      externalSyncPromise = null;
+    }
+  })();
+  return externalSyncPromise;
+}
+
+async function handleSessionSnapshot(data) {
+  if (!data || typeof data !== 'object') return;
+  if (data.active) state.activeMeta = data.active;
+  const req = data.request;
+  const incomingSha = String(data.active?.sha256 || '').trim().toLowerCase();
+  const diskChanged = Boolean(
+    data.active?.id === state.project.id &&
+    incomingSha &&
+    lastSyncedDiskSha256 &&
+    incomingSha !== lastSyncedDiskSha256
   );
-  // Also include downstream model_scorer whenever its blender_model is in targetSet
-  for (const tid of [...targetSet]) {
-    const sc = resolveDownstreamScorerNode(diskGraph, tid);
-    if (sc) targetSet.add(sc.id);
-  }
+  const reqCompleted = Boolean(req?.status === 'completed' && req.projectId === state.project.id);
 
-  let mergedAutoSplit = 0;
-  let mergedDesignCount = 0;
-  let mergedViewCount = 0;
-  let mergedBlenderCount = 0;
-  for (const tid of targetSet) {
-    const diskNode = getNode(diskGraph, tid);
-    const liveNode = getNode(liveGraph, tid);
-    if (!diskNode || !liveNode) continue;
-
-    if (diskNode.type === 'auto_split' && liveNode.type === 'auto_split') {
-      liveNode.data = structuredClone(diskNode.data || liveNode.data);
-      for (const bp of liveNode.data?.bomParts || []) copyDocIfNeeded(bp?.cropImage);
-      mergedAutoSplit++;
-      continue;
-    }
-    if (diskNode.type === 'part_design' && liveNode.type === 'part_design') {
-      const hasDiskDesign = Boolean(diskNode.data?.image?.path || (Array.isArray(diskNode.data?.revisions) && diskNode.data.revisions.length));
-      if (hasDiskDesign) {
-        liveNode.data.image = structuredClone(diskNode.data.image || null);
-        liveNode.data.revisions = structuredClone(Array.isArray(diskNode.data.revisions) ? diskNode.data.revisions : []);
-        liveNode.data.selectedRevisionId = diskNode.data.selectedRevisionId || '';
-        liveNode.data.confirmed = Boolean(diskNode.data.confirmed);
-        liveNode.data.confirmedRevisionId = diskNode.data.confirmedRevisionId || '';
-        copyDocIfNeeded(liveNode.data.image);
-        for (const rev of liveNode.data.revisions) copyDocIfNeeded(rev);
-        liveNode.data.completedStamp = diskNode.data.completedStamp || nodeInputStamp(liveGraph, liveNode.id);
-        mergedDesignCount++;
-      }
-      continue;
-    }
-    if (diskNode.type === 'blender_model' && liveNode.type === 'blender_model') {
-      liveNode.params.stage = diskNode.params?.stage || liveNode.params.stage;
-      liveNode.data = structuredClone(diskNode.data || liveNode.data);
-      liveNode.data.runtimeStatus = '';
-      for (const c of liveNode.data?.candidates || []) {
-        copyDocIfNeeded(c);
-        for (const r of c?.resources || []) copyDocIfNeeded(r);
-      }
-      if (diskProj.placements?.[liveNode.id]) {
-        state.project.placements ??= {};
-        state.project.placements[liveNode.id] ??= structuredClone(diskProj.placements[liveNode.id]);
-      }
-      mergedBlenderCount++;
-      continue;
-    }
-    if (diskNode.type === 'model_scorer' && liveNode.type === 'model_scorer') {
-      liveNode.data = structuredClone(diskNode.data || liveNode.data);
-      liveNode.data.runtimeStatus = '';
-      copyDocIfNeeded(liveNode.data?.boardImage);
-      for (const h of liveNode.data?.history || []) copyDocIfNeeded(h?.boardImage);
-      mergedBlenderCount++;
-      continue;
-    }
-    if (diskNode.data?.views) {
-      liveNode.data.views = structuredClone(diskNode.data.views);
-      for (const vDoc of Object.values(diskNode.data.views)) copyDocIfNeeded(vDoc);
-      liveNode.data.completedStamp = diskNode.data.completedStamp || nodeInputStamp(liveGraph, liveNode.id);
-      mergedViewCount++;
-    }
+  if ((diskChanged || reqCompleted) && !savingPromise) {
+    await syncExternalDiskChangesFromServer({sessionData: data});
+    return;
   }
-
-  pruneUnusedGraphDocuments(state.project, state.files);
-  await fetch('/api/session/ack', {method: 'POST'}).catch(() => {});
-  updateLockStateFromRequest(null);
-  canvasCtrl.clearBlobUrls();
-  canvasCtrl.render();
-  if (addedNodeCount > 0 || mergedDesignCount > 0 || mergedViewCount > 0 || mergedBlenderCount > 0) {
-    requestAnimationFrame(() => canvasCtrl.resolveOverlaps?.({fit: addedNodeCount > 0}));
+  if ('request' in data) {
+    updateLockStateFromRequest(req || null);
   }
-  if (mergedBlenderCount > 0) {
-    void viewportCtrl.sync();
-  }
-  await flushSaveNow();
-  const toastMsg = mergedAutoSplit > 0
-    ? tr(`✨ 自动拆件规划已完成并热同步到画布（新增 ${addedNodeCount} 个下游节点）！`, `✨ Auto-Split BOM synced to canvas (${addedNodeCount} new downstream nodes)!`)
-    : mergedBlenderCount > 0
-      ? tr('🧊 BlenderMCP 阶段建模与打分结果已热同步回画布并更新 3D 视口！', '🧊 BlenderMCP stage mesh & score report synced to canvas & 3D viewport!')
-      : mergedDesignCount > 0 && mergedViewCount === 0
-        ? tr('✨ 拆分件/细化已完成并热刷新！请检视并点击「✓ 确认定稿」以解锁下游多视图。', '✨ Part split/refinement synced! Inspect and click "Confirm Design" to unlock multi-views.')
-        : tr('✨ AI 多视图拆解已完成，新视图已无损合并回节点并自动解锁！', '✨ AI orthographic views registered & nodes unlocked!');
-  showToast(toastMsg, 5000);
 }
 
 let pollBusy = false;
@@ -415,16 +560,10 @@ async function pollSessionStatus() {
   if (pollBusy) return;
   pollBusy = true;
   try {
-    const res = await fetch('/api/session');
+    const res = await fetch('/api/session', {cache: 'no-store'});
     if (!res.ok) return;
     const data = await res.json();
-    state.activeMeta = data.active || state.activeMeta;
-    const req = data.request;
-    if (req?.status === 'completed' && req.projectId === state.project.id) {
-      await mergeCompletedAiViewsFromServer(req.targetNodeIds || []);
-      return;
-    }
-    updateLockStateFromRequest(req);
+    await handleSessionSnapshot(data);
   } catch {
     // ignore transient offline
   } finally {
@@ -432,14 +571,42 @@ async function pollSessionStatus() {
   }
 }
 
+let sessionEventSource = null;
+function connectSessionEvents() {
+  if (typeof EventSource === 'undefined' || sessionEventSource) return;
+  try {
+    sessionEventSource = new EventSource('/api/session/events');
+    sessionEventSource.onmessage = ev => {
+      try {
+        const data = JSON.parse(ev.data);
+        void handleSessionSnapshot(data);
+      } catch {
+        // ignore malformed ping/event
+      }
+    };
+  } catch {
+    sessionEventSource = null;
+  }
+}
+
+window.addEventListener('beforeunload', () => {
+  try { sessionEventSource?.close(); } catch {}
+  sessionEventSource = null;
+});
+
 setInterval(() => {
-  if (state.lockState.active) {
+  if (state.lockState.active || document.visibilityState !== 'hidden') {
     void pollSessionStatus();
   }
-}, 1800);
+}, 2200);
 
 window.addEventListener('focus', () => {
   void pollSessionStatus();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    void pollSessionStatus();
+  }
 });
 
 async function buildSlimTripoInputArchive(project, filesMap, targetNodeId) {
@@ -502,8 +669,14 @@ const hooks = {
     scheduleSave();
   },
   commit: async (nextProject, nextFiles) => {
+    if (nextProject?.id !== state.activeMeta?.id) {
+      lastSyncedDiskSha256 = '';
+      lastSyncedProjectSnap = null;
+      lastSavedDocsKey = '';
+    }
     state.project = nextProject;
     state.files = nextFiles;
+    hasUnsavedLocalEdits = true;
     nameInput.value = state.project.name || '';
     canvasCtrl?.clearBlobUrls?.();
     canvasCtrl?.render?.();
@@ -567,6 +740,7 @@ const hooks = {
     viewsRequestInFlight = true;
     canvasCtrl?.render?.();
     try {
+      await pollSessionStatus();
       const g = ensureNodeGraph(state.project);
       const selection = selectAiPipelineTargets(g, targetNodeIds);
       const blockedOnUpstreamDesign = selection.targets.find(t => {
@@ -604,16 +778,16 @@ const hooks = {
         }
       }
       const srcNode = g.nodes.find(n => n.type === 'source_image');
-      const allTargetsSelfReady = selection.targets.length > 0 && selection.targets.every(t => {
-        if (t.type === 'blender_model' || t.type === 'model_scorer') {
+      const allTargetsSelfReady = selection.stage === 'clay_assembly' || (selection.targets.length > 0 && selection.targets.every(t => {
+        if (t.type === 'blender_model' || t.type === 'model_scorer' || t.type === 'clay_assembly') {
           const pv = resolveUpstreamViewsNode(g, t.id);
-          return Boolean(pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256));
+          return Boolean(t.type === 'clay_assembly' || (pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256)));
         }
         if (t.type === 'part_design' && t.data?.image?.sha256) return true;
         const se = incomingEdges(g, t.id, 'source')[0];
         const up = se ? getNode(g, se.fromNode) : null;
         return Boolean(up?.data?.image?.sha256);
-      });
+      }));
       if (!srcNode?.data?.image?.sha256 && !allTargetsSelfReady) {
         showToast(tr('请先在左侧「主立绘」节点上传一张角色或物件原画！', 'Please upload a Source Concept Image on the canvas first!'));
         return;
@@ -638,7 +812,9 @@ const hooks = {
 
       state.activeMeta = data.active || state.activeMeta;
       state.lastPromptText = data.prompt || '';
+      hasUnsavedLocalEdits = false;
       lastSavedDocsKey = computeProjectDocsKey(packed.project);
+      recordSyncedSnapshot(packed.project, data.active?.sha256);
       updateLockStateFromRequest(data.request);
       setSaveBadge('saved');
 
@@ -646,11 +822,13 @@ const hooks = {
       if (dlgTitle) {
         dlgTitle.textContent = selection.stage === 'auto_split'
           ? tr('🧩 阶段 0 · AI 自动拆件 BOM 规划指令已生成', '🧩 Stage 0 · AI Auto-Split BOM Prompt Ready')
-          : selection.stage === 'blender_mcp'
-            ? tr('🧊 BlenderMCP 三阶建模与阈值打分闭环指令已生成', '🧊 BlenderMCP 3-Stage Modeling & Scorer Loop Prompt Ready')
-            : selection.stage === 'part_design'
-              ? tr('✨ 阶段一 · AI 拆分件 / 设计细化指令已生成', '✨ Stage 1 · AI Part Split & Design Refinement Prompt Ready')
-              : tr('✨ AI 正交多视图拆解指令已生成', '✨ AI Orthographic Views Prompt Ready');
+          : selection.stage === 'clay_assembly'
+            ? tr('🧩 阶段 2 · BlenderMCP 多部件白模预拼接对位指令已生成（保持分件上色）', '🧩 Stage 2 · BlenderMCP Multi-Part Clay Assembly Prompt Ready (Per-Part Coloring)')
+            : selection.stage === 'blender_mcp'
+              ? tr('🧊 BlenderMCP 四阶建模与阈值打分闭环指令已生成', '🧊 BlenderMCP 4-Stage Modeling & Scorer Loop Prompt Ready')
+              : selection.stage === 'part_design'
+                ? tr('✨ 阶段一 · AI 拆分件 / 设计细化指令已生成', '✨ Stage 1 · AI Part Split & Design Refinement Prompt Ready')
+                : tr('✨ AI 正交多视图拆解指令已生成', '✨ AI Orthographic Views Prompt Ready');
       }
       promptTextarea.value = state.lastPromptText;
       promptDlg.showModal();
@@ -1165,7 +1343,9 @@ document.querySelector('#openProjectInput').onchange = async ev => {
     if (res.ok) {
       const d = await res.json();
       state.activeMeta = d.active || null;
+      hasUnsavedLocalEdits = false;
       lastSavedDocsKey = computeProjectDocsKey(project);
+      recordSyncedSnapshot(project, d.active?.sha256);
     }
     updateLockStateFromRequest(null);
     state.project = project;
@@ -1242,7 +1422,9 @@ async function openRecentProjectsModal() {
         state.project = project;
         state.files = files;
         state.activeMeta = swData.active || state.activeMeta;
+        hasUnsavedLocalEdits = false;
         lastSavedDocsKey = computeProjectDocsKey(project);
+        recordSyncedSnapshot(project, fileRes.headers.get('X-Project-Sha256') || swData.active?.sha256);
         nameInput.value = project.name;
         updateLockStateFromRequest(null);
         canvasCtrl.clearBlobUrls();
@@ -1298,19 +1480,22 @@ async function bootstrap() {
     if (res.ok) {
       const data = await res.json();
       if (data.active?.path) {
-        const fRes = await fetch('/api/session/file');
+        const fRes = await fetch('/api/session/file', {cache: 'no-store'});
         if (fRes.ok) {
           const {project, files} = await unpackProject(await fRes.arrayBuffer());
           state.project = project;
           state.files = files;
           state.activeMeta = data.active;
+          hasUnsavedLocalEdits = false;
           lastSavedDocsKey = computeProjectDocsKey(project);
+          recordSyncedSnapshot(project, fRes.headers.get('X-Project-Sha256') || data.active?.sha256);
           nameInput.value = project.name;
           updateLockStateFromRequest(data.request);
           canvasCtrl.clearBlobUrls();
           canvasCtrl.render();
           canvasCtrl.fitCanvas();
           setSaveBadge('saved');
+          connectSessionEvents();
           return;
         }
       }
@@ -1322,6 +1507,7 @@ async function bootstrap() {
   canvasCtrl.render();
   canvasCtrl.fitCanvas();
   await flushSaveNow();
+  connectSessionEvents();
 }
 
 void bootstrap();

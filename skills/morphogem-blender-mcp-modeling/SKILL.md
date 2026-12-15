@@ -25,11 +25,20 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
     - `HARD_FACET_OR_EXTRA_CREASE`：低模硬折面伪影 → 补 `Subdivision(2)`、`Shade Smooth`、`Weighted Normal` 或加平滑环切！
     - `MISSING_SURFACE_DETAIL`：缺失真实板缝、凹槽、倒角棱线或铆钉 → 用 Exact Boolean / Extrude / Inset 补实三维起伏！
     - `SHADING_CURVATURE_MISMATCH`：曲面鼓度/高光过渡不对 → 调整纵横截面曲率半径。
-- **过关条件**：`clay` 得分 `>= clayThreshold`（默认 `targetScore`）→ 自动锁定几何并解锁 `coloring` 阶段！
+- **过关条件**：`clay` 得分 `>= clayThreshold`（默认 `targetScore`）→ 自动锁定单件白模几何并进入 **`clay_assembly`（白模预拼接对位阶段）**（若节点关闭了白模拼接开关则直接进入 `coloring`）。
 
 ---
 
-## 2. 第二阶段：上色阶段（`coloring` — Compact UV & 3D Z-Buffer Delighted Albedo）
+## 1.5 第二阶段：白模预拼接与防穿模对位（`clay_assembly` — 保持分件独立、严禁合并网格）
+- **目的**：在耗费算力展开 UV 与上色之前，把全部已达标的独立白模在同一个 Blender 场景中按真实总高与参考三视图拼装对位，检查各部件比例、接口衔接与穿模/悬空问题。
+- **核心铁律（分件上色前提）**：
+  1. **绝对禁止将多个部件布尔合并或 Join 为单一网格**！本阶段只校准每个部件的 `placements`（`position / rotation / scale`），或对个别部件接口做局部 BMesh 修形并仍作为**独立单件 `.fbx`** 导出。
+  2. 写回命令：`node scripts/node-graph-cli.mjs register-clay-assembly register-clay-assembly.json "<active_project.mgem>"`。
+  3. 确认后系统将保留所有已校准的拼接坐标，并将各部件分别推进至 **第三阶段：分件上色（`coloring`）**，互不遮挡地逐件独立上色！
+
+---
+
+## 2. 第三阶段：分件上色阶段（`coloring` — Compact UV & 3D Z-Buffer Delighted Albedo）
 - **前提**：已锁定的达标白模几何（严禁破坏已达标的外轮廓）。
 - **核心工艺**：
   1. 展开紧凑无重叠的 **`UV_LookDev`**（`smart_project(angle_limit=58°, island_margin=0.002)`）。

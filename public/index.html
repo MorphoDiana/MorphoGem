@@ -129,6 +129,9 @@
           <div class="vp-cam-group">
             <button type="button" id="vpFitBtn" class="vp-cam-btn" data-i18n="vpFit">居中适应</button>
             <button type="button" id="vpGuideToggleBtn" class="vp-cam-btn active" data-i18n="vpGuide">比例垫图</button>
+            <button type="button" id="vpShadeTexBtn" class="vp-cam-btn active" data-vp-shade="textured" data-i18n="vpShadeTex" title="原始贴图与 PBR 材质显示">🎨 原材质</button>
+            <button type="button" id="vpShadeClayBtn" class="vp-cam-btn" data-vp-shade="clay" data-i18n="vpShadeClay" title="纯白雕塑泥模式：专注检视拼接剪影与整体比例">🗿 全白模</button>
+            <button type="button" id="vpShadePartClayBtn" class="vp-cam-btn" data-vp-shade="part_clay" data-i18n="vpShadePartClay" title="分件识别色白模模式：高亮不同部件便于排查穿模与缝隙">🌈 分件色</button>
             <button type="button" id="vpWireframeBtn" class="vp-cam-btn" data-i18n="vpWireframe">网格线框</button>
           </div>
         </div>
@@ -150,6 +153,18 @@
 
       <!-- Right Inspector Sidebar -->
       <aside class="vp-inspector">
+        <div class="vp-card vp-clay-asm-card" id="vpClayAssemblyBanner" hidden>
+          <div class="vp-card-head">
+            <strong>🧩 白模预拼接对位（保持分件）</strong>
+          </div>
+          <p id="vpClayAssemblyDesc" class="vp-clay-asm-desc">
+            各部件保持独立网格。调好整体比例与插接位置、确认无穿模后，点击下方确认即可进入「3.分件上色」。
+          </p>
+          <button type="button" id="vpConfirmClayAssemblyBtn" class="ng-btn emerald" style="width:100%;justify-content:center">
+            ✓ 确认白模拼接 · 进入分件上色
+          </button>
+        </div>
+
         <div class="vp-card">
           <div class="vp-card-head">
             <strong data-i18n="vpPartsTitle">🧩 已接入的 3D 部件</strong>

@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {startMorphoGemServer} from '../server.mjs';
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
+import {registerGraphDocument} from '../public/node-graph.mjs';
+import {atomicWrite} from '../server-blender.mjs';
 
 async function fixture(t) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-session-test-'));
@@ -131,4 +133,116 @@ test('unlock-nodes unlocks a single stuck node while keeping remaining target no
   // Unlock all remaining target nodes -> request clears completely to null
   const uAll = await (await call('/unlock-nodes', JSON.stringify({nodeIds: u1.request.targetNodeIds}))).json();
   assert.equal(uAll.request, null);
+});
+
+test('external CLI write-back updates active sha256, pushes SSE event, and protects disk against stale save-manifest and save overwrites', async t => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-extsync-test-'));
+  const {server, url} = await startMorphoGemServer({port: 0, sessionOptions: {
+    directory: path.join(tmp, 'Projects'), stateFile: path.join(tmp, 'session.json'),
+  }});
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(tmp, {recursive: true, force: true});
+  });
+
+  const proj = createNewProject({name: 'ExternalAgentSync'});
+  const files = new Map();
+  const initialPacked = await packProject(proj, files);
+  const saveRes = await fetch(`${url}/api/session/save`, {method: 'PUT', body: initialPacked.bytes});
+  assert.equal(saveRes.status, 200);
+  const saveJson = await saveRes.json();
+  const initialSha = saveJson.active.sha256;
+  const mgemPath = saveJson.active.path;
+  assert.ok(initialSha && mgemPath);
+
+  // Connect to live SSE stream and read initial snapshot
+  const sseAbort = new AbortController();
+  const sseRes = await fetch(`${url}/api/session/events`, {signal: sseAbort.signal});
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body.getReader();
+  const dec = new TextDecoder();
+  let sseBuf = '';
+  const readNextSseJson = async (timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const idx = sseBuf.indexOf('\n\n');
+      if (idx >= 0) {
+        const block = sseBuf.slice(0, idx);
+        sseBuf = sseBuf.slice(idx + 2);
+        const dataLine = block.split('\n').find(l => l.startsWith('data: '));
+        if (dataLine) return JSON.parse(dataLine.slice(6));
+        continue;
+      }
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise((_, rej) => setTimeout(() => rej(Error('SSE read timeout')), Math.max(50, deadline - Date.now()))),
+      ]);
+      if (chunk.done) throw Error('SSE stream closed prematurely');
+      sseBuf += dec.decode(chunk.value, {stream: true});
+    }
+    throw Error('Timed out waiting for SSE event');
+  };
+
+  const initEvt = await readNextSseJson();
+  assert.equal(initEvt.reason, 'init');
+  assert.equal(initEvt.active.sha256, initialSha);
+
+  // Simulate an AI Agent CLI writing a new front view PNG directly onto `mgemPath` (NO /complete call!)
+  const png1x1 = new Uint8Array(Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
+    'base64'
+  ));
+  const {project: agentProj, files: agentFiles} = await unpackProject(await fs.readFile(mgemPath));
+  const pv = agentProj.nodeGraph.nodes.find(n => n.type === 'part_views');
+  const viewDoc = await registerGraphDocument(agentProj, agentFiles, 'front.png', png1x1, `${pv.id}-front`);
+  pv.data.views.front = {...viewDoc, mime: 'image/png', width: 1, height: 1};
+  const agentPacked = await packProject(agentProj, agentFiles);
+  await atomicWrite(mgemPath, Buffer.from(agentPacked.bytes));
+
+  // Verify SSE pushes disk-changed event automatically with the new sha256
+  const pushEvt = await readNextSseJson(4000);
+  assert.equal(pushEvt.reason, 'disk-changed');
+  assert.notEqual(pushEvt.active.sha256, initialSha);
+  const newDiskSha = pushEvt.active.sha256;
+
+  // Verify GET /api/session reports the updated sha256 immediately
+  const pollJson = await (await fetch(`${url}/api/session`)).json();
+  assert.equal(pollJson.active.sha256, newDiskSha);
+
+  // Verify stale frontend PATCH /api/session/save-manifest is BLOCKED with 409 DISK_UPDATED_EXTERNALLY
+  const staleManifest = structuredClone(proj);
+  staleManifest.name = 'StaleLocalEdit';
+  const manifestConflict = await fetch(`${url}/api/session/save-manifest`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Base-Sha256': initialSha,
+    },
+    body: JSON.stringify(staleManifest),
+  });
+  assert.equal(manifestConflict.status, 409);
+  const manifestConflictJson = await manifestConflict.json();
+  assert.equal(manifestConflictJson.code, 'DISK_UPDATED_EXTERNALLY');
+
+  // Verify stale frontend PUT /api/session/save is ALSO BLOCKED with 409 DISK_UPDATED_EXTERNALLY
+  const fullConflict = await fetch(`${url}/api/session/save`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-Base-Sha256': initialSha,
+    },
+    body: initialPacked.bytes,
+  });
+  assert.equal(fullConflict.status, 409);
+  const fullConflictJson = await fullConflict.json();
+  assert.equal(fullConflictJson.code, 'DISK_UPDATED_EXTERNALLY');
+
+  // Verify the Agent's newly registered view PNG is still 100% intact on disk!
+  const verifiedOnDisk = await unpackProject(await fs.readFile(mgemPath));
+  const diskPv = verifiedOnDisk.project.nodeGraph.nodes.find(n => n.id === pv.id);
+  assert.equal(diskPv.data.views.front?.sha256, viewDoc.sha256);
+  assert.ok(verifiedOnDisk.files.has(viewDoc.path));
+
+  sseAbort.abort();
+  await reader.cancel().catch(() => {});
 });
