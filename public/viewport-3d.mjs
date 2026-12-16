@@ -158,8 +158,15 @@ export function initViewport3D(hooks) {
     }
   }
 
+  let viewportActive = !document.body.classList.contains('node-graph-active');
+  let desktopTabHidden = false;
+  let contextLost = false;
+  let animateRafId = 0;
+
   function resizeViewport() {
+    if (contextLost) return;
     const rect = stageWrap.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
     const w = Math.max(120, rect.width);
     const h = Math.max(120, rect.height);
     renderer.setSize(w, h, false);
@@ -175,7 +182,9 @@ export function initViewport3D(hooks) {
     orthoCam.updateProjectionMatrix();
   }
 
-  const ro = new ResizeObserver(() => resizeViewport());
+  const ro = new ResizeObserver(() => {
+    if (viewportActive && !desktopTabHidden) resizeViewport();
+  });
   ro.observe(stageWrap);
 
   function computeBlenderPlacementMatrixThree(placement) {
@@ -892,20 +901,71 @@ export function initViewport3D(hooks) {
     }
   });
 
-  // Render loop (only renders when viewport is visible to save GPU while on Node Canvas)
-  function animate() {
-    requestAnimationFrame(animate);
-    if (document.body.classList.contains('node-graph-active')) return;
+  function isRenderLoopAllowed() {
+    return (
+      viewportActive &&
+      !desktopTabHidden &&
+      !document.hidden &&
+      !contextLost &&
+      !document.body.classList.contains('node-graph-active')
+    );
+  }
+
+  function animateFrame() {
+    animateRafId = 0;
+    if (!isRenderLoopAllowed()) return;
     controls.update();
     renderer.render(scene, activeCam);
+    if (isRenderLoopAllowed()) {
+      animateRafId = requestAnimationFrame(animateFrame);
+    }
   }
+
+  function stopAnimateLoop() {
+    if (animateRafId) {
+      cancelAnimationFrame(animateRafId);
+      animateRafId = 0;
+    }
+  }
+
+  function startAnimateLoop() {
+    if (!animateRafId && isRenderLoopAllowed()) {
+      animateRafId = requestAnimationFrame(animateFrame);
+    }
+  }
+
+  function syncAnimateLoop() {
+    if (isRenderLoopAllowed()) startAnimateLoop();
+    else stopAnimateLoop();
+  }
+
+  renderer.domElement.addEventListener('webglcontextlost', ev => {
+    ev.preventDefault();
+    contextLost = true;
+    stopAnimateLoop();
+  });
+  renderer.domElement.addEventListener('webglcontextrestored', () => {
+    contextLost = false;
+    resizeViewport();
+    syncAnimateLoop();
+  });
+  document.addEventListener('visibilitychange', syncAnimateLoop);
+
   resizeViewport();
-  animate();
+  syncAnimateLoop();
 
   return {
     sync: syncSceneFromProject,
     resize: resizeViewport,
     setShadingMode,
+    setActive: flag => {
+      viewportActive = Boolean(flag);
+      syncAnimateLoop();
+    },
+    setDesktopHidden: flag => {
+      desktopTabHidden = Boolean(flag);
+      syncAnimateLoop();
+    },
     getOrthoCameraPosition: () => ({x: orthoCam.position.x, y: orthoCam.position.y, z: orthoCam.position.z, mode: activeCamMode}),
     refreshLabels: () => {
       renderPartsListUI();

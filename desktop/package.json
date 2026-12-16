@@ -44,6 +44,7 @@
     ],
     "files": [
       "main.mjs",
+      "view-lifecycle.mjs",
       "tripo-external-login.mjs",
       "preload-toolbar.cjs",
       "preload-tripo.cjs",
