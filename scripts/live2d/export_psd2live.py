@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""Export a MorphoGem 2.5D character into a PSD2Live-ready PSD & optional VTube Studio (.moc3) package (MIT License).
+
+Workflow:
+  1. Calls `pack_cubism_psd.py --preset psd2live` to build `<out_dir>/<characterId>-psd2live.psd`
+     with flat top-level canonical English layer names recognized by PSD2Live.
+  2. Auto-detects an installed `psd2live` CLI binary via:
+       - `--psd2live-bin <path>`
+       - `PSD2LIVE_BIN` environment variable
+       - `PATH` (`shutil.which("psd2live")`)
+       - Common local directories (e.g. `%LOCALAPPDATA%\\Programs\\psd2live\\psd2live.exe`)
+  3. If `psd2live` is found and `--psd-only` is NOT set, executes:
+       `psd2live --input <psd> --output <out_dir>/vts`
+     and parses any generated `*.psd2live.json` report + summarizes `.moc3`, `.cmo3`,
+     `.model3.json`, and `.physics3.json` artifacts.
+  4. If `psd2live` is not installed (or `--psd-only` is passed), still succeeds with
+     `<characterId>-psd2live.psd` + `README_VTS_PSD2LIVE.txt` containing the open-source
+     download URL and ready-to-run one-line CLI command.
+
+Examples:
+  python scripts/live2d/export_psd2live.py --character-dir ./my-char --out-dir ./out_vts
+  python scripts/live2d/export_psd2live.py --character-dir ./my-char --out-dir ./out_vts --psd-only
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pack_cubism_psd  # noqa: E402
+
+PSD2LIVE_RELEASES_URL = "https://github.com/tsunehimatoi/psd2live/releases"
+
+
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _safe_stem(raw: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f\s]+', "_", str(raw or "character")).strip("_")
+    return cleaned[:80] or "character"
+
+
+def get_managed_psd2live_dir() -> Path:
+    """Return MorphoGem's user-local managed install directory for the on-demand PSD2Live headless tool."""
+    override = os.environ.get("MORPHOGEM_PSD2LIVE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            return Path(local_app) / "MorphoGem" / "tools" / "psd2live"
+        return Path.home() / "AppData" / "Local" / "MorphoGem" / "tools" / "psd2live"
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        return Path(xdg_data) / "MorphoGem" / "tools" / "psd2live"
+    return Path.home() / ".local" / "share" / "MorphoGem" / "tools" / "psd2live"
+
+
+def _scan_dir_for_psd2live(base_dir: Path) -> Path | None:
+    """Search an extracted PSD2Live headless/portable directory for its CLI executable."""
+    if not base_dir.is_dir():
+        return None
+    meta_file = base_dir / "install-meta.json"
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            recorded = str(meta.get("binPath") or "").strip()
+            if recorded and Path(recorded).is_file():
+                return Path(recorded)
+        except Exception:
+            pass
+
+    if os.name == "nt":
+        preferred_names = [
+            "psd2live-headless.exe",
+            "psd2live-headless.bat",
+            "psd2live-headless.cmd",
+            "psd2live.exe",
+            "psd2live.bat",
+            "psd2live.cmd",
+            "PSD2Live-headless.exe",
+            "PSD2Live.exe",
+        ]
+    else:
+        preferred_names = ["psd2live-headless", "psd2live", "PSD2Live-headless", "PSD2Live"]
+
+    lower_priority = {name.lower(): idx for idx, name in enumerate(preferred_names)}
+    found: list[tuple[int, int, Path]] = []
+    for root, dirs, files in os.walk(base_dir):
+        rel_depth = len(Path(root).relative_to(base_dir).parts)
+        if rel_depth > 4:
+            dirs[:] = []
+            continue
+        for fname in files:
+            low = fname.lower()
+            if low in lower_priority:
+                p = Path(root) / fname
+                if os.name == "nt" or os.access(p, os.X_OK):
+                    found.append((lower_priority[low], rel_depth, p))
+    if found:
+        found.sort(key=lambda item: (item[0], item[1], str(item[2])))
+        return found[0][2]
+
+    # Fallback: bundled headless JAR inside the managed directory
+    for jar in sorted(base_dir.rglob("*psd2live*headless*.jar")):
+        if jar.is_file():
+            return jar
+    return None
+
+
+def find_psd2live_binary(explicit_bin: str | Path | None = None) -> Path | None:
+    """Locate an installed `psd2live` executable across CLI arg, env, managed dir, PATH, and standard folders."""
+    candidates: list[Path] = []
+
+    if explicit_bin:
+        candidates.append(Path(explicit_bin).expanduser())
+
+    env_bin = os.environ.get("PSD2LIVE_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+
+    managed_hit = _scan_dir_for_psd2live(get_managed_psd2live_dir())
+    if managed_hit is not None:
+        candidates.append(managed_hit)
+
+    for name in ("psd2live", "psd2live.exe", "psd2live.bat", "psd2live.cmd"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("PROGRAMFILES", "")
+        prog_x86 = os.environ.get("PROGRAMFILES(X86)", "")
+        user_prof = os.environ.get("USERPROFILE", "")
+        win_rel = [
+            (local_app, "Programs", "psd2live", "psd2live.exe"),
+            (local_app, "Programs", "PSD2Live", "PSD2Live.exe"),
+            (local_app, "psd2live", "psd2live.exe"),
+            (prog_files, "psd2live", "psd2live.exe"),
+            (prog_files, "PSD2Live", "PSD2Live.exe"),
+            (prog_x86, "psd2live", "psd2live.exe"),
+            (user_prof, ".cargo", "bin", "psd2live.exe"),
+            (user_prof, "bin", "psd2live.exe"),
+            (user_prof, "Downloads", "psd2live", "psd2live.exe"),
+        ]
+        for parts in win_rel:
+            if parts[0]:
+                candidates.append(Path(*parts))
+    else:
+        home = Path.home()
+        candidates.extend(
+            [
+                Path("/usr/local/bin/psd2live"),
+                Path("/opt/homebrew/bin/psd2live"),
+                home / ".local" / "bin" / "psd2live",
+                home / ".cargo" / "bin" / "psd2live",
+            ]
+        )
+
+    seen: set[str] = set()
+    for cand in candidates:
+        try:
+            key = str(cand.resolve())
+        except Exception:
+            key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        if cand.is_file():
+            return cand
+    return None
+
+
+def build_psd2live_command(bin_path: Path, psd_path: Path, vts_dir: Path) -> list[str]:
+    """Build a platform-safe subprocess argv list for `.exe`, `.bat`/`.cmd`, `.jar`, or Unix binaries."""
+    low = bin_path.name.lower()
+    if low.endswith(".jar"):
+        # Prefer bundled JRE next to the jar if present, else system java
+        bundled_java = None
+        for cand in [
+            bin_path.parent / "runtime" / "bin" / ("java.exe" if os.name == "nt" else "java"),
+            bin_path.parent.parent / "runtime" / "bin" / ("java.exe" if os.name == "nt" else "java"),
+            bin_path.parent / "jre" / "bin" / ("java.exe" if os.name == "nt" else "java"),
+        ]:
+            if cand.is_file():
+                bundled_java = str(cand)
+                break
+        java_exe = bundled_java or shutil.which("java") or "java"
+        return [java_exe, "-jar", str(bin_path), "--input", str(psd_path), "--output", str(vts_dir)]
+    if os.name == "nt" and (low.endswith(".bat") or low.endswith(".cmd")):
+        return ["cmd.exe", "/c", str(bin_path), "--input", str(psd_path), "--output", str(vts_dir)]
+    return [str(bin_path), "--input", str(psd_path), "--output", str(vts_dir)]
+
+
+def _build_readme_text(psd_filename: str, char_id: str, hidden_warning: str = "") -> str:
+    cli_cmd = f'psd2live --input "{psd_filename}" --output "./vts"'
+    lines = [
+        f"MorphoGem -> VTube Studio (PSD2Live) 导出说明 / Export Guide ({char_id})",
+        "=" * 72,
+        "",
+        "本压缩包已生成适配开源编译器 PSD2Live 的扁平顶层规范命名 PSD：",
+        f"  PSD 文件: {psd_filename}",
+        "",
+        "【一键编译为 VTube Studio 可直接导入的 .moc3 / .model3.json】",
+        f"1. 下载并安装开源工具 PSD2Live：{PSD2LIVE_RELEASES_URL}",
+        "   （或将其加入系统 PATH / 设置环境变量 PSD2LIVE_BIN 指向 psd2live.exe，",
+        "    下次在 MorphoGem 点击导出时将自动原地编译出 .moc3 并直接打包进 ZIP！）",
+        "",
+        "2. 在当前解压目录打开终端，运行这一行命令：",
+        f"   {cli_cmd}",
+        "",
+        "3. 编译完成后，将生成的 `vts/` 文件夹整体复制到 VTube Studio 的模型目录：",
+        "   Steam\\steamapps\\common\\VTube Studio\\VTube Studio_Data\\StreamingAssets\\Live2DModels\\",
+        "   重启或刷新 VTube Studio 即可开播使用！",
+        "",
+        "------------------------------------------------------------------------",
+        "English Quick Start:",
+        f"1. Download open-source PSD2Live: {PSD2LIVE_RELEASES_URL}",
+        f"2. Run one command in this folder: {cli_cmd}",
+        "3. Copy the generated `vts/` folder into VTube Studio's `Live2DModels/` directory.",
+        "",
+    ]
+    if hidden_warning:
+        lines.extend(
+            [
+                "Note on hidden differential layers:",
+                f"  {hidden_warning}",
+                "",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _collect_vts_artifacts(vts_dir: Path) -> tuple[dict, dict | None, list[str]]:
+    artifacts: dict[str, list[str]] = {
+        "moc3": [],
+        "cmo3": [],
+        "model3": [],
+        "physics3": [],
+        "reports": [],
+        "all": [],
+    }
+    parsed_report: dict | None = None
+    extra_warnings: list[str] = []
+
+    if not vts_dir.exists():
+        return artifacts, parsed_report, extra_warnings
+
+    for p in sorted(vts_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(vts_dir).as_posix()
+        low = p.name.lower()
+        artifacts["all"].append(rel)
+        if low.endswith(".moc3"):
+            artifacts["moc3"].append(rel)
+        elif low.endswith(".cmo3"):
+            artifacts["cmo3"].append(rel)
+        elif low.endswith(".model3.json"):
+            artifacts["model3"].append(rel)
+        elif low.endswith(".physics3.json"):
+            artifacts["physics3"].append(rel)
+        elif low.endswith(".psd2live.json"):
+            artifacts["reports"].append(rel)
+            if parsed_report is None:
+                try:
+                    parsed_report = json.loads(p.read_text(encoding="utf-8"))
+                    rep_warns = parsed_report.get("warnings")
+                    if isinstance(rep_warns, list):
+                        for w in rep_warns:
+                            extra_warnings.append(str(w))
+                except Exception as exc:
+                    extra_warnings.append(f"Failed to parse {rel}: {exc}")
+
+    return artifacts, parsed_report, extra_warnings
+
+
+def export_psd2live(
+    character_dir: Path,
+    out_dir: Path,
+    *,
+    psd2live_bin: str | Path | None = None,
+    psd_only: bool = False,
+    all_visible: bool = False,
+) -> dict:
+    rig_path = character_dir / "rig.json"
+    if not rig_path.exists():
+        raise FileNotFoundError(f"rig.json not found at {rig_path}")
+
+    rig = json.loads(rig_path.read_text(encoding="utf-8"))
+    char_id = str(rig.get("characterId") or character_dir.name or "character")
+    safe_id = _safe_stem(char_id)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    psd_filename = f"{safe_id}-psd2live.psd"
+    psd_path = out_dir / psd_filename
+    vts_dir = out_dir / "vts"
+
+    pack_info = pack_cubism_psd.pack(
+        character_dir,
+        out_path=psd_path,
+        composite=False,
+        preset="psd2live",
+        all_visible=all_visible,
+    )
+
+    warnings: list[str] = []
+    if pack_info.get("hiddenLayerWarning"):
+        warnings.append(str(pack_info["hiddenLayerWarning"]))
+    if pack_info.get("resizedLayers"):
+        warnings.append(f"Resized mismatched layer PNGs: {', '.join(pack_info['resizedLayers'])}")
+
+    detected_bin = None if psd_only else find_psd2live_binary(psd2live_bin)
+    compiled_moc3 = False
+    artifacts: dict[str, list[str]] = {
+        "moc3": [],
+        "cmo3": [],
+        "model3": [],
+        "physics3": [],
+        "reports": [],
+        "all": [],
+    }
+    psd2live_report: dict | None = None
+    readme_path: Path | None = None
+    cli_cmd = f'psd2live --input "{psd_filename}" --output "./vts"'
+
+    if detected_bin is not None:
+        vts_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            proc = subprocess.run(
+                build_psd2live_command(detected_bin, psd_path, vts_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+            )
+            artifacts, psd2live_report, rep_warns = _collect_vts_artifacts(vts_dir)
+            warnings.extend(rep_warns)
+
+            # Also check if psd2live emitted *.psd2live.json next to psd_path in out_dir
+            if psd2live_report is None:
+                for p in sorted(out_dir.glob("*.psd2live.json")):
+                    try:
+                        psd2live_report = json.loads(p.read_text(encoding="utf-8"))
+                        artifacts["reports"].append(p.name)
+                        if isinstance(psd2live_report.get("warnings"), list):
+                            warnings.extend(str(w) for w in psd2live_report["warnings"])
+                        break
+                    except Exception:
+                        pass
+
+            if proc.returncode == 0 and artifacts["moc3"]:
+                compiled_moc3 = True
+            else:
+                snippet = (proc.stderr or proc.stdout or "").strip()[-400:]
+                warnings.append(
+                    f"psd2live exited with code {proc.returncode}"
+                    + (f": {snippet}" if snippet else " without producing a .moc3 file")
+                )
+        except Exception as exc:
+            warnings.append(f"psd2live execution failed: {exc}")
+
+    if not compiled_moc3:
+        if not psd_only and detected_bin is None:
+            warnings.append(
+                f"psd2live CLI not found on this machine; exported PSD2Live-ready PSD only. "
+                f"Install from {PSD2LIVE_RELEASES_URL} or set PSD2LIVE_BIN for one-click .moc3 compilation."
+            )
+        readme_path = out_dir / "README_VTS_PSD2LIVE.txt"
+        readme_path.write_text(
+            _build_readme_text(psd_filename, char_id, pack_info.get("hiddenLayerWarning", "")),
+            encoding="utf-8",
+        )
+
+    instructions = (
+        f"Compiled Live2D Cubism runtime (.moc3) in {vts_dir}; copy into VTube Studio Live2DModels/."
+        if compiled_moc3
+        else f"Install PSD2Live from {PSD2LIVE_RELEASES_URL} and run: {cli_cmd}"
+    )
+
+    result = {
+        "ok": True,
+        "characterId": char_id,
+        "compiledMoc3": compiled_moc3,
+        "psdOnly": bool(psd_only),
+        "psd2liveBin": str(detected_bin) if detected_bin else None,
+        "psdPath": str(psd_path),
+        "psdFilename": psd_filename,
+        "psdBytes": psd_path.stat().st_size,
+        "layerCount": pack_info["layerCount"],
+        "layerNameMap": pack_info.get("layerNameMap", {}),
+        "vtsDir": str(vts_dir),
+        "readmePath": str(readme_path) if readme_path else None,
+        "generatedFiles": artifacts,
+        "psd2liveReport": psd2live_report,
+        "instructions": instructions,
+        "warnings": warnings,
+    }
+    (out_dir / "vts_export_report.json").write_text(
+        json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return result
+
+
+def main() -> int:
+    _configure_stdio_utf8()
+    ap = argparse.ArgumentParser(
+        description="Export a MorphoGem 2.5D character into a PSD2Live PSD and optional VTube Studio (.moc3) folder.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    ap.add_argument("--character-dir", type=Path, default=None, help="Character folder containing rig.json")
+    ap.add_argument("--out-dir", type=Path, default=None, help="Output directory for PSD, report, and vts/")
+    ap.add_argument("--check-status", action="store_true", help="Only report local PSD2Live detection status as JSON")
+    ap.add_argument("--psd2live-bin", type=Path, default=None, help="Explicit path to psd2live executable")
+    ap.add_argument(
+        "--psd-only",
+        action="store_true",
+        help="Skip running psd2live CLI and only emit the PSD2Live-formatted PSD + README",
+    )
+    ap.add_argument(
+        "--all-visible",
+        action="store_true",
+        help="Force all PSD layers visible so PSD2Live does not skip hidden differential layers",
+    )
+    args = ap.parse_args()
+
+    if args.check_status:
+        managed_dir = get_managed_psd2live_dir()
+        detected = find_psd2live_binary(args.psd2live_bin)
+        meta = None
+        meta_path = managed_dir / "install-meta.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = None
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "installed": detected is not None,
+                    "binPath": str(detected) if detected else None,
+                    "managedDir": str(managed_dir),
+                    "installMeta": meta,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if not args.character_dir or not args.out_dir:
+        ap.error("--character-dir and --out-dir are required unless --check-status is set")
+
+    try:
+        report = export_psd2live(
+            args.character_dir,
+            args.out_dir,
+            psd2live_bin=args.psd2live_bin,
+            psd_only=args.psd_only,
+            all_visible=args.all_visible,
+        )
+    except pack_cubism_psd.MissingDependencyError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "compiledMoc3": False,
+                    "missingDependency": "psd-tools",
+                    "error": str(exc),
+                    "fix": "python -m pip install psd-tools",
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 1
+    except (FileNotFoundError, KeyError, ValueError) as exc:
+        print(json.dumps({"ok": False, "compiledMoc3": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+        return 1
+
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
