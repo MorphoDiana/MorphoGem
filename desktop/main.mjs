@@ -2212,11 +2212,26 @@ app.whenReady().then(async () => {
         const masterRestored = document.querySelector('#agyStageTabs .agy-stage-tab[data-agy-stage="master"]')?.getAttribute('aria-selected') === 'true';
         const hasFollowupInput = !!document.getElementById('agyFollowupInput');
         const hasResetBtn = !!document.getElementById('agyDrawerResetBtn');
+        const goalToggleChecked = document.getElementById('agyGoalModeToggle')?.checked === true;
+        const hasMaxRoundsSel = !!document.getElementById('agyGoalMaxRoundsSelect');
+        const freshWorkersChecked = document.getElementById('agyFreshWorkersToggle')?.checked === true;
         document.getElementById('agyDrawerCloseBtn')?.click();
         const closed = drawer.hidden === true;
         return {
-          ok: Boolean(opened && stageIds.join(',') === 'master,split,views,clay,uv_coloring,scoring' && masterSelectedByDefault && uvSelected && masterRestored && hasFollowupInput && hasResetBtn && closed),
-          opened, stageIds, masterSelectedByDefault, uvSelected, masterRestored, hasFollowupInput, hasResetBtn, closed,
+          ok: Boolean(
+            opened &&
+            stageIds.join(',') === 'master,split,views,clay,uv_coloring,scoring' &&
+            masterSelectedByDefault &&
+            uvSelected &&
+            masterRestored &&
+            hasFollowupInput &&
+            hasResetBtn &&
+            goalToggleChecked &&
+            hasMaxRoundsSel &&
+            freshWorkersChecked &&
+            closed
+          ),
+          opened, stageIds, masterSelectedByDefault, uvSelected, masterRestored, hasFollowupInput, hasResetBtn, goalToggleChecked, hasMaxRoundsSel, freshWorkersChecked, closed,
         };
       })()`);
       const apiHost = new URL(workbenchSrv.url).host;

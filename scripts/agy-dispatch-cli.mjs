@@ -18,7 +18,15 @@ export function parseDispatchCliArgs(argv = process.argv.slice(2)) {
   const targetsRaw = getFlag(argv, '--targets', '');
   const target = getFlag(argv, '--target', '');
   const task = getFlag(argv, '--task', '') || getFlag(argv, '--message', '');
-  const forceNewSession = argv.includes('--new-session');
+  const hasNewFlag = argv.includes('--new-session');
+  const hasReuseFlag = argv.includes('--reuse-session');
+  const envFresh = process.env.MORPHOGEM_FRESH_WORKERS;
+  const reuseSession = hasNewFlag
+    ? false
+    : hasReuseFlag
+      ? true
+      : envFresh === '0';
+  const forceNewSession = !reuseSession;
   const maxIterRaw = Number(getFlag(argv, '--max-iter', ''));
   const maxIterations = Number.isFinite(maxIterRaw) && maxIterRaw > 0 ? Math.round(maxIterRaw) : undefined;
 
@@ -37,6 +45,7 @@ export function parseDispatchCliArgs(argv = process.argv.slice(2)) {
     targetId: target || (targetNodeIds?.[0] || ''),
     task,
     forceNewSession,
+    reuseSession,
     maxIterations,
   };
 }
@@ -61,7 +70,7 @@ async function requestJson(url, {method = 'GET', body = null} = {}) {
 }
 
 export async function runDispatchCliCommand(parsed) {
-  const {cmd, origin, locale, stage, targetNodeIds, targetId, task, forceNewSession, maxIterations} = parsed;
+  const {cmd, origin, locale, stage, targetNodeIds, targetId, task, forceNewSession, reuseSession, maxIterations} = parsed;
 
   if (cmd === 'status') {
     const summary = await requestJson(`${origin}/api/agy/graph-summary`);
@@ -79,6 +88,7 @@ export async function runDispatchCliCommand(parsed) {
         targetNodeIds,
         userMessage: task,
         forceNewSession,
+        reuseSession,
         locale,
         dispatchedBy: 'master',
       },
@@ -87,6 +97,8 @@ export async function runDispatchCliCommand(parsed) {
       ok: Boolean(out.ok),
       dispatchId: out.dispatchId || null,
       stage: out.stage,
+      freshSession: Boolean(out.freshSession),
+      durationMs: out.durationMs ?? null,
       conversationId: out.session?.conversationId || null,
       turnCount: out.session?.turnCount || 0,
       targetNodeIds: out.session?.targetNodeIds || targetNodeIds || [],
@@ -103,6 +115,7 @@ export async function runDispatchCliCommand(parsed) {
         targetNodeId: targetId || '',
         maxIterations,
         userMessage: task,
+        forceNewSession: true,
         locale,
         dispatchedBy: 'master',
       },
@@ -113,7 +126,7 @@ export async function runDispatchCliCommand(parsed) {
   throw Error(
     'Usage:\n' +
     '  node scripts/agy-dispatch-cli.mjs status [--origin <url>]\n' +
-    '  node scripts/agy-dispatch-cli.mjs dispatch --stage <split|views|clay|uv_coloring|scoring> [--targets <id1,id2>] [--task "<brief>"] [--new-session] [--locale zh-CN|en] [--origin <url>]\n' +
+    '  node scripts/agy-dispatch-cli.mjs dispatch --stage <split|views|clay|uv_coloring|scoring> [--targets <id1,id2>] [--task "<brief>"] [--new-session|--reuse-session] [--locale zh-CN|en] [--origin <url>]\n' +
     '  node scripts/agy-dispatch-cli.mjs closed-loop --target <model_or_scorer_id> [--max-iter 5] [--locale zh-CN|en] [--origin <url>]'
   );
 }
@@ -129,7 +142,12 @@ if (
   path.resolve(process.argv[1] || '') === path.resolve(fileURLToPath(import.meta.url))
 ) {
   main().catch(err => {
-    console.error(err?.message || String(err));
+    console.error(JSON.stringify({
+      ok: false,
+      error: err?.message || String(err),
+      statusCode: err?.statusCode || null,
+      payload: err?.payload || null,
+    }));
     process.exitCode = 1;
   });
 }

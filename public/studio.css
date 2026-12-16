@@ -1223,3 +1223,91 @@ dialog::backdrop {
   border-color: #38bdf8;
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45);
 }
+
+.agy-goal-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #1a1e28;
+  border-bottom: 1px solid #2d3342;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.agy-goal-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  user-select: none;
+  font-weight: 600;
+}
+
+.agy-goal-toggle input {
+  accent-color: #38bdf8;
+  margin: 0;
+}
+
+.agy-goal-select {
+  background: #232834;
+  color: #e2e8f0;
+  border: 1px solid #3c465c;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 10.5px;
+}
+
+.agy-goal-banner {
+  padding: 6px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #bae6fd;
+  background: linear-gradient(90deg, rgba(14, 165, 233, 0.2), rgba(56, 189, 248, 0.08));
+  border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.agy-dispatch-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.agy-pill-fresh,
+.agy-pill-round,
+.agy-pill-dur,
+.agy-pill-score {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid #3a404f;
+  background: #222631;
+  color: #cbd5e1;
+  font-family: "JetBrains Mono", Consolas, monospace;
+}
+
+.agy-pill-fresh {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.36);
+}
+
+.agy-pill-round {
+  color: #ddd6fe;
+  background: rgba(139, 92, 246, 0.16);
+  border-color: rgba(139, 92, 246, 0.4);
+}
+
+.agy-pill-score.pass {
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(34, 197, 94, 0.42);
+}
+
+.agy-pill-score.fail {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.42);
+}

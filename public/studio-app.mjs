@@ -812,7 +812,15 @@ const hooks = {
     void agyUiCtrl?.refreshSessions?.();
     showToast(tr('⏹ 已停止当前主控与派发子会话并解除锁定', '⏹ Stopped agy master/worker runs & unlocked'));
   },
-  runAgyMaster: async ({intentStage = null, targetNodeIds = null, userMessage = '', forceNewSession = false} = {}) => {
+  runAgyMaster: async ({
+    intentStage = null,
+    targetNodeIds = null,
+    userMessage = '',
+    forceNewSession = false,
+    goalMode = undefined,
+    maxGoalRounds = undefined,
+    freshWorkers = undefined,
+  } = {}) => {
     if (viewsRequestInFlight) {
       showToast(tr('主控会话正在执行调度，请稍候或先点击停止', 'Master Studio session is already running.'));
       return;
@@ -883,8 +891,15 @@ const hooks = {
         }
       }
 
+      const uiGoal = agyUiCtrl?.getGoalOptions?.() || {goalMode: true, maxGoalRounds: 8, freshWorkers: true};
+      const effGoalMode = typeof goalMode === 'boolean' ? goalMode : Boolean(uiGoal.goalMode);
+      const effMaxRounds = Number(maxGoalRounds || uiGoal.maxGoalRounds || 8) || 8;
+      const effFreshWorkers = typeof freshWorkers === 'boolean' ? freshWorkers : (uiGoal.freshWorkers !== false);
+
       agyUiCtrl?.openDrawer?.('master');
-      setSaveBadge('saving', tr('主控会话正在调度…', 'Master orchestrating...'));
+      setSaveBadge('saving', effGoalMode
+        ? tr('主控 Goal 闭环调度中…', 'Master Goal loop running...')
+        : tr('主控会话正在调度…', 'Master orchestrating...'));
       pruneUnusedGraphDocuments(state.project, state.files);
       const packed = await packProject(state.project, state.files);
       hasUnsavedLocalEdits = false;
@@ -894,6 +909,9 @@ const hooks = {
       const headers = {
         'Content-Type': 'application/octet-stream',
         'X-Locale': getLocale(),
+        'X-Goal-Mode': effGoalMode ? '1' : '0',
+        'X-Goal-Max-Rounds': String(effMaxRounds),
+        'X-Fresh-Workers': effFreshWorkers ? '1' : '0',
       };
       if (validIntent) headers['X-Intent-Stage'] = validIntent;
       if (Array.isArray(targetNodeIds) && targetNodeIds.length) {
@@ -920,7 +938,14 @@ const hooks = {
       updateLockStateFromRequest(null);
       await agyUiCtrl?.refreshSessions?.();
       setSaveBadge('saved');
-      showToast(tr('✓ 主控会话本轮调度与总结已完成！', '✓ Master Studio orchestration complete!'), 4200);
+      const goalToast = data.goalMode
+        ? (data.goalStatus === 'completed'
+            ? tr(`🎯 Goal 模式已在第 ${data.goalRoundsRan || 1} 轮达标完成！`, `🎯 Goal Mode completed in ${data.goalRoundsRan || 1} round(s)!`)
+            : data.goalStatus === 'waiting_user'
+              ? tr('⏸ Goal 模式已暂停：请按主控提示在画布确认或回复指令后继续', '⏸ Goal Mode paused: confirmation or input needed')
+              : tr(`ℹ Goal 模式已完成 ${data.goalRoundsRan || 1} 轮推进（状态：${data.goalStatus || 'done'}）`, `ℹ Goal Mode finished ${data.goalRoundsRan || 1} round(s) (${data.goalStatus})`))
+        : tr('✓ 主控会话本轮调度与总结已完成！', '✓ Master Studio orchestration complete!');
+      showToast(goalToast, 4600);
     } catch (err) {
       setSaveBadge('idle');
       const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
@@ -1086,12 +1111,12 @@ const hooks = {
     canvasCtrl?.render?.();
     try {
       await flushSaveNow();
-      agyUiCtrl?.openDrawer?.('clay');
-      setSaveBadge('saving', tr('正在运行跨会话闭环…', 'Running cross-session loop...'));
+      agyUiCtrl?.openDrawer?.('master');
+      setSaveBadge('saving', tr('正在运行每次新会话 Goal 闭环…', 'Running fresh-session closed loop...'));
       const res = await fetch('/api/agy/run-closed-loop', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({targetNodeId, locale: getLocale()}),
+        body: JSON.stringify({targetNodeId, forceNewSession: true, locale: getLocale()}),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -1108,10 +1133,14 @@ const hooks = {
       updateLockStateFromRequest(null);
       await agyUiCtrl?.refreshSessions?.();
       setSaveBadge('saved');
+      const scoreTrail = Array.isArray(data.history) && data.history.length > 1
+        ? data.history.filter(h => h.score != null).map(h => `${h.score}%`).join(' → ')
+        : '';
+      const trailSuffix = scoreTrail ? ` (${scoreTrail})` : ` (${data.score ?? '-'}%)`;
       showToast(
         data.passed
-          ? tr(`🎉 跨会话自动闭环达标（共 ${data.iterations || 1} 轮，最新得分 ${data.score ?? '-'}%）！`, `🎉 Closed loop passed in ${data.iterations || 1} iteration(s) (${data.score ?? '-'}%)!`)
-          : tr(`ℹ️ 闭环执行 ${data.iterations || 1} 轮结束（最新得分 ${data.score ?? '-'}%）`, `ℹ️ Closed loop finished ${data.iterations || 1} iteration(s) (${data.score ?? '-'}%)`),
+          ? tr(`🎉 跨会话自动闭环达标（共 ${data.iterations || 1} 轮${trailSuffix}）！`, `🎉 Closed loop passed in ${data.iterations || 1} iteration(s)${trailSuffix}!`)
+          : tr(`ℹ️ 闭环执行 ${data.iterations || 1} 轮结束${trailSuffix}`, `ℹ️ Closed loop finished ${data.iterations || 1} iteration(s)${trailSuffix}`),
         5200
       );
     } catch (err) {

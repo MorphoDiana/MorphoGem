@@ -23,6 +23,27 @@ export function initAgySessionsUI(hooks = {}) {
 
     <div class="agy-stage-tabs" id="agyStageTabs" role="tablist"></div>
 
+    <div id="agyGoalControlBar" class="agy-goal-bar">
+      <label class="agy-goal-toggle" title="启用后，主控会话将围绕设定阈值持续闭环推进直至磁盘工程达标">
+        <input type="checkbox" id="agyGoalModeToggle" checked>
+        <span id="agyGoalModeLabel">🎯 Goal 自动闭环</span>
+      </label>
+      <label class="agy-goal-rounds-wrap" title="Goal 模式单次触发最多推进轮次">
+        <select id="agyGoalMaxRoundsSelect" class="agy-goal-select" aria-label="Goal Max Rounds">
+          <option value="4">4 轮</option>
+          <option value="8" selected>8 轮</option>
+          <option value="12">12 轮</option>
+          <option value="20">20 轮</option>
+        </select>
+      </label>
+      <label class="agy-goal-toggle" title="每次派发建模、上色或打分均新建纯净独立会话，不受老会话上下文污染">
+        <input type="checkbox" id="agyFreshWorkersToggle" checked>
+        <span id="agyFreshWorkersLabel">🧹 建模/打分每次新会话</span>
+      </label>
+    </div>
+
+    <div id="agyGoalBanner" class="agy-goal-banner" hidden></div>
+
     <div id="agyWorkerBackBar" class="agy-worker-back-bar" hidden>
       <span id="agyWorkerBackLabel">正在查看派发子会话执行日志</span>
       <button type="button" id="agyBackToMasterBtn" class="ng-btn">← 返回主控会话</button>
@@ -62,6 +83,13 @@ export function initAgySessionsUI(hooks = {}) {
   host.append(drawer);
 
   const tabsEl = drawer.querySelector('#agyStageTabs');
+  const goalControlBar = drawer.querySelector('#agyGoalControlBar');
+  const goalModeToggle = drawer.querySelector('#agyGoalModeToggle');
+  const goalModeLabel = drawer.querySelector('#agyGoalModeLabel');
+  const goalMaxRoundsSelect = drawer.querySelector('#agyGoalMaxRoundsSelect');
+  const freshWorkersToggle = drawer.querySelector('#agyFreshWorkersToggle');
+  const freshWorkersLabel = drawer.querySelector('#agyFreshWorkersLabel');
+  const goalBanner = drawer.querySelector('#agyGoalBanner');
   const statusPill = drawer.querySelector('#agyDrawerStatusPill');
   const workerBackBar = drawer.querySelector('#agyWorkerBackBar');
   const workerBackLabel = drawer.querySelector('#agyWorkerBackLabel');
@@ -81,12 +109,16 @@ export function initAgySessionsUI(hooks = {}) {
   const followupSendBtn = drawer.querySelector('#agyFollowupSendBtn');
 
   let activeTab = 'master';
+  let inspectedDispatchId = null;
   let agyStatus = {installed: false, authenticated: false, agyPath: '', version: '', model: ''};
   const emptySess = id => ({stage: id, conversationId: '', status: 'idle', turnCount: 0, logs: []});
   let sessionsState = {
     masterRunning: false,
     workerRunning: false,
     running: false,
+    goalRunning: false,
+    goalRound: 0,
+    maxGoalRounds: 0,
     activeStage: null,
     activeDispatchId: null,
     master: emptySess('master'),
@@ -96,12 +128,40 @@ export function initAgySessionsUI(hooks = {}) {
   let eventSrc = null;
   let showPromptPreview = false;
 
+  function getGoalOptions() {
+    return {
+      goalMode: Boolean(goalModeToggle?.checked),
+      maxGoalRounds: Number(goalMaxRoundsSelect?.value) || 8,
+      freshWorkers: freshWorkersToggle ? Boolean(freshWorkersToggle.checked) : true,
+    };
+  }
+
   function stageLabel(def) {
     return getLocale() === 'en' ? def.en : def.zh;
   }
 
+  function inspectedDispatchObj() {
+    if (!inspectedDispatchId || activeTab === 'master') return null;
+    const found = (sessionsState.dispatches || []).find(d => d?.id === inspectedDispatchId);
+    return found && Array.isArray(found.logs) && found.logs.length ? found : null;
+  }
+
   function currentSessionObj() {
     if (activeTab === 'master') return sessionsState.master || emptySess('master');
+    const snap = inspectedDispatchObj();
+    if (snap) {
+      return {
+        stage: snap.stage,
+        conversationId: snap.conversationId || '',
+        status: snap.status || 'completed',
+        turnCount: 1,
+        usage: {total_tokens: 0},
+        lastPrompt: '',
+        logs: snap.logs,
+        _isDispatchSnapshot: true,
+        _dispatch: snap,
+      };
+    }
     return sessionsState.sessions?.[activeTab] || emptySess(activeTab);
   }
 
@@ -136,6 +196,7 @@ export function initAgySessionsUI(hooks = {}) {
     masterBtn.append(mLeft, mRight);
     masterBtn.onclick = () => {
       activeTab = 'master';
+      inspectedDispatchId = null;
       renderAll();
     };
     tabsEl.append(masterBtn);
@@ -170,6 +231,7 @@ export function initAgySessionsUI(hooks = {}) {
 
       btn.onclick = () => {
         activeTab = def.id;
+        inspectedDispatchId = null;
         renderAll();
       };
       tabsEl.append(btn);
@@ -208,7 +270,7 @@ export function initAgySessionsUI(hooks = {}) {
       b.className = 'agy-quick-chip';
       b.disabled = anyBusy;
       b.textContent = getLocale() === 'en' ? item.en : item.zh;
-      b.onclick = () => void hooks.runAgyMaster?.({intentStage: item.stage});
+      b.onclick = () => void hooks.runAgyMaster?.({intentStage: item.stage, ...getGoalOptions()});
       quickBar.append(b);
     }
   }
@@ -241,13 +303,48 @@ export function initAgySessionsUI(hooks = {}) {
     inspectBtn.type = 'button';
     inspectBtn.className = 'ng-btn';
     inspectBtn.style.cssText = 'padding:2px 7px;font-size:10.5px';
-    inspectBtn.textContent = tr('🔍 子会话日志', '🔍 Worker Log');
+    inspectBtn.textContent = tr('🔍 本轮日志', '🔍 Worker Log');
     inspectBtn.onclick = () => {
       activeTab = entry.stage;
+      inspectedDispatchId = entry.dispatchId || null;
       renderAll();
     };
     head.append(title, inspectBtn);
     card.append(head);
+
+    const badgesRow = document.createElement('div');
+    badgesRow.className = 'agy-dispatch-badges';
+    if (entry.goalRound) {
+      const rPill = document.createElement('span');
+      rPill.className = 'agy-pill-round';
+      rPill.textContent = `Goal R${entry.goalRound}`;
+      badgesRow.append(rPill);
+    }
+    if (entry.freshSession !== false) {
+      const fPill = document.createElement('span');
+      fPill.className = 'agy-pill-fresh';
+      fPill.textContent = tr('🆕 新会话', '🆕 Fresh');
+      badgesRow.append(fPill);
+    }
+    if (entry.durationMs != null) {
+      const dPill = document.createElement('span');
+      dPill.className = 'agy-pill-dur';
+      dPill.textContent = `${(Number(entry.durationMs) / 1000).toFixed(1)}s`;
+      badgesRow.append(dPill);
+    }
+    if (Array.isArray(entry.scoreResults) && entry.scoreResults.length) {
+      for (const sr of entry.scoreResults) {
+        const sPill = document.createElement('span');
+        sPill.className = `agy-pill-score ${sr.passed ? 'pass' : 'fail'}`;
+        const scVal = sr.score != null ? `${Number(sr.score).toFixed(1)}%` : '--';
+        const thrVal = sr.target_score != null ? `>=${sr.target_score}%` : '';
+        sPill.textContent = `🎯 ${scVal}${thrVal ? ` / ${thrVal}` : ''} ${sr.passed ? '✓' : '✗'}`;
+        badgesRow.append(sPill);
+      }
+    }
+    if (badgesRow.childElementCount > 0) {
+      card.append(badgesRow);
+    }
 
     if (entry.taskBrief) {
       const brief = document.createElement('div');
@@ -277,12 +374,38 @@ export function initAgySessionsUI(hooks = {}) {
     const activeDef = AGY_SESSION_STAGES.find(x => x.id === activeTab);
 
     drawer.querySelector('#agyDrawerTitle').textContent = tr('🧠 MorphoGem AI 主控台', '🧠 MorphoGem Master AI');
+    goalControlBar.hidden = !isMaster;
+    if (goalModeLabel) goalModeLabel.textContent = tr('🎯 Goal 自动闭环', '🎯 Goal Auto-Loop');
+    if (freshWorkersLabel) freshWorkersLabel.textContent = tr('🧹 建模/打分每次新会话', '🧹 Fresh Worker Per Dispatch');
+    if (goalMaxRoundsSelect) {
+      for (const opt of goalMaxRoundsSelect.options) {
+        opt.textContent = getLocale() === 'en' ? `${opt.value} rounds` : `${opt.value} 轮`;
+      }
+      goalModeToggle.disabled = anyRunning;
+      goalMaxRoundsSelect.disabled = anyRunning || !goalModeToggle.checked;
+      freshWorkersToggle.disabled = anyRunning;
+    }
+
+    const showGoalBanner = Boolean(sessionsState.goalRunning && (sessionsState.goalRound || 0) > 0);
+    goalBanner.hidden = !showGoalBanner;
+    if (showGoalBanner) {
+      goalBanner.textContent = tr(
+        `🎯 Goal 闭环模式推进中 · 第 ${sessionsState.goalRound} / ${sessionsState.maxGoalRounds || 8} 轮${freshWorkersToggle?.checked ? '（每轮建模/打分均启动纯净新会话）' : ''}…`,
+        `🎯 Goal Mode Active · Round ${sessionsState.goalRound}/${sessionsState.maxGoalRounds || 8}${freshWorkersToggle?.checked ? ' (Fresh isolated workers)' : ''}...`
+      );
+    }
+
     workerBackBar.hidden = isMaster;
     if (!isMaster && activeDef) {
-      workerBackLabel.textContent = tr(
-        `正在查看「${activeDef.zh}」独立子会话日志（由主控按需派发）`,
-        `Inspecting isolated [${activeDef.en}] worker dispatched by Master`
-      );
+      workerBackLabel.textContent = s._isDispatchSnapshot
+        ? tr(
+            `正在查看「${activeDef.zh}」历史派发快照 #${s._dispatch?.id || ''}（纯净新会话）`,
+            `Inspecting [${activeDef.en}] dispatch snapshot #${s._dispatch?.id || ''} (Fresh worker)`
+          )
+        : tr(
+            `正在查看「${activeDef.zh}」独立子会话日志（由主控按需派发）`,
+            `Inspecting isolated [${activeDef.en}] worker dispatched by Master`
+          );
       backToMasterBtn.textContent = tr('← 返回主控会话', '← Back to Master');
     }
 
@@ -415,6 +538,9 @@ export function initAgySessionsUI(hooks = {}) {
       masterRunning: Boolean(data.masterRunning),
       workerRunning: Boolean(data.workerRunning),
       running: Boolean(data.running),
+      goalRunning: Boolean(data.goalRunning),
+      goalRound: data.goalRound || 0,
+      maxGoalRounds: data.maxGoalRounds || 0,
       activeStage: data.activeStage || null,
       activeDispatchId: data.activeDispatchId || null,
       master: data.master || sessionsState.master,
@@ -438,6 +564,11 @@ export function initAgySessionsUI(hooks = {}) {
 
   function upsertInlineDispatch(dispatchRec) {
     if (!dispatchRec?.id) return;
+    const dList = sessionsState.dispatches || (sessionsState.dispatches = []);
+    const idx = dList.findIndex(d => d?.id === dispatchRec.id);
+    if (idx >= 0) Object.assign(dList[idx], dispatchRec);
+    else dList.push(dispatchRec);
+
     const mLogs = sessionsState.master?.logs || (sessionsState.master.logs = []);
     const existing = mLogs.find(e => e.kind === 'dispatch' && e.dispatchId === dispatchRec.id);
     const fields = {
@@ -447,6 +578,10 @@ export function initAgySessionsUI(hooks = {}) {
       subStage: dispatchRec.subStage || dispatchRec.stage,
       taskBrief: dispatchRec.taskBrief || '',
       status: dispatchRec.status,
+      freshSession: dispatchRec.freshSession !== false,
+      goalRound: dispatchRec.goalRound ?? null,
+      durationMs: dispatchRec.durationMs ?? null,
+      scoreResults: dispatchRec.scoreResults || null,
       conversationId: dispatchRec.conversationId || '',
       summary: dispatchRec.summary || '',
       error: dispatchRec.error || '',
@@ -536,10 +671,18 @@ export function initAgySessionsUI(hooks = {}) {
             }
             return;
           }
+          if (data.event === 'goal-round') {
+            sessionsState.goalRunning = data.goalStatus === 'running';
+            sessionsState.goalRound = data.round || 0;
+            sessionsState.maxGoalRounds = data.maxGoalRounds || 0;
+            renderAll();
+            return;
+          }
           if ((data.event === 'run-complete' || data.event === 'run-error') && data.stage && data.session) {
             if (data.stage === 'master') {
               sessionsState.master = data.session;
               sessionsState.masterRunning = false;
+              sessionsState.goalRunning = false;
               if (Array.isArray(data.dispatches)) sessionsState.dispatches = data.dispatches;
             } else {
               sessionsState.sessions[data.stage] = data.session;
@@ -576,15 +719,19 @@ export function initAgySessionsUI(hooks = {}) {
   };
   backToMasterBtn.onclick = () => {
     activeTab = 'master';
+    inspectedDispatchId = null;
     renderAll();
   };
+  goalModeToggle.onchange = () => renderActiveSession();
   statusPill.onclick = () => hooks.openSettings?.('agy');
   runBtn.onclick = () => {
-    if (activeTab === 'master') void hooks.runAgyMaster?.({});
+    inspectedDispatchId = null;
+    if (activeTab === 'master') void hooks.runAgyMaster?.({...getGoalOptions()});
     else void hooks.runAgyStage?.(activeTab, null, {});
   };
   stopBtn.onclick = () => void hooks.stopAgyRun?.();
   resetBtn.onclick = async () => {
+    inspectedDispatchId = null;
     try {
       const res = await fetch('/api/agy/reset-session', {
         method: 'POST',
@@ -613,8 +760,9 @@ export function initAgySessionsUI(hooks = {}) {
     const msg = followupInput.value.trim();
     if (!msg) return;
     followupInput.value = '';
+    inspectedDispatchId = null;
     if (activeTab === 'master') {
-      await hooks.runAgyMaster?.({userMessage: msg});
+      await hooks.runAgyMaster?.({userMessage: msg, ...getGoalOptions()});
     } else {
       await hooks.runAgyStage?.(activeTab, null, {userMessage: msg});
     }
@@ -627,7 +775,10 @@ export function initAgySessionsUI(hooks = {}) {
 
   return {
     openDrawer: (tabId = null) => {
-      if (ALL_TAB_IDS.includes(tabId)) activeTab = tabId;
+      if (ALL_TAB_IDS.includes(tabId)) {
+        activeTab = tabId;
+        inspectedDispatchId = null;
+      }
       drawer.hidden = false;
       renderAll();
     },
@@ -638,6 +789,7 @@ export function initAgySessionsUI(hooks = {}) {
     toggleDrawer: (tabId = null) => {
       if (ALL_TAB_IDS.includes(tabId)) {
         activeTab = tabId;
+        inspectedDispatchId = null;
         drawer.hidden = false;
       } else {
         drawer.hidden = !drawer.hidden;
@@ -647,9 +799,11 @@ export function initAgySessionsUI(hooks = {}) {
     setActiveStage: tabId => {
       if (ALL_TAB_IDS.includes(tabId)) {
         activeTab = tabId;
+        inspectedDispatchId = null;
         renderAll();
       }
     },
+    getGoalOptions,
     refreshSessions,
     refreshStatus,
     getSessionsState: () => sessionsState,

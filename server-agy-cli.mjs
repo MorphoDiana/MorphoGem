@@ -12,6 +12,7 @@ import {
   AGY_MASTER_SESSION_META,
   AGY_STAGE_IDS,
   AGY_SESSION_STAGES,
+  effectiveThresholdForStage,
   ensureNodeGraph,
   getNode,
   resolveUpstreamMeshNode,
@@ -19,6 +20,8 @@ import {
   selectAgyStageExecution,
 } from './public/node-graph.mjs';
 import {
+  GOAL_COMPLETE_MARKER,
+  GOAL_WAITING_USER_MARKER,
   computeLockedNodesForStage,
   buildStageSessionPrompt,
   buildGraphStatusSummary,
@@ -322,8 +325,54 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   let masterSession = defaultEmptyStageSession('master');
   let sessions = createEmptySessionsMap();
   let dispatches = [];
-  let masterRun = null; // { child, aborted }
+  let masterRun = null; // { child, aborted, goalMode, goalRound, maxGoalRounds, freshWorkers }
   let workerRun = null; // { stage, dispatchId, child, aborted, loopMode }
+
+  async function discoverExistingWorkFiles(projectDir, graph, targetNodeIds = []) {
+    const out = {};
+    if (!projectDir || !graph) return out;
+    const workDir = path.join(projectDir, 'work');
+    const idSet = Array.isArray(targetNodeIds) && targetNodeIds.length ? new Set(targetNodeIds) : null;
+    const modelNodes = (graph.nodes || []).filter(
+      n => n.type === 'blender_model' && (!idSet || idSet.has(n.id))
+    );
+    for (const mn of modelNodes) {
+      const scriptPath = path.join(workDir, `${mn.id}_clay_build.py`);
+      const blendPath = path.join(workDir, `${mn.id}.blend`);
+      const entry = {
+        buildScriptPath: fsSync.existsSync(scriptPath) ? scriptPath.replace(/\\/g, '/') : '',
+        blendPath: fsSync.existsSync(blendPath) ? blendPath.replace(/\\/g, '/') : '',
+        latestBoardPath: '',
+      };
+      const sc = resolveDownstreamScorerNode(graph, mn.id);
+      if (sc) {
+        const scDir = path.join(workDir, `score_${sc.id}`);
+        if (fsSync.existsSync(scDir)) {
+          try {
+            const entries = await fs.readdir(scDir);
+            const pngs = entries.filter(f => /\.png$/i.test(f));
+            const boards = pngs.filter(f => /board/i.test(f));
+            const pool = boards.length ? boards : pngs;
+            let bestFile = '';
+            let bestMtime = -1;
+            for (const fname of pool) {
+              const full = path.join(scDir, fname);
+              const st = await fs.stat(full).catch(() => null);
+              if (st?.isFile() && st.mtimeMs >= bestMtime) {
+                bestMtime = st.mtimeMs;
+                bestFile = full;
+              }
+            }
+            if (bestFile) entry.latestBoardPath = bestFile.replace(/\\/g, '/');
+          } catch {
+            // ignore missing score folder
+          }
+        }
+      }
+      out[mn.id] = entry;
+    }
+    return out;
+  }
 
   function broadcastEvent(eventName, payload = {}) {
     if (!sseClients.size) return;
@@ -438,6 +487,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       taskBrief: dispatchRec.taskBrief || '',
       targetNodeIds: dispatchRec.targetNodeIds || [],
       status: dispatchRec.status,
+      freshSession: dispatchRec.freshSession !== false,
+      goalRound: dispatchRec.goalRound ?? null,
+      durationMs: dispatchRec.durationMs ?? null,
       conversationId: dispatchRec.conversationId || '',
       summary: dispatchRec.summary || '',
       scoreResults: dispatchRec.scoreResults || null,
@@ -462,6 +514,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       masterRunning: Boolean(masterRun),
       workerRunning: Boolean(workerRun),
       loopRunning: Boolean(workerRun?.loopMode),
+      goalRunning: Boolean(masterRun?.goalMode),
+      goalRound: masterRun?.goalRound || 0,
+      maxGoalRounds: masterRun?.maxGoalRounds || 0,
+      freshWorkers: masterRun ? Boolean(masterRun.freshWorkers) : true,
       masterMeta: AGY_MASTER_SESSION_META,
       stages: AGY_SESSION_STAGES,
       master: masterSession,
@@ -491,6 +547,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     autoApprove = true,
     timeoutSec = 0,
     dispatchId = null,
+    extraEnv = null,
   }) {
     const agyBin = await findAgyCliExecutable();
     if (!agyBin) {
@@ -518,6 +575,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const originUrl = typeof getServerOrigin === 'function' ? String(getServerOrigin() || '').trim() : '';
     const childEnv = {...process.env};
     if (originUrl) childEnv.MORPHOGEM_ORIGIN = originUrl;
+    if (extraEnv && typeof extraEnv === 'object') {
+      for (const [k, v] of Object.entries(extraEnv)) {
+        if (v !== undefined && v !== null) childEnv[k] = String(v);
+      }
+    }
 
     const spec = buildSpawnSpec(agyBin, cliArgs, {
       cwd: projectDir,
@@ -682,6 +744,108 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     };
   }
 
+  function buildGoalRoundFeedback(round, maxRounds, summary, roundDispatches = [], guardReason = '', locale = 'zh-CN') {
+    const isEn = locale === 'en';
+    const lines = [];
+    if (guardReason) {
+      lines.push(guardReason);
+    }
+    if (roundDispatches.length > 0) {
+      const dispSummary = roundDispatches.map(d => {
+        const scPart = Array.isArray(d.scoreResults) && d.scoreResults.length
+          ? ` [${d.scoreResults.map(r => `${r.scorerNodeId}:${r.score}%/${r.target_score}% ${r.passed ? 'PASS' : 'FAIL'}`).join(', ')}]`
+          : '';
+        return `${d.stage}(${d.status}${scPart})`;
+      }).join(' -> ');
+      lines.push(isEn
+        ? `- Round ${round} Dispatches Executed: ${dispSummary}`
+        : `- 第 ${round} 轮已派发执行: ${dispSummary}`);
+    } else {
+      lines.push(isEn
+        ? `- Round ${round} dispatched 0 workers.`
+        : `- 第 ${round} 轮尚未派发任何子会话。`);
+    }
+    if (summary?.unpassedScorers?.length) {
+      lines.push(isEn ? '- Unpassed Scorer Thresholds on Disk (.mgem):' : '- 磁盘 `.mgem` 尚未达标的打分节点:');
+      for (const sc of summary.unpassedScorers) {
+        const actions = (sc.repairActions || []).slice(0, 3).join(' | ');
+        lines.push(
+          `  * ${sc.id} (${sc.activeStage}, model=${sc.upstreamModelId || '?'}): score=${sc.currentScore ?? 'unscored'}% < threshold=${sc.effectiveThreshold}%` +
+          (sc.scoreGap != null ? ` (gap -${sc.scoreGap}%)` : '') +
+          (actions ? ` | repair: ${actions}` : '')
+        );
+      }
+    }
+    lines.push(isEn
+      ? `Proceed to Round ${round + 1}/${maxRounds}: dispatch fresh clean specialist worker(s) to close any remaining gaps, then run a fresh scoring worker. Emit ${GOAL_COMPLETE_MARKER} only after all targets pass on disk.`
+      : `请继续第 ${round + 1}/${maxRounds} 轮：派发纯净新子会话修补上述缺口并重跑全新打分复测；全部目标真实达标后再输出 ${GOAL_COMPLETE_MARKER}。`);
+    return lines.join('\n');
+  }
+
+  function evaluateGoalGroundTruth(graphSummary, runDispatches = [], {intentStage = null, targetNodeIds = [], userMessage = ''} = {}) {
+    if (!graphSummary || !graphSummary.counts?.scorersTotal) {
+      return {okToComplete: true, reason: ''};
+    }
+    const msgText = String(userMessage || '');
+    const msgMentionsQuality = /(白模|上色|材质|建模|打分|评分|阈值|达标|闭环|迭代|clay|color|uv|pbr|score|threshold|pass|goal|loop)/i.test(msgText);
+    const dispatchedModeling = runDispatches.some(d => d.stage === 'clay' || d.stage === 'uv_coloring');
+    const shouldVerifyScorers = Boolean(
+      intentStage === 'clay' ||
+      intentStage === 'uv_coloring' ||
+      dispatchedModeling ||
+      (msgMentionsQuality && intentStage !== 'split' && intentStage !== 'views' && intentStage !== 'scoring') ||
+      (!intentStage && ['clay', 'uv_coloring', 'scoring'].includes(graphSummary.nextStage))
+    );
+    if (!shouldVerifyScorers) {
+      return {okToComplete: true, reason: ''};
+    }
+
+    const allScorers = (graphSummary.nodes || []).filter(n => n.type === 'model_scorer');
+    if (!allScorers.length) return {okToComplete: true, reason: ''};
+
+    const touchedIds = new Set(Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : []);
+    for (const d of runDispatches) {
+      for (const id of d.targetNodeIds || []) touchedIds.add(id);
+    }
+
+    let relevantScorers = touchedIds.size > 0
+      ? allScorers.filter(sc => touchedIds.has(sc.id) || (sc.upstreamModelId && touchedIds.has(sc.upstreamModelId)))
+      : [];
+    if (!relevantScorers.length) {
+      relevantScorers = allScorers.filter(sc => {
+        if (!sc.upstreamModelId) return false;
+        const mn = (graphSummary.nodes || []).find(n => n.id === sc.upstreamModelId);
+        return Boolean((mn && mn.candidateCount > 0) || sc.currentScore != null || dispatchedModeling);
+      });
+    }
+    if (!relevantScorers.length) return {okToComplete: true, reason: ''};
+
+    let lastModelIdx = -1;
+    let lastScoreIdx = -1;
+    runDispatches.forEach((d, idx) => {
+      if ((d.stage === 'clay' || d.stage === 'uv_coloring') && d.status === 'completed') lastModelIdx = idx;
+      if (d.stage === 'scoring' && d.status === 'completed') lastScoreIdx = idx;
+    });
+    if (lastModelIdx >= 0 && lastModelIdx > lastScoreIdx) {
+      return {
+        okToComplete: false,
+        reason: 'A modeling/coloring worker ran without a subsequent fresh scoring verification. Dispatch a fresh `scoring` worker first.',
+      };
+    }
+
+    const unpassed = relevantScorers.filter(sc => !sc.passed);
+    if (unpassed.length > 0) {
+      const details = unpassed
+        .map(sc => `${sc.id}[${sc.activeStage}]=${sc.currentScore ?? 'unscored'}% < >=${sc.effectiveThreshold}%`)
+        .join('; ');
+      return {
+        okToComplete: false,
+        reason: `Scorer threshold not yet met on disk (${details}).`,
+      };
+    }
+    return {okToComplete: true, reason: ''};
+  }
+
   async function runMasterSession({
     intentStage = null,
     targetNodeIds = null,
@@ -690,6 +854,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     locale = 'zh-CN',
     model = '',
     effort = '',
+    goalMode = false,
+    maxGoalRounds = 8,
+    freshWorkers = true,
   } = {}) {
     await ensureProjectSessionsLoaded();
     if (masterRun) {
@@ -716,6 +883,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const validIntent = AGY_STAGE_IDS.includes(intentStage) ? intentStage : null;
     const validTargets = Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : [];
     const trimmedMsg = String(userMessage || '').trim();
+    const isGoal = Boolean(goalMode);
+    const clampedMaxRounds = isGoal ? Math.max(1, Math.min(20, Math.round(Number(maxGoalRounds) || 8))) : 1;
+    const isFreshWorkers = freshWorkers !== false;
 
     if (forceNewSession) {
       masterSession = defaultEmptyStageSession('master');
@@ -739,56 +909,188 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           : (locale === 'en' ? 'Analyze canvas & advance pipeline automatically' : '智能分析当前画布进度并推进下一步')),
     });
 
-    masterRun = {child: null, aborted: false};
+    masterRun = {
+      child: null,
+      aborted: false,
+      goalMode: isGoal,
+      goalRound: 0,
+      maxGoalRounds: clampedMaxRounds,
+      freshWorkers: isFreshWorkers,
+    };
     broadcastEvent('session-state', {stage: 'master', session: masterSession});
 
+    const projectDir = loadedProjectDir || path.dirname(active.path);
+    const runStartDispatchIdx = dispatches.length;
+    let goalRoundsRan = 0;
+    let goalStatus = isGoal ? 'running' : 'single_turn';
+    let previousRoundFeedback = '';
+
     try {
-      const inputsDir = path.join(loadedProjectDir || path.dirname(active.path), 'work', 'graph_inputs');
-      await exportInputsForProject(active.path, inputsDir);
-
-      const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
-      const prompt = buildMasterSessionPrompt({
-        appRoot,
-        project: latestProj,
-        projectPath: active.path,
-        projectDir: loadedProjectDir || path.dirname(active.path),
-        serverOrigin: typeof getServerOrigin === 'function' ? getServerOrigin() : '',
-        intentStage: validIntent,
-        targetNodeIds: validTargets,
-        userMessage: trimmedMsg,
-        sessionsSnapshot: sessions,
-        locale,
-      });
-      masterSession.lastPrompt = trimText(prompt);
-
       const sysCfg = await readSystemSettings();
       const effModel = model || sysCfg.agyModel || '';
       const effEffort = effort || sysCfg.agyEffort || '';
       const autoApprove = sysCfg.agyAutoApprove !== false;
       const timeoutSec = Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0;
 
-      await runSingleAgyTurn({
-        stageId: 'master',
-        projectDir: loadedProjectDir || path.dirname(active.path),
-        prompt,
-        convId: masterSession.conversationId,
-        locale,
-        model: effModel,
-        effort: effEffort,
-        autoApprove,
-        timeoutSec,
-      });
+      for (let round = 1; round <= clampedMaxRounds; round++) {
+        if (masterRun.aborted) {
+          goalStatus = 'aborted';
+          break;
+        }
+        masterRun.goalRound = round;
+        goalRoundsRan = round;
 
-      masterSession.turnCount += 1;
+        if (isGoal) {
+          appendSessionLog('master', {
+            kind: 'system',
+            text: locale === 'en'
+              ? `🎯 Goal Mode · Round ${round}/${clampedMaxRounds}${isFreshWorkers ? ' (Fresh clean workers enabled)' : ''}`
+              : `🎯 Goal 闭环模式 · 第 ${round}/${clampedMaxRounds} 轮${isFreshWorkers ? '（建模/打分均开启纯净新会话）' : ''}`,
+          });
+          broadcastEvent('goal-round', {
+            round,
+            maxGoalRounds: clampedMaxRounds,
+            goalStatus: 'running',
+            freshWorkers: isFreshWorkers,
+          });
+        }
+
+        const inputsDir = path.join(projectDir, 'work', 'graph_inputs');
+        await exportInputsForProject(active.path, inputsDir);
+
+        const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
+        const prompt = buildMasterSessionPrompt({
+          appRoot,
+          project: latestProj,
+          projectPath: active.path,
+          projectDir,
+          serverOrigin: typeof getServerOrigin === 'function' ? getServerOrigin() : '',
+          intentStage: validIntent,
+          targetNodeIds: validTargets,
+          userMessage: trimmedMsg,
+          sessionsSnapshot: sessions,
+          locale,
+          goalMode: isGoal,
+          goalRound: round,
+          maxGoalRounds: clampedMaxRounds,
+          freshWorkers: isFreshWorkers,
+          previousRoundFeedback,
+        });
+        masterSession.lastPrompt = trimText(prompt);
+
+        const dispatchesBeforeRound = dispatches.length;
+        await runSingleAgyTurn({
+          stageId: 'master',
+          projectDir,
+          prompt,
+          convId: masterSession.conversationId,
+          locale,
+          model: effModel,
+          effort: effEffort,
+          autoApprove,
+          timeoutSec,
+          extraEnv: {MORPHOGEM_FRESH_WORKERS: isFreshWorkers ? '1' : '0'},
+        });
+
+        masterSession.turnCount += 1;
+        await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
+
+        if (!isGoal) {
+          goalStatus = 'single_turn';
+          break;
+        }
+
+        const roundSummary = await readGraphSummaryForPath(active.path);
+        const respText = String(masterSession.lastResponse || '');
+        const roundDispatches = dispatches.slice(dispatchesBeforeRound);
+        const allRunDispatches = dispatches.slice(runStartDispatchIdx);
+
+        if (respText.includes(GOAL_WAITING_USER_MARKER)) {
+          goalStatus = 'waiting_user';
+          appendSessionLog('master', {
+            kind: 'system',
+            text: locale === 'en'
+              ? '⏸ Goal Mode paused: waiting for user input or canvas part confirmation.'
+              : '⏸ Goal 模式已暂停：等待用户输入或画布确认定稿。',
+          });
+          break;
+        }
+
+        if (respText.includes(GOAL_COMPLETE_MARKER)) {
+          const check = evaluateGoalGroundTruth(roundSummary, allRunDispatches, {
+            intentStage: validIntent,
+            targetNodeIds: validTargets,
+            userMessage: trimmedMsg,
+          });
+          if (check.okToComplete) {
+            goalStatus = 'completed';
+            appendSessionLog('master', {
+              kind: 'system',
+              text: locale === 'en'
+                ? `✅ Goal Mode completed in ${round} round(s) (verified against .mgem ground truth).`
+                : `✅ Goal 模式已在第 ${round} 轮达标完成（已通过 .mgem 磁盘真值核验）。`,
+            });
+            break;
+          }
+          const warnText = locale === 'en'
+            ? `⚠️ Ground-Truth Guard rejected premature completion on Round ${round}: ${check.reason}`
+            : `⚠️ 磁盘真值核验未通过（第 ${round} 轮不可提前结束）：${check.reason}`;
+          appendSessionLog('master', {kind: 'system', text: warnText});
+          if (round < clampedMaxRounds) {
+            previousRoundFeedback = buildGoalRoundFeedback(round, clampedMaxRounds, roundSummary, roundDispatches, check.reason, locale);
+            continue;
+          }
+          goalStatus = 'max_rounds';
+          break;
+        }
+
+        if (
+          roundDispatches.length === 0 &&
+          (roundSummary?.awaitConfirm || (roundSummary?.counts?.sourceReady === 0 && roundSummary?.counts?.modelsWithMesh === 0))
+        ) {
+          goalStatus = 'waiting_user';
+          appendSessionLog('master', {
+            kind: 'system',
+            text: locale === 'en'
+              ? '⏸ Goal Mode paused: canvas requires source image or split confirmation first.'
+              : '⏸ Goal 模式已暂停：画布需先上传原画或确认拆件定稿后再继续。',
+          });
+          break;
+        }
+
+        if (round < clampedMaxRounds) {
+          previousRoundFeedback = buildGoalRoundFeedback(round, clampedMaxRounds, roundSummary, roundDispatches, '', locale);
+        } else {
+          goalStatus = 'max_rounds';
+          appendSessionLog('master', {
+            kind: 'system',
+            text: locale === 'en'
+              ? `⏹ Goal Mode reached max rounds (${clampedMaxRounds}).`
+              : `⏹ Goal 模式已达到最大轮次上限（${clampedMaxRounds} 轮）。`,
+          });
+        }
+      }
+
       masterSession.status = 'completed';
-      await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
       const graphSummary = await readGraphSummaryForPath(active.path);
+      if (isGoal) {
+        masterRun.goalMode = false;
+        broadcastEvent('goal-round', {
+          round: goalRoundsRan,
+          maxGoalRounds: clampedMaxRounds,
+          goalStatus,
+          freshWorkers: isFreshWorkers,
+        });
+      }
       await persistSessions();
       broadcastEvent('run-complete', {
         stage: 'master',
         session: masterSession,
         dispatches,
         graphSummary,
+        goalMode: isGoal,
+        goalRoundsRan,
+        goalStatus,
       });
       return {
         ok: true,
@@ -796,12 +1098,24 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         session: masterSession,
         dispatches,
         graphSummary,
+        goalMode: isGoal,
+        goalRoundsRan,
+        goalStatus,
       };
     } catch (err) {
       const isAbort = err?.code === 'AGY_ABORTED';
       masterSession.status = isAbort ? 'aborted' : 'error';
       masterSession.lastError = String(err?.message || err);
       appendSessionLog('master', {kind: 'error', text: masterSession.lastError});
+      if (isGoal) {
+        masterRun.goalMode = false;
+        broadcastEvent('goal-round', {
+          round: goalRoundsRan,
+          maxGoalRounds: clampedMaxRounds,
+          goalStatus: isAbort ? 'aborted' : 'error',
+          freshWorkers: isFreshWorkers,
+        });
+      }
       if (!workerRun && sessionMgr?.getState?.()?.request?.status === 'running') {
         await sessionMgr?.finishInternalStageRun?.({ok: false, error: masterSession.lastError}).catch(() => {});
       }
@@ -823,6 +1137,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     targetNodeIds = null,
     userMessage = '',
     forceNewSession = false,
+    reuseSession = false,
+    freshSession = null,
     locale = 'zh-CN',
     model = '',
     effort = '',
@@ -861,10 +1177,26 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const lockInfo = computeLockedNodesForStage(g, activeStage, chosenTargetIds.length ? chosenTargetIds : targetNodeIds);
     const projectDir = active.directory || path.dirname(active.path);
 
-    if (forceNewSession) {
-      sessions[activeStage] = defaultEmptyStageSession(activeStage);
+    const effectiveForceNew = reuseSession === true
+      ? false
+      : Boolean(
+          forceNewSession === true ||
+          freshSession === true ||
+          withinLoop === true ||
+          (dispatchedBy === 'master' && freshSession !== false)
+        );
+
+    if (effectiveForceNew) {
+      const prevTurnCount = (dispatchedBy === 'master' || withinLoop)
+        ? (sessions[activeStage]?.turnCount || 0)
+        : 0;
+      sessions[activeStage] = {
+        ...defaultEmptyStageSession(activeStage),
+        turnCount: prevTurnCount,
+      };
     }
     const sess = sessions[activeStage];
+    const startedMs = Date.now();
     const dispatchId = `dsp_${crypto.randomUUID().slice(0, 8)}`;
     const dispatchRec = {
       id: dispatchId,
@@ -873,13 +1205,17 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       taskBrief: String(userMessage || '').trim(),
       targetNodeIds: lockInfo.targetNodeIds,
       dispatchedBy: String(dispatchedBy || 'direct'),
+      freshSession: effectiveForceNew,
+      goalRound: masterRun?.goalMode ? masterRun.goalRound : null,
       status: 'running',
       startedAt: new Date().toISOString(),
       finishedAt: null,
+      durationMs: null,
       conversationId: sess.conversationId || '',
       summary: '',
       scoreResults: null,
       error: '',
+      logs: [],
     };
     dispatches.push(dispatchRec);
     if (dispatches.length > MAX_DISPATCH_HISTORY) {
@@ -894,8 +1230,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     appendSessionLog(activeStage, {
       kind: 'system',
       text: locale === 'en'
-        ? `Dispatched [${activeStage}] worker (${lockInfo.targetNodeIds.length} target node(s))...`
-        : `已派发「${AGY_SESSION_STAGES.find(s => s.id === activeStage)?.zh || activeStage}」子会话（目标 ${lockInfo.targetNodeIds.length} 个节点）…`,
+        ? `Dispatched [${activeStage}]${effectiveForceNew ? ' [FRESH SESSION]' : ''} worker (${lockInfo.targetNodeIds.length} target node(s))...`
+        : `已派发「${AGY_SESSION_STAGES.find(s => s.id === activeStage)?.zh || activeStage}」${effectiveForceNew ? '【纯净新会话】' : ''}子会话（目标 ${lockInfo.targetNodeIds.length} 个节点）…`,
     });
 
     if (!withinLoop) {
@@ -947,6 +1283,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         }
 
         const isFollowupWithExistingScores = Boolean(
+          dispatchedBy === 'direct' &&
+          !effectiveForceNew &&
           String(userMessage || '').trim() &&
           scorerNodes.length > 0 &&
           scorerNodes.every(sc => sc.data?.currentScore != null)
@@ -979,7 +1317,31 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           }
 
           scoreResults = [];
+          const noBlenderMock = process.env.MORPHOGEM_NO_BLENDER === '1';
           for (const sc of readyScorers) {
+            if (noBlenderMock) {
+              const up = resolveUpstreamMeshNode(g, sc.id);
+              const activeStageName = sc.data?.evaluatedStage || up?.params?.stage || 'clay';
+              const effTarget = sc.data?.targetUsed ?? effectiveThresholdForStage(sc, activeStageName);
+              const curScore = sc.data?.currentScore ?? null;
+              scoreResults.push({
+                scorerNodeId: sc.id,
+                stage: activeStageName,
+                score: curScore,
+                target_score: effTarget,
+                passed: Boolean(sc.data?.passed),
+                metrics: sc.data?.metrics || null,
+                defects: sc.data?.defects || [],
+                surface_defects: sc.data?.surfaceDefects || [],
+                board_path: '',
+                rendered_views: {},
+              });
+              appendSessionLog(activeStage, {
+                kind: 'system',
+                text: `Mock No-Blender Scorer [${sc.id} · ${activeStageName}]: ${curScore ?? '--'}% (target >= ${effTarget}%)`,
+              });
+              continue;
+            }
             sessionMgr?.updateInternalProgress?.(
               locale === 'en'
                 ? `Rendering & scoring ${sc.id} locally in Blender...`
@@ -1014,19 +1376,23 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             .join('\n');
           dispatchRec.status = 'completed';
           dispatchRec.finishedAt = new Date().toISOString();
+          dispatchRec.durationMs = Math.max(0, Date.now() - startedMs);
           dispatchRec.summary = sess.lastResponse;
           dispatchRec.scoreResults = scoreResults;
+          dispatchRec.logs = Array.isArray(sess.logs) ? sess.logs.slice(-60).map(l => ({...l})) : [];
           syncMasterDispatchCard(dispatchRec);
           await persistSessions();
           await sessionMgr?.finishInternalStageRun?.({ok: true});
           const graphSummary = await readGraphSummaryForPath(active.path);
           broadcastEvent('dispatch-complete', {stage: activeStage, dispatchId, dispatch: dispatchRec});
           broadcastEvent('run-complete', {stage: activeStage, dispatchId, session: sess, scoreResults, graphSummary});
-          return {ok: true, dispatchId, stage: activeStage, session: sess, summary: sess.lastResponse, scoreResults, graphSummary};
+          return {ok: true, dispatchId, stage: activeStage, freshSession: effectiveForceNew, durationMs: dispatchRec.durationMs, session: sess, summary: sess.lastResponse, scoreResults, graphSummary};
         }
       }
 
       const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
+      const latestG = ensureNodeGraph(latestProj);
+      const existingWorkFiles = await discoverExistingWorkFiles(projectDir, latestG, lockInfo.targetNodeIds);
       const prompt = buildStageSessionPrompt({
         stage: activeStage,
         subStage: selection.subStage,
@@ -1038,6 +1404,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         locale,
         userMessage,
         scoreResults,
+        existingWorkFiles,
+        freshSession: effectiveForceNew,
       });
       sess.lastPrompt = trimText(prompt);
 
@@ -1066,9 +1434,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
       dispatchRec.status = 'completed';
       dispatchRec.finishedAt = new Date().toISOString();
+      dispatchRec.durationMs = Math.max(0, Date.now() - startedMs);
       dispatchRec.conversationId = sess.conversationId || '';
       dispatchRec.summary = trimText(sess.lastResponse || '', 2400);
       dispatchRec.scoreResults = scoreResults;
+      dispatchRec.logs = Array.isArray(sess.logs) ? sess.logs.slice(-60).map(l => ({...l})) : [];
       syncMasterDispatchCard(dispatchRec);
 
       await persistSessions();
@@ -1080,6 +1450,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         ok: true,
         dispatchId,
         stage: activeStage,
+        freshSession: effectiveForceNew,
+        durationMs: dispatchRec.durationMs,
         session: sess,
         summary: sess.lastResponse || '',
         scoreResults,
@@ -1093,8 +1465,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
       dispatchRec.status = isAbort ? 'aborted' : 'error';
       dispatchRec.finishedAt = new Date().toISOString();
+      dispatchRec.durationMs = Math.max(0, Date.now() - startedMs);
       dispatchRec.conversationId = sess.conversationId || '';
       dispatchRec.error = sess.lastError;
+      dispatchRec.logs = Array.isArray(sess.logs) ? sess.logs.slice(-60).map(l => ({...l})) : [];
       syncMasterDispatchCard(dispatchRec);
 
       await persistSessions().catch(() => {});
@@ -1147,6 +1521,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     let lastScore = null;
     let lastStage = modelNode0.params?.stage || 'clay';
     let ran = 0;
+    const history = [];
 
     try {
       for (let iter = 1; iter <= maxIter; iter++) {
@@ -1160,30 +1535,73 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         if (curStage === 'clay_assembly') {
           ran++;
           broadcastEvent('loop-step', {iteration: iter, maxIterations: maxIter, step: 'clay_assembly', stage: 'clay'});
-          await runStageSession({stage: 'clay', targetNodeIds: [curModel.id], userMessage, locale, dispatchedBy}, {withinLoop: true});
+          const asmOut = await runStageSession(
+            {stage: 'clay', targetNodeIds: [curModel.id], userMessage, forceNewSession: true, freshSession: true, locale, dispatchedBy},
+            {withinLoop: true}
+          );
+          history.push({
+            iteration: iter,
+            workStage: 'clay',
+            workDispatchId: asmOut?.dispatchId || null,
+            workConvId: asmOut?.session?.conversationId || null,
+            scoreDispatchId: null,
+            scoreConvId: null,
+            score: null,
+            targetScore: null,
+            passed: null,
+          });
           break;
         }
 
         const workStage = (curStage === 'coloring' || curStage === 'material') ? 'uv_coloring' : 'clay';
         ran++;
         broadcastEvent('loop-step', {iteration: iter, maxIterations: maxIter, step: 'model', stage: workStage});
-        await runStageSession({stage: workStage, targetNodeIds: [curModel.id], userMessage, locale, dispatchedBy}, {withinLoop: true});
+        const workOut = await runStageSession(
+          {stage: workStage, targetNodeIds: [curModel.id], userMessage, forceNewSession: true, freshSession: true, locale, dispatchedBy},
+          {withinLoop: true}
+        );
         if (workerRun.aborted) break;
 
         if (scorerNode0) {
           broadcastEvent('loop-step', {iteration: iter, maxIterations: maxIter, step: 'scoring', stage: 'scoring'});
-          const scoreOut = await runStageSession({stage: 'scoring', targetNodeIds: [scorerNode0.id], locale, dispatchedBy}, {withinLoop: true});
+          const scoreOut = await runStageSession(
+            {stage: 'scoring', targetNodeIds: [scorerNode0.id], forceNewSession: true, freshSession: true, locale, dispatchedBy},
+            {withinLoop: true}
+          );
           const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
           const latestSc = getNode(ensureNodeGraph(latestProj), scorerNode0.id);
           lastPassed = Boolean(latestSc?.data?.passed);
           lastScore = latestSc?.data?.currentScore ?? scoreOut?.scoreResults?.[0]?.score ?? null;
+          const targetScore = latestSc?.data?.targetUsed ?? effectiveThresholdForStage(latestSc || scorerNode0, curStage);
+          history.push({
+            iteration: iter,
+            workStage,
+            workDispatchId: workOut?.dispatchId || null,
+            workConvId: workOut?.session?.conversationId || null,
+            scoreDispatchId: scoreOut?.dispatchId || null,
+            scoreConvId: scoreOut?.session?.conversationId || null,
+            score: lastScore,
+            targetScore,
+            passed: lastPassed,
+          });
           if (lastPassed) break;
         } else {
+          history.push({
+            iteration: iter,
+            workStage,
+            workDispatchId: workOut?.dispatchId || null,
+            workConvId: workOut?.session?.conversationId || null,
+            scoreDispatchId: null,
+            scoreConvId: null,
+            score: null,
+            targetScore: null,
+            passed: null,
+          });
           break;
         }
       }
       const graphSummary = await readGraphSummaryForPath(active.path);
-      return {ok: true, iterations: ran, passed: lastPassed, stage: lastStage, score: lastScore, graphSummary};
+      return {ok: true, iterations: ran, passed: lastPassed, stage: lastStage, score: lastScore, history, graphSummary};
     } finally {
       workerRun = null;
     }
@@ -1319,6 +1737,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             locale: String(req.headers['x-locale'] || 'zh-CN'),
             model: String(req.headers['x-agy-model'] || '').trim(),
             effort: String(req.headers['x-agy-effort'] || '').trim(),
+            goalMode: String(req.headers['x-goal-mode'] || '') === '1',
+            maxGoalRounds: Number(req.headers['x-goal-max-rounds'] || 8) || 8,
+            freshWorkers: String(req.headers['x-fresh-workers'] || '1') !== '0',
           };
         } else {
           const raw = await readBodyBuffer(req, 2 * 1024 * 1024);
@@ -1332,8 +1753,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       if (pathname === '/api/agy/dispatch' && req.method === 'POST') {
         const raw = await readBodyBuffer(req, 2 * 1024 * 1024);
         const body = JSON.parse(raw.toString('utf8') || '{}');
+        const reuseSession = body.reuseSession === true;
+        const forceNewSession = reuseSession
+          ? false
+          : (typeof body.forceNewSession === 'boolean' ? body.forceNewSession : true);
         const out = await runStageSession({
           ...body,
+          reuseSession,
+          forceNewSession,
           dispatchedBy: body.dispatchedBy || 'master',
         });
         sendJson(200, out);

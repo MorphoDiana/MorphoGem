@@ -23,6 +23,9 @@ import {
 } from './node-graph.mjs';
 import {normalizeLocale} from './i18n.mjs';
 
+export const GOAL_COMPLETE_MARKER = '<!-- MORPHOGEM_GOAL_COMPLETE -->';
+export const GOAL_WAITING_USER_MARKER = '<!-- MORPHOGEM_WAITING_USER -->';
+
 const GENERIC_PART_NAMES = new Set([
   '新部件',
   '自定义部件',
@@ -1054,6 +1057,8 @@ export function buildStageSessionPrompt({
   locale = 'zh-CN',
   userMessage = '',
   scoreResults = null,
+  existingWorkFiles = {},
+  freshSession = false,
 } = {}) {
   const isEn = normalizeLocale(locale) === 'en';
   const g = ensureNodeGraph(project);
@@ -1071,12 +1076,20 @@ export function buildStageSessionPrompt({
   const alignScript = `${normRoot}/scripts/align_views.py`;
 
   const lines = [];
+  const pushFreshBanner = () => {
+    if (!freshSession) return;
+    lines.push(isEn
+      ? '> **[CLEAN FRESH WORKER SESSION]**: This conversation starts completely clean with ZERO prior turn history so your modeling fixes or scoring judgments are never biased by stale context. Rely strictly on live `.mgem` state, disk artifacts, and the defect list below.'
+      : '> **【纯净新会话隔离】**：当前子会话为全新开启的独立上下文（无任何历史对话残留），确保你的建模修补或打分审阅不受旧轮次干扰，请完全以当前磁盘工程、现有脚本/白模与下方缺陷清单为准。');
+    lines.push('');
+  };
 
   if (activeStage === 'split') {
     const splitTargets = targets.filter(n => n.type === 'auto_split');
     const designTargets = targets.filter(n => n.type === 'part_design');
     if (isEn) {
       lines.push('# MorphoGem In-App Session 1/5: Part Split & Design Refinement (`split`)');
+      pushFreshBanner();
       lines.push('Execute ONLY **Part Split / BOM Planning / Single-Part Master Design** inside this isolated session. Report progress and results in **English**.');
       lines.push('**STRICT SESSION BOUNDARY**: Do NOT generate 4/6 orthographic views, do NOT build 3D meshes, and do NOT run 3D scoring.');
       lines.push('');
@@ -1086,6 +1099,7 @@ export function buildStageSessionPrompt({
       lines.push(`- Required Skills: \`${normRoot}/skills/morphogem-auto-split-bom/SKILL.md\`, \`${normRoot}/skills/morphogem-part-split-refine/SKILL.md\`, \`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\`, \`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
     } else {
       lines.push('# MorphoGem 软件内独立会话 [1/5]：拆分图与设计细化（`split`）');
+      pushFreshBanner();
       lines.push('你正在 MorphoGem 软件内置的「**拆分图**」专属会话中执行任务。请全程使用**简体中文**汇报进度与结果。');
       lines.push('**严格会话边界**：本会话**只负责** AI 自动拆件 BOM 规划或单件正面设计拆分/细化；**严禁**在本会话中画四/六正交视图、**严禁**建模、**严禁**跑三维打分（这些由各自的独立会话负责）。');
       lines.push('');
@@ -1212,6 +1226,7 @@ export function buildStageSessionPrompt({
     const hasSix = viewTargets.some(n => n.type === 'part_views' && getViewKeysForNode(n).length === 6);
     if (isEn) {
       lines.push('# MorphoGem In-App Session 2/5: Orthographic Multi-Views (`views`)');
+      pushFreshBanner();
       lines.push('Execute ONLY **Orthographic Multi-View Generation & Pixel-Exact Alignment** inside this isolated session. Report in **English**.');
       lines.push('**STRICT SESSION BOUNDARY**: Do NOT alter part_design masters, build 3D meshes, unwrap UVs, or run scoring.');
       lines.push('');
@@ -1224,6 +1239,7 @@ export function buildStageSessionPrompt({
       }
     } else {
       lines.push('# MorphoGem 软件内独立会话 [2/5]：做视图（`views`）');
+      pushFreshBanner();
       lines.push('你正在 MorphoGem 软件内置的「**做视图**」专属会话中执行任务。请全程使用**简体中文**汇报进度与结果。');
       lines.push('**严格会话边界**：本会话**只负责**生成与像素对齐多方向正交视图（四视图/六视图/比例三视图）；**严禁**回退修改拆分件母版、**严禁**建模、**严禁**上色展UV或打分。');
       lines.push('');
@@ -1316,11 +1332,13 @@ export function buildStageSessionPrompt({
       const clayAsmNode = selection.clayAssemblyNode || g.nodes.find(n => n.type === 'clay_assembly') || null;
       if (isEn) {
         lines.push('# MorphoGem In-App Session 3/5: Non-Merging Multi-Part Clay Assembly (`clay`)');
+        pushFreshBanner();
         lines.push('Align all independent clay `.fbx` parts in one Blender verification scene **WITHOUT joining/merging meshes** (subsequent UV & Coloring must run per-part).');
         lines.push(`- Active \`.mgem\` Project: \`${normPath}\` | Inputs Dir: \`${inputsDir}\``);
         lines.push(`- Target Total Height: **${targetH.toFixed(2)}m** (Blender Z-up)`);
       } else {
         lines.push('# MorphoGem 软件内独立会话 [3/5]：白模预拼接对位（`clay` · 保持独立分件）');
+        pushFreshBanner();
         lines.push('你正在 MorphoGem 软件内置的「**做白模**」专属会话中执行**多部件白模空间预拼接与防穿模校验**。请全程使用**简体中文**汇报。');
         lines.push('**核心铁律**：严禁把多个部件合并或布尔 Join！只校准各分件 `position / rotation / scale`（如有接口微调仍输出独立单件 `.fbx`），为下一会话「上色展UV」保留完整独立分件。');
         lines.push(`- 当前工程：\`${normPath}\` | 预导出目录：\`${inputsDir}\` | 目标总身高：**${targetH.toFixed(2)}m**`);
@@ -1356,6 +1374,7 @@ export function buildStageSessionPrompt({
     } else {
       if (isEn) {
         lines.push('# MorphoGem In-App Session 3/5: Per-Part Clay White-Mesh Modeling (`clay`)');
+        pushFreshBanner();
         lines.push('Build or refine ONLY pure neutral **Clay White-Mesh Geometry** inside this isolated session via MorphoGem\'s built-in `blender-ops-cli.mjs` (NO external MCP servers!).');
         lines.push('**STRICT SESSION BOUNDARY**: Do NOT unwrap final lookdev UVs, do NOT project color albedo, do NOT apply final PBR shaders, and do NOT run scoring (handled in separate sessions).');
         lines.push('');
@@ -1365,6 +1384,7 @@ export function buildStageSessionPrompt({
         lines.push('- **Blender Z-Up Axial Alignment**: Front faces **`-Y`**, Back faces **`+Y`**, Top faces **`+Z`**, anatomical Left is **`+X`**, anatomical Right is **`-X`**.');
       } else {
         lines.push('# MorphoGem 软件内独立会话 [3/5]：做白模（`clay`）');
+        pushFreshBanner();
         lines.push('你正在 MorphoGem 软件内置的「**做白模**」专属会话中工作。全部 Blender 建模均通过软件内置命令 `blender-ops-cli.mjs` 在本地执行，**禁止依赖任何外部跨软件 Agent/MCP 调用**。请用**简体中文**汇报结果。');
         lines.push('**严格会话边界**：本会话**只负责**单件纯白模几何拓扑构建与修补（`stage: "clay"`）；**严禁**在本会话展开终稿 UV、投射上色、加 PBR 材质或自己跑打分（分别在「上色展UV」和「打分」独立会话进行）。');
         lines.push('');
@@ -1379,15 +1399,32 @@ export function buildStageSessionPrompt({
         const sc = resolveDownstreamScorerNode(g, node.id);
         const viewKeys = pv ? getViewKeysForNode(pv) : GRAPH_VIEWS_4;
         const partName = pv?.params?.partName || node.params?.title || node.id;
+        const effTarget = sc ? effectiveThresholdForStage(sc, 'clay') : 88;
+        const curScore = sc?.data?.currentScore ?? null;
+        const scoreGap = curScore != null ? Number(Math.max(0, effTarget - curScore).toFixed(1)) : null;
+        const workInfo = existingWorkFiles?.[node.id] || {};
         lines.push(isEn
-          ? `${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | Mode: \`${node.params?.modelingMode || 'procedural_bmesh'}\` | SymmetryX: ${Boolean(node.params?.symmetryX)} | Subdiv: ${node.params?.subdivLevels ?? 2} | Bevel: ${node.params?.bevelWidth ?? 0.004}`
-          : `${idx + 1}. **建模节点**: \`${node.id}\` | **部件**: **「${partName}」** | 策略: \`${node.params?.modelingMode || 'procedural_bmesh'}\` · X对称=${Boolean(node.params?.symmetryX)} · 细分=${node.params?.subdivLevels ?? 2} · 倒角=${node.params?.bevelWidth ?? 0.004}`);
+          ? `${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | Target Threshold: **>= ${effTarget}%** | Mode: \`${node.params?.modelingMode || 'procedural_bmesh'}\` | SymmetryX: ${Boolean(node.params?.symmetryX)} | Subdiv: ${node.params?.subdivLevels ?? 2} | Bevel: ${node.params?.bevelWidth ?? 0.004}`
+          : `${idx + 1}. **建模节点**: \`${node.id}\` | **部件**: **「${partName}」** | 达标阈值: **>= ${effTarget}%** | 策略: \`${node.params?.modelingMode || 'procedural_bmesh'}\` · X对称=${Boolean(node.params?.symmetryX)} · 细分=${node.params?.subdivLevels ?? 2} · 倒角=${node.params?.bevelWidth ?? 0.004}`);
         lines.push(`   - ${isEn ? 'Blueprints' : '参考蓝图'}: ${viewKeys.map(vk => `\`${inputsDir}/${pv?.id || 'views'}_${vk}.png\``).join(', ')}`);
-        if (node.params?.modelingNote) lines.push(`   - ${isEn ? 'User Note' : '用户补充要求'}: ${node.params.modelingNote}`);
-        if (sc?.data?.currentScore != null && !sc?.data?.passed) {
+        if (workInfo.buildScriptPath) {
           lines.push(isEn
-            ? `   - **Latest Scorer Result (${sc.data.evaluatedStage || 'clay'})**: ${sc.data.currentScore}% (FIX THESE DEFECTS):`
-            : `   - **打分会话最新结果（${sc.data.evaluatedStage || 'clay'}）**: ${sc.data.currentScore}%（请优先按坐标修补以下红/橙框缺陷）：`);
+            ? `   - **Existing BMesh Builder Script (READ & SURGICALLY PATCH THIS FIRST — do NOT rewrite from scratch!)**: \`${workInfo.buildScriptPath}\``
+            : `   - **现有 BMesh 建模脚本（请先读取并在其基础上定点修补，勿推倒重写）**: \`${workInfo.buildScriptPath}\``);
+        }
+        if (workInfo.blendPath) {
+          lines.push(`   - ${isEn ? 'Existing Blend Workspace' : '已有 Blender 工程文件'}: \`${workInfo.blendPath}\``);
+        }
+        if (workInfo.latestBoardPath) {
+          lines.push(isEn
+            ? `   - **Latest 4-Column Score Audit Board PNG (READ THIS IMAGE to inspect red/orange defect boxes!)**: \`${workInfo.latestBoardPath}\``
+            : `   - **最新四列打分缺陷诊断看板图（请直接看图定位红/橙框问题）**: \`${workInfo.latestBoardPath}\``);
+        }
+        if (node.params?.modelingNote) lines.push(`   - ${isEn ? 'User Note' : '用户补充要求'}: ${node.params.modelingNote}`);
+        if (curScore != null && !sc?.data?.passed) {
+          lines.push(isEn
+            ? `   - **Latest Scorer Result (${sc.data.evaluatedStage || 'clay'})**: **${curScore}%** vs Threshold **>= ${effTarget}%** (Gap: **-${scoreGap}%** — FIX THESE DEFECTS):`
+            : `   - **打分会话最新结果（${sc.data.evaluatedStage || 'clay'}）**: **${curScore}%** / 目标 **>= ${effTarget}%**（差 **${scoreGap}%**，请优先按坐标修补以下红/橙框缺陷）：`);
           for (const d of (sc.data.defects || []).slice(0, 4)) {
             lines.push(`     * [RED ${d.id} ${d.view}] ${d.cause || d.dominant_cause} bbox=${JSON.stringify(d.bbox_px)} ${d.fix_action || ''}`);
           }
@@ -1395,10 +1432,13 @@ export function buildStageSessionPrompt({
             lines.push(`     * [ORANGE ${sd.id} ${sd.view}] ${sd.cause} bbox=${JSON.stringify(sd.bbox_px)}`);
           }
         }
-        if (sc?.data?.aiAudit?.summary) {
-          lines.push(`   - **${isEn ? 'Scoring Auditor Advice' : '打分会话视觉审查建议'}**: ${sc.data.aiAudit.summary}`);
+        if (sc?.data?.aiAudit?.summary || (Array.isArray(sc?.data?.aiAudit?.repairActions) && sc.data.aiAudit.repairActions.length)) {
+          lines.push(`   - **${isEn ? 'Scoring Auditor Advice' : '打分会话视觉审查建议'}**: ${sc.data.aiAudit.summary || ''}`);
+          for (const act of (sc.data.aiAudit.repairActions || []).slice(0, 6)) {
+            lines.push(`     * [FIX] ${act}`);
+          }
           if (sc.data.aiAudit.recommendedFixPrompt) {
-            lines.push(`     * ${sc.data.aiAudit.recommendedFixPrompt}`);
+            lines.push(`     * [NEXT INSTRUCTION] ${sc.data.aiAudit.recommendedFixPrompt}`);
           }
         }
       });
@@ -1433,6 +1473,7 @@ export function buildStageSessionPrompt({
     const modelTargets = targets.filter(n => n.type === 'blender_model');
     if (isEn) {
       lines.push('# MorphoGem In-App Session 4/5: Per-Part UV Unwrap, Coloring & Stylized PBR (`uv_coloring`)');
+      pushFreshBanner();
       lines.push('Execute ONLY **Per-Part Compact UV Unwrap (`UV_LookDev`), 3D Z-Buffer Albedo Projection (`coloring`), and Dual-Scale Colored AO Stylized PBR (`material`)** inside this isolated session via MorphoGem\'s built-in `blender-ops-cli.mjs`.');
       lines.push('**STRICT SESSION BOUNDARY**: Preserve white-mesh outer silhouette 100%; never merge separate parts; do NOT run scoring inside this session.');
       lines.push('');
@@ -1441,6 +1482,7 @@ export function buildStageSessionPrompt({
       lines.push(`- Skill Reference: \`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
     } else {
       lines.push('# MorphoGem 软件内独立会话 [4/5]：上色展UV（`uv_coloring`）');
+      pushFreshBanner();
       lines.push('你正在 MorphoGem 软件内置的「**上色展UV**」专属会话中工作。全部展 UV、多视角 Z-Buffer 反照率投射与双尺度有色 AO PBR 材质均通过软件内置 `blender-ops-cli.mjs` 在本地完成。请用**简体中文**汇报结果。');
       lines.push('**严格会话边界**：必须 100% 保持白模几何外轮廓不变、严格按单件分件上色（禁止合并不同部件）；**严禁**在本会话自行跑打分（请交由独立「打分」会话）。');
       lines.push('');
@@ -1454,18 +1496,28 @@ export function buildStageSessionPrompt({
       const partName = pv?.params?.partName || node.params?.title || node.id;
       const curStage = node.params?.stage === 'material' ? 'material' : 'coloring';
       const uvRes = Number(node.params?.uvResolution) === 2048 ? 2048 : 1024;
+      const effTarget = sc ? effectiveThresholdForStage(sc, curStage) : 88;
+      const curScore = sc?.data?.currentScore ?? null;
+      const scoreGap = curScore != null ? Number(Math.max(0, effTarget - curScore).toFixed(1)) : null;
+      const workInfo = existingWorkFiles?.[node.id] || {};
       lines.push(isEn
-        ? `${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | Active Stage: \`${curStage}\` | UV Size: ${uvRes}px | DualScaleAO: ${node.params?.dualScaleAo !== false}`
-        : `${idx + 1}. **建模节点**: \`${node.id}\` | **部件**: **「${partName}」** | 当前阶段: \`${curStage}\` | UV分辨率: ${uvRes}px | 双尺度有色AO: ${node.params?.dualScaleAo !== false}`);
-      if (sc?.data?.currentScore != null && !sc?.data?.passed) {
-        lines.push(`   - ${isEn ? 'Previous Score' : '上轮得分'}: ${sc.data.currentScore}% (${sc.data.evaluatedStage})`);
+        ? `${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | Active Stage: \`${curStage}\` | Target Threshold: **>= ${effTarget}%** | UV Size: ${uvRes}px | DualScaleAO: ${node.params?.dualScaleAo !== false}`
+        : `${idx + 1}. **建模节点**: \`${node.id}\` | **部件**: **「${partName}」** | 当前阶段: \`${curStage}\` | 达标阈值: **>= ${effTarget}%** | UV分辨率: ${uvRes}px | 双尺度有色AO: ${node.params?.dualScaleAo !== false}`);
+      if (workInfo.latestBoardPath) {
+        lines.push(`   - **${isEn ? 'Latest 4-Column Score Audit Board PNG (READ THIS IMAGE!)' : '最新四列打分诊断看板图（请对照修色/高光区域）'}**: \`${workInfo.latestBoardPath}\``);
+      }
+      if (curScore != null && !sc?.data?.passed) {
+        lines.push(`   - ${isEn ? 'Previous Score' : '上轮得分'}: **${curScore}%** / >= ${effTarget}% (${isEn ? `gap -${scoreGap}%` : `差 ${scoreGap}%`}, ${sc.data.evaluatedStage || curStage})`);
         for (const d of (sc.data.defects || []).slice(0, 4)) {
           lines.push(`     * [${d.id} ${d.view}] ${d.cause || d.dominant_cause} bbox=${JSON.stringify(d.bbox_px)} ${d.fix_action || ''}`);
         }
       }
-      if (sc?.data?.aiAudit?.summary) {
-        lines.push(`   - **${isEn ? 'Scoring Auditor Advice' : '打分会话修改建议'}**: ${sc.data.aiAudit.summary}`);
-        if (sc.data.aiAudit.recommendedFixPrompt) lines.push(`     * ${sc.data.aiAudit.recommendedFixPrompt}`);
+      if (sc?.data?.aiAudit?.summary || (Array.isArray(sc?.data?.aiAudit?.repairActions) && sc.data.aiAudit.repairActions.length)) {
+        lines.push(`   - **${isEn ? 'Scoring Auditor Advice' : '打分会话修改建议'}**: ${sc.data.aiAudit.summary || ''}`);
+        for (const act of (sc.data.aiAudit.repairActions || []).slice(0, 6)) {
+          lines.push(`     * [FIX] ${act}`);
+        }
+        if (sc.data.aiAudit.recommendedFixPrompt) lines.push(`     * [NEXT INSTRUCTION] ${sc.data.aiAudit.recommendedFixPrompt}`);
       }
     });
     lines.push('');
@@ -1492,12 +1544,14 @@ export function buildStageSessionPrompt({
 
     if (isEn) {
       lines.push('# MorphoGem In-App Session 5/5: Independent Visual Audit & Defect Diagnostics (`scoring`)');
-      lines.push('You are an independent, read-only **3D Quality Auditor** inside MorphoGem\'s dedicated `scoring` session.');
-      lines.push('**STRICT SESSION BOUNDARY**: Inspect the quantitative score report and 4-column diagnostic audit board PNGs computed by MorphoGem\'s local Blender scorer, verify every defect coordinate, and persist structured repair instructions via `write-scoring-audit`. NEVER modify meshes, UVs, or materials!');
+      pushFreshBanner();
+      lines.push('You are a completely fresh, unbiased, read-only **3D Quality Auditor** inside MorphoGem\'s dedicated `scoring` session (you have NO memory of how the mesh was authored).');
+      lines.push('**STRICT SESSION BOUNDARY**: Inspect the quantitative score report and 4-column diagnostic audit board PNGs computed by MorphoGem\'s local Blender scorer, verify every defect coordinate objectively, and persist self-contained `repairActions` + `recommendedFixPrompt` via `write-scoring-audit` (because the next modeling iteration also starts in a brand-new clean session!). NEVER modify meshes, UVs, or materials!');
     } else {
       lines.push('# MorphoGem 软件内独立会话 [5/5]：打分与诊断审阅（`scoring`）');
-      lines.push('你正在 MorphoGem 软件内置的「**打分**」专属独立会话中担任**只读三维质量评审官**。请全程使用**简体中文**输出客观评审结论与定点修补方案。');
-      lines.push('**严格会话边界**：本会话仅审阅软件本地 Blender + Python 打分器已生成的分数与 4 列诊断看板图，并调用 `write-scoring-audit` 将结构化缺陷与修改指令写回打分节点；**绝对禁止**在本会话修改任何 `.fbx`、UV 或材质参数！');
+      pushFreshBanner();
+      lines.push('你正在 MorphoGem 软件内置的「**打分**」专属纯净新会话中担任**客观只读三维质量评审官**（你没有任何上一轮建模对话的先入为主记忆）。请全程使用**简体中文**输出客观评审结论与定点修补方案。');
+      lines.push('**严格会话边界**：本会话仅审阅软件本地 Blender + Python 打分器最新生成的分数与 4 列诊断看板图，并调用 `write-scoring-audit` 将结构化且可独立执行的 `repairActions` 与 `recommendedFixPrompt` 写回打分节点（下一轮建模会话也将从零开启，必须依靠这份清晰建议进行修补）；**绝对禁止**在本会话修改任何 `.fbx`、UV 或材质参数！');
     }
     lines.push('');
     lines.push(`- ${isEn ? 'Active `.mgem` Project' : '当前工程'}: \`${normPath}\` | ${isEn ? 'Inputs Dir' : '参考目录'}: \`${inputsDir}\``);
@@ -1636,18 +1690,37 @@ export function buildGraphStatusSummary(project = {}) {
     } else if (n.type === 'model_scorer') {
       counts.scorersTotal++;
       if (n.data?.passed) counts.scorersPassed++;
+      const up = resolveUpstreamMeshNode(g, n.id);
+      const activeStage = n.data?.evaluatedStage || up?.params?.stage || 'clay';
+      const effectiveThreshold = effectiveThresholdForStage(n, activeStage);
+      const currentScore = n.data?.currentScore ?? null;
+      const scoreGap = currentScore != null ? Number(Math.max(0, effectiveThreshold - currentScore).toFixed(1)) : null;
       nodes.push({
         id: n.id,
         type: n.type,
         state: st.state,
+        upstreamModelId: up?.id || null,
+        activeStage,
         evaluatedStage: n.data?.evaluatedStage || null,
-        currentScore: n.data?.currentScore ?? null,
+        currentScore,
+        effectiveThreshold,
+        clayThreshold: n.params?.clayThreshold ?? null,
+        coloringThreshold: n.params?.coloringThreshold ?? null,
+        materialThreshold: n.params?.materialThreshold ?? null,
         targetScore: n.params?.targetScore ?? 88,
+        scoreGap,
         passed: Boolean(n.data?.passed),
+        allStagesPassed: Boolean(n.data?.allStagesPassed),
         auditSummary: n.data?.aiAudit?.summary || null,
+        repairActions: Array.isArray(n.data?.aiAudit?.repairActions) ? n.data.aiAudit.repairActions.slice(0, 6) : [],
+        recommendedFixPrompt: n.data?.aiAudit?.recommendedFixPrompt || null,
       });
     }
   }
+
+  const unpassedScorers = nodes.filter(
+    n => n.type === 'model_scorer' && n.upstreamModelId && !n.passed
+  );
 
   return {
     projectId: project?.id || null,
@@ -1657,6 +1730,8 @@ export function buildGraphStatusSummary(project = {}) {
     awaitConfirm: Boolean(nextExec.awaitConfirm),
     pendingConfirmCount: (nextExec.pendingConfirmNodes || []).length,
     nextTargetNodeIds: (nextExec.targets || []).map(t => t.id),
+    allScorersPassed: counts.scorersTotal > 0 && counts.scorersPassed >= counts.scorersTotal,
+    unpassedScorers,
     counts,
     nodes,
   };
@@ -1673,6 +1748,11 @@ export function buildMasterSessionPrompt({
   userMessage = '',
   sessionsSnapshot = null,
   locale = 'zh-CN',
+  goalMode = false,
+  goalRound = 1,
+  maxGoalRounds = 8,
+  freshWorkers = true,
+  previousRoundFeedback = '',
 } = {}) {
   const isEn = normalizeLocale(locale) === 'en';
   const normRoot = String(appRoot || '').replace(/\\/g, '/');
@@ -1736,8 +1816,37 @@ export function buildMasterSessionPrompt({
   lines.push(`node "${dispatchCli}" closed-loop --target <model_or_scorer_id> --max-iter 5 --locale ${isEn ? 'en' : 'zh-CN'}${originFlag}`);
   lines.push('```');
   lines.push(isEn
-    ? '*Tip*: Add `--targets <id1,id2>` to focus a specific node chain, and add `--new-session` only when resetting a worker thread.'
-    : '*提示*：可追加 `--targets <id1,id2>` 精准锁定特定节点分支；仅当需要清空某个专职子会话旧上下文时追加 `--new-session`。');
+    ? `*Tip*: Every \`dispatch\` starts a **brand-new clean worker session by default** (${freshWorkers ? 'FRESH ISOLATED SESSIONS ENABLED' : 'reusing existing worker session unless --new-session passed'}) so iterative modeling & scoring never suffer from stale context bias. Add \`--targets <id1,id2>\` to lock specific nodes; pass \`--reuse-session\` only when explicitly continuing a conversational tweak.`
+    : `*提示*：每次执行 \`dispatch\` 默认都会**新建纯净独立的子会话**（当前设置：${freshWorkers ? '✅ 每次派发均开启全新净会话（建模/打分互不污染）' : '复用已有子会话（可用 --new-session 强制重建）'}），彻底消除多轮迭代历史上下文偏见！可用 \`--targets <id1,id2>\` 锁定目标节点；仅在确需连续微调同一上下文时追加 \`--reuse-session\`。`);
+
+  if (goalMode) {
+    lines.push('');
+    if (isEn) {
+      lines.push(`### 🎯 Master Goal Mode Protocol (Autonomous Closed-Loop · Round ${goalRound}/${maxGoalRounds})`);
+      lines.push('You are running in **Autonomous Goal Mode**: stay persistent across rounds to drive the requested goal to genuine completion on disk.');
+      lines.push('1. Inspect exact `model_scorer` thresholds (`effectiveThreshold`, `scoreGap`, `passed`) in the Live Snapshot below.');
+      lines.push('2. Dispatch clean fresh specialist workers in sequence via `agy-dispatch-cli.mjs dispatch` — for iterative 3D modeling quality, dispatch fresh `clay` (or `uv_coloring`), then immediately dispatch fresh `scoring` to verify real `.mgem` scores against the configured threshold!');
+      lines.push('3. When a scorer fails (`currentScore < effectiveThreshold`), read its `repairActions` / `recommendedFixPrompt` and dispatch a **brand-new `clay` / `uv_coloring` session** passing concise targeted repair instructions via `--task "..."`, followed by a **brand-new `scoring` session**.');
+      lines.push(`4. **Completion Signal**: Output \`${GOAL_COMPLETE_MARKER}\` on its own line **ONLY** after verifying \`.mgem\` on disk genuinely meets all target milestones and \`passed === true\`.`);
+      lines.push(`5. **User Input Pause Signal**: Output \`${GOAL_WAITING_USER_MARKER}\` on its own line if progress genuinely requires user action in the UI (e.g., missing source image, \`awaitConfirm: true\` split designs awaiting confirmation, or ambiguous creative choices).`);
+      lines.push('*Ground-Truth Guard*: MorphoGem re-reads `.mgem` after your turn and rejects premature `GOAL_COMPLETE` signals if targeted `model_scorer` nodes are still below threshold.');
+    } else {
+      lines.push(`### 🎯 主控会话 Goal 闭环模式协议（第 ${goalRound} / ${maxGoalRounds} 轮自主推进）`);
+      lines.push('当前主控会话已启用 **Goal 闭环模式**：请围绕用户目标与画布设定的各阶段评分阈值持续推进，直至磁盘工程真实达标：');
+      lines.push('1. 查看下方实时快照中的每个 `model_scorer` 精确阈值（`effectiveThreshold`、`currentScore`、`scoreGap`、`passed`）。');
+      lines.push('2. 按序调用 `agy-dispatch-cli.mjs dispatch` 派发**纯净全新子会话**：凡涉及白模/上色质量达标，每次建模/上色后**必须紧接着派发全新的 `scoring` 打分会话**读取真实渲染分数，再对照阈值判断是否过关！');
+      lines.push('3. 若未达标（`currentScore < effectiveThreshold`），请提取打分节点的 `repairActions` / `recommendedFixPrompt`，在下一轮派发**全新纯净的 `clay` / `uv_coloring` 会话**并通过 `--task "..."` 精准传达修补重点，随后再派发**全新 `scoring` 会话**复测，避免老对话幻觉累积！');
+      lines.push(`4. **达标完成信号**：**只有**当所有目标阶段与相关打分节点均已真实达标（\`passed === true\`）后，在回复末尾单独一行输出 \`${GOAL_COMPLETE_MARKER}\` 结束 Goal 循环。`);
+      lines.push(`5. **等待人工介入信号**：若缺少原画、有拆件待用户画布确认（\`awaitConfirm: true\`）或需用户拍板选择，请在回复末尾单独一行输出 \`${GOAL_WAITING_USER_MARKER}\` 暂停循环并给出清晰指引。`);
+      lines.push('*磁盘真值校验保护*：MorphoGem 每轮结束后都会重读 `.mgem` 磁盘真值；若目标打分节点仍未超过阈值，系统将自动驳回提前结束并推进下一轮闭环。');
+    }
+    const trimmedPrev = String(previousRoundFeedback || '').trim();
+    if (goalRound > 1 && trimmedPrev) {
+      lines.push('');
+      lines.push(isEn ? `#### Previous Round Verification Feedback (Round ${goalRound - 1} Result)` : `#### 上一轮核验结果与本轮待办（第 ${goalRound - 1} 轮后）`);
+      lines.push(trimmedPrev);
+    }
+  }
 
   lines.push('');
   lines.push(isEn ? '### Live Node-Graph Snapshot & Worker Sessions' : '### 当前画布实时状态与子会话概览');
@@ -1747,6 +1856,8 @@ export function buildMasterSessionPrompt({
     nextSubStage: summary.nextSubStage,
     awaitConfirm: summary.awaitConfirm,
     pendingConfirmCount: summary.pendingConfirmCount,
+    allScorersPassed: summary.allScorersPassed,
+    unpassedScorers: summary.unpassedScorers,
     counts: summary.counts,
     nodes: summary.nodes.slice(0, 40),
     workers: AGY_SESSION_STAGES.map(st => {

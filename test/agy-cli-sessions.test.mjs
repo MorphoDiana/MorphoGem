@@ -24,6 +24,8 @@ import {
   confirmClayAssemblyAndAdvanceToColoring,
 } from '../public/node-graph.mjs';
 import {
+  GOAL_COMPLETE_MARKER,
+  GOAL_WAITING_USER_MARKER,
   buildStageSessionPrompt,
   buildGraphStatusSummary,
   buildMasterSessionPrompt,
@@ -330,6 +332,9 @@ test('5 isolated agy CLI sessions persist distinct conversationIds, reuse --conv
   });
   const baseHeaders = {host: new URL(srv.url).host};
 
+  const sseAc = new AbortController();
+  const sseEvents = [];
+  let ssePromise = Promise.resolve();
   try {
     // 1. Capabilities & agy status
     const cap = await (await fetch(`${srv.url}/api/capabilities`, {headers: baseHeaders})).json();
@@ -369,10 +374,8 @@ test('5 isolated agy CLI sessions persist distinct conversationIds, reuse --conv
     assert.equal(openRes.status, 200);
 
     // 3. Attach SSE listener to /api/agy/events
-    const ac = new AbortController();
-    const sseEvents = [];
-    const ssePromise = (async () => {
-      const sseRes = await fetch(`${srv.url}/api/agy/events`, {headers: baseHeaders, signal: ac.signal});
+    ssePromise = (async () => {
+      const sseRes = await fetch(`${srv.url}/api/agy/events`, {headers: baseHeaders, signal: sseAc.signal});
       const reader = sseRes.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
@@ -450,12 +453,15 @@ test('5 isolated agy CLI sessions persist distinct conversationIds, reuse --conv
     const slowRes = await slowPromise;
     assert.equal(slowRes.status, 400);
 
-    ac.abort();
+    sseAc.abort();
     await ssePromise;
     assert.ok(sseEvents.some(e => e.event === 'text-delta'), 'SSE must stream text-delta');
     assert.ok(sseEvents.some(e => e.event === 'tool-step'), 'SSE must stream tool-step');
     assert.ok(sseEvents.some(e => e.event === 'run-complete'), 'SSE must stream run-complete');
   } finally {
+    try { sseAc.abort(); } catch {}
+    await ssePromise.catch(() => {});
+    srv.server.closeAllConnections?.();
     await new Promise(resolve => srv.server.close(() => resolve()));
     for (const [k, v] of Object.entries(prevEnv)) {
       if (v === undefined) delete process.env[k];
@@ -561,7 +567,7 @@ bpy.context.collection.objects.link(obj)
       const scoreSummary = JSON.parse(scoreStdout.trim());
       assert.ok(typeof scoreSummary.score === 'number' && Number.isFinite(scoreSummary.score));
 
-      // Verify /api/agy/run-closed-loop invokes clay + scoring in TWO distinct conversationIds!
+      // Verify /api/agy/run-closed-loop forces brand-new distinct conversationIds on EVERY modeling & scoring iteration!
       const mockAgyPath = path.join(tmp, 'mock-agy.mjs');
       await fs.writeFile(mockAgyPath, buildMockAgyCliSource(), 'utf8');
       const loopProjectsDir = path.join(tmp, 'loop_projects');
@@ -577,9 +583,14 @@ bpy.context.collection.objects.link(obj)
       });
       const hdr = {host: new URL(srv.url).host};
       try {
-        // Reset models[0].params.stage back to clay before testing closed loop
+        // Reset models[0].params.stage back to clay and raise threshold to 99 so loop executes 2 fresh iterations
         const curU = await unpackProject(await fs.readFile(mgemPath));
         getNode(curU.project.nodeGraph, models[0].id).params.stage = 'clay';
+        const curSc = getNode(curU.project.nodeGraph, pairedScorer.id);
+        curSc.params.usePerStageThresholds = true;
+        curSc.params.clayThreshold = 99;
+        curSc.params.targetScore = 99;
+        curSc.data.passed = false;
         const openBytes = (await packProject(curU.project, curU.files)).bytes;
         await fetch(`${srv.url}/api/session/open`, {
           method: 'POST',
@@ -589,21 +600,21 @@ bpy.context.collection.objects.link(obj)
         const loopRes = await fetch(`${srv.url}/api/agy/run-closed-loop`, {
           method: 'POST',
           headers: {...hdr, 'Content-Type': 'application/json'},
-          body: JSON.stringify({targetNodeId: models[0].id, locale: 'zh-CN', maxIterations: 1}),
+          body: JSON.stringify({targetNodeId: models[0].id, locale: 'zh-CN', maxIterations: 2}),
         });
         const loopJson = await loopRes.json();
         assert.equal(loopRes.status, 200, `Closed loop failed: ${JSON.stringify(loopJson)}`);
         assert.equal(loopJson.ok, true);
-        assert.equal(loopJson.iterations, 1);
-
-        const sessSnap = await (await fetch(`${srv.url}/api/agy/sessions`, {headers: hdr})).json();
-        assert.ok(sessSnap.sessions.clay.conversationId, 'Closed loop must populate clay session');
-        assert.ok(sessSnap.sessions.scoring.conversationId, 'Closed loop must populate scoring session');
-        assert.notEqual(
-          sessSnap.sessions.clay.conversationId,
-          sessSnap.sessions.scoring.conversationId,
-          'Clay modeling and scoring audit MUST use distinct isolated conversationIds'
-        );
+        assert.ok(Array.isArray(loopJson.history) && loopJson.history.length >= 1);
+        if (scoreSummary.score < 99) {
+          assert.equal(loopJson.iterations, 2, 'Below-threshold score (99%) must trigger iteration 2');
+          assert.equal(loopJson.history.length, 2);
+          const convs = loopJson.history.flatMap(h => [h.workConvId, h.scoreConvId]).filter(Boolean);
+          assert.equal(convs.length, 4);
+          assert.equal(new Set(convs).size, 4, `Every modeling & scoring iteration MUST use a brand-new conversationId: ${convs}`);
+        } else {
+          assert.notEqual(loopJson.history[0].workConvId, loopJson.history[0].scoreConvId);
+        }
       } finally {
         await new Promise(resolve => srv.server.close(() => resolve()));
         if (prevAgy === undefined) delete process.env.MORPHOGEM_AGY_CLI;
@@ -710,6 +721,9 @@ process.stdout.write(JSON.stringify({
   });
   const baseHeaders = {host: new URL(srv.url).host};
 
+  const sseAc = new AbortController();
+  const sseEvents = [];
+  let ssePromise = Promise.resolve();
   try {
     assert.equal(AGY_MASTER_SESSION_META.id, 'master');
     const {proj, files, autoSplit, designs, views} = await setupSamplePipelineProject(tmp);
@@ -761,10 +775,8 @@ process.stdout.write(JSON.stringify({
     assert.ok(statusJson.summary?.projectName);
 
     // Connect SSE to record dispatch + master completion events
-    const ac = new AbortController();
-    const sseEvents = [];
-    const ssePromise = (async () => {
-      const sseRes = await fetch(`${srv.url}/api/agy/events`, {headers: baseHeaders, signal: ac.signal});
+    ssePromise = (async () => {
+      const sseRes = await fetch(`${srv.url}/api/agy/events`, {headers: baseHeaders, signal: sseAc.signal});
       const reader = sseRes.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
@@ -797,6 +809,8 @@ process.stdout.write(JSON.stringify({
     assert.equal(snap.dispatches.length, 2);
     assert.equal(snap.dispatches[0].stage, 'split');
     assert.equal(snap.dispatches[0].dispatchedBy, 'master');
+    assert.equal(snap.dispatches[0].freshSession, true);
+    assert.ok(Array.isArray(snap.dispatches[0].logs) && snap.dispatches[0].logs.length > 0);
     assert.equal(snap.dispatches[0].status, 'completed');
     assert.equal(snap.dispatches[1].stage, 'views');
     assert.equal(snap.dispatches[1].status, 'completed');
@@ -828,12 +842,351 @@ process.stdout.write(JSON.stringify({
     assert.equal(rstMaster.master.conversationId, '');
     assert.equal(rstMaster.sessions.split.conversationId, snap.sessions.split.conversationId);
 
-    ac.abort();
+    sseAc.abort();
     await ssePromise;
     assert.ok(sseEvents.some(e => e.event === 'dispatch-start' && e.stage === 'split'));
     assert.ok(sseEvents.some(e => e.event === 'dispatch-complete' && e.stage === 'views'));
     assert.ok(sseEvents.some(e => e.event === 'run-complete' && e.stage === 'master'));
   } finally {
+    try { sseAc.abort(); } catch {}
+    await ssePromise.catch(() => {});
+    srv.server.closeAllConnections?.();
+    await new Promise(resolve => srv.server.close(() => resolve()));
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
+  }
+});
+
+test('Master Goal Mode iterates with Ground-Truth Guard, injects disk build script/audit, and starts brand-new modeling & scoring worker sessions per iteration', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-agy-goal-'));
+  const projectsDir = path.join(tmp, 'projects');
+  const settingsFile = path.join(tmp, 'settings.json');
+  const sessionFile = path.join(tmp, 'session.json');
+  const mockAgyPath = path.join(tmp, 'mock-agy.mjs');
+  const logFile = path.join(tmp, 'goal-calls.jsonl');
+  await fs.mkdir(projectsDir, {recursive: true});
+
+  const {proj, files, autoSplit, designs, views, models, scorers} = await setupSamplePipelineProject(tmp);
+  const g = ensureNodeGraph(proj);
+  autoSplit.data.bomParts = [{partId: 'armor', partName: 'Armor', surfaceType: 'hard_surface', symmetryX: true, viewCount: 4}];
+  autoSplit.data.completedStamp = nodeInputStamp(g, autoSplit.id);
+  for (const d of designs) {
+    d.data.image = await registerGraphDocument(proj, files, `${d.id}.png`, PNG_1X1, d.id);
+    d.data.confirmed = true;
+  }
+  for (const pv of views) {
+    for (const k of getViewKeysForNode(pv)) {
+      pv.data.views[k] = await registerGraphDocument(proj, files, `${pv.id}_${k}.png`, PNG_1X1, `${pv.id}-${k}`);
+    }
+  }
+  const targetModel = models[0];
+  const pairedScorer = g.edges
+    .filter(e => e.fromNode === targetModel.id)
+    .map(e => getNode(g, e.toNode))
+    .find(n => n?.type === 'model_scorer') || scorers[0];
+  targetModel.params.stage = 'clay';
+  const fbxDoc = await registerGraphDocument(proj, files, `${targetModel.id}_clay.fbx`, Buffer.from('DUMMY_FBX_V1'), targetModel.id);
+  targetModel.data.candidates = [{...fbxDoc, id: 'cand1', stage: 'clay', resources: []}];
+  targetModel.data.selectedId = 'cand1';
+  pairedScorer.params.usePerStageThresholds = true;
+  pairedScorer.params.clayThreshold = 88;
+  pairedScorer.params.targetScore = 88;
+  pairedScorer.data.currentScore = null;
+  pairedScorer.data.passed = false;
+
+  const packed = await packProject(proj, files);
+
+  const mgemPkgHref = new URL('../public/mgem-project.mjs', import.meta.url).href;
+  const ngPkgHref = new URL('../public/node-graph.mjs', import.meta.url).href;
+
+  const goalMockSource = `
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import path from 'node:path';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {unpackProject, packProject} from ${JSON.stringify(mgemPkgHref)};
+import {getNode} from ${JSON.stringify(ngPkgHref)};
+
+const execFileAsync = promisify(execFile);
+const args = process.argv.slice(2);
+const logFile = process.env.MORPHOGEM_AGY_LOG || '';
+
+if (args.includes('--version')) { console.log('agy 2.6.0-mock'); process.exit(0); }
+if (args[0] === 'login' && args.includes('--status')) { console.log('Authenticated as mock@morphogem.local'); process.exit(0); }
+if (args[0] === 'models') { console.log('gemini-2.5-pro\\tGemini 2.5 Pro'); process.exit(0); }
+
+let rawIn = '';
+for await (const chunk of process.stdin) rawIn += chunk.toString('utf8');
+let promptText = rawIn;
+try {
+  const firstLine = rawIn.split(/\\r?\\n/).find(l => l.trim());
+  const parsed = JSON.parse(firstLine || '{}');
+  if (parsed?.message?.content) promptText = parsed.message.content;
+} catch {}
+
+const convIdx = args.indexOf('--conversation');
+const convArg = convIdx >= 0 ? (args[convIdx + 1] || '') : '';
+const stateFile = logFile ? logFile + '.state.json' : '';
+let state = {seq: 0, masterCalls: 0, clayCalls: 0, scoringCalls: 0};
+if (stateFile) {
+  try { state = JSON.parse(fsSync.readFileSync(stateFile, 'utf8')); } catch {}
+}
+state.seq += 1;
+
+const firstHeaderLine = promptText.split(/\\r?\\n/).find(l => l.trim().startsWith('#')) || '';
+const isMaster = firstHeaderLine.includes('Master Studio AI Orchestrator') || firstHeaderLine.includes('主控会话调度官');
+const role = isMaster
+  ? 'master'
+  : (firstHeaderLine.includes('Session 5/5') || firstHeaderLine.includes('独立会话 [5/5]'))
+    ? 'scoring'
+    : 'clay';
+
+if (isMaster) state.masterCalls += 1;
+else if (role === 'clay') state.clayCalls += 1;
+else state.scoringCalls += 1;
+if (stateFile) fsSync.writeFileSync(stateFile, JSON.stringify(state), 'utf8');
+
+const convId = convArg || (role + '-conv-' + state.seq + '-' + Math.random().toString(36).slice(2, 6));
+const targetModelId = process.env.MORPHOGEM_TEST_MODEL_ID;
+const targetScorerId = process.env.MORPHOGEM_TEST_SCORER_ID;
+const mgemPath = process.env.MORPHOGEM_TEST_MGEM;
+
+if (logFile) {
+  await fs.appendFile(logFile, JSON.stringify({
+    role,
+    seq: state.seq,
+    masterCalls: state.masterCalls,
+    clayCalls: state.clayCalls,
+    scoringCalls: state.scoringCalls,
+    convArg,
+    convId,
+    hasBuildScriptHint: promptText.includes(targetModelId + '_clay_build.py'),
+    hasBoardHint: promptText.includes('board_round1.png'),
+    hasThreshold88: promptText.includes('88%'),
+    hasRepairAction: promptText.includes('Widen shoulder guard +6%'),
+    hasGroundTruthWarning: promptText.includes('Scorer threshold not yet met') || promptText.includes('76.5'),
+  }) + '\\n', 'utf8');
+}
+
+process.stdout.write(JSON.stringify({event: 'init', conversation_id: convId}) + '\\n');
+
+if (isMaster && promptText.includes('__WAITING_USER_TEST__')) {
+  process.stdout.write(JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: convId,
+      status: 'SUCCESS',
+      response: 'Waiting for user to confirm split parts in canvas.\\n' + ${JSON.stringify(GOAL_WAITING_USER_MARKER)},
+      usage: {total_tokens: 55},
+    },
+  }) + '\\n');
+  process.exit(0);
+}
+
+if (isMaster) {
+  const dispatchCli = ${JSON.stringify(DISPATCH_CLI_PATH)};
+  await execFileAsync(process.execPath, [
+    dispatchCli, 'dispatch', '--stage', 'clay', '--targets', targetModelId,
+    '--task', state.masterCalls === 1 ? 'Build white mesh pass 1' : 'Patch shoulder guard +6%',
+  ]);
+  await execFileAsync(process.execPath, [
+    dispatchCli, 'dispatch', '--stage', 'scoring', '--targets', targetScorerId,
+    '--task', 'Audit white mesh score round ' + state.masterCalls,
+  ]);
+  // Intentionally emit GOAL_COMPLETE on Round 1 too -> Server Ground-Truth Guard MUST reject it when score < 88%!
+  const msg = 'Round ' + state.masterCalls + ' finished.\\n' + ${JSON.stringify(GOAL_COMPLETE_MARKER)};
+  process.stdout.write(JSON.stringify({
+    event: 'result',
+    result: {conversation_id: convId, status: 'SUCCESS', response: msg, usage: {total_tokens: 180}},
+  }) + '\\n');
+  process.exit(0);
+}
+
+if (role === 'clay') {
+  const workDir = path.join(path.dirname(mgemPath), 'work');
+  await fs.mkdir(workDir, {recursive: true});
+  await fs.writeFile(path.join(workDir, targetModelId + '_clay_build.py'), '# pass ' + state.clayCalls + '\\n', 'utf8');
+  process.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: {step_index: 1, step_type: 'tool', tool_name: 'run_bmesh', state: 'DONE', duration_seconds: 0.12},
+  }) + '\\n');
+  process.stdout.write(JSON.stringify({
+    event: 'result',
+    result: {conversation_id: convId, status: 'SUCCESS', response: 'Built clay pass ' + state.clayCalls, usage: {total_tokens: 95}},
+  }) + '\\n');
+  process.exit(0);
+}
+
+// scoring role updates .mgem disk score deterministically: Round 1 = 76.5% (FAIL), Round 2 = 91.8% (PASS)
+const unpacked = await unpackProject(await fs.readFile(mgemPath));
+const scNode = getNode(unpacked.project.nodeGraph, targetScorerId);
+const scoreVal = state.scoringCalls === 1 ? 76.5 : 91.8;
+const passedVal = state.scoringCalls >= 2;
+scNode.data.evaluatedStage = 'clay';
+scNode.data.currentScore = scoreVal;
+scNode.data.targetUsed = 88;
+scNode.data.passed = passedVal;
+scNode.data.aiAudit = passedVal
+  ? {summary: 'Silhouette and bevels passed >=88%', passedVerdict: true, repairActions: [], recommendedFixPrompt: ''}
+  : {summary: 'Shoulder guard narrow by 6%', passedVerdict: false, repairActions: ['Widen shoulder guard +6% along X'], recommendedFixPrompt: 'Widen shoulder guard +6%'};
+const scDir = path.join(path.dirname(mgemPath), 'work', 'score_' + targetScorerId);
+await fs.mkdir(scDir, {recursive: true});
+await fs.writeFile(path.join(scDir, 'board_round1.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+const repacked = await packProject(unpacked.project, unpacked.files);
+await fs.writeFile(mgemPath, Buffer.from(repacked.bytes));
+
+process.stdout.write(JSON.stringify({
+  event: 'result',
+  result: {conversation_id: convId, status: 'SUCCESS', response: 'Scored ' + scoreVal + '% (passed=' + passedVal + ')', usage: {total_tokens: 80}},
+}) + '\\n');
+`;
+  await fs.writeFile(mockAgyPath, goalMockSource, 'utf8');
+
+  const srv = await startMorphoGemServer({
+    port: 0,
+    host: '127.0.0.1',
+    sessionOptions: {directory: projectsDir, stateFile: sessionFile},
+  });
+  const baseHeaders = {host: new URL(srv.url).host};
+  const openRes = await fetch(`${srv.url}/api/session/open`, {
+    method: 'POST',
+    headers: {...baseHeaders, 'Content-Type': 'application/octet-stream'},
+    body: packed.bytes,
+  });
+  assert.equal(openRes.status, 200);
+  const openedSess = await (await fetch(`${srv.url}/api/session`, {headers: baseHeaders})).json();
+  const activeMgemPath = openedSess.active.path;
+
+  const prevEnv = {
+    MORPHOGEM_AGY_CLI: process.env.MORPHOGEM_AGY_CLI,
+    MORPHOGEM_AGY_LOG: process.env.MORPHOGEM_AGY_LOG,
+    MORPHOGEM_SETTINGS_FILE: process.env.MORPHOGEM_SETTINGS_FILE,
+    BLENDER: process.env.BLENDER,
+    MORPHOGEM_NO_BLENDER: process.env.MORPHOGEM_NO_BLENDER,
+    MORPHOGEM_TEST_MGEM: process.env.MORPHOGEM_TEST_MGEM,
+    MORPHOGEM_TEST_MODEL_ID: process.env.MORPHOGEM_TEST_MODEL_ID,
+    MORPHOGEM_TEST_SCORER_ID: process.env.MORPHOGEM_TEST_SCORER_ID,
+  };
+  process.env.MORPHOGEM_AGY_CLI = mockAgyPath;
+  process.env.MORPHOGEM_AGY_LOG = logFile;
+  process.env.MORPHOGEM_SETTINGS_FILE = settingsFile;
+  process.env.BLENDER = '';
+  process.env.MORPHOGEM_NO_BLENDER = '1';
+  process.env.MORPHOGEM_TEST_MGEM = activeMgemPath;
+  process.env.MORPHOGEM_TEST_MODEL_ID = targetModel.id;
+  process.env.MORPHOGEM_TEST_SCORER_ID = pairedScorer.id;
+
+  const sseAc = new AbortController();
+  const sseEvents = [];
+  let ssePromise = Promise.resolve();
+  try {
+    ssePromise = (async () => {
+      const sseRes = await fetch(`${srv.url}/api/agy/events`, {headers: baseHeaders, signal: sseAc.signal});
+      const reader = sseRes.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, {stream: true});
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const p of parts) {
+          const line = p.split('\n').find(l => l.startsWith('data:'));
+          if (line) sseEvents.push(JSON.parse(line.slice(5).trim()));
+        }
+      }
+    })().catch(() => {});
+
+    // 1. Run Master Goal Mode -> Round 1 premature GOAL_COMPLETE rejected -> Round 2 passes 91.8% >= 88%
+    const gRes = await fetch(`${srv.url}/api/agy/master/run`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        intentStage: 'clay',
+        targetNodeIds: [targetModel.id],
+        userMessage: 'Build white clay mesh until threshold 88% passes',
+        locale: 'en',
+        goalMode: true,
+        maxGoalRounds: 5,
+        freshWorkers: true,
+      }),
+    });
+    const gJson = await gRes.json();
+    assert.equal(gRes.status, 200, `Goal Mode failed: ${JSON.stringify(gJson)}`);
+    assert.equal(gJson.goalMode, true);
+    assert.equal(gJson.goalRoundsRan, 2, 'Ground-Truth Guard must reject Round 1 premature completion and finish on Round 2');
+    assert.equal(gJson.goalStatus, 'completed');
+
+    const callLog = (await fs.readFile(logFile, 'utf8')).trim().split(/\r?\n/).map(l => JSON.parse(l));
+    const masterCalls = callLog.filter(c => c.role === 'master');
+    const clayCalls = callLog.filter(c => c.role === 'clay');
+    const scoringCalls = callLog.filter(c => c.role === 'scoring');
+
+    assert.equal(masterCalls.length, 2);
+    assert.equal(masterCalls[0].convArg, '', 'Master starts fresh initially');
+    assert.equal(masterCalls[1].convArg, masterCalls[0].convId, 'Master keeps continuous conversationId across Goal rounds');
+    assert.equal(masterCalls[1].hasGroundTruthWarning, true, 'Round 2 Master prompt must contain Ground-Truth Guard score gap feedback');
+
+    assert.equal(clayCalls.length, 2);
+    assert.equal(scoringCalls.length, 2);
+    for (const wc of [...clayCalls, ...scoringCalls]) {
+      assert.equal(wc.convArg, '', `Worker ${wc.role} seq=${wc.seq} MUST NOT receive --conversation (zero stale history!)`);
+    }
+    const allWorkerConvs = [...clayCalls, ...scoringCalls].map(w => w.convId);
+    assert.equal(
+      new Set([masterCalls[0].convId, ...allWorkerConvs]).size,
+      5,
+      `Master + clay#1 + scoring#1 + clay#2 + scoring#2 must ALL have 5 distinct conversationIds: ${allWorkerConvs}`
+    );
+
+    assert.equal(clayCalls[1].hasBuildScriptHint, true, 'Round 2 fresh clay worker must receive existing work/<id>_clay_build.py path');
+    assert.equal(clayCalls[1].hasBoardHint, true, 'Round 2 fresh clay worker must receive Round 1 audit board PNG path');
+    assert.equal(clayCalls[1].hasThreshold88, true, 'Fresh clay worker must see exact 88% threshold');
+    assert.equal(clayCalls[1].hasRepairAction, true, 'Round 2 fresh clay worker must see Round 1 repairActions');
+
+    // Verify per-dispatch archived logs & freshSession metadata
+    const snap = await (await fetch(`${srv.url}/api/agy/sessions`, {headers: baseHeaders})).json();
+    assert.equal(snap.dispatches.length, 4);
+    assert.deepEqual(snap.dispatches.map(d => [d.stage, d.goalRound, d.freshSession]), [
+      ['clay', 1, true],
+      ['scoring', 1, true],
+      ['clay', 2, true],
+      ['scoring', 2, true],
+    ]);
+    for (const d of snap.dispatches) {
+      assert.ok(Array.isArray(d.logs) && d.logs.length > 0, `Dispatch ${d.id} must archive per-dispatch logs`);
+      assert.ok(typeof d.durationMs === 'number' && d.durationMs >= 0);
+    }
+
+    // 2. Verify GOAL_WAITING_USER_MARKER pauses cleanly in Round 1
+    const wRes = await fetch(`${srv.url}/api/agy/master/run`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        userMessage: '__WAITING_USER_TEST__',
+        locale: 'en',
+        goalMode: true,
+        maxGoalRounds: 5,
+        freshWorkers: true,
+      }),
+    });
+    const wJson = await wRes.json();
+    assert.equal(wRes.status, 200);
+    assert.equal(wJson.goalRoundsRan, 1);
+    assert.equal(wJson.goalStatus, 'waiting_user');
+
+    sseAc.abort();
+    await ssePromise;
+    assert.ok(sseEvents.some(e => e.event === 'goal-round' && e.round === 2 && e.goalStatus === 'completed'));
+  } finally {
+    try { sseAc.abort(); } catch {}
+    await ssePromise.catch(() => {});
+    srv.server.closeAllConnections?.();
     await new Promise(resolve => srv.server.close(() => resolve()));
     for (const [k, v] of Object.entries(prevEnv)) {
       if (v === undefined) delete process.env[k];

@@ -6001,8 +6001,8 @@ export function initNodeCanvas(hooks) {
       autoLoopBtn.dataset.compactKeep = '1';
       autoLoopBtn.style.justifyContent = 'center';
       autoLoopBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      autoLoopBtn.textContent = tr('🔁 跨会话自动闭环 (建模↔打分)', '🔁 Auto Cross-Session Loop (Model↔Score)');
-      autoLoopBtn.title = tr('自动在建模/上色独立会话与打分独立会话之间循环迭代直至达到分数阈值', 'Alternate isolated modeling/coloring and scoring agy sessions until score target passes');
+      autoLoopBtn.textContent = tr('🎯 Goal 自动闭环达标 (每次新会话)', '🎯 Goal Auto-Loop (Fresh Sessions)');
+      autoLoopBtn.title = tr('主控与建模/打分会话循环迭代：每次建模、上色与打分均以全新净会话运行直至达到分数阈值', 'Run autonomous modeling <-> scoring closed-loop using brand-new isolated sessions per iteration until threshold passes');
       autoLoopBtn.onclick = () => void hooks.runAgyClosedLoop?.(node.id);
       body.append(autoLoopBtn);
 
