@@ -2204,32 +2204,41 @@ app.whenReady().then(async () => {
         const opened = !drawer.hidden;
         const tabs = [...document.querySelectorAll('#agyStageTabs .agy-stage-tab')];
         const stageIds = tabs.map(t => t.dataset.agyStage);
+        const masterSelectedByDefault = tabs[0]?.dataset?.agyStage === 'master' && tabs[0]?.getAttribute('aria-selected') === 'true';
         const uvTab = tabs.find(t => t.dataset.agyStage === 'uv_coloring');
         uvTab?.click();
         const uvSelected = document.querySelector('#agyStageTabs .agy-stage-tab[data-agy-stage="uv_coloring"]')?.getAttribute('aria-selected') === 'true';
+        document.getElementById('agyBackToMasterBtn')?.click();
+        const masterRestored = document.querySelector('#agyStageTabs .agy-stage-tab[data-agy-stage="master"]')?.getAttribute('aria-selected') === 'true';
         const hasFollowupInput = !!document.getElementById('agyFollowupInput');
         const hasResetBtn = !!document.getElementById('agyDrawerResetBtn');
         document.getElementById('agyDrawerCloseBtn')?.click();
         const closed = drawer.hidden === true;
         return {
-          ok: Boolean(opened && stageIds.join(',') === 'split,views,clay,uv_coloring,scoring' && uvSelected && hasFollowupInput && hasResetBtn && closed),
-          opened, stageIds, uvSelected, hasFollowupInput, hasResetBtn, closed,
+          ok: Boolean(opened && stageIds.join(',') === 'master,split,views,clay,uv_coloring,scoring' && masterSelectedByDefault && uvSelected && masterRestored && hasFollowupInput && hasResetBtn && closed),
+          opened, stageIds, masterSelectedByDefault, uvSelected, masterRestored, hasFollowupInput, hasResetBtn, closed,
         };
       })()`);
       const apiHost = new URL(workbenchSrv.url).host;
       const capJson = await (await fetch(`${workbenchSrv.url}/api/capabilities`, { headers: { host: apiHost } })).json();
       const agyStatusJson = await (await fetch(`${workbenchSrv.url}/api/agy/status`, { headers: { host: apiHost } })).json();
       const agySessJson = await (await fetch(`${workbenchSrv.url}/api/agy/sessions`, { headers: { host: apiHost } })).json();
+      const agySummaryJson = await (await fetch(`${workbenchSrv.url}/api/agy/graph-summary`, { headers: { host: apiHost } })).json();
       wbCheck.agyCliSplitSessionsOk = Boolean(
         agyDrawerCheck?.ok &&
         capJson?.version === '2.6.0-beta.1' &&
+        capJson?.agyArchitecture === 'master-dispatch' &&
         Array.isArray(capJson?.agyStages) && capJson.agyStages.length === 5 &&
         agyStatusJson?.ok === true && Array.isArray(agyStatusJson?.stages) && agyStatusJson.stages.length === 5 &&
         agySessJson?.ok === true &&
-        ['split', 'views', 'clay', 'uv_coloring', 'scoring'].every(k => Boolean(agySessJson?.sessions?.[k]))
+        agySessJson?.architecture === 'master-dispatch' &&
+        Boolean(agySessJson?.master) &&
+        Array.isArray(agySessJson?.dispatches) &&
+        ['split', 'views', 'clay', 'uv_coloring', 'scoring'].every(k => Boolean(agySessJson?.sessions?.[k])) &&
+        agySummaryJson?.ok === true
       );
       if (!wbCheck.agyCliSplitSessionsOk) {
-        wbCheck.agyCliDebug = { agyDrawerCheck, capJson, agyStatusJson, agySessJson };
+        wbCheck.agyCliDebug = { agyDrawerCheck, capJson, agyStatusJson, agySessJson, agySummaryJson };
       }
 
       const sessRes = await fetch(`${workbenchSrv.url}/api/session`, { headers: { host: new URL(workbenchSrv.url).host } });

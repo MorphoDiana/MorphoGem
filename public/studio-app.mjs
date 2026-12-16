@@ -764,17 +764,17 @@ const hooks = {
     isRequestingViews: () => viewsRequestInFlight,
     reopenPromptDialog: () => {
       if (agyUiCtrl) {
-        agyUiCtrl.openDrawer(state.lockState?.stage || null);
+        agyUiCtrl.openDrawer('master');
       } else if (state.lastPromptText) {
         promptTextarea.value = state.lastPromptText;
         promptDlg.showModal();
       } else {
-        void hooks.runAgyStage(
-          state.lockState?.stage || null,
-          Array.isArray(state.lockState.targetNodeIds) && state.lockState.targetNodeIds.length
+        void hooks.runAgyMaster({
+          intentStage: state.lockState?.stage || null,
+          targetNodeIds: Array.isArray(state.lockState.targetNodeIds) && state.lockState.targetNodeIds.length
             ? state.lockState.targetNodeIds
-            : null
-        );
+            : null,
+        });
       }
     },
     cancelActiveRequest: async () => {
@@ -783,7 +783,7 @@ const hooks = {
       updateLockStateFromRequest(null);
       if (promptDlg.open) promptDlg.close();
       void agyUiCtrl?.refreshSessions?.();
-      showToast(tr('⏹ 已停止当前 agy 会话并解除节点锁定', '⏹ Stopped active agy session & unlocked'));
+      showToast(tr('⏹ 已停止当前主控与子会话并解除节点锁定', '⏹ Stopped active agy sessions & unlocked'));
     },
     unlockNodes: async (nodeIds = []) => {
       try {
@@ -797,7 +797,7 @@ const hooks = {
         if (!data.request && promptDlg.open) promptDlg.close();
         showToast(
           nodeIds.length === 1
-            ? tr('🔓 已解锁该节点，现在可自由编辑或重新启动会话', '🔓 Node unlocked!')
+            ? tr('🔓 已解锁该节点，现在可自由编辑或重新派发', '🔓 Node unlocked!')
             : tr(`🔓 已解锁 ${nodeIds.length || '全部'} 个节点`, `🔓 Unlocked ${nodeIds.length || 'all'} nodes!`)
         );
       } catch {
@@ -810,7 +810,127 @@ const hooks = {
     await fetch('/api/session/cancel', {method: 'POST'}).catch(() => {});
     updateLockStateFromRequest(null);
     void agyUiCtrl?.refreshSessions?.();
-    showToast(tr('⏹ 已停止当前 agy CLI 会话并解除锁定', '⏹ Stopped agy CLI run & unlocked'));
+    showToast(tr('⏹ 已停止当前主控与派发子会话并解除锁定', '⏹ Stopped agy master/worker runs & unlocked'));
+  },
+  runAgyMaster: async ({intentStage = null, targetNodeIds = null, userMessage = '', forceNewSession = false} = {}) => {
+    if (viewsRequestInFlight) {
+      showToast(tr('主控会话正在执行调度，请稍候或先点击停止', 'Master Studio session is already running.'));
+      return;
+    }
+    viewsRequestInFlight = true;
+    canvasCtrl?.render?.();
+    try {
+      await pollSessionStatus();
+      const g = ensureNodeGraph(state.project);
+      const validIntent = AGY_STAGE_IDS.includes(intentStage) ? intentStage : null;
+      const trimmedMsg = String(userMessage || '').trim();
+
+      // Skip strict gate checks during freeform chat so the user can always converse with Master Studio
+      if (!trimmedMsg) {
+        const selection = selectAgyStageExecution(g, targetNodeIds, validIntent);
+        if (!validIntent && selection.awaitConfirm && selection.pendingConfirmNodes?.length) {
+          showToast(
+            tr(
+              `⏳ 还有 ${selection.pendingConfirmNodes.length} 个拆分件待确认定稿！请先点击节点上的「✓ 确认此拆分件定稿」后再派发多视图。`,
+              `⏳ ${selection.pendingConfirmNodes.length} split part(s) await confirmation before dispatching views.`
+            ),
+            5200
+          );
+          return;
+        }
+        if (selection.stage === 'views') {
+          const blocked = selection.targets.find(t => {
+            if (t.type !== 'part_views' && t.type !== 'balance_views') return false;
+            const se = incomingEdges(g, t.id, 'source')[0];
+            const up = se ? getNode(g, se.fromNode) : null;
+            return up?.type === 'part_design' && (!up.data?.image?.sha256 || (up.params?.requireConfirm && !up.data?.confirmed));
+          });
+          if (blocked) {
+            const se = incomingEdges(g, blocked.id, 'source')[0];
+            const up = se ? getNode(g, se.fromNode) : null;
+            const needsConfirmOnly = Boolean(up?.data?.image?.sha256 && up?.params?.requireConfirm && !up.data?.confirmed);
+            showToast(
+              needsConfirmOnly
+                ? tr(
+                    `请先在「${up?.params?.partName || up?.id}」卡片点击「✓ 确认此拆分件定稿」后再派发做视图！`,
+                    `Click "Confirm Part Design" on "${up?.params?.partName || up?.id}" before dispatching views!`
+                  )
+                : tr(
+                    `请先完成上游拆分件节点「${up?.params?.partName || up?.id}」，再派发「${blocked.params?.partName || blocked.id}」！`,
+                    `Complete upstream Part Design node "${up?.params?.partName || up?.id}" before dispatching "${blocked.params?.partName || blocked.id}"!`
+                  ),
+              5200
+            );
+            return;
+          }
+        }
+        const srcNode = g.nodes.find(n => n.type === 'source_image');
+        const allTargetsSelfReady = selection.stage === 'scoring' || selection.subStage === 'clay_assembly' || (
+          selection.targets.length > 0 && selection.targets.every(t => {
+            if (t.type === 'blender_model' || t.type === 'model_scorer' || t.type === 'clay_assembly' || t.type === 'tripo_retexture') {
+              const pv = resolveUpstreamViewsNode(g, t.id);
+              return Boolean(t.type === 'clay_assembly' || (pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256)));
+            }
+            if (t.type === 'part_design' && t.data?.image?.sha256) return true;
+            const se = incomingEdges(g, t.id, 'source')[0];
+            const up = se ? getNode(g, se.fromNode) : null;
+            return Boolean(up?.data?.image?.sha256);
+          })
+        );
+        if (!srcNode?.data?.image?.sha256 && !allTargetsSelfReady) {
+          showToast(tr('请先在左侧「主立绘」节点上传一张角色或物件原画！', 'Please upload a Source Concept Image on the canvas first!'));
+          return;
+        }
+      }
+
+      agyUiCtrl?.openDrawer?.('master');
+      setSaveBadge('saving', tr('主控会话正在调度…', 'Master orchestrating...'));
+      pruneUnusedGraphDocuments(state.project, state.files);
+      const packed = await packProject(state.project, state.files);
+      hasUnsavedLocalEdits = false;
+      lastSavedDocsKey = computeProjectDocsKey(packed.project);
+      recordSyncedSnapshot(packed.project);
+
+      const headers = {
+        'Content-Type': 'application/octet-stream',
+        'X-Locale': getLocale(),
+      };
+      if (validIntent) headers['X-Intent-Stage'] = validIntent;
+      if (Array.isArray(targetNodeIds) && targetNodeIds.length) {
+        headers['X-Target-Nodes'] = targetNodeIds.join(',');
+      }
+      if (trimmedMsg) headers['X-User-Message'] = encodeURIComponent(trimmedMsg);
+      if (forceNewSession) headers['X-Force-New'] = '1';
+
+      const res = await fetch('/api/agy/master/run', {method: 'POST', headers, body: packed.bytes});
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 400 && data.code === 'AGY_NOT_FOUND') {
+          showToast(tr('未检测到可用的 agy CLI，请在设置中配置或扫描 agy 路径！', 'agy CLI not found; please configure or scan it in Settings!'), 5200);
+          openSettingsModal();
+          return;
+        }
+        throw Error(data.error || `Master agy run failed (${res.status})`);
+      }
+
+      if (data.session?.lastPrompt) state.lastPromptText = data.session.lastPrompt;
+      const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
+      await syncExternalDiskChangesFromServer({sessionData: sessJson});
+      await fetch('/api/session/ack', {method: 'POST'}).catch(() => {});
+      updateLockStateFromRequest(null);
+      await agyUiCtrl?.refreshSessions?.();
+      setSaveBadge('saved');
+      showToast(tr('✓ 主控会话本轮调度与总结已完成！', '✓ Master Studio orchestration complete!'), 4200);
+    } catch (err) {
+      setSaveBadge('idle');
+      const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
+      await syncExternalDiskChangesFromServer({sessionData: sessJson}).catch(() => {});
+      await agyUiCtrl?.refreshSessions?.();
+      showToast(err?.message || String(err), 5200);
+    } finally {
+      viewsRequestInFlight = false;
+      canvasCtrl?.render?.();
+    }
   },
   runAgyStage: async (stageId = null, targetNodeIds = null, options = {}) => {
     if (viewsRequestInFlight) {
@@ -1029,7 +1149,12 @@ const hooks = {
     );
   },
   requestGraphViews: async (targetNodeIds = null, options = {}) => {
-    return hooks.runAgyStage(null, targetNodeIds, options);
+    return hooks.runAgyMaster({
+      intentStage: options?.stage || null,
+      targetNodeIds,
+      userMessage: options?.userMessage || '',
+      forceNewSession: Boolean(options?.forceNewSession),
+    });
   },
   runLocalScorer: async scorerNodeId => {
     const g = ensureNodeGraph(state.project);
@@ -1312,7 +1437,7 @@ function applyLocaleToDOM() {
   setTxt('#ngInspectAllViewsBtn .bl-menu-label', '🔍 全图多视图总览', '🔍 All-Views Matrix');
   setTxt('#ngExportViewsBtn .bl-menu-label', '📤 导出部件多视图 (.zip)…', '📤 Export Part Views (.zip)...');
   setTxt('#ngBlenderMcpBtn', '🔧 本地引擎', '🔧 Local Engines');
-  setTxt('#ngAgySessionsBtn', '🤖 会话控制台 (5)', '🤖 agy Sessions (5)');
+  setTxt('#ngAgySessionsBtn', '🧠 AI 主控会话', '🧠 Master AI');
   setTxt('#ngRunAllTripo .bl-menu-label', '▶ 批量运行旧版 Tripo 节点', '▶ Batch Run Tripo Nodes');
   canvasCtrl?.render?.();
   setTxt(

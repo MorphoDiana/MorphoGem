@@ -14,6 +14,13 @@ export const GRAPH_VIEWS_4 = Object.freeze(['front', 'left', 'right', 'back']);
 export const GRAPH_VIEWS_3 = Object.freeze(['front', 'side', 'back']);
 export const BLENDER_MODEL_STAGES = Object.freeze(['clay', 'clay_assembly', 'coloring', 'material']);
 
+export const AGY_MASTER_SESSION_META = Object.freeze({
+  id: 'master',
+  icon: '🧠',
+  zh: '主控会话',
+  en: 'Master Studio',
+});
+
 export const AGY_SESSION_STAGES = Object.freeze([
   {id: 'split', icon: '✂️', zh: '拆分图', en: 'Part Split'},
   {id: 'views', icon: '📐', zh: '做视图', en: 'Multi-Views'},

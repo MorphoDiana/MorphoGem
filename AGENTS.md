@@ -14,17 +14,19 @@
 
 ---
 
-## 2. In-App Antigravity CLI (`agy`) 5-Isolated-Session Workflow
+## 2. In-App Antigravity CLI (`agy`) Master + Dispatched Worker Architecture
 
-MorphoGem runs all AI stages natively inside the application by spawning the user's local `agy` CLI in headless streaming mode (`--input-format stream-json --output-format stream-json`) with `--add-dir <projectDir>`. **No cross-software copy-paste or external MCP servers are required.**
+MorphoGem runs all AI stages natively inside the application using the user's local `agy` CLI (`--input-format stream-json --output-format stream-json --add-dir <projectDir>`). **No cross-software copy-paste or external MCP servers are required.**
 
-Each project maintains **5 strictly isolated `agy` conversations** persisted in `<projectDir>/work/agy-sessions.json`:
+Each project persists its session state in `<projectDir>/work/agy-sessions.json` using a **single primary Master Studio conversation + 5 on-demand dispatched specialist workers**:
 
-1. **`split` (拆分图 / Split & Refine)** — `auto_split` BOM planning + `part_design` isolation/refinement (`register-auto-split`, `register-designs`, `align_views.py --single`).
-2. **`views` (做视图 / Orthographic Views)** — `part_views` / `balance_views` 4/6-view orthographic decomposition (`align_views.py`, `register-views`).
-3. **`clay` (做白模 / Clay Modeling & Assembly)** — `blender_model` (`clay` / `clay_assembly`) + `clay_assembly` via `scripts/blender-ops-cli.mjs run-bmesh` / `clay-assembly-check` + `node-graph-cli.mjs register-blender-stage` / `register-clay-assembly`.
-4. **`uv_coloring` (上色展UV / UV & Coloring)** — `blender_model` (`coloring` / `material`) via `scripts/blender-ops-cli.mjs apply-uv-coloring` / `apply-pbr-material`.
-5. **`scoring` (打分 / Render & Audit)** — Local Blender rendering + Python V2/5D quantitative scoring (`node-graph-cli.mjs score-blender-node`) followed by a read-only visual critique logged with `scripts/blender-ops-cli.mjs write-scoring-audit`.
+- **Primary Master Conversation (`master` — 主控会话)**: Handles user conversation, overall pipeline planning, inspecting live node-graph state (`scripts/agy-dispatch-cli.mjs status`), and dispatching specialist workers without bloating the main context window.
+- **Dispatched Specialist Workers** (spawned on demand by Master via `scripts/agy-dispatch-cli.mjs dispatch --stage <stage>`):
+  1. **`split` (拆分图 / Split & Refine)** — `auto_split` BOM planning + `part_design` isolation/refinement (`register-auto-split`, `register-designs`, `align_views.py --single`).
+  2. **`views` (做视图 / Orthographic Views)** — `part_views` / `balance_views` 4/6-view orthographic decomposition (`align_views.py`, `register-views`).
+  3. **`clay` (做白模 / Clay Modeling & Assembly)** — `blender_model` (`clay` / `clay_assembly`) + `clay_assembly` via `scripts/blender-ops-cli.mjs run-bmesh` / `clay-assembly-check` + `node-graph-cli.mjs register-blender-stage` / `register-clay-assembly`.
+  4. **`uv_coloring` (上色展UV / UV & Coloring)** — `blender_model` (`coloring` / `material`) via `scripts/blender-ops-cli.mjs apply-uv-coloring` / `apply-pbr-material`.
+  5. **`scoring` (打分 / Render & Audit)** — Local Blender rendering + Python V2/5D quantitative scoring (`node-graph-cli.mjs score-blender-node`) followed by a read-only visual critique logged with `scripts/blender-ops-cli.mjs write-scoring-audit`.
 
 ### Required Skill References per Stage
 - `split` / `views`: [`skills/morphogem-auto-split-bom/SKILL.md`](skills/morphogem-auto-split-bom/SKILL.md), [`skills/morphogem-part-split-refine/SKILL.md`](skills/morphogem-part-split-refine/SKILL.md), [`skills/morphogem-orthographic-views/SKILL.md`](skills/morphogem-orthographic-views/SKILL.md), [`skills/morphogem-albedo-shading/SKILL.md`](skills/morphogem-albedo-shading/SKILL.md), [`skills/morphogem-alpha-alignment/SKILL.md`](skills/morphogem-alpha-alignment/SKILL.md).

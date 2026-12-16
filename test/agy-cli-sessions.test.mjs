@@ -11,6 +11,7 @@ import zlib from 'node:zlib';
 
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
 import {
+  AGY_MASTER_SESSION_META,
   AGY_SESSION_STAGES,
   AGY_STAGE_IDS,
   ensureNodeGraph,
@@ -24,6 +25,8 @@ import {
 } from '../public/node-graph.mjs';
 import {
   buildStageSessionPrompt,
+  buildGraphStatusSummary,
+  buildMasterSessionPrompt,
   computeLockedNodesForStage,
 } from '../public/node-graph-prompts.mjs';
 import {startMorphoGemServer} from '../server.mjs';
@@ -34,6 +37,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const CLI_PATH = path.join(REPO_ROOT, 'scripts', 'node-graph-cli.mjs');
 const BLENDER_OPS_CLI_PATH = path.join(REPO_ROOT, 'scripts', 'blender-ops-cli.mjs');
+const DISPATCH_CLI_PATH = path.join(REPO_ROOT, 'scripts', 'agy-dispatch-cli.mjs');
 
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
@@ -613,6 +617,232 @@ bpy.context.collection.objects.link(obj)
   }
 });
 
+test('Master Orchestrator prompt + real agy-dispatch-cli.mjs dispatches isolated workers without 409 deadlock', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-agy-master-'));
+  const projectsDir = path.join(tmp, 'projects');
+  const settingsFile = path.join(tmp, 'settings.json');
+  const sessionFile = path.join(tmp, 'session.json');
+  const mockAgyPath = path.join(tmp, 'mock-agy.mjs');
+  const logFile = path.join(tmp, 'master-calls.jsonl');
+  await fs.mkdir(projectsDir, {recursive: true});
+
+  const masterMockSource = `
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const args = process.argv.slice(2);
+const logFile = process.env.MORPHOGEM_AGY_LOG || '';
+
+if (args.includes('--version')) { console.log('agy 2.6.0-mock'); process.exit(0); }
+if (args[0] === 'login' && args.includes('--status')) { console.log('Authenticated as mock@morphogem.local'); process.exit(0); }
+if (args[0] === 'models') { console.log('gemini-2.5-pro\\tGemini 2.5 Pro'); process.exit(0); }
+
+let rawIn = '';
+for await (const chunk of process.stdin) rawIn += chunk.toString('utf8');
+let promptText = rawIn;
+try {
+  const firstLine = rawIn.split(/\\r?\\n/).find(l => l.trim());
+  const parsed = JSON.parse(firstLine || '{}');
+  if (parsed?.message?.content) promptText = parsed.message.content;
+} catch {}
+
+const convIdx = args.indexOf('--conversation');
+const convArg = convIdx >= 0 ? (args[convIdx + 1] || '') : '';
+let seq = 1;
+const seqFile = logFile ? logFile + '.seq' : '';
+if (seqFile) {
+  try { seq = Number(fsSync.readFileSync(seqFile, 'utf8')) + 1; } catch {}
+  fsSync.writeFileSync(seqFile, String(seq), 'utf8');
+}
+const isMaster = promptText.includes('Master Studio AI Orchestrator') || promptText.includes('MorphoGem 主控会话调度官');
+const roleTag = isMaster ? 'master' : 'worker';
+const convId = convArg || (roleTag + '-conv-' + seq + '-' + Math.random().toString(36).slice(2, 6));
+
+if (logFile) {
+  await fs.appendFile(logFile, JSON.stringify({roleTag, convArg, convId, origin: process.env.MORPHOGEM_ORIGIN || ''}) + '\\n', 'utf8');
+}
+
+process.stdout.write(JSON.stringify({event: 'init', conversation_id: convId}) + '\\n');
+
+if (isMaster && !promptText.includes('__SKIP_DISPATCH__')) {
+  const dispatchCli = ${JSON.stringify(DISPATCH_CLI_PATH)};
+  const rSplit = await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'split', '--task', 'Plan character split']);
+  const rViews = await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'views', '--task', 'Render orthographic views']);
+  process.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: {step_index: 1, step_type: 'tool', tool_name: 'agy_dispatch', state: 'DONE', duration_seconds: 0.25}
+  }) + '\\n');
+  const summaryMsg = 'Master dispatched split & views: ' + JSON.parse(rSplit.stdout).dispatchId + ' / ' + JSON.parse(rViews.stdout).dispatchId;
+  process.stdout.write(JSON.stringify({
+    event: 'result',
+    result: {conversation_id: convId, status: 'SUCCESS', response: summaryMsg, usage: {total_tokens: 200}}
+  }) + '\\n');
+  process.exit(0);
+}
+
+process.stdout.write(JSON.stringify({
+  event: 'result',
+  result: {conversation_id: convId, status: 'SUCCESS', response: roleTag + ' finished turn ' + convId, usage: {total_tokens: 90}}
+}) + '\\n');
+`;
+  await fs.writeFile(mockAgyPath, masterMockSource, 'utf8');
+
+  const prevEnv = {
+    MORPHOGEM_AGY_CLI: process.env.MORPHOGEM_AGY_CLI,
+    MORPHOGEM_AGY_LOG: process.env.MORPHOGEM_AGY_LOG,
+    MORPHOGEM_SETTINGS_FILE: process.env.MORPHOGEM_SETTINGS_FILE,
+    BLENDER: process.env.BLENDER,
+    MORPHOGEM_NO_BLENDER: process.env.MORPHOGEM_NO_BLENDER,
+  };
+  process.env.MORPHOGEM_AGY_CLI = mockAgyPath;
+  process.env.MORPHOGEM_AGY_LOG = logFile;
+  process.env.MORPHOGEM_SETTINGS_FILE = settingsFile;
+  process.env.BLENDER = '';
+  process.env.MORPHOGEM_NO_BLENDER = '1';
+
+  const srv = await startMorphoGemServer({
+    port: 0,
+    host: '127.0.0.1',
+    sessionOptions: {directory: projectsDir, stateFile: sessionFile},
+  });
+  const baseHeaders = {host: new URL(srv.url).host};
+
+  try {
+    assert.equal(AGY_MASTER_SESSION_META.id, 'master');
+    const {proj, files, autoSplit, designs, views} = await setupSamplePipelineProject(tmp);
+    const summary = buildGraphStatusSummary(proj);
+    assert.equal(summary.nextStage, 'split');
+
+    for (const loc of ['zh-CN', 'en']) {
+      const mp = buildMasterSessionPrompt({
+        appRoot: REPO_ROOT,
+        project: proj,
+        projectPath: path.join(tmp, 'sample.mgem'),
+        projectDir: tmp,
+        serverOrigin: srv.url,
+        intentStage: 'split',
+        targetNodeIds: [autoSplit.id],
+        locale: loc,
+      });
+      assert.ok(mp.includes('agy-dispatch-cli.mjs'));
+      assert.ok(mp.includes(srv.url));
+      assert.ok(!mp.includes('mgem-session.mjs'));
+      assert.ok(!mp.includes('mcp__'));
+      assert.ok(!JP_KR_REGEX.test(mp));
+      assert.ok(!PERSONAL_DRIVE_REGEX.test(mp));
+    }
+
+    autoSplit.data.bomParts = [{partId: 'head', partName: 'Head', surfaceType: 'organic', symmetryX: true, viewCount: 4}];
+    autoSplit.data.completedStamp = nodeInputStamp(ensureNodeGraph(proj), autoSplit.id);
+    for (const d of designs) {
+      d.data.image = await registerGraphDocument(proj, files, `${d.id}.png`, PNG_1X1, d.id);
+      d.data.confirmed = true;
+    }
+    for (const pv of views) {
+      for (const k of getViewKeysForNode(pv)) {
+        pv.data.views[k] = await registerGraphDocument(proj, files, `${pv.id}_${k}.png`, PNG_1X1, `${pv.id}-${k}`);
+      }
+    }
+    const packed = await packProject(proj, files);
+    const openRes = await fetch(`${srv.url}/api/session/open`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/octet-stream'},
+      body: packed.bytes,
+    });
+    assert.equal(openRes.status, 200);
+
+    // Check agy-dispatch-cli status command
+    const {stdout: statusOut} = await execFileAsync(process.execPath, [DISPATCH_CLI_PATH, 'status', '--origin', srv.url]);
+    const statusJson = JSON.parse(statusOut);
+    assert.equal(statusJson.ok, true);
+    assert.ok(statusJson.summary?.projectName);
+
+    // Connect SSE to record dispatch + master completion events
+    const ac = new AbortController();
+    const sseEvents = [];
+    const ssePromise = (async () => {
+      const sseRes = await fetch(`${srv.url}/api/agy/events`, {headers: baseHeaders, signal: ac.signal});
+      const reader = sseRes.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, {stream: true});
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const p of parts) {
+          const line = p.split('\n').find(l => l.startsWith('data:'));
+          if (line) sseEvents.push(JSON.parse(line.slice(5).trim()));
+        }
+      }
+    })().catch(() => {});
+
+    // Run Master Session -> which spawns real agy-dispatch-cli -> /api/agy/dispatch -> isolated workers!
+    const mRes = await fetch(`${srv.url}/api/agy/master/run`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({userMessage: 'Split the character and make views', locale: 'en'}),
+    });
+    const mJson = await mRes.json();
+    assert.equal(mRes.status, 200, `Master run failed: ${JSON.stringify(mJson)}`);
+    assert.equal(mJson.stage, 'master');
+    assert.ok(mJson.session.conversationId.startsWith('master-conv-'));
+
+    const snap = await (await fetch(`${srv.url}/api/agy/sessions`, {headers: baseHeaders})).json();
+    assert.equal(snap.architecture, 'master-dispatch');
+    assert.equal(snap.dispatches.length, 2);
+    assert.equal(snap.dispatches[0].stage, 'split');
+    assert.equal(snap.dispatches[0].dispatchedBy, 'master');
+    assert.equal(snap.dispatches[0].status, 'completed');
+    assert.equal(snap.dispatches[1].stage, 'views');
+    assert.equal(snap.dispatches[1].status, 'completed');
+
+    const threeConvs = [
+      snap.master.conversationId,
+      snap.sessions.split.conversationId,
+      snap.sessions.views.conversationId,
+    ];
+    assert.equal(new Set(threeConvs).size, 3, `Master + split + views MUST have 3 distinct conversationIds: ${threeConvs}`);
+    assert.ok(snap.master.logs.some(e => e.kind === 'user'));
+    assert.equal(snap.master.logs.filter(e => e.kind === 'dispatch' && e.status === 'completed').length, 2);
+
+    // Master follow-up turn reuses master.conversationId cleanly
+    const mFollow = await (await fetch(`${srv.url}/api/agy/master/run`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({userMessage: '__SKIP_DISPATCH__ Summarize current assets', locale: 'en'}),
+    })).json();
+    assert.equal(mFollow.session.conversationId, snap.master.conversationId);
+    assert.equal(mFollow.session.turnCount, 2);
+
+    // Reset master clears only master + dispatch cards without clearing worker sessions
+    const rstMaster = await (await fetch(`${srv.url}/api/agy/reset-session`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({stage: 'master'}),
+    })).json();
+    assert.equal(rstMaster.master.conversationId, '');
+    assert.equal(rstMaster.sessions.split.conversationId, snap.sessions.split.conversationId);
+
+    ac.abort();
+    await ssePromise;
+    assert.ok(sseEvents.some(e => e.event === 'dispatch-start' && e.stage === 'split'));
+    assert.ok(sseEvents.some(e => e.event === 'dispatch-complete' && e.stage === 'views'));
+    assert.ok(sseEvents.some(e => e.event === 'run-complete' && e.stage === 'master'));
+  } finally {
+    await new Promise(resolve => srv.server.close(() => resolve()));
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
+  }
+});
+
 test('Zero JP/KR chars & zero hardcoded drive paths across all new/modified agy CLI modules', async () => {
   const files = [
     'server.mjs',
@@ -621,6 +851,7 @@ test('Zero JP/KR chars & zero hardcoded drive paths across all new/modified agy 
     'server-node-graph.mjs',
     'server-agy-cli.mjs',
     'scripts/blender-ops-cli.mjs',
+    'scripts/agy-dispatch-cli.mjs',
     'scripts/node-graph-cli.mjs',
     'public/agy-sessions-ui.mjs',
     'public/studio-app.mjs',

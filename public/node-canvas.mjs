@@ -173,8 +173,8 @@ export function initNodeCanvas(hooks) {
       <div class="ng-toolbar-group">
         <button type="button" id="ngGalleryBtn" class="ng-btn cyan" title="同屏展开全角色所有拆分件与正交多视图效果图总览画廊">🖼️ 效果总览</button>
         <button type="button" id="ngBlenderMcpBtn" class="ng-btn emerald" title="查看本机 agy CLI 与 Blender 本地引擎运行状态">🔧 本地引擎</button>
-        <button type="button" id="ngAgySessionsBtn" class="ng-btn cyan" title="打开 software-native agy CLI 五阶段独立会话控制台（拆分图 / 做视图 / 做白模 / 上色展UV / 打分）">🤖 会话控制台 (5)</button>
-        <button type="button" id="ngRequestViews" class="ng-btn primary">✂️ 运行拆分图 (agy)</button>
+        <button type="button" id="ngAgySessionsBtn" class="ng-btn cyan" title="打开软件内 AI 主控会话面板：统一对话调度并按需派发专职子会话制作资源">🧠 AI 主控会话</button>
+        <button type="button" id="ngRequestViews" class="ng-btn primary">🧠 主会话派发：拆分图</button>
       </div>
     </div>
     <div class="ng-exec-banner" id="ngExecBanner" hidden>
@@ -354,9 +354,9 @@ export function initNodeCanvas(hooks) {
       <button type="button" id="bmcpLaunchBtn" class="ng-btn emerald">🚀 启动可视化 Blender 视口 (:9879)</button>
       <button type="button" id="bmcpRefreshBtn" class="ng-btn cyan">🔄 刷新引擎状态</button>
       <button type="button" id="bmcpOpenSettingsBtn" class="ng-btn primary">⚙ 配置 agy CLI 与路径</button>
-      <button type="button" id="bmcpOpenSessionsBtn" class="ng-btn">🤖 打开五会话控制台</button>
+      <button type="button" id="bmcpOpenSessionsBtn" class="ng-btn">🧠 打开 AI 主控台</button>
     </div>
-    <div style="font-size:11.5px;color:#94a3b8;margin-bottom:6px">全流程建模、UV 展开投影与渲染打分均通过 <code>scripts/blender-ops-cli.mjs</code> 与本机 <code>agy</code> CLI 五会话在软件内直接完成，无需外部 Agent 跨软件调用或 MCP 复制配置：</div>
+    <div style="font-size:11.5px;color:#94a3b8;margin-bottom:6px">全流程由单一「AI 主控会话」统一调度，并按需通过 <code>agy-dispatch-cli.mjs</code> 与 <code>blender-ops-cli.mjs</code> 派发独立子会话制作/评测资源：</div>
     <pre id="bmcpJsonPre" style="margin:0;padding:10px;border-radius:8px;background:#070b14;border:1px solid rgba(148,163,184,0.22);color:#a5f3fc;font-size:11px;overflow:auto;max-height:190px"></pre>
     <div class="dialog-actions" style="margin-top:12px;justify-content:flex-end">
       <button type="button" id="bmcpDoneBtn" class="ng-btn">关闭</button>
@@ -411,11 +411,12 @@ export function initNodeCanvas(hooks) {
         <div><strong>可视化 Blender 桥接 (127.0.0.1:${data.liveBridge?.port || 9879})：</strong> ${liveOk ? `<span style="color:#34d399">● 在线 (${data.liveBridge.blenderVersion || 'Blender Live'})</span>` : '<span style="color:#94a3b8">○ 未连接（未开启时自动以无头后台模式快速执行）</span>'}</div>
       `;
       const summaryLines = [
-        `In-App Execution Mode: agy CLI 5-Isolated-Sessions + Local Blender CLI`,
+        `In-App Execution Mode: Master Coordinator + Dispatched Worker Sessions`,
         `agy Path: ${agy?.agyPath || '(not configured)'}`,
         `Model / Effort: ${agy?.model || '(CLI default)'} / ${agy?.effort || 'default'}`,
         '',
-        '5 Isolated Sessions:',
+        'Master Orchestrator: [master] Main Studio Chat (auto-dispatches workers below)',
+        'Dispatched Worker Sub-Sessions:',
         ...AGY_SESSION_STAGES.map(s => `  - [${s.id}] ${s.zh} (${s.en})`),
       ];
       pre.textContent = summaryLines.join('\n');
@@ -1656,19 +1657,19 @@ export function initNodeCanvas(hooks) {
         const cnt = sel.pendingConfirmNodes?.length || 1;
         reqBtn.textContent = tr(`✓ 请先确认拆件定稿 (${cnt})`, `✓ Confirm Split Designs (${cnt})`);
       } else if (sel.stage === 'split') {
-        reqBtn.textContent = tr('✂️ 运行拆分图 (agy)', '✂️ Run Split (agy)');
+        reqBtn.textContent = tr('🧠 主会话派发：拆分图', '🧠 Dispatch: Split');
       } else if (sel.stage === 'views') {
-        reqBtn.textContent = tr('📐 运行做视图 (agy)', '📐 Run Views (agy)');
+        reqBtn.textContent = tr('🧠 主会话派发：做视图', '🧠 Dispatch: Views');
       } else if (sel.stage === 'clay') {
         reqBtn.textContent = sel.subStage === 'clay_assembly'
-          ? tr('🧩 运行白模预拼接 (agy)', '🧩 Run Clay Fit (agy)')
-          : tr('🗿 运行做白模 (agy)', '🗿 Run Clay Model (agy)');
+          ? tr('🧠 主会话派发：白模拼接', '🧠 Dispatch: Clay Fit')
+          : tr('🧠 主会话派发：做白模', '🧠 Dispatch: Clay');
       } else if (sel.stage === 'uv_coloring') {
-        reqBtn.textContent = tr('🎨 运行上色展UV (agy)', '🎨 Run UV & Color (agy)');
+        reqBtn.textContent = tr('🧠 主会话派发：上色展UV', '🧠 Dispatch: UV & Color');
       } else if (sel.stage === 'scoring') {
-        reqBtn.textContent = tr('🎯 运行打分会话 (agy)', '🎯 Run Scoring (agy)');
+        reqBtn.textContent = tr('🧠 主会话派发：打分', '🧠 Dispatch: Scoring');
       } else {
-        reqBtn.textContent = tr('✂️ 运行拆分图 (agy)', '✂️ Run Split (agy)');
+        reqBtn.textContent = tr('🧠 AI 主控智能推进', '🧠 Master Auto-Advance');
       }
     }
     syncExecBanner();
@@ -2459,8 +2460,8 @@ export function initNodeCanvas(hooks) {
     if (aiReqBtn) {
       aiReqBtn.hidden = aiTargetIds.length === 0;
       aiReqBtn.querySelector('span').textContent = aiTargetIds.length > 1
-        ? tr(`🤖 用 agy 独立会话运行选中的 ${aiTargetIds.length} 个节点`, `🤖 Run ${aiTargetIds.length} Selected in agy Session`)
-        : tr('🤖 用 agy 独立会话运行此节点', '🤖 Run Node in agy Session');
+        ? tr(`🧠 交由 AI 主控派发选中的 ${aiTargetIds.length} 个节点`, `🧠 Dispatch ${aiTargetIds.length} Selected via Master AI`)
+        : tr('🧠 交由 AI 主控派发此节点', '🧠 Dispatch Node via Master AI');
     }
     if (confirmBtn) {
       confirmBtn.hidden = unconfirmedDesigns.length === 0;
@@ -4887,8 +4888,8 @@ export function initNodeCanvas(hooks) {
       reqBomBtn.dataset.allowWhenLocked = '1';
       reqBomBtn.style.justifyContent = 'center';
       reqBomBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      reqBomBtn.textContent = tr('✂️ 启动拆分图会话 (BOM)', '✂️ Run Split Session (BOM)');
-      reqBomBtn.onclick = () => hooks.runAgyStage?.('split', [node.id]);
+      reqBomBtn.textContent = tr('🧠 主会话派发：拆分图 (BOM)', '🧠 Dispatch Split (BOM)');
+      reqBomBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'split', targetNodeIds: [node.id]});
 
       const spawnBtn = document.createElement('button');
       spawnBtn.type = 'button';
@@ -5189,10 +5190,10 @@ export function initNodeCanvas(hooks) {
       singleReqBtn.style.justifyContent = 'center';
       singleReqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       singleReqBtn.textContent = hasDesign
-        ? tr('✂️ 拆分图会话 · 细化此件', '✂️ Split Session · Refine Part')
-        : tr('✂️ 启动拆分图会话 (拆件)', '✂️ Run Split Session (Isolate)');
-      singleReqBtn.title = tr('在软件内「拆分图」独立 agy 会话中执行此件拆件或细化', 'Run isolation/refinement for this part in the isolated Split agy session');
-      singleReqBtn.onclick = () => hooks.runAgyStage?.('split', [node.id]);
+        ? tr('🧠 主会话派发：细化此件', '🧠 Dispatch Part Refine')
+        : tr('🧠 主会话派发：独立拆件', '🧠 Dispatch Part Split');
+      singleReqBtn.title = tr('通知 AI 主控会话派发「拆分图」子会话执行拆件或细化', 'Ask Master AI to dispatch a Split/Refine worker for this node');
+      singleReqBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'split', targetNodeIds: [node.id]});
 
       const upBtn = document.createElement('button');
       upBtn.type = 'button';
@@ -5247,11 +5248,11 @@ export function initNodeCanvas(hooks) {
         runDownBtn.dataset.allowWhenLocked = '1';
         runDownBtn.style.justifyContent = 'center';
         runDownBtn.disabled = !hasDesign || Boolean(hooks.session?.()?.isRequestingViews?.());
-        runDownBtn.textContent = tr('📐 满意 · 运行下游做视图会话', '📐 Approved · Run Views Session');
+        runDownBtn.textContent = tr('🧠 满意 · 派发下游做视图', '📐 Approved · Dispatch Views');
         runDownBtn.title = hasDesign
-          ? tr('锁定当前细化母版并启动「做视图」独立 agy 会话生成正交四视图', 'Lock this refined design and start the isolated Views agy session')
+          ? tr('由主控会话派发「做视图」子会话生成下游正交四视图', 'Dispatch Views worker for downstream nodes via Master AI')
           : tr('请先完成拆件/细化后再生成下游四视图', 'Complete split/refinement first');
-        runDownBtn.onclick = () => hooks.runAgyStage?.('views', connectedDownViews.map(v => v.id));
+        runDownBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'views', targetNodeIds: connectedDownViews.map(v => v.id)});
 
         const addMoreBtn = document.createElement('button');
         addMoreBtn.type = 'button';
@@ -5516,9 +5517,9 @@ export function initNodeCanvas(hooks) {
       singleReqBtn.dataset.allowWhenLocked = '1';
       singleReqBtn.style.justifyContent = 'center';
       singleReqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      singleReqBtn.textContent = tr('📐 运行此节点做视图会话', '📐 Run Views Session');
-      singleReqBtn.title = tr('仅针对当前节点启动软件内「做视图」agy 独立会话', 'Run the isolated Views agy session for this node');
-      singleReqBtn.onclick = () => hooks.runAgyStage?.('views', [node.id]);
+      singleReqBtn.textContent = tr('🧠 主会话派发：做视图', '🧠 Dispatch Views Worker');
+      singleReqBtn.title = tr('通过 AI 主控会话派发「做视图」独立子会话生成当前节点多视图', 'Dispatch Views worker for this node via Master AI');
+      singleReqBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'views', targetNodeIds: [node.id]});
 
       const exportNodeBtn = document.createElement('button');
       exportNodeBtn.type = 'button';
@@ -5735,11 +5736,11 @@ export function initNodeCanvas(hooks) {
       const isUvStage = stage === 'coloring' || stage === 'material';
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       reqBtn.textContent = stage === 'clay_assembly'
-        ? tr('🧩 启动白模预拼接会话 (agy)', '🧩 Run Clay Assembly Session (agy)')
+        ? tr('🧠 主会话派发：白模预拼接', '🧠 Dispatch Clay Assembly')
         : isUvStage
-          ? tr('🎨 启动上色展UV会话 (agy)', '🎨 Run UV & Coloring Session (agy)')
-          : tr('🗿 启动做白模会话 (agy)', '🗿 Run Clay Modeling Session (agy)');
-      reqBtn.onclick = () => hooks.runAgyStage?.(isUvStage ? 'uv_coloring' : 'clay', [node.id]);
+          ? tr('🧠 主会话派发：上色展UV', '🧠 Dispatch UV & Coloring')
+          : tr('🧠 主会话派发：做白模', '🧠 Dispatch Clay Model');
+      reqBtn.onclick = () => hooks.runAgyMaster?.({intentStage: isUvStage ? 'uv_coloring' : 'clay', targetNodeIds: [node.id]});
       body.append(reqBtn);
 
       if (isUvStage) {
@@ -5987,9 +5988,9 @@ export function initNodeCanvas(hooks) {
       loopBtn.dataset.allowWhenLocked = '1';
       loopBtn.style.justifyContent = 'center';
       loopBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      loopBtn.textContent = tr('🎯 启动打分会话 (agy)', '🎯 Run Scoring Session (agy)');
-      loopBtn.title = tr('在软件内「打分」独立 agy 会话中完成本地定量评分与只读视觉审计', 'Run quantitative scoring & independent read-only audit in the isolated Scoring agy session');
-      loopBtn.onclick = () => hooks.runAgyStage?.('scoring', [node.id]);
+      loopBtn.textContent = tr('🧠 主会话派发：打分', '🧠 Dispatch Scoring');
+      loopBtn.title = tr('由 AI 主控会话派发「打分」只读子会话完成定量评分与视觉审计', 'Dispatch Scoring worker for quantitative render & read-only audit via Master AI');
+      loopBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'scoring', targetNodeIds: [node.id]});
       btnRow.append(localBtn, loopBtn);
       body.append(btnRow);
 
@@ -6548,8 +6549,8 @@ export function initNodeCanvas(hooks) {
       aiFitBtn.dataset.allowWhenLocked = '1';
       aiFitBtn.style.justifyContent = 'center';
       aiFitBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      aiFitBtn.textContent = tr('🧩 启动白模拼接会话 (agy)', '🧩 Run Clay Assembly Session (agy)');
-      aiFitBtn.onclick = () => hooks.runAgyStage?.('clay', [node.id]);
+      aiFitBtn.textContent = tr('🧠 主会话派发：白模拼接', '🧠 Dispatch Clay Assembly');
+      aiFitBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'clay', targetNodeIds: [node.id]});
       body.append(aiFitBtn);
 
       if (isNodeLocked(node.id)) {

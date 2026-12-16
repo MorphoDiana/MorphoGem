@@ -60,8 +60,13 @@ export async function startMorphoGemServer({
   host = '127.0.0.1',
   sessionOptions = {},
 } = {}) {
+  let serverOrigin = '';
   const sessionMgr = createSessionManager(sessionOptions);
-  const agyMgr = createAgySessionManager({sessionMgr, appRoot: root});
+  const agyMgr = createAgySessionManager({
+    sessionMgr,
+    appRoot: root,
+    getServerOrigin: () => serverOrigin,
+  });
 
   const server = http.createServer(async (req, res) => {
     const sendJson = (code, obj) => {
@@ -90,6 +95,7 @@ export async function startMorphoGemServer({
           blenderPath: blenderPath || null,
           agyCliAvailable: Boolean(agyCliPath),
           agyCliPath: agyCliPath || null,
+          agyArchitecture: 'master-dispatch',
           agyStages: AGY_STAGE_IDS,
         });
       }
@@ -275,6 +281,7 @@ export async function startMorphoGemServer({
 
   const actualPort = server.address().port;
   const url = `http://${host}:${actualPort}`;
+  serverOrigin = url;
   return {server, port: actualPort, url, sessionMgr, agyMgr};
 }
 

@@ -2,12 +2,14 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import {spawn, execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
 import {
+  AGY_MASTER_SESSION_META,
   AGY_STAGE_IDS,
   AGY_SESSION_STAGES,
   ensureNodeGraph,
@@ -19,6 +21,8 @@ import {
 import {
   computeLockedNodesForStage,
   buildStageSessionPrompt,
+  buildGraphStatusSummary,
+  buildMasterSessionPrompt,
 } from './public/node-graph-prompts.mjs';
 import {exportInputsForProject, runScoreBlenderNode} from './scripts/node-graph-cli.mjs';
 
@@ -265,6 +269,7 @@ export async function probeAgyCliStatus() {
 
   const base = {
     ok: true,
+    architecture: 'master-dispatch',
     installed: Boolean(agyPath),
     agyPath: agyPath || '',
     configuredPath: settings.agyCliPath || '',
@@ -277,6 +282,7 @@ export async function probeAgyCliStatus() {
     autoApprove: settings.agyAutoApprove !== false,
     timeoutSec: Number.isFinite(Number(settings.agyTimeoutSec)) ? Number(settings.agyTimeoutSec) : 0,
     installCommand,
+    masterMeta: AGY_MASTER_SESSION_META,
     stages: AGY_SESSION_STAGES,
   };
   if (!agyPath) return base;
@@ -307,12 +313,17 @@ async function readBodyBuffer(req, maxBytes = 1536 * 1024 * 1024) {
   return Buffer.concat(chunks);
 }
 
-export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} = {}) {
+const MAX_DISPATCH_HISTORY = 50;
+
+export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, getServerOrigin = null} = {}) {
   const sseClients = new Set();
   let loadedProjectId = '';
   let loadedProjectDir = '';
+  let masterSession = defaultEmptyStageSession('master');
   let sessions = createEmptySessionsMap();
-  let activeRun = null; // { stage, child, aborted, loopMode }
+  let dispatches = [];
+  let masterRun = null; // { child, aborted }
+  let workerRun = null; // { stage, dispatchId, child, aborted, loopMode }
 
   function broadcastEvent(eventName, payload = {}) {
     if (!sseClients.size) return;
@@ -330,6 +341,21 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
     return dir ? path.join(path.resolve(dir), 'work', 'agy-sessions.json') : '';
   }
 
+  function getSessionObj(stageId) {
+    return stageId === 'master' ? masterSession : sessions[stageId] || null;
+  }
+
+  function normalizeLoadedSession(stageId, raw) {
+    if (!raw || typeof raw !== 'object') return defaultEmptyStageSession(stageId);
+    return {
+      ...defaultEmptyStageSession(stageId),
+      ...raw,
+      stage: stageId,
+      status: raw.status === 'running' ? 'aborted' : (raw.status || 'idle'),
+      logs: Array.isArray(raw.logs) ? raw.logs.slice(-MAX_LOGS_PER_SESSION) : [],
+    };
+  }
+
   async function ensureProjectSessionsLoaded() {
     const active = sessionMgr?.getState?.()?.active || null;
     const curId = active?.id || '';
@@ -339,22 +365,22 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
     }
     loadedProjectId = curId;
     loadedProjectDir = curDir;
+    masterSession = defaultEmptyStageSession('master');
     sessions = createEmptySessionsMap();
+    dispatches = [];
     const sf = sessionsFileForDir(curDir);
     if (sf && fsSync.existsSync(sf)) {
       try {
         const parsed = JSON.parse(await fs.readFile(sf, 'utf8'));
         const srcMap = parsed?.sessions || parsed || {};
+        masterSession = normalizeLoadedSession('master', parsed?.master || srcMap.master);
         for (const id of AGY_STAGE_IDS) {
-          if (srcMap[id] && typeof srcMap[id] === 'object') {
-            sessions[id] = {
-              ...defaultEmptyStageSession(id),
-              ...srcMap[id],
-              stage: id,
-              status: srcMap[id].status === 'running' ? 'aborted' : (srcMap[id].status || 'idle'),
-              logs: Array.isArray(srcMap[id].logs) ? srcMap[id].logs.slice(-MAX_LOGS_PER_SESSION) : [],
-            };
-          }
+          sessions[id] = normalizeLoadedSession(id, srcMap[id]);
+        }
+        if (Array.isArray(parsed?.dispatches)) {
+          dispatches = parsed.dispatches
+            .slice(-MAX_DISPATCH_HISTORY)
+            .map(d => (d?.status === 'running' ? {...d, status: 'aborted'} : d));
         }
       } catch {
         // start clean
@@ -371,10 +397,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
       Buffer.from(
         JSON.stringify(
           {
-            version: 1,
+            version: 2,
+            architecture: 'master-dispatch',
             projectId: loadedProjectId,
             updatedAt: new Date().toISOString(),
+            master: masterSession,
             sessions,
+            dispatches,
           },
           null,
           2
@@ -385,7 +414,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
   }
 
   function appendSessionLog(stageId, entry) {
-    const s = sessions[stageId];
+    const s = getSessionObj(stageId);
     if (!s) return;
     s.logs.push({
       ts: new Date().toISOString(),
@@ -396,16 +425,59 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
     }
   }
 
+  function syncMasterDispatchCard(dispatchRec) {
+    if (!dispatchRec?.id) return;
+    const existing = masterSession.logs.find(
+      e => e.kind === 'dispatch' && e.dispatchId === dispatchRec.id
+    );
+    const fields = {
+      kind: 'dispatch',
+      dispatchId: dispatchRec.id,
+      stage: dispatchRec.stage,
+      subStage: dispatchRec.subStage || dispatchRec.stage,
+      taskBrief: dispatchRec.taskBrief || '',
+      targetNodeIds: dispatchRec.targetNodeIds || [],
+      status: dispatchRec.status,
+      conversationId: dispatchRec.conversationId || '',
+      summary: dispatchRec.summary || '',
+      scoreResults: dispatchRec.scoreResults || null,
+      error: dispatchRec.error || '',
+      finishedAt: dispatchRec.finishedAt || null,
+    };
+    if (existing) {
+      Object.assign(existing, fields);
+    } else {
+      appendSessionLog('master', fields);
+    }
+  }
+
   function snapshotSessionsPayload() {
     return {
       ok: true,
+      architecture: 'master-dispatch',
       projectId: loadedProjectId || null,
-      activeStage: activeRun?.stage || null,
-      running: Boolean(activeRun),
-      loopRunning: Boolean(activeRun?.loopMode),
+      activeStage: workerRun?.stage || (masterRun ? 'master' : null),
+      activeDispatchId: workerRun?.dispatchId || null,
+      running: Boolean(masterRun || workerRun),
+      masterRunning: Boolean(masterRun),
+      workerRunning: Boolean(workerRun),
+      loopRunning: Boolean(workerRun?.loopMode),
+      masterMeta: AGY_MASTER_SESSION_META,
       stages: AGY_SESSION_STAGES,
+      master: masterSession,
       sessions,
+      dispatches,
     };
+  }
+
+  async function readGraphSummaryForPath(projectPath) {
+    try {
+      if (!projectPath || !fsSync.existsSync(projectPath)) return null;
+      const unpacked = await unpackProject(await fs.readFile(projectPath));
+      return buildGraphStatusSummary(unpacked.project);
+    } catch {
+      return null;
+    }
   }
 
   async function runSingleAgyTurn({
@@ -418,6 +490,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
     effort = '',
     autoApprove = true,
     timeoutSec = 0,
+    dispatchId = null,
   }) {
     const agyBin = await findAgyCliExecutable();
     if (!agyBin) {
@@ -442,16 +515,22 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
       cliArgs.push('--add-dir', projectDir);
     }
 
+    const originUrl = typeof getServerOrigin === 'function' ? String(getServerOrigin() || '').trim() : '';
+    const childEnv = {...process.env};
+    if (originUrl) childEnv.MORPHOGEM_ORIGIN = originUrl;
+
     const spec = buildSpawnSpec(agyBin, cliArgs, {
       cwd: projectDir,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: {...process.env},
+      env: childEnv,
     });
 
+    const isMaster = stageId === 'master';
     const child = spawn(spec.command, spec.args, spec.options);
-    if (activeRun) activeRun.child = child;
+    if (isMaster && masterRun) masterRun.child = child;
+    if (!isMaster && workerRun) workerRun.child = child;
 
-    const sess = sessions[stageId];
+    const sess = getSessionObj(stageId);
     let stdoutBuf = '';
     let stderrText = '';
     let accumulatedResp = '';
@@ -465,7 +544,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
         evt = JSON.parse(trimmed);
       } catch {
         appendSessionLog(stageId, {kind: 'system', text: trimmed});
-        broadcastEvent('text-delta', {stage: stageId, text: `${trimmed}\n`});
+        broadcastEvent('text-delta', {stage: stageId, dispatchId, text: `${trimmed}\n`});
         return;
       }
 
@@ -473,7 +552,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
         const cid = evt.conversation_id || evt.init?.conversation_id || '';
         if (cid) {
           sess.conversationId = cid;
-          broadcastEvent('session-state', {stage: stageId, session: sess});
+          broadcastEvent('session-state', {stage: stageId, dispatchId, session: sess});
         }
         return;
       }
@@ -498,6 +577,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
           }
           broadcastEvent('text-delta', {
             stage: stageId,
+            dispatchId,
             stepIndex: su.step_index,
             state: su.state || 'ACTIVE',
             text: su.text_delta,
@@ -519,9 +599,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
             durationSec: dur ?? null,
             text: summaryTxt,
           });
-          sessionMgr?.updateInternalProgress?.(`${tName} (${tState})...`);
+          if (!isMaster) {
+            sessionMgr?.updateInternalProgress?.(`${tName} (${tState})...`);
+          }
           broadcastEvent('tool-step', {
             stage: stageId,
+            dispatchId,
             toolName: tName,
             state: tState,
             durationSec: dur ?? null,
@@ -561,7 +644,6 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
       stderrText = trimText(stderrText + txt, 8000);
     });
 
-    // Write user message payload and close stdin so headless agy completes one turn cleanly
     const payload = JSON.stringify({event: 'user', message: {content: prompt}}) + '\n';
     child.stdin.write(payload, 'utf8');
     child.stdin.end();
@@ -574,11 +656,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
     if (stdoutBuf.trim()) {
       handleNdjsonLine(stdoutBuf);
     }
-    if (activeRun && activeRun.child === child) {
-      activeRun.child = null;
+    const slotAfter = isMaster ? masterRun : workerRun;
+    if (slotAfter && slotAfter.child === child) {
+      slotAfter.child = null;
     }
 
-    if (activeRun?.aborted) {
+    if ((isMaster ? masterRun?.aborted : workerRun?.aborted)) {
       const abortErr = Error(locale === 'en' ? 'Session stopped by user' : '会话已被用户手动停止');
       abortErr.code = 'AGY_ABORTED';
       throw abortErr;
@@ -599,6 +682,142 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
     };
   }
 
+  async function runMasterSession({
+    intentStage = null,
+    targetNodeIds = null,
+    userMessage = '',
+    forceNewSession = false,
+    locale = 'zh-CN',
+    model = '',
+    effort = '',
+  } = {}) {
+    await ensureProjectSessionsLoaded();
+    if (masterRun) {
+      const err = Error(
+        locale === 'en'
+          ? 'Master Studio session is already running; wait for completion or stop it first.'
+          : '主控会话正在执行调度中，请等待本轮完成或先点击停止。'
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const active = sessionMgr?.getState?.()?.active;
+    if (!active?.path || !fsSync.existsSync(active.path)) {
+      const err = Error(
+        locale === 'en'
+          ? 'No saved active project on disk.'
+          : '当前项目尚未保存到磁盘，请稍候或先保存后再运行。'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const validIntent = AGY_STAGE_IDS.includes(intentStage) ? intentStage : null;
+    const validTargets = Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : [];
+    const trimmedMsg = String(userMessage || '').trim();
+
+    if (forceNewSession) {
+      masterSession = defaultEmptyStageSession('master');
+    }
+
+    masterSession.status = 'running';
+    masterSession.lastError = '';
+    masterSession.targetNodeIds = validTargets;
+    masterSession.lastRunAt = new Date().toISOString();
+
+    const intentLabel = validIntent
+      ? (locale === 'en'
+          ? (AGY_SESSION_STAGES.find(s => s.id === validIntent)?.en || validIntent)
+          : (AGY_SESSION_STAGES.find(s => s.id === validIntent)?.zh || validIntent))
+      : '';
+    appendSessionLog('master', {
+      kind: 'user',
+      text: trimmedMsg
+        || (intentLabel
+          ? (locale === 'en' ? `Dispatch [${intentLabel}]${validTargets.length ? ` (${validTargets.length} node(s))` : ''}` : `请调度「${intentLabel}」制作资源${validTargets.length ? `（目标 ${validTargets.length} 个节点）` : ''}`)
+          : (locale === 'en' ? 'Analyze canvas & advance pipeline automatically' : '智能分析当前画布进度并推进下一步')),
+    });
+
+    masterRun = {child: null, aborted: false};
+    broadcastEvent('session-state', {stage: 'master', session: masterSession});
+
+    try {
+      const inputsDir = path.join(loadedProjectDir || path.dirname(active.path), 'work', 'graph_inputs');
+      await exportInputsForProject(active.path, inputsDir);
+
+      const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
+      const prompt = buildMasterSessionPrompt({
+        appRoot,
+        project: latestProj,
+        projectPath: active.path,
+        projectDir: loadedProjectDir || path.dirname(active.path),
+        serverOrigin: typeof getServerOrigin === 'function' ? getServerOrigin() : '',
+        intentStage: validIntent,
+        targetNodeIds: validTargets,
+        userMessage: trimmedMsg,
+        sessionsSnapshot: sessions,
+        locale,
+      });
+      masterSession.lastPrompt = trimText(prompt);
+
+      const sysCfg = await readSystemSettings();
+      const effModel = model || sysCfg.agyModel || '';
+      const effEffort = effort || sysCfg.agyEffort || '';
+      const autoApprove = sysCfg.agyAutoApprove !== false;
+      const timeoutSec = Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0;
+
+      await runSingleAgyTurn({
+        stageId: 'master',
+        projectDir: loadedProjectDir || path.dirname(active.path),
+        prompt,
+        convId: masterSession.conversationId,
+        locale,
+        model: effModel,
+        effort: effEffort,
+        autoApprove,
+        timeoutSec,
+      });
+
+      masterSession.turnCount += 1;
+      masterSession.status = 'completed';
+      await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
+      const graphSummary = await readGraphSummaryForPath(active.path);
+      await persistSessions();
+      broadcastEvent('run-complete', {
+        stage: 'master',
+        session: masterSession,
+        dispatches,
+        graphSummary,
+      });
+      return {
+        ok: true,
+        stage: 'master',
+        session: masterSession,
+        dispatches,
+        graphSummary,
+      };
+    } catch (err) {
+      const isAbort = err?.code === 'AGY_ABORTED';
+      masterSession.status = isAbort ? 'aborted' : 'error';
+      masterSession.lastError = String(err?.message || err);
+      appendSessionLog('master', {kind: 'error', text: masterSession.lastError});
+      if (!workerRun && sessionMgr?.getState?.()?.request?.status === 'running') {
+        await sessionMgr?.finishInternalStageRun?.({ok: false, error: masterSession.lastError}).catch(() => {});
+      }
+      await persistSessions().catch(() => {});
+      broadcastEvent('run-error', {
+        stage: 'master',
+        code: err?.code || 'AGY_MASTER_ERROR',
+        error: masterSession.lastError,
+        session: masterSession,
+      });
+      throw err;
+    } finally {
+      masterRun = null;
+    }
+  }
+
   async function runStageSession({
     stage = null,
     targetNodeIds = null,
@@ -608,13 +827,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
     model = '',
     effort = '',
     skipAgyAuditForLocalScore = false,
+    dispatchedBy = 'direct',
   } = {}, {withinLoop = false} = {}) {
     await ensureProjectSessionsLoaded();
-    if (!withinLoop && activeRun) {
+    if (!withinLoop && workerRun) {
       const err = Error(
         locale === 'en'
-          ? `Another agy session (${activeRun.stage}) is already running.`
-          : `已有 agy 会话（${activeRun.stage}）正在运行，请等待完成或先点击停止。`
+          ? `Another specialist worker (${workerRun.stage}) is already running.`
+          : `专职子会话（${workerRun.stage}）正在执行，请等待完成或先点击停止。`
       );
       err.statusCode = 409;
       throw err;
@@ -645,21 +865,44 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
       sessions[activeStage] = defaultEmptyStageSession(activeStage);
     }
     const sess = sessions[activeStage];
+    const dispatchId = `dsp_${crypto.randomUUID().slice(0, 8)}`;
+    const dispatchRec = {
+      id: dispatchId,
+      stage: activeStage,
+      subStage: selection.subStage || activeStage,
+      taskBrief: String(userMessage || '').trim(),
+      targetNodeIds: lockInfo.targetNodeIds,
+      dispatchedBy: String(dispatchedBy || 'direct'),
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      conversationId: sess.conversationId || '',
+      summary: '',
+      scoreResults: null,
+      error: '',
+    };
+    dispatches.push(dispatchRec);
+    if (dispatches.length > MAX_DISPATCH_HISTORY) {
+      dispatches = dispatches.slice(-MAX_DISPATCH_HISTORY);
+    }
+    syncMasterDispatchCard(dispatchRec);
+
     sess.status = 'running';
     sess.lastError = '';
     sess.targetNodeIds = lockInfo.targetNodeIds;
-    sess.lastRunAt = new Date().toISOString();
+    sess.lastRunAt = dispatchRec.startedAt;
     appendSessionLog(activeStage, {
       kind: 'system',
       text: locale === 'en'
-        ? `Started isolated [${activeStage}] session (${lockInfo.targetNodeIds.length} target node(s))...`
-        : `已启动「${AGY_SESSION_STAGES.find(s => s.id === activeStage)?.zh || activeStage}」独立会话（目标 ${lockInfo.targetNodeIds.length} 个节点）…`,
+        ? `Dispatched [${activeStage}] worker (${lockInfo.targetNodeIds.length} target node(s))...`
+        : `已派发「${AGY_SESSION_STAGES.find(s => s.id === activeStage)?.zh || activeStage}」子会话（目标 ${lockInfo.targetNodeIds.length} 个节点）…`,
     });
 
     if (!withinLoop) {
-      activeRun = {stage: activeStage, child: null, aborted: false, loopMode: false};
-    } else if (activeRun) {
-      activeRun.stage = activeStage;
+      workerRun = {stage: activeStage, dispatchId, child: null, aborted: false, loopMode: false};
+    } else if (workerRun) {
+      workerRun.stage = activeStage;
+      workerRun.dispatchId = dispatchId;
     }
 
     await sessionMgr?.beginInternalStageRun?.({
@@ -668,10 +911,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
       lockedNodeIds: lockInfo.lockedNodeIds,
       locale,
       progress: locale === 'en'
-        ? `[${activeStage}] Exporting inputs & starting agy CLI...`
-        : `[${activeStage}] 正在导出画布输入并连接 agy CLI…`,
+        ? `[${activeStage}] Worker exporting inputs & running agy CLI...`
+        : `[${activeStage}] 子会话正在导出工程输入并连接 agy CLI…`,
     });
-    broadcastEvent('session-state', {stage: activeStage, session: sess});
+    broadcastEvent('dispatch-start', {stage: activeStage, dispatchId, dispatch: dispatchRec});
+    broadcastEvent('session-state', {stage: activeStage, dispatchId, session: sess});
 
     try {
       const inputsDir = path.join(projectDir, 'work', 'graph_inputs');
@@ -730,7 +974,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
             throw Error(
               locale === 'en'
                 ? 'No 3D candidate FBX found upstream of model_scorer. Complete Clay / UV Coloring first.'
-                : '打分节点上游尚未生成 3D 白模/上色 FBX，请先完成「做白模」或「上色展UV」会话。'
+                : '打分节点上游尚未生成 3D 白模/上色 FBX，请先派发「做白模」或「上色展UV」完成建模。'
             );
           }
 
@@ -768,10 +1012,17 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
           sess.lastResponse = scoreResults
             .map(r => `[${r.scorerNodeId}] ${r.stage}: ${r.score}% (${r.passed ? 'PASS' : 'FAIL'})`)
             .join('\n');
+          dispatchRec.status = 'completed';
+          dispatchRec.finishedAt = new Date().toISOString();
+          dispatchRec.summary = sess.lastResponse;
+          dispatchRec.scoreResults = scoreResults;
+          syncMasterDispatchCard(dispatchRec);
           await persistSessions();
           await sessionMgr?.finishInternalStageRun?.({ok: true});
-          broadcastEvent('run-complete', {stage: activeStage, session: sess, scoreResults});
-          return {ok: true, stage: activeStage, session: sess, scoreResults};
+          const graphSummary = await readGraphSummaryForPath(active.path);
+          broadcastEvent('dispatch-complete', {stage: activeStage, dispatchId, dispatch: dispatchRec});
+          broadcastEvent('run-complete', {stage: activeStage, dispatchId, session: sess, scoreResults, graphSummary});
+          return {ok: true, dispatchId, stage: activeStage, session: sess, summary: sess.lastResponse, scoreResults, graphSummary};
         }
       }
 
@@ -806,24 +1057,57 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
         effort: effEffort,
         autoApprove,
         timeoutSec,
+        dispatchId,
       });
 
       sess.turnCount += 1;
       sess.status = 'completed';
       await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
+
+      dispatchRec.status = 'completed';
+      dispatchRec.finishedAt = new Date().toISOString();
+      dispatchRec.conversationId = sess.conversationId || '';
+      dispatchRec.summary = trimText(sess.lastResponse || '', 2400);
+      dispatchRec.scoreResults = scoreResults;
+      syncMasterDispatchCard(dispatchRec);
+
       await persistSessions();
       await sessionMgr?.finishInternalStageRun?.({ok: true});
-      broadcastEvent('run-complete', {stage: activeStage, session: sess, scoreResults});
-      return {ok: true, stage: activeStage, session: sess, scoreResults};
+      const graphSummary = await readGraphSummaryForPath(active.path);
+      broadcastEvent('dispatch-complete', {stage: activeStage, dispatchId, dispatch: dispatchRec});
+      broadcastEvent('run-complete', {stage: activeStage, dispatchId, session: sess, scoreResults, graphSummary});
+      return {
+        ok: true,
+        dispatchId,
+        stage: activeStage,
+        session: sess,
+        summary: sess.lastResponse || '',
+        scoreResults,
+        graphSummary,
+      };
     } catch (err) {
       const isAbort = err?.code === 'AGY_ABORTED';
       sess.status = isAbort ? 'aborted' : 'error';
       sess.lastError = String(err?.message || err);
       appendSessionLog(activeStage, {kind: 'error', text: sess.lastError});
+
+      dispatchRec.status = isAbort ? 'aborted' : 'error';
+      dispatchRec.finishedAt = new Date().toISOString();
+      dispatchRec.conversationId = sess.conversationId || '';
+      dispatchRec.error = sess.lastError;
+      syncMasterDispatchCard(dispatchRec);
+
       await persistSessions().catch(() => {});
       await sessionMgr?.finishInternalStageRun?.({ok: false, error: sess.lastError});
+      broadcastEvent('dispatch-error', {
+        stage: activeStage,
+        dispatchId,
+        dispatch: dispatchRec,
+        error: sess.lastError,
+      });
       broadcastEvent('run-error', {
         stage: activeStage,
+        dispatchId,
         code: err?.code || 'AGY_RUN_ERROR',
         error: sess.lastError,
         session: sess,
@@ -831,15 +1115,15 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
       throw err;
     } finally {
       if (!withinLoop) {
-        activeRun = null;
+        workerRun = null;
       }
     }
   }
 
-  async function runClosedLoop({targetNodeId = '', locale = 'zh-CN', maxIterations = null} = {}) {
+  async function runClosedLoop({targetNodeId = '', locale = 'zh-CN', maxIterations = null, userMessage = '', dispatchedBy = 'direct'} = {}) {
     await ensureProjectSessionsLoaded();
-    if (activeRun) {
-      const err = Error(`Another agy session (${activeRun.stage}) is already running.`);
+    if (workerRun) {
+      const err = Error(`Another specialist worker (${workerRun.stage}) is already running.`);
       err.statusCode = 409;
       throw err;
     }
@@ -858,7 +1142,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
     const scorerNode0 = rawTarget?.type === 'model_scorer' ? rawTarget : resolveDownstreamScorerNode(g0, modelNode0.id);
     const maxIter = Math.max(1, Math.min(12, Number(maxIterations || scorerNode0?.params?.maxIterations || 5)));
 
-    activeRun = {stage: 'clay', child: null, aborted: false, loopMode: true};
+    workerRun = {stage: 'clay', dispatchId: '', child: null, aborted: false, loopMode: true};
     let lastPassed = false;
     let lastScore = null;
     let lastStage = modelNode0.params?.stage || 'clay';
@@ -866,7 +1150,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
 
     try {
       for (let iter = 1; iter <= maxIter; iter++) {
-        if (activeRun.aborted) break;
+        if (workerRun.aborted) break;
         const curProj = (await unpackProject(await fs.readFile(active.path))).project;
         const curG = ensureNodeGraph(curProj);
         const curModel = getNode(curG, modelNode0.id);
@@ -876,19 +1160,19 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
         if (curStage === 'clay_assembly') {
           ran++;
           broadcastEvent('loop-step', {iteration: iter, maxIterations: maxIter, step: 'clay_assembly', stage: 'clay'});
-          await runStageSession({stage: 'clay', targetNodeIds: [curModel.id], locale}, {withinLoop: true});
+          await runStageSession({stage: 'clay', targetNodeIds: [curModel.id], userMessage, locale, dispatchedBy}, {withinLoop: true});
           break;
         }
 
         const workStage = (curStage === 'coloring' || curStage === 'material') ? 'uv_coloring' : 'clay';
         ran++;
         broadcastEvent('loop-step', {iteration: iter, maxIterations: maxIter, step: 'model', stage: workStage});
-        await runStageSession({stage: workStage, targetNodeIds: [curModel.id], locale}, {withinLoop: true});
-        if (activeRun.aborted) break;
+        await runStageSession({stage: workStage, targetNodeIds: [curModel.id], userMessage, locale, dispatchedBy}, {withinLoop: true});
+        if (workerRun.aborted) break;
 
         if (scorerNode0) {
           broadcastEvent('loop-step', {iteration: iter, maxIterations: maxIter, step: 'scoring', stage: 'scoring'});
-          const scoreOut = await runStageSession({stage: 'scoring', targetNodeIds: [scorerNode0.id], locale}, {withinLoop: true});
+          const scoreOut = await runStageSession({stage: 'scoring', targetNodeIds: [scorerNode0.id], locale, dispatchedBy}, {withinLoop: true});
           const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
           const latestSc = getNode(ensureNodeGraph(latestProj), scorerNode0.id);
           lastPassed = Boolean(latestSc?.data?.passed);
@@ -898,24 +1182,44 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
           break;
         }
       }
-      return {ok: true, iterations: ran, passed: lastPassed, stage: lastStage, score: lastScore};
+      const graphSummary = await readGraphSummaryForPath(active.path);
+      return {ok: true, iterations: ran, passed: lastPassed, stage: lastStage, score: lastScore, graphSummary};
     } finally {
-      activeRun = null;
+      workerRun = null;
     }
   }
 
   async function stopActiveRun() {
-    if (!activeRun) return {ok: true, stopped: false};
-    activeRun.aborted = true;
-    const child = activeRun.child;
-    if (child && !child.killed) {
-      try { child.kill('SIGTERM'); } catch {}
-      setTimeout(() => {
-        try { if (!child.killed) child.kill('SIGKILL'); } catch {}
-      }, 600).unref?.();
+    if (!workerRun && !masterRun) return {ok: true, stopped: false};
+    const stoppedWorker = workerRun?.stage || null;
+    const stoppedMaster = Boolean(masterRun);
+    if (workerRun) {
+      workerRun.aborted = true;
+      const wc = workerRun.child;
+      if (wc && !wc.killed) {
+        try { wc.kill('SIGTERM'); } catch {}
+        setTimeout(() => { try { if (!wc.killed) wc.kill('SIGKILL'); } catch {} }, 600).unref?.();
+      }
     }
+    if (masterRun) {
+      masterRun.aborted = true;
+      const mc = masterRun.child;
+      if (mc && !mc.killed) {
+        try { mc.kill('SIGTERM'); } catch {}
+        setTimeout(() => { try { if (!mc.killed) mc.kill('SIGKILL'); } catch {} }, 600).unref?.();
+      }
+    }
+    for (const d of dispatches) {
+      if (d.status === 'running') {
+        d.status = 'aborted';
+        d.finishedAt = new Date().toISOString();
+        d.error = 'Stopped by user';
+        syncMasterDispatchCard(d);
+      }
+    }
+    await persistSessions().catch(() => {});
     await sessionMgr?.finishInternalStageRun?.({ok: false, error: 'Stopped by user'});
-    return {ok: true, stopped: true, stage: activeRun.stage};
+    return {ok: true, stopped: true, stage: stoppedWorker, stoppedMaster};
   }
 
   async function handleAgyRequest(req, res, pathname) {
@@ -932,6 +1236,17 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
     try {
       if (pathname === '/api/agy/status' && req.method === 'GET') {
         sendJson(200, await probeAgyCliStatus());
+        return true;
+      }
+
+      if (pathname === '/api/agy/graph-summary' && req.method === 'GET') {
+        const active = sessionMgr?.getState?.()?.active;
+        if (!active?.path || !fsSync.existsSync(active.path)) {
+          sendJson(200, {ok: true, hasActiveProject: false, summary: null});
+          return true;
+        }
+        const summary = await readGraphSummaryForPath(active.path);
+        sendJson(200, {ok: true, hasActiveProject: true, projectPath: active.path, summary});
         return true;
       }
 
@@ -988,6 +1303,43 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
         return true;
       }
 
+      if (pathname === '/api/agy/master/run' && req.method === 'POST') {
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+        let params;
+        if (contentType.includes('application/octet-stream')) {
+          const rawBuf = await readBodyBuffer(req);
+          await sessionMgr?.saveArchiveBytes?.(rawBuf);
+          const tgtHdr = String(req.headers['x-target-nodes'] || '').trim();
+          const msgHdr = String(req.headers['x-user-message'] || '').trim();
+          params = {
+            intentStage: String(req.headers['x-intent-stage'] || '').trim() || null,
+            targetNodeIds: tgtHdr ? tgtHdr.split(',').map(s => s.trim()).filter(Boolean) : null,
+            userMessage: msgHdr ? decodeURIComponent(msgHdr) : '',
+            forceNewSession: String(req.headers['x-force-new'] || '') === '1',
+            locale: String(req.headers['x-locale'] || 'zh-CN'),
+            model: String(req.headers['x-agy-model'] || '').trim(),
+            effort: String(req.headers['x-agy-effort'] || '').trim(),
+          };
+        } else {
+          const raw = await readBodyBuffer(req, 2 * 1024 * 1024);
+          params = JSON.parse(raw.toString('utf8') || '{}');
+        }
+        const out = await runMasterSession(params);
+        sendJson(200, out);
+        return true;
+      }
+
+      if (pathname === '/api/agy/dispatch' && req.method === 'POST') {
+        const raw = await readBodyBuffer(req, 2 * 1024 * 1024);
+        const body = JSON.parse(raw.toString('utf8') || '{}');
+        const out = await runStageSession({
+          ...body,
+          dispatchedBy: body.dispatchedBy || 'master',
+        });
+        sendJson(200, out);
+        return true;
+      }
+
       if (pathname === '/api/agy/run-stage' && req.method === 'POST') {
         const contentType = String(req.headers['content-type'] || '').toLowerCase();
         let params;
@@ -1033,13 +1385,27 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
         const body = JSON.parse(raw.toString('utf8') || '{}');
         const stageId = String(body.stage || '').trim();
         if (stageId === 'all') {
-          if (activeRun) {
+          if (masterRun || workerRun) {
             sendJson(409, {error: 'Cannot reset sessions while an agy run is active.'});
             return true;
           }
+          masterSession = defaultEmptyStageSession('master');
           sessions = createEmptySessionsMap();
+          dispatches = [];
           await persistSessions();
-          broadcastEvent('session-reset', {stage: 'all', sessions});
+          broadcastEvent('session-reset', {stage: 'all', master: masterSession, sessions, dispatches});
+          sendJson(200, snapshotSessionsPayload());
+          return true;
+        }
+        if (stageId === 'master') {
+          if (masterRun) {
+            sendJson(409, {error: 'Master session is currently running; stop it first.'});
+            return true;
+          }
+          masterSession = defaultEmptyStageSession('master');
+          dispatches = [];
+          await persistSessions();
+          broadcastEvent('session-reset', {stage: 'master', session: masterSession, dispatches});
           sendJson(200, snapshotSessionsPayload());
           return true;
         }
@@ -1047,8 +1413,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
           sendJson(400, {error: `Unknown agy session stage: ${stageId}`});
           return true;
         }
-        if (activeRun && activeRun.stage === stageId) {
-          sendJson(409, {error: `Stage ${stageId} is currently running; stop it first.`});
+        if (workerRun && workerRun.stage === stageId) {
+          sendJson(409, {error: `Worker ${stageId} is currently running; stop it first.`});
           return true;
         }
         sessions[stageId] = defaultEmptyStageSession(stageId);
@@ -1072,10 +1438,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
   }
 
   function close() {
-    if (activeRun?.child && !activeRun.child.killed) {
-      try { activeRun.child.kill('SIGTERM'); } catch {}
+    for (const runObj of [workerRun, masterRun]) {
+      if (runObj?.child && !runObj.child.killed) {
+        try { runObj.child.kill('SIGTERM'); } catch {}
+      }
     }
-    activeRun = null;
+    workerRun = null;
+    masterRun = null;
     for (const client of [...sseClients]) {
       try { client.end(); } catch {}
     }
@@ -1084,6 +1453,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot} =
 
   return {
     handleAgyRequest,
+    runMasterSession,
     runStageSession,
     runClosedLoop,
     stopActiveRun,

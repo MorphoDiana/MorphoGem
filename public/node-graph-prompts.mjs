@@ -19,6 +19,7 @@ import {
   selectAiPipelineTargets,
   selectAi2DTargets,
   selectAgyStageExecution,
+  AGY_SESSION_STAGES,
 } from './node-graph.mjs';
 import {normalizeLocale} from './i18n.mjs';
 
@@ -1548,6 +1549,249 @@ export function buildStageSessionPrompt({
     lines.push('');
     lines.push(isEn ? '### User Follow-Up Instruction for This Session' : '### 用户在本会话中的追加指令');
     lines.push(trimmedMsg);
+  }
+
+  return lines.join('\n');
+}
+
+export function buildGraphStatusSummary(project = {}) {
+  const g = ensureNodeGraph(project);
+  const nextExec = selectAgyStageExecution(g, null);
+  const counts = {
+    total: g.nodes.length,
+    sourceReady: 0,
+    autoSplit: 0,
+    partDesignReady: 0,
+    partDesignTotal: 0,
+    partDesignConfirmed: 0,
+    viewsReady: 0,
+    viewsTotal: 0,
+    modelsWithMesh: 0,
+    modelsTotal: 0,
+    clayAssemblyConfirmed: false,
+    scorersPassed: 0,
+    scorersTotal: 0,
+  };
+  const nodes = [];
+
+  for (const n of g.nodes) {
+    const st = nodeStatus(g, n.id);
+    if (n.type === 'source_image') {
+      if (n.data?.image?.path) counts.sourceReady++;
+      nodes.push({id: n.id, type: n.type, ready: Boolean(n.data?.image?.path), state: st.state});
+    } else if (n.type === 'auto_split') {
+      counts.autoSplit++;
+      nodes.push({
+        id: n.id,
+        type: n.type,
+        state: st.state,
+        bomCount: Array.isArray(n.data?.bomParts) ? n.data.bomParts.length : 0,
+      });
+    } else if (n.type === 'part_design') {
+      counts.partDesignTotal++;
+      if (n.data?.image?.path) counts.partDesignReady++;
+      if (n.data?.confirmed) counts.partDesignConfirmed++;
+      nodes.push({
+        id: n.id,
+        type: n.type,
+        partName: n.params?.partName || n.id,
+        state: st.state,
+        hasImage: Boolean(n.data?.image?.path),
+        confirmed: Boolean(n.data?.confirmed),
+        revisions: Array.isArray(n.data?.revisions) ? n.data.revisions.length : 0,
+      });
+    } else if (n.type === 'part_views' || n.type === 'balance_views') {
+      counts.viewsTotal++;
+      const expected = getViewKeysForNode(n);
+      const filled = expected.filter(k => Boolean(n.data?.views?.[k]?.path)).length;
+      if (filled >= expected.length) counts.viewsReady++;
+      nodes.push({
+        id: n.id,
+        type: n.type,
+        partName: n.params?.partName || n.id,
+        state: st.state,
+        filledViews: filled,
+        expectedViews: expected.length,
+      });
+    } else if (n.type === 'blender_model') {
+      counts.modelsTotal++;
+      const cands = Array.isArray(n.data?.candidates) ? n.data.candidates.length : 0;
+      if (cands > 0) counts.modelsWithMesh++;
+      nodes.push({
+        id: n.id,
+        type: n.type,
+        title: n.params?.title || n.id,
+        stage: n.params?.stage || 'clay',
+        state: st.state,
+        candidateCount: cands,
+      });
+    } else if (n.type === 'clay_assembly') {
+      if (n.data?.confirmed) counts.clayAssemblyConfirmed = true;
+      nodes.push({
+        id: n.id,
+        type: n.type,
+        state: st.state,
+        confirmed: Boolean(n.data?.confirmed),
+      });
+    } else if (n.type === 'model_scorer') {
+      counts.scorersTotal++;
+      if (n.data?.passed) counts.scorersPassed++;
+      nodes.push({
+        id: n.id,
+        type: n.type,
+        state: st.state,
+        evaluatedStage: n.data?.evaluatedStage || null,
+        currentScore: n.data?.currentScore ?? null,
+        targetScore: n.params?.targetScore ?? 88,
+        passed: Boolean(n.data?.passed),
+        auditSummary: n.data?.aiAudit?.summary || null,
+      });
+    }
+  }
+
+  return {
+    projectId: project?.id || null,
+    projectName: project?.name || 'Untitled',
+    nextStage: nextExec.stage,
+    nextSubStage: nextExec.subStage,
+    awaitConfirm: Boolean(nextExec.awaitConfirm),
+    pendingConfirmCount: (nextExec.pendingConfirmNodes || []).length,
+    nextTargetNodeIds: (nextExec.targets || []).map(t => t.id),
+    counts,
+    nodes,
+  };
+}
+
+export function buildMasterSessionPrompt({
+  appRoot = '',
+  project = {},
+  projectPath = '',
+  projectDir = '',
+  serverOrigin = '',
+  intentStage = null,
+  targetNodeIds = null,
+  userMessage = '',
+  sessionsSnapshot = null,
+  locale = 'zh-CN',
+} = {}) {
+  const isEn = normalizeLocale(locale) === 'en';
+  const normRoot = String(appRoot || '').replace(/\\/g, '/');
+  const normPath = String(projectPath || '<active_project.mgem>').replace(/\\/g, '/');
+  const normDir = String(projectDir || '<project_dir>').replace(/\\/g, '/');
+  const normOrigin = String(serverOrigin || '').trim();
+  const originFlag = normOrigin ? ` --origin "${normOrigin}"` : '';
+  const dispatchCli = `${normRoot}/scripts/agy-dispatch-cli.mjs`;
+  const summary = buildGraphStatusSummary(project);
+  const g = ensureNodeGraph(project);
+  const targetList = Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : [];
+  const intentMeta = intentStage ? AGY_SESSION_STAGES.find(s => s.id === intentStage) : null;
+
+  const lines = [];
+  if (isEn) {
+    lines.push('# MorphoGem Master Studio AI Orchestrator (Single Main Conversation)');
+    lines.push('You are MorphoGem\'s single persistent **Master Studio AI Orchestrator** communicating directly with the user inside the application.');
+    lines.push('**CORE ARCHITECTURE CONTRACT**:');
+    lines.push('1. You own high-level planning, conversation with the user, diagnosing pipeline blockers, and deciding which specialist worker session to dispatch next.');
+    lines.push('2. **NEVER execute heavy resource production directly inside this Master conversation** (do NOT run `align_views.py`, image generation loops, BMesh scripts, `apply-uv-coloring`, `apply-pbr-material`, `score-blender-node`, or external MCP tools here).');
+    lines.push('3. Always **dispatch isolated specialist worker sessions** using MorphoGem\'s built-in dispatcher CLI (`scripts/agy-dispatch-cli.mjs`). Each dispatched worker runs in its own isolated conversation history so context never bloats or pollutes the Master thread, writes results back to `.mgem`, hot-reloads the canvas, and returns a compact JSON summary to you.');
+    lines.push('');
+    lines.push(`- Active Project: **${summary.projectName}** (\`${normPath}\`)`);
+    lines.push(`- Workspace Dir: \`${normDir}\` | Pre-Exported Inputs: \`${normDir}/work/graph_inputs\``);
+    lines.push(`- MorphoGem Server Origin: \`${normOrigin || '(from MORPHOGEM_ORIGIN)'}\``);
+  } else {
+    lines.push('# MorphoGem 主控会话调度官（单一主体会话 → 按需派发独立子会话制作资源）');
+    lines.push('你是 MorphoGem 软件内置的**唯一主控会话（Master Orchestrator）**，直接负责与用户对话、理解全盘需求、规划制作流程，并按需**派发后台独立专职子会话**完成具体资源制作。请始终用**简体中文**与用户沟通结果。');
+    lines.push('**核心协同铁律**：');
+    lines.push('1. 本主控会话只做**统筹决策、结果核验与对话交互**，保持上下文精简清晰。');
+    lines.push('2. **严禁**在主控会话内亲自循环生图、跑 `align_views.py`、编写 BMesh 脚本、执行 UV 投影/PBR 材质烘焙或打分审计（更禁止跨软件调用外部 Agent/MCP）。');
+    lines.push('3. 需要制作或评测资源时，必须通过软件内置派发器 `scripts/agy-dispatch-cli.mjs` **派发对应的独立子会话**（`split` / `views` / `clay` / `uv_coloring` / `scoring`）。子会话在独立上下文中执行并自动写回 `.mgem` 与画布，完成后只把精简 JSON 摘要返回给你。');
+    lines.push('');
+    lines.push(`- 当前工程：**${summary.projectName}**（\`${normPath}\`）`);
+    lines.push(`- 工程目录：\`${normDir}\` | 参考输入目录：\`${normDir}/work/graph_inputs\``);
+    lines.push(`- 本地工作台网关：\`${normOrigin || '（跟随环境变量 MORPHOGEM_ORIGIN）'}\``);
+  }
+
+  lines.push('');
+  lines.push(isEn ? '### Built-In Specialist Worker Dispatch Commands' : '### 软件内置专职子会话派发命令（直接调用 `agy-dispatch-cli.mjs`）');
+  lines.push('```bash');
+  lines.push(`# 0. ${isEn ? 'Refresh live node-graph status JSON' : '查询当前画布节点状态与推荐下一步'}`);
+  lines.push(`node "${dispatchCli}" status${originFlag}`);
+  lines.push('');
+  lines.push(`# 1. [split] ${isEn ? 'Auto-split BOM planning & part design isolation/refinement' : '拆分图：AI BOM 自动拆件与拆分件母版细化'}`);
+  lines.push(`node "${dispatchCli}" dispatch --stage split --locale ${isEn ? 'en' : 'zh-CN'} --task "${isEn ? 'Describe which parts to split or refine' : '说明要拆分或细化的具体部件'}"${originFlag}`);
+  lines.push('');
+  lines.push(`# 2. [views] ${isEn ? 'Orthographic 4/6-view decomposition + align_views.py' : '做视图：正交 4/6 视图生成与对齐写回'}`);
+  lines.push(`node "${dispatchCli}" dispatch --stage views --locale ${isEn ? 'en' : 'zh-CN'} --task "${isEn ? 'Target part_views nodes' : '指定目标多视图节点'}"${originFlag}`);
+  lines.push('');
+  lines.push(`# 3. [clay] ${isEn ? 'Blender white-mesh BMesh modeling or clay_assembly check' : '做白模：Blender 白模几何建模或白模预拼接对位'}`);
+  lines.push(`node "${dispatchCli}" dispatch --stage clay --locale ${isEn ? 'en' : 'zh-CN'} --task "${isEn ? 'Target blender_model clay node' : '指定白模建模目标与结构要点'}"${originFlag}`);
+  lines.push('');
+  lines.push(`# 4. [uv_coloring] ${isEn ? 'UV_LookDev unwrap, 3D Z-buffer coloring & Dual-Scale AO PBR' : '上色展UV：UV 展开、Z-Buffer 投影上色与双尺度 AO PBR 升级'}`);
+  lines.push(`node "${dispatchCli}" dispatch --stage uv_coloring --locale ${isEn ? 'en' : 'zh-CN'} --task "${isEn ? 'Run UV unwrap, coloring or PBR material upgrade' : '执行 UV 展开、投影上色或 PBR 材质升级'}"${originFlag}`);
+  lines.push('');
+  lines.push(`# 5. [scoring] ${isEn ? 'Local Blender quantitative render + read-only visual audit' : '打分：本地 Blender 定量评分 + 只读视觉审计报告'}`);
+  lines.push(`node "${dispatchCli}" dispatch --stage scoring --locale ${isEn ? 'en' : 'zh-CN'} --task "${isEn ? 'Evaluate model and record defects' : '评测当前模型并记录红/橙框缺陷建议'}"${originFlag}`);
+  lines.push('');
+  lines.push(`# 6. ${isEn ? 'Optional automated closed-loop (clay/uv_coloring <-> scoring until threshold)' : '可选跨子会话自动闭环（建模/上色 <-> 打分直至达标）'}`);
+  lines.push(`node "${dispatchCli}" closed-loop --target <model_or_scorer_id> --max-iter 5 --locale ${isEn ? 'en' : 'zh-CN'}${originFlag}`);
+  lines.push('```');
+  lines.push(isEn
+    ? '*Tip*: Add `--targets <id1,id2>` to focus a specific node chain, and add `--new-session` only when resetting a worker thread.'
+    : '*提示*：可追加 `--targets <id1,id2>` 精准锁定特定节点分支；仅当需要清空某个专职子会话旧上下文时追加 `--new-session`。');
+
+  lines.push('');
+  lines.push(isEn ? '### Live Node-Graph Snapshot & Worker Sessions' : '### 当前画布实时状态与子会话概览');
+  lines.push('```json');
+  lines.push(JSON.stringify({
+    nextStage: summary.nextStage,
+    nextSubStage: summary.nextSubStage,
+    awaitConfirm: summary.awaitConfirm,
+    pendingConfirmCount: summary.pendingConfirmCount,
+    counts: summary.counts,
+    nodes: summary.nodes.slice(0, 40),
+    workers: AGY_SESSION_STAGES.map(st => {
+      const ws = sessionsSnapshot?.[st.id];
+      return {
+        stage: st.id,
+        label: isEn ? st.en : st.zh,
+        status: ws?.status || 'idle',
+        turns: ws?.turnCount || 0,
+        conversationId: ws?.conversationId || null,
+      };
+    }),
+  }, null, 2));
+  lines.push('```');
+
+  if (intentMeta || targetList.length > 0) {
+    lines.push('');
+    lines.push(isEn ? '### Trigger Context from Canvas UI' : '### 本次画布触发上下文');
+    if (intentMeta) {
+      lines.push(isEn
+        ? `- Requested Capability / Stage: **\`${intentMeta.id}\` (${intentMeta.en})**`
+        : `- 用户触发功能阶段：**\`${intentMeta.id}\`（${intentMeta.zh}）**`);
+    }
+    if (targetList.length > 0) {
+      const desc = targetList.map(id => {
+        const n = getNode(g, id);
+        return n ? `\`${n.id}\` (${n.type}${n.params?.partName ? ` · ${n.params.partName}` : ''})` : `\`${id}\``;
+      });
+      lines.push(`- ${isEn ? 'Selected / Target Node(s)' : '指定目标节点'}: ${desc.join(', ')}`);
+    }
+  }
+
+  const trimmedMsg = String(userMessage || '').trim();
+  lines.push('');
+  if (trimmedMsg) {
+    lines.push(isEn ? '### User Message to Master Studio' : '### 用户对主控会话的指令');
+    lines.push(trimmedMsg);
+  } else if (intentMeta) {
+    lines.push(isEn
+      ? `### Action Required\nInspect the live node-graph state above, verify upstream readiness, and dispatch \`${intentMeta.id}\` (passing \`--targets "${targetList.join(',')}"\` if applicable) via \`agy-dispatch-cli.mjs\`, then summarize the dispatched outcome clearly.`
+      : `### 本轮任务\n请结合上方实时画布状态检查前置依赖是否就绪，随后立即调用 \`agy-dispatch-cli.mjs dispatch --stage ${intentMeta.id}${targetList.length ? ` --targets "${targetList.join(',')}"` : ''}\` 派发对应专职子会话制作/评测资源，并在完成后向用户简洁汇报进度、得分或下一步操作建议（若需用户先在画布确认定稿，请直接说明确认后再派发下一步）。`);
+  } else {
+    lines.push(isEn
+      ? `### Action Required\nAnalyze the current pipeline bottleneck (\`nextStage: "${summary.nextStage}"\`). If a worker stage is ready to advance, dispatch it via \`agy-dispatch-cli.mjs\` and report back; if waiting for user input or confirmation, explain clearly what is needed.`
+      : `### 本轮任务\n请分析当前工程进度（系统推荐下一阶段：\`${summary.nextStage}\`${summary.awaitConfirm ? '，当前有拆件等待用户确认' : ''}）：若当前可直接推进，请调用 \`agy-dispatch-cli.mjs\` 派发对应专职子会话制作资源；若缺少主立绘或正等待用户在画布确认定稿，请清晰指引用户后再派发后续会话。`);
   }
 
   return lines.join('\n');

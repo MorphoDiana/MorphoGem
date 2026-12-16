@@ -858,7 +858,7 @@ dialog::backdrop {
   top: 46px;
   right: 12px;
   bottom: 44px;
-  width: min(500px, calc(100vw - 24px));
+  width: min(540px, calc(100vw - 24px));
   display: flex;
   flex-direction: column;
   background: rgba(24, 24, 28, 0.96);
@@ -911,6 +911,131 @@ dialog::backdrop {
   padding: 6px 8px;
   background: #19191d;
   border-bottom: 1px solid #2e2e36;
+}
+
+.agy-stage-tab.agy-master-tab {
+  grid-column: 1 / -1;
+  justify-content: space-between;
+  padding: 6px 10px;
+  font-size: 12px;
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(96, 165, 250, 0.35);
+}
+
+.agy-stage-tab.agy-master-tab.active {
+  background: rgba(59, 130, 246, 0.32);
+  border-color: #60a5fa;
+}
+
+.agy-stage-tab.agy-worker-tab {
+  font-size: 10.5px;
+  padding: 4px 3px;
+}
+
+.agy-worker-back-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  font-size: 11px;
+  color: #cbd5e1;
+  background: rgba(59, 130, 246, 0.12);
+  border-bottom: 1px solid rgba(96, 165, 250, 0.28);
+}
+
+.agy-log-user {
+  align-self: flex-end;
+  max-width: 90%;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #f0f9ff;
+  background: rgba(37, 99, 235, 0.32);
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  border-radius: 6px;
+  padding: 6px 9px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.agy-dispatch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  font-size: 11.5px;
+}
+
+.agy-dispatch-card.completed {
+  border-color: rgba(52, 211, 153, 0.38);
+}
+
+.agy-dispatch-card.error,
+.agy-dispatch-card.aborted {
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.agy-dispatch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.agy-dispatch-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  color: #e2e8f0;
+}
+
+.agy-dispatch-brief {
+  color: #94a3b8;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.agy-dispatch-summary {
+  color: #d1fae5;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 76px;
+  overflow: auto;
+}
+
+.agy-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 10px 4px;
+  background: #19191f;
+  border-top: 1px solid #2b2b33;
+}
+
+.agy-quick-chip {
+  font-size: 10.5px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid #3a3a46;
+  background: #24242c;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.agy-quick-chip:hover:not(:disabled) {
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+.agy-quick-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .agy-stage-tab {
