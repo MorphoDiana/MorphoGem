@@ -42,6 +42,353 @@ def _configure_stdio_utf8() -> None:
                 pass
 
 
+def _safe_child(base_dir: Path, rel: object) -> Path:
+    """Resolve a relative asset path, rejecting absolute paths, drive letters and `..` traversal.
+
+    The resolved target must stay strictly inside `base_dir`.
+    """
+    if not isinstance(rel, str) or not rel.strip():
+        raise ValueError("empty path")
+    raw = rel.strip()
+    if "\x00" in raw:
+        raise ValueError(f"invalid path: {rel!r}")
+    if raw.startswith(("/", "\\")) or ":" in raw:
+        raise ValueError(f"path escapes base directory: {rel!r}")
+    p = Path(raw)
+    if p.is_absolute() or p.drive:
+        raise ValueError(f"path escapes base directory: {rel!r}")
+    if any(part == ".." for part in p.parts):
+        raise ValueError(f"path traversal rejected: {rel!r}")
+    base = base_dir.resolve()
+    try:
+        target = (base / p).resolve()
+        target.relative_to(base)
+    except (OSError, ValueError):
+        raise ValueError(f"path escapes base directory: {rel!r}") from None
+    if target == base:
+        raise ValueError(f"path must point inside base directory: {rel!r}")
+    return target
+
+
+def _load_rgba_u8(path: Path) -> np.ndarray:
+    with Image.open(path) as im:
+        return np.asarray(im.convert("RGBA"), dtype=np.uint8)
+
+
+def check_layer_overlaps(
+    character_dir: Path,
+    overlap_out: Path | None = None,
+    overlap_alpha: int = 128,
+    top_n: int = 10,
+) -> dict:
+    """Compose default-visible layer alpha into a stack-depth map + top overlap pairs.
+
+    Visible layers are those with `defaultVisible != False` and `stanceGroup != "guard"`.
+    Each layer texture is placed at its `bbox` on the `canvas.width x canvas.height` grid;
+    a pixel counts toward the stack depth when `alpha >= overlap_alpha`.
+    """
+    char_dir = Path(character_dir)
+    result: dict = {
+        "ok": False,
+        "characterDir": str(char_dir),
+        "alphaThreshold": int(overlap_alpha),
+        "canvas": None,
+        "layerCount": 0,
+        "layers": [],
+        "coveredPixels": 0,
+        "overlapPixels": 0,
+        "overlapRatio": 0.0,
+        "maxStackDepth": 0,
+        "overlapImage": None,
+        "topOverlapPairs": [],
+        "errors": [],
+        "warnings": [],
+    }
+    rig_path = char_dir / "rig.json"
+    if not rig_path.is_file():
+        result["errors"].append(f"rig.json not found in {char_dir}")
+        return result
+    try:
+        rig = json.loads(rig_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        result["errors"].append(f"failed to read rig.json: {exc}")
+        return result
+    if not isinstance(rig, dict):
+        result["errors"].append("rig.json must contain a JSON object")
+        return result
+    canvas = rig.get("canvas") or {}
+    if not isinstance(canvas, dict):
+        result["errors"].append("rig.json canvas must be an object")
+        return result
+    try:
+        cw, ch = int(canvas.get("width", 0)), int(canvas.get("height", 0))
+    except (TypeError, ValueError):
+        cw = ch = 0
+    if cw <= 0 or ch <= 0:
+        result["errors"].append("rig.json canvas width/height must be positive integers")
+        return result
+    result["canvas"] = {"width": cw, "height": ch}
+    threshold = max(1, min(255, int(overlap_alpha)))
+    result["alphaThreshold"] = threshold
+    layers = rig.get("layers") or []
+    if not isinstance(layers, list):
+        result["errors"].append("rig.json layers must be a list")
+        return result
+
+    count = np.zeros((ch, cw), dtype=np.int32)
+    masks: list[tuple[str, np.ndarray]] = []
+    for idx, layer in enumerate(layers):
+        if not isinstance(layer, dict):
+            result["warnings"].append(f"layers[{idx}] is not an object; skipped")
+            continue
+        if layer.get("defaultVisible", True) is False or layer.get("stanceGroup") == "guard":
+            continue
+        lid = str(layer.get("id") or f"layer_{idx}")
+        try:
+            tex_path = _safe_child(char_dir, layer.get("src", ""))
+        except ValueError as exc:
+            result["errors"].append(f"layer {lid}: {exc}")
+            continue
+        if not tex_path.is_file():
+            result["errors"].append(f"layer {lid}: image not found: {layer.get('src')!r}")
+            continue
+        bbox = layer.get("bbox")
+        if not isinstance(bbox, dict):
+            result["errors"].append(f"layer {lid}: missing bbox")
+            continue
+        try:
+            bx = int(round(float(bbox.get("x", 0))))
+            by = int(round(float(bbox.get("y", 0))))
+            bw = int(round(float(bbox.get("width", 0))))
+            bh = int(round(float(bbox.get("height", 0))))
+        except (TypeError, ValueError):
+            result["errors"].append(f"layer {lid}: invalid bbox")
+            continue
+        if bw <= 0 or bh <= 0:
+            result["errors"].append(f"layer {lid}: bbox width/height must be positive")
+            continue
+        try:
+            rgba = _load_rgba_u8(tex_path)
+        except Exception as exc:
+            result["errors"].append(f"layer {lid}: failed to open image: {exc}")
+            continue
+        alpha = rgba[:, :, 3]
+        if alpha.shape != (bh, bw):
+            alpha = np.asarray(
+                Image.fromarray(alpha).resize((bw, bh), Image.Resampling.NEAREST), dtype=np.uint8
+            )
+            result["warnings"].append(
+                f"layer {lid}: texture {rgba.shape[1]}x{rgba.shape[0]} resized to bbox {bw}x{bh}"
+            )
+        x0, y0 = bx, by
+        x1, y1 = bx + bw, by + bh
+        if x1 <= 0 or y1 <= 0 or x0 >= cw or y0 >= ch:
+            result["warnings"].append(f"layer {lid}: bbox outside canvas; skipped")
+            continue
+        sx0, sy0 = max(0, x0), max(0, y0)
+        sx1, sy1 = min(cw, x1), min(ch, y1)
+        if x0 < 0 or y0 < 0 or x1 > cw or y1 > ch:
+            result["warnings"].append(f"layer {lid}: bbox clipped to canvas")
+        sub = alpha[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0]
+        cover = np.zeros((ch, cw), dtype=bool)
+        cover[sy0:sy1, sx0:sx1] = sub >= threshold
+        count += cover.astype(np.int32)
+        masks.append((lid, cover))
+
+    covered = count >= 1
+    overlap = count >= 2
+    covered_pixels = int(np.count_nonzero(covered))
+    overlap_pixels = int(np.count_nonzero(overlap))
+    ratio = round(overlap_pixels / max(1, covered_pixels), 4)
+    max_depth = int(count.max()) if count.size else 0
+
+    pairs: list[dict] = []
+    for i in range(len(masks)):
+        id_a, m_a = masks[i]
+        for j in range(i + 1, len(masks)):
+            id_b, m_b = masks[j]
+            inter = int(np.count_nonzero(m_a & m_b))
+            if inter <= 0:
+                continue
+            union = int(np.count_nonzero(m_a | m_b))
+            pairs.append(
+                {
+                    "layers": [id_a, id_b],
+                    "overlapPixels": inter,
+                    "ratioOfUnion": round(inter / max(1, union), 4),
+                }
+            )
+    pairs.sort(key=lambda p: (-p["overlapPixels"], p["layers"][0], p["layers"][1]))
+    top_limit = max(0, int(top_n))
+    top_pairs = pairs[:top_limit] if top_limit else []
+
+    heat = np.zeros((ch, cw, 3), dtype=np.uint8)
+    heat[:, :] = (12, 18, 34)
+    heat[count == 1] = (88, 114, 152)
+    heat[count == 2] = (255, 176, 46)
+    heat[count >= 3] = (244, 40, 104)
+
+    out_path = Path(overlap_out) if overlap_out else (char_dir / "export" / "overlap.png")
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(heat).save(str(out_path), format="PNG")
+        result["overlapImage"] = str(out_path)
+    except OSError as exc:
+        result["errors"].append(f"failed to write overlap heatmap: {exc}")
+
+    result.update(
+        ok=not result["errors"],
+        layerCount=len(masks),
+        layers=[lid for lid, _ in masks],
+        coveredPixels=covered_pixels,
+        overlapPixels=overlap_pixels,
+        overlapRatio=ratio,
+        maxStackDepth=max_depth,
+        topOverlapPairs=top_pairs,
+    )
+    return result
+
+
+def verify_layer_ownership(manifest_path: Path) -> dict:
+    """Verify 4-class ownership masks (0 ignore, 1 owner-only, 2 clean, 3 no-double-cover)."""
+    manifest_path = Path(manifest_path)
+    base_dir = manifest_path.resolve().parent
+    report: dict = {
+        "manifest": str(manifest_path),
+        "allPass": False,
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "checks": [],
+        "errors": [],
+    }
+    if not manifest_path.is_file():
+        report["errors"].append(f"ownership manifest not found: {manifest_path}")
+        return report
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        report["errors"].append(f"failed to parse ownership manifest: {exc}")
+        return report
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("checks"), list):
+        report["errors"].append("ownership manifest must be an object with a 'checks' array")
+        return report
+    checks = manifest["checks"]
+    report["total"] = len(checks)
+    for idx, item in enumerate(checks):
+        name = (
+            str(item.get("name") or f"check_{idx + 1}")
+            if isinstance(item, dict)
+            else f"check_{idx + 1}"
+        )
+        entry: dict = {
+            "name": name,
+            "passed": False,
+            "counts": {"missing": 0, "stray": 0, "duplicate": 0},
+            "limits": {"missing": 0, "stray": 0, "duplicate": 0},
+            "checkedPixels": 0,
+        }
+        try:
+            if not isinstance(item, dict):
+                raise ValueError("check entry must be a JSON object")
+            raw_limits = item.get("limits") or {}
+            if not isinstance(raw_limits, dict):
+                raise ValueError("limits must be an object")
+            limits: dict[str, int] = {}
+            for key in ("missing", "stray", "duplicate"):
+                try:
+                    val = int(raw_limits.get(key, 0))
+                except (TypeError, ValueError):
+                    raise ValueError(f"limits.{key} must be an integer") from None
+                if val < 0:
+                    raise ValueError(f"limits.{key} must be >= 0")
+                limits[key] = val
+            entry["limits"] = limits
+            try:
+                min_alpha = int(item.get("minAlpha", 240))
+                trace_alpha = int(item.get("traceAlpha", 12))
+            except (TypeError, ValueError):
+                raise ValueError("minAlpha/traceAlpha must be integers") from None
+            min_alpha = max(0, min(255, min_alpha))
+            trace_alpha = max(0, min(255, trace_alpha))
+            entry["minAlpha"] = min_alpha
+            entry["traceAlpha"] = trace_alpha
+
+            owner_path = _safe_child(base_dir, item.get("owner", ""))
+            mask_path = _safe_child(base_dir, item.get("mask", ""))
+            other_raw = item.get("other")
+            other_path = _safe_child(base_dir, other_raw) if other_raw not in (None, "") else None
+            if not owner_path.is_file():
+                raise ValueError(f"owner image not found: {item.get('owner')!r}")
+            if not mask_path.is_file():
+                raise ValueError(f"mask image not found: {item.get('mask')!r}")
+            if other_raw not in (None, "") and (other_path is None or not other_path.is_file()):
+                raise ValueError(f"other image not found: {other_raw!r}")
+
+            owner_rgba = _load_rgba_u8(owner_path)
+            with Image.open(mask_path) as mim:
+                if mim.mode not in ("L", "1", "P"):
+                    raise ValueError(f"mask must be an 8-bit grayscale image (got mode {mim.mode})")
+                mask = np.asarray(mim.convert("L"), dtype=np.uint8)
+            if mask.shape[:2] != owner_rgba.shape[:2]:
+                raise ValueError(
+                    f"mask size {mask.shape[1]}x{mask.shape[0]} != owner size "
+                    f"{owner_rgba.shape[1]}x{owner_rgba.shape[0]}"
+                )
+            owner_alpha = owner_rgba[:, :, 3]
+            other_alpha = None
+            if other_path is not None:
+                other_rgba = _load_rgba_u8(other_path)
+                if other_rgba.shape[:2] != mask.shape[:2]:
+                    raise ValueError(
+                        f"other size {other_rgba.shape[1]}x{other_rgba.shape[0]} != mask size "
+                        f"{mask.shape[1]}x{mask.shape[0]}"
+                    )
+                other_alpha = other_rgba[:, :, 3]
+
+            z1 = mask == 1
+            z2 = mask == 2
+            z3 = mask == 3
+            counts = {
+                "missing": int(np.count_nonzero(z1 & (owner_alpha < min_alpha))),
+                "stray": int(np.count_nonzero(z2 & (owner_alpha >= trace_alpha))),
+                "duplicate": 0,
+            }
+            if other_alpha is None:
+                if bool(z3.any()):
+                    raise ValueError("mask uses class 3 (duplicate-free zone) but 'other' image was not provided")
+            else:
+                counts["duplicate"] = int(
+                    np.count_nonzero(z3 & (owner_alpha >= trace_alpha) & (other_alpha >= trace_alpha))
+                )
+            passed = all(counts[k] <= limits[k] for k in ("missing", "stray", "duplicate"))
+            entry.update(
+                counts=counts,
+                checkedPixels=int(np.count_nonzero(z1 | z2 | z3)),
+                unexpectedPixels=int(np.count_nonzero(mask > 3)),
+                passed=bool(passed),
+                owner=str(item.get("owner")),
+                other=str(other_raw) if other_raw not in (None, "") else None,
+                mask=str(item.get("mask")),
+            )
+        except ValueError as exc:
+            entry["error"] = str(exc)
+            entry["passed"] = False
+            report["errors"].append(f"{name}: {exc}")
+        except Exception as exc:  # corrupt/unsupported images fail gracefully per-check
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+            entry["passed"] = False
+            report["errors"].append(f"{name}: {entry['error']}")
+        report["checks"].append(entry)
+        if entry["passed"]:
+            report["passed"] += 1
+    report["failed"] = report["total"] - report["passed"]
+    if report["total"] == 0:
+        report["errors"].append("ownership manifest has no checks")
+    report["allPass"] = bool(report["total"] > 0 and report["total"] == report["passed"] and not report["errors"])
+    return report
+
+
 def load_rgb_f32(path: Path) -> np.ndarray:
     im = Image.open(path)
     if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
@@ -223,15 +570,22 @@ def write_contact_sheet(
     sheet.save(str(out), format="PNG")
 
 
+def _emit_report(report: dict, out: Path | None) -> None:
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+
+
 def main() -> int:
     _configure_stdio_utf8()
     ap = argparse.ArgumentParser(
-        description="Verify pixel-locked variants against base_neutral (anchor MAE + FFT phase shift).",
+        description="Verify pixel-locked variants (anchor MAE + FFT phase shift), layer overlap heatmap and 4-class ownership masks.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
-    ap.add_argument("--base", required=True, type=Path, help="Base master image (e.g. generated/base_neutral.png)")
-    ap.add_argument("variants", nargs="+", type=Path, help="Variant images to check (base itself is skipped)")
+    ap.add_argument("--base", type=Path, help="Base master image (e.g. generated/base_neutral.png); optional with --character-dir")
+    ap.add_argument("variants", nargs="*", type=Path, help="Variant images to check (base itself is skipped)")
     ap.add_argument("--regions", type=Path, help="JSON of allowed-change boxes per variant stem")
     ap.add_argument(
         "--exclude",
@@ -258,72 +612,180 @@ def main() -> int:
         type=Path,
         help="Optional path to also write the JSON report (e.g. generated/align_report.json)",
     )
+    ap.add_argument("--character-dir", type=Path, help="Character folder with rig.json for the layer overlap heatmap")
+    ap.add_argument("--overlap-out", type=Path, help="Overlap heatmap PNG path (default <character-dir>/export/overlap.png)")
+    ap.add_argument("--overlap-alpha", type=int, default=128, help="Alpha threshold 1..255 counted as layer coverage (default 128)")
+    ap.add_argument("--overlap-top-n", type=int, default=10, help="Number of top overlap pairs to report (default 10)")
+    ap.add_argument("--ownership-manifest", type=Path, help="JSON manifest of 4-class ownership mask checks")
     ap.add_argument("--quiet", action="store_true", help="Suppress human-readable table on stderr")
     args = ap.parse_args()
 
-    if not args.base.exists():
-        print(json.dumps({"ok": False, "allPass": False, "error": f"base image not found: {args.base}"}))
+    if not args.base and not args.character_dir and not args.ownership_manifest:
+        _emit_report(
+            {"ok": False, "allPass": False, "error": "specify --base with variants, --character-dir, or --ownership-manifest"},
+            args.out,
+        )
         return 1
 
-    base = load_rgb_f32(args.base)
-    if args.scope == "foreground":
-        fg = dilate_bool(base.min(axis=2) < 244.0, 6)
-    else:
-        fg = np.ones(base.shape[:2], dtype=bool)
+    report: dict = {"ok": True}
+    extra_ok = True
 
-    regions: dict[str, list] = {}
-    if args.regions:
-        regions = json.loads(args.regions.read_text(encoding="utf-8"))
-    extra: dict[str, list] = {}
-    for item in args.exclude:
-        stem, _, box = item.partition(":")
-        extra.setdefault(stem, []).append(parse_box(box))
-
-    base_resolved = args.base.resolve()
-    entries = []
-    for path in args.variants:
-        if path.exists() and path.resolve() == base_resolved:
-            continue
-        if path.name.startswith("_"):
-            continue
-        if not path.exists():
-            entries.append(
-                (
-                    {"variant": path.name, "status": "FAIL", "reason": "file not found", "mae": None, "shift": None},
-                    None,
-                    None,
+    # ---- Pixel-lock mode (100% backward compatible) ----
+    if args.base:
+        if not args.base.exists():
+            print(json.dumps({"ok": False, "allPass": False, "error": f"base image not found: {args.base}"}))
+            return 1
+        try:
+            base = load_rgb_f32(args.base)
+        except Exception as exc:
+            print(
+                json.dumps(
+                    {"ok": False, "allPass": False, "error": f"failed to read base image: {exc}"},
+                    ensure_ascii=False,
                 )
             )
-            continue
-        entries.append(
-            check_variant(base, fg, path, boxes_for(path.stem, regions, extra), args.threshold, args.max_shift)
+            return 1
+        if args.scope == "foreground":
+            fg = dilate_bool(base.min(axis=2) < 244.0, 6)
+        else:
+            fg = np.ones(base.shape[:2], dtype=bool)
+
+        regions: dict[str, list] = {}
+        if args.regions:
+            try:
+                regions = json.loads(args.regions.read_text(encoding="utf-8"))
+                if not isinstance(regions, dict):
+                    raise ValueError("regions JSON must be an object")
+            except Exception as exc:
+                print(json.dumps({"ok": False, "allPass": False, "error": f"invalid --regions file: {exc}"}, ensure_ascii=False))
+                return 1
+        extra: dict[str, list] = {}
+        for item in args.exclude:
+            stem, _, box = item.partition(":")
+            try:
+                extra.setdefault(stem, []).append(parse_box(box))
+            except (ValueError, argparse.ArgumentTypeError) as exc:
+                print(json.dumps({"ok": False, "allPass": False, "error": f"invalid --exclude value: {exc}"}, ensure_ascii=False))
+                return 1
+
+        base_resolved = args.base.resolve()
+        entries = []
+        for path in args.variants:
+            if path.exists() and path.resolve() == base_resolved:
+                continue
+            if path.name.startswith("_"):
+                continue
+            if not path.exists():
+                entries.append(
+                    (
+                        {"variant": path.name, "status": "FAIL", "reason": "file not found", "mae": None, "shift": None},
+                        None,
+                        None,
+                    )
+                )
+                continue
+            try:
+                entries.append(
+                    check_variant(base, fg, path, boxes_for(path.stem, regions, extra), args.threshold, args.max_shift)
+                )
+            except Exception as exc:
+                entries.append(
+                    (
+                        {
+                            "variant": path.name,
+                            "status": "FAIL",
+                            "reason": f"failed to read variant: {exc}",
+                            "mae": None,
+                            "shift": None,
+                        },
+                        None,
+                        None,
+                    )
+                )
+
+        results = [e[0] for e in entries]
+        all_pass = all(r["status"] == "PASS" for r in results)
+        report.update(
+            ok=all_pass,
+            base=str(args.base),
+            threshold=args.threshold,
+            maxShiftPx=args.max_shift,
+            allPass=all_pass,
+            results=results,
         )
+        if args.contact_sheet:
+            try:
+                write_contact_sheet(base, entries, args.contact_sheet)
+                report["contactSheet"] = str(args.contact_sheet)
+            except Exception as exc:
+                report["ok"] = False
+                report["allPass"] = False
+                report["error"] = f"failed to write contact sheet: {exc}"
+        if not args.quiet:
+            print(f"\n{'STATUS':6}  {'MAE':>7}  {'SHIFT':>7}  VARIANT / REASON", file=sys.stderr)
+            for r in results:
+                mae_s = f"{r['mae']:.2f}" if r.get("mae") is not None else "-"
+                sh_s = f"{r['shift']['magnitude']:.2f}" if r.get("shift") else "-"
+                print(f"{r['status']:6}  {mae_s:>7}  {sh_s:>7}  {r['variant']}  ({r['reason']})", file=sys.stderr)
+        if report["allPass"] is False:
+            extra_ok = False
 
-    results = [e[0] for e in entries]
-    all_pass = all(r["status"] == "PASS" for r in results)
-    report: dict = {
-        "ok": all_pass,
-        "base": str(args.base),
-        "threshold": args.threshold,
-        "maxShiftPx": args.max_shift,
-        "allPass": all_pass,
-        "results": results,
-    }
-    if args.contact_sheet:
-        write_contact_sheet(base, entries, args.contact_sheet)
-        report["contactSheet"] = str(args.contact_sheet)
+    # ---- Layer overlap heatmap mode ----
+    if args.character_dir:
+        try:
+            overlap = check_layer_overlaps(
+                args.character_dir,
+                overlap_out=args.overlap_out,
+                overlap_alpha=args.overlap_alpha,
+                top_n=args.overlap_top_n,
+            )
+        except Exception as exc:  # defensive: never crash with an uncaught traceback
+            overlap = {
+                "ok": False,
+                "errors": [f"{type(exc).__name__}: {exc}"],
+                "coveredPixels": 0,
+                "overlapPixels": 0,
+                "overlapRatio": 0.0,
+                "maxStackDepth": 0,
+                "overlapImage": None,
+                "topOverlapPairs": [],
+            }
+        report["overlap"] = overlap
+        report["overlapRatio"] = overlap.get("overlapRatio", 0.0)
+        report["topOverlapPairs"] = overlap.get("topOverlapPairs", [])
+        if not overlap.get("ok"):
+            extra_ok = False
+
+    # ---- 4-class ownership mask mode ----
+    if args.ownership_manifest:
+        try:
+            ownership = verify_layer_ownership(args.ownership_manifest)
+        except Exception as exc:  # defensive
+            ownership = {
+                "manifest": str(args.ownership_manifest),
+                "allPass": False,
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "checks": [],
+                "errors": [f"{type(exc).__name__}: {exc}"],
+            }
+        report["ownership"] = ownership
+        if not ownership.get("allPass"):
+            extra_ok = False
+
+    report["allPass"] = bool(extra_ok and report.get("allPass", True))
+    report["ok"] = bool(report["allPass"])
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError as exc:
+            report["ok"] = False
+            report["allPass"] = False
+            report["error"] = f"failed to write --out report: {exc}"
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    if not args.quiet:
-        print(f"\n{'STATUS':6}  {'MAE':>7}  {'SHIFT':>7}  VARIANT / REASON", file=sys.stderr)
-        for r in results:
-            mae_s = f"{r['mae']:.2f}" if r.get("mae") is not None else "-"
-            sh_s = f"{r['shift']['magnitude']:.2f}" if r.get("shift") else "-"
-            print(f"{r['status']:6}  {mae_s:>7}  {sh_s:>7}  {r['variant']}  ({r['reason']})", file=sys.stderr)
-    return 0 if all_pass else 1
+    return 0 if report["allPass"] else 1
 
 
 if __name__ == "__main__":
