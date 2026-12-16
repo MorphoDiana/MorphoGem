@@ -39,6 +39,66 @@ from PIL import Image, ImageDraw
 from .vision_aligner import compute_distance_field, compute_iou, extract_boundary_edges
 
 
+def _detect_unpunched_white_pockets(rgba_u8: np.ndarray) -> Tuple[int, int]:
+    """Detect enclosed pure-white background pockets surrounded by dark linework that lack transparency."""
+    h, w = rgba_u8.shape[:2]
+    if h <= 8 or w <= 8:
+        return 0, 0
+    r = rgba_u8[:, :, 0].astype(np.int16)
+    g = rgba_u8[:, :, 1].astype(np.int16)
+    b = rgba_u8[:, :, 2].astype(np.int16)
+    a = rgba_u8[:, :, 3]
+    sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    lum = (r + g + b).astype(np.float32) / 3.0
+    near_white = (a >= 200) & (r >= 234) & (g >= 234) & (b >= 234) & (sat <= 18)
+    pure_core = (a >= 200) & (r >= 246) & (g >= 246) & (b >= 246) & (sat <= 10)
+    if int(pure_core.sum()) < 14:
+        return 0, 0
+
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(near_white.astype(np.uint8), connectivity=4)
+    if num <= 1:
+        return 0, 0
+
+    # Min opaque luminance within 2px radius (steps 1..3 past 1-2px AA halo without crossing transparency)
+    opaque_lum = np.where(a >= 120, lum, 255.0).astype(np.float32)
+    min_lum_2px = cv2.erode(opaque_lum, np.ones((5, 5), dtype=np.uint8))
+    k_4conn = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.uint8)
+
+    pocket_count = 0
+    total_white_px = 0
+    for i in range(1, num):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < 14:
+            continue
+        x0 = int(stats[i, cv2.CC_STAT_LEFT])
+        y0 = int(stats[i, cv2.CC_STAT_TOP])
+        bw = int(stats[i, cv2.CC_STAT_WIDTH])
+        bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        if x0 <= 0 or y0 <= 0 or x0 + bw >= w or y0 + bh >= h:
+            continue
+
+        px0, py0 = max(0, x0 - 2), max(0, y0 - 2)
+        px1, py1 = min(w, x0 + bw + 2), min(h, y0 + bh + 2)
+        comp = labels[py0:py1, px0:px1] == i
+        core_cnt = int((comp & pure_core[py0:py1, px0:px1]).sum())
+        if core_cnt < 6 or (core_cnt / float(area)) < 0.18:
+            continue
+
+        edge = (cv2.dilate(comp.astype(np.uint8), k_4conn) > 0) & (~comp)
+        valid_edge = edge & (a[py0:py1, px0:px1] >= 120)
+        if int(valid_edge.sum()) < 6:
+            continue
+        ring_vals = min_lum_2px[py0:py1, px0:px1][valid_edge]
+        dark_ratio = float((ring_vals < 165.0).mean())
+        med_lum = float(np.median(ring_vals))
+        req_dark = 0.60 if area >= 36 else 0.72
+        if dark_ratio >= req_dark and med_lum < 155.0:
+            pocket_count += 1
+            total_white_px += area
+
+    return pocket_count, total_white_px
+
+
 def _extract_raw_rgba(path: str) -> Tuple[np.ndarray, np.ndarray]:
     """Load RGBA image and return `(comp_rgb_u8, mask_bool)` composited onto neutral studio gray (236, 238, 244)."""
     im = Image.open(path).convert("RGBA")
@@ -188,31 +248,34 @@ def _compute_surface_shading_map(
     ren_mask: np.ndarray,
     inner: np.ndarray,
 ) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute pure-surface shading/reflection/curvature error map inside `inner` (ZERO hue/color bias!).
+    """Compute pure-surface shading/relief/structure-tensor error map inside `inner` (ZERO hue/color or flat-gray bias!).
 
     Returns `(surface_shading_pct, surf_err_map_01, rg_norm_u8, mg_norm_u8)` where:
-      - `surf_err_map_01` in [0, 1] combines local luminance SSIM mismatch (smooth highlight vs hard flat facet!)
-        and multi-scale Sobel gradient field mismatch (normal curvature breaks, missing rivets/grooves, extra hard ridges).
+      - `surf_err_map_01` in [0, 1] combines local luminance SSIM mismatch, multi-scale relief energy mismatch
+        (preventing flat blank surfaces from beating detailed models), and lighting-sign-invariant Structure Tensor diff.
     """
-    def _norm_f01(g: np.ndarray, m: np.ndarray) -> np.ndarray:
+    def _norm_f01(g: np.ndarray, m: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         gf = g.astype(np.float32)
         if m.sum() > 25:
             p3, p97 = np.percentile(gf[m], 3), np.percentile(gf[m], 97)
-            gf = np.clip((gf - p3) / max(12.0, p97 - p3), 0.0, 1.0)
+            span = float(p97 - p3)
+            if span < 8.0:
+                u8 = np.full(g.shape, 128, dtype=np.uint8)
+            else:
+                u8 = np.clip((gf - p3) / max(12.0, span) * 255.0, 0, 255).astype(np.uint8)
         else:
-            gf = gf / 255.0
-        # Soft denoise preserves 3D curvature highlights & micro-bevels without grain noise
-        return cv2.GaussianBlur(gf, (3, 3), 0.85)
+            u8 = g.copy()
+        # Bilateral filter removes Cycles/AO grain & soft brush noise while keeping crisp bevels, seams & pipes
+        bf_u8 = cv2.bilateralFilter(u8, 5, 28, 28)
+        return bf_u8.astype(np.float32) / 255.0, bf_u8
 
-    rf = _norm_f01(ref_gray, ref_mask)
-    mf = _norm_f01(ren_gray, ren_mask)
-    rg_u8 = np.clip(rf * 255.0, 0, 255).astype(np.uint8)
-    mg_u8 = np.clip(mf * 255.0, 0, 255).astype(np.uint8)
+    rf, rg_u8 = _norm_f01(ref_gray, ref_mask)
+    mf, mg_u8 = _norm_f01(ren_gray, ren_mask)
 
     if inner.sum() < 40:
         return 0.0, np.zeros_like(rf), rg_u8, mg_u8
 
-    # 1. Local Structural Shading SSIM (11x11 Gaussian window -> catches flat origami facets vs convex dome reflections!)
+    # 1. Local Structural Shading SSIM (11x11 Gaussian window)
     mu_r = cv2.GaussianBlur(rf, (11, 11), 1.8)
     mu_m = cv2.GaussianBlur(mf, (11, 11), 1.8)
     sig_r2 = np.maximum(0.0, cv2.GaussianBlur(rf * rf, (11, 11), 1.8) - mu_r * mu_r)
@@ -222,28 +285,59 @@ def _compute_surface_shading_map(
     ssim_map = ((2.0 * mu_r * mu_m + c1) * (2.0 * sig_rm + c2)) / (
         (mu_r * mu_r + mu_m * mu_m + c1) * (sig_r2 + sig_m2 + c2) + 1e-7
     )
-    ssim_err = np.clip((1.0 - ssim_map) * 0.65, 0.0, 1.0)
+    ssim_err = np.clip((1.0 - ssim_map) * 0.75, 0.0, 1.0)
 
-    # 2. Multi-Scale Surface Normal / Bump Gradient Vector Field Difference (k=3 fine seams/facets + k=7 broad curvature!)
-    grad_err_acc = np.zeros_like(rf)
-    for ksz, wt in ((3, 0.55), (7, 0.45)):
-        gxr = cv2.Sobel(rf, cv2.CV_32F, 1, 0, ksize=ksz)
-        gyr = cv2.Sobel(rf, cv2.CV_32F, 0, 1, ksize=ksz)
-        gxm = cv2.Sobel(mf, cv2.CV_32F, 1, 0, ksize=ksz)
-        gym = cv2.Sobel(mf, cv2.CV_32F, 0, 1, ksize=ksz)
-        mr_mag = np.hypot(gxr, gyr)
-        mm_mag = np.hypot(gxm, gym)
-        # Scale each gradient field by its own 95th percentile so global contrast cancels while local curvature spikes stand out!
-        sr = max(1e-3, float(np.percentile(mr_mag[inner], 95)))
-        sm = max(1e-3, float(np.percentile(mm_mag[inner], 95)))
-        gxr_n, gyr_n = gxr / sr, gyr / sr
-        gxm_n, gym_n = gxm / sm, gym / sm
-        # Vector difference catches BOTH missing rivets/grooves AND sharp spurious hard-facet highlight breaks!
-        gdiff = np.hypot(gxr_n - gxm_n, gyr_n - gym_n)
-        gdiff_s = cv2.GaussianBlur(gdiff, (5, 5), 1.0)
-        grad_err_acc += wt * np.clip(gdiff_s * 0.65, 0.0, 1.0)
+    # 2. Multi-Scale Local Relief Energy Mismatch (penalizes BOTH missing pipes/grooves and flat blank walls!)
+    grad_mag_err_acc = np.zeros_like(rf)
+    gxr3 = cv2.Sobel(rf, cv2.CV_32F, 1, 0, ksize=3)
+    gyr3 = cv2.Sobel(rf, cv2.CV_32F, 0, 1, ksize=3)
+    gxm3 = cv2.Sobel(mf, cv2.CV_32F, 1, 0, ksize=3)
+    gym3 = cv2.Sobel(mf, cv2.CV_32F, 0, 1, ksize=3)
+    sr3 = max(0.35, float(np.percentile(np.hypot(gxr3, gyr3)[inner], 95)))
+    sm3 = max(0.35, float(np.percentile(np.hypot(gxm3, gym3)[inner], 95)))
 
-    surf_err_map = np.where(inner, np.clip(0.48 * ssim_err + 0.52 * grad_err_acc, 0.0, 1.0), 0.0)
+    for ksz, wt, min_s in ((3, 0.55, 0.35), (7, 0.45, 4.0)):
+        if ksz == 3:
+            gxr, gyr, gxm, gym = gxr3, gyr3, gxm3, gym3
+            sr, sm = sr3, sm3
+        else:
+            gxr = cv2.Sobel(rf, cv2.CV_32F, 1, 0, ksize=ksz)
+            gyr = cv2.Sobel(rf, cv2.CV_32F, 0, 1, ksize=ksz)
+            gxm = cv2.Sobel(mf, cv2.CV_32F, 1, 0, ksize=ksz)
+            gym = cv2.Sobel(mf, cv2.CV_32F, 0, 1, ksize=ksz)
+            sr = max(min_s, float(np.percentile(np.hypot(gxr, gyr)[inner], 95)))
+            sm = max(min_s, float(np.percentile(np.hypot(gxm, gym)[inner], 95)))
+        mr_n = np.clip(np.hypot(gxr, gyr) / sr, 0.0, 1.5)
+        mm_n = np.clip(np.hypot(gxm, gym) / sm, 0.0, 1.5)
+        er_loc = cv2.GaussianBlur(mr_n, (9, 9), 2.0)
+        em_loc = cv2.GaussianBlur(mm_n, (9, 9), 2.0)
+        mag_diff = np.abs(er_loc - em_loc) / np.maximum(0.18, np.maximum(er_loc, em_loc))
+        grad_mag_err_acc += wt * np.clip(mag_diff, 0.0, 1.0)
+
+    # 3. Lighting-Sign-Invariant 3D Structure Tensor Mismatch (catches vertical vs horizontal rib orientation swaps!)
+    def _structure_tensor(gx: np.ndarray, gy: np.ndarray, sc: float) -> np.ndarray:
+        gxn = np.clip(gx / sc, -2.0, 2.0)
+        gyn = np.clip(gy / sc, -2.0, 2.0)
+        jxx = cv2.GaussianBlur(gxn * gxn, (11, 11), 2.2)
+        jyy = cv2.GaussianBlur(gyn * gyn, (11, 11), 2.2)
+        jxy = cv2.GaussianBlur(gxn * gyn, (11, 11), 2.2)
+        return np.stack([jxx + jyy, jxx - jyy, 2.0 * jxy], axis=-1)
+
+    tr = _structure_tensor(gxr3, gyr3, sr3)
+    tm = _structure_tensor(gxm3, gym3, sm3)
+    tr_norm = np.linalg.norm(tr, axis=-1)
+    tm_norm = np.linalg.norm(tm, axis=-1)
+    tensor_err = np.clip(
+        np.linalg.norm(tr - tm, axis=-1) / np.maximum(0.08, tr_norm + tm_norm),
+        0.0,
+        1.0,
+    )
+
+    surf_err_map = np.where(
+        inner,
+        np.clip(0.25 * ssim_err + 0.35 * grad_mag_err_acc + 0.40 * tensor_err, 0.0, 1.0),
+        0.0,
+    )
     surface_shading_pct = round(max(0.0, 1.0 - float(surf_err_map[inner].mean())) * 100.0, 1)
     return surface_shading_pct, surf_err_map, rg_u8, mg_u8
 
@@ -257,7 +351,9 @@ def score_strict_structure_view(
     top_k_surface_defects: int = 3,
     normalize_bbox: bool = False,
 ) -> dict:
-    """Compute brutally strict pure-geometry + surface-shading/curvature structural metrics (V2)."""
+    """Compute brutally strict pure-geometry + structure-tensor + regional surface structural metrics (V3)."""
+    raw_ref_rgba = np.array(Image.open(ref_path).convert("RGBA"), dtype=np.uint8)
+    unpunched_white_cnt, unpunched_white_px = _detect_unpunched_white_pockets(raw_ref_rgba)
     ref_gray, ref_mask, _ = _load_rgba_and_gray(ref_path, size=(eval_size, eval_size), normalize_bbox=normalize_bbox)
     ren_gray, ren_mask, _ = _load_rgba_and_gray(ren_path, size=(eval_size, eval_size), normalize_bbox=normalize_bbox)
     h, w = ref_mask.shape
@@ -302,20 +398,20 @@ def score_strict_structure_view(
         ref_gray, ren_gray, ref_mask, ren_mask, inner
     )
 
-    e_ref = (cv2.Canny(rg_n, 35, 105) > 0) & inner
-    e_ren = (cv2.Canny(mg_n, 35, 105) > 0) & inner
+    e_ref = (cv2.Canny(rg_n, 52, 135) > 0) & inner
+    e_ren = (cv2.Canny(mg_n, 52, 135) > 0) & inner
     if e_ref.sum() > 10 and e_ren.sum() > 10:
         dt_er = compute_distance_field(e_ref, max_dist=60.0)
         dt_em = compute_distance_field(e_ren, max_dist=60.0)
         edge_ch = 0.5 * (float(dt_em[e_ref].mean()) + float(dt_er[e_ren].mean()))
-        ep3 = float((dt_er[e_ren] <= 3.2).mean())
-        er3 = float((dt_em[e_ref] <= 3.2).mean())
-        edge_f1_3px = 2.0 * ep3 * er3 / max(1e-6, ep3 + er3)
+        ep2 = float((dt_er[e_ren] <= 2.2).mean())
+        er2 = float((dt_em[e_ref] <= 2.2).mean())
+        edge_f1_2px = 2.0 * ep2 * er2 / max(1e-6, ep2 + er2)
         gxr = cv2.Sobel(rg_n.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
         gyr = cv2.Sobel(rg_n.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
         gxm = cv2.Sobel(mg_n.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
         gym = cv2.Sobel(mg_n.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
-        hit_e = e_ren & (dt_er <= 3.2)
+        hit_e = e_ren & (dt_er <= 2.2)
         if hit_e.sum() > 10:
             cos_a = np.abs(gxr[hit_e] * gxm[hit_e] + gyr[hit_e] * gym[hit_e]) / np.maximum(
                 1e-4, np.hypot(gxr[hit_e], gyr[hit_e]) * np.hypot(gxm[hit_e], gym[hit_e])
@@ -323,29 +419,76 @@ def score_strict_structure_view(
             ori_agree = float(cos_a.mean())
         else:
             ori_agree = 0.0
-        missed_e = e_ref & (dt_em > 4.0)
-        extra_e = e_ren & (dt_er > 4.0)  # NEW V2: Extra spurious hard creases / flat low-poly facets!
+        missed_e = e_ref & (dt_em > 3.0)
+        extra_e = e_ren & (dt_er > 3.0)  # Spurious hard creases / misaligned seams
         extra_crease_pct = round(float(extra_e.sum()) / max(1, int(e_ren.sum())) * 100.0, 1)
-    else:
-        edge_ch, edge_f1_3px, ori_agree = 30.0, 0.0, 0.0
+    elif e_ref.sum() <= 10 and e_ren.sum() <= 10 and inner.sum() > 30:
+        edge_ch, edge_f1_2px, ori_agree = 0.0, 1.0, 1.0
         dt_er = np.full((h, w), 30.0, dtype=np.float32)
+        dt_em = np.full((h, w), 30.0, dtype=np.float32)
+        missed_e = e_ref
+        extra_e = e_ren
+        extra_crease_pct = 0.0
+    else:
+        edge_ch, edge_f1_2px, ori_agree = 30.0, 0.0, 0.0
+        dt_er = np.full((h, w), 30.0, dtype=np.float32)
+        dt_em = np.full((h, w), 30.0, dtype=np.float32)
         missed_e = e_ref
         extra_e = e_ren
         extra_crease_pct = 0.0
 
-    struct_edge_pct = round((0.70 * edge_f1_3px + 0.30 * ori_agree) * 100.0, 1)
+    struct_edge_pct = round((0.75 * edge_f1_2px + 0.25 * ori_agree) * 100.0, 1)
 
-    # 5. Brutally Strict Composite Pure-Structure & Surface Score (V2)
-    strict_overall = round(
-        0.22 * sil_pct
-        + 0.18 * bnd_2px_pct
-        + 0.18 * hd95_score
-        + 0.12 * caliper_pct
-        + 0.15 * struct_edge_pct
-        + 0.15 * surface_shading_pct,
+    # 4B. Regional Worst-Tile Structural Floor (3x3 grid inside foreground bbox prevents global averaging from hiding local failures!)
+    ys_in, xs_in = np.where(inner)
+    tile_scores = []
+    if len(xs_in) >= 40:
+        iy0, iy1 = int(ys_in.min()), int(ys_in.max()) + 1
+        ix0, ix1 = int(xs_in.min()), int(xs_in.max()) + 1
+        min_tile_area = max(60, int(inner.sum() * 0.05))
+        for gy in range(3):
+            ty0 = iy0 + (iy1 - iy0) * gy // 3
+            ty1 = iy0 + (iy1 - iy0) * (gy + 1) // 3
+            for gx in range(3):
+                tx0 = ix0 + (ix1 - ix0) * gx // 3
+                tx1 = ix0 + (ix1 - ix0) * (gx + 1) // 3
+                sub_in = inner[ty0:ty1, tx0:tx1]
+                if int(sub_in.sum()) < min_tile_area:
+                    continue
+                sub_er = e_ref[ty0:ty1, tx0:tx1]
+                sub_em = e_ren[ty0:ty1, tx0:tx1]
+                if int(sub_er.sum()) >= 10:
+                    t_rec = float((dt_em[ty0:ty1, tx0:tx1][sub_er] <= 2.2).mean())
+                    t_prec = float((dt_er[ty0:ty1, tx0:tx1][sub_em] <= 2.2).mean()) if int(sub_em.sum()) >= 5 else 0.0
+                    t_ef1 = 2.0 * t_rec * t_prec / max(1e-6, t_rec + t_prec)
+                else:
+                    t_ef1 = 1.0 if int(sub_em.sum()) < 15 else 0.4
+                t_shd = max(0.0, 1.0 - float(surf_err_map[ty0:ty1, tx0:tx1][sub_in].mean()))
+                tile_scores.append((0.55 * t_ef1 + 0.45 * t_shd) * 100.0)
+    tile_scores.sort()
+    region_struct_min_pct = round(
+        float(np.mean(tile_scores[:2])) if len(tile_scores) >= 2 else (tile_scores[0] if tile_scores else surface_shading_pct),
         1,
     )
-    passed_strict = (sil_pct >= 92.0 and hd95 <= 6.5 and caliper_pct >= 90.0 and surface_shading_pct >= 74.0)
+
+    # 5. Brutally Strict Composite Pure-Structure & Regional Surface Score (V3)
+    strict_overall = round(
+        0.18 * sil_pct
+        + 0.14 * bnd_2px_pct
+        + 0.12 * hd95_score
+        + 0.08 * caliper_pct
+        + 0.20 * struct_edge_pct
+        + 0.18 * surface_shading_pct
+        + 0.10 * region_struct_min_pct,
+        1,
+    )
+    passed_strict = (
+        sil_pct >= 92.0
+        and hd95 <= 6.5
+        and caliper_pct >= 90.0
+        and surface_shading_pct >= 70.0
+        and region_struct_min_pct >= 62.0
+    )
 
     # 6. Diff Map (Col 2): Red=MissSil | Cyan=ExtraSil | Green=MissDetail | Orange=ExtraHardCrease | White=ExactHit<=2px
     smap = np.full((h, w, 3), (14, 15, 19), dtype=np.uint8)
@@ -442,13 +585,20 @@ def score_strict_structure_view(
             "shading_err": round(r_shd, 3),
         })
 
-    # Col 0: Annotated Grayscale Ref (with worst caliper lines)
+    # Col 0: Annotated Grayscale Ref (with worst caliper lines + unpunched white-hole warning strip)
     ref_vis = Image.fromarray(np.stack([ref_gray] * 3, axis=2))
     dr_r = ImageDraw.Draw(ref_vis)
+    if unpunched_white_px >= 250:
+        dr_r.rectangle([(0, 0), (w, 24)], fill=(185, 28, 28))
+        dr_r.text(
+            (6, 6),
+            f"WARN: {unpunched_white_px}px UN-PUNCHED WHITE HOLES - RE-RUN align_views.py",
+            fill=(255, 255, 255),
+        )
     for sl in worst_slices[:4]:
         py = sl["py"]
         dr_r.line([(0, py), (w - 1, py)], fill=(0, 185, 220), width=1)
-        dr_r.text((6, max(2, py - 12)), f"Z={sl['slice_z_from_bottom_pct']:.0f}% dL={sl['left_err_px']:+d} dR={sl['right_err_px']:+d}", fill=(0, 110, 150))
+        dr_r.text((6, max(26 if unpunched_white_px >= 250 else 2, py - 12)), f"Z={sl['slice_z_from_bottom_pct']:.0f}% dL={sl['left_err_px']:+d} dR={sl['right_err_px']:+d}", fill=(0, 110, 150))
 
     # Col 1: Pure Clay 3D + RED Silhouette Boxes (#1..#3) + ORANGE Surface-Quality Boxes (S1..S3)!
     ren_vis = Image.fromarray(np.stack([ren_gray] * 3, axis=2))
@@ -491,8 +641,8 @@ def score_strict_structure_view(
     dr_h.rectangle([(0, 0), (w, 24)], fill=(12, 13, 17))
     dr_h.text(
         (6, 6),
-        f"SURF Shade:{surface_shading_pct:.1f}% ExtraCrease:{extra_crease_pct:.1f}% Strict:{strict_overall:.1f}%",
-        fill=(255, 210, 120) if surface_shading_pct < 74.0 else (120, 255, 180),
+        f"SURF Shade:{surface_shading_pct:.1f}% RegMin:{region_struct_min_pct:.0f}% ExtraC:{extra_crease_pct:.1f}% Strict:{strict_overall:.1f}%",
+        fill=(255, 210, 120) if surface_shading_pct < 70.0 else (120, 255, 180),
     )
     for sd in surface_defects:
         x0, y0, x1, y1 = sd["bbox_px"]
@@ -511,7 +661,10 @@ def score_strict_structure_view(
             "struct_edge_pct": struct_edge_pct,
             "edge_chamfer_px": round(edge_ch, 2),
             "surface_shading_pct": surface_shading_pct,
+            "region_struct_min_pct": region_struct_min_pct,
             "extra_crease_pct": extra_crease_pct,
+            "unpunched_white_px": int(unpunched_white_px),
+            "unpunched_white_count": int(unpunched_white_cnt),
             "strict_overall_pct": strict_overall,
         },
         "worst_caliper_slices": worst_slices[:5],
@@ -567,13 +720,15 @@ def build_strict_structure_board(
             "caliper_16_pct",
             "struct_edge_pct",
             "surface_shading_pct",
+            "region_struct_min_pct",
             "extra_crease_pct",
+            "unpunched_white_px",
             "strict_overall_pct",
         )
     }
     summary = {
         "ok": True,
-        "scorer_version": "v2_surface_curvature_dual_box",
+        "scorer_version": "v3_structure_tensor_regional_dual_box",
         "part_id": part_id,
         "board_path": out_board_path,
         "mean_scores": mean_sc,

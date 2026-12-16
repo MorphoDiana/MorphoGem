@@ -161,8 +161,8 @@ def build_clay_override_material(name: str = "MorphoGem_ClayAuditMat") -> bpy.ty
         bsdf.inputs["Specular IOR Level"].default_value = 0.45
 
     ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
-    ao.samples = 12
-    ao.inputs["Distance"].default_value = 0.16
+    ao.samples = 16
+    ao.inputs["Distance"].default_value = 0.22
     ao.location = (-360, 120)
 
     mix_col = nt.nodes.new("ShaderNodeMix")
@@ -170,8 +170,8 @@ def build_clay_override_material(name: str = "MorphoGem_ClayAuditMat") -> bpy.ty
     mix_col.blend_type = "MIX"
     mix_col.clamp_factor = True
     mix_col.location = (-60, 120)
-    mix_col.inputs[6].default_value = (0.26, 0.27, 0.30, 1.0)
-    mix_col.inputs[7].default_value = (0.64, 0.65, 0.68, 1.0)
+    mix_col.inputs[6].default_value = (0.12, 0.13, 0.16, 1.0)
+    mix_col.inputs[7].default_value = (0.54, 0.55, 0.58, 1.0)
 
     nt.links.new(ao.outputs["AO"], mix_col.inputs["Factor"])
     nt.links.new(mix_col.outputs[2], bsdf.inputs["Base Color"])
@@ -207,7 +207,7 @@ def setup_blender52_studio_lighting_and_compositor(
     except Exception:
         scene.view_settings.view_transform = "Standard"
         scene.view_settings.look = "None"
-    scene.view_settings.exposure = 0.0 if stage == "coloring" else 0.08
+    scene.view_settings.exposure = 0.0 if stage in ("coloring", "clay") else 0.08
     scene.view_settings.gamma = 1.0
 
     # World 3-band reflection dome (camera ray stays transparent via film_transparent=True)
@@ -238,17 +238,18 @@ def setup_blender52_studio_lighting_and_compositor(
         wnt.links.new(w_tc.outputs["Generated"], w_sep.inputs["Vector"])
         wnt.links.new(w_sep.outputs["Z"], w_ramp.inputs["Fac"])
         wnt.links.new(w_ramp.outputs["Color"], w_bg.inputs[0])
-        w_bg.inputs[1].default_value = 0.52 if stage == "material" else 0.42
+        w_bg.inputs[1].default_value = 0.52 if stage == "material" else 0.32
         wnt.links.new(w_bg.outputs["Background"], w_out.inputs["Surface"])
 
     # Studio 3-point softbox rig scaled proportionally to part bounds
     dist = max(2.2, max_dim * 2.6)
     e_scale = (dist / 3.0) ** 2
     if stage != "coloring":
+        key_e, fill_e, rim_e = (195.0, 80.0, 115.0) if stage == "clay" else (260.0, 110.0, 145.0)
         rig = [
-            ("MG_StageLight_Key",  Vector((0.70, -1.00, 0.95)), 260.0 * e_scale, (1.0, 0.98, 0.95), dist * 0.55),
-            ("MG_StageLight_Fill", Vector((-0.95, -0.55, 0.45)), 110.0 * e_scale, (0.86, 0.91, 1.0), dist * 0.75),
-            ("MG_StageLight_Rim",  Vector((-0.35,  1.05, 0.80)), 145.0 * e_scale, (0.94, 0.94, 1.0), dist * 0.60),
+            ("MG_StageLight_Key",  Vector((0.70, -1.00, 0.95)), key_e * e_scale, (1.0, 0.98, 0.95), dist * 0.55),
+            ("MG_StageLight_Fill", Vector((-0.95, -0.55, 0.45)), fill_e * e_scale, (0.86, 0.91, 1.0), dist * 0.75),
+            ("MG_StageLight_Rim",  Vector((-0.35,  1.05, 0.80)), rim_e * e_scale, (0.94, 0.94, 1.0), dist * 0.60),
         ]
         for lname, dvec, energy, col, lsize in rig:
             ld = bpy.data.lights.new(lname, type="AREA")
@@ -769,7 +770,8 @@ def render_orthographic_stage_views(
     """Render stage-accurate orthographic transparent PNGs (`render_<view>.png`) for scoring."""
     os.makedirs(out_dir, exist_ok=True)
     scene = bpy.context.scene
-    _enable_fast_render_engine(scene, samples=samples, prefer_cycles=(stage == "material"))
+    eff_samples = max(32, int(samples)) if stage == "clay" else samples
+    _enable_fast_render_engine(scene, samples=eff_samples, prefer_cycles=(stage == "material"))
 
     vmin, vmax, center, max_dim = compute_meshes_world_bounds(mesh_objs)
     setup_blender52_studio_lighting_and_compositor(scene, center, max_dim, stage=stage)

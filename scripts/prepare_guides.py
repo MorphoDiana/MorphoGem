@@ -17,6 +17,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import math
 import sys
@@ -636,6 +637,111 @@ def _diff_overlay_tile(a: np.ndarray, b: np.ndarray, tile_w: int, tile_h: int, t
     return tile
 
 
+def _count_unpunched_white_pockets(rgba_arr: np.ndarray) -> tuple[int, int]:
+    """Detect enclosed pure-white background holes bounded by dark linework that were not punched transparent."""
+    h, w = rgba_arr.shape[:2]
+    if h <= 8 or w <= 8:
+        return (0, 0)
+    r = rgba_arr[:, :, 0].astype(np.int16)
+    g = rgba_arr[:, :, 1].astype(np.int16)
+    b = rgba_arr[:, :, 2].astype(np.int16)
+    a = rgba_arr[:, :, 3]
+    sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    near_white = (a >= 200) & (r >= 234) & (g >= 234) & (b >= 234) & (sat <= 18)
+    pure_core = (a >= 200) & (r >= 246) & (g >= 246) & (b >= 246) & (sat <= 10)
+    ys, xs = np.where(pure_core)
+    if len(xs) < 14:
+        return (0, 0)
+
+    seen = [[False] * w for _ in range(h)]
+    nw_list = near_white.tolist()
+    pc_list = pure_core.tolist()
+    a_list = a.tolist()
+    lum_list = ((r + g + b) / 3.0).tolist()
+
+    pocket_count = 0
+    total_white_px = 0
+    for y_raw, x_raw in zip(ys.tolist(), xs.tolist()):
+        if y_raw <= 0 or y_raw >= h - 1 or x_raw <= 0 or x_raw >= w - 1:
+            continue
+        if seen[y_raw][x_raw]:
+            continue
+        q = deque([(x_raw, y_raw)])
+        seen[y_raw][x_raw] = True
+        comp = []
+        core_cnt = 0
+        bsteps = []
+        touches = False
+        while q:
+            cx, cy = q.popleft()
+            if pc_list[cy][cx]:
+                core_cnt += 1
+            comp.append((cx, cy))
+            if cx == 0 or cy == 0 or cx == w - 1 or cy == h - 1:
+                touches = True
+            for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                if 0 <= nx < w and 0 <= ny < h:
+                    if nw_list[ny][nx]:
+                        if not seen[ny][nx]:
+                            seen[ny][nx] = True
+                            q.append((nx, ny))
+                    else:
+                        bsteps.append(((cx, cy), (nx, ny)))
+
+        n_comp = len(comp)
+        if touches or n_comp < 14 or core_cnt < 6 or (core_cnt / float(n_comp)) < 0.18 or not bsteps:
+            continue
+
+        solid_ring = []
+        for (cx, cy), (nx, ny) in bsteps:
+            dx, dy = nx - cx, ny - cy
+            best_lum = None
+            for step in (1, 2, 3):
+                sx2, sy2 = cx + dx * step, cy + dy * step
+                if not (0 <= sx2 < w and 0 <= sy2 < h):
+                    break
+                if a_list[sy2][sx2] < 120:
+                    break
+                l_val = lum_list[sy2][sx2]
+                if best_lum is None or l_val < best_lum:
+                    best_lum = l_val
+            if best_lum is not None:
+                solid_ring.append(best_lum)
+
+        if len(solid_ring) >= 6:
+            dark_ratio = sum(1 for v in solid_ring if v < 165.0) / len(solid_ring)
+            sr_sorted = sorted(solid_ring)
+            med_lum = sr_sorted[len(sr_sorted) // 2]
+            req_dark = 0.60 if n_comp >= 36 else 0.72
+            if dark_ratio >= req_dark and med_lum < 155.0:
+                pocket_count += 1
+                total_white_px += n_comp
+
+    return (pocket_count, total_white_px)
+
+
+def _tight_crop_rgba(rgba_arr: np.ndarray, bbox: list[int], size: int = 128) -> np.ndarray:
+    x0, y0, x1, y1 = bbox
+    crop_im = Image.fromarray(rgba_arr[y0:y1, x0:x1], mode='RGBA').resize((size, size), Image.Resampling.LANCZOS)
+    return np.array(crop_im, dtype=np.uint8)
+
+
+def _erode_2px(mask: np.ndarray) -> np.ndarray:
+    cur = mask.copy()
+    for _ in range(2):
+        er = np.zeros_like(cur, dtype=bool)
+        if cur.shape[0] > 2 and cur.shape[1] > 2:
+            er[1:-1, 1:-1] = (
+                cur[1:-1, 1:-1]
+                & cur[:-2, 1:-1]
+                & cur[2:, 1:-1]
+                & cur[1:-1, :-2]
+                & cur[1:-1, 2:]
+            )
+        cur = er
+    return cur
+
+
 def build_views_audit_board(
     views_json: Path,
     out_board: Path,
@@ -680,6 +786,7 @@ def build_views_audit_board(
 
     auto_defects = []
     suspect_set = set()
+    unpunched_white_px = {}
     for vk, st in stats.items():
         if st['w'] > 4 and st['h'] > 4 and st['fg_ratio'] < 0.002:
             auto_defects.append({
@@ -690,6 +797,18 @@ def build_views_audit_board(
                 'fixAction': f'Regenerate {vk} with crisp opaque silhouette aligned to front.',
             })
             suspect_set.add(vk)
+        if st['w'] > 8 and st['h'] > 8:
+            p_cnt, p_px = _count_unpunched_white_pockets(loaded[vk][0])
+            unpunched_white_px[vk] = int(p_px)
+            if p_px >= 400:
+                auto_defects.append({
+                    'code': 'UNPUNCHED_WHITE_POCKETS',
+                    'severity': 0.72,
+                    'view': vk,
+                    'cause': f'View {vk} retains {p_cnt} enclosed opaque white background pockets ({p_px}px).',
+                    'fixAction': 'Re-run scripts/align_views.py without --keep-pockets to punch enclosed interior white background holes.',
+                })
+                suspect_set.add(vk)
 
     # 1. Opposite-pair mirror consistency (35%)
     pair_details = {}
@@ -937,6 +1056,63 @@ def build_views_audit_board(
     else:
         z_profile_consistency_pct = 100.0
 
+    janus_back_clone = False
+    fb_interior_rgb_diff = None
+    fb_interior_corr = None
+    if 'front' in loaded and 'back' in loaded and stats['front']['w'] > 4 and stats['back']['w'] > 4:
+        cf = _tight_crop_rgba(loaded['front'][0], stats['front']['bbox'], 128)
+        cb = np.flip(_tight_crop_rgba(loaded['back'][0], stats['back']['bbox'], 128), axis=1)
+        inter_e = _erode_2px((cf[:, :, 3] > 128) & (cb[:, :, 3] > 128))
+        if int(inter_e.sum()) >= 100:
+            gf_vals = cf[:, :, :3].astype(np.float32).mean(axis=2)[inter_e]
+            gb_vals = cb[:, :, :3].astype(np.float32).mean(axis=2)[inter_e]
+            if float(gf_vals.std()) > 8.0 and float(gb_vals.std()) > 8.0:
+                fb_interior_rgb_diff = round(
+                    float(np.abs(cf[:, :, :3].astype(np.float32) - cb[:, :, :3].astype(np.float32)).mean(axis=2)[inter_e].mean()),
+                    2,
+                )
+                fb_interior_corr = round(float(np.corrcoef(gf_vals, gb_vals)[0, 1]), 3)
+                physically_asym = False
+                if 'top' in loaded and stats['top']['w'] > 4:
+                    ct = _tight_crop_rgba(loaded['top'][0], stats['top']['bbox'], 128)
+                    mt = ct[:, :, 3] > 128
+                    mt_flip = np.flip(mt, axis=0)
+                    top_fb_iou = float((mt & mt_flip).sum()) / float(max(1, int((mt | mt_flip).sum())))
+                    inter_t = mt & mt_flip
+                    ct_flip = np.flip(ct, axis=0)
+                    top_fb_diff = (
+                        float(np.abs(ct[:, :, :3].astype(np.float32) - ct_flip[:, :, :3].astype(np.float32)).mean(axis=2)[inter_t].mean())
+                        if int(inter_t.sum()) >= 50
+                        else 0.0
+                    )
+                    physically_asym = (top_fb_iou < 0.90) or (top_fb_diff > 24.0)
+                elif 'left' in loaded or rk_hull in loaded:
+                    sk = 'left' if 'left' in loaded else rk_hull
+                    if sk and stats[sk]['w'] > 4:
+                        cs = _tight_crop_rgba(loaded[sk][0], stats[sk]['bbox'], 128)
+                        ms = cs[:, :, 3] > 128
+                        ms_flip = np.flip(ms, axis=1)
+                        side_fb_iou = float((ms & ms_flip).sum()) / float(max(1, int((ms | ms_flip).sum())))
+                        inter_s = ms & ms_flip
+                        cs_flip = np.flip(cs, axis=1)
+                        side_fb_diff = (
+                            float(np.abs(cs[:, :, :3].astype(np.float32) - cs_flip[:, :, :3].astype(np.float32)).mean(axis=2)[inter_s].mean())
+                            if int(inter_s.sum()) >= 50
+                            else 0.0
+                        )
+                        physically_asym = (side_fb_iou < 0.84) or (side_fb_diff > 24.0)
+
+                if physically_asym and fb_interior_rgb_diff < 16.0 and fb_interior_corr > 0.82:
+                    janus_back_clone = True
+                    auto_defects.append({
+                        'code': 'BACK_JANUS_MIRROR_CLONE',
+                        'severity': 0.92,
+                        'view': 'back',
+                        'cause': f'Back view mirrors front interior details (RGB diff={fb_interior_rgb_diff:.1f}, corr={fb_interior_corr:+.2f}) despite top/side front-back asymmetry.',
+                        'fixAction': 'Regenerate back view matching top/left/right rear geometry instead of cloning front-only structures.',
+                    })
+                    suspect_set.add('back')
+
     quant_score_pct = round(
         0.35 * mirror_pair_score_pct
         + 0.30 * visual_hull_consistency_pct
@@ -944,6 +1120,8 @@ def build_views_audit_board(
         + 0.15 * z_profile_consistency_pct,
         1,
     )
+    if janus_back_clone:
+        quant_score_pct = min(quant_score_pct, 69.0)
     suspect_views = sorted(suspect_set)
 
     # Render 1536x1040 2-Row Diagnostic Board PNG
@@ -1024,11 +1202,16 @@ def build_views_audit_board(
 
     if 'front_back' in pair_details:
         pd_fb = pair_details['front_back']
+        fb_alert = (
+            'ALERT: BACK NOT MIRRORED!'
+            if pd_fb['wrong_orientation']
+            else ('ALERT: BACK CLONES FRONT (JANUS)!' if janus_back_clone else '')
+        )
         r2_tiles.append(_diff_overlay_tile(
             pd_fb['_ga'], pd_fb['_gb_expected'], r2_w, row2_h,
             'TILE 1: FRONT vs FLIP_X(BACK)',
             f'Mirror IoU: {pd_fb["mirror_iou_pct"]:.1f}% | Caliper: {pd_fb["caliper_16_pct"]:.1f}%',
-            'ALERT: BACK NOT MIRRORED!' if pd_fb['wrong_orientation'] else '',
+            fb_alert,
         ))
     else:
         r2_tiles.append(_fit_into_box(Image.new('RGBA', (64, 64), (16, 22, 34, 255)), r2_w, row2_h))
@@ -1125,6 +1308,9 @@ def build_views_audit_board(
         'x_fb_match_pct': round(x_fb_match_pct, 1),
         'y_lr_match_pct': round(y_lr_match_pct, 1),
         'top_aspect_closure_pct': round(top_aspect_closure_pct, 1) if top_aspect_closure_pct is not None else None,
+        'fb_interior_rgb_diff': fb_interior_rgb_diff,
+        'fb_interior_corr': fb_interior_corr,
+        'unpunched_white_px': unpunched_white_px,
         'pair_details': clean_pairs,
         'view_reproj_pct': {k: round(v, 1) for k, v in reproj_pct.items()},
         'auto_defects': auto_defects,

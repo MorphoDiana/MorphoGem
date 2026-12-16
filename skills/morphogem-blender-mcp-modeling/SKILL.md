@@ -21,13 +21,17 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
     `node scripts/blender-ops-cli.mjs run-bmesh --script build_part.py --blend part.blend --out-fbx part.fbx --part-id "part_01" --clear`
   - 构建干净四边面 BMesh / Subdivision(2) / Exact Boolean / Weighted Normal 硬表面与体积拓扑。
   - 若 `symmetryX: true`，严格保持左右 X 轴对称并及时清理重合顶点与反转法线。
-- **V2 纯几何双框打分（`strict_structure_scorer.py`）**：
-  - 在中性 AO+Bevel Clay 材质覆盖下渲染与上游 `part_views` 同方向的 4/6 视图透明底正交图。
+- **禁止填实心柱子骗分与逐区上下一致性铁律**：
+  - **绝对禁止**为了遮盖上游蓝图镂空处未抠除的白色孔洞，而在开放式桁架、格栅或支架里面塞入实心圆柱/方柱来骗取高轮廓 IoU！若参考图存在 `[WHITE-HOLE]` / `unpunched_white_px > 0`，必须先对蓝图重新运行 `align_views.py` 抠透内孔，白模保持真正通透的斜撑杆件。
+  - 严禁把正面独有结构（如正面排管）直接复制到背面（`+Y`），也严禁在侧面（`-X`/`+X`）凭空把竖直墙体改为斜坡舱盖；必须同时核对六张参考图的**上半部与下半部**以及 `top` 顶视前后轮廓。
+- **V3 结构张量与局部底线双框打分（`strict_structure_scorer.py`）**：
+  - 在强浮雕 AO+Bevel Clay 材质下（Cycles `>=32` samples、0 曝光中性打光）渲染与上游 `part_views` 同方向的 4/6 视图透明底正交图。
+  - 新增 **3D 结构张量方向场 + 多尺度浮雕能量（`SurfaceShading`）**、**2.2px 紧凑带方向 Canny 线稿 F1（`EdgeAlignment`）**、**3×3 局部最差区块底线 `region_struct_min_pct`**（专门揪出上部极高分掩盖下部错体/平墙的“假高分”）与第 0 列 `[WHITE-HOLE]` 蓝图白洞报警。
   - **红框 `#1..#3`（外轮廓缺陷）**：`MISSING_GEOMETRY`（外扩补体积）或 `EXTRA_PROTRUSION`（内收切削轮廓）。
   - **橙框 `S1..S3`（内部表面质量缺陷）**：
     - `HARD_FACET_OR_EXTRA_CREASE`：低模硬折面伪影 → 补 `Subdivision(2)`、`Shade Smooth`、`Weighted Normal` 或加平滑环切！
-    - `MISSING_SURFACE_DETAIL`：缺失真实板缝、凹槽、倒角棱线或铆钉 → 用 Exact Boolean / Extrude / Inset 补实三维起伏！
-    - `SHADING_CURVATURE_MISMATCH`：曲面鼓度/高光过渡不对 → 调整纵横截面曲率半径。
+    - `MISSING_SURFACE_DETAIL`：缺失真实板缝、横纵肋条、凹槽、倒角棱线或铆钉 → 用 Exact Boolean / Extrude / Inset 补实三维起伏（严禁靠光秃平灰面混过 SurfaceShading）！
+    - `SHADING_CURVATURE_MISMATCH`：曲面鼓度/凹凸方向不对（如横肋画成竖肋） → 校准筋条方向与截面曲率半径。
 - **过关条件**：`clay` 得分 `>= clayThreshold`（默认 `targetScore`）→ 自动锁定单件白模几何并进入 **`clay_assembly`（白模预拼接对位阶段）**（若节点关闭了白模拼接开关则直接进入 `coloring`）。
 
 ---

@@ -479,6 +479,111 @@ class TestBlenderScorerPipeline(unittest.TestCase):
             self.assertFalse(flipped_res["passed"])
             self.assertGreater(sc_res["score"], flipped_res["score"] + 25.0)
 
+    def test_clay_v3_rejects_flat_blank_orientation_swap_and_flags_white_pockets(self):
+        with tempfile.TemporaryDirectory(prefix="mgem_clay_v3_") as td:
+            ref_p = os.path.join(td, "ref_shield.png")
+            good_p = os.path.join(td, "ren_good.png")
+            flat_p = os.path.join(td, "ren_flat.png")
+
+            ref_img = _draw_hard_surface_shield()
+            good_img = ref_img.copy()
+            good_img[:, :, :3] = cv2.GaussianBlur(good_img[:, :, :3], (3, 3), 0.4)
+            flat_img = ref_img.copy()
+            flat_img[ref_img[:, :, 3] > 0, :3] = (180, 180, 180)
+
+            Image.fromarray(ref_img).save(ref_p)
+            Image.fromarray(good_img).save(good_p)
+            Image.fromarray(flat_img).save(flat_p)
+
+            res_good = evaluate_model_stage(
+                stage="clay",
+                ref_view_paths={"front": ref_p},
+                render_view_paths={"front": good_p},
+                out_dir=os.path.join(td, "v3_good"),
+                part_name="ShieldV3",
+                target_score=88.0,
+                eval_size=256,
+            )
+            res_flat = evaluate_model_stage(
+                stage="clay",
+                ref_view_paths={"front": ref_p},
+                render_view_paths={"front": flat_p},
+                out_dir=os.path.join(td, "v3_flat"),
+                part_name="ShieldFlat",
+                target_score=88.0,
+                eval_size=256,
+            )
+            self.assertLess(res_flat["score"], 72.0)
+            self.assertFalse(res_flat["passed"])
+            self.assertLess(
+                res_flat["metrics"]["surface_shading_pct"],
+                res_good["metrics"]["surface_shading_pct"] - 15.0,
+            )
+            self.assertLess(res_flat["metrics"]["region_struct_min_pct"], 50.0)
+
+            # Orientation swap test: identical 100% outer silhouette & upper half,
+            # but vertical lower ribs swapped for horizontal lower ribs
+            def _make_ribbed_plate(horizontal_lower: bool) -> np.ndarray:
+                arr = np.zeros((256, 256, 4), dtype=np.uint8)
+                arr[40:216, 40:216, :3] = (140, 146, 158)
+                arr[40:216, 40:216, 3] = 255
+                # Shared upper block details
+                cv2.rectangle(arr, (68, 56), (188, 114), (70, 76, 88, 255), thickness=3)
+                cv2.line(arr, (128, 56), (128, 114), (215, 222, 232, 255), thickness=3)
+                if horizontal_lower:
+                    for ry in range(138, 206, 16):
+                        cv2.line(arr, (60, ry), (196, ry), (45, 50, 60, 255), thickness=4)
+                        cv2.line(arr, (60, ry + 3), (196, ry + 3), (225, 230, 240, 255), thickness=2)
+                else:
+                    for rx in range(66, 198, 22):
+                        cv2.line(arr, (rx, 134), (rx, 206), (45, 50, 60, 255), thickness=4)
+                        cv2.line(arr, (rx + 3, 134), (rx + 3, 206), (225, 230, 240, 255), thickness=2)
+                return arr
+
+            vert_p = os.path.join(td, "plate_vert.png")
+            horiz_p = os.path.join(td, "plate_horiz.png")
+            Image.fromarray(_make_ribbed_plate(False)).save(vert_p)
+            Image.fromarray(_make_ribbed_plate(True)).save(horiz_p)
+
+            res_match = evaluate_model_stage(
+                stage="clay",
+                ref_view_paths={"back": vert_p},
+                render_view_paths={"back": vert_p},
+                out_dir=os.path.join(td, "v3_match"),
+                part_name="PlateMatch",
+                target_score=88.0,
+                eval_size=256,
+            )
+            res_swap = evaluate_model_stage(
+                stage="clay",
+                ref_view_paths={"back": vert_p},
+                render_view_paths={"back": horiz_p},
+                out_dir=os.path.join(td, "v3_swap"),
+                part_name="PlateSwap",
+                target_score=88.0,
+                eval_size=256,
+            )
+            self.assertGreaterEqual(res_match["score"] - res_swap["score"], 8.0)
+            self.assertLess(res_swap["metrics"]["region_struct_min_pct"], 65.0)
+
+            # Unpunched white pocket warning metric test
+            pocket_ref = np.zeros((256, 256, 4), dtype=np.uint8)
+            pocket_ref[40:216, 40:216, :3] = (55, 62, 74)
+            pocket_ref[40:216, 40:216, 3] = 255
+            pocket_ref[96:146, 96:146, :3] = (255, 255, 255)  # enclosed 50x50 unpunched white hole
+            pocket_p = os.path.join(td, "pocket_ref.png")
+            Image.fromarray(pocket_ref).save(pocket_p)
+            res_pocket = evaluate_model_stage(
+                stage="clay",
+                ref_view_paths={"front": pocket_p},
+                render_view_paths={"front": pocket_p},
+                out_dir=os.path.join(td, "v3_pocket"),
+                part_name="PocketWarn",
+                target_score=88.0,
+                eval_size=256,
+            )
+            self.assertGreaterEqual(res_pocket["metrics"]["unpunched_white_px"], 100)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from align_views import align_orthographic_views
+from align_views import align_orthographic_views, remove_white_background_and_pockets
 
 
 class AlignViewsTests(unittest.TestCase):
@@ -174,6 +174,56 @@ class AlignViewsTests(unittest.TestCase):
                     self.assertAlmostEqual(tw, front_w, delta=2)
                     self.assertAlmostEqual(th, side_z, delta=2)
                     self.assertLess(th, front_h - 40, f'{k} must not stretch to standing height Y')
+
+    def test_antialiased_enclosed_truss_white_pockets_are_punched(self):
+        # Synthesize a dark metallic truss frame (RGB 60,72,88) on white bg with:
+        # 1) large ~300px pocket with 1px RGB(230,230,230) AA fringe
+        # 2) small ~24px pocket with 1px RGB(230,230,230) AA fringe
+        im = Image.new('RGBA', (96, 96), (255, 255, 255, 255))
+        px = im.load()
+        # Outer dark truss frame
+        for y in range(12, 84):
+            for x in range(12, 84):
+                px[x, y] = (60, 72, 88, 255)
+        # Large pocket (20..40, 20..39 -> 20x19) with 1px AA inner border (230,230,230)
+        for y in range(20, 39):
+            for x in range(20, 40):
+                is_border = x in (20, 39) or y in (20, 38)
+                px[x, y] = (230, 230, 230, 255) if is_border else (255, 255, 255, 255)
+        # Small pocket (52..60, 52..57 -> 8x5) with 1px AA inner border (230,230,230)
+        for y in range(52, 57):
+            for x in range(52, 60):
+                is_border = x in (52, 59) or y in (52, 56)
+                px[x, y] = (230, 230, 230, 255) if is_border else (255, 255, 255, 255)
+
+        out = remove_white_background_and_pockets(im, punch_pockets=True)
+        # Both enclosed pocket interiors must be punched transparent
+        self.assertEqual(out.getpixel((30, 29))[3], 0)
+        self.assertEqual(out.getpixel((56, 54))[3], 0)
+        # AA fringe should be attenuated
+        self.assertLess(out.getpixel((20, 29))[3], 180)
+        # Frame itself must remain opaque
+        self.assertEqual(out.getpixel((15, 15))[3], 255)
+
+    def test_white_highlight_without_dark_outline_is_preserved(self):
+        # Light blue/snow body (190,210,230) with soft white highlight (255,255,255) surrounded by (210,225,240)
+        im = Image.new('RGBA', (96, 96), (255, 255, 255, 255))
+        px = im.load()
+        for y in range(16, 80):
+            for x in range(16, 80):
+                px[x, y] = (190, 210, 230, 255)
+        for y in range(32, 64):
+            for x in range(32, 64):
+                px[x, y] = (210, 225, 240, 255)
+        for y in range(38, 58):
+            for x in range(38, 58):
+                px[x, y] = (255, 255, 255, 255)
+
+        out = remove_white_background_and_pockets(im, punch_pockets=True)
+        # Exterior must be transparent
+        self.assertEqual(out.getpixel((0, 0))[3], 0)
+        # Soft specular / snow highlight must stay opaque
+        self.assertEqual(out.getpixel((48, 48))[3], 255)
 
 
 if __name__ == '__main__':

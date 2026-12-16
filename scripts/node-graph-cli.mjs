@@ -1419,7 +1419,7 @@ export async function writeViewsAuditToProject(
     )
   );
   const fatalDefect = mergedDefects.some(d =>
-    /SIDE_MIRROR_NOT_FLIPPED|BACK_NOT_MIRRORED|TOP_BOTTOM_AXIS_FLIPPED|TOP_ORIENTATION_WRONG|MIRROR_NOT_FLIPPED|CROSS_VIEW_CONTRADICTION/i.test(d.code) ||
+    /SIDE_MIRROR_NOT_FLIPPED|BACK_NOT_MIRRORED|BACK_JANUS_MIRROR_CLONE|TOP_BOTTOM_AXIS_FLIPPED|TOP_ORIENTATION_WRONG|MIRROR_NOT_FLIPPED|CROSS_VIEW_CONTRADICTION/i.test(d.code) ||
     (/NON_ORTHO_PERSPECTIVE|Z_LEVEL_MISALIGNED|DESIGN_DRIFT|XYZ_ASPECT_MISMATCH|EMPTY_OR_BLANK_VIEW/i.test(d.code) && d.severity >= 0.7)
   );
   const hasFatalMisalignment = Boolean(payload.hasFatalMisalignment || fatalDefect || quantHardFail);

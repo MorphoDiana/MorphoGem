@@ -54,9 +54,10 @@ description: MorphoGem 节点式 2D 转 3D 正交多视图拆解核心法则（�
 
 ## 4. 3D 视觉壳（Visual Hull）投影闭合与多视对齐返工规范
 
-1. **三组正交对偶镜像闭环自检**：
-   - **正 vs 背 (`front <-> back`)**：不对称结构、`topY / bottomY` 高度分布与横向总宽 X 在 `flip_x(back)` 后必须与 `front` 严丝合缝（杜绝未水平翻转的 `BACK_NOT_MIRRORED`）。
+1. **三组正交对偶镜像闭环自检（含双面正脸 `BACK_JANUS_MIRROR_CLONE` 与白洞校验）**：
+   - **正 vs 背 (`front <-> back`)**：整体左右 X 对称结构（例如上部天线/雷达、肩膀、主体左右外框）与 `topY / bottomY` 高度在 `flip_x(back)` 后必须与 `front` 严丝合缝（杜绝未水平翻转的 `BACK_NOT_MIRRORED`）。**但严禁直接把 `front` 独有的正面结构（正面发射管排、正脸五官、胸扣、正面凹凸装甲）原封水平镜像复制到 `back`！** 必须结合 `left / right / top` 核对 `back` 的真实背面后墙，防止 `BACK_JANUS_MIRROR_CLONE`（`fb_interior_rgb_diff` 过低且 `fb_interior_corr` 过高同时顶/侧视图显示前后明显不对称）。
    - **左 vs 右 (`left <-> right`)**：`left`（正面朝左 `<--`）与 `flip_x(right)`（`right` 正面朝右 `-->`）轮廓必须严格互补一致（严禁两侧均朝同一方向造成 `SIDE_MIRROR_NOT_FLIPPED`）。
    - **顶 vs 底 (`top <-> bottom`, `NumPad 7`)**：`top` 的左右 X 轴严格与 `front` 同向、正面朝向画面下方 `↓`；`bottom` 的左右 X 轴同样与 `front` 同向、正面朝向画面上方 `↑`（即 `flip_y(top)` 对应 `bottom`）。同时 `top` 宽高比 `X / Y` 必须与 `front` 宽和 `left` 宽比值闭合（防旋转 90° 导致 `TOP_ORIENTATION_WRONG`）。
+   - **镂空内孔白斑检查 (`UNPUNCHED_WHITE_POCKETS`)**：`front / back / left / right / top / bottom` 的机械桁架、支架、护环内孔必须用 `align_views.py` 彻底抠成透明（`alpha = 0`），不允许把 `#FFFFFF` 纸底遗留在闭合孔洞内。
 2. **定点修补原则 (`repairViews`)**：
    - 当下游结构打分 `views_audit` 给出 `views_audit_board.png` 与 `repairViews` 列表时，**锁定已对齐的 `front` 锚点及合格视角不动**（从 `graph_inputs` 复用），只针对性重绘 `repairViews` 错位视角，并将全部视角一同重新运行 `align_views.py` 对齐写回 `.mgem`。

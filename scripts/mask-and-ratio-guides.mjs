@@ -10,7 +10,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {findBundledPython} from '../server-blender.mjs';
+import {findVisionPython} from '../server-blender.mjs';
 import {renderProportionMannequinRgba} from '../public/proportion-mannequin.mjs';
 import {compositeMaskHighlightRgba} from '../public/mask-color-analyzer.mjs';
 
@@ -172,7 +172,7 @@ export function decodePngToRgba(buf) {
 
 function runPythonHelper(args) {
   return new Promise(async resolve => {
-    const pyCmd = await findBundledPython();
+    const pyCmd = await findVisionPython();
     if (!pyCmd) {
       resolve(false);
       return;
@@ -189,7 +189,7 @@ function runPythonHelper(args) {
 }
 
 async function runPythonHelperJson(args) {
-  const pyCmd = await findBundledPython();
+  const pyCmd = await findVisionPython();
   if (!pyCmd) return null;
   return new Promise(resolve => {
     const child = spawn(pyCmd, [PREPARE_GUIDES_PY, ...args], {

@@ -706,3 +706,131 @@ test('Pre-assembly model_preview node resolves upstream views/mesh, passes throu
   const unpacked = await unpackProject(packed.bytes);
   assert.ok(unpacked.project.nodeGraph.nodes.some(n => n.type === 'model_preview'));
 });
+
+function buildTexturedJanusOrthoPng(viewName, {cloneBackFromFront = false} = {}) {
+  const S = 64;
+  const rgba = new Uint8Array(S * S * 4);
+  const setPx = (px, py, r, g, b) => {
+    const i = (py * S + px) * 4;
+    rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
+  };
+  const renderFrontPx = (px, py) => {
+    if (px < 10 || px > 53 || py < 8 || py > 56) return null;
+    if (py >= 34) {
+      // Distinct textured vertical pipes & dark bumper on front
+      const stripe = ((px - 10) % 6) < 2;
+      return stripe ? [36, 44, 58] : [145, 165, 195];
+    }
+    if (px >= 14 && px <= 30) {
+      return (py % 4 === 0) ? [45, 55, 72] : [185, 200, 220];
+    }
+    return null;
+  };
+  for (let py = 0; py < S; py++) {
+    for (let px = 0; px < S; px++) {
+      let col = null;
+      if (viewName === 'front') {
+        col = renderFrontPx(px, py);
+      } else if (viewName === 'back') {
+        if (cloneBackFromFront) {
+          col = renderFrontPx(S - 1 - px, py);
+        } else {
+          const sx = S - 1 - px;
+          if (sx >= 10 && sx <= 53 && py >= 34 && py <= 56) {
+            col = (py > 44) ? [82, 92, 110] : [118, 128, 146];
+          } else {
+            col = renderFrontPx(sx, py);
+          }
+        }
+      } else if (viewName === 'left' || viewName === 'right') {
+        const yCoord = viewName === 'left' ? px : (S - 1 - px);
+        if (yCoord >= 14 && yCoord <= 49 && py >= 34 && py <= 56) {
+          col = yCoord < 24 ? [36, 44, 58] : [125, 140, 165];
+        } else if (yCoord >= 24 && yCoord <= 40 && py >= 8 && py < 34) {
+          col = (py % 4 === 0) ? [45, 55, 72] : [175, 190, 210];
+        }
+      } else if (viewName === 'top') {
+        if (px >= 10 && px <= 53 && py >= 14 && py <= 49) {
+          // Strong front (-Y, py >= 36) vs back (+Y, py < 36) texture asymmetry
+          col = py >= 38 ? [35, 45, 62] : [165, 180, 205];
+        }
+      } else if (viewName === 'bottom') {
+        if (px >= 10 && px <= 53 && py >= 14 && py <= 49) {
+          col = py <= 25 ? [35, 45, 62] : [155, 170, 195];
+        }
+      }
+      if (col) setPx(px, py, col[0], col[1], col[2]);
+    }
+  }
+  return encodeRgbaPng(S, S, rgba);
+}
+
+test('prepare-views-audit & write-views-audit detect and cap BACK_JANUS_MIRROR_CLONE', async t => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-janus-test-'));
+  t.after(async () => {
+    await fs.rm(tmp, {recursive: true, force: true});
+  });
+
+  const proj = createNewProject({name: 'JanusTest', preset: 'blender_mcp_auto_pipeline'});
+  const files = new Map();
+  const g = ensureNodeGraph(proj);
+  const pv = g.nodes.find(n => n.type === 'part_views');
+  assert.ok(pv);
+
+  for (const vk of getViewKeysForNode(pv)) {
+    const pngBytes = buildTexturedJanusOrthoPng(vk, {cloneBackFromFront: vk === 'back'});
+    pv.data.views[vk] = {
+      ...await registerGraphDocument(proj, files, `${pv.id}_${vk}.png`, new Uint8Array(pngBytes), `${pv.id}-${vk}`),
+      mime: 'image/png',
+      width: 64,
+      height: 64,
+    };
+  }
+  pv.data.completedStamp = nodeInputStamp(g, pv.id);
+
+  const mgemPath = path.join(tmp, 'janus.mgem');
+  await fs.writeFile(mgemPath, (await packProject(proj, files)).bytes);
+
+  const workFail = path.join(tmp, 'audit_janus');
+  const {stdout: prepOut} = await execFileAsync(process.execPath, [CLI_PATH, 'prepare-views-audit', mgemPath, pv.id, workFail]);
+  const prep = JSON.parse(prepOut);
+  assert.equal(prep.ok, true);
+  assert.ok(prep.quantScore <= 69, `Janus cloned back must cap quantScore <= 69 (got ${prep.quantScore})`);
+  assert.ok(
+    prep.autoDefects.some(d => d.code === 'BACK_JANUS_MIRROR_CLONE'),
+    `Expected BACK_JANUS_MIRROR_CLONE defect, got: ${JSON.stringify(prep.autoDefects)}`
+  );
+
+  const optimisticAudit = path.join(tmp, 'optimistic.json');
+  await fs.writeFile(optimisticAudit, JSON.stringify({
+    score: 92,
+    hasFatalMisalignment: false,
+    dimensionScores: {cross_view_alignment: 92, mirror_orientation: 92, ortho_purity: 92, design_fidelity: 92, detail_albedo_consistency: 92},
+    auditSummary: 'Optimistic rating should be overridden by Janus detector',
+    defects: [],
+    repairViews: [],
+  }));
+  await execFileAsync(process.execPath, [
+    CLI_PATH, 'write-views-audit', mgemPath, pv.id, optimisticAudit,
+    '--metrics', prep.metrics_path, '--board', prep.board_path, '--output', mgemPath,
+  ]);
+
+  const afterFail = await unpackProject(await fs.readFile(mgemPath));
+  const pvFail = getNode(afterFail.project.nodeGraph, pv.id);
+  assert.ok(pvFail.data.viewsAudit.score <= 69);
+  assert.equal(pvFail.data.viewsAudit.hasFatalMisalignment, true);
+  assert.equal(pvFail.data.viewsAudit.passed, false);
+  assert.ok(pvFail.data.viewsAudit.repairViews.includes('back'));
+
+  // Control: distinct real back view must NOT trigger BACK_JANUS_MIRROR_CLONE
+  const cleanBackPng = path.join(tmp, 'clean_back.png');
+  await fs.writeFile(cleanBackPng, buildTexturedJanusOrthoPng('back', {cloneBackFromFront: false}));
+  const regClean = path.join(tmp, 'reg_clean_back.json');
+  await fs.writeFile(regClean, JSON.stringify({input: mgemPath, nodes: [{nodeId: pv.id, views: {back: cleanBackPng}}]}));
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-views', regClean, mgemPath]);
+
+  const workPass = path.join(tmp, 'audit_clean');
+  const {stdout: prepCleanOut} = await execFileAsync(process.execPath, [CLI_PATH, 'prepare-views-audit', mgemPath, pv.id, workPass]);
+  const prepClean = JSON.parse(prepCleanOut);
+  assert.equal(prepClean.autoDefects.some(d => d.code === 'BACK_JANUS_MIRROR_CLONE'), false);
+});

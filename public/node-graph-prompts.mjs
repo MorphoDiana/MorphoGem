@@ -1498,6 +1498,7 @@ export function buildStageSessionPrompt({
         pushFreshBanner();
         lines.push('Build or refine ONLY pure neutral **Clay White-Mesh Geometry** inside this isolated session via MorphoGem\'s built-in `blender-ops-cli.mjs` (NO external MCP servers!).');
         lines.push('**STRICT SESSION BOUNDARY**: Do NOT unwrap final lookdev UVs, do NOT project color albedo, do NOT apply final PBR shaders, and do NOT run scoring (handled in separate sessions).');
+        lines.push('- **No Solid-Pillar Reward Hacking**: NEVER plug open trusses, lattice bays, or frame cutouts with a solid inner pillar or backing slab just to close binary silhouette holes. If raw blueprints still show white islands (`unpunched_white_px > 0`) inside trusses, report/re-run `scripts/align_views.py` rather than filling hollow trusses in 3D. Always inspect BOTH upper AND lower bands across `front`, `back`, `left`, `right`, `top` so front-only details are never copied onto `-Y/+Y` or invented onto side walls.');
         lines.push('');
         lines.push(`- Active \`.mgem\` Project: \`${normPath}\``);
         lines.push(`- Pre-Exported Blueprints Directory: \`${inputsDir}\``);
@@ -1508,6 +1509,7 @@ export function buildStageSessionPrompt({
         pushFreshBanner();
         lines.push('你正在 MorphoGem 软件内置的「**做白模**」专属会话中工作。全部 Blender 建模均通过软件内置命令 `blender-ops-cli.mjs` 在本地执行，**禁止依赖任何外部跨软件 Agent/MCP 调用**。请用**简体中文**汇报结果。');
         lines.push('**严格会话边界**：本会话**只负责**单件纯白模几何拓扑构建与修补（`stage: "clay"`）；**严禁**在本会话展开终稿 UV、投射上色、加 PBR 材质或自己跑打分（分别在「上色展UV」和「打分」独立会话进行）。');
+        lines.push('- **严禁填实心柱子骗轮廓分**：若上游正交图镂空桁架、支架或护环内部残留未抠除白底（`unpunched_white_px > 0`），**绝对禁止**在镂空桁架里面塞实心圆柱/方柱或挡板去凑轮廓 IoU；应保持真实通透桁架并用 `scripts/align_views.py` 先把蓝图内孔抠透！同时必须逐一对照六视图的**上半部与下半部**，严禁把正面独有管道/挂件直接复制到背面（`+Y`）或凭空捏造侧面（`-X`/`+X`）倾斜舱盖。');
         lines.push('');
         lines.push(`- 当前工程：\`${normPath}\` | 正交蓝图导出目录：\`${inputsDir}\``);
         lines.push(`- 建模规范参考：\`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
@@ -1783,25 +1785,25 @@ export function buildStageSessionPrompt({
         lines.push('# MorphoGem In-App Session 5/5: Independent Orthographic Multi-View Audit (`scoring · views_audit`)');
         pushFreshBanner();
         lines.push('You are a completely fresh, strict, read-only **Orthographic Multi-View Geometric Auditor** (with ZERO prior context from how the views were drawn).');
-        lines.push('**STRICT SESSION BOUNDARY**: Inspect the deterministic `views_audit_board.png` + `views_audit_metrics.json` + individual view PNGs + upstream `part_design`, grade all 5 weighted criteria objectively, pinpoint exact misaligned views in `repairViews`, and save via `write-views-audit`. NEVER redraw or modify any view images!');
+        lines.push('**STRICT SESSION BOUNDARY**: Inspect the deterministic `views_audit_board.png` + `views_audit_metrics.json` + individual view PNGs + upstream `part_design`, inspect BOTH upper AND lower regions of every view, check for `BACK_JANUS_MIRROR_CLONE` (front-only structures cloned verbatim onto `back`) and `UNPUNCHED_WHITE_POCKETS` (`unpunched_white_px > 0` opaque white islands trapped inside cutouts/trusses), grade all 5 weighted criteria objectively, pinpoint exact misaligned views in `repairViews`, and save via `write-views-audit`. NEVER redraw or modify any view images!');
         lines.push('');
         lines.push('### 5 Weighted Grading Criteria (Hard-Capped <= 69 if Fatal Misalignment Detected!)');
         lines.push('1. `cross_view_alignment` (**30%**): Do silhouettes match across horizontal Z-rails (`front/back/left/right`) and 3D Visual Hull projection (`top`/`bottom`)? Red overlay pixels on the board mark 3D geometric contradictions.');
-        lines.push('2. `mirror_orientation` (**25%**): Strict Blender coordinate symmetry: `back == flip_x(front)`, `right == flip_x(left)` (left front faces `<--`, right front faces `-->`), `bottom == flip_y(top)`, `top` has X matching `front` and front facing DOWN (`↓`).');
+        lines.push('2. `mirror_orientation` (**25%**): Strict Blender coordinate symmetry + NO Janus cloning: `back == flip_x(front)` silhouette/axis symmetry, **AND** `back` must show genuine rear surface (never `BACK_JANUS_MIRROR_CLONE` cloning front-only pipes/buckles onto the back when `top`/`left`/`right` show otherwise), `right == flip_x(left)` (left front faces `<--`, right front faces `-->`), `bottom == flip_y(top)`, `top` has X matching `front` and front facing DOWN (`↓`). Also flag `UNPUNCHED_WHITE_POCKETS` if cutouts retain solid white islands.');
         lines.push('3. `ortho_purity` (**20%**): Pure zero-perspective parallel projection, zero 3/4 tilt, consistent baseline/scale.');
-        lines.push('4. `design_fidelity` (**15%**): Strict fidelity to upstream `part_design` / `source_image` silhouette, structure count, and proportions.');
+        lines.push('4. `design_fidelity` (**15%**): Strict fidelity to upstream `part_design` / `source_image` silhouette, structure count, and proportions (check upper AND lower regions separately).');
         lines.push('5. `detail_albedo_consistency` (**10%**): Uniform flat unlit albedo colors, matching seams/panels across all angles.');
       } else {
         lines.push('# MorphoGem 软件内独立会话 [5/5]：多视图正交结构对齐审计与打分（`scoring · views_audit`）');
         pushFreshBanner();
         lines.push('你正在 MorphoGem 软件内置的「**打分**」专属纯净新会话中担任**冷酷客观只读多视图几何对齐审计官**（零先入为主历史记忆）。请全程使用**简体中文**输出评测结论。');
-        lines.push('**严格会话边界**：必须先读取并检查 `views_audit_board.png` 多视对齐诊断看板、`views_audit_metrics.json` 量化几何报告与各角度原图，结合上游拆分母版逐项严格打分、精确点名需返工的视角 `repairViews`，并调用 `write-views-audit` 写回 `.mgem`；**绝对禁止**在本会话修改或重画任何视图！');
+        lines.push('**严格会话边界**：必须先读取并检查 `views_audit_board.png` 多视对齐诊断看板、`views_audit_metrics.json` 量化几何报告与各角度原图（**逐张检查上半部与下半部细节，并核查闭合镂空内孔是否留有 `UNPUNCHED_WHITE_POCKETS` 白斑，以及背面是否犯了 `BACK_JANUS_MIRROR_CLONE` 把正面独有部件双面复制当背面的致命错画**），结合上游拆分母版逐项严格打分、精确点名需返工的视角 `repairViews`，并调用 `write-views-audit` 写回 `.mgem`；**绝对禁止**在本会话修改或重画任何视图！');
         lines.push('');
-        lines.push('### 五项加权正交对齐评分标准（命中镜像/朝向/3D矛盾红线一律锁死封顶 ≤ 69 分且强制不通过！）');
+        lines.push('### 五项加权正交对齐评分标准（命中镜像/朝向/双面克隆/未镂空白孔/3D矛盾红线一律锁死封顶 ≤ 69 分且强制不通过！）');
         lines.push('1. `cross_view_alignment`（**跨视角三维一致性 · 30%**）：正/背/左/右在连续水平高度辅助线（0%~100% Z）与 3D Visual Hull 视觉壳投影是否严格闭合；看板上的红色叠加像素代表三维不可能矛盾区域（`CROSS_VIEW_CONTRADICTION` / `Z_LEVEL_MISALIGNED`）。');
-        lines.push('2. `mirror_orientation`（**正交镜像与朝向铁律 · 25%**）：严格核查 `back == flip_x(front)`（`BACK_NOT_MIRRORED`）、`right == flip_x(left)`（`left` 朝左 `<--`、`right` 朝右 `-->`，防 `SIDE_MIRROR_NOT_FLIPPED`）、`top` 顶视（`NumPad 7` X 同 `front`、正面朝下 `↓`，防 `TOP_ORIENTATION_WRONG`）与 `bottom == flip_y(top)`。');
+        lines.push('2. `mirror_orientation`（**正交镜像、真背面与镂空透明铁律 · 25%**）：严格核查 `back == flip_x(front)` 外框对称且严禁正面像素原封照搬背面导致双面正脸（`BACK_JANUS_MIRROR_CLONE`）、`right == flip_x(left)`（`left` 朝左 `<--`、`right` 朝右 `-->`，防 `SIDE_MIRROR_NOT_FLIPPED`）、`top` 顶视（`NumPad 7` X 同 `front`、正面朝下 `↓`，防 `TOP_ORIENTATION_WRONG`）、`bottom == flip_y(top)`，以及桁架/缝隙内孔是否残留未抠除白底（`UNPUNCHED_WHITE_POCKETS`）。');
         lines.push('3. `ortho_purity`（**零透视正交纯净度 · 20%**）：是否纯正交平行投影，无俯仰斜视或近大远小畸变（`NON_ORTHO_PERSPECTIVE`）。');
-        lines.push('4. `design_fidelity`（**上游拆分设计还原度 · 15%**）：是否 100% 忠实还原 `part_design` 拆分母版的子结构、孔洞、炮管与比例（`DESIGN_DRIFT`）。');
+        lines.push('4. `design_fidelity`（**上游拆分设计还原度 · 15%**）：是否 100% 忠实还原 `part_design` 拆分母版上下各区域的子结构、孔洞、炮管与真实前后厚薄关系（`DESIGN_DRIFT`）。');
         lines.push('5. `detail_albedo_consistency`（**多视角细节与固有色一致 · 10%**）：跨角度分缝、装甲纹理、纯平光固有色是否一致无自相矛盾。');
       }
       lines.push('');
@@ -1817,7 +1819,7 @@ export function buildStageSessionPrompt({
           lines.push(`   - Individual View PNGs: ${Object.entries(it.view_paths).map(([k, v]) => `${k}=\`${String(v).replace(/\\/g, '/')}\``).join(', ')}`);
         }
         if (qm && typeof qm === 'object') {
-          lines.push(`   - Math Readouts: mirror_pair=${qm.mirror_pair_score_pct ?? '--'}%, 3d_hull=${qm.visual_hull_consistency_pct ?? '--'}%, xyz_closure=${qm.xyz_box_closure_pct ?? '--'}%, z_profile=${qm.z_profile_consistency_pct ?? '--'}%, suspect_views=\`${JSON.stringify(it.suspectViews || qm.suspect_views || [])}\``);
+          lines.push(`   - Math Readouts: mirror_pair=${qm.mirror_pair_score_pct ?? '--'}%, 3d_hull=${qm.visual_hull_consistency_pct ?? '--'}%, xyz_closure=${qm.xyz_box_closure_pct ?? '--'}%, z_profile=${qm.z_profile_consistency_pct ?? '--'}%, fb_interior_rgb_diff=${qm.fb_interior_rgb_diff ?? '--'}, fb_interior_corr=${qm.fb_interior_corr ?? '--'}, unpunched_white_px=${qm.unpunched_white_px ?? 0}, suspect_views=\`${JSON.stringify(it.suspectViews || qm.suspect_views || [])}\``);
         }
         if (Array.isArray(it.autoDefects) && it.autoDefects.length) {
           lines.push(`   - Auto-Detected Geometry Traps: \`${JSON.stringify(it.autoDefects)}\``);
@@ -1871,12 +1873,12 @@ export function buildStageSessionPrompt({
         lines.push('# MorphoGem In-App Session 5/5: Independent Visual Audit & Defect Diagnostics (`scoring`)');
         pushFreshBanner();
         lines.push('You are a completely fresh, unbiased, read-only **3D Quality Auditor** inside MorphoGem\'s dedicated `scoring` session (you have NO memory of how the mesh was authored).');
-        lines.push('**STRICT SESSION BOUNDARY**: Inspect the quantitative score report and 4-column diagnostic audit board PNGs computed by MorphoGem\'s local Blender scorer, verify every defect coordinate objectively, and persist self-contained `repairActions` + `recommendedFixPrompt` via `write-scoring-audit` (because the next modeling iteration also starts in a brand-new clean session!). NEVER modify meshes, UVs, or materials!');
+        lines.push('**STRICT SESSION BOUNDARY**: Inspect the quantitative score report (`region_struct_min_pct`, `unpunched_white_px`, edge/surface sub-scores) and 4-column diagnostic audit board PNGs computed by MorphoGem\'s local Blender scorer. Visually inspect BOTH upper AND lower bands across ALL views (`front`, `back`, `left`, `right`, `top`, `bottom`): explicitly reject any solid backing pillar stuffed inside open trusses, any invented side walls, any back-view Janus mirror error, or any `[WHITE-HOLE]` unpunched pocket banner on Column 0! Persist self-contained `repairActions` + `recommendedFixPrompt` via `write-scoring-audit` (the next modeling iteration also starts in a brand-new clean session). NEVER modify meshes, UVs, or materials!');
       } else {
         lines.push('# MorphoGem 软件内独立会话 [5/5]：打分与诊断审阅（`scoring`）');
         pushFreshBanner();
         lines.push('你正在 MorphoGem 软件内置的「**打分**」专属纯净新会话中担任**客观只读三维质量评审官**（你没有任何上一轮建模对话的先入为主记忆）。请全程使用**简体中文**输出客观评审结论与定点修补方案。');
-        lines.push('**严格会话边界**：本会话仅审阅软件本地 Blender + Python 打分器最新生成的分数与 4 列诊断看板图，并调用 `write-scoring-audit` 将结构化且可独立执行的 `repairActions` 与 `recommendedFixPrompt` 写回打分节点（下一轮建模会话也将从零开启，必须依靠这份清晰建议进行修补）；**绝对禁止**在本会话修改任何 `.fbx`、UV 或材质参数！');
+        lines.push('**严格会话边界**：本会话仅审阅软件本地 Blender + Python 打分器最新生成的定量指标（重点核查局部最差区块结构分 `region_struct_min_pct` 与蓝图未抠除白洞像素 `unpunched_white_px`）与 4 列诊断看板图，并调用 `write-scoring-audit` 将结构化且可独立执行的 `repairActions` 与 `recommendedFixPrompt` 写回打分节点。审图时必须**逐一对比全部六视角（含 `back / left / right / top`）的上半部与下半部**，重点揪出：**镂空桁架内塞实心柱子遮丑骗分**、**参考图列 0 `[WHITE-HOLE]` 未抠净白斑**、**背面错复制正面零件或平铺无起伏**、**侧面斜坡舱盖与参考图竖直墙体不符**等区域结构失真（哪怕总轮廓分看似很高，只要 `region_struct_min_pct` 过低或存在结构造假也必须判为未达标并给出坐标级修补方案）；**绝对禁止**在本会话修改任何 `.fbx`、UV 或材质参数！');
       }
       lines.push('');
       lines.push(`- ${isEn ? 'Active `.mgem` Project' : '当前工程'}: \`${normPath}\` | ${isEn ? 'Inputs Dir' : '参考目录'}: \`${inputsDir}\``);
