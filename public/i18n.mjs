@@ -59,3 +59,36 @@ export function onLocaleChange(fn) {
 export function tr(zhText, enText, locale = currentLocale) {
   return normalizeLocale(locale) === 'en' ? enText : zhText;
 }
+
+export const LIVE2D_MORPHOLOGY_OPTIONS = Object.freeze([
+  {id: 'humanoid', zh: '人形（标准二次元/立绘）', en: 'Humanoid (Anime / Full-Body)'},
+  {id: 'chibi', zh: 'Q版 / 盲盒大头娃娃', en: 'Chibi / SD Doll'},
+  {id: 'blob', zh: '团子 / 史莱姆 / 圆球吉祥物', en: 'Blob / Slime / Mascot'},
+  {id: 'quadruped', zh: '四足动物 / 兽型宠', en: 'Quadruped / Beast'},
+  {id: 'mecha', zh: '机甲 / 硬表面装甲体', en: 'Mecha / Armored Hard-Surface'},
+  {id: 'floating', zh: '漂浮物 / 精灵 / 悬浮器物', en: 'Floating / Spirit / Object'},
+]);
+
+export function live2dMorphologyLabel(id, locale = currentLocale) {
+  const hit = LIVE2D_MORPHOLOGY_OPTIONS.find(m => m.id === id);
+  if (!hit) return String(id || 'humanoid');
+  return tr(hit.zh, hit.en, locale);
+}
+
+export const LIVE2D_STUDIO_I18N = Object.freeze({
+  flipX: { zh: '⇄ 左右换边', en: '⇄ Flip X' },
+  flipXShort: { zh: '⇄ 换边', en: '⇄ Flip' },
+  moreTools: { zh: '⚙ 选项', en: '⚙ More' },
+  btnStickerPng: { zh: '🏷️ 表情贴纸 PNG', en: '🏷️ Sticker PNG' },
+  btnMascotHtml: { zh: '🌐 官网挂件 HTML', en: '🌐 Mascot HTML' },
+  btnExportVts: { zh: '🎮 导出 VTS (.moc3 / PSD2Live)', en: '🎮 Export VTS (.moc3 / PSD2Live)' },
+  layerEditorTitle: { zh: '🎛️ 图层深度与枢轴微调', en: '🎛️ Layer Depth & Pivot Tweak' },
+  layerEditorEmpty: { zh: '点击下方任意图层以实时调节深度、枢轴与层级', en: 'Select a layer below to tweak depth, pivot & zIndex live' },
+  layerDepth: { zh: '景深 Depth', en: 'Depth' },
+  layerPivotX: { zh: '枢轴 X', en: 'Pivot X' },
+  layerPivotY: { zh: '枢轴 Y', en: 'Pivot Y' },
+  layerZIndex: { zh: '层级 Z', en: 'Z-Index' },
+  layerResetOne: { zh: '↺ 还原', en: '↺ Reset' },
+  btnSaveRigTweaks: { zh: '💾 保存绑骨微调到项目', en: '💾 Save Rig Tweaks to Project' },
+  explodedHint: { zh: '3D 亚克力胶片拆解 · 左键拖动旋转视角 · 双击复位', en: '3D Acrylic Cel-Sheets · Drag to Orbit · Double-click Reset' },
+});

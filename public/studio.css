@@ -191,11 +191,16 @@ html, body {
   overflow: hidden;
 }
 
-body.node-graph-active #viewport3DWorkspace {
+body.node-graph-active #viewport3DWorkspace,
+body.viewport-2d-active #viewport3DWorkspace {
   display: none !important;
 }
 
 body:not(.node-graph-active) #nodeGraphWorkspace {
+  display: none !important;
+}
+
+body:not(.viewport-2d-active) #viewport2DWorkspace {
   display: none !important;
 }
 
