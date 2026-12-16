@@ -47,9 +47,44 @@ export function effectiveThresholdForStage(scorerNode, stage = 'clay') {
 }
 
 export function getViewKeysForNode(node) {
-  if (node?.type === 'balance_views') return GRAPH_VIEWS_3;
+  if (node?.type === 'balance_views') {
+    const vc = Number(node.params?.viewCount);
+    if (vc === 6) return GRAPH_VIEWS_6;
+    if (vc === 4) return GRAPH_VIEWS_4;
+    return GRAPH_VIEWS_3;
+  }
   if (node?.type === 'part_views' && Number(node.params?.viewCount) === 6) return GRAPH_VIEWS_6;
   return GRAPH_VIEWS_4;
+}
+
+export function computeViewsSignature(node) {
+  if (!node || !['part_views', 'balance_views'].includes(node.type)) return '';
+  return getViewKeysForNode(node)
+    .map(k => `${k}:${node.data?.views?.[k]?.sha256 || ''}`)
+    .join('|');
+}
+
+export function normalizeNormalizedBbox(raw) {
+  if (!Array.isArray(raw) || raw.length !== 4) return null;
+  const nums = raw.map(v => Number(v));
+  if (nums.some(v => !Number.isFinite(v))) return null;
+  const clamp = v => Math.max(0, Math.min(1, v));
+  const x0 = clamp(nums[0]);
+  const y0 = clamp(nums[1]);
+  const x1 = clamp(nums[2]);
+  const y1 = clamp(nums[3]);
+  if (x1 <= x0 + 0.01 || y1 <= y0 + 0.01) return null;
+  return [x0, y0, x1, y1].map(v => Number(v.toFixed(4)));
+}
+
+export function normalizeGuideBboxes(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  for (const k of [...GRAPH_VIEWS_6, 'side']) {
+    const nb = normalizeNormalizedBbox(raw[k]);
+    if (nb) out[k] = nb;
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 export const HEAD_BODY_RATIO_PRESETS = PROPORTION_ARCHETYPES;
@@ -114,6 +149,7 @@ export const NODE_SPECS = Object.freeze({
     defaultTitle: 'AI 自动拆件规划 (BOM)',
     inputs: [
       {id: 'source', label: '主设计图', kind: 'image'},
+      {id: 'guide', label: '整机正交多视图（推荐前置）', kind: 'guide'},
       {id: 'mask', label: 'Mask 遮罩（可选）', kind: 'mask'},
       {id: 'style', label: '画风参考（可选）', kind: 'style'},
     ],
@@ -126,6 +162,7 @@ export const NODE_SPECS = Object.freeze({
     defaultTitle: '拆分件与设计细化',
     inputs: [
       {id: 'source', label: '主设计图 / BOM', kind: 'image'},
+      {id: 'guide', label: '整机正交多视图（可选）', kind: 'guide'},
       {id: 'mask', label: 'Mask 遮罩（可选）', kind: 'mask'},
       {id: 'style', label: '画风参考（可选）', kind: 'style'},
     ],
@@ -146,13 +183,13 @@ export const NODE_SPECS = Object.freeze({
   balance_views: {
     type: 'balance_views',
     category: 'views',
-    badge: '比例尺',
-    defaultTitle: '全身合体比例三视图',
+    badge: '整机视图',
+    defaultTitle: '整机正交多视图（前置蓝图）',
     inputs: [
       {id: 'source', label: '主设计图', kind: 'image'},
       {id: 'style', label: '画风参考（可选）', kind: 'style'},
     ],
-    outputs: [{id: 'guide', label: '三视图参考尺', kind: 'guide'}],
+    outputs: [{id: 'guide', label: '整机正交多视图', kind: 'guide'}],
   },
   blender_model: {
     type: 'blender_model',
@@ -313,9 +350,17 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       splitStrategy: ['auto', 'hard_surface_bom', 'character_parts'].includes(overrides.splitStrategy)
         ? overrides.splitStrategy
         : 'auto',
-      maxParts: Number.isInteger(overrides.maxParts) ? Math.max(1, Math.min(16, overrides.maxParts)) : 6,
+      maxParts: Number.isInteger(overrides.maxParts) ? Math.max(1, Math.min(24, overrides.maxParts)) : 6,
       defaultViews: Number(overrides.defaultViews) === 4 ? 4 : 6,
       targetScore: Number.isFinite(Number(overrides.targetScore)) ? Math.max(60, Math.min(98, Number(overrides.targetScore))) : 88,
+      enableSplitAudit: overrides.enableSplitAudit !== undefined ? Boolean(overrides.enableSplitAudit) : true,
+      splitAuditThreshold: Number.isFinite(Number(overrides.splitAuditThreshold))
+        ? Math.max(60, Math.min(98, Number(overrides.splitAuditThreshold)))
+        : 85,
+      enableViewsAudit: overrides.enableViewsAudit !== undefined ? Boolean(overrides.enableViewsAudit) : true,
+      viewsAuditThreshold: Number.isFinite(Number(overrides.viewsAuditThreshold))
+        ? Math.max(60, Math.min(98, Number(overrides.viewsAuditThreshold)))
+        : 85,
       splitPrompt: overrides.splitPrompt || '',
       autoSpawnNodes: overrides.autoSpawnNodes !== false,
     };
@@ -332,6 +377,11 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       surfaceType: ['general', 'hard_surface', 'organic'].includes(overrides.surfaceType) ? overrides.surfaceType : 'general',
       symmetryX: Boolean(overrides.symmetryX),
       requireConfirm: Boolean(overrides.requireConfirm),
+      enableSplitAudit: Boolean(overrides.enableSplitAudit),
+      splitThreshold: Number.isFinite(Number(overrides.splitThreshold)) ? Math.max(60, Math.min(98, Number(overrides.splitThreshold))) : 85,
+      mountBase: String(overrides.mountBase || '').trim(),
+      sourceBbox: normalizeNormalizedBbox(overrides.sourceBbox),
+      guideBboxes: normalizeGuideBboxes(overrides.guideBboxes),
       splitHint: overrides.splitHint || '',
       refinePrompt: overrides.refinePrompt || '',
       refineMode: ['keep_silhouette', 'enhance_detail', 'redesign_structure'].includes(overrides.refineMode) ? overrides.refineMode : 'enhance_detail',
@@ -347,6 +397,8 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       selectedRevisionId: '',
       confirmed: Boolean(overrides.confirmed),
       confirmedRevisionId: '',
+      splitAudit: null,
+      splitAuditHistory: [],
       completedStamp: '',
     };
   } else if (type === 'blender_model') {
@@ -411,6 +463,11 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       pose: overrides.pose || 't', // 't' | 'a' | 'natural'
       viewCount: Number(overrides.viewCount) === 6 ? 6 : 4, // 4 | 6
       resolution: overrides.resolution === 2048 ? 2048 : 1024,
+      requireConfirm: Boolean(overrides.requireConfirm),
+      enableViewsAudit: Boolean(overrides.enableViewsAudit),
+      viewsThreshold: Number.isFinite(Number(overrides.viewsThreshold))
+        ? Math.max(60, Math.min(98, Number(overrides.viewsThreshold)))
+        : 85,
       headBodyRatio: overrides.headBodyRatio || 'keep',
       customHeadBodyRatio: Number.isFinite(overrides.customHeadBodyRatio) ? overrides.customHeadBodyRatio : 6.8,
       maskMode: overrides.maskMode || 'auto', // 'auto' | 'white' | 'alpha' | 'color'
@@ -420,19 +477,33 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
     base.data = {
       maskImage: null,
       views: {front: null, left: null, right: null, back: null, top: null, bottom: null},
+      confirmed: Boolean(overrides.confirmed),
+      viewsAudit: null,
+      viewsAuditHistory: [],
       completedStamp: '',
     };
   } else if (type === 'balance_views') {
+    const viewCount = Number(overrides.viewCount) === 6 ? 6 : Number(overrides.viewCount) === 4 ? 4 : 3;
+    const keys = viewCount === 6 ? GRAPH_VIEWS_6 : viewCount === 4 ? GRAPH_VIEWS_4 : GRAPH_VIEWS_3;
     base.params = {
       partName: overrides.partName || '全身比例参考三视图',
       promptHint: overrides.promptHint || '用于最终 3D 合体时的全身比例对齐参考',
       pose: overrides.pose || 't',
-      resolution: 1024,
+      viewCount,
+      resolution: overrides.resolution === 2048 ? 2048 : 1024,
+      requireConfirm: Boolean(overrides.requireConfirm),
+      enableViewsAudit: Boolean(overrides.enableViewsAudit),
+      viewsThreshold: Number.isFinite(Number(overrides.viewsThreshold))
+        ? Math.max(60, Math.min(98, Number(overrides.viewsThreshold)))
+        : 85,
       headBodyRatio: overrides.headBodyRatio || 'keep',
       customHeadBodyRatio: Number.isFinite(overrides.customHeadBodyRatio) ? overrides.customHeadBodyRatio : 6.8,
     };
     base.data = {
-      views: {front: null, side: null, back: null},
+      views: Object.fromEntries(keys.map(k => [k, null])),
+      confirmed: Boolean(overrides.confirmed),
+      viewsAudit: null,
+      viewsAuditHistory: [],
       completedStamp: '',
     };
   } else if (type === 'tripo_mesh') {
@@ -525,12 +596,16 @@ export function estimateNodeSize(node, {compact = false} = {}) {
     if (type === 'source_image' || type === 'style_ref' || type === 'ratio_ref' || type === 'mask_ref') {
       return {width, height: 265};
     }
-    if (type === 'auto_split') return {width, height: 245};
-    if (type === 'part_design') return {width, height: 345};
+    if (type === 'auto_split') return {width, height: 260};
+    if (type === 'part_design') return {width, height: node?.data?.splitAudit ? 410 : 345};
     if (type === 'part_views') {
-      return {width, height: Number(node?.params?.viewCount) === 6 ? 355 : 270};
+      const vaExtra = node?.data?.viewsAudit ? 120 : (node?.params?.enableViewsAudit ? 48 : 0);
+      return {width, height: (Number(node?.params?.viewCount) === 6 ? 355 : 270) + vaExtra};
     }
-    if (type === 'balance_views') return {width, height: 325};
+    if (type === 'balance_views') {
+      const vaExtra = node?.data?.viewsAudit ? 120 : (node?.params?.enableViewsAudit ? 48 : 0);
+      return {width, height: (Number(node?.params?.viewCount) === 6 ? 375 : 325) + vaExtra};
+    }
     if (type === 'blender_model') return {width, height: 245};
     if (type === 'model_scorer') return {width, height: node?.data?.boardImage ? 335 : 225};
     if (type === 'tripo_mesh' || type === 'tripo_retexture') return {width, height: 215};
@@ -545,18 +620,26 @@ export function estimateNodeSize(node, {compact = false} = {}) {
   if (type === 'mask_ref') return {width, height: node?.data?.image ? 450 : 375};
   if (type === 'auto_split') {
     const bomLen = Array.isArray(node?.data?.bomParts) ? node.data.bomParts.length : 0;
-    return {width, height: 470 + Math.min(10, bomLen) * 32};
+    return {width, height: 565 + Math.min(12, bomLen) * 32};
   }
   if (type === 'part_design') {
     const hasImg = Boolean(node?.data?.image?.path);
     const hasRevs = Array.isArray(node?.data?.revisions) && node.data.revisions.length > 0;
-    return {width, height: (hasImg ? 790 : 650) + (hasRevs ? 34 : 0)};
+    const auditExtra = node?.data?.splitAudit ? 185 : (node?.params?.enableSplitAudit ? 64 : 0);
+    const mountExtra = node?.params?.mountBase ? 28 : 0;
+    return {width, height: (hasImg ? 790 : 650) + (hasRevs ? 34 : 0) + auditExtra + mountExtra};
   }
   if (type === 'part_views') {
     const is6 = Number(node?.params?.viewCount) === 6;
-    return {width, height: is6 ? 710 : 600};
+    const vaExtra = node?.data?.viewsAudit ? 185 : (node?.params?.enableViewsAudit ? 105 : 0);
+    return {width, height: (is6 ? 710 : 600) + vaExtra};
   }
-  if (type === 'balance_views') return {width, height: 590};
+  if (type === 'balance_views') {
+    const vc = Number(node?.params?.viewCount);
+    const baseH = vc === 6 ? 745 : vc === 4 ? 635 : 610;
+    const vaExtra = node?.data?.viewsAudit ? 185 : (node?.params?.enableViewsAudit ? 105 : 0);
+    return {width, height: baseH + (node?.params?.requireConfirm ? 48 : 0) + vaExtra};
+  }
   if (type === 'blender_model') return {width, height: 515};
   if (type === 'model_scorer') return {width, height: node?.data?.boardImage ? 640 : 475};
   if (type === 'tripo_mesh') return {width, height: 615};
@@ -639,11 +722,27 @@ export function autoLayoutNodeGraph(graph, {measuredSizes = null, compact = fals
     visited.add(rn.id);
   }
 
+  // 1.5 Stage 0 Upstream Whole-Model Orthographic Views Column (when wired to auto_split or part_design)
+  const upstreamBalanceNodes = nodes
+    .filter(n => isUpstreamWholeViewsNode(graph, n.id))
+    .sort((a, b) => (a.y - b.y) || String(a.id).localeCompare(String(b.id)));
+  const wholeViewsX = refNodes.length ? (50 + refMaxW + colGap) : 50;
+  let wholeViewsMaxW = 0;
+  for (const bn of upstreamBalanceNodes) {
+    bn.x = Math.round(wholeViewsX);
+    wholeViewsMaxW = Math.max(wholeViewsMaxW, sizeOf(bn).width);
+    visited.add(bn.id);
+  }
+
   // 2. Stage 0 Auto-Split Column (if present)
   const autoSplitNodes = nodes
     .filter(n => n.type === 'auto_split')
     .sort((a, b) => (a.y - b.y) || String(a.id).localeCompare(String(b.id)));
-  const autoSplitX = refNodes.length ? (50 + refMaxW + colGap) : 50;
+  const autoSplitX = upstreamBalanceNodes.length
+    ? Math.round(wholeViewsX + wholeViewsMaxW + colGap)
+    : refNodes.length
+      ? (50 + refMaxW + colGap)
+      : 50;
   let autoMaxW = 0;
   for (const an of autoSplitNodes) {
     an.x = Math.round(autoSplitX);
@@ -653,9 +752,11 @@ export function autoLayoutNodeGraph(graph, {measuredSizes = null, compact = fals
 
   const partStartX = autoSplitNodes.length
     ? Math.round(autoSplitX + autoMaxW + colGap)
-    : refNodes.length
-      ? Math.round(50 + refMaxW + colGap)
-      : 50;
+    : upstreamBalanceNodes.length
+      ? Math.round(wholeViewsX + wholeViewsMaxW + colGap)
+      : refNodes.length
+        ? Math.round(50 + refMaxW + colGap)
+        : 50;
 
   // 3. Determine active stage columns for horizontal part lanes
   const stageOf = n => {
@@ -808,7 +909,19 @@ export function autoLayoutNodeGraph(graph, {measuredSizes = null, compact = fals
 
   const partBandBottom = Math.max(curY - rowGap, laneStartY + 340);
 
-  // 7. Vertically center auto_split (or stack if multiple)
+  // 7. Vertically center upstream whole-views & auto_split (or stack if multiple)
+  if (upstreamBalanceNodes.length === 1) {
+    const bn = upstreamBalanceNodes[0];
+    const sz = sizeOf(bn);
+    bn.y = Math.max(50, Math.round(laneStartY + (partBandBottom - laneStartY - sz.height) / 2));
+  } else if (upstreamBalanceNodes.length > 1) {
+    let by = 50;
+    for (const bn of upstreamBalanceNodes) {
+      bn.y = Math.round(by);
+      by += sizeOf(bn).height + rowGap;
+    }
+  }
+
   if (autoSplitNodes.length === 1) {
     const an = autoSplitNodes[0];
     const sz = sizeOf(an);
@@ -901,7 +1014,8 @@ export function createTemplateGraph(preset = 'standard_split') {
         surfaceType: 'hard_surface',
         symmetryX: true,
         viewCount: 6,
-        splitHint: '从主立绘中独立拆出主要硬表面结构件，补全遮挡背面、明确倒角面与分件接缝，供后续 BlenderMCP 白模→上色→材质闭环建模',
+        mountBase: '',
+        splitHint: '结合整机六视图与原画局部细节，独立拆出该物理单元与真实底座，严禁把不共底的相邻部件强行并件',
       },
       {
         partId: 'part_module_b',
@@ -909,23 +1023,41 @@ export function createTemplateGraph(preset = 'standard_split') {
         surfaceType: 'general',
         symmetryX: false,
         viewCount: 6,
-        splitHint: '剥离主件遮挡，独立拆出第二组件并补全装配接触面，供确认定稿后生成正交六视图',
+        mountBase: '',
+        splitHint: '依据整机正交视图的精确装配坐标独立拆出并补全被遮挡背面与装配接触面，供确认定稿后生成正交六视图',
       },
     ];
-    const autoSplit = createNode('auto_split', 360, 120, {
+    const bal = createNode('balance_views', 360, 120, {
+      partName: '整机正交六视图（前置蓝图）',
+      promptHint: '先生成整机正/左/右/背/顶/底正交六视图，锁死全局空间布局、背面结构、顶部/安装位坐标与真实底座，再供下游自动拆件与白模总装对位',
+      pose: 'natural',
+      viewCount: 6,
+      resolution: 1024,
+      requireConfirm: true,
+      enableViewsAudit: true,
+      viewsThreshold: 85,
+    });
+    const autoSplit = createNode('auto_split', 760, 120, {
       title: 'AI 自动拆件规划 (BOM)',
       splitStrategy: 'auto',
-      maxParts: 6,
+      maxParts: 8,
       defaultViews: 6,
       targetScore: 88,
+      enableSplitAudit: true,
+      splitAuditThreshold: 85,
+      enableViewsAudit: true,
+      viewsAuditThreshold: 85,
       autoSpawnNodes: true,
       bomParts: defaultBom,
     });
-    nodes.push(autoSplit);
+    nodes.push(bal, autoSplit);
+    connect(src.id, 'image', bal.id, 'source');
+    connect(style.id, 'style', bal.id, 'style');
     connect(src.id, 'image', autoSplit.id, 'source');
+    connect(bal.id, 'guide', autoSplit.id, 'guide');
     connect(style.id, 'style', autoSplit.id, 'style');
 
-    const clayAsm = createNode('clay_assembly', 2260, 260, {
+    const clayAsm = createNode('clay_assembly', 2660, 260, {
       title: '白模预拼接对位（保持分件）',
       shadingPreview: 'part_clay',
       checkClipping: true,
@@ -934,23 +1066,28 @@ export function createTemplateGraph(preset = 'standard_split') {
     const rowGap = 390;
     defaultBom.forEach((bom, i) => {
       const y = 40 + i * rowGap;
-      const pd = createNode('part_design', 720, y, {
+      const pd = createNode('part_design', 1140, y, {
         partId: bom.partId,
         partName: bom.partName,
         surfaceType: bom.surfaceType,
         symmetryX: bom.symmetryX,
         requireConfirm: true,
+        enableSplitAudit: true,
+        splitThreshold: 85,
+        mountBase: bom.mountBase || '',
         splitHint: bom.splitHint,
         resolution: 1024,
       });
-      const pv = createNode('part_views', 1100, y, {
+      const pv = createNode('part_views', 1520, y, {
         partName: bom.partName,
         promptHint: '严格锁定已确认的拆分件母版结构与倒角细节，生成正/左/右/背/顶/底正交六视图',
         pose: 'natural',
         viewCount: bom.viewCount === 4 ? 4 : 6,
+        enableViewsAudit: true,
+        viewsThreshold: 85,
         resolution: 1024,
       });
-      const bm = createNode('blender_model', 1490, y, {
+      const bm = createNode('blender_model', 1910, y, {
         title: `BlenderMCP · ${bom.partName}`,
         partId: bom.partId,
         stage: 'clay',
@@ -958,7 +1095,7 @@ export function createTemplateGraph(preset = 'standard_split') {
         modelingMode: bom.surfaceType === 'hard_surface' ? 'procedural_bmesh' : 'hybrid',
         symmetryX: bom.symmetryX,
       });
-      const sc = createNode('model_scorer', 1880, y, {
+      const sc = createNode('model_scorer', 2300, y, {
         title: `打分闭环 · ${bom.partName}`,
         targetScore: 88,
         maxIterations: 5,
@@ -983,11 +1120,7 @@ export function createTemplateGraph(preset = 'standard_split') {
       connect(sc.id, 'mesh', clayAsm.id, 'meshes');
     });
 
-    const balY = 40 + defaultBom.length * rowGap;
-    const bal = createNode('balance_views', 1100, balY, {pose: 'natural'});
-    nodes.push(bal, clayAsm);
-    connect(src.id, 'image', bal.id, 'source');
-    connect(style.id, 'style', bal.id, 'style');
+    nodes.push(clayAsm);
     connect(bal.id, 'guide', clayAsm.id, 'guide');
     connect(bal.id, 'guide', assembly.id, 'guide');
     connect(clayAsm.id, 'mesh', assembly.id, 'meshes');
@@ -1260,6 +1393,38 @@ export function resolveDownstreamScorerNode(graph, modelNodeId) {
   return null;
 }
 
+export function isUpstreamWholeViewsNode(graph, nodeId) {
+  const node = getNode(graph, nodeId);
+  if (!node || node.type !== 'balance_views') return false;
+  return outgoingEdges(graph, nodeId, 'guide').some(e => {
+    const dst = getNode(graph, e.toNode);
+    return dst?.type === 'auto_split' || dst?.type === 'part_design';
+  });
+}
+
+export function resolveUpstreamBalanceViewsNode(graph, nodeId, visited = new Set()) {
+  if (!nodeId || visited.has(nodeId)) return null;
+  visited.add(nodeId);
+  const node = getNode(graph, nodeId);
+  if (!node) return null;
+  if (node.type === 'balance_views') return node;
+  const guideEdge = incomingEdges(graph, nodeId, 'guide')[0];
+  if (guideEdge) {
+    const gn = getNode(graph, guideEdge.fromNode);
+    if (gn?.type === 'balance_views') return gn;
+  }
+  if (node.type === 'part_design') {
+    const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
+    if (srcEdge) {
+      const sn = getNode(graph, srcEdge.fromNode);
+      if (sn?.type === 'auto_split' || sn?.type === 'part_design') {
+        return resolveUpstreamBalanceViewsNode(graph, sn.id, visited);
+      }
+    }
+  }
+  return null;
+}
+
 export function resolveUpstreamSourceImageDoc(graph, nodeId, visited = new Set()) {
   if (!nodeId || visited.has(nodeId)) return null;
   visited.add(nodeId);
@@ -1327,6 +1492,17 @@ export function syncAutoSplitDownstreamBranches(graph, autoSplitNodeId) {
     const symmetryX = Boolean(bom.symmetryX);
     const viewCount = Number(bom.viewCount) === 4 ? 4 : (Number(autoNode.params?.defaultViews) === 4 ? 4 : 6);
     const splitHint = String(bom.splitHint || '').trim();
+    const mountBase = String(bom.mountBase || '').trim();
+    const sourceBbox = normalizeNormalizedBbox(bom.sourceBbox);
+    const guideBboxes = normalizeGuideBboxes(bom.guideBboxes);
+    const enableSplitAudit = autoNode.params?.enableSplitAudit !== false;
+    const splitThreshold = Number.isFinite(Number(autoNode.params?.splitAuditThreshold))
+      ? Math.max(60, Math.min(98, Number(autoNode.params.splitAuditThreshold)))
+      : 85;
+    const enableViewsAudit = autoNode.params?.enableViewsAudit !== false;
+    const viewsThreshold = Number.isFinite(Number(autoNode.params?.viewsAuditThreshold))
+      ? Math.max(60, Math.min(98, Number(autoNode.params.viewsAuditThreshold)))
+      : 85;
     const y = startY + idx * rowGap;
 
     const existing = existingByPartId.get(partId);
@@ -1337,11 +1513,18 @@ export function syncAutoSplitDownstreamBranches(graph, autoSplitNodeId) {
       pd.params.surfaceType = surfaceType;
       pd.params.symmetryX = symmetryX;
       pd.params.requireConfirm = true;
+      pd.params.enableSplitAudit = enableSplitAudit;
+      pd.params.splitThreshold = splitThreshold;
+      if (mountBase) pd.params.mountBase = mountBase;
+      if (sourceBbox) pd.params.sourceBbox = sourceBbox;
+      if (guideBboxes) pd.params.guideBboxes = guideBboxes;
       if (splitHint) pd.params.splitHint = splitHint;
       const pv = existing.viewsNodeId ? getNode(graph, existing.viewsNodeId) : null;
       if (pv) {
         pv.params.partName = partName;
         pv.params.viewCount = viewCount;
+        pv.params.enableViewsAudit = enableViewsAudit;
+        pv.params.viewsThreshold = viewsThreshold;
       }
       const bm = existing.modelNodeId ? getNode(graph, existing.modelNodeId) : null;
       if (bm) {
@@ -1364,7 +1547,12 @@ export function syncAutoSplitDownstreamBranches(graph, autoSplitNodeId) {
       surfaceType,
       symmetryX,
       requireConfirm: true,
-      splitHint: splitHint || `从主立绘中独立拆出「${partName}」，补全被遮挡背面与装配接口细节`,
+      enableSplitAudit,
+      splitThreshold,
+      mountBase,
+      sourceBbox,
+      guideBboxes,
+      splitHint: splitHint || `结合整机正交视图与主立绘局部细节独立拆出「${partName}」，锁定真实底座并补全遮挡背面`,
       resolution: 1024,
     });
     const pv = createNode('part_views', baseX + 380, y, {
@@ -1372,6 +1560,8 @@ export function syncAutoSplitDownstreamBranches(graph, autoSplitNodeId) {
       promptHint: `严格锁定上游已确认的「${partName}」细化设计图，生成正交无透视${viewCount === 6 ? '六视图' : '四视图'}`,
       pose: 'natural',
       viewCount,
+      enableViewsAudit,
+      viewsThreshold,
       resolution: 1024,
     });
     const bm = createNode('blender_model', baseX + 770, y, {
@@ -2001,6 +2191,11 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
   }
   if (node.type === 'auto_split') {
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
+    const guideEdge = incomingEdges(graph, nodeId, 'guide')[0];
+    const balNode = guideEdge ? getNode(graph, guideEdge.fromNode) : null;
+    const balViewHashes = balNode?.type === 'balance_views'
+      ? getViewKeysForNode(balNode).map(k => balNode.data?.views?.[k]?.sha256 || null)
+      : null;
     const maskEdge = incomingEdges(graph, nodeId, 'mask')[0];
     const styleEdge = incomingEdges(graph, nodeId, 'style')[0];
     return JSON.stringify([
@@ -2010,6 +2205,8 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
       node.params?.defaultViews || 6,
       node.params?.splitPrompt || '',
       srcEdge ? nodeInputStamp(graph, srcEdge.fromNode, new Set(visited)) : null,
+      guideEdge ? nodeInputStamp(graph, guideEdge.fromNode, new Set(visited)) : null,
+      balViewHashes,
       maskEdge ? nodeInputStamp(graph, maskEdge.fromNode, new Set(visited)) : null,
       styleEdge ? nodeInputStamp(graph, styleEdge.fromNode, new Set(visited)) : null,
     ]);
@@ -2017,12 +2214,19 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
   if (node.type === 'part_design') {
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
     const srcImgDoc = srcEdge ? resolveUpstreamSourceImageDoc(graph, srcEdge.fromNode) : null;
+    const balNode = resolveUpstreamBalanceViewsNode(graph, nodeId);
+    const balViewHashes = balNode
+      ? getViewKeysForNode(balNode).map(k => balNode.data?.views?.[k]?.sha256 || null)
+      : null;
     const maskEdge = incomingEdges(graph, nodeId, 'mask')[0];
     const styleEdge = incomingEdges(graph, nodeId, 'style')[0];
     return JSON.stringify([
       'part_design',
       node.params?.partName || '',
       node.params?.surfaceType || 'general',
+      node.params?.mountBase || '',
+      node.params?.sourceBbox || null,
+      node.params?.guideBboxes || null,
       node.params?.splitHint || '',
       node.params?.refinePrompt || '',
       node.params?.refineMode || 'enhance_detail',
@@ -2032,6 +2236,7 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
       node.params?.maskNote || '',
       node.data?.maskImage?.sha256 || null,
       srcImgDoc?.sha256 || null,
+      balViewHashes,
       srcEdge ? nodeInputStamp(graph, srcEdge.fromNode, new Set(visited)) : null,
       maskEdge ? nodeInputStamp(graph, maskEdge.fromNode, new Set(visited)) : null,
       styleEdge ? nodeInputStamp(graph, styleEdge.fromNode, new Set(visited)) : null,
@@ -2064,8 +2269,11 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
     if (srcNode && srcNode.type !== 'source_image') {
       baseStamp.push(srcNode.data?.image?.sha256 || null);
     }
-    if (node.type === 'part_views' && Number(node.params?.viewCount) === 6) {
+    const vc = getViewKeysForNode(node).length;
+    if (node.type === 'part_views' && vc === 6) {
       baseStamp.push('views6');
+    } else if (node.type === 'balance_views' && vc !== 3) {
+      baseStamp.push(`views${vc}`);
     }
     return JSON.stringify(baseStamp);
   }
@@ -2205,9 +2413,29 @@ export function nodeStatus(graph, nodeId) {
   if (node.type === 'auto_split') {
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
     const srcImg = srcEdge ? resolveUpstreamSourceImageDoc(graph, srcEdge.fromNode) : null;
+    const guideEdge = incomingEdges(graph, nodeId, 'guide')[0];
+    const guideBal = guideEdge ? getNode(graph, guideEdge.fromNode) : null;
     const bomCount = Array.isArray(node.data?.bomParts) ? node.data.bomParts.length : 0;
     if (!srcImg?.sha256) {
       return {state: 'waiting', label: bomCount > 0 ? `等待主立绘 · 已预置 ${bomCount} 件` : '等待主立绘输入'};
+    }
+    if (guideBal?.type === 'balance_views') {
+      const balKeys = getViewKeysForNode(guideBal);
+      const balHasAll = balKeys.every(k => guideBal.data?.views?.[k]?.sha256);
+      if (!balHasAll) {
+        return {state: 'waiting', label: '等待整机正交多视图生成'};
+      }
+      if (!guideBal.data?.confirmed && guideBal.params?.enableViewsAudit) {
+        const balSig = computeViewsSignature(guideBal);
+        const balVa = guideBal.data?.viewsAudit;
+        const balPassed = Boolean(balVa && balSig && balVa.viewsSignature === balSig && balVa.passed);
+        if (!balPassed) {
+          return {state: 'waiting', label: '等待整机多视图结构评分通过'};
+        }
+      }
+      if (guideBal.params?.requireConfirm && !guideBal.data?.confirmed) {
+        return {state: 'waiting', label: '等待整机正交多视图确认定稿'};
+      }
     }
     const curStamp = nodeInputStamp(graph, nodeId);
     if (!node.data?.completedStamp || node.data.completedStamp !== curStamp || bomCount === 0) {
@@ -2226,6 +2454,13 @@ export function nodeStatus(graph, nodeId) {
         ? {state: 'ready', label: '拆分设计已就绪'}
         : {state: 'waiting', label: srcNode?.type === 'part_design' ? '等待上游拆分件完成' : srcNode?.type === 'auto_split' ? '等待主立绘与拆件规划' : '等待主立绘输入'};
     }
+    const srcStatus = srcNode?.type === 'auto_split' ? nodeStatus(graph, srcNode.id) : null;
+    if (!hasImg && srcNode?.type === 'auto_split' && srcStatus && srcStatus.state !== 'ready') {
+      return {
+        state: 'waiting',
+        label: srcStatus.state === 'waiting' ? srcStatus.label : '等待整机视图与自动拆件规划完成',
+      };
+    }
     if (!hasImg) return {state: 'dirty', label: '待 AI 拆分件'};
     const curStamp = nodeInputStamp(graph, nodeId);
     if (node.data?.completedStamp && node.data.completedStamp !== curStamp) {
@@ -2238,10 +2473,39 @@ export function nodeStatus(graph, nodeId) {
       : revs.length === 1 && activeRev?.label
         ? `拆分已就绪 (${activeRev.label})`
         : '拆分设计已就绪';
-    if (node.params?.requireConfirm) {
-      if (node.data?.confirmed) {
-        return {state: 'ready', confirmed: true, label: `${revLabel} · ✓ 已确认定稿`};
+    if (node.data?.confirmed) {
+      return {state: 'ready', confirmed: true, label: `${revLabel} · ✓ 已确认定稿`};
+    }
+    if (node.params?.enableSplitAudit) {
+      const sa = node.data?.splitAudit;
+      const thr = Number.isFinite(Number(node.params?.splitThreshold)) ? Math.max(60, Math.min(98, Number(node.params.splitThreshold))) : 85;
+      const curSha = node.data?.image?.sha256 || '';
+      if (!sa || !curSha || sa.imageSha256 !== curSha) {
+        return {
+          state: 'ready',
+          needsSplitAudit: true,
+          needsConfirm: Boolean(node.params?.requireConfirm),
+          label: `${revLabel} · 待结构打分审计`,
+        };
       }
+      if (!sa.passed) {
+        const scLbl = sa.score != null ? `${sa.score}%` : '--%';
+        return {
+          state: 'dirty',
+          splitAuditFailed: true,
+          bomOverGrouped: Boolean(sa.bomOverGrouped),
+          label: sa.bomOverGrouped
+            ? `拆件 ${scLbl} · BOM 过粗建议拆细`
+            : `拆件审计 ${scLbl} < ${thr}% · 待返工`,
+        };
+      }
+      const passLbl = `${revLabel} · 结构 ${sa.score ?? thr}% ✓`;
+      if (node.params?.requireConfirm) {
+        return {state: 'ready', needsConfirm: true, splitAuditPassed: true, label: `${passLbl} · 待确认定稿`};
+      }
+      return {state: 'ready', splitAuditPassed: true, confirmed: false, label: passLbl};
+    }
+    if (node.params?.requireConfirm) {
       return {state: 'ready', needsConfirm: true, label: `${revLabel} · 待确认定稿`};
     }
     return {state: 'ready', confirmed: Boolean(node.data?.confirmed), label: revLabel};
@@ -2251,28 +2515,79 @@ export function nodeStatus(graph, nodeId) {
     const keys = getViewKeysForNode(node);
     const loadedCount = keys.filter(k => node.data?.views?.[k]?.sha256).length;
     const hasAll = loadedCount === keys.length;
+    const isWhole = node.type === 'balance_views' && isUpstreamWholeViewsNode(graph, nodeId);
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
     const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
     const srcImg = srcEdge ? resolveUpstreamSourceImageDoc(graph, srcEdge.fromNode) : null;
+    const readyLabel = isWhole
+      ? (keys.length === 6 ? '整机六视图已就绪' : keys.length === 4 ? '整机四视图已就绪' : '整机三视图已就绪')
+      : (keys.length === 6 ? '六视图已就绪' : '视图已就绪');
     if (!srcImg?.sha256) {
       return hasAll
-        ? {state: 'ready', label: keys.length === 6 ? '六视图已就绪' : '视图已就绪'}
+        ? {state: 'ready', label: readyLabel}
         : {state: 'waiting', label: srcNode?.type === 'part_design' ? '等待上游拆分件完成' : '等待主立绘输入'};
     }
-    if (srcNode?.type === 'part_design' && srcNode.params?.requireConfirm && !srcNode.data?.confirmed) {
-      return {state: 'waiting', label: '等待上游拆分件确认定稿'};
+    if (srcNode?.type === 'part_design') {
+      if (srcNode.params?.requireConfirm && !srcNode.data?.confirmed) {
+        return {state: 'waiting', label: '等待上游拆分件确认定稿'};
+      }
+      if (srcNode.params?.enableSplitAudit && !srcNode.data?.confirmed && !srcNode.data?.splitAudit?.passed) {
+        return {state: 'waiting', label: '等待上游拆分件结构审计通过'};
+      }
     }
     if (!hasAll) {
       if (keys.length === 6 && loadedCount >= 4) {
-        return {state: 'dirty', label: `待补齐六视图 (${loadedCount}/6)`};
+        return {state: 'dirty', label: isWhole ? `待补齐整机六视图 (${loadedCount}/6)` : `待补齐六视图 (${loadedCount}/6)`};
       }
-      return {state: 'dirty', label: keys.length === 6 ? '待 AI 拆六视图' : '待 AI 拆图'};
+      return {state: 'dirty', label: isWhole ? (keys.length === 6 ? '待 AI 绘整机六视图' : '待 AI 绘整机视图') : (keys.length === 6 ? '待 AI 拆六视图' : '待 AI 拆图')};
     }
     const curStamp = nodeInputStamp(graph, nodeId);
     if (node.data?.completedStamp && node.data.completedStamp !== curStamp) {
       return {state: 'dirty', label: '上游已改 · 待重拆'};
     }
-    return {state: 'ready', label: keys.length === 6 ? '六视图已就绪' : '视图已就绪'};
+    const va = node.data?.viewsAudit;
+    const sig = computeViewsSignature(node);
+    const vaFresh = Boolean(va && sig && va.viewsSignature === sig);
+    if (node.data?.confirmed) {
+      return {
+        state: 'ready',
+        confirmed: true,
+        viewsAuditPassed: Boolean(vaFresh && va.passed),
+        label: `${readyLabel} · ✓ 已确认定稿`,
+      };
+    }
+    if (node.params?.enableViewsAudit) {
+      const thr = Number.isFinite(Number(node.params?.viewsThreshold))
+        ? Math.max(60, Math.min(98, Number(node.params.viewsThreshold)))
+        : 85;
+      if (!vaFresh) {
+        return {
+          state: 'ready',
+          needsViewsAudit: true,
+          needsConfirm: Boolean(node.params?.requireConfirm),
+          label: `${readyLabel} · 待多视结构打分`,
+        };
+      }
+      if (!va.passed) {
+        const scLbl = va.score != null ? `${va.score}%` : '--%';
+        const repList = Array.isArray(va.repairViews) && va.repairViews.length ? ` (${va.repairViews.slice(0, 3).join(',')})` : '';
+        return {
+          state: 'dirty',
+          viewsAuditFailed: true,
+          hasFatalMisalignment: Boolean(va.hasFatalMisalignment),
+          label: `多视对齐 ${scLbl} < ${thr}%${repList} · 待重修`,
+        };
+      }
+      const passLbl = `${readyLabel} · 对齐 ${va.score ?? thr}% ✓`;
+      if (node.params?.requireConfirm) {
+        return {state: 'ready', needsConfirm: true, viewsAuditPassed: true, label: `${passLbl} · 待确认定稿`};
+      }
+      return {state: 'ready', viewsAuditPassed: true, label: passLbl};
+    }
+    if (node.type === 'balance_views' && node.params?.requireConfirm) {
+      return {state: 'ready', needsConfirm: true, label: `${readyLabel} · 待确认定稿`};
+    }
+    return {state: 'ready', confirmed: Boolean(node.data?.confirmed), label: readyLabel};
   }
 
   if (node.type === 'blender_model') {
@@ -2281,6 +2596,10 @@ export function nodeStatus(graph, nodeId) {
     }
     const pv = resolveUpstreamViewsNode(graph, nodeId);
     const viewsReady = pv && pv.type === 'part_views' && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256);
+    const pvAuditBlocked = Boolean(
+      pv && pv.type === 'part_views' && pv.params?.enableViewsAudit && !pv.data?.confirmed &&
+      !(pv.data?.viewsAudit?.passed && pv.data.viewsAudit.viewsSignature === computeViewsSignature(pv))
+    );
     const hasMesh = Array.isArray(node.data?.candidates) && node.data.candidates.length > 0;
     const stage = BLENDER_MODEL_STAGES.includes(node.params?.stage) ? node.params.stage : 'clay';
     const useClayAsm = shouldUseClayAssemblyStage(graph, node);
@@ -2293,6 +2612,7 @@ export function nodeStatus(graph, nodeId) {
           : '分件材质阶段';
     const completed = node.data?.completedStages || {};
     if (!viewsReady && !hasMesh) return {state: 'waiting', label: '等待上游多视图就绪'};
+    if (pvAuditBlocked && !hasMesh) return {state: 'waiting', label: '等待上游单件多视图结构评分通过'};
     if (completed.clay && (completed.clay_assembly || !useClayAsm) && completed.coloring && completed.material && hasMesh) {
       return {state: 'ready', label: useClayAsm ? '四阶建模已全部达标 ✓' : '三阶建模已全部达标 ✓'};
     }
@@ -2321,6 +2641,10 @@ export function nodeStatus(graph, nodeId) {
     const upMesh = resolveUpstreamMeshNode(graph, nodeId);
     const pv = resolveUpstreamViewsNode(graph, nodeId);
     const viewsReady = pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256);
+    const pvAuditBlocked = Boolean(
+      pv && pv.type === 'part_views' && pv.params?.enableViewsAudit && !pv.data?.confirmed &&
+      !(pv.data?.viewsAudit?.passed && pv.data.viewsAudit.viewsSignature === computeViewsSignature(pv))
+    );
     const upHasMesh = Array.isArray(upMesh?.data?.candidates) && upMesh.data.candidates.length > 0;
     const curStage = upMesh?.params?.stage || 'clay';
     const threshold = effectiveThresholdForStage(node, curStage);
@@ -2332,6 +2656,7 @@ export function nodeStatus(graph, nodeId) {
           ? '分件上色'
           : '分件材质';
     if (!viewsReady && !upHasMesh) return {state: 'waiting', label: '等待上游建模与视图'};
+    if (pvAuditBlocked && !upHasMesh) return {state: 'waiting', label: '等待上游单件多视图结构评分通过'};
     if (!upHasMesh) return {state: 'waiting', label: `等待${stageName}模型产出 (阈值≥${threshold}%)`};
     if (curStage === 'clay_assembly') {
       const doneFit = Boolean(upMesh?.data?.completedStages?.clay_assembly);
@@ -2509,15 +2834,37 @@ export function selectAiPipelineTargets(graph, targetNodeIds = null) {
     };
   }
 
+  const upstreamWholeViewNodes = viewNodes.filter(n => isUpstreamWholeViewsNode(graph, n.id));
+  const downstreamViewNodes = viewNodes.filter(n => !isUpstreamWholeViewsNode(graph, n.id));
+  const dirtyWholeViews = upstreamWholeViewNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  if (dirtyWholeViews.length > 0) {
+    return {
+      stage: 'views',
+      subStage: 'whole_views',
+      targets: dirtyWholeViews,
+      deferredViewCount: downstreamViewNodes.length,
+      pendingConfirmNodes: [],
+    };
+  }
+  const pendingConfirmWholeViews = upstreamWholeViewNodes.filter(n => nodeStatus(graph, n.id).needsConfirm);
+  if (pendingConfirmWholeViews.length > 0) {
+    return {
+      stage: 'await_confirm',
+      targets: [],
+      deferredViewCount: downstreamViewNodes.length,
+      pendingConfirmNodes: pendingConfirmWholeViews,
+    };
+  }
+
   const dirtyAutoSplits = autoSplitNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
   if (dirtyAutoSplits.length > 0) {
-    return {stage: 'auto_split', targets: dirtyAutoSplits, deferredViewCount: viewNodes.length, pendingConfirmNodes: []};
+    return {stage: 'auto_split', targets: dirtyAutoSplits, deferredViewCount: downstreamViewNodes.length, pendingConfirmNodes: []};
   }
 
   const dirtyDesigns = designNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
   const pendingConfirmNodes = designNodes.filter(n => nodeStatus(graph, n.id).needsConfirm);
-  const dirtyViews = viewNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
-  const waitingOnDesignViews = viewNodes.filter(n => {
+  const dirtyViews = downstreamViewNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  const waitingOnDesignViews = downstreamViewNodes.filter(n => {
     if (nodeStatus(graph, n.id).state !== 'waiting') return false;
     const srcEdge = incomingEdges(graph, n.id, 'source')[0];
     const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
@@ -2621,8 +2968,11 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
   const retextureNodes = nodes.filter(n => n.type === 'tripo_retexture');
 
   const isValidExplicit = AGY_STAGE_IDS.includes(explicitStage);
+  const upstreamWholeViewNodes = viewNodes.filter(n => isUpstreamWholeViewsNode(graph, n.id));
+  const downstreamViewNodes = viewNodes.filter(n => !isUpstreamWholeViewsNode(graph, n.id));
+  const pendingConfirmWholeViews = upstreamWholeViewNodes.filter(n => nodeStatus(graph, n.id).needsConfirm);
   const pendingConfirmNodes = designNodes.filter(n => nodeStatus(graph, n.id).needsConfirm);
-  const waitingOnDesignViews = viewNodes.filter(n => {
+  const waitingOnDesignViews = downstreamViewNodes.filter(n => {
     if (nodeStatus(graph, n.id).state !== 'waiting') return false;
     const srcEdge = incomingEdges(graph, n.id, 'source')[0];
     const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
@@ -2639,17 +2989,17 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
       const designs = designNodes.filter(matchId);
       const dirtySplits = splits.filter(n => nodeStatus(graph, n.id).state === 'dirty');
       if (dirtySplits.length > 0) {
-        return {stage: 'split', subStage: 'auto_split', targets: dirtySplits, clayAssemblyNode: null, deferredViewCount: viewNodes.length, pendingConfirmNodes, awaitConfirm: false};
+        return {stage: 'split', subStage: 'auto_split', targets: dirtySplits, clayAssemblyNode: null, deferredViewCount: downstreamViewNodes.length, pendingConfirmNodes, awaitConfirm: false};
       }
       const dirtyDesigns = designs.filter(n => nodeStatus(graph, n.id).state === 'dirty');
       if (dirtyDesigns.length > 0) {
-        return {stage: 'split', subStage: 'part_design', targets: dirtyDesigns, clayAssemblyNode: null, deferredViewCount: viewNodes.length, pendingConfirmNodes, awaitConfirm: false};
+        return {stage: 'split', subStage: 'part_design', targets: dirtyDesigns, clayAssemblyNode: null, deferredViewCount: downstreamViewNodes.length, pendingConfirmNodes, awaitConfirm: false};
       }
       if (idFilter) {
         const chosen = [...splits, ...designs];
         if (chosen.length > 0) {
           const subStage = chosen.some(n => n.type === 'auto_split') ? 'auto_split' : 'part_design';
-          return {stage: 'split', subStage, targets: chosen, clayAssemblyNode: null, deferredViewCount: viewNodes.length, pendingConfirmNodes, awaitConfirm: false};
+          return {stage: 'split', subStage, targets: chosen, clayAssemblyNode: null, deferredViewCount: downstreamViewNodes.length, pendingConfirmNodes, awaitConfirm: false};
         }
       }
       const fallback = autoSplitNodes.length ? autoSplitNodes : designNodes;
@@ -2658,7 +3008,7 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
         subStage: autoSplitNodes.length && !designNodes.length ? 'auto_split' : (designNodes.length ? 'part_design' : 'auto_split'),
         targets: fallback,
         clayAssemblyNode: null,
-        deferredViewCount: viewNodes.length,
+        deferredViewCount: downstreamViewNodes.length,
         pendingConfirmNodes,
         awaitConfirm: false,
       };
@@ -2666,9 +3016,27 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
 
     if (stageId === 'views') {
       const views = viewNodes.filter(matchId);
-      const dirty = views.filter(n => nodeStatus(graph, n.id).state === 'dirty');
-      const targets = dirty.length > 0 ? dirty : views.length > 0 ? views : viewNodes;
-      return {stage: 'views', subStage: 'views', targets, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes, awaitConfirm: false};
+      const whole = views.filter(n => isUpstreamWholeViewsNode(graph, n.id));
+      const part = views.filter(n => !isUpstreamWholeViewsNode(graph, n.id));
+      const dirtyWhole = whole.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+      if (dirtyWhole.length > 0) {
+        return {stage: 'views', subStage: 'whole_views', targets: dirtyWhole, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: pendingConfirmWholeViews, awaitConfirm: false};
+      }
+      const dirtyPart = part.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+      if (dirtyPart.length > 0) {
+        return {stage: 'views', subStage: 'views', targets: dirtyPart, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes, awaitConfirm: false};
+      }
+      const targets = views.length > 0 ? views : viewNodes;
+      const allWhole = targets.length > 0 && targets.every(n => isUpstreamWholeViewsNode(graph, n.id));
+      return {
+        stage: 'views',
+        subStage: allWhole ? 'whole_views' : 'views',
+        targets,
+        clayAssemblyNode: null,
+        deferredViewCount: 0,
+        pendingConfirmNodes: allWhole ? pendingConfirmWholeViews : pendingConfirmNodes,
+        awaitConfirm: false,
+      };
     }
 
     if (stageId === 'clay') {
@@ -2742,7 +3110,16 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
     }
 
     // stageId === 'scoring'
+    const chosenPd = designNodes.filter(matchId);
+    const chosenViews = viewNodes.filter(matchId);
     const chosenSc = scorerNodes.filter(matchId);
+    const chosenBm = blenderNodes.filter(matchId);
+    if (idFilter && chosenPd.length > 0 && chosenSc.length === 0 && chosenBm.length === 0 && chosenViews.length === 0) {
+      return {stage: 'scoring', subStage: 'split_audit', targets: chosenPd, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+    }
+    if (idFilter && chosenViews.length > 0 && chosenSc.length === 0 && chosenBm.length === 0 && chosenPd.length === 0) {
+      return {stage: 'scoring', subStage: 'views_audit', targets: chosenViews, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+    }
     const poolSc = chosenSc.length ? chosenSc : scorerNodes;
     const mappedFromModels = idFilter
       ? blenderNodes
@@ -2756,6 +3133,23 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
       return Array.isArray(up?.data?.candidates) && up.data.candidates.length > 0;
     });
     const dirtyScorers = readyToScore.filter(sc => nodeStatus(graph, sc.id).state === 'dirty');
+    if (!idFilter && dirtyScorers.length === 0) {
+      const auditDesigns = designNodes.filter(pd => {
+        const st = nodeStatus(graph, pd.id);
+        return Boolean(pd.data?.image?.sha256) && !pd.data?.confirmed && (st.needsSplitAudit || (pd.params?.enableSplitAudit && !pd.data?.splitAudit?.passed));
+      });
+      if (auditDesigns.length > 0) {
+        return {stage: 'scoring', subStage: 'split_audit', targets: auditDesigns, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+      }
+      const auditViews = viewNodes.filter(vn => {
+        const st = nodeStatus(graph, vn.id);
+        const filledAll = getViewKeysForNode(vn).every(k => vn.data?.views?.[k]?.sha256);
+        return filledAll && !vn.data?.confirmed && (st.needsViewsAudit || (vn.params?.enableViewsAudit && !st.viewsAuditPassed));
+      });
+      if (auditViews.length > 0) {
+        return {stage: 'scoring', subStage: 'views_audit', targets: auditViews, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+      }
+    }
     const targets = dirtyScorers.length > 0 ? dirtyScorers : readyToScore.length > 0 ? readyToScore : combined;
     return {stage: 'scoring', subStage: 'scoring', targets, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
   };
@@ -2791,9 +3185,44 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
   }
 
   // Auto pipeline progression across the 5 sessions
+  const dirtyWholeViews = upstreamWholeViewNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  if (dirtyWholeViews.length > 0) {
+    return {
+      stage: 'views',
+      subStage: 'whole_views',
+      targets: dirtyWholeViews,
+      clayAssemblyNode: null,
+      deferredViewCount: downstreamViewNodes.length,
+      pendingConfirmNodes: pendingConfirmWholeViews,
+      awaitConfirm: false,
+    };
+  }
+  const needsViewsAuditWhole = upstreamWholeViewNodes.filter(n => nodeStatus(graph, n.id).needsViewsAudit);
+  if (needsViewsAuditWhole.length > 0) {
+    return {
+      stage: 'scoring',
+      subStage: 'views_audit',
+      targets: needsViewsAuditWhole,
+      clayAssemblyNode: null,
+      deferredViewCount: downstreamViewNodes.length,
+      pendingConfirmNodes: pendingConfirmWholeViews,
+      awaitConfirm: false,
+    };
+  }
+  if (pendingConfirmWholeViews.length > 0) {
+    return {
+      stage: 'views',
+      subStage: 'await_confirm',
+      targets: [],
+      clayAssemblyNode: null,
+      deferredViewCount: downstreamViewNodes.length,
+      pendingConfirmNodes: pendingConfirmWholeViews,
+      awaitConfirm: true,
+    };
+  }
   const dirtyAutoSplits = autoSplitNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
   if (dirtyAutoSplits.length > 0) {
-    return {stage: 'split', subStage: 'auto_split', targets: dirtyAutoSplits, clayAssemblyNode: null, deferredViewCount: viewNodes.length, pendingConfirmNodes, awaitConfirm: false};
+    return {stage: 'split', subStage: 'auto_split', targets: dirtyAutoSplits, clayAssemblyNode: null, deferredViewCount: downstreamViewNodes.length, pendingConfirmNodes, awaitConfirm: false};
   }
   const dirtyDesigns = designNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
   if (dirtyDesigns.length > 0) {
@@ -2802,14 +3231,38 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
       subStage: 'part_design',
       targets: dirtyDesigns,
       clayAssemblyNode: null,
-      deferredViewCount: viewNodes.length,
+      deferredViewCount: downstreamViewNodes.length,
       pendingConfirmNodes,
       awaitConfirm: false,
     };
   }
-  const dirtyViews = viewNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  const needsSplitAuditDesigns = designNodes.filter(n => nodeStatus(graph, n.id).needsSplitAudit);
+  if (needsSplitAuditDesigns.length > 0) {
+    return {
+      stage: 'scoring',
+      subStage: 'split_audit',
+      targets: needsSplitAuditDesigns,
+      clayAssemblyNode: null,
+      deferredViewCount: downstreamViewNodes.length,
+      pendingConfirmNodes,
+      awaitConfirm: false,
+    };
+  }
+  const dirtyViews = downstreamViewNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
   if (dirtyViews.length > 0) {
     return {stage: 'views', subStage: 'views', targets: dirtyViews, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes, awaitConfirm: false};
+  }
+  const needsViewsAuditParts = downstreamViewNodes.filter(n => nodeStatus(graph, n.id).needsViewsAudit);
+  if (needsViewsAuditParts.length > 0) {
+    return {
+      stage: 'scoring',
+      subStage: 'views_audit',
+      targets: needsViewsAuditParts,
+      clayAssemblyNode: null,
+      deferredViewCount: 0,
+      pendingConfirmNodes,
+      awaitConfirm: false,
+    };
   }
   if (pendingConfirmNodes.length > 0) {
     return {
@@ -3055,7 +3508,7 @@ export function connectedAssemblyGuide(graph, assemblyNodeId = null) {
   const edge = incomingEdges(graph, asm.id, 'guide')[0];
   const bn = edge ? getNode(graph, edge.fromNode) : null;
   if (!bn || bn.type !== 'balance_views') return null;
-  if (!GRAPH_VIEWS_3.every(k => bn.data?.views?.[k]?.sha256)) return null;
+  if (!getViewKeysForNode(bn).every(k => bn.data?.views?.[k]?.sha256)) return null;
   return bn.data.views;
 }
 
@@ -3077,6 +3530,8 @@ export function collectReferencedGraphPaths(graph) {
     if (n.data?.image?.path) used.add(n.data.image.path);
     if (n.data?.maskImage?.path) used.add(n.data.maskImage.path);
     if (n.data?.boardImage?.path) used.add(n.data.boardImage.path);
+    if (n.data?.splitAudit?.boardImage?.path) used.add(n.data.splitAudit.boardImage.path);
+    if (n.data?.viewsAudit?.boardImage?.path) used.add(n.data.viewsAudit.boardImage.path);
     if (n.data?.previewImage?.path) used.add(n.data.previewImage.path);
     if (Array.isArray(n.data?.bomParts)) {
       for (const bp of n.data.bomParts) {
@@ -3085,6 +3540,16 @@ export function collectReferencedGraphPaths(graph) {
     }
     if (Array.isArray(n.data?.history)) {
       for (const h of n.data.history) {
+        if (h?.boardImage?.path) used.add(h.boardImage.path);
+      }
+    }
+    if (Array.isArray(n.data?.splitAuditHistory)) {
+      for (const h of n.data.splitAuditHistory) {
+        if (h?.boardImage?.path) used.add(h.boardImage.path);
+      }
+    }
+    if (Array.isArray(n.data?.viewsAuditHistory)) {
+      for (const h of n.data.viewsAuditHistory) {
         if (h?.boardImage?.path) used.add(h.boardImage.path);
       }
     }
@@ -3143,6 +3608,8 @@ export function validateNodeGraph(p) {
     if (n.data?.image && !validPath(n.data.image.path)) throw Error('Referenced node image file is missing.');
     if (n.data?.maskImage && !validPath(n.data.maskImage.path)) throw Error('Referenced node mask image file is missing.');
     if (n.data?.boardImage && !validPath(n.data.boardImage.path)) throw Error('Referenced scorer audit board image is missing.');
+    if (n.data?.splitAudit?.boardImage && !validPath(n.data.splitAudit.boardImage.path)) throw Error('Referenced split audit board image is missing.');
+    if (n.data?.viewsAudit?.boardImage && !validPath(n.data.viewsAudit.boardImage.path)) throw Error('Referenced views audit board image is missing.');
     if (n.data?.previewImage && !validPath(n.data.previewImage.path)) throw Error('Referenced clay assembly preview image is missing.');
     if (Array.isArray(n.data?.bomParts)) {
       for (const bp of n.data.bomParts) {
@@ -3152,6 +3619,16 @@ export function validateNodeGraph(p) {
     if (Array.isArray(n.data?.history)) {
       for (const h of n.data.history) {
         if (h?.boardImage && !validPath(h.boardImage.path)) throw Error('Referenced scorer history board image is missing.');
+      }
+    }
+    if (Array.isArray(n.data?.splitAuditHistory)) {
+      for (const h of n.data.splitAuditHistory) {
+        if (h?.boardImage && !validPath(h.boardImage.path)) throw Error('Referenced split audit history board image is missing.');
+      }
+    }
+    if (Array.isArray(n.data?.viewsAuditHistory)) {
+      for (const h of n.data.viewsAuditHistory) {
+        if (h?.boardImage && !validPath(h.boardImage.path)) throw Error('Referenced views audit history board image is missing.');
       }
     }
     if (Array.isArray(n.data?.revisions)) {

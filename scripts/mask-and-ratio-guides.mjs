@@ -188,6 +188,38 @@ function runPythonHelper(args) {
   });
 }
 
+async function runPythonHelperJson(args) {
+  const pyCmd = await findBundledPython();
+  if (!pyCmd) return null;
+  return new Promise(resolve => {
+    const child = spawn(pyCmd, [PREPARE_GUIDES_PY, ...args], {
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
+    });
+    let out = '';
+    child.stdout?.on('data', chunk => { out += chunk.toString('utf8'); });
+    child.on('error', () => resolve(null));
+    child.on('close', code => {
+      if (code !== 0) {
+        resolve(null);
+        return;
+      }
+      const line = out.trim().split(/\r?\n/).reverse().find(l => l.trim().startsWith('{'));
+      if (!line) {
+        resolve(null);
+        return;
+      }
+      try {
+        resolve(JSON.parse(line));
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
 // --- Pure-JS Fallback Proportion Ruler ---
 export function renderPureJsRatioRulerPng(ratioNumeric, size = 1024, pose = 't') {
   const r = Math.max(1.5, Math.min(9.5, Number(ratioNumeric) || 6.8));
@@ -349,4 +381,358 @@ export async function generateMaskOverlayGuide({sourcePath, maskPath, mode = 'au
   } catch {
     return null;
   }
+}
+
+function scaleBlitRgba(srcRgba, sw, sh, sx0, sy0, sx1, sy1, dstRgba, dw, dh, dx0, dy0, dwBox, dhBox, {checker = false} = {}) {
+  const cw = Math.max(1, sx1 - sx0);
+  const ch = Math.max(1, sy1 - sy0);
+  const scale = Math.min(dwBox / cw, dhBox / ch);
+  const tw = Math.max(1, Math.round(cw * scale));
+  const th = Math.max(1, Math.round(ch * scale));
+  const ox = dx0 + ((dwBox - tw) >> 1);
+  const oy = dy0 + ((dhBox - th) >> 1);
+  for (let y = 0; y < th; y++) {
+    const sy = Math.min(sh - 1, Math.max(0, sy0 + Math.floor((y * ch) / th)));
+    for (let x = 0; x < tw; x++) {
+      const sx = Math.min(sw - 1, Math.max(0, sx0 + Math.floor((x * cw) / tw)));
+      const si = (sy * sw + sx) * 4;
+      const di = ((oy + y) * dw + (ox + x)) * 4;
+      const a = srcRgba[si + 3] / 255;
+      if (checker && a < 0.999) {
+        const ck = (((x >> 3) + (y >> 3)) & 1) ? 34 : 22;
+        dstRgba[di] = Math.round(srcRgba[si] * a + ck * (1 - a));
+        dstRgba[di + 1] = Math.round(srcRgba[si + 1] * a + (ck + 6) * (1 - a));
+        dstRgba[di + 2] = Math.round(srcRgba[si + 2] * a + (ck + 18) * (1 - a));
+        dstRgba[di + 3] = 255;
+      } else {
+        dstRgba[di] = srcRgba[si];
+        dstRgba[di + 1] = srcRgba[si + 1];
+        dstRgba[di + 2] = srcRgba[si + 2];
+        dstRgba[di + 3] = 255;
+      }
+    }
+  }
+}
+
+export async function generateBboxLocatorAndCrop({
+  sourcePath,
+  bbox = null,
+  outCropPath = '',
+  outLocatorPath = '',
+  label = 'TARGET',
+  size = 512,
+  pad = 0.12,
+} = {}) {
+  if (!sourcePath) return {locatorPath: null, cropPath: null};
+  const args = ['bbox-guide', '--source', sourcePath, '--size', String(size), '--pad', String(pad), '--label', String(label || 'TARGET')];
+  if (Array.isArray(bbox) && bbox.length === 4) {
+    args.push('--bbox', bbox.join(','));
+  }
+  if (outCropPath) args.push('--out-crop', outCropPath);
+  if (outLocatorPath) args.push('--out-locator', outLocatorPath);
+  const ok = await runPythonHelper(args);
+  if (ok) {
+    return {
+      locatorPath: outLocatorPath || null,
+      cropPath: outCropPath || null,
+    };
+  }
+
+  // Pure-JS PNG fallback
+  try {
+    const dec = decodePngToRgba(await fs.readFile(sourcePath));
+    const sw = dec.width;
+    const sh = dec.height;
+    const hasBox = Array.isArray(bbox) && bbox.length === 4;
+    const bx0 = hasBox ? Math.max(0, Math.min(sw - 2, Math.round(bbox[0] * sw))) : 0;
+    const by0 = hasBox ? Math.max(0, Math.min(sh - 2, Math.round(bbox[1] * sh))) : 0;
+    const bx1 = hasBox ? Math.max(bx0 + 1, Math.min(sw, Math.round(bbox[2] * sw))) : sw;
+    const by1 = hasBox ? Math.max(by0 + 1, Math.min(sh, Math.round(bbox[3] * sh))) : sh;
+
+    if (outLocatorPath) {
+      const loc = new Uint8Array(dec.rgba);
+      if (hasBox) {
+        for (let y = 0; y < sh; y++) {
+          for (let x = 0; x < sw; x++) {
+            const onEdge = (x === bx0 || x === bx1 - 1) && y >= by0 && y < by1
+              || (y === by0 || y === by1 - 1) && x >= bx0 && x < bx1;
+            const i = (y * sw + x) * 4;
+            if (onEdge) {
+              loc[i] = 255; loc[i + 1] = 59; loc[i + 2] = 48; loc[i + 3] = 255;
+            } else if (x < bx0 || x >= bx1 || y < by0 || y >= by1) {
+              loc[i] = Math.round(loc[i] * 0.45);
+              loc[i + 1] = Math.round(loc[i + 1] * 0.45);
+              loc[i + 2] = Math.round(loc[i + 2] * 0.45);
+            }
+          }
+        }
+      }
+      await fs.mkdir(path.dirname(outLocatorPath), {recursive: true});
+      await fs.writeFile(outLocatorPath, encodeRgbaPng(sw, sh, loc));
+    }
+
+    if (outCropPath) {
+      const s = Math.max(64, Math.min(1024, Math.round(size)));
+      const out = new Uint8Array(s * s * 4);
+      for (let i = 0; i < s * s; i++) {
+        out[i * 4] = 18; out[i * 4 + 1] = 24; out[i * 4 + 2] = 36; out[i * 4 + 3] = 255;
+      }
+      scaleBlitRgba(dec.rgba, sw, sh, bx0, by0, bx1, by1, out, s, s, 0, 0, s, s);
+      await fs.mkdir(path.dirname(outCropPath), {recursive: true});
+      await fs.writeFile(outCropPath, encodeRgbaPng(s, s, out));
+    }
+    return {
+      locatorPath: outLocatorPath || null,
+      cropPath: outCropPath || null,
+    };
+  } catch {
+    return {locatorPath: null, cropPath: null};
+  }
+}
+
+export async function generateSplitAuditBoard({
+  sourcePath,
+  designPath,
+  outBoardPath,
+  partId = 'part',
+  revLabel = 'v1',
+  threshold = 85,
+  sourceBbox = null,
+  guideViews = null,
+  guideBboxes = null,
+  workDir = '',
+} = {}) {
+  const wDir = workDir || path.dirname(outBoardPath);
+  await fs.mkdir(wDir, {recursive: true});
+  const gvJsonPath = path.join(wDir, `${partId}_gv_map.json`);
+  const gbJsonPath = path.join(wDir, `${partId}_gb_map.json`);
+  await fs.writeFile(gvJsonPath, JSON.stringify(guideViews || {}), 'utf8');
+  await fs.writeFile(gbJsonPath, JSON.stringify(guideBboxes || {}), 'utf8');
+
+  const args = [
+    'split-audit-board',
+    '--source', sourcePath,
+    '--design', designPath,
+    '--out', outBoardPath,
+    '--part-id', String(partId || 'part'),
+    '--rev', String(revLabel || 'v1'),
+    '--threshold', String(threshold || 85),
+    '--guide-views-json', gvJsonPath,
+    '--guide-bboxes-json', gbJsonPath,
+  ];
+  if (Array.isArray(sourceBbox) && sourceBbox.length === 4) {
+    args.push('--source-bbox', sourceBbox.join(','));
+  }
+
+  const ok = await runPythonHelper(args);
+  if (ok) return outBoardPath;
+
+  // Pure-JS 3-column board PNG fallback (768x288)
+  try {
+    const colW = 256;
+    const colH = 256;
+    const headH = 32;
+    const bw = colW * 3;
+    const bh = headH + colH;
+    const out = new Uint8Array(bw * bh * 4);
+    for (let i = 0; i < bw * bh; i++) {
+      out[i * 4] = 15; out[i * 4 + 1] = 23; out[i * 4 + 2] = 42; out[i * 4 + 3] = 255;
+    }
+    const srcDec = decodePngToRgba(await fs.readFile(sourcePath));
+    const desDec = decodePngToRgba(await fs.readFile(designPath));
+    const firstGvPath = Object.values(guideViews || {}).find(Boolean);
+    const gvDec = firstGvPath ? decodePngToRgba(await fs.readFile(firstGvPath)) : null;
+
+    if (gvDec) {
+      scaleBlitRgba(gvDec.rgba, gvDec.width, gvDec.height, 0, 0, gvDec.width, gvDec.height, out, bw, bh, 0, headH, colW, colH);
+      scaleBlitRgba(srcDec.rgba, srcDec.width, srcDec.height, 0, 0, srcDec.width, srcDec.height, out, bw, bh, colW, headH, colW, colH);
+    } else {
+      scaleBlitRgba(srcDec.rgba, srcDec.width, srcDec.height, 0, 0, srcDec.width, srcDec.height, out, bw, bh, 0, headH, colW, colH);
+      scaleBlitRgba(srcDec.rgba, srcDec.width, srcDec.height, 0, 0, srcDec.width, srcDec.height, out, bw, bh, colW, headH, colW, colH);
+    }
+    scaleBlitRgba(desDec.rgba, desDec.width, desDec.height, 0, 0, desDec.width, desDec.height, out, bw, bh, colW * 2, headH, colW, colH, {checker: true});
+    await fs.mkdir(path.dirname(outBoardPath), {recursive: true});
+    await fs.writeFile(outBoardPath, encodeRgbaPng(bw, bh, out));
+    return outBoardPath;
+  } catch {
+    return null;
+  }
+}
+
+export async function generateViewsAuditBoardAndMetrics({
+  viewsMap = {},
+  designPath = '',
+  outBoardPath,
+  outMetricsPath = '',
+  partId = 'part',
+  partName = '',
+  threshold = 85,
+  symmetryX = false,
+  workDir = '',
+} = {}) {
+  const wDir = workDir || path.dirname(outBoardPath);
+  await fs.mkdir(wDir, {recursive: true});
+  const viewsJsonPath = path.join(wDir, `${partId}_views_map.json`);
+  const metricsOut = outMetricsPath || path.join(wDir, `${partId}_views_audit_metrics.json`);
+  await fs.writeFile(viewsJsonPath, JSON.stringify(viewsMap || {}, null, 2), 'utf8');
+
+  const args = [
+    'views-audit-board',
+    '--views-json', viewsJsonPath,
+    '--out-board', outBoardPath,
+    '--out-metrics', metricsOut,
+    '--part-id', String(partId || 'part'),
+    '--part-name', String(partName || ''),
+    '--threshold', String(threshold || 85),
+  ];
+  if (designPath) args.push('--design', designPath);
+  if (symmetryX) args.push('--symmetry-x');
+
+  const pyRes = await runPythonHelperJson(args);
+  if (pyRes?.ok) {
+    return {
+      ok: true,
+      boardPath: pyRes.board_path || outBoardPath,
+      metricsPath: pyRes.metrics_path || metricsOut,
+      quantScore: Number(pyRes.quant_score_pct ?? 0),
+      metrics: pyRes,
+      autoDefects: Array.isArray(pyRes.auto_defects) ? pyRes.auto_defects : [],
+      suspectViews: Array.isArray(pyRes.suspect_views) ? pyRes.suspect_views : [],
+    };
+  }
+
+  // Pure-JS PNG fallback (if Python / PIL unavailable)
+  const decoded = {};
+  const bboxes = {};
+  for (const [vk, fp] of Object.entries(viewsMap || {})) {
+    if (!fp) continue;
+    try {
+      const dec = decodePngToRgba(await fs.readFile(fp));
+      decoded[vk] = dec;
+      let minX = dec.width, minY = dec.height, maxX = -1, maxY = -1;
+      for (let y = 0; y < dec.height; y++) {
+        for (let x = 0; x < dec.width; x++) {
+          const i = (y * dec.width + x) * 4;
+          if (dec.rgba[i + 3] >= 32) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (maxX < minX) {
+        minX = 0; minY = 0; maxX = Math.max(0, dec.width - 1); maxY = Math.max(0, dec.height - 1);
+      }
+      bboxes[vk] = {
+        x0: minX, y0: minY, x1: maxX + 1, y1: maxY + 1,
+        aspect: (maxX - minX + 1) / Math.max(1, maxY - minY + 1),
+      };
+    } catch {
+      // skip unreadable view
+    }
+  }
+
+  const autoDefects = [];
+  const suspectSet = new Set();
+  const pairIou = (ka, kb, flipY = false) => {
+    const da = decoded[ka], db = decoded[kb], ba = bboxes[ka], bb = bboxes[kb];
+    if (!da || !db || !ba || !bb) return null;
+    const S = 48;
+    let mInter = 0, mUnion = 0, uInter = 0, uUnion = 0;
+    const sampleFg = (d, b, ux, uy) => {
+      const x = Math.min(d.width - 1, Math.max(0, b.x0 + Math.floor(ux * (b.x1 - b.x0))));
+      const y = Math.min(d.height - 1, Math.max(0, b.y0 + Math.floor(uy * (b.y1 - b.y0))));
+      return d.rgba[(y * d.width + x) * 4 + 3] >= 32;
+    };
+    for (let gy = 0; gy < S; gy++) {
+      for (let gx = 0; gx < S; gx++) {
+        const ux = (gx + 0.5) / S;
+        const uy = (gy + 0.5) / S;
+        const fa = sampleFg(da, ba, ux, uy);
+        const fbU = sampleFg(db, bb, ux, uy);
+        const fbM = sampleFg(db, bb, flipY ? ux : 1 - ux, flipY ? 1 - uy : uy);
+        if (fa && fbM) mInter++;
+        if (fa || fbM) mUnion++;
+        if (fa && fbU) uInter++;
+        if (fa || fbU) uUnion++;
+      }
+    }
+    return {
+      mirrorIou: mUnion ? (100 * mInter) / mUnion : 100,
+      unflippedIou: uUnion ? (100 * uInter) / uUnion : 100,
+    };
+  };
+
+  const pairs = [];
+  const lr = pairIou('left', decoded.right ? 'right' : 'side', false);
+  if (lr) {
+    let sc = lr.mirrorIou;
+    if (lr.unflippedIou > lr.mirrorIou + 8 && lr.mirrorIou < 84) {
+      const rk = decoded.right ? 'right' : 'side';
+      sc = Math.max(0, sc - 25);
+      autoDefects.push({code: 'SIDE_MIRROR_NOT_FLIPPED', severity: 0.95, view: rk, cause: `left vs ${rk} mirror=${lr.mirrorIou.toFixed(1)}% < unflipped=${lr.unflippedIou.toFixed(1)}%`, fixAction: `Flip ${rk} horizontally.`});
+      suspectSet.add(rk);
+    }
+    pairs.push(sc);
+  }
+  const fb = pairIou('front', 'back', false);
+  if (fb) {
+    let sc = fb.mirrorIou;
+    if (fb.unflippedIou > fb.mirrorIou + 8 && fb.mirrorIou < 84) {
+      sc = Math.max(0, sc - 25);
+      autoDefects.push({code: 'BACK_NOT_MIRRORED', severity: 0.95, view: 'back', cause: `front vs back mirror=${fb.mirrorIou.toFixed(1)}%`, fixAction: 'Flip back horizontally.'});
+      suspectSet.add('back');
+    }
+    pairs.push(sc);
+  }
+  const mirrorScore = pairs.length ? pairs.reduce((a, b) => a + b, 0) / pairs.length : 100;
+  const quantScore = Number(mirrorScore.toFixed(1));
+  const suspectViews = [...suspectSet].sort();
+
+  try {
+    const keys = ['front', 'back', 'left', decoded.right ? 'right' : 'side', 'top', 'bottom'].filter(k => decoded[k]);
+    const cols = Math.max(1, Math.min(4, keys.length));
+    const colW = 192, rowH = 192, headH = 24;
+    const bw = cols * colW, bh = headH + rowH * (keys.length > 4 ? 2 : 1);
+    const out = new Uint8Array(bw * bh * 4);
+    for (let i = 0; i < bw * bh; i++) {
+      out[i * 4] = 15; out[i * 4 + 1] = 23; out[i * 4 + 2] = 42; out[i * 4 + 3] = 255;
+    }
+    keys.slice(0, 8).forEach((vk, i) => {
+      const dec = decoded[vk];
+      const cx = (i % 4) * colW;
+      const cy = headH + Math.floor(i / 4) * rowH;
+      scaleBlitRgba(dec.rgba, dec.width, dec.height, 0, 0, dec.width, dec.height, out, bw, bh, cx, cy, colW, rowH, {checker: true});
+    });
+    await fs.mkdir(path.dirname(outBoardPath), {recursive: true});
+    await fs.writeFile(outBoardPath, encodeRgbaPng(bw, bh, out));
+  } catch {
+    // ignore board write error
+  }
+
+  const metricsObj = {
+    ok: true,
+    part_id: partId,
+    part_name: partName,
+    quant_score_pct: quantScore,
+    mirror_pair_score_pct: quantScore,
+    visual_hull_consistency_pct: quantScore,
+    xyz_box_closure_pct: 100,
+    z_profile_consistency_pct: 100,
+    auto_defects: autoDefects,
+    suspect_views: suspectViews,
+    board_path: outBoardPath,
+  };
+  await fs.mkdir(path.dirname(metricsOut), {recursive: true});
+  await fs.writeFile(metricsOut, JSON.stringify(metricsObj, null, 2), 'utf8');
+  return {
+    ok: true,
+    boardPath: outBoardPath,
+    metricsPath: metricsOut,
+    quantScore,
+    metrics: metricsObj,
+    autoDefects,
+    suspectViews,
+  };
 }

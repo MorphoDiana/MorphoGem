@@ -5,16 +5,19 @@ description: MorphoGem Stage 0 Auto Part-Split BOM Planning Skill — analyzes c
 
 # MorphoGem 自动拆件规划（Auto-Split BOM）规范
 
-本技能用于驱动 MorphoGem 的 **`auto_split`（AI 自动拆件规划）** 节点，在进入单件设计细化与 BlenderMCP 三阶建模之前，先把复杂原画科学拆解为结构独立、边界清晰、适合程序化/细分建模的部件清单（BOM）。
+本技能用于驱动 MorphoGem 的 **`auto_split`（AI 自动拆件规划）** 节点。在升级后的「**先整机正交多视图 → 再 BOM 拆件**」管线中，若上游已接入并确认 `balance_views` 整机四/六视图，必须结合整机正交视图（尤其是 `top` 顶视与 `front/left/right/back`）和原画主立绘，科学拆解出结构独立、底座真实、适合程序化/细分建模的部件清单（BOM）。
 
-## 1. 拆件原则（硬表面优先与无粘连边界）
-1. **按真实物理装配体拆件**：优先沿接缝、关节、护甲分片、武器挂载点、独立机械模组切分，禁止把紧贴在一起的不同材质刚体强行混成一个整体。
-2. **明确标记 `surfaceType`**：
-   - `hard_surface`：机械结构、武器、护甲、载具外壳、盾牌、机械翼、发冠/金属配饰（默认推荐 **6 视图** + `procedural_bmesh` / `subd_hard_surface` 建模）。
+## 1. 拆件铁律（严禁跨底座硬打包）
+1. **按真实物理底座与装配边界拆件**：优先沿接缝、关节、护甲分片、屋顶平台、独立底座、武器挂载点切分。**绝对禁止**把位于不同屋顶/阶梯高度、或被其他主体隔开的孤立天线/炮台硬捆成一个 BOM 部件（会诱发下游生图脑补出一整块平铺假底座把孤立件焊死在一起！）。
+2. **明确 `mountBase` 与空间定位框 (`sourceBbox` / `guideBboxes`)**：
+   - `mountBase`：用精简中文/英文写出该部件真实贴合的基座面（例如「顶层指挥平台右后角方形石基座」或「胸甲左侧肩轴插槽」），告诫下游禁止虚构额外底座。
+   - `sourceBbox`：`[x0, y0, x1, y1]`（`0~1` 归一化坐标），供 `export-inputs` 自动生成原图红框定位与 2x~4x 局部高清放大裁剪图。
+   - `guideBboxes`：整机正交图上的定位框（如 `{"front": [...], "top": [...]}`），供 `split` 与结构审计三联板锁死拓扑坐标。
+3. **明确标记 `surfaceType` 与 `symmetryX`**：
+   - `hard_surface`：机械结构、武器、护甲、载具外壳、通讯塔、炮塔、雷达天线（默认推荐 **6 视图** + `procedural_bmesh` / `subd_hard_surface`）。
    - `organic`：头雕、发束、柔体布料、羽翼或生物肌肉体量。
    - `general`：软硬混合部件（如武装服饰躯干）。
-3. **识别左右对称性 (`symmetryX`)**：对于左右镜像对称的部件（胸甲、双翼、机翼、头盔、对称刀剑护手），将 `symmetryX` 设为 `true`，供后续 BlenderMCP 开启 X 轴对称建模。
-4. **控制拆件数量在 `maxParts` 以内**：通常 2~6 个核心独立部件即可兼顾装配精度与迭代速度，避免把零碎小螺丝拆成几十个孤立节点。
+4. **合理控制拆件粒度 (`1 ~ maxParts`)**：复杂建筑/机甲通常 6~12 个物理独立单元即可，宁可把不同底座的小炮台/天线拆开，也不要跨越不共面主体强行并件。
 
 ## 2. 注册 BOM 并自动派生下游节点链
 生成 BOM 后，写出 `auto_split_config.json`：
@@ -25,16 +28,22 @@ description: MorphoGem Stage 0 Auto Part-Split BOM Planning Skill — analyzes c
   "nodes": [
     {
       "nodeId": "<auto_split_node_id>",
-      "summaryNote": "全图共拆分为 3 个独立组件：主武器（硬表面6视图）、肩甲护盾（硬表面对称6视图）、服饰主体（4视图）",
+      "summaryNote": "对照整机六视图共拆分为 6 个独立物理组件（严格按真实底座切分，不跨平台并件）",
       "autoSpawn": true,
       "bomParts": [
         {
-          "partId": "weapon_blade",
-          "partName": "主武器长剑",
+          "partId": "comm_truss_tower",
+          "partName": "后方桁架通讯塔",
           "surfaceType": "hard_surface",
           "symmetryX": true,
           "viewCount": 6,
-          "splitHint": "剥离手部与衣袖遮挡，垂直居中展示完整剑身、护手倒角与握柄结构"
+          "mountBase": "塔顶后侧中央偏左小型正方形基座",
+          "sourceBbox": [0.58, 0.05, 0.72, 0.25],
+          "guideBboxes": {
+            "front": [0.42, 0.04, 0.56, 0.24],
+            "top": [0.42, 0.14, 0.56, 0.28]
+          },
+          "splitHint": "仅拆出该独立桁架通讯塔与其自带小方座，绝不粘连右侧独立卫星锅天线"
         }
       ]
     }
@@ -47,4 +56,4 @@ description: MorphoGem Stage 0 Auto Part-Split BOM Planning Skill — analyzes c
 node scripts/node-graph-cli.mjs register-auto-split auto_split_config.json "<active_project.mgem>"
 ```
 
-执行后，MorphoGem 会自动把 BOM 部件同步成右侧连好线的 **`part_design（需用户确认定稿） → part_views → blender_model → model_scorer → assembly_export`** 节点链，用户可在画布中增删改部件后继续进入下一阶段。
+执行后，MorphoGem 会自动把 BOM 部件同步成右侧连好线的 **`part_design（双参考拆件 + 结构打分审计 + 人工定稿确认） → part_views → blender_model → model_scorer → clay_assembly → assembly_export`** 节点链。

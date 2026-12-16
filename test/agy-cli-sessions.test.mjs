@@ -20,6 +20,7 @@ import {
   selectAgyStageExecution,
   resolveAgySessionStage,
   getViewKeysForNode,
+  computeViewsSignature,
   nodeInputStamp,
   confirmClayAssemblyAndAdvanceToColoring,
 } from '../public/node-graph.mjs';
@@ -31,6 +32,7 @@ import {
   buildMasterSessionPrompt,
   computeLockedNodesForStage,
 } from '../public/node-graph-prompts.mjs';
+import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {startMorphoGemServer} from '../server.mjs';
 import {findBlender, findVisionPython} from '../server-blender.mjs';
 
@@ -213,37 +215,102 @@ test('5-stage agy CLI routing & isolated prompts contain zero cross-app MCP / JP
     models[0].params.stage = 'clay';
     assert.equal(resolveAgySessionStage(g, [scorers[0].id]), 'scoring');
 
-    // Stage progression checks
+    // Stage progression checks (Views-First: whole_views -> confirm -> split -> split_audit -> confirm -> part_views -> clay)
+    const bal = views.find(n => n.type === 'balance_views');
+    const partViews = views.filter(n => n.type === 'part_views');
+    const selWhole = selectAgyStageExecution(g, null);
+    assert.equal(selWhole.stage, 'views');
+    assert.equal(selWhole.subStage, 'whole_views');
+    assert.deepEqual(selWhole.targets.map(n => n.id), [bal.id]);
+
+    for (const k of getViewKeysForNode(bal)) {
+      bal.data.views[k] = await registerGraphDocument(proj, files, `${bal.id}_${k}.png`, PNG_1X1, `${bal.id}-${k}`);
+    }
+    bal.data.completedStamp = nodeInputStamp(g, bal.id);
+    const selWholeAudit = selectAgyStageExecution(g, null);
+    assert.equal(selWholeAudit.stage, 'scoring');
+    assert.equal(selWholeAudit.subStage, 'views_audit');
+
+    bal.data.viewsAudit = {score: 91, passed: true, viewsSignature: computeViewsSignature(bal), defects: []};
+    const selWholeConfirm = selectAgyStageExecution(g, null);
+    assert.equal(selWholeConfirm.stage, 'views');
+    assert.equal(selWholeConfirm.subStage, 'await_confirm');
+
+    bal.data.confirmed = true;
     const selSplit = selectAgyStageExecution(g, null);
     assert.equal(selSplit.stage, 'split');
+    assert.equal(selSplit.subStage, 'auto_split');
 
     autoSplit.data.bomParts = [{partId: 'head', partName: 'Head', surfaceType: 'organic', symmetryX: true, viewCount: 4}];
     autoSplit.data.completedStamp = nodeInputStamp(g, autoSplit.id);
     for (const d of designs) {
       d.data.image = await registerGraphDocument(proj, files, `${d.id}.png`, PNG_1X1, d.id);
-      d.data.confirmed = true;
       d.data.completedStamp = nodeInputStamp(g, d.id);
+    }
+    const selSplitAudit = selectAgyStageExecution(g, null);
+    assert.equal(selSplitAudit.stage, 'scoring');
+    assert.equal(selSplitAudit.subStage, 'split_audit');
+
+    for (const d of designs) {
+      d.data.splitAudit = {score: 90, threshold: 85, passed: true, imageSha256: d.data.image.sha256, defects: []};
+      d.data.confirmed = true;
     }
     const selViews = selectAgyStageExecution(g, null);
     assert.equal(selViews.stage, 'views');
+    assert.equal(selViews.subStage, 'views');
 
-    for (const pv of views) {
+    for (const pv of partViews) {
       for (const k of getViewKeysForNode(pv)) {
         pv.data.views[k] = await registerGraphDocument(proj, files, `${pv.id}_${k}.png`, PNG_1X1, `${pv.id}-${k}`);
       }
       pv.data.completedStamp = nodeInputStamp(g, pv.id);
     }
+    const selPartViewsAudit = selectAgyStageExecution(g, null);
+    assert.equal(selPartViewsAudit.stage, 'scoring');
+    assert.equal(selPartViewsAudit.subStage, 'views_audit');
+
+    const viewsAuditPromptZh = buildStageSessionPrompt({
+      stage: 'scoring',
+      subStage: 'views_audit',
+      appRoot: REPO_ROOT,
+      project: proj,
+      projectPath: path.join(tmp, 'sample.mgem'),
+      projectDir: tmp,
+      targetNodeIds: [partViews[0].id],
+      locale: 'zh-CN',
+    });
+    assert.ok(viewsAuditPromptZh.includes('write-views-audit'));
+    assert.ok(viewsAuditPromptZh.includes('SIDE_MIRROR_NOT_FLIPPED'));
+    assert.ok(!JP_KR_REGEX.test(viewsAuditPromptZh));
+    assert.ok(!PERSONAL_DRIVE_REGEX.test(viewsAuditPromptZh));
+
+    for (const pv of partViews) {
+      pv.data.viewsAudit = {score: 92, threshold: 85, passed: true, viewsSignature: computeViewsSignature(pv), defects: []};
+    }
     const selClay = selectAgyStageExecution(g, null);
     assert.equal(selClay.stage, 'clay');
 
-    // Verify all 5 stage prompts & locks in zh-CN + en
+    // Verify all 5 stage prompts (+ whole_views & split_audit sub-stages) & locks in zh-CN + en
     const stageTargets = {
       split: [autoSplit.id],
-      views: [views[0].id],
+      views: [partViews[0].id],
       clay: [models[0].id],
       uv_coloring: [models[0].id],
       scoring: [scorers[0].id],
     };
+    const splitAuditPromptZh = buildStageSessionPrompt({
+      stage: 'scoring',
+      subStage: 'split_audit',
+      appRoot: REPO_ROOT,
+      project: proj,
+      projectPath: path.join(tmp, 'sample.mgem'),
+      projectDir: tmp,
+      targetNodeIds: [designs[0].id],
+      locale: 'zh-CN',
+    });
+    assert.ok(splitAuditPromptZh.includes('write-split-audit'));
+    assert.ok(splitAuditPromptZh.includes('HALLUCINATED_BASE'));
+    assert.ok(!JP_KR_REGEX.test(splitAuditPromptZh));
     models[0].params.stage = 'coloring';
     const mgemPath = path.join(tmp, 'sample.mgem');
 
@@ -732,6 +799,17 @@ process.stdout.write(JSON.stringify({
   try {
     assert.equal(AGY_MASTER_SESSION_META.id, 'master');
     const {proj, files, autoSplit, designs, views} = await setupSamplePipelineProject(tmp);
+    const bal = views.find(n => n.type === 'balance_views');
+    const summary0 = buildGraphStatusSummary(proj);
+    assert.equal(summary0.nextStage, 'views');
+    assert.equal(summary0.nextSubStage, 'whole_views');
+
+    // Complete & confirm upstream whole-model 6-views so pipeline enters `split`
+    for (const k of getViewKeysForNode(bal)) {
+      bal.data.views[k] = await registerGraphDocument(proj, files, `${bal.id}_${k}.png`, PNG_1X1, `${bal.id}-${k}`);
+    }
+    bal.data.completedStamp = nodeInputStamp(ensureNodeGraph(proj), bal.id);
+    bal.data.confirmed = true;
     const summary = buildGraphStatusSummary(proj);
     assert.equal(summary.nextStage, 'split');
 
@@ -1458,6 +1536,8 @@ test('Zero JP/KR chars & zero hardcoded drive paths across all new/modified agy 
     'server-agy-cli.mjs',
     'atomic_blender_mcp/score_stage_cli.py',
     'scripts/align_views.py',
+    'scripts/prepare_guides.py',
+    'scripts/mask-and-ratio-guides.mjs',
     'scripts/blender-ops-cli.mjs',
     'scripts/agy-dispatch-cli.mjs',
     'scripts/node-graph-cli.mjs',
@@ -1471,10 +1551,524 @@ test('Zero JP/KR chars & zero hardcoded drive paths across all new/modified agy 
     'skills/morphogem-blender-mcp-modeling/SKILL.md',
     'skills/morphogem-auto-split-bom/SKILL.md',
     'skills/morphogem-part-split-refine/SKILL.md',
+    'skills/morphogem-orthographic-views/SKILL.md',
   ];
   for (const rel of files) {
     const content = await fs.readFile(path.join(REPO_ROOT, rel), 'utf8');
     assert.ok(!JP_KR_REGEX.test(content), `Found forbidden JP/KR characters in ${rel}`);
     assert.ok(!PERSONAL_DRIVE_REGEX.test(content), `Found hardcoded drive path in ${rel}`);
+  }
+});
+
+test('Views-first split audit end-to-end: Chinese path BBox crops, local 3-col split_audit_board, HALLUCINATED_BASE cap & Goal Guard', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-split-audit-goal-'));
+  const projectsDir = path.join(tmp, 'projects');
+  const cnProjDir = path.join(projectsDir, '新堡垒_测试01');
+  const settingsFile = path.join(tmp, 'settings.json');
+  const sessionFile = path.join(tmp, 'session.json');
+  const mockAgyPath = path.join(tmp, 'mock-agy.mjs');
+  const logFile = path.join(tmp, 'split-goal.jsonl');
+  await fs.mkdir(cnProjDir, {recursive: true});
+
+  const {proj, files, autoSplit, designs, views} = await setupSamplePipelineProject(tmp);
+  const g = ensureNodeGraph(proj);
+  const srcNode = g.nodes.find(n => n.type === 'source_image');
+  const bal = views.find(n => n.type === 'balance_views');
+  const pd0 = designs[0];
+
+  const png64A = buildSolidBoxPng(64, [40, 110, 210]);
+  const png64B = buildSolidBoxPng(64, [210, 160, 60]);
+  srcNode.data.image = {...await registerGraphDocument(proj, files, 'fortress.png', png64A, 'src'), width: 64, height: 64, mime: 'image/png'};
+  for (const vk of getViewKeysForNode(bal)) {
+    bal.data.views[vk] = {...await registerGraphDocument(proj, files, `bal_${vk}.png`, png64A, `bal-${vk}`), width: 64, height: 64, mime: 'image/png'};
+  }
+  bal.data.completedStamp = nodeInputStamp(g, bal.id);
+  bal.data.confirmed = true;
+
+  autoSplit.data.bomParts = [{
+    partId: pd0.params.partId || 'part_comm_tower',
+    partName: '后方独立通讯塔',
+    surfaceType: 'hard_surface',
+    symmetryX: true,
+    viewCount: 6,
+    mountBase: 'Upper rear left square socket',
+    sourceBbox: [0.25, 0.10, 0.75, 0.65],
+    guideBboxes: {front: [0.30, 0.12, 0.70, 0.60], top: [0.28, 0.25, 0.72, 0.65]},
+  }];
+  pd0.params.mountBase = 'Upper rear left square socket';
+  pd0.params.sourceBbox = [0.25, 0.10, 0.75, 0.65];
+  pd0.params.guideBboxes = {front: [0.30, 0.12, 0.70, 0.60], top: [0.28, 0.25, 0.72, 0.65]};
+  pd0.params.enableSplitAudit = true;
+  pd0.params.splitThreshold = 85;
+  pd0.data.image = {...await registerGraphDocument(proj, files, 'pd0_v1.png', png64B, 'pd0-v1'), width: 64, height: 64, mime: 'image/png'};
+  pd0.data.revisions = [{id: 'rev1', label: 'v1', note: 'v1', ...pd0.data.image}];
+  pd0.data.selectedRevisionId = 'rev1';
+  pd0.data.confirmed = false;
+  pd0.data.completedStamp = nodeInputStamp(g, pd0.id);
+  designs.slice(1).forEach(d => { d.params.enableSplitAudit = false; });
+
+  const mgemPath = path.join(cnProjDir, 'project.mgem');
+  await fs.writeFile(mgemPath, (await packProject(proj, files)).bytes);
+
+  // 1. Verify export-inputs generates BBox locator & ortho crop guides cleanly under non-ASCII Chinese folder path
+  const {exportInputsForProject} = await import('../scripts/node-graph-cli.mjs');
+  const exportDir = path.join(cnProjDir, 'work', 'graph_inputs');
+  const expSummary = await exportInputsForProject(mgemPath, exportDir);
+  assert.ok(Array.isArray(expSummary.splitGuides) && expSummary.splitGuides.length >= 1);
+  assert.ok(fsSync.existsSync(expSummary.splitGuides[0].sourceCropPath), 'source_crop PNG must exist');
+  assert.ok(fsSync.existsSync(expSummary.splitGuides[0].sourceLocatorPath), 'source_locator PNG must exist');
+  assert.ok(fsSync.existsSync(expSummary.splitGuides[0].guideCrops.top), 'guide_top_crop PNG must exist');
+
+  // 2. Run Master Goal Mode iterating part_design <-> scoring(split_audit):
+  //    Round 1: HALLUCINATED_BASE + bomOverGrouped caps score <= 69 even if score=92 -> Ground-Truth Guard MUST reject GOAL_COMPLETE!
+  //    Round 2: Clean fix without hallucinated base scores 91 -> Ground-Truth Guard accepts GOAL_COMPLETE!
+  const mockSrc = `
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import path from 'node:path';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const args = process.argv.slice(2);
+const logFile = process.env.MORPHOGEM_AGY_LOG || '';
+
+if (args.includes('--version')) { console.log('agy 2.6.0-mock'); process.exit(0); }
+if (args[0] === 'login' && args.includes('--status')) { console.log('Authenticated as mock@morphogem.local'); process.exit(0); }
+if (args[0] === 'models') { console.log('gemini-2.5-pro\\tGemini 2.5 Pro'); process.exit(0); }
+
+let rawIn = '';
+for await (const chunk of process.stdin) rawIn += chunk.toString('utf8');
+let promptText = rawIn;
+try {
+  const firstLine = rawIn.split(/\\r?\\n/).find(l => l.trim());
+  const parsed = JSON.parse(firstLine || '{}');
+  if (parsed?.message?.content) promptText = parsed.message.content;
+} catch {}
+
+const stateFile = logFile ? logFile + '.state.json' : '';
+let state = {seq: 0, masterCalls: 0, splitCalls: 0, auditCalls: 0};
+if (stateFile) { try { state = JSON.parse(fsSync.readFileSync(stateFile, 'utf8')); } catch {} }
+state.seq += 1;
+const hdr = promptText.split(/\\r?\\n/).find(l => l.trim().startsWith('#')) || '';
+const isMaster = hdr.includes('Master Studio AI Orchestrator') || hdr.includes('主控会话调度官');
+const role = isMaster ? 'master' : (hdr.includes('split_audit') ? 'split_audit' : 'split');
+if (isMaster) state.masterCalls += 1;
+else if (role === 'split_audit') state.auditCalls += 1;
+else state.splitCalls += 1;
+if (stateFile) fsSync.writeFileSync(stateFile, JSON.stringify(state), 'utf8');
+
+const pdId = process.env.MORPHOGEM_TEST_PD_ID;
+const mgemPath = process.env.MORPHOGEM_TEST_MGEM;
+const cliPath = ${JSON.stringify(CLI_PATH)};
+const dispatchCli = ${JSON.stringify(DISPATCH_CLI_PATH)};
+const convId = role + '-conv-' + state.seq;
+
+if (logFile) {
+  await fs.appendFile(logFile, JSON.stringify({
+    role,
+    auditCalls: state.auditCalls,
+    splitCalls: state.splitCalls,
+    hasBoardArg: role === 'split_audit' ? promptText.includes('_split_audit_board.png') : null,
+    hasGuardFeedback: isMaster && state.masterCalls > 1 ? promptText.includes('Split structural audit') || promptText.includes('HALLUCINATED_BASE') || promptText.includes('BOM_OVER_GROUPED') : null,
+  }) + '\\n', 'utf8');
+}
+process.stdout.write(JSON.stringify({event: 'init', conversation_id: convId}) + '\\n');
+
+if (isMaster) {
+  if (state.masterCalls >= 2) {
+    await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'split', '--targets', pdId, '--task', 'Remove invented plinth']);
+  }
+  await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'scoring', '--targets', pdId, '--task', 'Audit part split topology']);
+  const msg = 'Split round ' + state.masterCalls + '\\n' + ${JSON.stringify(GOAL_COMPLETE_MARKER)};
+  process.stdout.write(JSON.stringify({event: 'result', result: {conversation_id: convId, status: 'SUCCESS', response: msg, usage: {total_tokens: 90}}}) + '\\n');
+  process.exit(0);
+}
+
+if (role === 'split') {
+  const tmpPng = path.join(path.dirname(mgemPath), 'work', pdId + '_v2.png');
+  await fs.writeFile(tmpPng, ${JSON.stringify(png64B.toString('base64'))}, 'base64');
+  const regJson = path.join(path.dirname(mgemPath), 'work', 'reg_v2.json');
+  await fs.writeFile(regJson, JSON.stringify({input: mgemPath, nodes: [{nodeId: pdId, designImage: tmpPng, revisionLabel: 'v2'}]}));
+  await execFileAsync(process.execPath, [cliPath, 'register-designs', regJson, mgemPath]);
+  process.stdout.write(JSON.stringify({event: 'result', result: {conversation_id: convId, status: 'SUCCESS', response: 'Registered clean v2', usage: {total_tokens: 70}}}) + '\\n');
+  process.exit(0);
+}
+
+// split_audit worker writes structured audit JSON via CLI write-split-audit
+const auditDir = path.join(path.dirname(mgemPath), 'work', 'split_audit_' + pdId);
+const boardFile = path.join(auditDir, pdId + '_split_audit_board.png');
+const auditJsonFile = path.join(auditDir, 'audit_' + state.auditCalls + '.json');
+const isFail = state.auditCalls === 1;
+await fs.writeFile(auditJsonFile, JSON.stringify(isFail ? {
+  score: 92,
+  hasHallucinatedBase: true,
+  bomOverGrouped: true,
+  dimensionScores: {anti_hallucination: 50, topology_layout: 90, proportion_silhouette: 90, assembly_isolation: 70, style_albedo: 90},
+  auditSummary: 'Hallucinated shared slab detected',
+  defects: [{code: 'HALLUCINATED_BASE', severity: 0.9, cause: 'Shared slab connects separate roofs', fixAction: 'Drop slab'}],
+  repairActions: ['Drop invented base slab and split BOM if needed'],
+  recommendedFixPrompt: 'Keep true mount socket only',
+} : {
+  score: 91,
+  hasHallucinatedBase: false,
+  bomOverGrouped: false,
+  dimensionScores: {anti_hallucination: 94, topology_layout: 90, proportion_silhouette: 90, assembly_isolation: 92, style_albedo: 88},
+  auditSummary: 'Clean mountBase and exact silhouette',
+  defects: [],
+  repairActions: [],
+  recommendedFixPrompt: '',
+}));
+await execFileAsync(process.execPath, [cliPath, 'write-split-audit', mgemPath, pdId, auditJsonFile, '--board', boardFile, '--output', mgemPath]);
+process.stdout.write(JSON.stringify({event: 'result', result: {conversation_id: convId, status: 'SUCCESS', response: isFail ? 'FAIL <=69' : 'PASS >=85', usage: {total_tokens: 80}}}) + '\\n');
+`;
+  await fs.writeFile(mockAgyPath, mockSrc, 'utf8');
+
+  const prevEnv = {
+    MORPHOGEM_AGY_CLI: process.env.MORPHOGEM_AGY_CLI,
+    MORPHOGEM_AGY_LOG: process.env.MORPHOGEM_AGY_LOG,
+    MORPHOGEM_SETTINGS_FILE: process.env.MORPHOGEM_SETTINGS_FILE,
+    BLENDER: process.env.BLENDER,
+    MORPHOGEM_NO_BLENDER: process.env.MORPHOGEM_NO_BLENDER,
+    MORPHOGEM_TEST_PD_ID: process.env.MORPHOGEM_TEST_PD_ID,
+    MORPHOGEM_TEST_MGEM: process.env.MORPHOGEM_TEST_MGEM,
+  };
+  process.env.MORPHOGEM_AGY_CLI = mockAgyPath;
+  process.env.MORPHOGEM_AGY_LOG = logFile;
+  process.env.MORPHOGEM_SETTINGS_FILE = settingsFile;
+  process.env.BLENDER = '';
+  process.env.MORPHOGEM_NO_BLENDER = '1';
+  process.env.MORPHOGEM_TEST_PD_ID = pd0.id;
+  process.env.MORPHOGEM_TEST_MGEM = mgemPath;
+
+  const srv = await startMorphoGemServer({
+    port: 0,
+    host: '127.0.0.1',
+    sessionOptions: {directory: projectsDir, stateFile: sessionFile},
+  });
+  const baseHeaders = {host: new URL(srv.url).host};
+
+  try {
+    const openRes = await fetch(`${srv.url}/api/session/open-recent`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({path: mgemPath}),
+    });
+    assert.equal(openRes.status, 200);
+
+    const gRes = await fetch(`${srv.url}/api/agy/master/run`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        intentStage: 'split',
+        targetNodeIds: [pd0.id],
+        userMessage: 'Audit and fix part split structure until >= 85%',
+        locale: 'en',
+        goalMode: true,
+        maxGoalRounds: 4,
+        freshWorkers: true,
+      }),
+    });
+    const gJson = await gRes.json();
+    assert.equal(gRes.status, 200, `Split Goal run failed: ${JSON.stringify(gJson)}`);
+    assert.equal(gJson.goalStatus, 'completed');
+    assert.equal(gJson.goalRoundsRan, 2, 'Ground-Truth Guard must reject Round 1 hallucinated-base split and complete on Round 2');
+
+    const finalDisk = await unpackProject(await fs.readFile(mgemPath));
+    const finalPd = getNode(finalDisk.project.nodeGraph, pd0.id);
+    assert.equal(finalPd.data.splitAudit.passed, true);
+    assert.ok(finalPd.data.splitAudit.score >= 85);
+    assert.ok(finalPd.data.splitAuditHistory.length >= 2);
+    assert.ok(finalPd.data.splitAudit.boardImage?.path);
+
+    const logs = (await fs.readFile(logFile, 'utf8')).trim().split(/\r?\n/).map(l => JSON.parse(l));
+    const auditLogs = logs.filter(l => l.role === 'split_audit');
+    assert.equal(auditLogs.length, 2);
+    assert.ok(auditLogs.every(l => l.hasBoardArg === true), 'split_audit worker prompt must include generated board path');
+  } finally {
+    srv.server.closeAllConnections?.();
+    await new Promise(resolve => srv.server.close(() => resolve()));
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
+  }
+});
+
+function buildAsymLBracketViewPng(viewName, {misalignRight = false} = {}) {
+  const S = 64;
+  const rgba = new Uint8Array(S * S * 4);
+  const inVol = (x, y, z) => (
+    (x >= 10 && x <= 26 && y >= 10 && y <= 28 && z >= 8 && z <= 55) ||
+    (x >= 26 && x <= 52 && y >= 14 && y <= 46 && z >= 36 && z <= 55) ||
+    (x >= 38 && x <= 52 && y >= 36 && y <= 52 && z >= 20 && z <= 55)
+  );
+  for (let py = 0; py < S; py++) {
+    for (let px = 0; px < S; px++) {
+      let hit = false;
+      if (viewName === 'front') {
+        for (let y = 0; y < S && !hit; y++) if (inVol(px, y, py)) hit = true;
+      } else if (viewName === 'back') {
+        for (let y = 0; y < S && !hit; y++) if (inVol(S - 1 - px, y, py)) hit = true;
+      } else if (viewName === 'left') {
+        for (let x = 0; x < S && !hit; x++) if (inVol(x, px, py)) hit = true;
+      } else if (viewName === 'right') {
+        const ySample = misalignRight ? px : (S - 1 - px);
+        for (let x = 0; x < S && !hit; x++) if (inVol(x, ySample, py)) hit = true;
+      } else if (viewName === 'top') {
+        for (let z = 0; z < S && !hit; z++) if (inVol(px, S - 1 - py, z)) hit = true;
+      } else if (viewName === 'bottom') {
+        for (let z = 0; z < S && !hit; z++) if (inVol(px, py, z)) hit = true;
+      }
+      if (hit) {
+        const i = (py * S + px) * 4;
+        rgba[i] = 75; rgba[i + 1] = 135; rgba[i + 2] = 210; rgba[i + 3] = 255;
+      }
+    }
+  }
+  return encodeRgbaPng(S, S, rgba);
+}
+
+test('Views alignment audit end-to-end: Chinese path quant board, SIDE_MIRROR_NOT_FLIPPED hard cap, surgical repairViews & Goal Guard', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-views-audit-goal-'));
+  const projectsDir = path.join(tmp, 'projects');
+  const cnProjDir = path.join(projectsDir, '新炮台_多视测试01');
+  const settingsFile = path.join(tmp, 'settings.json');
+  const sessionFile = path.join(tmp, 'session.json');
+  const mockAgyPath = path.join(tmp, 'mock-agy.mjs');
+  const logFile = path.join(tmp, 'views-goal.jsonl');
+  await fs.mkdir(cnProjDir, {recursive: true});
+
+  const {proj, files, autoSplit, designs, views} = await setupSamplePipelineProject(tmp);
+  const g = ensureNodeGraph(proj);
+  const srcNode = g.nodes.find(n => n.type === 'source_image');
+  const bal = views.find(n => n.type === 'balance_views');
+  const pd0 = designs[0];
+  const pv0 = views.find(n => n.type === 'part_views' && incomingEdgesHasSource(g, n.id, pd0.id)) || views.find(n => n.type === 'part_views');
+
+  function incomingEdgesHasSource(graph, nodeId, srcId) {
+    return (graph.edges || []).some(e => e.toNode === nodeId && e.toPort === 'source' && e.fromNode === srcId);
+  }
+
+  const png64Src = buildSolidBoxPng(64, [40, 110, 210]);
+  srcNode.data.image = {...await registerGraphDocument(proj, files, 'turret.png', png64Src, 'src'), width: 64, height: 64, mime: 'image/png'};
+  bal.params.enableViewsAudit = false;
+  for (const vk of getViewKeysForNode(bal)) {
+    bal.data.views[vk] = {...await registerGraphDocument(proj, files, `bal_${vk}.png`, png64Src, `bal-${vk}`), width: 64, height: 64, mime: 'image/png'};
+  }
+  bal.data.completedStamp = nodeInputStamp(g, bal.id);
+  bal.data.confirmed = true;
+
+  autoSplit.data.completedStamp = nodeInputStamp(g, autoSplit.id);
+  for (const d of designs) {
+    d.params.enableSplitAudit = false;
+    d.data.image = {...await registerGraphDocument(proj, files, `${d.id}.png`, png64Src, d.id), width: 64, height: 64, mime: 'image/png'};
+    d.data.confirmed = true;
+    d.data.completedStamp = nodeInputStamp(g, d.id);
+  }
+
+  for (const vn of views) {
+    if (vn.id !== pv0.id) vn.params.enableViewsAudit = false;
+  }
+  pv0.params.enableViewsAudit = true;
+  pv0.params.viewsThreshold = 85;
+  for (const vk of getViewKeysForNode(pv0)) {
+    const rawBuf = buildAsymLBracketViewPng(vk, {misalignRight: vk === 'right'});
+    pv0.data.views[vk] = {
+      ...await registerGraphDocument(proj, files, `${pv0.id}_${vk}.png`, new Uint8Array(rawBuf), `${pv0.id}-${vk}`),
+      width: 64,
+      height: 64,
+      mime: 'image/png',
+    };
+  }
+  pv0.data.completedStamp = nodeInputStamp(g, pv0.id);
+  pv0.data.confirmed = false;
+
+  const fixedRightPath = path.join(tmp, 'fixed_right.png');
+  await fs.writeFile(fixedRightPath, buildAsymLBracketViewPng('right', {misalignRight: false}));
+
+  const mgemPath = path.join(cnProjDir, 'project.mgem');
+  await fs.writeFile(mgemPath, (await packProject(proj, files)).bytes);
+
+  const mockSrc = `
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import path from 'node:path';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const args = process.argv.slice(2);
+const logFile = process.env.MORPHOGEM_AGY_LOG || '';
+
+if (args.includes('--version')) { console.log('agy 2.6.0-mock'); process.exit(0); }
+if (args[0] === 'login' && args.includes('--status')) { console.log('Authenticated as mock@morphogem.local'); process.exit(0); }
+
+let rawIn = '';
+for await (const chunk of process.stdin) rawIn += chunk.toString('utf8');
+let promptText = rawIn;
+try {
+  const firstLine = rawIn.split(/\\r?\\n/).find(l => l.trim());
+  const parsed = JSON.parse(firstLine || '{}');
+  if (parsed?.message?.content) promptText = parsed.message.content;
+} catch {}
+
+const hdr = promptText.split(/\\r?\\n/).find(l => l.trim().startsWith('#')) || '';
+const role = (hdr.includes('Master Studio') || hdr.includes('主控会话调度官'))
+  ? 'master'
+  : hdr.includes('views_audit')
+    ? 'views_audit'
+    : 'views';
+
+const statePath = logFile + '.state.json';
+let state = {round: 0, auditCount: 0, viewsFixCount: 0};
+try { state = JSON.parse(fsSync.readFileSync(statePath, 'utf8')); } catch {}
+if (role === 'master') state.round += 1;
+if (role === 'views_audit') state.auditCount += 1;
+if (role === 'views') state.viewsFixCount += 1;
+fsSync.writeFileSync(statePath, JSON.stringify(state), 'utf8');
+
+const convId = role + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+const pvId = process.env.MORPHOGEM_TEST_PV_ID;
+const mgemPath = process.env.MORPHOGEM_TEST_MGEM;
+const fixedRight = process.env.MORPHOGEM_TEST_FIXED_RIGHT;
+const cliPath = ${JSON.stringify(CLI_PATH)};
+const dispatchCli = ${JSON.stringify(DISPATCH_CLI_PATH)};
+
+await fs.appendFile(logFile, JSON.stringify({
+  role,
+  round: state.round,
+  hasBoardPath: promptText.includes('_views_audit_board.png'),
+  hasMirrorDefectHint: promptText.includes('SIDE_MIRROR_NOT_FLIPPED'),
+  hasRepairRightHint: promptText.includes('right'),
+  hasQuantWarnInMaster: promptText.includes('Multi-view alignment audit threshold'),
+}) + '\\n', 'utf8');
+
+process.stdout.write(JSON.stringify({event: 'init', conversation_id: convId}) + '\\n');
+
+if (role === 'master') {
+  if (state.round >= 2) {
+    await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'views', '--targets', pvId, '--task', 'Fix right view orientation']);
+  }
+  await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'scoring', '--targets', pvId, '--task', 'Audit views alignment']);
+  process.stdout.write(JSON.stringify({event: 'result', result: {conversation_id: convId, status: 'SUCCESS', response: 'Done\\n' + ${JSON.stringify(GOAL_COMPLETE_MARKER)}, usage: {total_tokens: 100}}}) + '\\n');
+  process.exit(0);
+}
+
+if (role === 'views') {
+  const regCfg = path.join(path.dirname(mgemPath), 'work', 'fix_right.json');
+  await fs.mkdir(path.dirname(regCfg), {recursive: true});
+  await fs.writeFile(regCfg, JSON.stringify({input: mgemPath, nodes: [{nodeId: pvId, views: {right: fixedRight}}]}));
+  await execFileAsync(process.execPath, [cliPath, 'register-views', regCfg, mgemPath]);
+  process.stdout.write(JSON.stringify({event: 'result', result: {conversation_id: convId, status: 'SUCCESS', response: 'Fixed right view facing -->', usage: {total_tokens: 80}}}) + '\\n');
+  process.exit(0);
+}
+
+const workDir = path.join(path.dirname(mgemPath), 'work', 'views_audit_' + pvId);
+const boardFile = path.join(workDir, pvId + '_views_audit_board.png');
+const metricsFile = path.join(workDir, pvId + '_views_audit_metrics.json');
+const auditJsonFile = path.join(workDir, 'vlm_audit_r' + state.auditCount + '.json');
+const isFail = state.auditCount === 1;
+await fs.writeFile(auditJsonFile, JSON.stringify(isFail ? {
+  score: 90,
+  hasFatalMisalignment: false,
+  dimensionScores: {cross_view_alignment: 90, mirror_orientation: 90, ortho_purity: 90, design_fidelity: 90, detail_albedo_consistency: 90},
+  auditSummary: 'Right view is unflipped duplicate of left (SIDE_MIRROR_NOT_FLIPPED)',
+  defects: [{code: 'SIDE_MIRROR_NOT_FLIPPED', severity: 0.95, view: 'right', cause: 'Front faces left on right view', fixAction: 'Mirror horizontally so front faces -->'}],
+  repairViews: ['right'],
+  repairActions: ['Keep front anchored; regenerate right horizontally mirrored vs left'],
+  recommendedFixPrompt: 'Fix right view only',
+} : {
+  score: 94,
+  hasFatalMisalignment: false,
+  dimensionScores: {cross_view_alignment: 95, mirror_orientation: 95, ortho_purity: 94, design_fidelity: 93, detail_albedo_consistency: 92},
+  auditSummary: 'All 6 orthographic views match 3D visual hull cleanly',
+  defects: [],
+  repairViews: [],
+  repairActions: [],
+  recommendedFixPrompt: '',
+}));
+await execFileAsync(process.execPath, [cliPath, 'write-views-audit', mgemPath, pvId, auditJsonFile, '--metrics', metricsFile, '--board', boardFile, '--output', mgemPath]);
+process.stdout.write(JSON.stringify({event: 'result', result: {conversation_id: convId, status: 'SUCCESS', response: isFail ? 'FAIL <=69' : 'PASS >=85', usage: {total_tokens: 80}}}) + '\\n');
+`;
+  await fs.writeFile(mockAgyPath, mockSrc, 'utf8');
+
+  const prevEnv = {
+    MORPHOGEM_AGY_CLI: process.env.MORPHOGEM_AGY_CLI,
+    MORPHOGEM_AGY_LOG: process.env.MORPHOGEM_AGY_LOG,
+    MORPHOGEM_SETTINGS_FILE: process.env.MORPHOGEM_SETTINGS_FILE,
+    BLENDER: process.env.BLENDER,
+    MORPHOGEM_NO_BLENDER: process.env.MORPHOGEM_NO_BLENDER,
+    MORPHOGEM_TEST_PV_ID: process.env.MORPHOGEM_TEST_PV_ID,
+    MORPHOGEM_TEST_MGEM: process.env.MORPHOGEM_TEST_MGEM,
+    MORPHOGEM_TEST_FIXED_RIGHT: process.env.MORPHOGEM_TEST_FIXED_RIGHT,
+  };
+  process.env.MORPHOGEM_AGY_CLI = mockAgyPath;
+  process.env.MORPHOGEM_AGY_LOG = logFile;
+  process.env.MORPHOGEM_SETTINGS_FILE = settingsFile;
+  process.env.BLENDER = '';
+  process.env.MORPHOGEM_NO_BLENDER = '1';
+  process.env.MORPHOGEM_TEST_PV_ID = pv0.id;
+  process.env.MORPHOGEM_TEST_MGEM = mgemPath;
+  process.env.MORPHOGEM_TEST_FIXED_RIGHT = fixedRightPath;
+
+  const srv = await startMorphoGemServer({
+    port: 0,
+    host: '127.0.0.1',
+    sessionOptions: {directory: projectsDir, stateFile: sessionFile},
+  });
+  const baseHeaders = {host: new URL(srv.url).host};
+
+  try {
+    const openRes = await fetch(`${srv.url}/api/session/open-recent`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({path: mgemPath}),
+    });
+    assert.equal(openRes.status, 200);
+
+    const gRes = await fetch(`${srv.url}/api/agy/master/run`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        intentStage: 'views',
+        targetNodeIds: [pv0.id],
+        userMessage: 'Audit and align multi-views until >= 85%',
+        locale: 'en',
+        goalMode: true,
+        maxGoalRounds: 4,
+        freshWorkers: true,
+      }),
+    });
+    const gJson = await gRes.json();
+    assert.equal(gRes.status, 200, `Views Goal run failed: ${JSON.stringify(gJson)}`);
+    assert.equal(gJson.goalStatus, 'completed');
+    assert.equal(gJson.goalRoundsRan, 2, 'Ground-Truth Guard must reject Round 1 misaligned views and complete on Round 2');
+
+    const finalDisk = await unpackProject(await fs.readFile(mgemPath));
+    const finalPv = getNode(finalDisk.project.nodeGraph, pv0.id);
+    assert.equal(finalPv.data.viewsAudit.passed, true);
+    assert.ok(finalPv.data.viewsAudit.score >= 85);
+    assert.ok(finalPv.data.viewsAuditHistory.length >= 2);
+    assert.ok(finalPv.data.viewsAudit.boardImage?.path);
+
+    const logs = (await fs.readFile(logFile, 'utf8')).trim().split(/\r?\n/).map(l => JSON.parse(l));
+    const auditLogs = logs.filter(l => l.role === 'views_audit');
+    const viewsFixLogs = logs.filter(l => l.role === 'views');
+    const masterLogs = logs.filter(l => l.role === 'master');
+    assert.equal(auditLogs.length, 2);
+    assert.equal(viewsFixLogs.length, 1);
+    assert.ok(auditLogs.every(l => l.hasBoardPath === true), 'views_audit worker prompt must include diagnostic board path');
+    assert.ok(viewsFixLogs[0].hasBoardPath && viewsFixLogs[0].hasMirrorDefectHint && viewsFixLogs[0].hasRepairRightHint, 'Round 2 views rework prompt must pass board path, SIDE_MIRROR_NOT_FLIPPED, and repairViews=[right]');
+    assert.ok(masterLogs[1]?.hasQuantWarnInMaster, 'Round 2 Master prompt must include Ground-Truth Guard multi-view feedback');
+  } finally {
+    srv.server.closeAllConnections?.();
+    await new Promise(resolve => srv.server.close(() => resolve()));
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
   }
 });

@@ -26,6 +26,7 @@ import {
   getViewKeysForNode,
   incomingEdges,
   isMeshNodeType,
+  isUpstreamWholeViewsNode,
   nodeInputStamp,
   nodeStatus,
   pruneUnusedGraphDocuments,
@@ -41,6 +42,7 @@ import {
   buildNodeGraphViewsPrompt,
   computeLockedNodesForViews,
 } from '../public/node-graph-prompts.mjs';
+import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -70,6 +72,41 @@ function buildDummyFbxBytes(tag = 'clay') {
   return buf;
 }
 
+function buildAsymLBracketOrthoPng(viewName, {misalignRight = false} = {}) {
+  const S = 64;
+  const rgba = new Uint8Array(S * S * 4);
+  const inVol = (x, y, z) => (
+    (x >= 10 && x <= 26 && y >= 10 && y <= 28 && z >= 8 && z <= 55) ||
+    (x >= 26 && x <= 52 && y >= 14 && y <= 46 && z >= 36 && z <= 55) ||
+    (x >= 38 && x <= 52 && y >= 36 && y <= 52 && z >= 20 && z <= 55)
+  );
+  const setPx = (px, py, r, g, b) => {
+    const i = (py * S + px) * 4;
+    rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
+  };
+  for (let py = 0; py < S; py++) {
+    for (let px = 0; px < S; px++) {
+      let hit = false;
+      if (viewName === 'front') {
+        for (let y = 0; y < S && !hit; y++) if (inVol(px, y, py)) hit = true;
+      } else if (viewName === 'back') {
+        for (let y = 0; y < S && !hit; y++) if (inVol(S - 1 - px, y, py)) hit = true;
+      } else if (viewName === 'left') {
+        for (let x = 0; x < S && !hit; x++) if (inVol(x, px, py)) hit = true;
+      } else if (viewName === 'right') {
+        const ySample = misalignRight ? px : (S - 1 - px);
+        for (let x = 0; x < S && !hit; x++) if (inVol(x, ySample, py)) hit = true;
+      } else if (viewName === 'top') {
+        for (let z = 0; z < S && !hit; z++) if (inVol(px, S - 1 - py, z)) hit = true;
+      } else if (viewName === 'bottom') {
+        for (let z = 0; z < S && !hit; z++) if (inVol(px, py, z)) hit = true;
+      }
+      if (hit) setPx(px, py, 75, 135, 210);
+    }
+  }
+  return encodeRgbaPng(S, S, rgba);
+}
+
 const JP_KR_REGEX = /[\u3040-\u30ff\uac00-\ud7af]/;
 
 test('blender_mcp_auto_pipeline topology & backward compatibility invariants', () => {
@@ -83,20 +120,33 @@ test('blender_mcp_auto_pipeline topology & backward compatibility invariants', (
   const models = g.nodes.filter(n => n.type === 'blender_model');
   const scorers = g.nodes.filter(n => n.type === 'model_scorer');
   const clayAssemblies = g.nodes.filter(n => n.type === 'clay_assembly');
+  const wholeBal = g.nodes.find(n => n.type === 'balance_views');
 
   assert.equal(autoSplits.length, 1);
+  assert.ok(wholeBal, 'blender_mcp_auto_pipeline must include upstream balance_views');
+  assert.equal(isUpstreamWholeViewsNode(g, wholeBal.id), true);
+  assert.equal(wholeBal.params.viewCount, 6);
+  assert.equal(wholeBal.params.requireConfirm, true);
+  assert.equal(wholeBal.params.enableViewsAudit, true);
+  assert.equal(wholeBal.params.viewsThreshold, 85);
+  assert.equal(getViewKeysForNode(wholeBal).length, 6);
+  assert.equal(autoSplits[0].params.maxParts, 8);
+  assert.equal(autoSplits[0].params.enableSplitAudit, true);
+  assert.equal(autoSplits[0].params.splitAuditThreshold, 85);
+  assert.equal(autoSplits[0].params.enableViewsAudit, true);
+  assert.equal(autoSplits[0].params.viewsAuditThreshold, 85);
   assert.equal(designs.length, 2);
   assert.equal(views.length, 2);
   assert.equal(models.length, 2);
   assert.equal(scorers.length, 2);
   assert.equal(clayAssemblies.length, 1, 'blender_mcp_auto_pipeline must include the pre-coloring clay_assembly checkpoint node');
-  assert.ok(designs.every(d => d.params.requireConfirm === true));
-  assert.ok(views.every(v => getViewKeysForNode(v).length === 6));
+  assert.ok(designs.every(d => d.params.requireConfirm === true && d.params.enableSplitAudit === true));
+  assert.ok(views.every(v => getViewKeysForNode(v).length === 6 && v.params.enableViewsAudit === true && v.params.viewsThreshold === 85));
   assert.ok(models.every(m => m.params.stage === 'clay' && m.params.enableClayAssembly === true));
   assert.ok(scorers.every(s => s.params.targetScore === 88));
 });
 
-test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -> clay/coloring/material threshold loop', async t => {
+test('End-to-end Auto_AI_Model pipeline: whole_views -> confirm -> auto_split -> split_audit -> confirm -> 6-views -> clay/coloring/material loop', async t => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-bmcp-test-'));
   t.after(async () => {
     await fs.rm(tmp, {recursive: true, force: true});
@@ -107,26 +157,47 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
   const g = ensureNodeGraph(proj);
 
   const src = g.nodes.find(n => n.type === 'source_image');
+  const bal0 = g.nodes.find(n => n.type === 'balance_views');
   const autoSplit = g.nodes.find(n => n.type === 'auto_split');
 
-  // Upload concept art -> Stage 0 prioritizes `auto_split`
+  // Upload concept art -> Stage 0 prioritizes upstream Whole-Model 6-Views (`balance_views`) while `auto_split` waits!
   const srcDoc = await registerGraphDocument(proj, files, 'cannon.png', new Uint8Array(PNG_RED_1X1), 'source_image');
   src.data.image = {...srcDoc, mime: 'image/png', width: 1, height: 1};
 
+  assert.equal(nodeStatus(g, bal0.id).state, 'dirty');
+  assert.equal(nodeStatus(g, autoSplit.id).state, 'waiting');
   const sel0 = selectAiPipelineTargets(g, null);
-  assert.equal(sel0.stage, 'auto_split');
-  assert.deepEqual(sel0.targets.map(n => n.id), [autoSplit.id]);
+  assert.equal(sel0.stage, 'views');
+  assert.deepEqual(sel0.targets.map(n => n.id), [bal0.id]);
+
+  // Complete all 6 whole-model views -> hits `await_confirm` gate BEFORE auto_split!
+  for (const vk of getViewKeysForNode(bal0)) {
+    bal0.data.views[vk] = {...srcDoc};
+  }
+  bal0.data.completedStamp = nodeInputStamp(g, bal0.id);
+  const selBalGate = selectAiPipelineTargets(g, null);
+  assert.equal(selBalGate.stage, 'await_confirm');
+  assert.deepEqual(selBalGate.pendingConfirmNodes.map(n => n.id), [bal0.id]);
+
+  // Confirm whole-model views -> now `auto_split` unlocks!
+  bal0.data.confirmed = true;
+  assert.equal(nodeStatus(g, autoSplit.id).state, 'dirty');
+  const selSplit = selectAiPipelineTargets(g, null);
+  assert.equal(selSplit.stage, 'auto_split');
+  assert.deepEqual(selSplit.targets.map(n => n.id), [autoSplit.id]);
 
   const reqStub = {id: 'req-bmcp-1'};
   const zhSplitPrompt = buildNodeGraphViewsPrompt(reqStub, REPO_ROOT, 'http://127.0.0.1:8766', proj, null, 'zh-CN');
   const enSplitPrompt = buildNodeGraphViewsPrompt(reqStub, REPO_ROOT, 'http://127.0.0.1:8766', proj, null, 'en');
   assert.ok(zhSplitPrompt.includes('register-auto-split'));
   assert.ok(zhSplitPrompt.includes('morphogem-auto-split-bom/SKILL.md'));
+  assert.ok(zhSplitPrompt.includes(bal0.id), 'auto_split prompt must list upstream whole-model ortho view paths');
   assert.ok(enSplitPrompt.includes('Stage 0: AI Auto Part-Split BOM Planning'));
+  assert.ok(enSplitPrompt.includes('No Cross-Base Grouping'));
   assert.ok(!JP_KR_REGEX.test(zhSplitPrompt));
   assert.ok(!JP_KR_REGEX.test(enSplitPrompt));
 
-  // Save .mgem and run CLI `register-auto-split` to spawn a 3rd BOM part branch!
+  // Save .mgem and run CLI `register-auto-split` with mountBase + sourceBbox + guideBboxes to spawn a 3rd BOM branch!
   const mgemPath = path.join(tmp, 'project.mgem');
   await fs.writeFile(mgemPath, (await packProject(proj, files)).bytes);
 
@@ -135,12 +206,21 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
     input: mgemPath,
     nodes: [{
       nodeId: autoSplit.id,
-      summaryNote: 'Decomposed into 3 mechanical parts',
+      summaryNote: 'Decomposed into 3 mechanical parts with explicit bases',
       autoSpawn: true,
       bomParts: [
-        {partId: 'part_hard_surface_a', partName: '主炮管组件', surfaceType: 'hard_surface', symmetryX: true, viewCount: 6},
-        {partId: 'part_module_b', partName: '侧翼护盾', surfaceType: 'hard_surface', symmetryX: true, viewCount: 6},
-        {partId: 'part_reactor_c', partName: '能源核心舱', surfaceType: 'hard_surface', symmetryX: false, viewCount: 6},
+        {
+          partId: 'part_hard_surface_a',
+          partName: '主炮管组件',
+          surfaceType: 'hard_surface',
+          symmetryX: true,
+          viewCount: 6,
+          mountBase: 'Upper turret trunnion socket',
+          sourceBbox: [0.2, 0.2, 0.7, 0.7],
+          guideBboxes: {front: [0.3, 0.2, 0.7, 0.6], top: [0.3, 0.3, 0.7, 0.7]},
+        },
+        {partId: 'part_module_b', partName: '侧翼护盾', surfaceType: 'hard_surface', symmetryX: true, viewCount: 6, mountBase: 'Side pylon hardpoint'},
+        {partId: 'part_reactor_c', partName: '能源核心舱', surfaceType: 'hard_surface', symmetryX: false, viewCount: 6, mountBase: 'Rear deck bay'},
       ],
     }],
   }));
@@ -151,6 +231,9 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
   const designs = g1.nodes.filter(n => n.type === 'part_design');
   assert.equal(designs.length, 3, 'register-auto-split must spawn the 3rd BOM branch cleanly');
   assert.equal(nodeStatus(g1, autoSplit.id).state, 'ready');
+  assert.equal(designs[0].params.mountBase, 'Upper turret trunnion socket');
+  assert.deepEqual(designs[0].params.sourceBbox, [0.2, 0.2, 0.7, 0.7]);
+  assert.deepEqual(designs[0].params.guideBboxes?.top, [0.3, 0.3, 0.7, 0.7]);
 
   // Stage 1: register v1 design on all 3 part_design nodes via CLI `register-designs`
   const v1Png = path.join(tmp, 'design_v1.png');
@@ -169,48 +252,174 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
   const bm0 = g2.nodes.find(n => n.type === 'blender_model' && incomingEdges(g2, n.id, 'views')[0]?.fromNode === pv0.id);
   const sc0 = resolveDownstreamScorerNode(g2, bm0.id);
 
-  // CONFIRMATION GATE CHECK: unconfirmed part_design MUST hold downstream part_views in waiting!
+  // AUDIT & CONFIRMATION GATE CHECK: unconfirmed & unaudited part_design MUST hold downstream part_views in waiting!
   assert.equal(pd0.data.confirmed, false, 'newly registered part_design must start unconfirmed');
+  assert.equal(nodeStatus(g2, pd0.id).needsSplitAudit, true);
   assert.equal(nodeStatus(g2, pd0.id).needsConfirm, true);
   assert.equal(nodeStatus(g2, pv0.id).state, 'waiting');
   assert.match(nodeStatus(g2, pv0.id).label, /确认定稿/);
 
-  // Complete balance_views so global selector hits `await_confirm` cleanly
-  const bal = g2.nodes.find(n => n.type === 'balance_views');
-  for (const k of ['front', 'side', 'back']) {
-    bal.data.views[k] = {...pd0.data.image};
-  }
-  bal.data.completedStamp = nodeInputStamp(g2, bal.id);
-  const selGate = selectAiPipelineTargets(g2, null);
+  // Test `prepare-split-audit` + `write-split-audit` hard-cap on HALLUCINATED_BASE, then passing score
+  const prepWork = path.join(tmp, 'prep_audit');
+  const {stdout: prepOut} = await execFileAsync(process.execPath, [CLI_PATH, 'prepare-split-audit', mgemPath, pd0.id, prepWork]);
+  const prepJson = JSON.parse(prepOut);
+  assert.equal(prepJson.ok, true);
+  assert.ok(prepJson.board_path && prepJson.board_path.endsWith('.png'));
+
+  const failAuditJson = path.join(tmp, 'split_fail.json');
+  await fs.writeFile(failAuditJson, JSON.stringify({
+    score: 88,
+    hasHallucinatedBase: true,
+    dimensionScores: {anti_hallucination: 55, topology_layout: 90, proportion_silhouette: 92, assembly_isolation: 75, style_albedo: 90},
+    auditSummary: 'Invented flat slab joining antennas',
+    defects: [{code: 'HALLUCINATED_BASE', severity: 0.9, cause: 'Joined separate roof antennas', fixAction: 'Keep true socket only'}],
+    repairActions: ['Remove flat slab base'],
+    recommendedFixPrompt: 'Remove invented plinth',
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'write-split-audit', mgemPath, pd0.id, failAuditJson, '--board', prepJson.board_path, '--output', mgemPath]);
+
+  const afterFailAudit = await unpackProject(await fs.readFile(mgemPath));
+  const pdFail = getNode(afterFailAudit.project.nodeGraph, pd0.id);
+  assert.ok(pdFail.data.splitAudit.score <= 69, `HALLUCINATED_BASE must cap split score <= 69 (got ${pdFail.data.splitAudit.score})`);
+  assert.equal(pdFail.data.splitAudit.passed, false);
+  assert.equal(nodeStatus(afterFailAudit.project.nodeGraph, pd0.id).state, 'dirty');
+
+  const passAuditJson = path.join(tmp, 'split_pass.json');
+  await fs.writeFile(passAuditJson, JSON.stringify({
+    score: 91,
+    hasHallucinatedBase: false,
+    bomOverGrouped: false,
+    dimensionScores: {anti_hallucination: 94, topology_layout: 90, proportion_silhouette: 90, assembly_isolation: 92, style_albedo: 88},
+    auditSummary: 'Accurate mountBase and clean silhouette',
+    defects: [],
+    repairActions: [],
+    recommendedFixPrompt: '',
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'write-split-audit', mgemPath, pd0.id, passAuditJson, '--board', prepJson.board_path, '--output', mgemPath]);
+
+  const afterPassAudit = await unpackProject(await fs.readFile(mgemPath));
+  const g2p = afterPassAudit.project.nodeGraph;
+  const pdPass = getNode(g2p, pd0.id);
+  assert.equal(pdPass.data.splitAudit.passed, true);
+  assert.ok(pdPass.data.splitAudit.score >= 85);
+  assert.ok(pdPass.data.splitAudit.boardImage?.path, 'splitAudit.boardImage must be embedded inside .mgem');
+  assert.equal(nodeStatus(g2p, pd0.id).splitAuditPassed, true);
+  assert.equal(nodeStatus(g2p, pd0.id).needsConfirm, true);
+
+  // Clear needsConfirm only via user confirmation -> downstream 6-view part_views unlock immediately!
+  const selGate = selectAiPipelineTargets(g2p, null);
   assert.equal(selGate.stage, 'await_confirm', 'pipeline must pause for explicit user confirmation before multi-views');
   assert.equal(selGate.pendingConfirmNodes.length, 3);
 
-  // Confirm all 3 designs -> downstream 6-view part_views unlock immediately!
-  for (const d of g2.nodes.filter(n => n.type === 'part_design')) {
+  for (const d of g2p.nodes.filter(n => n.type === 'part_design')) {
     d.data.confirmed = true;
   }
-  assert.equal(nodeStatus(g2, pv0.id).state, 'dirty');
-  assert.equal(selectAiPipelineTargets(g2, null).stage, 'views');
+  assert.equal(nodeStatus(g2p, pv0.id).state, 'dirty');
+  assert.equal(selectAiPipelineTargets(g2p, null).stage, 'views');
 
-  // Populate 6 views on all part_views nodes -> pipeline automatically advances to `blender_mcp`!
-  for (const pv of g2.nodes.filter(n => n.type === 'part_views')) {
+  // Populate 6 views on all part_views nodes:
+  // First give pv0 a misaligned `right` view (unflipped duplicate of `left`) -> `bm0` MUST stay waiting & views_audit must cap <= 69!
+  const allPv = g2p.nodes.filter(n => n.type === 'part_views');
+  for (const pv of allPv) {
     for (const vk of getViewKeysForNode(pv)) {
-      pv.data.views[vk] = {...pd0.data.image};
+      const pngBytes = pv.id === pv0.id
+        ? buildAsymLBracketOrthoPng(vk, {misalignRight: vk === 'right'})
+        : new Uint8Array(PNG_BLUE_1X1);
+      pv.data.views[vk] = {
+        ...await registerGraphDocument(afterPassAudit.project, afterPassAudit.files, `${pv.id}_${vk}.png`, new Uint8Array(pngBytes), `${pv.id}-${vk}`),
+        mime: 'image/png',
+        width: pv.id === pv0.id ? 64 : 1,
+        height: pv.id === pv0.id ? 64 : 1,
+      };
     }
-    pv.data.completedStamp = nodeInputStamp(g2, pv.id);
+    pv.data.completedStamp = nodeInputStamp(g2p, pv.id);
+    if (pv.id !== pv0.id) {
+      pv.params.enableViewsAudit = false;
+    }
   }
-  const selBmcp = selectAiPipelineTargets(g2, null);
+  assert.equal(nodeStatus(g2p, pv0.id).needsViewsAudit, true);
+  assert.equal(nodeStatus(g2p, bm0.id).state, 'waiting', 'blender_model must wait until part_views passes views_audit');
+
+  await fs.writeFile(mgemPath, (await packProject(afterPassAudit.project, afterPassAudit.files)).bytes);
+
+  const viewsWorkFail = path.join(tmp, 'views_audit_fail');
+  const {stdout: prepVOut1} = await execFileAsync(process.execPath, [CLI_PATH, 'prepare-views-audit', mgemPath, pv0.id, viewsWorkFail]);
+  const prepV1 = JSON.parse(prepVOut1);
+  assert.equal(prepV1.ok, true);
+  assert.ok(prepV1.board_path && prepV1.board_path.endsWith('.png'));
+  assert.ok(prepV1.autoDefects.some(d => d.code === 'SIDE_MIRROR_NOT_FLIPPED'), 'Must auto-detect SIDE_MIRROR_NOT_FLIPPED on unflipped right view');
+
+  const viewsFailJson = path.join(tmp, 'views_fail.json');
+  await fs.writeFile(viewsFailJson, JSON.stringify({
+    score: 92,
+    hasFatalMisalignment: false,
+    dimensionScores: {cross_view_alignment: 92, mirror_orientation: 92, ortho_purity: 92, design_fidelity: 92, detail_albedo_consistency: 92},
+    auditSummary: 'Optimistic VLM must still be capped <= 69 by deterministic SIDE_MIRROR_NOT_FLIPPED check',
+    defects: [],
+    repairViews: ['right'],
+    repairActions: ['Flip right horizontally so front faces -->'],
+    recommendedFixPrompt: 'Fix right view facing -->',
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'write-views-audit', mgemPath, pv0.id, viewsFailJson, '--metrics', prepV1.metrics_path, '--board', prepV1.board_path, '--output', mgemPath]);
+
+  const afterVFail = await unpackProject(await fs.readFile(mgemPath));
+  const pvVFail = getNode(afterVFail.project.nodeGraph, pv0.id);
+  assert.ok(pvVFail.data.viewsAudit.score <= 69, `Misaligned views must be capped <= 69 (got ${pvVFail.data.viewsAudit.score})`);
+  assert.equal(pvVFail.data.viewsAudit.passed, false);
+  assert.equal(pvVFail.data.viewsAudit.hasFatalMisalignment, true);
+  assert.ok(pvVFail.data.viewsAudit.repairViews.includes('right'));
+  assert.equal(nodeStatus(afterVFail.project.nodeGraph, pv0.id).state, 'dirty');
+  assert.equal(nodeStatus(afterVFail.project.nodeGraph, bm0.id).state, 'waiting');
+
+  // Fix `right` view cleanly via `register-views`, re-audit -> quant >= 92% & write-views-audit passes -> unlocks `blender_mcp`!
+  const fixedRightPng = path.join(tmp, 'fixed_right.png');
+  await fs.writeFile(fixedRightPng, buildAsymLBracketOrthoPng('right', {misalignRight: false}));
+  const regFixedCfg = path.join(tmp, 'reg_fixed_views.json');
+  await fs.writeFile(regFixedCfg, JSON.stringify({input: mgemPath, nodes: [{nodeId: pv0.id, views: {right: fixedRightPng}}]}));
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-views', regFixedCfg, mgemPath]);
+
+  const viewsWorkPass = path.join(tmp, 'views_audit_pass');
+  const {stdout: prepVOut2} = await execFileAsync(process.execPath, [CLI_PATH, 'prepare-views-audit', mgemPath, pv0.id, viewsWorkPass]);
+  const prepV2 = JSON.parse(prepVOut2);
+  assert.equal(prepV2.ok, true);
+  assert.ok(prepV2.quantScore >= 92, `Aligned L-bracket 6 views must score >= 92% quant (got ${prepV2.quantScore}%)`);
+  assert.ok(prepV2.quantMetrics.mirror_pair_score_pct >= 92);
+  assert.ok(prepV2.quantMetrics.visual_hull_consistency_pct >= 92);
+  assert.ok(prepV2.quantMetrics.xyz_box_closure_pct >= 92);
+  assert.equal(prepV2.autoDefects.length, 0);
+
+  const viewsPassJson = path.join(tmp, 'views_pass.json');
+  await fs.writeFile(viewsPassJson, JSON.stringify({
+    score: 94,
+    hasFatalMisalignment: false,
+    dimensionScores: {cross_view_alignment: 95, mirror_orientation: 96, ortho_purity: 94, design_fidelity: 92, detail_albedo_consistency: 91},
+    auditSummary: 'All 6 views close 3D visual hull cleanly',
+    defects: [],
+    repairViews: [],
+    repairActions: [],
+    recommendedFixPrompt: '',
+  }));
+  await execFileAsync(process.execPath, [CLI_PATH, 'write-views-audit', mgemPath, pv0.id, viewsPassJson, '--metrics', prepV2.metrics_path, '--board', prepV2.board_path, '--output', mgemPath]);
+
+  const afterVPass = await unpackProject(await fs.readFile(mgemPath));
+  const g3 = afterVPass.project.nodeGraph;
+  const pvVPass = getNode(g3, pv0.id);
+  assert.equal(pvVPass.data.viewsAudit.passed, true);
+  assert.ok(pvVPass.data.viewsAudit.score >= 90);
+  assert.ok(pvVPass.data.viewsAudit.boardImage?.path, 'viewsAudit.boardImage must be embedded inside .mgem');
+  assert.equal(nodeStatus(g3, bm0.id).state, 'dirty', 'blender_model must unlock immediately once part_views passes views_audit');
+
+  const selBmcp = selectAiPipelineTargets(g3, null);
   assert.equal(selBmcp.stage, 'blender_mcp');
   assert.ok(selBmcp.targets.some(n => n.id === bm0.id));
 
-  const lockInfo = computeLockedNodesForViews(g2, [bm0.id]);
+  const lockInfo = computeLockedNodesForViews(g3, [bm0.id]);
   assert.ok(lockInfo.lockedNodeIds.includes(bm0.id));
   assert.ok(lockInfo.lockedNodeIds.includes(sc0.id), 'paired model_scorer must lock alongside blender_model');
   assert.ok(lockInfo.lockedNodeIds.includes(pv0.id), 'upstream part_views must lock alongside blender_model');
 
   // Save updated .mgem and test 3-stage closed-loop scoring progression:
   // Round 1: Clay fails (76.5% < 88%) -> stays in `clay`, prompt injects RED/ORANGE defect boxes!
-  await fs.writeFile(mgemPath, (await packProject(afterDesign.project, afterDesign.files)).bytes);
   const fbxClay1 = path.join(tmp, 'blade_clay_r1.fbx');
   const boardPng = path.join(tmp, 'clay_board.png');
   await fs.writeFile(fbxClay1, buildDummyFbxBytes('clay_r1'));
@@ -368,7 +577,11 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
 test('Zero JP/KR characters & zero hardcoded D:\\ paths across new Skills and atomic_blender_mcp', async () => {
   const filesToAudit = [
     path.join(REPO_ROOT, 'skills', 'morphogem-auto-split-bom', 'SKILL.md'),
+    path.join(REPO_ROOT, 'skills', 'morphogem-part-split-refine', 'SKILL.md'),
+    path.join(REPO_ROOT, 'skills', 'morphogem-orthographic-views', 'SKILL.md'),
     path.join(REPO_ROOT, 'skills', 'morphogem-blender-mcp-modeling', 'SKILL.md'),
+    path.join(REPO_ROOT, 'scripts', 'prepare_guides.py'),
+    path.join(REPO_ROOT, 'scripts', 'mask-and-ratio-guides.mjs'),
     path.join(REPO_ROOT, 'atomic_blender_mcp', 'blender_bridge.py'),
     path.join(REPO_ROOT, 'atomic_blender_mcp', 'atomic_blender_addon.py'),
     path.join(REPO_ROOT, 'atomic_blender_mcp', 'lookdev_pipeline.py'),

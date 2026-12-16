@@ -15,17 +15,21 @@ description: MorphoGem「先拆件 → 设计细化迭代 → 正交多视图」
 2. **阶段二：锁定母版生成正交多视图 (`part_views`)**
    - 当用户确认 `part_design` 的最终版本后，下游 `part_views` 会以该节点的输出图（`<part_design_id>.png`）作为唯一外观母版，100% 锁定其全部造型、分缝、倒角、刻纹与配色来生成正交**四视图**（`front/left/right/back`）或**六视图**（`+ top/bottom`，硬表面分支默认启用，提供完整 XYZ 三维空间覆盖以适配后续 BlenderMCP 建模）。
 
-## 2. Phase A：首次独立拆件（Initial Split）
+## 2. Phase A：双参考首次独立拆件（Initial Split）
 
 当 `part_design` 节点尚未生成任何图片时，执行首次拆件任务：
 
-1. **精准剥离与遮挡补全**：
-   - 严格以主设计图（`source_image` 或上游 `part_design` 输出）为唯一设定依据，只提取本节点 `partName` 指定的单一独立部件。
-   - 若接入了 Mask 遮罩（`mask_ref` 或节点内嵌 Mask），必须先读取 `export-inputs` 生成的 `<nodeId>_mask_overlay.png`：`#00F0FF` 青色轮廓内 100% 亮区为唯一提取边界，外围压暗区域必须 100% 剔除。
-   - 彻底移除握持手指、垂落发丝、肩带、衣摆等其他相邻部件的遮挡，并按原画材质与结构逻辑合理补全被遮挡部位与外轮廓闭合边界。
-2. **端正居中构图（面向后续正交四视图）**：
-   - 使用零透视（或极弱透视的正面平视）标准构图，部件主轴严格 90° 垂直或水平居中摆放，**严禁** 45° 斜放、大广角仰俯视或裁切出画框。
+1. **双参考锚定（锁死底座布局 + 保留局部高清细节）**：
+   - **空间拓扑与真实底座锚定**：优先查看上游 `balance_views` 整机正交视图（以及自动裁剪出的 `<nodeId>_guide_<view>_crop.png`）和节点的 `mountBase`（真实安装底座），严格对齐组件数量、高低错落、左右前后关系。**严禁**为了把分散子件凑在一起而无中生有补出一整块平铺假底座！
+   - **材质固有色与高清细节锚定**：读取 `export-inputs` 生成的原画红框定位图 `<nodeId>_source_locator.png` 与高清局部放大裁剪图 `<nodeId>_source_crop.png`（若无 bbox 则看原主立绘 `source_image`），避免小部件在整机图里像素糊掉而脑补失真。
+   - **Mask 边界提取**：若接入了 Mask 遮罩（`mask_ref` 或节点内嵌 Mask），必须读取 `<nodeId>_mask_overlay.png`：`#00F0FF` 青色轮廓内 `100%` 亮区为唯一提取边界，外围压暗区域 `100%` 剔除。
+   - 彻底移除握持手指、垂落发丝、肩带、衣摆或相邻建筑遮挡，按原画材质逻辑补全闭合结构与真实底面接口。
+2. **端正居中构图（面向后续正交四/六视图）**：
+   - 使用零透视（正面平视）标准构图，部件主轴严格 90° 垂直或水平居中摆放，**严禁** 45° 斜放、大广角仰俯视或裁切出画框。
    - 保持均匀平光固有色（Pure Albedo），避免强方向性硬边投影与过曝高光遮盖真实结构分界。
+3. **拆件结构打分审计闭环（启用 `enableSplitAudit` 时）**：
+   - `split` 产出的候选图可交由纯净只读 `scoring` 会话对照 `split_audit_board.png`（主/整机红框定位 | 双参考对照 | 候选拆件）进行 5 项打分（防脑补 30% / 拓扑布局 25% / 比例轮廓 20% / 接口洁净度 15% / 固有色倒角 10%）。
+   - 若审计指出 `HALLUCINATED_BASE`（虚构底座）或 `PROPORTION_DRIFT` 等缺陷，下一轮全新 `split` 会话应先读取 `<nodeId>_latest_split_audit_board.png` 与 `repairActions` 定点修图；若指出 `OVER_GROUPED_BOM`（不同底座件被误打包），应反馈主会话先回到 `auto_split` 细分 BOM 再独立拆图。
 
 ## 3. Phase B：设计细化迭代（Iterative Refinement）
 

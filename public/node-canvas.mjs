@@ -9,6 +9,7 @@ import {
   confirmClayAssemblyAndAdvanceToColoring,
   effectiveThresholdForStage,
   getViewKeysForNode,
+  computeViewsSignature,
   HEAD_BODY_RATIO_PRESETS,
   PROPORTION_ARCHETYPES,
   createProportionSpecFromArchetype,
@@ -23,7 +24,9 @@ import {
   resolveNodeOverlaps,
   isDirectMeshProducerType,
   isMeshNodeType,
+  isUpstreamWholeViewsNode,
   resolveUpstreamViewsNode,
+  resolveUpstreamBalanceViewsNode,
   resolveUpstreamMeshNode,
   resolveDownstreamScorerNode,
   syncAutoSplitDownstreamBranches,
@@ -497,6 +500,138 @@ export function initNodeCanvas(hooks) {
         `;
         defEl.append(card);
       }
+    }
+    scorerAuditDlg.showModal();
+  }
+  function openSplitAuditModal(partDesignId) {
+    const g = currentGraph();
+    const pd = getNode(g, partDesignId);
+    if (!pd || pd.type !== 'part_design' || !pd.data?.splitAudit) return;
+    const sa = pd.data.splitAudit;
+    const imgUrl = fileUrl(sa.boardImage);
+    const titleEl = scorerAuditDlg.querySelector('#scorerAuditTitle');
+    const sumEl = scorerAuditDlg.querySelector('#scorerAuditSummary');
+    const imgEl = scorerAuditDlg.querySelector('#scorerAuditImg');
+    const defEl = scorerAuditDlg.querySelector('#scorerAuditDefects');
+    titleEl.textContent = `✂️ ${pd.params?.partName || pd.id} — ${tr('拆分结构五维审计诊断', 'Split Structural Audit')}`;
+    const scVal = sa.score;
+    const thrVal = sa.threshold || Number(pd.params?.splitThreshold) || 85;
+    const passTag = sa.passed
+      ? `<span class="ng-pill active" style="border-color:#34d399;color:#6ee7b7">✓ ${tr('通过', 'PASSED')} (${scVal}% ≥ ${thrVal}%)</span>`
+      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${sa.bomOverGrouped ? tr('BOM过粗建议拆细', 'BOM Over-Grouped') : tr('未通过', 'NEEDS FIX')} (${scVal ?? '--'}% < ${thrVal}%)</span>`;
+    const dimLabels = {
+      anti_hallucination: tr('防脑补(30%)', 'NoHalluc(30%)'),
+      topology_layout: tr('拓扑布局(25%)', 'Topology(25%)'),
+      proportion_silhouette: tr('比例轮廓(20%)', 'Proportion(20%)'),
+      assembly_isolation: tr('接口洁净(15%)', 'Isolation(15%)'),
+      style_albedo: tr('固有色(10%)', 'Albedo(10%)'),
+    };
+    const dimPills = Object.entries(sa.dimensionScores || {})
+      .map(([k, v]) => `<span class="ng-pill">${dimLabels[k] || k}: ${v}</span>`)
+      .join('');
+    sumEl.innerHTML = passTag + dimPills;
+    if (imgUrl) {
+      imgEl.src = imgUrl;
+      imgEl.hidden = false;
+    } else {
+      imgEl.hidden = true;
+    }
+    defEl.replaceChildren();
+    if (sa.summary) {
+      const sCard = document.createElement('div');
+      sCard.className = 'ng-defect-item';
+      sCard.innerHTML = `<div style="font-size:11.5px;color:#e2e8f0">${sa.summary}</div>`;
+      defEl.append(sCard);
+    }
+    for (const d of (sa.defects || [])) {
+      const card = document.createElement('div');
+      card.className = `ng-defect-item ${(Number(d?.severity) || 0) >= 0.75 ? 'red' : 'orange'}`;
+      card.innerHTML = `
+        <div style="font-weight:700;font-size:11.5px;margin-bottom:3px">${(Number(d?.severity) || 0) >= 0.75 ? '🟥' : '🟧'} ${d.code || 'DEFECT'} · ${d.cause || ''}</div>
+        <div style="font-size:11px;color:#cbd5e1">${d.fixAction || ''}</div>
+      `;
+      defEl.append(card);
+    }
+    if (Array.isArray(sa.repairActions) && sa.repairActions.length) {
+      const rCard = document.createElement('div');
+      rCard.className = 'ng-defect-item';
+      rCard.innerHTML = `<div style="font-weight:700;font-size:11px;color:#5eead4;margin-bottom:2px">${tr('修复动作建议', 'Repair Actions')}</div><div style="font-size:11px;color:#cbd5e1">${sa.repairActions.join('<br>')}</div>`;
+      defEl.append(rCard);
+    }
+    scorerAuditDlg.showModal();
+  }
+  function openViewsAuditModal(viewsNodeId) {
+    const g = currentGraph();
+    const vn = getNode(g, viewsNodeId);
+    if (!vn || !['part_views', 'balance_views'].includes(vn.type) || !vn.data?.viewsAudit) return;
+    const va = vn.data.viewsAudit;
+    const imgUrl = fileUrl(va.boardImage);
+    const titleEl = scorerAuditDlg.querySelector('#scorerAuditTitle');
+    const sumEl = scorerAuditDlg.querySelector('#scorerAuditSummary');
+    const imgEl = scorerAuditDlg.querySelector('#scorerAuditImg');
+    const defEl = scorerAuditDlg.querySelector('#scorerAuditDefects');
+    titleEl.textContent = `📐 ${vn.params?.partName || vn.id} — ${tr('正交多视图三维对齐审计', 'Orthographic Multi-View Alignment Audit')}`;
+    const scVal = va.score;
+    const thrVal = va.threshold || Number(vn.params?.viewsThreshold) || 85;
+    const passTag = va.passed
+      ? `<span class="ng-pill active" style="border-color:#34d399;color:#6ee7b7">✓ ${tr('通过', 'PASSED')} (${scVal}% ≥ ${thrVal}%)</span>`
+      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${va.hasFatalMisalignment ? tr('朝向/3D错位封顶', 'Fatal Misalignment Cap') : tr('未通过', 'NEEDS FIX')} (${scVal ?? '--'}% < ${thrVal}%)</span>`;
+    const quantPill = va.quantScore != null
+      ? `<span class="ng-pill" style="border-color:#38bdf8;color:#7dd3fc">${tr('纯数学量化', 'Quant Math')}: ${va.quantScore}%</span>`
+      : '';
+    const qm = va.quantMetrics || {};
+    const metricPills = [
+      ['F↔B', qm.front_back_mirror_pct],
+      ['L↔R', qm.left_right_mirror_pct],
+      ['T↔B', qm.top_bottom_mirror_pct],
+      [tr('3D视觉壳', '3D Hull'), qm.visual_hull_consistency_pct],
+      [tr('XYZ闭合', 'XYZ Box'), qm.xyz_box_closure_pct],
+      [tr('Z曲线', 'Z-Prof'), qm.z_profile_consistency_pct],
+    ]
+      .filter(([, v]) => v != null)
+      .map(([lbl, v]) => `<span class="ng-pill">${lbl}: ${v}%</span>`)
+      .join('');
+    const dimLabels = {
+      cross_view_alignment: tr('跨视角3D对齐(30%)', 'Cross-Align(30%)'),
+      mirror_orientation: tr('镜像朝向(25%)', 'Mirror(25%)'),
+      ortho_purity: tr('零透视正交(20%)', 'Ortho(20%)'),
+      design_fidelity: tr('原图还原(15%)', 'Fidelity(15%)'),
+      detail_albedo_consistency: tr('材质固有色(10%)', 'Albedo(10%)'),
+    };
+    const dimPills = Object.entries(va.dimensionScores || {})
+      .map(([k, v]) => `<span class="ng-pill">${dimLabels[k] || k}: ${v}</span>`)
+      .join('');
+    const repPill = Array.isArray(va.repairViews) && va.repairViews.length
+      ? `<span class="ng-pill" style="border-color:#fbbf24;color:#fde68a">${tr('定点返工视角', 'Repair Views')}: ${va.repairViews.join(', ')}</span>`
+      : '';
+    sumEl.innerHTML = passTag + quantPill + repPill + metricPills + dimPills;
+    if (imgUrl) {
+      imgEl.src = imgUrl;
+      imgEl.hidden = false;
+    } else {
+      imgEl.hidden = true;
+    }
+    defEl.replaceChildren();
+    if (va.summary) {
+      const sCard = document.createElement('div');
+      sCard.className = 'ng-defect-item';
+      sCard.innerHTML = `<div style="font-size:11.5px;color:#e2e8f0">${va.summary}</div>`;
+      defEl.append(sCard);
+    }
+    for (const d of (va.defects || [])) {
+      const card = document.createElement('div');
+      card.className = `ng-defect-item ${(Number(d?.severity) || 0) >= 0.75 ? 'red' : 'orange'}`;
+      card.innerHTML = `
+        <div style="font-weight:700;font-size:11.5px;margin-bottom:3px">${(Number(d?.severity) || 0) >= 0.75 ? '🟥' : '🟧'} ${d.code || 'DEFECT'}${d.view ? ` [${d.view}]` : ''} · ${d.cause || ''}</div>
+        <div style="font-size:11px;color:#cbd5e1">${d.fixAction || ''}</div>
+      `;
+      defEl.append(card);
+    }
+    if (Array.isArray(va.repairActions) && va.repairActions.length) {
+      const rCard = document.createElement('div');
+      rCard.className = 'ng-defect-item';
+      rCard.innerHTML = `<div style="font-weight:700;font-size:11px;color:#5eead4;margin-bottom:2px">${tr('修复动作建议', 'Repair Actions')}</div><div style="font-size:11px;color:#cbd5e1">${va.repairActions.join('<br>')}</div>`;
+      defEl.append(rCard);
     }
     scorerAuditDlg.showModal();
   }
@@ -1455,7 +1590,7 @@ export function initNodeCanvas(hooks) {
     const grpBuiltin = document.createElement('optgroup');
     grpBuiltin.label = tr('内置标准模板', 'Built-in Templates');
     const builtins = [
-      ['blender_mcp_auto_pipeline', tr('🧊 模板：BlenderMCP 自动拆件 → 确认 → 六视图 → 三阶建模闭环（推荐）', '🧊 Template: BlenderMCP Auto-Split → Confirm → 6-View → 3-Stage Scored Loop (Recommended)')],
+      ['blender_mcp_auto_pipeline', tr('🧊 模板：整机六视图 → 自动拆件审计 → 六视图 → 三阶建模闭环（推荐）', '🧊 Template: Whole-Model 6-Views → Auto-Split Audit → Part 6-Views → 3-Stage Scored Loop (Recommended)')],
       ['split_refine_pipeline', tr('模板：先拆件细化 → 再多视图（硬表面/精细迭代）', 'Template: Part Split & Refine → Multi-View (Hard-Surface / Iterative)')],
       ['standard_split', tr('模板：角色标准拆分（裸脸 + 头发 + 身体 · 可选 Tripo）', 'Template: Standard Character Split (Face + Hair + Body · Optional Tripo)')],
       ['deluxe_composite', tr('模板：豪华多件复合（6 部件 · 可选 Tripo）', 'Template: Deluxe 6-Part Composite (Optional Tripo)')],
@@ -1667,7 +1802,11 @@ export function initNodeCanvas(hooks) {
       } else if (sel.stage === 'uv_coloring') {
         reqBtn.textContent = tr('🧠 主会话派发：上色展UV', '🧠 Dispatch: UV & Color');
       } else if (sel.stage === 'scoring') {
-        reqBtn.textContent = tr('🧠 主会话派发：打分', '🧠 Dispatch: Scoring');
+        reqBtn.textContent = sel.subStage === 'views_audit'
+          ? tr('🧠 主会话派发：多视结构打分', '🧠 Dispatch: Views Audit')
+          : sel.subStage === 'split_audit'
+            ? tr('🧠 主会话派发：拆分结构打分', '🧠 Dispatch: Split Audit')
+            : tr('🧠 主会话派发：打分', '🧠 Dispatch: Scoring');
       } else {
         reqBtn.textContent = tr('🧠 AI 主控智能推进', '🧠 Master Auto-Advance');
       }
@@ -2410,7 +2549,10 @@ export function initNodeCanvas(hooks) {
     const aiTargetIds = selNodes
       .filter(n => ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer', 'clay_assembly'].includes(n.type))
       .map(n => n.id);
-    const unconfirmedDesigns = selNodes.filter(n => n.type === 'part_design' && n.data?.image?.path && !n.data?.confirmed);
+    const unconfirmedDesigns = selNodes.filter(n =>
+      (n.type === 'part_design' && n.data?.image?.path && !n.data?.confirmed) ||
+      (n.type === 'balance_views' && n.params?.requireConfirm && !n.data?.confirmed && getViewKeysForNode(n).every(k => n.data?.views?.[k]?.sha256))
+    );
     const clayAsmConfirmTargets = selNodes.filter(
       n => n.type === 'clay_assembly' || (n.type === 'blender_model' && (n.params?.stage === 'clay_assembly' || (n.data?.completedStages?.clay && !n.data?.completedStages?.clay_assembly)))
     );
@@ -2573,6 +2715,9 @@ export function initNodeCanvas(hooks) {
         if (n?.type === 'part_design' && n.data?.image?.path && !n.data?.confirmed) {
           n.data.confirmed = true;
           n.data.confirmedRevisionId = n.data.selectedRevisionId || '';
+          cnt++;
+        } else if (n?.type === 'balance_views' && n.params?.requireConfirm && !n.data?.confirmed && getViewKeysForNode(n).every(k => n.data?.views?.[k]?.sha256)) {
+          n.data.confirmed = true;
           cnt++;
         }
       }
@@ -2890,6 +3035,7 @@ export function initNodeCanvas(hooks) {
       node.data.maskImage = imgMeta;
     } else if (viewKey && node.data?.views) {
       node.data.views[viewKey] = imgMeta;
+      node.data.confirmed = false;
     } else if (node.type === 'part_design') {
       node.data ??= {};
       node.data.revisions = Array.isArray(node.data.revisions) ? node.data.revisions : [];
@@ -4770,10 +4916,10 @@ export function initNodeCanvas(hooks) {
       maxInp.type = 'number';
       maxInp.className = 'ng-input';
       maxInp.min = '1';
-      maxInp.max = '16';
-      maxInp.value = String(node.params?.maxParts || 6);
+      maxInp.max = '24';
+      maxInp.value = String(node.params?.maxParts || 8);
       maxInp.onchange = () => {
-        node.params.maxParts = Math.max(1, Math.min(16, Math.round(Number(maxInp.value) || 6)));
+        node.params.maxParts = Math.max(1, Math.min(24, Math.round(Number(maxInp.value) || 8)));
         maxInp.value = String(node.params.maxParts);
         hooks.changed();
       };
@@ -4781,7 +4927,7 @@ export function initNodeCanvas(hooks) {
 
       const scoreField = document.createElement('label');
       scoreField.className = 'ng-field';
-      scoreField.innerHTML = `<span>${tr('默认打分阈值 (%)', 'Default Score (%)')}</span>`;
+      scoreField.innerHTML = `<span>${tr('建模打分阈值 (%)', '3D Target Score (%)')}</span>`;
       const scoreInp = document.createElement('input');
       scoreInp.type = 'number';
       scoreInp.className = 'ng-input';
@@ -4796,6 +4942,128 @@ export function initNodeCanvas(hooks) {
       scoreField.append(scoreInp);
       numRow.append(maxField, scoreField);
       body.append(numRow);
+
+      const auditRow = document.createElement('div');
+      auditRow.className = 'ng-row2';
+      const auditToggleField = document.createElement('label');
+      auditToggleField.className = 'ng-field';
+      auditToggleField.innerHTML = `<span>${tr('拆件结构审计', 'Split Struct Audit')}</span><select>
+        <option value="on">${tr('开启 (推荐防脑补)', 'Enabled')}</option>
+        <option value="off">${tr('关闭', 'Disabled')}</option>
+      </select>`;
+      const auditToggleSel = auditToggleField.querySelector('select');
+      auditToggleSel.value = node.params?.enableSplitAudit !== false ? 'on' : 'off';
+      auditToggleSel.onchange = () => {
+        node.params.enableSplitAudit = auditToggleSel.value === 'on';
+        hooks.changed();
+      };
+
+      const splitThrField = document.createElement('label');
+      splitThrField.className = 'ng-field';
+      splitThrField.innerHTML = `<span>${tr('拆件及格分 (%)', 'Split Threshold (%)')}</span>`;
+      const splitThrInp = document.createElement('input');
+      splitThrInp.type = 'number';
+      splitThrInp.className = 'ng-input';
+      splitThrInp.min = '60';
+      splitThrInp.max = '98';
+      splitThrInp.value = String(node.params?.splitAuditThreshold ?? 85);
+      splitThrInp.onchange = () => {
+        node.params.splitAuditThreshold = Math.max(60, Math.min(98, Math.round(Number(splitThrInp.value) || 85)));
+        splitThrInp.value = String(node.params.splitAuditThreshold);
+        hooks.changed();
+      };
+      splitThrField.append(splitThrInp);
+      auditRow.append(auditToggleField, splitThrField);
+      body.append(auditRow);
+
+      const viewsAuditRow = document.createElement('div');
+      viewsAuditRow.className = 'ng-row2';
+      const vaToggleField = document.createElement('label');
+      vaToggleField.className = 'ng-field';
+      vaToggleField.innerHTML = `<span>${tr('多视图对齐打分', 'Views Align Audit')}</span><select>
+        <option value="on">${tr('开启 (防六视错位)', 'Enabled')}</option>
+        <option value="off">${tr('关闭', 'Disabled')}</option>
+      </select>`;
+      const vaToggleSel = vaToggleField.querySelector('select');
+      vaToggleSel.value = node.params?.enableViewsAudit !== false ? 'on' : 'off';
+      vaToggleSel.onchange = () => {
+        node.params.enableViewsAudit = vaToggleSel.value === 'on';
+        hooks.changed();
+      };
+
+      const vaThrField = document.createElement('label');
+      vaThrField.className = 'ng-field';
+      vaThrField.innerHTML = `<span>${tr('多视及格分 (%)', 'Views Threshold (%)')}</span>`;
+      const vaThrInp = document.createElement('input');
+      vaThrInp.type = 'number';
+      vaThrInp.className = 'ng-input';
+      vaThrInp.min = '60';
+      vaThrInp.max = '98';
+      vaThrInp.value = String(node.params?.viewsAuditThreshold ?? 85);
+      vaThrInp.onchange = () => {
+        node.params.viewsAuditThreshold = Math.max(60, Math.min(98, Math.round(Number(vaThrInp.value) || 85)));
+        vaThrInp.value = String(node.params.viewsAuditThreshold);
+        hooks.changed();
+      };
+      vaThrField.append(vaThrInp);
+      viewsAuditRow.append(vaToggleField, vaThrField);
+      body.append(viewsAuditRow);
+
+      // Upstream whole-model views status banner / quick wire button
+      const guideEdgeForAs = incomingEdges(g, node.id, 'guide')[0];
+      const upBal = guideEdgeForAs ? getNode(g, guideEdgeForAs.fromNode) : null;
+      if (upBal?.type === 'balance_views') {
+        const wholeBanner = document.createElement('div');
+        wholeBanner.className = 'ng-whole-views-banner';
+        const balKeys = getViewKeysForNode(upBal);
+        const balReady = balKeys.every(k => Boolean(upBal.data?.views?.[k]?.sha256));
+        const lbl = balReady
+          ? (upBal.data?.confirmed
+              ? tr(`✅ 已锚定前置整机 ${balKeys.length} 视图 (已定稿)`, `✅ Whole-Model ${balKeys.length}-Views Confirmed`)
+              : tr(`📐 前置整机 ${balKeys.length} 视图已生成 (待定稿)`, `📐 Whole-Model ${balKeys.length}-Views Ready (Unconfirmed)`))
+          : tr(`⏳ 等待前置整机 ${balKeys.length} 视图生成`, `⏳ Waiting for Whole-Model ${balKeys.length}-Views`);
+        wholeBanner.textContent = lbl;
+        body.append(wholeBanner);
+      } else if (!isNodeLocked(node.id)) {
+        const wireWholeBtn = document.createElement('button');
+        wireWholeBtn.type = 'button';
+        wireWholeBtn.className = 'ng-btn cyan';
+        wireWholeBtn.style.justifyContent = 'center';
+        wireWholeBtn.textContent = tr('🔗 接入前置整机六视图（防跨底座误拆）', '🔗 Wire Upstream Whole-Model 6-Views');
+        wireWholeBtn.onclick = () => {
+          pushUndo();
+          let bal = g.nodes.find(n => n.type === 'balance_views') || null;
+          if (!bal) {
+            bal = createNode('balance_views', Math.max(360, (node.x || 760) - 390), node.y || 120, {
+              partName: '整机正交六视图（前置蓝图）',
+              promptHint: '先生成整机正/左/右/背/顶/底正交六视图，锁死全局空间布局、背面结构、顶部/安装位坐标与真实底座',
+              pose: 'natural',
+              viewCount: 6,
+              resolution: 1024,
+              requireConfirm: true,
+            });
+            g.nodes.push(bal);
+            const srcN = g.nodes.find(n => n.type === 'source_image');
+            const stN = g.nodes.find(n => n.type === 'style_ref');
+            if (srcN) connectPorts(g, srcN.id, 'image', bal.id, 'source');
+            if (stN) connectPorts(g, stN.id, 'style', bal.id, 'style');
+          } else {
+            bal.params.viewCount = 6;
+            bal.params.pose = 'natural';
+            bal.params.requireConfirm = true;
+            bal.data.views ??= {};
+            for (const vk of GRAPH_VIEWS_6) {
+              if (!(vk in bal.data.views)) bal.data.views[vk] = null;
+            }
+          }
+          connectPorts(g, bal.id, 'guide', node.id, 'guide');
+          autoLayoutNodeGraph(g, {compact: Boolean(g.compactPreviewMode)});
+          hooks.changed();
+          render();
+          fitCanvas(false);
+        };
+        body.append(wireWholeBtn);
+      }
 
       const promptField = document.createElement('label');
       promptField.className = 'ng-field';
@@ -4997,6 +5265,49 @@ export function initNodeCanvas(hooks) {
       };
       splitField.append(splitInp);
       body.append(splitField);
+
+      if (node.params?.mountBase) {
+        const mb = document.createElement('div');
+        mb.className = 'ng-mount-badge';
+        mb.textContent = `🔩 ${tr('安装底座', 'Mount')}: ${node.params.mountBase}`;
+        mb.title = node.params.mountBase;
+        body.append(mb);
+      }
+
+      const pdAuditRow = document.createElement('div');
+      pdAuditRow.className = 'ng-row2';
+      const pdAuditToggleField = document.createElement('label');
+      pdAuditToggleField.className = 'ng-field';
+      pdAuditToggleField.innerHTML = `<span>${tr('拆分结构打分', 'Split Audit')}</span><select>
+        <option value="on">${tr('开启审计', 'Enabled')}</option>
+        <option value="off">${tr('免审跳过', 'Bypass')}</option>
+      </select>`;
+      const pdAuditSel = pdAuditToggleField.querySelector('select');
+      pdAuditSel.value = node.params?.enableSplitAudit ? 'on' : 'off';
+      pdAuditSel.onchange = () => {
+        node.params.enableSplitAudit = pdAuditSel.value === 'on';
+        hooks.changed();
+        render();
+      };
+
+      const pdThrField = document.createElement('label');
+      pdThrField.className = 'ng-field';
+      pdThrField.innerHTML = `<span>${tr('及格分 (%)', 'Pass (%)')}</span>`;
+      const pdThrInp = document.createElement('input');
+      pdThrInp.type = 'number';
+      pdThrInp.className = 'ng-input';
+      pdThrInp.min = '60';
+      pdThrInp.max = '98';
+      pdThrInp.value = String(node.params?.splitThreshold ?? 85);
+      pdThrInp.onchange = () => {
+        node.params.splitThreshold = Math.max(60, Math.min(98, Math.round(Number(pdThrInp.value) || 85)));
+        pdThrInp.value = String(node.params.splitThreshold);
+        hooks.changed();
+        updateStatusesOnly();
+      };
+      pdThrField.append(pdThrInp);
+      pdAuditRow.append(pdAuditToggleField, pdThrField);
+      body.append(pdAuditRow);
 
       // Active Design Preview & Drag-Drop Paint-Over Upload Zone
       const activeDoc = node.data?.image;
@@ -5226,6 +5537,71 @@ export function initNodeCanvas(hooks) {
       actRow.append(singleReqBtn, upBtn, expBtn);
       body.append(actRow);
 
+      if (hasDesign && (node.params?.enableSplitAudit || node.data?.splitAudit)) {
+        const sa = node.data?.splitAudit;
+        const saStale = sa && node.data?.image?.sha256 && sa.imageSha256 !== node.data.image.sha256;
+        if (sa && !saStale) {
+          const auditBox = document.createElement('div');
+          auditBox.className = `ng-split-audit-box ng-scorer-gauge ${sa.passed ? 'pass' : 'fail'}`;
+          auditBox.dataset.compactKeep = '1';
+          const thrVal = sa.threshold || Number(node.params?.splitThreshold) || 85;
+          const pct = sa.score != null ? Math.max(0, Math.min(100, Number(sa.score))) : 0;
+          const tag = sa.bomOverGrouped
+            ? tr('BOM过粗·建议拆细', 'BOM Over-Grouped')
+            : sa.passed
+              ? tr('结构通过 ✓', 'Audit Passed ✓')
+              : tr('待修补返工', 'Needs Re-Split');
+          auditBox.innerHTML = `
+            <div class="ng-scorer-gauge-top">
+              <span class="ng-scorer-stage-tag">${tag}</span>
+              <strong class="ng-scorer-big">${sa.score ?? '--'}%</strong>
+              <span class="ng-scorer-target">≥ ${thrVal}%</span>
+            </div>
+            <div class="ng-scorer-bar-track">
+              <div class="ng-scorer-bar-fill" style="width:${pct}%"></div>
+              <div class="ng-scorer-bar-marker" style="left:${Math.min(100, thrVal)}%"></div>
+            </div>
+          `;
+          if (Array.isArray(sa.defects) && sa.defects.length) {
+            const mPills = document.createElement('div');
+            mPills.className = 'ng-scorer-metrics';
+            for (const d of sa.defects.slice(0, 3)) {
+              const sp = document.createElement('span');
+              sp.textContent = d.code || 'DEFECT';
+              sp.title = d.cause || '';
+              mPills.append(sp);
+            }
+            auditBox.append(mPills);
+          }
+          const boardUrl = fileUrl(sa.boardImage);
+          if (boardUrl) {
+            const thumb = document.createElement('div');
+            thumb.className = 'ng-scorer-board-thumb';
+            thumb.dataset.compactKeep = '1';
+            const img = document.createElement('img');
+            img.src = boardUrl;
+            img.alt = 'Split Audit Board';
+            img.decoding = 'async';
+            const cap = document.createElement('span');
+            cap.textContent = tr('🔍 点击查看三联拆件诊断板与 5 维评分', '🔍 Inspect 3-Column Split Audit Board');
+            thumb.append(img, cap);
+            thumb.onclick = () => openSplitAuditModal(node.id);
+            auditBox.append(thumb);
+          }
+          body.append(auditBox);
+        }
+
+        const scoreSplitBtn = document.createElement('button');
+        scoreSplitBtn.type = 'button';
+        scoreSplitBtn.className = 'ng-btn cyan';
+        scoreSplitBtn.dataset.allowWhenLocked = '1';
+        scoreSplitBtn.style.justifyContent = 'center';
+        scoreSplitBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+        scoreSplitBtn.textContent = tr('🎯 主会话派发：拆分结构打分', '🎯 Dispatch Split Audit');
+        scoreSplitBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'scoring', targetNodeIds: [node.id]});
+        body.append(scoreSplitBtn);
+      }
+
       // Downstream Multi-View Handoff Row
       const connectedDownViews = outgoingEdges(g, node.id, 'image')
         .map(e => getNode(g, e.toNode))
@@ -5350,41 +5726,56 @@ export function initNodeCanvas(hooks) {
 
         body.append(buildPartMaskBox(g, node));
       } else {
-        // balance_views: live miniature preview of the custom parametric proportion chart + 1-click live studio opener!
+        // balance_views: compact blueprint mode when pose==='natural' && custom proportion disabled, else live mannequin studio!
         const pSpec = ensureGraphProportionSpec(g);
-        const miniCard = document.createElement('div');
-        miniCard.className = 'ng-prop-mini-card';
-        miniCard.dataset.compactKeep = '1';
-        miniCard.title = tr('点击打开可视化体型比例设计器，实时拖动滑块调整头身比、肩宽、腰胯与腿长', 'Click to open Live Body Proportion Studio');
+        if (node.params?.pose === 'natural' && !pSpec.enabled) {
+          const wholeBar = document.createElement('div');
+          wholeBar.className = 'ng-whole-views-banner';
+          wholeBar.dataset.compactKeep = '1';
+          const lblSpan = document.createElement('span');
+          lblSpan.textContent = tr('📐 整机正交总蓝图（先构图定底座，后拆件防错位）', '📐 Whole-Model Ortho Master Blueprint');
+          const ratioBtn = document.createElement('button');
+          ratioBtn.type = 'button';
+          ratioBtn.className = 'ng-pill';
+          ratioBtn.textContent = tr('体型比例', 'Proportions');
+          ratioBtn.onclick = ev => { ev.stopPropagation(); openProportionStudio({autoEnableIfOff: true}); };
+          wholeBar.append(lblSpan, ratioBtn);
+          body.append(wholeBar);
+        } else {
+          const miniCard = document.createElement('div');
+          miniCard.className = 'ng-prop-mini-card';
+          miniCard.dataset.compactKeep = '1';
+          miniCard.title = tr('点击打开可视化体型比例设计器，实时拖动滑块调整头身比、肩宽、腰胯与腿长', 'Click to open Live Body Proportion Studio');
 
-        const miniCvs = document.createElement('canvas');
-        miniCvs.className = 'ng-prop-mini-canvas';
-        miniCvs.width = 160;
-        miniCvs.height = 160;
-        drawProportionMannequinToCanvas(miniCvs, pSpec, {
-          size: 160,
-          theme: pSpec.enabled ? 'light' : 'blueprint',
-          showLabels: false,
-        });
+          const miniCvs = document.createElement('canvas');
+          miniCvs.className = 'ng-prop-mini-canvas';
+          miniCvs.width = 160;
+          miniCvs.height = 160;
+          drawProportionMannequinToCanvas(miniCvs, pSpec, {
+            size: 160,
+            theme: pSpec.enabled ? 'light' : 'blueprint',
+            showLabels: false,
+          });
 
-        const miniInfo = document.createElement('div');
-        miniInfo.style.cssText = 'flex:1;min-width:0;display:flex;flex-direction:column;gap:3px';
-        const line1 = document.createElement('strong');
-        line1.style.cssText = 'font-size:11.5px;color:#5eead4';
-        line1.textContent = pSpec.enabled
-          ? `🧍 ${tr('自定义体型强约束已生效', 'Custom Body Proportions Active')}`
-          : `🧍 ${tr('体型：保持原画比例', 'Body: Keep Source Art')}`;
-        const line2 = document.createElement('span');
-        line2.style.cssText = 'font-size:10.5px;color:#e2e8f0';
-        line2.textContent = formatProportionSummary(pSpec, isEn());
-        const line3 = document.createElement('span');
-        line3.style.cssText = 'font-size:10px;color:#38bdf8';
-        line3.textContent = tr('✏️ 点击实时调节肩宽/腰胯/腿长比例图…', '✏️ Click to live-adjust shoulder/hip/leg chart...');
+          const miniInfo = document.createElement('div');
+          miniInfo.style.cssText = 'flex:1;min-width:0;display:flex;flex-direction:column;gap:3px';
+          const line1 = document.createElement('strong');
+          line1.style.cssText = 'font-size:11.5px;color:#5eead4';
+          line1.textContent = pSpec.enabled
+            ? `🧍 ${tr('自定义体型强约束已生效', 'Custom Body Proportions Active')}`
+            : `🧍 ${tr('体型：保持原画比例', 'Body: Keep Source Art')}`;
+          const line2 = document.createElement('span');
+          line2.style.cssText = 'font-size:10.5px;color:#e2e8f0';
+          line2.textContent = formatProportionSummary(pSpec, isEn());
+          const line3 = document.createElement('span');
+          line3.style.cssText = 'font-size:10px;color:#38bdf8';
+          line3.textContent = tr('✏️ 点击实时调节肩宽/腰胯/腿长比例图…', '✏️ Click to live-adjust shoulder/hip/leg chart...');
 
-        miniInfo.append(line1, line2, line3);
-        miniCard.append(miniCvs, miniInfo);
-        miniCard.onclick = () => openProportionStudio({autoEnableIfOff: true});
-        body.append(miniCard);
+          miniInfo.append(line1, line2, line3);
+          miniCard.append(miniCvs, miniInfo);
+          miniCard.onclick = () => openProportionStudio({autoEnableIfOff: true});
+          body.append(miniCard);
+        }
       }
 
       const hintField = document.createElement('label');
@@ -5405,10 +5796,10 @@ export function initNodeCanvas(hooks) {
       row.className = 'ng-row2';
       const poseField = document.createElement('label');
       poseField.className = 'ng-field';
-      poseField.innerHTML = '<span>姿态标准</span><select><option value="natural">物件/头部自然姿态</option><option value="t">T-Pose 水平展臂</option><option value="a">A-Pose 45°斜展臂</option></select>';
+      poseField.innerHTML = '<span>姿态标准</span><select><option value="natural">物件/建筑自然姿态</option><option value="t">T-Pose 水平展臂</option><option value="a">A-Pose 45°斜展臂</option></select>';
       const poseSel = poseField.querySelector('select');
       poseSel.value = node.params?.pose || 't';
-      poseSel.onchange = () => { node.params.pose = poseSel.value; hooks.changed(); updateStatusesOnly(); };
+      poseSel.onchange = () => { node.params.pose = poseSel.value; hooks.changed(); render(); };
 
       const resField = document.createElement('label');
       resField.className = 'ng-field';
@@ -5420,17 +5811,31 @@ export function initNodeCanvas(hooks) {
       row.append(poseField, resField);
       body.append(hintField, row);
 
-      if (node.type === 'part_views') {
+      if (node.type === 'part_views' || node.type === 'balance_views') {
         const vcField = document.createElement('label');
         vcField.className = 'ng-field';
-        vcField.innerHTML = `<span>${tr('视图数量（四视图 / 六视图）', 'View Layout (4-View / 6-View)')}</span><select class="ng-viewcount-select">
-          <option value="4">${tr('四视图（正 / 左 / 右 / 背 · 常规角色与 Tripo）', '4-Views (Front / Left / Right / Back)')}</option>
-          <option value="6">${tr('六视图（+ 顶视 / 底视 · 硬表面与 BlenderMCP 推荐）', '6-Views (+ Top / Bottom · Hard-Surface / Blender)')}</option>
-        </select>`;
+        if (node.type === 'balance_views') {
+          vcField.innerHTML = `<span>${tr('视图数量（整机六视 / 四视 / 比例三视）', 'View Layout (6 / 4 / 3 Views)')}</span><select class="ng-viewcount-select">
+            <option value="6">${tr('正交六视图（含顶视/底视 · 复杂建筑与拆件推荐）', '6-Views (+ Top / Bottom · Recommended for Splitting)')}</option>
+            <option value="4">${tr('正交四视图（正 / 左 / 右 / 背）', '4-Views (Front / Left / Right / Back)')}</option>
+            <option value="3">${tr('全身三视图（正 / 侧 / 背 · 比例参考尺）', '3-Views (Front / Side / Back · Scale Guide)')}</option>
+          </select>`;
+        } else {
+          vcField.innerHTML = `<span>${tr('视图数量（四视图 / 六视图）', 'View Layout (4-View / 6-View)')}</span><select class="ng-viewcount-select">
+            <option value="4">${tr('四视图（正 / 左 / 右 / 背 · 常规角色与 Tripo）', '4-Views (Front / Left / Right / Back)')}</option>
+            <option value="6">${tr('六视图（+ 顶视 / 底视 · 硬表面与 BlenderMCP 推荐）', '6-Views (+ Top / Bottom · Hard-Surface / Blender)')}</option>
+          </select>`;
+        }
         const vcSel = vcField.querySelector('select');
-        vcSel.value = Number(node.params?.viewCount) === 6 ? '6' : '4';
+        vcSel.value = String(getViewKeysForNode(node).length);
         vcSel.onchange = () => {
-          node.params.viewCount = Number(vcSel.value) === 6 ? 6 : 4;
+          const nextVc = Number(vcSel.value);
+          node.params.viewCount = nextVc === 6 ? 6 : (node.type === 'balance_views' && nextVc === 3) ? 3 : 4;
+          const nextKeys = getViewKeysForNode(node);
+          node.data.views ??= {};
+          for (const k of nextKeys) {
+            if (!(k in node.data.views)) node.data.views[k] = null;
+          }
           hooks.changed();
           render();
         };
@@ -5508,6 +5913,41 @@ export function initNodeCanvas(hooks) {
           : tr(`🔍 同屏展开四视图对比 (${loadedViewCount}/4)`, `🔍 Inspect All 4 Views (${loadedViewCount}/4)`);
       expandAllBtn.onclick = () => openMultiViewInspector(node.id, null);
 
+      const vaCtrlRow = document.createElement('div');
+      vaCtrlRow.className = 'ng-row2';
+      vaCtrlRow.dataset.compactHide = '1';
+      const vaEnableField = document.createElement('label');
+      vaEnableField.className = 'ng-field';
+      vaEnableField.innerHTML = `<span>${tr('多视对齐打分', 'Views Align Audit')}</span><select class="ng-views-audit-select">
+        <option value="on">${tr('开启 (达标解锁建模)', 'Enabled')}</option>
+        <option value="off">${tr('关闭', 'Disabled')}</option>
+      </select>`;
+      const vaEnableSel = vaEnableField.querySelector('select');
+      vaEnableSel.value = node.params?.enableViewsAudit ? 'on' : 'off';
+      vaEnableSel.onchange = () => {
+        node.params.enableViewsAudit = vaEnableSel.value === 'on';
+        hooks.changed();
+        render();
+      };
+      const vaThrField = document.createElement('label');
+      vaThrField.className = 'ng-field';
+      vaThrField.innerHTML = `<span>${tr('多视及格分 (%)', 'Pass Threshold (%)')}</span>`;
+      const vaThrInput = document.createElement('input');
+      vaThrInput.type = 'number';
+      vaThrInput.className = 'ng-input';
+      vaThrInput.min = '60';
+      vaThrInput.max = '98';
+      vaThrInput.value = String(node.params?.viewsThreshold ?? 85);
+      vaThrInput.onchange = () => {
+        node.params.viewsThreshold = Math.max(60, Math.min(98, Math.round(Number(vaThrInput.value) || 85)));
+        vaThrInput.value = String(node.params.viewsThreshold);
+        hooks.changed();
+        updateStatusesOnly();
+      };
+      vaThrField.append(vaThrInput);
+      vaCtrlRow.append(vaEnableField, vaThrField);
+      body.append(vaCtrlRow);
+
       const actRow = document.createElement('div');
       actRow.style.cssText = 'display:grid;grid-template-columns:1fr auto;gap:6px';
 
@@ -5535,6 +5975,130 @@ export function initNodeCanvas(hooks) {
 
       actRow.append(singleReqBtn, exportNodeBtn);
       body.append(expandAllBtn, actRow);
+
+      const allViewsLoaded = loadedViewCount >= keys.length;
+      if (allViewsLoaded && (node.params?.enableViewsAudit || node.data?.viewsAudit)) {
+        const va = node.data?.viewsAudit;
+        const vaFresh = Boolean(va && computeViewsSignature(node) === va.viewsSignature);
+        if (va && vaFresh) {
+          const auditBox = document.createElement('div');
+          auditBox.className = `ng-views-audit-box ng-scorer-gauge ${va.passed ? 'pass' : 'fail'}`;
+          auditBox.dataset.compactKeep = '1';
+          const thrVal = va.threshold || Number(node.params?.viewsThreshold) || 85;
+          const pct = va.score != null ? Math.max(0, Math.min(100, Number(va.score))) : 0;
+          const tag = va.hasFatalMisalignment
+            ? tr('镜像/3D错位封顶', 'Fatal Misaligned')
+            : va.passed
+              ? tr('多视对齐通过 ✓', 'Views Aligned ✓')
+              : tr('多视待重修', 'Needs View Fix');
+          auditBox.innerHTML = `
+            <div class="ng-scorer-gauge-top">
+              <span class="ng-scorer-stage-tag">${tag}</span>
+              <strong class="ng-scorer-big">${va.score ?? '--'}%</strong>
+              <span class="ng-scorer-target">≥ ${thrVal}%</span>
+            </div>
+            <div class="ng-scorer-bar-track">
+              <div class="ng-scorer-bar-fill" style="width:${pct}%"></div>
+              <div class="ng-scorer-bar-marker" style="left:${Math.min(100, thrVal)}%"></div>
+            </div>
+          `;
+          const mPills = document.createElement('div');
+          mPills.className = 'ng-scorer-metrics';
+          if (va.quantScore != null) {
+            const qp = document.createElement('span');
+            qp.textContent = `Quant:${va.quantScore}%`;
+            mPills.append(qp);
+          }
+          if (Array.isArray(va.repairViews) && va.repairViews.length) {
+            const rp = document.createElement('span');
+            rp.textContent = `修:${va.repairViews.join(',')}`;
+            mPills.append(rp);
+          }
+          for (const d of (va.defects || []).slice(0, 2)) {
+            const sp = document.createElement('span');
+            sp.textContent = d.code || 'DEFECT';
+            sp.title = d.cause || '';
+            mPills.append(sp);
+          }
+          if (mPills.childNodes.length) auditBox.append(mPills);
+
+          const boardUrl = fileUrl(va.boardImage);
+          if (boardUrl) {
+            const thumb = document.createElement('div');
+            thumb.className = 'ng-scorer-board-thumb';
+            thumb.dataset.compactKeep = '1';
+            const img = document.createElement('img');
+            img.src = boardUrl;
+            img.alt = 'Views Audit Board';
+            img.decoding = 'async';
+            const cap = document.createElement('span');
+            cap.textContent = tr('🔍 点击查看多视 3D 对齐诊断板与 5 维评分', '🔍 Inspect Multi-View Alignment Audit Board');
+            thumb.append(img, cap);
+            thumb.onclick = () => openViewsAuditModal(node.id);
+            auditBox.append(thumb);
+          }
+          body.append(auditBox);
+        }
+
+        const scoreViewsBtn = document.createElement('button');
+        scoreViewsBtn.type = 'button';
+        scoreViewsBtn.className = 'ng-btn cyan';
+        scoreViewsBtn.dataset.allowWhenLocked = '1';
+        scoreViewsBtn.style.justifyContent = 'center';
+        scoreViewsBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+        scoreViewsBtn.textContent = tr('🎯 主会话派发：多视结构打分', '🎯 Dispatch Views Audit');
+        scoreViewsBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'scoring', targetNodeIds: [node.id]});
+        body.append(scoreViewsBtn);
+
+        if (node.type === 'part_views') {
+          const isConf = Boolean(node.data?.confirmed);
+          const bypassBtn = document.createElement('button');
+          bypassBtn.type = 'button';
+          bypassBtn.className = 'ng-btn ' + (isConf ? 'emerald' : 'amber');
+          bypassBtn.style.justifyContent = 'center';
+          bypassBtn.textContent = isConf
+            ? tr('✅ 已手动放行建模 · 点击撤回', '✅ Manually Approved · Revoke')
+            : tr('✓ 手动放行进入建模（跳过自动审计拦截）', '✓ Manually Approve Views for Modeling');
+          bypassBtn.onclick = () => {
+            if (isNodeLocked(node.id)) return;
+            pushUndo();
+            node.data.confirmed = !Boolean(node.data.confirmed);
+            hooks.changed();
+            render();
+          };
+          body.append(bypassBtn);
+        }
+      }
+
+      if (node.type === 'balance_views' && (isUpstreamWholeViewsNode(g, node.id) || node.params?.requireConfirm)) {
+        const loadedAll = loadedViewCount >= keys.length;
+        const isConfirmed = Boolean(node.data?.confirmed);
+        const confirmBalBtn = document.createElement('button');
+        confirmBalBtn.type = 'button';
+        confirmBalBtn.className = 'ng-btn ng-confirm-design-btn ' + (isConfirmed ? 'emerald' : 'amber');
+        confirmBalBtn.dataset.compactKeep = '1';
+        confirmBalBtn.style.justifyContent = 'center';
+        confirmBalBtn.disabled = !loadedAll;
+        confirmBalBtn.textContent = isConfirmed
+          ? tr('✅ 整机视图已确认定稿 · 下游自动拆件已解锁（点击撤回）', '✅ Confirmed Whole-Views · Auto-Split Unlocked (Revoke)')
+          : loadedAll
+            ? tr('✓ 确认整机多视图定稿（解锁下游自动拆件）', '✓ Confirm Whole-Model Views (Unlock Auto-Split)')
+            : tr('⏳ 待生成全部整机视图后确认定稿', '⏳ Generate All Whole Views Before Confirm');
+        confirmBalBtn.onclick = () => {
+          if (!loadedAll || isNodeLocked(node.id)) return;
+          pushUndo();
+          node.params.requireConfirm = true;
+          node.data.confirmed = !Boolean(node.data.confirmed);
+          hooks.changed();
+          render();
+          hooks.toast(
+            node.data.confirmed
+              ? tr('✅ 整机正交多视图已定稿，下游自动拆件 BOM 已解锁！', '✅ Whole-model views confirmed — Auto-Split BOM unlocked!')
+              : tr('↩ 已撤回整机视图定稿，可继续微调正交图', '↩ Whole-model view confirmation revoked')
+          );
+        };
+        body.append(confirmBalBtn);
+      }
 
       if (isNodeLocked(node.id)) {
         const unlockNodeBtn = document.createElement('button');

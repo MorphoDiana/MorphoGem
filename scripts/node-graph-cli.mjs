@@ -25,16 +25,21 @@ import {
   connectedClayAssemblyParts,
   effectiveThresholdForStage,
   getViewKeysForNode,
+  computeViewsSignature,
   ensureNodeGraph,
   ensureGraphProportionSpec,
   getNode,
   isMeshNodeType,
   isDirectMeshProducerType,
+  isUpstreamWholeViewsNode,
   resolveUpstreamViewsNode,
+  resolveUpstreamBalanceViewsNode,
   resolveUpstreamMeshNode,
   resolveDownstreamScorerNode,
   resolveGraphHeadBodyRatio,
   resolveNumericHeadBodyRatio,
+  normalizeNormalizedBbox,
+  normalizeGuideBboxes,
   syncAutoSplitDownstreamBranches,
   incomingEdges,
   nodeInputStamp,
@@ -54,6 +59,9 @@ import {
 import {
   generateRatioRulerGuide,
   generateMaskOverlayGuide,
+  generateBboxLocatorAndCrop,
+  generateSplitAuditBoard,
+  generateViewsAuditBoardAndMetrics,
 } from './mask-and-ratio-guides.mjs';
 
 async function measureFbxNormalization(fbxPath, targetHeight) {
@@ -243,6 +251,9 @@ export async function applyAutoSplitRegistration(p, files, items = [], baseDir =
         surfaceType: ['general', 'hard_surface', 'organic'].includes(bp.surfaceType) ? bp.surfaceType : 'general',
         symmetryX: Boolean(bp.symmetryX),
         viewCount: Number(bp.viewCount) === 4 ? 4 : 6,
+        mountBase: String(bp.mountBase || '').trim().slice(0, 240),
+        sourceBbox: normalizeNormalizedBbox(bp.sourceBbox),
+        guideBboxes: normalizeGuideBboxes(bp.guideBboxes),
         splitHint: String(bp.splitHint || '').trim().slice(0, 400),
       };
       if (bp.cropImage) {
@@ -693,6 +704,7 @@ export async function exportInputsForProject(projectPath, outDirArg) {
 
   const exported = [];
   const savedByNodeId = new Map();
+  const balViewsByNodeId = new Map();
   for (const n of g.nodes) {
     if (['source_image', 'mask_ref', 'style_ref', 'ratio_ref'].includes(n.type) && n.data?.image?.path) {
       const bytes = files.get(n.data.image.path);
@@ -709,25 +721,36 @@ export async function exportInputsForProject(projectPath, outDirArg) {
         savedPath: outFile,
       });
     }
-    if (n.type === 'part_design' && n.data?.image?.path) {
-      const bytes = files.get(n.data.image.path);
-      if (bytes) {
-        const ext = path.extname(n.data.image.path) || '.png';
-        const outFile = path.join(outDir, `${n.id}${ext}`);
-        const currentDesignFile = path.join(outDir, `${n.id}_current_design${ext}`);
-        await fs.writeFile(outFile, bytes);
-        await fs.writeFile(currentDesignFile, bytes);
-        savedByNodeId.set(n.id, outFile);
-        exported.push({
-          nodeId: n.id,
-          type: 'part_design',
-          partName: n.params?.partName || '',
-          surfaceType: n.params?.surfaceType || 'general',
-          selectedRevisionId: n.data?.selectedRevisionId || '',
-          filename: n.data.image.filename,
-          savedPath: outFile,
-          currentDesignPath: currentDesignFile,
-        });
+    if (n.type === 'part_design') {
+      let splitAuditBoardOut = null;
+      if (n.data?.splitAudit?.boardImage?.path && files.has(n.data.splitAudit.boardImage.path)) {
+        const bExt = path.extname(n.data.splitAudit.boardImage.path) || '.png';
+        const outBoard = path.join(outDir, `${n.id}_latest_split_audit_board${bExt}`);
+        await fs.writeFile(outBoard, files.get(n.data.splitAudit.boardImage.path));
+        splitAuditBoardOut = outBoard;
+      }
+      if (n.data?.image?.path) {
+        const bytes = files.get(n.data.image.path);
+        if (bytes) {
+          const ext = path.extname(n.data.image.path) || '.png';
+          const outFile = path.join(outDir, `${n.id}${ext}`);
+          const currentDesignFile = path.join(outDir, `${n.id}_current_design${ext}`);
+          await fs.writeFile(outFile, bytes);
+          await fs.writeFile(currentDesignFile, bytes);
+          savedByNodeId.set(n.id, outFile);
+          exported.push({
+            nodeId: n.id,
+            type: 'part_design',
+            partName: n.params?.partName || '',
+            surfaceType: n.params?.surfaceType || 'general',
+            mountBase: n.params?.mountBase || '',
+            selectedRevisionId: n.data?.selectedRevisionId || '',
+            filename: n.data.image.filename,
+            savedPath: outFile,
+            currentDesignPath: currentDesignFile,
+            latestSplitAuditBoardPath: splitAuditBoardOut,
+          });
+        }
       }
     }
     if ((n.type === 'part_views' || n.type === 'part_design') && n.data?.maskImage?.path) {
@@ -746,7 +769,7 @@ export async function exportInputsForProject(projectPath, outDirArg) {
         });
       }
     }
-    if (n.type === 'part_views' && n.data?.views) {
+    if ((n.type === 'part_views' || n.type === 'balance_views') && n.data?.views) {
       const viewPaths = {};
       for (const vk of getViewKeysForNode(n)) {
         const vdoc = n.data.views[vk];
@@ -758,12 +781,37 @@ export async function exportInputsForProject(projectPath, outDirArg) {
         await fs.writeFile(outView, vbytes);
         viewPaths[vk] = outView;
       }
+      if (n.type === 'balance_views') {
+        balViewsByNodeId.set(n.id, viewPaths);
+      }
+      let latestViewsBoardPath = null;
+      if (n.data?.viewsAudit?.boardImage?.path && files.has(n.data.viewsAudit.boardImage.path)) {
+        const vbExt = path.extname(n.data.viewsAudit.boardImage.path) || '.png';
+        const outVb = path.join(outDir, `${n.id}_latest_views_audit_board${vbExt}`);
+        await fs.writeFile(outVb, files.get(n.data.viewsAudit.boardImage.path));
+        latestViewsBoardPath = outVb;
+      }
       if (Object.keys(viewPaths).length) {
         exported.push({
           nodeId: n.id,
-          type: 'part_views',
+          type: n.type,
           partName: n.params?.partName || '',
           viewCount: getViewKeysForNode(n).length,
+          confirmed: Boolean(n.data?.confirmed),
+          enableViewsAudit: Boolean(n.params?.enableViewsAudit),
+          viewsThreshold: Number(n.params?.viewsThreshold) || 85,
+          isUpstreamWholeViews: n.type === 'balance_views' ? isUpstreamWholeViewsNode(g, n.id) : false,
+          viewsAudit: n.data?.viewsAudit
+            ? {
+                score: n.data.viewsAudit.score ?? null,
+                quantScore: n.data.viewsAudit.quantScore ?? null,
+                passed: Boolean(n.data.viewsAudit.passed),
+                hasFatalMisalignment: Boolean(n.data.viewsAudit.hasFatalMisalignment),
+                repairViews: n.data.viewsAudit.repairViews || [],
+                summary: n.data.viewsAudit.summary || '',
+                latestBoardPath: latestViewsBoardPath,
+              }
+            : null,
           views: viewPaths,
         });
       }
@@ -870,6 +918,67 @@ export async function exportInputsForProject(projectPath, outDirArg) {
     });
   }
 
+  // Generate BBox Locator & High-Res Crop guides (`<pdId>_source_locator.png`, `<pdId>_source_crop.png`, `<pdId>_guide_<v>_crop.png`)
+  const splitGuides = [];
+  const primarySourceNode = g.nodes.find(x => x.type === 'source_image' && savedByNodeId.has(x.id)) || null;
+  for (const n of g.nodes) {
+    if (n.type !== 'part_design') continue;
+    const srcEdge = incomingEdges(g, n.id, 'source')[0];
+    const directSrc = srcEdge ? getNode(g, srcEdge.fromNode) : null;
+    const srcPath = (directSrc?.type === 'part_design' && savedByNodeId.get(directSrc.id))
+      || (directSrc?.type === 'source_image' && savedByNodeId.get(directSrc.id))
+      || (primarySourceNode ? savedByNodeId.get(primarySourceNode.id) : null)
+      || null;
+    const balNode = resolveUpstreamBalanceViewsNode(g, n.id);
+    const balPaths = balNode ? balViewsByNodeId.get(balNode.id) : null;
+
+    const entry = {
+      nodeId: n.id,
+      partId: n.params?.partId || '',
+      partName: n.params?.partName || '',
+      mountBase: n.params?.mountBase || '',
+      sourceLocatorPath: null,
+      sourceCropPath: null,
+      guideCrops: {},
+      guideLocators: {},
+    };
+
+    if (n.params?.sourceBbox && srcPath) {
+      const generated = await generateBboxLocatorAndCrop({
+        sourcePath: srcPath,
+        bbox: n.params.sourceBbox,
+        outCropPath: path.join(outDir, `${n.id}_source_crop.png`),
+        outLocatorPath: path.join(outDir, `${n.id}_source_locator.png`),
+        label: n.params?.partId || n.id,
+        size: n.params?.resolution === 2048 ? 1024 : 768,
+      });
+      entry.sourceLocatorPath = generated.locatorPath;
+      entry.sourceCropPath = generated.cropPath;
+    }
+
+    if (n.params?.guideBboxes && balPaths) {
+      for (const vk of Object.keys(n.params.guideBboxes)) {
+        const gViewPath = balPaths[vk];
+        const gBox = n.params.guideBboxes[vk];
+        if (!gViewPath || !gBox) continue;
+        const generated = await generateBboxLocatorAndCrop({
+          sourcePath: gViewPath,
+          bbox: gBox,
+          outCropPath: path.join(outDir, `${n.id}_guide_${vk}_crop.png`),
+          outLocatorPath: path.join(outDir, `${n.id}_guide_${vk}_locator.png`),
+          label: `${n.params?.partId || n.id}:${vk}`,
+          size: 768,
+        });
+        if (generated.cropPath) entry.guideCrops[vk] = generated.cropPath;
+        if (generated.locatorPath) entry.guideLocators[vk] = generated.locatorPath;
+      }
+    }
+
+    if (entry.sourceCropPath || Object.keys(entry.guideCrops).length > 0) {
+      splitGuides.push(entry);
+    }
+  }
+
   return {
     projectId: p.id,
     projectName: p.name,
@@ -877,7 +986,545 @@ export async function exportInputsForProject(projectPath, outDirArg) {
     proportionSpec: propSpec.enabled ? propSpec : null,
     proportionRulerPath,
     maskGuides,
+    splitGuides,
     inputs: exported,
+  };
+}
+
+export async function prepareSplitAuditForNode(projectPath, partDesignId, workDirArg) {
+  const srcKit = path.resolve(projectPath);
+  const wDir = path.resolve(workDirArg);
+  await fs.mkdir(wDir, {recursive: true});
+
+  const {project: p, files} = await unpackProject(await fs.readFile(srcKit));
+  const g = ensureNodeGraph(p);
+  const pd = getNode(g, partDesignId);
+  if (!pd || pd.type !== 'part_design') {
+    throw Error(`part_design node not found: ${partDesignId}`);
+  }
+  if (!pd.data?.image?.path || !files.has(pd.data.image.path)) {
+    throw Error(`拆分件节点 ${pd.id} 尚未生成候选设计图，请先派发「拆分图」生成 v1 后再结构打分。`);
+  }
+
+  const desExt = path.extname(pd.data.image.path) || '.png';
+  const designPath = path.join(wDir, `${pd.id}_candidate${desExt}`);
+  await fs.writeFile(designPath, files.get(pd.data.image.path));
+
+  const srcNode = g.nodes.find(x => x.type === 'source_image' && x.data?.image?.path && files.has(x.data.image.path)) || null;
+  let sourcePath = '';
+  if (srcNode) {
+    const sExt = path.extname(srcNode.data.image.path) || '.png';
+    sourcePath = path.join(wDir, `source_image${sExt}`);
+    await fs.writeFile(sourcePath, files.get(srcNode.data.image.path));
+  }
+
+  const balNode = resolveUpstreamBalanceViewsNode(g, pd.id);
+  const guideViews = {};
+  if (balNode?.data?.views) {
+    for (const vk of getViewKeysForNode(balNode)) {
+      const vdoc = balNode.data.views[vk];
+      if (!vdoc?.path || !files.has(vdoc.path)) continue;
+      const vExt = path.extname(vdoc.path) || '.png';
+      const outG = path.join(wDir, `guide_${vk}${vExt}`);
+      await fs.writeFile(outG, files.get(vdoc.path));
+      guideViews[vk] = outG;
+    }
+  }
+
+  let sourceLocatorPath = null;
+  let sourceCropPath = null;
+  if (sourcePath && pd.params?.sourceBbox) {
+    const res = await generateBboxLocatorAndCrop({
+      sourcePath,
+      bbox: pd.params.sourceBbox,
+      outCropPath: path.join(wDir, `${pd.id}_source_crop.png`),
+      outLocatorPath: path.join(wDir, `${pd.id}_source_locator.png`),
+      label: pd.params?.partId || pd.id,
+      size: 768,
+    });
+    sourceLocatorPath = res.locatorPath;
+    sourceCropPath = res.cropPath;
+  }
+
+  const guideCrops = {};
+  const guideLocators = {};
+  if (pd.params?.guideBboxes && Object.keys(guideViews).length > 0) {
+    for (const vk of Object.keys(pd.params.guideBboxes)) {
+      if (!guideViews[vk]) continue;
+      const res = await generateBboxLocatorAndCrop({
+        sourcePath: guideViews[vk],
+        bbox: pd.params.guideBboxes[vk],
+        outCropPath: path.join(wDir, `${pd.id}_guide_${vk}_crop.png`),
+        outLocatorPath: path.join(wDir, `${pd.id}_guide_${vk}_locator.png`),
+        label: `${pd.params?.partId || pd.id}:${vk}`,
+        size: 768,
+      });
+      if (res.cropPath) guideCrops[vk] = res.cropPath;
+      if (res.locatorPath) guideLocators[vk] = res.locatorPath;
+    }
+  }
+
+  const revs = Array.isArray(pd.data?.revisions) ? pd.data.revisions : [];
+  const activeRev = revs.find(r => r.id === pd.data?.selectedRevisionId) || revs[revs.length - 1] || null;
+  const revLabel = activeRev?.label || 'v1';
+  const threshold = Number.isFinite(Number(pd.params?.splitThreshold)) ? Math.max(60, Math.min(98, Number(pd.params.splitThreshold))) : 85;
+  const outBoardPath = path.join(wDir, `${pd.id}_split_audit_board.png`);
+
+  const boardPath = await generateSplitAuditBoard({
+    sourcePath: sourcePath || designPath,
+    designPath,
+    outBoardPath,
+    partId: pd.params?.partId || pd.id,
+    revLabel,
+    threshold,
+    sourceBbox: pd.params?.sourceBbox || null,
+    guideViews,
+    guideBboxes: pd.params?.guideBboxes || null,
+    workDir: wDir,
+  });
+
+  return {
+    ok: true,
+    partDesignId: pd.id,
+    partId: pd.params?.partId || '',
+    partName: pd.params?.partName || pd.id,
+    mountBase: pd.params?.mountBase || '',
+    revisionId: pd.data?.selectedRevisionId || activeRev?.id || '',
+    revisionLabel: revLabel,
+    imageSha256: pd.data.image.sha256 || '',
+    threshold,
+    board_path: boardPath || '',
+    design_image_path: designPath,
+    source_image_path: sourcePath,
+    source_locator_path: sourceLocatorPath,
+    source_crop_path: sourceCropPath,
+    guide_views: guideViews,
+    guide_crops: guideCrops,
+    guide_locators: guideLocators,
+    sourceBbox: pd.params?.sourceBbox || null,
+    guideBboxes: pd.params?.guideBboxes || null,
+  };
+}
+
+export async function writeSplitAuditToProject(projectPath, partDesignId, auditJsonPath, {boardPath = '', outputPath = ''} = {}) {
+  const srcKit = path.resolve(projectPath);
+  const outKit = path.resolve(outputPath || projectPath);
+  const auditAbs = path.resolve(auditJsonPath);
+  const auditDir = path.dirname(auditAbs);
+  const payload = JSON.parse(await fs.readFile(auditAbs, 'utf8'));
+
+  const {project: p, files} = await unpackProject(await fs.readFile(srcKit));
+  const g = ensureNodeGraph(p);
+  const pd = getNode(g, partDesignId);
+  if (!pd || pd.type !== 'part_design') {
+    throw Error(`part_design node not found: ${partDesignId}`);
+  }
+
+  const rawDims = payload.dimensionScores && typeof payload.dimensionScores === 'object' ? payload.dimensionScores : {};
+  const dimWeights = [
+    ['anti_hallucination', 0.30],
+    ['topology_layout', 0.25],
+    ['proportion_silhouette', 0.20],
+    ['assembly_isolation', 0.15],
+    ['style_albedo', 0.10],
+  ];
+  const dimensionScores = {};
+  let wSum = 0;
+  let wTotal = 0;
+  for (const [key, w] of dimWeights) {
+    const val = Number(rawDims[key]);
+    if (Number.isFinite(val)) {
+      const clamped = Math.max(0, Math.min(100, val));
+      dimensionScores[key] = Number(clamped.toFixed(1));
+      wSum += clamped * w;
+      wTotal += w;
+    }
+  }
+
+  let finalScore = Number.isFinite(Number(payload.score)) ? Math.max(0, Math.min(100, Number(payload.score))) : 0;
+  if (wTotal >= 0.99) {
+    const weighted = wSum / wTotal;
+    finalScore = Number.isFinite(Number(payload.score))
+      ? Number(((finalScore + weighted) / 2).toFixed(1))
+      : Number(weighted.toFixed(1));
+  } else {
+    finalScore = Number(finalScore.toFixed(1));
+  }
+
+  const defects = Array.isArray(payload.defects)
+    ? payload.defects.slice(0, 12).map(d => ({
+        id: String(d?.id || ''),
+        code: String(d?.code || d?.type || 'SPLIT_DEFECT').trim(),
+        severity: Number.isFinite(Number(d?.severity)) ? Math.max(0, Math.min(1, Number(d.severity))) : 0.7,
+        view: String(d?.view || 'candidate').trim(),
+        cause: String(d?.cause || d?.description || '').trim().slice(0, 300),
+        fixAction: String(d?.fixAction || d?.fix_action || '').trim().slice(0, 300),
+      }))
+    : [];
+
+  const hasHallucinatedBase = Boolean(payload.hasHallucinatedBase) || defects.some(
+    d => /HALLUCINATED_BASE|MERGED_DISCONNECTED/i.test(d.code) && d.severity >= 0.6
+  );
+  const bomOverGrouped = Boolean(payload.bomOverGrouped) || defects.some(
+    d => /OVER_GROUPED_BOM/i.test(d.code)
+  );
+  if (hasHallucinatedBase || bomOverGrouped) {
+    finalScore = Math.min(finalScore, 69);
+  }
+
+  const threshold = Number.isFinite(Number(pd.params?.splitThreshold))
+    ? Math.max(60, Math.min(98, Number(pd.params.splitThreshold)))
+    : 85;
+  const passed = finalScore >= threshold && !hasHallucinatedBase && !bomOverGrouped;
+
+  let boardDoc = null;
+  const cliBoard = String(boardPath || '').trim();
+  const jsonBoard = String(payload.boardPath || payload.board_path || '').trim();
+  const boardAbs = cliBoard
+    ? path.resolve(cliBoard)
+    : jsonBoard
+      ? path.resolve(auditDir, jsonBoard)
+      : '';
+  if (boardAbs && fsSync.existsSync(boardAbs)) {
+    const bBytes = new Uint8Array(await fs.readFile(boardAbs));
+    const bExt = path.extname(boardAbs).slice(1) || 'png';
+    const bInfo = await inspectImage(bBytes, bExt);
+    const reg = await registerGraphDocument(p, files, path.basename(boardAbs), bBytes, `${pd.id}-split-board`);
+    boardDoc = {...reg, mime: bInfo.mime, width: bInfo.width, height: bInfo.height};
+  }
+
+  const auditEntry = {
+    score: finalScore,
+    threshold,
+    passed,
+    imageSha256: pd.data?.image?.sha256 || '',
+    revisionId: pd.data?.selectedRevisionId || '',
+    bomOverGrouped,
+    hasHallucinatedBase,
+    summary: String(payload.auditSummary || payload.summary || '').trim().slice(0, 1200),
+    dimensionScores,
+    defects,
+    repairActions: Array.isArray(payload.repairActions) ? payload.repairActions.map(x => String(x)).slice(0, 8) : [],
+    recommendedFixPrompt: String(payload.recommendedFixPrompt || '').trim().slice(0, 800),
+    suggestedSubParts: Array.isArray(payload.suggestedSubParts) ? payload.suggestedSubParts.map(x => String(x)).slice(0, 8) : [],
+    boardImage: boardDoc,
+    evaluatedAt: new Date().toISOString(),
+  };
+
+  pd.data.splitAudit = auditEntry;
+  pd.data.splitAuditHistory = Array.isArray(pd.data.splitAuditHistory) ? pd.data.splitAuditHistory : [];
+  pd.data.splitAuditHistory.push({
+    score: auditEntry.score,
+    threshold: auditEntry.threshold,
+    passed: auditEntry.passed,
+    revisionId: auditEntry.revisionId,
+    bomOverGrouped: auditEntry.bomOverGrouped,
+    hasHallucinatedBase: auditEntry.hasHallucinatedBase,
+    summary: auditEntry.summary,
+    boardImage: auditEntry.boardImage,
+    evaluatedAt: auditEntry.evaluatedAt,
+  });
+  if (pd.data.splitAuditHistory.length > 8) {
+    pd.data.splitAuditHistory = pd.data.splitAuditHistory.slice(-8);
+  }
+
+  pruneUnusedGraphDocuments(p, files);
+  const packed = await packProject(p, files);
+  await atomicWrite(outKit, Buffer.from(packed.bytes));
+  return {
+    ok: true,
+    output: outKit,
+    partDesignId: pd.id,
+    splitAudit: auditEntry,
+  };
+}
+
+export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDirArg) {
+  const srcKit = path.resolve(projectPath);
+  const wDir = path.resolve(workDirArg);
+  await fs.mkdir(wDir, {recursive: true});
+
+  const {project: p, files} = await unpackProject(await fs.readFile(srcKit));
+  const g = ensureNodeGraph(p);
+  const vn = getNode(g, viewsNodeId);
+  if (!vn || !['part_views', 'balance_views'].includes(vn.type)) {
+    throw Error(`part_views/balance_views node not found: ${viewsNodeId}`);
+  }
+
+  const vKeys = getViewKeysForNode(vn);
+  const viewPaths = {};
+  const missingViews = [];
+  for (const vk of vKeys) {
+    const vdoc = vn.data?.views?.[vk];
+    if (!vdoc?.path || !files.has(vdoc.path)) {
+      missingViews.push(vk);
+      continue;
+    }
+    const ext = path.extname(vdoc.path) || '.png';
+    const outFile = path.join(wDir, `${vn.id}_${vk}${ext}`);
+    await fs.writeFile(outFile, files.get(vdoc.path));
+    viewPaths[vk] = outFile;
+  }
+  if (missingViews.length > 0) {
+    throw Error(`多视图节点 ${vn.id} 尚未生成完整 ${vKeys.length} 视图（缺少: ${missingViews.join(', ')}），请先完成「做视图」。`);
+  }
+
+  const srcEdge = incomingEdges(g, vn.id, 'source')[0];
+  const srcNode = srcEdge ? getNode(g, srcEdge.fromNode) : null;
+  const fallbackSrc = g.nodes.find(x => x.type === 'source_image' && x.data?.image?.path && files.has(x.data.image.path)) || null;
+  const refDoc = (srcNode?.data?.image?.path && files.has(srcNode.data.image.path))
+    ? srcNode.data.image
+    : (fallbackSrc?.data?.image || null);
+  let designPath = '';
+  if (refDoc?.path && files.has(refDoc.path)) {
+    const dExt = path.extname(refDoc.path) || '.png';
+    designPath = path.join(wDir, `${vn.id}_ref_design${dExt}`);
+    await fs.writeFile(designPath, files.get(refDoc.path));
+  }
+
+  const threshold = Number.isFinite(Number(vn.params?.viewsThreshold))
+    ? Math.max(60, Math.min(98, Number(vn.params.viewsThreshold)))
+    : 85;
+  const symmetryX = Boolean(srcNode?.type === 'part_design' ? srcNode.params?.symmetryX : false);
+  const outBoardPath = path.join(wDir, `${vn.id}_views_audit_board.png`);
+  const outMetricsPath = path.join(wDir, `${vn.id}_views_audit_metrics.json`);
+
+  const gen = await generateViewsAuditBoardAndMetrics({
+    viewsMap: viewPaths,
+    designPath,
+    outBoardPath,
+    outMetricsPath,
+    partId: vn.id,
+    partName: vn.params?.partName || vn.id,
+    threshold,
+    symmetryX,
+    workDir: wDir,
+  });
+
+  return {
+    ok: true,
+    viewsNodeId: vn.id,
+    nodeType: vn.type,
+    partName: vn.params?.partName || vn.id,
+    viewKeys: vKeys,
+    threshold,
+    symmetryX,
+    viewsSignature: computeViewsSignature(vn),
+    quantScore: gen.quantScore,
+    quantMetrics: gen.metrics,
+    autoDefects: gen.autoDefects,
+    suspectViews: gen.suspectViews,
+    board_path: gen.boardPath || outBoardPath,
+    metrics_path: gen.metricsPath || outMetricsPath,
+    view_paths: viewPaths,
+    design_image_path: designPath,
+  };
+}
+
+export async function writeViewsAuditToProject(
+  projectPath,
+  viewsNodeId,
+  auditJsonPath,
+  {metricsPath = '', boardPath = '', outputPath = ''} = {}
+) {
+  const srcKit = path.resolve(projectPath);
+  const outKit = path.resolve(outputPath || projectPath);
+  const auditAbs = path.resolve(auditJsonPath);
+  const auditDir = path.dirname(auditAbs);
+  const payload = JSON.parse(await fs.readFile(auditAbs, 'utf8'));
+
+  const cliMetrics = String(metricsPath || '').trim();
+  const jsonMetrics = String(payload.metricsPath || payload.metrics_path || '').trim();
+  const metricsAbs = cliMetrics
+    ? path.resolve(cliMetrics)
+    : jsonMetrics
+      ? path.resolve(auditDir, jsonMetrics)
+      : '';
+  let quantMetrics = payload.quantMetrics && typeof payload.quantMetrics === 'object' ? payload.quantMetrics : null;
+  if (metricsAbs && fsSync.existsSync(metricsAbs)) {
+    try {
+      quantMetrics = JSON.parse(await fs.readFile(metricsAbs, 'utf8'));
+    } catch {
+      // keep existing quantMetrics fallback
+    }
+  }
+
+  const {project: p, files} = await unpackProject(await fs.readFile(srcKit));
+  const g = ensureNodeGraph(p);
+  const vn = getNode(g, viewsNodeId);
+  if (!vn || !['part_views', 'balance_views'].includes(vn.type)) {
+    throw Error(`part_views/balance_views node not found: ${viewsNodeId}`);
+  }
+  const vKeys = getViewKeysForNode(vn);
+
+  const rawDims = payload.dimensionScores && typeof payload.dimensionScores === 'object' ? payload.dimensionScores : {};
+  const dimWeights = [
+    ['cross_view_alignment', 0.30],
+    ['mirror_orientation', 0.25],
+    ['ortho_purity', 0.20],
+    ['design_fidelity', 0.15],
+    ['detail_albedo_consistency', 0.10],
+  ];
+  const dimensionScores = {};
+  let wSum = 0;
+  let wTotal = 0;
+  for (const [key, w] of dimWeights) {
+    const val = Number(rawDims[key]);
+    if (Number.isFinite(val)) {
+      const clamped = Math.max(0, Math.min(100, val));
+      dimensionScores[key] = Number(clamped.toFixed(1));
+      wSum += clamped * w;
+      wTotal += w;
+    }
+  }
+
+  let vlmScore = Number.isFinite(Number(payload.score)) ? Math.max(0, Math.min(100, Number(payload.score))) : 0;
+  if (wTotal >= 0.99) {
+    const weighted = wSum / wTotal;
+    vlmScore = Number.isFinite(Number(payload.score)) ? (vlmScore + weighted) / 2 : weighted;
+  }
+
+  const qScoreRaw = Number(quantMetrics?.quant_score_pct);
+  const hasQuant = Number.isFinite(qScoreRaw);
+  let finalScore = hasQuant
+    ? Math.min(0.55 * qScoreRaw + 0.45 * vlmScore, qScoreRaw + 10)
+    : vlmScore;
+  finalScore = Number(Math.max(0, Math.min(100, finalScore)).toFixed(1));
+
+  const mapDefect = d => ({
+    id: String(d?.id || ''),
+    code: String(d?.code || d?.type || 'VIEWS_MISALIGNED').trim(),
+    severity: Number.isFinite(Number(d?.severity)) ? Math.max(0, Math.min(1, Number(d.severity))) : 0.75,
+    view: String(d?.view || '').trim(),
+    cause: String(d?.cause || d?.description || '').trim().slice(0, 300),
+    fixAction: String(d?.fixAction || d?.fix_action || '').trim().slice(0, 300),
+  });
+  const mergedDefects = [];
+  const seenDef = new Set();
+  for (const rawD of [...(Array.isArray(quantMetrics?.auto_defects) ? quantMetrics.auto_defects : []), ...(Array.isArray(payload.defects) ? payload.defects : [])]) {
+    const md = mapDefect(rawD);
+    const dk = `${md.code.toUpperCase()}::${md.view.toLowerCase()}`;
+    if (seenDef.has(dk)) continue;
+    seenDef.add(dk);
+    mergedDefects.push(md);
+    if (mergedDefects.length >= 16) break;
+  }
+
+  const quantHardFail = Boolean(
+    hasQuant && (
+      Number(quantMetrics.mirror_pair_score_pct ?? 100) < 72 ||
+      Number(quantMetrics.visual_hull_consistency_pct ?? 100) < 74 ||
+      Number(quantMetrics.xyz_box_closure_pct ?? 100) < 72 ||
+      qScoreRaw < 72
+    )
+  );
+  const fatalDefect = mergedDefects.some(d =>
+    /SIDE_MIRROR_NOT_FLIPPED|BACK_NOT_MIRRORED|TOP_BOTTOM_AXIS_FLIPPED|TOP_ORIENTATION_WRONG|MIRROR_NOT_FLIPPED|CROSS_VIEW_CONTRADICTION/i.test(d.code) ||
+    (/NON_ORTHO_PERSPECTIVE|Z_LEVEL_MISALIGNED|DESIGN_DRIFT|XYZ_ASPECT_MISMATCH|EMPTY_OR_BLANK_VIEW/i.test(d.code) && d.severity >= 0.7)
+  );
+  const hasFatalMisalignment = Boolean(payload.hasFatalMisalignment || fatalDefect || quantHardFail);
+  if (hasFatalMisalignment) {
+    finalScore = Math.min(finalScore, 69);
+  }
+
+  const threshold = Number.isFinite(Number(vn.params?.viewsThreshold))
+    ? Math.max(60, Math.min(98, Number(vn.params.viewsThreshold)))
+    : 85;
+  const passed = finalScore >= threshold && !hasFatalMisalignment;
+
+  const validViewSet = new Set(vKeys);
+  const repairViewSet = new Set();
+  for (const rv of Array.isArray(payload.repairViews) ? payload.repairViews : []) {
+    const k = String(rv || '').trim().toLowerCase();
+    if (validViewSet.has(k)) repairViewSet.add(k);
+  }
+  for (const d of mergedDefects) {
+    const k = String(d.view || '').trim().toLowerCase();
+    if (validViewSet.has(k) && (d.severity >= 0.55 || hasFatalMisalignment)) repairViewSet.add(k);
+  }
+  for (const sv of Array.isArray(quantMetrics?.suspect_views) ? quantMetrics.suspect_views : []) {
+    const k = String(sv || '').trim().toLowerCase();
+    if (validViewSet.has(k)) repairViewSet.add(k);
+  }
+  const repairViews = [...repairViewSet];
+
+  let boardDoc = null;
+  const cliBoard = String(boardPath || '').trim();
+  const jsonBoard = String(payload.boardPath || payload.board_path || quantMetrics?.board_path || '').trim();
+  const boardAbs = cliBoard
+    ? path.resolve(cliBoard)
+    : jsonBoard
+      ? path.resolve(auditDir, jsonBoard)
+      : '';
+  if (boardAbs && fsSync.existsSync(boardAbs)) {
+    const bBytes = new Uint8Array(await fs.readFile(boardAbs));
+    const bExt = path.extname(boardAbs).slice(1) || 'png';
+    const bInfo = await inspectImage(bBytes, bExt);
+    const reg = await registerGraphDocument(p, files, path.basename(boardAbs), bBytes, `${vn.id}-views-board`);
+    boardDoc = {...reg, mime: bInfo.mime, width: bInfo.width, height: bInfo.height};
+  }
+
+  const compactMetrics = quantMetrics
+    ? {
+        mirror_pair_score_pct: quantMetrics.mirror_pair_score_pct ?? null,
+        visual_hull_consistency_pct: quantMetrics.visual_hull_consistency_pct ?? null,
+        xyz_box_closure_pct: quantMetrics.xyz_box_closure_pct ?? null,
+        z_profile_consistency_pct: quantMetrics.z_profile_consistency_pct ?? null,
+        canvas_z_align_pct: quantMetrics.canvas_z_align_pct ?? null,
+        x_fb_match_pct: quantMetrics.x_fb_match_pct ?? null,
+        y_lr_match_pct: quantMetrics.y_lr_match_pct ?? null,
+        top_aspect_closure_pct: quantMetrics.top_aspect_closure_pct ?? null,
+        front_back_mirror_pct: quantMetrics.pair_details?.front_back?.mirror_iou_pct ?? null,
+        left_right_mirror_pct: quantMetrics.pair_details?.left_right?.mirror_iou_pct ?? null,
+        top_bottom_mirror_pct: quantMetrics.pair_details?.top_bottom?.mirror_iou_pct ?? null,
+        view_reproj_pct: quantMetrics.view_reproj_pct || null,
+      }
+    : null;
+
+  const auditEntry = {
+    score: finalScore,
+    threshold,
+    passed,
+    viewsSignature: computeViewsSignature(vn),
+    quantScore: hasQuant ? Number(qScoreRaw.toFixed(1)) : null,
+    quantMetrics: compactMetrics,
+    vlmScore: Number(Math.max(0, Math.min(100, vlmScore)).toFixed(1)),
+    dimensionScores,
+    hasFatalMisalignment,
+    summary: String(payload.auditSummary || payload.summary || '').trim().slice(0, 1200),
+    defects: mergedDefects,
+    repairViews,
+    repairActions: Array.isArray(payload.repairActions) ? payload.repairActions.map(x => String(x)).slice(0, 8) : [],
+    recommendedFixPrompt: String(payload.recommendedFixPrompt || '').trim().slice(0, 800),
+    boardImage: boardDoc,
+    evaluatedAt: new Date().toISOString(),
+  };
+
+  vn.data.viewsAudit = auditEntry;
+  vn.data.viewsAuditHistory = Array.isArray(vn.data.viewsAuditHistory) ? vn.data.viewsAuditHistory : [];
+  vn.data.viewsAuditHistory.push({
+    score: auditEntry.score,
+    quantScore: auditEntry.quantScore,
+    threshold: auditEntry.threshold,
+    passed: auditEntry.passed,
+    hasFatalMisalignment: auditEntry.hasFatalMisalignment,
+    repairViews: auditEntry.repairViews,
+    summary: auditEntry.summary,
+    boardImage: auditEntry.boardImage,
+    evaluatedAt: auditEntry.evaluatedAt,
+  });
+  if (vn.data.viewsAuditHistory.length > 8) {
+    vn.data.viewsAuditHistory = vn.data.viewsAuditHistory.slice(-8);
+  }
+
+  pruneUnusedGraphDocuments(p, files);
+  const packed = await packProject(p, files);
+  await atomicWrite(outKit, Buffer.from(packed.bytes));
+  return {
+    ok: true,
+    output: outKit,
+    viewsNodeId: vn.id,
+    viewsAudit: auditEntry,
   };
 }
 
@@ -942,15 +1589,27 @@ async function main() {
         };
         node.data.confirmed = false;
         node.data.confirmedRevisionId = '';
+        if (node.data.splitAudit) {
+          node.data.splitAuditHistory = Array.isArray(node.data.splitAuditHistory) ? node.data.splitAuditHistory : [];
+          node.data.splitAuditHistory.push(node.data.splitAudit);
+          if (node.data.splitAuditHistory.length > 8) {
+            node.data.splitAuditHistory = node.data.splitAuditHistory.slice(-8);
+          }
+          node.data.splitAudit = null;
+        }
         node.data.completedStamp = nodeInputStamp(g, node.id);
         continue;
       }
       if (node.type === 'part_views' && Number(item.viewCount) === 6) {
         node.params.viewCount = 6;
       }
+      if (node.type === 'balance_views' && [3, 4, 6].includes(Number(item.viewCount))) {
+        node.params.viewCount = Number(item.viewCount);
+      }
       const requiredKeys = getViewKeysForNode(node);
-      const allowedKeys = node.type === 'balance_views' ? GRAPH_VIEWS_3 : GRAPH_VIEWS_6;
+      const allowedKeys = node.type === 'balance_views' ? [...new Set([...GRAPH_VIEWS_6, ...GRAPH_VIEWS_3])] : GRAPH_VIEWS_6;
       node.data.views ??= {};
+      let updatedAnyView = false;
       for (const k of allowedKeys) {
         if (!item.views?.[k]) continue;
         const imgAbs = path.resolve(baseDir, item.views[k]);
@@ -959,9 +1618,24 @@ async function main() {
         const info = await inspectImage(imgBytes, ext);
         const doc = await registerGraphDocument(p, files, path.basename(imgAbs), imgBytes, `${node.id}-${k}`);
         node.data.views[k] = {...doc, mime: info.mime, width: info.width, height: info.height};
+        updatedAnyView = true;
+      }
+      if (updatedAnyView) {
+        node.data.confirmed = false;
+        if (node.data.viewsAudit) {
+          node.data.viewsAuditHistory = Array.isArray(node.data.viewsAuditHistory) ? node.data.viewsAuditHistory : [];
+          node.data.viewsAuditHistory.push(node.data.viewsAudit);
+          if (node.data.viewsAuditHistory.length > 8) {
+            node.data.viewsAuditHistory = node.data.viewsAuditHistory.slice(-8);
+          }
+          node.data.viewsAudit = null;
+        }
       }
       if (requiredKeys.every(k => node.data.views?.[k]?.sha256)) {
         node.data.completedStamp = nodeInputStamp(g, node.id);
+        if (node.type === 'balance_views' && node.params?.requireConfirm) {
+          node.data.confirmed = false;
+        }
       }
     }
 
@@ -1020,6 +1694,56 @@ async function main() {
     const packed = await packProject(p, files);
     await atomicWrite(outKit, Buffer.from(packed.bytes));
     console.log(JSON.stringify({ok: true, output: outKit, result: summary}, null, 2));
+    return;
+  }
+
+  if (cmd === 'prepare-split-audit') {
+    if (!arg1 || !arg2 || !process.argv[5]) {
+      throw Error('Usage: node scripts/node-graph-cli.mjs prepare-split-audit <project.mgem> <partDesignId> <workDir>');
+    }
+    const res = await prepareSplitAuditForNode(arg1, arg2, process.argv[5]);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === 'write-split-audit') {
+    const rest = process.argv.slice(3);
+    const [projArg, pdArg, auditJsonArg] = rest;
+    if (!projArg || !pdArg || !auditJsonArg) {
+      throw Error('Usage: node scripts/node-graph-cli.mjs write-split-audit <project.mgem> <partDesignId> <audit.json> [--board <board.png>] [--output <output.mgem>]');
+    }
+    const boardIdx = rest.indexOf('--board');
+    const outIdx = rest.indexOf('--output');
+    const boardPath = boardIdx >= 0 && rest[boardIdx + 1] ? rest[boardIdx + 1] : '';
+    const outMgem = outIdx >= 0 && rest[outIdx + 1] ? rest[outIdx + 1] : projArg;
+    const res = await writeSplitAuditToProject(projArg, pdArg, auditJsonArg, {boardPath, outputPath: outMgem});
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === 'prepare-views-audit') {
+    if (!arg1 || !arg2 || !process.argv[5]) {
+      throw Error('Usage: node scripts/node-graph-cli.mjs prepare-views-audit <project.mgem> <viewsNodeId> <workDir>');
+    }
+    const res = await prepareViewsAuditForNode(arg1, arg2, process.argv[5]);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === 'write-views-audit') {
+    const rest = process.argv.slice(3);
+    const [projArg, vnArg, auditJsonArg] = rest;
+    if (!projArg || !vnArg || !auditJsonArg) {
+      throw Error('Usage: node scripts/node-graph-cli.mjs write-views-audit <project.mgem> <viewsNodeId> <audit.json> [--metrics <metrics.json>] [--board <board.png>] [--output <output.mgem>]');
+    }
+    const metIdx = rest.indexOf('--metrics');
+    const boardIdx = rest.indexOf('--board');
+    const outIdx = rest.indexOf('--output');
+    const metricsPath = metIdx >= 0 && rest[metIdx + 1] ? rest[metIdx + 1] : '';
+    const boardPath = boardIdx >= 0 && rest[boardIdx + 1] ? rest[boardIdx + 1] : '';
+    const outMgem = outIdx >= 0 && rest[outIdx + 1] ? rest[outIdx + 1] : projArg;
+    const res = await writeViewsAuditToProject(projArg, vnArg, auditJsonArg, {metricsPath, boardPath, outputPath: outMgem});
+    console.log(JSON.stringify(res, null, 2));
     return;
   }
 

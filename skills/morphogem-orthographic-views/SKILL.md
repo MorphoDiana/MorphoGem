@@ -5,7 +5,11 @@ description: MorphoGem 节点式 2D 转 3D 正交多视图拆解核心法则（�
 
 # MorphoGem 正交多视图拆解规范 (Orthographic Multi-View Decomposition)
 
-本规范定义了将 2D 角色/道具立绘（或上游 `part_design` 细化母版）拆解为正交四视图（`front` / `left` / `right` / `back`）、正交六视图（`front` / `left` / `right` / `back` / `top` / `bottom`，适用于硬表面与未来 BlenderMCP 精准三维建模）与全身比例三视图（`front` / `side` / `back`）的几何与结构标准。
+本规范定义了将 2D 角色/机械/建筑立绘（或上游 `part_design` 细化母版）拆解为**整机前置正交蓝图（`balance_views` 支持 3 / 4 / 6 视）**、单件正交四视图（`front` / `left` / `right` / `back`）与六视图（`front` / `left` / `right` / `back` / `top` / `bottom`）的几何与结构标准。
+
+## 0. 复杂模型「先整机视图 → 再拆件」前置定位规则
+- 当画布启用前置整机视图（`balance_views` 连到 `auto_split`）时，**先完整画好整机正/左/右/背（+ 顶 `top` / 底 `bottom`）正交视图**，锁死全机空间高度、背面遮挡与各附属组件在屋顶/甲板上的真实独立坐标。
+- 尤其在 `top` 顶视图（Blender `NumPad 7` 俯视，正面朝下 `↓`、X 轴与 `front` 严格对齐）中，**务必把彼此分离的子建筑、炮塔、天线底座之间的空隙交代明确**，作为下游 `auto_split` 与拆分结构审计的最高空间真值。
 
 ## 1. 输入参考图职责严格分离
 
@@ -47,3 +51,12 @@ description: MorphoGem 节点式 2D 转 3D 正交多视图拆解核心法则（�
   - 成对翅膀在 `front` / `back` 中以水平对称展开绘制，并在 `left` / `right` 侧视图中清晰表现羽毛层叠或机械骨架的真实前后厚度（切勿画成无厚度纸片）。
 - **手持武器/独立道具 (`Weapons / Props`)**：
   - 100% 移除握持的手指与人物肢体，补全握柄防滑纹与护手结构；长杆/刀剑主轴必须在画面中心严格 90° 垂直竖立（严禁 45° 斜放），侧面交代剑脊、护手与宝石凸起厚度。
+
+## 4. 3D 视觉壳（Visual Hull）投影闭合与多视对齐返工规范
+
+1. **三组正交对偶镜像闭环自检**：
+   - **正 vs 背 (`front <-> back`)**：不对称结构、`topY / bottomY` 高度分布与横向总宽 X 在 `flip_x(back)` 后必须与 `front` 严丝合缝（杜绝未水平翻转的 `BACK_NOT_MIRRORED`）。
+   - **左 vs 右 (`left <-> right`)**：`left`（正面朝左 `<--`）与 `flip_x(right)`（`right` 正面朝右 `-->`）轮廓必须严格互补一致（严禁两侧均朝同一方向造成 `SIDE_MIRROR_NOT_FLIPPED`）。
+   - **顶 vs 底 (`top <-> bottom`, `NumPad 7`)**：`top` 的左右 X 轴严格与 `front` 同向、正面朝向画面下方 `↓`；`bottom` 的左右 X 轴同样与 `front` 同向、正面朝向画面上方 `↑`（即 `flip_y(top)` 对应 `bottom`）。同时 `top` 宽高比 `X / Y` 必须与 `front` 宽和 `left` 宽比值闭合（防旋转 90° 导致 `TOP_ORIENTATION_WRONG`）。
+2. **定点修补原则 (`repairViews`)**：
+   - 当下游结构打分 `views_audit` 给出 `views_audit_board.png` 与 `repairViews` 列表时，**锁定已对齐的 `front` 锚点及合格视角不动**（从 `graph_inputs` 复用），只针对性重绘 `repairViews` 错位视角，并将全部视角一同重新运行 `align_views.py` 对齐写回 `.mgem`。

@@ -13,6 +13,7 @@ import {
   AGY_STAGE_IDS,
   AGY_SESSION_STAGES,
   effectiveThresholdForStage,
+  getViewKeysForNode,
   ensureNodeGraph,
   getNode,
   resolveUpstreamMeshNode,
@@ -27,7 +28,12 @@ import {
   buildGraphStatusSummary,
   buildMasterSessionPrompt,
 } from './public/node-graph-prompts.mjs';
-import {exportInputsForProject, runScoreBlenderNode} from './scripts/node-graph-cli.mjs';
+import {
+  exportInputsForProject,
+  prepareSplitAuditForNode,
+  prepareViewsAuditForNode,
+  runScoreBlenderNode,
+} from './scripts/node-graph-cli.mjs';
 
 const execFileAsync = promisify(execFile);
 const defaultAppRoot = path.dirname(fileURLToPath(import.meta.url));
@@ -416,6 +422,36 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         }
       }
       out[mn.id] = entry;
+    }
+    const designNodes = (graph.nodes || []).filter(
+      n => n.type === 'part_design' && (!idSet || idSet.has(n.id))
+    );
+    for (const pd of designNodes) {
+      const candidates = [
+        path.join(workDir, 'graph_inputs', `${pd.id}_latest_split_audit_board.png`),
+        path.join(workDir, `split_audit_${pd.id}`, `${pd.id}_split_audit_board.png`),
+      ];
+      const existingBoard = candidates.find(fp => fsSync.existsSync(fp)) || '';
+      if (existingBoard) {
+        out[pd.id] = {
+          latestSplitAuditBoardPath: existingBoard.replace(/\\/g, '/'),
+        };
+      }
+    }
+    const viewNodes = (graph.nodes || []).filter(
+      n => (n.type === 'part_views' || n.type === 'balance_views') && (!idSet || idSet.has(n.id))
+    );
+    for (const vn of viewNodes) {
+      const candidates = [
+        path.join(workDir, 'graph_inputs', `${vn.id}_latest_views_audit_board.png`),
+        path.join(workDir, `views_audit_${vn.id}`, `${vn.id}_views_audit_board.png`),
+      ];
+      const existingBoard = candidates.find(fp => fsSync.existsSync(fp)) || '';
+      if (existingBoard) {
+        out[vn.id] = {
+          latestViewsAuditBoardPath: existingBoard.replace(/\\/g, '/'),
+        };
+      }
     }
     return out;
   }
@@ -813,6 +849,29 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         ? `- Round ${round} dispatched 0 workers.`
         : `- 第 ${round} 轮尚未派发任何子会话。`);
     }
+    if (summary?.unpassedSplitAudits?.length) {
+      lines.push(isEn ? '- Unpassed Split Structural Audits on Disk (.mgem):' : '- 磁盘 `.mgem` 尚未通过结构打分审计的拆分件:');
+      for (const pd of summary.unpassedSplitAudits) {
+        const actions = (pd.splitRepairActions || []).slice(0, 3).join(' | ');
+        lines.push(
+          `  * ${pd.id} (${pd.partName}, threshold>=${pd.splitThreshold}%): score=${pd.splitAuditScore ?? 'unaudited'}%` +
+          (pd.bomOverGrouped ? ' [BOM_OVER_GROUPED]' : '') +
+          (actions ? ` | repair: ${actions}` : '')
+        );
+      }
+    }
+    if (summary?.unpassedViewsAudits?.length) {
+      lines.push(isEn ? '- Unpassed Multi-View Alignment Audits on Disk (.mgem):' : '- 磁盘 `.mgem` 尚未通过多视结构对齐审计的视图节点:');
+      for (const vn of summary.unpassedViewsAudits) {
+        const repV = (vn.viewsRepairViews || []).join(',');
+        const actions = (vn.viewsRepairActions || []).slice(0, 3).join(' | ');
+        lines.push(
+          `  * ${vn.id} (${vn.partName}, threshold>=${vn.viewsThreshold}%): score=${vn.viewsAuditScore ?? 'unaudited'}%, quant=${vn.viewsAuditQuantScore ?? '--'}%` +
+          (repV ? ` | repairViews=[${repV}]` : '') +
+          (actions ? ` | repair: ${actions}` : '')
+        );
+      }
+    }
     if (summary?.unpassedScorers?.length) {
       lines.push(isEn ? '- Unpassed Scorer Thresholds on Disk (.mgem):' : '- 磁盘 `.mgem` 尚未达标的打分节点:');
       for (const sc of summary.unpassedScorers) {
@@ -831,10 +890,111 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   }
 
   function evaluateGoalGroundTruth(graphSummary, runDispatches = [], {intentStage = null, targetNodeIds = [], userMessage = ''} = {}) {
-    if (!graphSummary || !graphSummary.counts?.scorersTotal) {
+    if (!graphSummary) {
       return {okToComplete: true, reason: ''};
     }
     const msgText = String(userMessage || '');
+    const touchedIds = new Set(Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : []);
+    for (const d of runDispatches) {
+      for (const id of d.targetNodeIds || []) touchedIds.add(id);
+    }
+
+    // 1. Verify Split Structural Audits on audited `part_design` nodes when split workflow is in scope
+    const msgMentionsSplitAudit = /(拆件|拆分|审计|结构|bom|split|audit|hallucinat)/i.test(msgText);
+    const dispatchedSplitOnPd = runDispatches.some(d => d.stage === 'split' && d.status === 'completed' && d.subStage !== 'auto_split');
+    const allAuditedPds = (graphSummary.nodes || []).filter(n => n.type === 'part_design' && n.enableSplitAudit && !n.confirmed);
+    const shouldVerifySplits = Boolean(
+      allAuditedPds.length > 0 && (
+        intentStage === 'split' ||
+        dispatchedSplitOnPd ||
+        (msgMentionsSplitAudit && intentStage !== 'clay' && intentStage !== 'uv_coloring' && intentStage !== 'views') ||
+        (!intentStage && ['split', 'scoring'].includes(graphSummary.nextStage) && graphSummary.nextSubStage !== 'views_audit' && allAuditedPds.some(pd => pd.hasImage && !pd.splitAuditPassed))
+      )
+    );
+    if (shouldVerifySplits) {
+      let relevantPds = touchedIds.size > 0
+        ? allAuditedPds.filter(pd => touchedIds.has(pd.id))
+        : [];
+      if (!relevantPds.length) {
+        relevantPds = allAuditedPds.filter(pd => Boolean(pd.hasImage || pd.splitAuditScore != null || dispatchedSplitOnPd));
+      }
+      if (relevantPds.length > 0) {
+        let lastSplitPdIdx = -1;
+        let lastSplitAuditIdx = -1;
+        runDispatches.forEach((d, idx) => {
+          if (d.stage === 'split' && d.subStage !== 'auto_split' && d.status === 'completed') lastSplitPdIdx = idx;
+          if (d.stage === 'scoring' && d.subStage === 'split_audit' && d.status === 'completed') lastSplitAuditIdx = idx;
+        });
+        if (lastSplitPdIdx >= 0 && lastSplitPdIdx > lastSplitAuditIdx) {
+          return {
+            okToComplete: false,
+            reason: 'A part_design split worker ran without a subsequent fresh split_audit scoring verification. Dispatch a fresh `scoring` worker targeting the part_design node(s) first.',
+          };
+        }
+        const unpassedSplits = relevantPds.filter(pd => pd.hasImage && !pd.splitAuditPassed);
+        if (unpassedSplits.length > 0) {
+          const details = unpassedSplits
+            .map(pd => `${pd.id}[${pd.partName}]=${pd.splitAuditScore ?? 'unaudited'}% < >=${pd.splitThreshold}%${pd.bomOverGrouped ? ' [BOM_OVER_GROUPED]' : ''}`)
+            .join('; ');
+          return {
+            okToComplete: false,
+            reason: `Split structural audit threshold not yet met on disk (${details}).`,
+          };
+        }
+      }
+    }
+
+    // 1.5 Verify Multi-View Alignment Audits on audited `part_views` / `balance_views` nodes when views workflow is in scope
+    const msgMentionsViewsAudit = /(多视图|正交|视图|对齐|镜像|六视图|四视图|view|ortho|align|mirror|hull)/i.test(msgText);
+    const dispatchedViews = runDispatches.some(d => d.stage === 'views' && d.status === 'completed');
+    const allAuditedViews = (graphSummary.nodes || []).filter(
+      n => (n.type === 'part_views' || n.type === 'balance_views') && n.enableViewsAudit && !n.confirmed
+    );
+    const shouldVerifyViews = Boolean(
+      allAuditedViews.length > 0 && (
+        intentStage === 'views' ||
+        dispatchedViews ||
+        (msgMentionsViewsAudit && intentStage !== 'clay' && intentStage !== 'uv_coloring' && intentStage !== 'split') ||
+        (!intentStage && ['views', 'scoring'].includes(graphSummary.nextStage) && graphSummary.nextSubStage !== 'split_audit' && allAuditedViews.some(vn => vn.filledViews >= vn.expectedViews && !vn.viewsAuditPassed))
+      )
+    );
+    if (shouldVerifyViews) {
+      let relevantViews = touchedIds.size > 0
+        ? allAuditedViews.filter(vn => touchedIds.has(vn.id))
+        : [];
+      if (!relevantViews.length) {
+        relevantViews = allAuditedViews.filter(vn => vn.filledViews >= vn.expectedViews || vn.viewsAuditScore != null || dispatchedViews);
+      }
+      if (relevantViews.length > 0) {
+        let lastViewsIdx = -1;
+        let lastViewsAuditIdx = -1;
+        runDispatches.forEach((d, idx) => {
+          if (d.stage === 'views' && d.status === 'completed') lastViewsIdx = idx;
+          if (d.stage === 'scoring' && d.subStage === 'views_audit' && d.status === 'completed') lastViewsAuditIdx = idx;
+        });
+        if (lastViewsIdx >= 0 && lastViewsIdx > lastViewsAuditIdx) {
+          return {
+            okToComplete: false,
+            reason: 'A views worker ran without a subsequent fresh views_audit scoring verification. Dispatch a fresh `scoring` worker targeting the views node(s) first.',
+          };
+        }
+        const unpassedViews = relevantViews.filter(vn => vn.filledViews >= vn.expectedViews && !vn.viewsAuditPassed);
+        if (unpassedViews.length > 0) {
+          const details = unpassedViews
+            .map(vn => `${vn.id}[${vn.partName}]=${vn.viewsAuditScore ?? 'unaudited'}%(quant=${vn.viewsAuditQuantScore ?? '--'}%) < >=${vn.viewsThreshold}%${vn.viewsRepairViews?.length ? ` repairViews=[${vn.viewsRepairViews.join(',')}]` : ''}`)
+            .join('; ');
+          return {
+            okToComplete: false,
+            reason: `Multi-view alignment audit threshold not yet met on disk (${details}).`,
+          };
+        }
+      }
+    }
+
+    // 2. Verify 3D model_scorer thresholds when 3D modeling/scoring is in scope
+    if (!graphSummary.counts?.scorersTotal) {
+      return {okToComplete: true, reason: ''};
+    }
     const msgMentionsQuality = /(白模|上色|材质|建模|打分|评分|阈值|达标|闭环|迭代|clay|color|uv|pbr|score|threshold|pass|goal|loop)/i.test(msgText);
     const dispatchedModeling = runDispatches.some(d => d.stage === 'clay' || d.stage === 'uv_coloring');
     const shouldVerifyScorers = Boolean(
@@ -842,7 +1002,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       intentStage === 'uv_coloring' ||
       dispatchedModeling ||
       (msgMentionsQuality && intentStage !== 'split' && intentStage !== 'views' && intentStage !== 'scoring') ||
-      (!intentStage && ['clay', 'uv_coloring', 'scoring'].includes(graphSummary.nextStage))
+      (!intentStage && ['clay', 'uv_coloring', 'scoring'].includes(graphSummary.nextStage) && graphSummary.nextSubStage !== 'split_audit' && graphSummary.nextSubStage !== 'views_audit')
     );
     if (!shouldVerifyScorers) {
       return {okToComplete: true, reason: ''};
@@ -850,11 +1010,6 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     const allScorers = (graphSummary.nodes || []).filter(n => n.type === 'model_scorer');
     if (!allScorers.length) return {okToComplete: true, reason: ''};
-
-    const touchedIds = new Set(Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : []);
-    for (const d of runDispatches) {
-      for (const id of d.targetNodeIds || []) touchedIds.add(id);
-    }
 
     let relevantScorers = touchedIds.size > 0
       ? allScorers.filter(sc => touchedIds.has(sc.id) || (sc.upstreamModelId && touchedIds.has(sc.upstreamModelId)))
@@ -872,7 +1027,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     let lastScoreIdx = -1;
     runDispatches.forEach((d, idx) => {
       if ((d.stage === 'clay' || d.stage === 'uv_coloring') && d.status === 'completed') lastModelIdx = idx;
-      if (d.stage === 'scoring' && d.status === 'completed') lastScoreIdx = idx;
+      if (d.stage === 'scoring' && d.subStage !== 'split_audit' && d.subStage !== 'views_audit' && d.status === 'completed') lastScoreIdx = idx;
     });
     if (lastModelIdx >= 0 && lastModelIdx > lastScoreIdx) {
       return {
@@ -1246,11 +1401,19 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     }
     const sess = sessions[activeStage];
     const startedMs = Date.now();
+    const isSplitAuditScoring = activeStage === 'scoring' && (
+      selection.subStage === 'split_audit' ||
+      (lockInfo.targetNodeIds.length > 0 && lockInfo.targetNodeIds.every(id => getNode(g, id)?.type === 'part_design'))
+    );
+    const isViewsAuditScoring = activeStage === 'scoring' && !isSplitAuditScoring && (
+      selection.subStage === 'views_audit' ||
+      (lockInfo.targetNodeIds.length > 0 && lockInfo.targetNodeIds.every(id => ['part_views', 'balance_views'].includes(getNode(g, id)?.type)))
+    );
     const dispatchId = `dsp_${crypto.randomUUID().slice(0, 8)}`;
     const dispatchRec = {
       id: dispatchId,
       stage: activeStage,
-      subStage: selection.subStage || activeStage,
+      subStage: isSplitAuditScoring ? 'split_audit' : isViewsAuditScoring ? 'views_audit' : (selection.subStage || activeStage),
       taskBrief: String(userMessage || '').trim(),
       targetNodeIds: lockInfo.targetNodeIds,
       dispatchedBy: String(dispatchedBy || 'direct'),
@@ -1309,7 +1472,67 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       await exportInputsForProject(active.path, inputsDir);
 
       let scoreResults = null;
-      if (activeStage === 'scoring') {
+      let splitAuditInputs = null;
+      let viewsAuditInputs = null;
+      if (activeStage === 'scoring' && isSplitAuditScoring) {
+        const pdNodes = lockInfo.targetNodeIds
+          .map(tid => getNode(g, tid))
+          .filter(n => n?.type === 'part_design');
+        const poolPds = pdNodes.length ? pdNodes : g.nodes.filter(n => n.type === 'part_design' && n.data?.image?.sha256);
+        const readyPds = poolPds.filter(n => Boolean(n.data?.image?.sha256));
+        if (!readyPds.length) {
+          throw Error(
+            locale === 'en'
+              ? 'No split candidate image found on target part_design node. Complete Part Split (`split`) first.'
+              : '目标拆分件节点尚未生成候选设计图，请先派发「拆分图」生成 v1 后再做拆分结构打分。'
+          );
+        }
+        splitAuditInputs = [];
+        for (const pd of readyPds) {
+          sessionMgr?.updateInternalProgress?.(
+            locale === 'en'
+              ? `Preparing 3-column split audit board for ${pd.id}...`
+              : `正在生成拆分件结构诊断板 (${pd.id})…`
+          );
+          const workSplitDir = path.join(projectDir, 'work', `split_audit_${pd.id}`);
+          const prepared = await prepareSplitAuditForNode(active.path, pd.id, workSplitDir);
+          splitAuditInputs.push(prepared);
+          appendSessionLog(activeStage, {
+            kind: 'system',
+            text: `Prepared Split Audit [${pd.id} · ${pd.params?.partName || ''}] (threshold >= ${prepared.threshold}%)`,
+          });
+        }
+      } else if (activeStage === 'scoring' && isViewsAuditScoring) {
+        const vnNodes = lockInfo.targetNodeIds
+          .map(tid => getNode(g, tid))
+          .filter(n => n?.type === 'part_views' || n?.type === 'balance_views');
+        const poolVns = vnNodes.length
+          ? vnNodes
+          : g.nodes.filter(n => (n.type === 'part_views' || n.type === 'balance_views') && getViewKeysForNode(n).every(k => n.data?.views?.[k]?.sha256));
+        const readyVns = poolVns.filter(n => getViewKeysForNode(n).every(k => n.data?.views?.[k]?.sha256));
+        if (!readyVns.length) {
+          throw Error(
+            locale === 'en'
+              ? 'Target multi-view node has not generated all orthographic views yet. Complete Multi-Views (`views`) first.'
+              : '目标多视图节点尚未完整生成全部正交视角，请先派发「做视图」生成完整视图后再做结构对齐打分。'
+          );
+        }
+        viewsAuditInputs = [];
+        for (const vn of readyVns) {
+          sessionMgr?.updateInternalProgress?.(
+            locale === 'en'
+              ? `Computing 3D visual hull & multi-view alignment board for ${vn.id}...`
+              : `正在计算多视图 3D 视觉壳投影与对齐诊断板 (${vn.id})…`
+          );
+          const workViewsDir = path.join(projectDir, 'work', `views_audit_${vn.id}`);
+          const prepared = await prepareViewsAuditForNode(active.path, vn.id, workViewsDir);
+          viewsAuditInputs.push(prepared);
+          appendSessionLog(activeStage, {
+            kind: 'system',
+            text: `Prepared Views Audit [${vn.id} · ${vn.params?.partName || ''}]: Quant=${prepared.quantScore}% (threshold >= ${prepared.threshold}%)`,
+          });
+        }
+      } else if (activeStage === 'scoring') {
         const scorerNodes = [];
         const seenSc = new Set();
         for (const tid of lockInfo.targetNodeIds) {
@@ -1446,7 +1669,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       const existingWorkFiles = await discoverExistingWorkFiles(projectDir, latestG, lockInfo.targetNodeIds);
       const prompt = buildStageSessionPrompt({
         stage: activeStage,
-        subStage: selection.subStage,
+        subStage: isSplitAuditScoring ? 'split_audit' : isViewsAuditScoring ? 'views_audit' : selection.subStage,
         appRoot,
         project: latestProj,
         projectPath: active.path,
@@ -1455,6 +1678,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         locale,
         userMessage,
         scoreResults,
+        splitAuditInputs,
+        viewsAuditInputs,
         existingWorkFiles,
         freshSession: effectiveForceNew,
       });
