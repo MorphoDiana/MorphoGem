@@ -1,10 +1,12 @@
 import fs from 'node:fs/promises';
+import {createWriteStream} from 'node:fs';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import os from 'node:os';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {findBlender, sameOrigin, atomicWrite} from './server-blender.mjs';
+import {findBlender, findBundledPython, sameOrigin, atomicWrite} from './server-blender.mjs';
 import {unpackProject, packProject, zipStore} from './public/mgem-project.mjs';
 import {
   GRAPH_VIEWS_4,
@@ -15,12 +17,449 @@ import {
   incomingEdges,
   nodeInputStamp,
   connectedAssemblyMeshes,
+  connectedLive2DRigNode,
+  registerGraphDocument,
   pruneUnusedGraphDocuments,
 } from './public/node-graph.mjs';
 import {registerMeshCandidatesIntoNode} from './scripts/node-graph-cli.mjs';
-import {DAEMON_STATE_FILE} from './tripo_mcp/daemon.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+const DAEMON_STATE_FILE = process.env.TRIPO_DAEMON_STATE_FILE
+  ? path.resolve(process.env.TRIPO_DAEMON_STATE_FILE)
+  : path.join(root, 'tripo_mcp', '.daemon-state.json');
+
+const PSD2LIVE_RELEASES_API = 'https://api.github.com/repos/tsunehimatoi/psd2live/releases/latest';
+const PSD2LIVE_RELEASES_PAGE = 'https://github.com/tsunehimatoi/psd2live/releases';
+
+let psd2liveInstallState = {
+  state: 'idle', // idle | fetching_meta | downloading | verifying | extracting | done | error
+  percent: 0,
+  downloadedBytes: 0,
+  totalBytes: 0,
+  version: null,
+  assetName: null,
+  sha256Verified: false,
+  binPath: null,
+  error: null,
+  updatedAt: null,
+};
+let activePsd2LiveInstallPromise = null;
+
+function updatePsd2LiveInstallState(patch) {
+  psd2liveInstallState = {
+    ...psd2liveInstallState,
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function getManagedPsd2LiveDir() {
+  const override = String(process.env.MORPHOGEM_PSD2LIVE_DIR || '').trim();
+  if (override) return path.resolve(override);
+  if (process.platform === 'win32') {
+    const localApp = String(process.env.LOCALAPPDATA || '').trim();
+    return localApp
+      ? path.join(localApp, 'MorphoGem', 'tools', 'psd2live')
+      : path.join(os.homedir(), 'AppData', 'Local', 'MorphoGem', 'tools', 'psd2live');
+  }
+  const xdg = String(process.env.XDG_DATA_HOME || '').trim();
+  return xdg
+    ? path.join(xdg, 'MorphoGem', 'tools', 'psd2live')
+    : path.join(os.homedir(), '.local', 'share', 'MorphoGem', 'tools', 'psd2live');
+}
+
+function getExpectedPsd2LiveAssetSuffix() {
+  const plat = process.platform;
+  const arch = process.arch;
+  if (plat === 'win32') {
+    return arch === 'arm64' ? 'windows-arm64-headless.zip' : 'windows-x64-headless.zip';
+  }
+  if (plat === 'darwin') {
+    return arch === 'arm64' ? 'macos-arm64-headless.tar.gz' : 'macos-x86_64-headless.tar.gz';
+  }
+  return arch === 'arm64' ? 'linux-arm64-headless.tar.gz' : 'linux-x64-headless.tar.gz';
+}
+
+function parseSha256Sums(text, targetAssetName) {
+  const targetLow = String(targetAssetName || '').toLowerCase();
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = line.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (!m) continue;
+    const digest = m[1].toLowerCase();
+    const fname = path.basename(m[2].trim()).toLowerCase();
+    if (fname === targetLow) return digest;
+  }
+  return null;
+}
+
+async function scanDirForPsd2LiveBin(baseDir) {
+  try {
+    const st = await fs.stat(baseDir);
+    if (!st.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+
+  try {
+    const metaRaw = await fs.readFile(path.join(baseDir, 'install-meta.json'), 'utf8');
+    const meta = JSON.parse(metaRaw);
+    if (meta?.binPath) {
+      await fs.access(meta.binPath);
+      return meta.binPath;
+    }
+  } catch {
+    // scan directory below
+  }
+
+  const preferred = process.platform === 'win32'
+    ? [
+        'psd2live-headless.exe',
+        'psd2live-headless.bat',
+        'psd2live-headless.cmd',
+        'psd2live.exe',
+        'psd2live.bat',
+        'psd2live.cmd',
+        'PSD2Live-headless.exe',
+        'PSD2Live.exe',
+      ]
+    : ['psd2live-headless', 'psd2live', 'PSD2Live-headless', 'PSD2Live'];
+  const prioMap = new Map(preferred.map((n, i) => [n.toLowerCase(), i]));
+  const hits = [];
+  let jarFallback = null;
+
+  async function walk(dir, depth) {
+    if (depth > 4) return;
+    let entries = [];
+    try {
+      entries = await fs.readdir(dir, {withFileTypes: true});
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        await walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        const low = ent.name.toLowerCase();
+        if (prioMap.has(low)) {
+          hits.push({prio: prioMap.get(low), depth, full});
+        } else if (!jarFallback && /psd2live.*headless.*\.jar$/i.test(ent.name)) {
+          jarFallback = full;
+        }
+      }
+    }
+  }
+
+  await walk(baseDir, 0);
+  if (hits.length) {
+    hits.sort((a, b) => a.prio - b.prio || a.depth - b.depth || a.full.localeCompare(b.full));
+    return hits[0].full;
+  }
+  return jarFallback;
+}
+
+async function probeLocalPsd2LiveStatus() {
+  const managedDir = getManagedPsd2LiveDir();
+  const expectedAssetSuffix = getExpectedPsd2LiveAssetSuffix();
+  let installMeta = null;
+  try {
+    installMeta = JSON.parse(await fs.readFile(path.join(managedDir, 'install-meta.json'), 'utf8'));
+  } catch {
+    installMeta = null;
+  }
+
+  // Fast direct check first (env / managed dir / Python script check fallback)
+  let binPath = null;
+  const envBin = String(process.env.PSD2LIVE_BIN || '').trim();
+  if (envBin) {
+    try {
+      const st = await fs.stat(envBin);
+      if (st.isFile()) binPath = path.resolve(envBin);
+    } catch {}
+  }
+  if (!binPath) {
+    binPath = await scanDirForPsd2LiveBin(managedDir);
+  }
+  if (!binPath) {
+    try {
+      const checkRun = await runLive2DPythonScript('export_psd2live.py', ['--check-status'], {timeoutMs: 15000});
+      const parsed = parseTrailingJson(checkRun.stdout);
+      if (parsed?.ok && parsed.installed && parsed.binPath) {
+        binPath = parsed.binPath;
+      }
+    } catch {
+      // ignore if python check fails
+    }
+  }
+
+  return {
+    ok: true,
+    installed: Boolean(binPath),
+    binPath: binPath || null,
+    managedDir,
+    version: installMeta?.version || null,
+    assetName: installMeta?.assetName || null,
+    sha256Verified: Boolean(installMeta?.sha256Verified),
+    installedAt: installMeta?.installedAt || null,
+    platform: process.platform,
+    arch: process.arch,
+    expectedAssetSuffix,
+    releasesUrl: PSD2LIVE_RELEASES_PAGE,
+    installState: psd2liveInstallState,
+  };
+}
+
+function runSystemArchiveExtract(archivePath, destDir) {
+  return new Promise((resolve, reject) => {
+    const isZip = /\.zip$/i.test(archivePath);
+    let exe;
+    let args;
+    if (process.platform === 'win32' && isZip) {
+      exe = 'powershell.exe';
+      args = [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
+      ];
+    } else if (isZip) {
+      exe = 'unzip';
+      args = ['-q', '-o', archivePath, '-d', destDir];
+    } else {
+      exe = 'tar';
+      args = ['-xzf', archivePath, '-C', destDir];
+    }
+
+    const child = spawn(exe, args, {windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe']});
+    let stderr = '';
+    child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      reject(Error('解压 PSD2Live 安装包超时'));
+    }, 180000);
+    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(Error(`解压失败 (exit ${code})${stderr ? `: ${stderr.trim()}` : ''}`));
+    });
+  });
+}
+
+async function installPsd2LiveHeadless() {
+  if (activePsd2LiveInstallPromise) {
+    return activePsd2LiveInstallPromise;
+  }
+
+  const run = async () => {
+    const managedDir = getManagedPsd2LiveDir();
+    const expectedSuffix = getExpectedPsd2LiveAssetSuffix();
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'morphogem-psd2live-dl-'));
+
+    try {
+      updatePsd2LiveInstallState({
+        state: 'fetching_meta',
+        percent: 2,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        version: null,
+        assetName: null,
+        sha256Verified: false,
+        binPath: null,
+        error: null,
+      });
+
+      const metaResp = await fetch(PSD2LIVE_RELEASES_API, {
+        headers: {
+          'User-Agent': 'MorphoGem-Studio-Updater',
+          'Accept': 'application/vnd.github+json',
+        },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!metaResp.ok) {
+        throw Error(`无法访问 GitHub Releases（HTTP ${metaResp.status}），请检查网络或代理设置`);
+      }
+      const release = await metaResp.json();
+      const version = String(release?.tag_name || 'latest');
+      const assets = Array.isArray(release?.assets) ? release.assets : [];
+
+      const targetAsset = assets.find(a =>
+        String(a?.name || '').toLowerCase().endsWith(expectedSuffix.toLowerCase())
+      );
+      if (!targetAsset?.browser_download_url) {
+        throw Error(`在 PSD2Live ${version} 中未找到适配当前平台的无头包（${expectedSuffix}）`);
+      }
+
+      const sumsAsset = assets.find(a => /^sha256sums\.txt$/i.test(String(a?.name || '')));
+      let expectedSha256 = null;
+      if (sumsAsset?.browser_download_url) {
+        const sumsResp = await fetch(sumsAsset.browser_download_url, {
+          headers: {'User-Agent': 'MorphoGem-Studio-Updater'},
+          signal: AbortSignal.timeout(30000),
+        });
+        if (sumsResp.ok) {
+          expectedSha256 = parseSha256Sums(await sumsResp.text(), targetAsset.name);
+        }
+      }
+
+      const totalBytes = Number(targetAsset.size) || 0;
+      updatePsd2LiveInstallState({
+        state: 'downloading',
+        percent: 5,
+        downloadedBytes: 0,
+        totalBytes,
+        version,
+        assetName: targetAsset.name,
+      });
+
+      const dlResp = await fetch(targetAsset.browser_download_url, {
+        headers: {'User-Agent': 'MorphoGem-Studio-Updater'},
+        signal: AbortSignal.timeout(600000),
+      });
+      if (!dlResp.ok || !dlResp.body) {
+        throw Error(`下载 ${targetAsset.name} 失败（HTTP ${dlResp.status}）`);
+      }
+
+      const contentLen = Number(dlResp.headers.get('content-length')) || totalBytes;
+      const archivePath = path.join(tmpDir, path.basename(targetAsset.name));
+      const hash = crypto.createHash('sha256');
+      const writer = createWriteStream(archivePath);
+      let downloaded = 0;
+
+      const reader = dlResp.body.getReader();
+      try {
+        while (true) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          const chunk = Buffer.from(value);
+          hash.update(chunk);
+          downloaded += chunk.length;
+          if (!writer.write(chunk)) {
+            await new Promise(res => writer.once('drain', res));
+          }
+          const pct = contentLen > 0
+            ? Math.min(84, Math.round(5 + (downloaded / contentLen) * 79))
+            : Math.min(80, 10 + Math.round(downloaded / (1024 * 1024)));
+          updatePsd2LiveInstallState({
+            state: 'downloading',
+            percent: pct,
+            downloadedBytes: downloaded,
+            totalBytes: contentLen || downloaded,
+          });
+        }
+      } finally {
+        await new Promise((res, rej) => {
+          writer.end(err => (err ? rej(err) : res()));
+        });
+      }
+
+      updatePsd2LiveInstallState({state: 'verifying', percent: 86});
+      const actualSha256 = hash.digest('hex').toLowerCase();
+      let sha256Verified = false;
+      if (expectedSha256) {
+        if (actualSha256 !== expectedSha256) {
+          throw Error(
+            `SHA-256 校验失败！预期 ${expectedSha256.slice(0, 16)}…，实际 ${actualSha256.slice(0, 16)}…，已中止安装。`
+          );
+        }
+        sha256Verified = true;
+      }
+
+      updatePsd2LiveInstallState({state: 'extracting', percent: 90, sha256Verified});
+      const stageDir = path.join(tmpDir, 'extracted');
+      await fs.mkdir(stageDir, {recursive: true});
+      await runSystemArchiveExtract(archivePath, stageDir);
+
+      // Move atomically into managedDir
+      await fs.mkdir(path.dirname(managedDir), {recursive: true});
+      const backupDir = `${managedDir}.bak-${Date.now()}`;
+      let hadPrev = false;
+      try {
+        await fs.access(managedDir);
+        await fs.rename(managedDir, backupDir);
+        hadPrev = true;
+      } catch {
+        hadPrev = false;
+      }
+
+      try {
+        await fs.cp(stageDir, managedDir, {recursive: true, force: true});
+        if (hadPrev) {
+          await fs.rm(backupDir, {recursive: true, force: true}).catch(() => {});
+        }
+      } catch (copyErr) {
+        if (hadPrev) {
+          await fs.rm(managedDir, {recursive: true, force: true}).catch(() => {});
+          await fs.rename(backupDir, managedDir).catch(() => {});
+        }
+        throw copyErr;
+      }
+
+      const binPath = await scanDirForPsd2LiveBin(managedDir);
+      if (!binPath) {
+        throw Error(`已解压至 ${managedDir}，但未找到可执行的 psd2live 启动程序`);
+      }
+
+      // Ensure executable bit on Unix
+      if (process.platform !== 'win32' && !/\.jar$/i.test(binPath)) {
+        await fs.chmod(binPath, 0o755).catch(() => {});
+      }
+
+      const installMeta = {
+        version,
+        assetName: targetAsset.name,
+        sizeBytes: downloaded,
+        sha256: actualSha256,
+        sha256Verified,
+        binPath,
+        managedDir,
+        sourceUrl: targetAsset.browser_download_url,
+        license: 'GPL-3.0 (external on-demand user tool, not bundled in MorphoGem)',
+        installedAt: new Date().toISOString(),
+      };
+      await atomicWrite(
+        path.join(managedDir, 'install-meta.json'),
+        Buffer.from(JSON.stringify(installMeta, null, 2) + '\n', 'utf8')
+      );
+
+      updatePsd2LiveInstallState({
+        state: 'done',
+        percent: 100,
+        downloadedBytes: downloaded,
+        totalBytes: contentLen || downloaded,
+        version,
+        assetName: targetAsset.name,
+        sha256Verified,
+        binPath,
+        error: null,
+      });
+
+      return {
+        ok: true,
+        installed: true,
+        ...installMeta,
+        sizeMB: Math.round((downloaded / (1024 * 1024)) * 100) / 100,
+      };
+    } catch (err) {
+      updatePsd2LiveInstallState({
+        state: 'error',
+        error: err?.message || String(err),
+      });
+      throw err;
+    } finally {
+      await fs.rm(tmpDir, {recursive: true, force: true}).catch(() => {});
+    }
+  };
+
+  activePsd2LiveInstallPromise = run().finally(() => {
+    activePsd2LiveInstallPromise = null;
+  });
+  return activePsd2LiveInstallPromise;
+}
 
 function callTripoDaemon(port, token, action, params) {
   return new Promise((resolve, reject) => {
@@ -134,6 +573,277 @@ export async function runGraphExportBlender(kitBytes, assemblyNodeId = '') {
 }
 
 let rigExportBusy = false;
+
+let cachedPythonExe = null;
+let cachedPythonEnvVal = undefined;
+
+function probePythonExecutable(exe, checkPil = false) {
+  return new Promise(resolve => {
+    if (!exe) { resolve(null); return; }
+    const code = checkPil
+      ? 'import sys, PIL; print(sys.executable)'
+      : 'import sys; print(sys.executable)';
+    const child = spawn(exe, ['-c', code], {
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', d => { out += d; });
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      resolve(null);
+    }, 4000);
+    child.on('error', () => { clearTimeout(timer); resolve(null); });
+    child.on('close', exitCode => {
+      clearTimeout(timer);
+      const trimmed = out.trim();
+      resolve(exitCode === 0 && trimmed ? exe : null);
+    });
+  });
+}
+
+export async function findPythonExecutable() {
+  const envPy = process.env.PYTHON || '';
+  if (cachedPythonExe && cachedPythonEnvVal === envPy) {
+    return cachedPythonExe;
+  }
+  const bundled = await findBundledPython().catch(() => null);
+  const rawCandidates = [
+    envPy || null,
+    ...(process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']),
+    bundled,
+  ].filter(Boolean);
+
+  const uniqueCandidates = [...new Set(rawCandidates)];
+  let firstWorking = null;
+  for (const cand of uniqueCandidates) {
+    const hasPil = await probePythonExecutable(cand, true);
+    if (hasPil) {
+      cachedPythonExe = hasPil;
+      cachedPythonEnvVal = envPy;
+      return hasPil;
+    }
+    if (!firstWorking) {
+      const ok = await probePythonExecutable(cand, false);
+      if (ok) firstWorking = ok;
+    }
+  }
+  if (firstWorking) {
+    cachedPythonExe = firstWorking;
+    cachedPythonEnvVal = envPy;
+    return firstWorking;
+  }
+  throw Error('未检测到可用的 Python 3 环境。请安装 Python 3（或通过环境变量 PYTHON 指定可执行路径）后再试。');
+}
+
+function parseTrailingJson(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const first = trimmed.indexOf('{');
+    const last = trimmed.lastIndexOf('}');
+    if (first >= 0 && last > first) {
+      try {
+        return JSON.parse(trimmed.slice(first, last + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+async function runLive2DPythonScript(scriptFilename, scriptArgs, {timeoutMs = 180000} = {}) {
+  const pyExe = await findPythonExecutable();
+  const scriptPath = path.join(root, 'scripts', 'live2d', scriptFilename);
+  try {
+    await fs.access(scriptPath);
+  } catch {
+    throw Error(`缺少 2.5D Python 脚本：scripts/live2d/${scriptFilename}`);
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(pyExe, [scriptPath, ...scriptArgs], {
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', d => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-8000); });
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      reject(Error(`2.5D 脚本执行超时：${scriptFilename}`));
+    }, timeoutMs);
+    child.on('error', e => { clearTimeout(timer); reject(e); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      resolve({code, stdout, stderr});
+    });
+  });
+}
+
+function decodeBase64OrDataUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) throw Error('无效的 Base64 图像数据');
+  const trimmed = raw.trim();
+  const commaIdx = trimmed.indexOf(',');
+  const b64 = trimmed.startsWith('data:') && commaIdx >= 0 ? trimmed.slice(commaIdx + 1) : trimmed;
+  return Buffer.from(b64, 'base64');
+}
+
+function collectDocEntriesDeep(val, out = [], seen = new Set()) {
+  if (!val || typeof val !== 'object' || seen.has(val)) return out;
+  seen.add(val);
+  if (Array.isArray(val)) {
+    for (const item of val) collectDocEntriesDeep(item, out, seen);
+    return out;
+  }
+  if (typeof val.path === 'string' && val.path && (typeof val.sha256 === 'string' || val.path.startsWith('documents/'))) {
+    out.push(val);
+    return out;
+  }
+  for (const child of Object.values(val)) {
+    if (child && typeof child === 'object') collectDocEntriesDeep(child, out, seen);
+  }
+  return out;
+}
+
+function resolveSafeSubpath(baseDir, relPath) {
+  const cleaned = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!cleaned || cleaned.includes('..')) return null;
+  const abs = path.resolve(baseDir, cleaned);
+  if (abs !== baseDir && !abs.startsWith(baseDir + path.sep)) return null;
+  return abs;
+}
+
+async function extractLive2DToTempDir(project, files, targetNodeId, tmpDir) {
+  const g = ensureNodeGraph(project);
+  const conn = connectedLive2DRigNode(g, targetNodeId || null);
+  if (!conn || (!conn.rigNode && !conn.layersNode)) {
+    throw Error('未找到关联的 2.5D Live2D 拆层或绑骨节点');
+  }
+  const {exportNode, rigNode, layersNode, sourceNode} = conn;
+
+  await fs.mkdir(path.join(tmpDir, 'layers'), {recursive: true});
+  await fs.mkdir(path.join(tmpDir, 'generated'), {recursive: true});
+  await fs.mkdir(path.join(tmpDir, 'multiview'), {recursive: true});
+  await fs.mkdir(path.join(tmpDir, 'lighting'), {recursive: true});
+
+  let rigJson = null;
+  if (rigNode?.data?.rigDoc?.path && files.has(rigNode.data.rigDoc.path)) {
+    const rigBytes = files.get(rigNode.data.rigDoc.path);
+    await fs.writeFile(path.join(tmpDir, 'rig.json'), rigBytes);
+    try { rigJson = JSON.parse(Buffer.from(rigBytes).toString('utf8')); } catch {}
+  }
+
+  if (rigNode?.data?.manifestDoc?.path && files.has(rigNode.data.manifestDoc.path)) {
+    await fs.writeFile(path.join(tmpDir, 'manifest.json'), files.get(rigNode.data.manifestDoc.path));
+  }
+
+  const masterDoc = layersNode?.data?.masterImage || sourceNode?.data?.image || null;
+  if (masterDoc?.path && files.has(masterDoc.path)) {
+    await fs.writeFile(path.join(tmpDir, 'generated', 'base_neutral.png'), files.get(masterDoc.path));
+  }
+
+  const rigSrcById = new Map();
+  if (Array.isArray(rigJson?.layers)) {
+    for (const rl of rigJson.layers) {
+      if (rl?.id && rl?.src) rigSrcById.set(rl.id, rl.src);
+    }
+  }
+
+  const layersArr = Array.isArray(layersNode?.data?.layers) ? layersNode.data.layers : [];
+  for (const layer of layersArr) {
+    const doc = layer?.doc;
+    if (!doc?.path || !files.has(doc.path)) continue;
+    const bytes = files.get(doc.path);
+    const rigRel = rigSrcById.get(layer.id);
+    const destFromRig = rigRel ? resolveSafeSubpath(tmpDir, rigRel) : null;
+    if (destFromRig) {
+      await fs.mkdir(path.dirname(destFromRig), {recursive: true});
+      await fs.writeFile(destFromRig, bytes);
+    } else {
+      const fname = path.basename(doc.filename || `${layer.id || 'layer'}.png`);
+      await fs.writeFile(path.join(tmpDir, 'layers', fname), bytes);
+    }
+  }
+
+  if (rigNode?.data?.headMorphDoc?.path && files.has(rigNode.data.headMorphDoc.path)) {
+    await fs.writeFile(path.join(tmpDir, 'multiview', 'head_morph.json'), files.get(rigNode.data.headMorphDoc.path));
+  }
+  if (layersNode?.data?.multiView) {
+    for (const ref of collectDocEntriesDeep(layersNode.data.multiView)) {
+      if (!files.has(ref.path)) continue;
+      const fname = path.basename(ref.filename || path.basename(ref.path));
+      await fs.writeFile(path.join(tmpDir, 'multiview', fname), files.get(ref.path));
+    }
+  }
+  if (layersNode?.data?.lighting) {
+    for (const ref of collectDocEntriesDeep(layersNode.data.lighting)) {
+      if (!files.has(ref.path)) continue;
+      const fname = path.basename(ref.filename || path.basename(ref.path));
+      await fs.writeFile(path.join(tmpDir, 'lighting', fname), files.get(ref.path));
+    }
+  }
+
+  const rawCharId = rigJson?.characterId || layersNode?.params?.characterId || project.name || 'character';
+  const safeCharId = String(rawCharId).replace(/[\\/:*?"<>|\x00-\x1f\s]+/g, '_').trim().slice(0, 80) || 'character';
+  return {charId: rawCharId, safeCharId, exportNode, rigNode, layersNode, rigJson};
+}
+
+async function findActiveSessionProjectPath(projectId) {
+  const sessCandidates = [
+    process.env.MORPHOGEM_SESSION_FILE,
+    process.env.MORPHOGEM_USERDATA_DIR ? path.join(process.env.MORPHOGEM_USERDATA_DIR, 'session.json') : null,
+    path.join(root, 'local', 'session.json'),
+  ].filter(Boolean);
+  for (const sf of sessCandidates) {
+    try {
+      const sess = JSON.parse(await fs.readFile(sf, 'utf8'));
+      if (sess?.active?.id === projectId && sess?.active?.path) {
+        return sess.active.path;
+      }
+    } catch {
+      // ignore missing/invalid session file
+    }
+  }
+  return null;
+}
+
+async function addDirectoryToZipEntries(dirPath, zipPrefix, entries) {
+  try {
+    const list = await fs.readdir(dirPath, {withFileTypes: true});
+    for (const ent of list) {
+      if (!ent.isFile()) continue;
+      const bytes = await fs.readFile(path.join(dirPath, ent.name));
+      entries[`${zipPrefix}/${ent.name}`] = new Uint8Array(bytes);
+    }
+  } catch {
+    // directory absent or empty
+  }
+}
+
+async function addDirectoryRecursiveToZipEntries(dirPath, zipPrefix, entries) {
+  try {
+    const list = await fs.readdir(dirPath, {withFileTypes: true});
+    for (const ent of list) {
+      const full = path.join(dirPath, ent.name);
+      const nextPrefix = zipPrefix ? `${zipPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        await addDirectoryRecursiveToZipEntries(full, nextPrefix, entries);
+      } else if (ent.isFile()) {
+        const bytes = await fs.readFile(full);
+        entries[nextPrefix] = new Uint8Array(bytes);
+      }
+    }
+  } catch {
+    // directory absent or empty
+  }
+}
 
 export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
   const blender = await findBlender();
@@ -655,6 +1365,381 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       } finally {
         rigExportBusy = false;
       }
+    }
+
+    // 4. 2.5D Live2D Rig Quality Audit (`audit_rig.py`) & persist updated manifest/audit back to active `.mgem`
+    if (pathname === '/api/node-graph/live2d/audit' && req.method === 'POST') {
+      const nodeId = String(req.headers['x-node-id'] || '').trim();
+      const rawKit = await readBodyBuffer(req);
+      const {project: p, files} = await unpackProject(rawKit);
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-l2d-audit-'));
+      try {
+        const {rigNode} = await extractLive2DToTempDir(p, files, nodeId, tmp);
+        const run = await runLive2DPythonScript('audit_rig.py', ['--character-dir', tmp, '--json']);
+        const parsed = parseTrailingJson(run.stdout);
+        if (run.code !== 0 && !parsed?.cubismAudit) {
+          throw Error(parsed?.error || run.stderr || `audit_rig.py failed (${run.code})`);
+        }
+        let manifest = parsed;
+        let manifestBytes = null;
+        try {
+          manifestBytes = new Uint8Array(await fs.readFile(path.join(tmp, 'manifest.json')));
+          if (!manifest) manifest = JSON.parse(Buffer.from(manifestBytes).toString('utf8'));
+        } catch {
+          if (manifest) manifestBytes = new Uint8Array(Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
+        }
+        const audit = manifest?.cubismAudit || manifest?.audit || manifest || null;
+
+        let manifestDoc = null;
+        if (rigNode) {
+          rigNode.data ??= {};
+          rigNode.data.audit = audit;
+          if (manifestBytes) {
+            const doc = await registerGraphDocument(p, files, 'manifest.json', manifestBytes, `l2d-manifest-${rigNode.id}`);
+            manifestDoc = {...doc, mime: 'application/json'};
+            rigNode.data.manifestDoc = manifestDoc;
+          }
+          pruneUnusedGraphDocuments(p, files);
+          const activePath = await findActiveSessionProjectPath(p.id);
+          if (activePath) {
+            const packed = await packProject(p, files);
+            await atomicWrite(activePath, Buffer.from(packed.bytes));
+          }
+        }
+
+        sendJson(200, {
+          ok: true,
+          audit,
+          manifest,
+          manifestDoc,
+          rigNodeId: rigNode?.id || null,
+        });
+        return true;
+      } finally {
+        await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
+      }
+    }
+
+    // 5. 2.5D Live2D Cubism PSD + Full Rig Bundle ZIP Export (`pack_cubism_psd.py` + `audit_rig.py`)
+    if (pathname === '/api/node-graph/live2d/export-psd' && req.method === 'POST') {
+      const nodeId = String(req.headers['x-node-id'] || '').trim();
+      const rawKit = await readBodyBuffer(req);
+      const {project: p, files} = await unpackProject(rawKit);
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-l2d-psd-'));
+      try {
+        const {safeCharId} = await extractLive2DToTempDir(p, files, nodeId, tmp);
+        const psdFilename = `${safeCharId}-cubism.psd`;
+        const psdOutPath = path.join(tmp, 'export', psdFilename);
+
+        const psdRun = await runLive2DPythonScript('pack_cubism_psd.py', [
+          '--character-dir', tmp,
+          '--out', psdOutPath,
+        ]);
+        const psdInfo = parseTrailingJson(psdRun.stdout);
+        if (psdRun.code !== 0 || psdInfo?.ok === false) {
+          const detail = psdInfo?.error || psdRun.stderr || `pack_cubism_psd.py failed (${psdRun.code})`;
+          const fix = psdInfo?.fix ? ` (${psdInfo.fix})` : '';
+          throw Error(`${detail}${fix}`);
+        }
+
+        // Run audit_rig.py so manifest.json reflects the freshly packed PSD & audit score
+        await runLive2DPythonScript('audit_rig.py', ['--character-dir', tmp, '--json']).catch(() => {});
+
+        const zipEntries = {};
+        const psdBytes = await fs.readFile(psdOutPath);
+        zipEntries[psdFilename] = new Uint8Array(psdBytes);
+
+        for (const rootFile of ['rig.json', 'manifest.json']) {
+          try {
+            const b = await fs.readFile(path.join(tmp, rootFile));
+            zipEntries[rootFile] = new Uint8Array(b);
+          } catch {
+            // optional
+          }
+        }
+        await addDirectoryToZipEntries(path.join(tmp, 'layers'), 'layers', zipEntries);
+        await addDirectoryToZipEntries(path.join(tmp, 'multiview'), 'multiview', zipEntries);
+        await addDirectoryToZipEntries(path.join(tmp, 'lighting'), 'lighting', zipEntries);
+
+        const activePath = await findActiveSessionProjectPath(p.id);
+        if (activePath) {
+          try {
+            const expDir = path.join(path.dirname(activePath), 'exports');
+            await fs.mkdir(expDir, {recursive: true});
+            await atomicWrite(path.join(expDir, psdFilename), psdBytes);
+          } catch {
+            // ignore disk mirror errors
+          }
+        }
+
+        const zipBlob = zipStore(zipEntries);
+        const zipBuf = Buffer.from(await zipBlob.arrayBuffer());
+        res.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Length': zipBuf.length,
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${safeCharId}-live2d-cubism.zip`)}`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(zipBuf);
+        return true;
+      } finally {
+        await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
+      }
+    }
+
+    // 5b. 2.5D Live2D -> VTube Studio (PSD2Live) Auto-Compile & Bundle Export (`export_psd2live.py`)
+    if (pathname === '/api/node-graph/live2d/export-vts' && req.method === 'POST') {
+      const nodeId = String(req.headers['x-node-id'] || '').trim();
+      const rawVtsMode = String(req.headers['x-vts-mode'] || 'auto').trim().toLowerCase();
+      const psdOnly = rawVtsMode === 'psd-only' || rawVtsMode === 'psd_only' || rawVtsMode === 'psd';
+      const allVisibleHeader = String(req.headers['x-all-visible'] || '').trim().toLowerCase();
+      const allVisible = allVisibleHeader === '1' || allVisibleHeader === 'true';
+
+      const rawKit = await readBodyBuffer(req);
+      const {project: p, files} = await unpackProject(rawKit);
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-l2d-vts-'));
+      try {
+        const {safeCharId} = await extractLive2DToTempDir(p, files, nodeId, tmp);
+        const outDir = path.join(tmp, 'vts_out');
+        await fs.mkdir(outDir, {recursive: true});
+
+        const vtsArgs = ['--character-dir', tmp, '--out-dir', outDir];
+        if (psdOnly) vtsArgs.push('--psd-only');
+        if (allVisible) vtsArgs.push('--all-visible');
+
+        const vtsRun = await runLive2DPythonScript('export_psd2live.py', vtsArgs, {timeoutMs: 300000});
+        const vtsReport = parseTrailingJson(vtsRun.stdout);
+        if (vtsRun.code !== 0 || vtsReport?.ok === false) {
+          const detail = vtsReport?.error || vtsRun.stderr || `export_psd2live.py failed (${vtsRun.code})`;
+          const fix = vtsReport?.fix ? ` (${vtsReport.fix})` : '';
+          throw Error(`${detail}${fix}`);
+        }
+
+        const psdFilename = `${safeCharId}-psd2live.psd`;
+        let psdFilePath = vtsReport?.psdPath ? path.resolve(vtsReport.psdPath) : '';
+        if (!psdFilePath || !psdFilePath.startsWith(tmp + path.sep)) {
+          const outList = await fs.readdir(outDir);
+          const foundPsd = outList.find(n => n.toLowerCase().endsWith('-psd2live.psd'));
+          psdFilePath = foundPsd ? path.join(outDir, foundPsd) : '';
+        }
+        if (!psdFilePath) {
+          throw Error('export_psd2live.py 未生成有效的 PSD2Live PSD 文件');
+        }
+
+        const zipEntries = {};
+        const psdBytes = await fs.readFile(psdFilePath);
+        zipEntries[psdFilename] = new Uint8Array(psdBytes);
+
+        const reportFilePath = path.join(outDir, 'vts_export_report.json');
+        try {
+          zipEntries['vts_export_report.json'] = new Uint8Array(await fs.readFile(reportFilePath));
+        } catch {
+          zipEntries['vts_export_report.json'] = new Uint8Array(
+            Buffer.from(JSON.stringify(vtsReport, null, 2) + '\n', 'utf8')
+          );
+        }
+
+        const readmeFilePath = path.join(outDir, 'README_VTS_PSD2LIVE.txt');
+        try {
+          zipEntries['README_VTS_PSD2LIVE.txt'] = new Uint8Array(await fs.readFile(readmeFilePath));
+        } catch {
+          // README only emitted when not compiled into .moc3 or in psd-only mode
+        }
+
+        await addDirectoryRecursiveToZipEntries(path.join(outDir, 'vts'), 'vts', zipEntries);
+
+        const activePath = await findActiveSessionProjectPath(p.id);
+        if (activePath) {
+          try {
+            const expDir = path.join(path.dirname(activePath), 'exports');
+            await fs.mkdir(expDir, {recursive: true});
+            await atomicWrite(path.join(expDir, psdFilename), psdBytes);
+          } catch {
+            // ignore disk mirror errors
+          }
+        }
+
+        const compiled = Boolean(vtsReport?.compiledMoc3);
+        const summary = {
+          compiledMoc3: compiled,
+          mode: psdOnly ? 'psd-only' : 'auto',
+          psdFilename,
+          layerCount: Number(vtsReport?.layerCount || 0),
+          moc3Files: Array.isArray(vtsReport?.generatedFiles?.moc3)
+            ? vtsReport.generatedFiles.moc3.slice(0, 4)
+            : [],
+          model3Files: Array.isArray(vtsReport?.generatedFiles?.model3)
+            ? vtsReport.generatedFiles.model3.slice(0, 4)
+            : [],
+          warnings: Array.isArray(vtsReport?.warnings)
+            ? vtsReport.warnings.slice(0, 4).map(w => String(w).slice(0, 180))
+            : [],
+          instructions: compiled ? '' : String(vtsReport?.instructions || '').slice(0, 260),
+        };
+
+        const zipBlob = zipStore(zipEntries);
+        const zipBuf = Buffer.from(await zipBlob.arrayBuffer());
+        res.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Length': zipBuf.length,
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${safeCharId}-vts-psd2live.zip`)}`,
+          'X-PSD2Live-Compiled': compiled ? '1' : '0',
+          'X-PSD2Live-Summary': encodeURIComponent(JSON.stringify(summary)),
+          'Cache-Control': 'no-store',
+        });
+        res.end(zipBuf);
+        return true;
+      } finally {
+        await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
+      }
+    }
+
+    // 6. 2.5D Multi-View Optical-Flow Head Morph (+ Optional Dynamic Lighting Maps) Builder
+    if (pathname === '/api/node-graph/live2d/build-morph' && req.method === 'POST') {
+      const rawBuf = await readBodyBuffer(req, 128 * 1024 * 1024);
+      const body = JSON.parse(rawBuf.toString('utf8') || '{}');
+      const viewsInput = body?.views && typeof body.views === 'object' ? body.views : null;
+      if (!viewsInput || !viewsInput.front) {
+        throw Error('build-morph 请求缺少有效的 views.front 图像数据');
+      }
+
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-l2d-morph-'));
+      try {
+        const rawViewsDir = path.join(tmp, 'raw_views');
+        await fs.mkdir(rawViewsDir, {recursive: true});
+        const viewPairs = [];
+        for (const [rawKey, rawVal] of Object.entries(viewsInput)) {
+          if (!rawVal || typeof rawVal !== 'string') continue;
+          const safeKey = String(rawKey).trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+          if (!safeKey) continue;
+          const outPng = path.join(rawViewsDir, `${safeKey}.png`);
+          await fs.writeFile(outPng, decodeBase64OrDataUrl(rawVal));
+          viewPairs.push(`${safeKey}=${outPng}`);
+        }
+        if (viewPairs.length < 2) {
+          throw Error('build-morph 至少需要 front 与 1 个其他方向视角图片');
+        }
+
+        let bboxArg = 'auto';
+        if (Array.isArray(body.bbox) && body.bbox.length === 4) {
+          bboxArg = body.bbox.map(v => Math.round(Number(v) || 0)).join(',');
+        } else if (body.bbox && typeof body.bbox === 'object' && Number.isFinite(Number(body.bbox.x))) {
+          const bw = body.bbox.width ?? body.bbox.w ?? 0;
+          const bh = body.bbox.height ?? body.bbox.h ?? 0;
+          bboxArg = `${Math.round(Number(body.bbox.x))},${Math.round(Number(body.bbox.y))},${Math.round(Number(bw))},${Math.round(Number(bh))}`;
+        } else if (typeof body.bbox === 'string' && body.bbox.trim()) {
+          bboxArg = body.bbox.trim();
+        }
+
+        const morphArgs = [
+          '--character-dir', tmp,
+          '--bbox', bboxArg,
+          '--views', viewPairs.join(','),
+          '--no-verify-sheet',
+        ];
+        if (Array.isArray(body.meshGrid) && body.meshGrid.length === 2) {
+          morphArgs.push('--grid', `${Math.round(Number(body.meshGrid[0]))}x${Math.round(Number(body.meshGrid[1]))}`);
+        } else if (typeof body.meshGrid === 'string' && /^\d+x\d+$/i.test(body.meshGrid.trim())) {
+          morphArgs.push('--grid', body.meshGrid.trim());
+        }
+        if (Array.isArray(body.bakedLayers) && body.bakedLayers.length) {
+          morphArgs.push('--baked', body.bakedLayers.map(String).join(','));
+        }
+        if (Array.isArray(body.overlayLayers) && body.overlayLayers.length) {
+          morphArgs.push('--overlay', body.overlayLayers.map(String).join(','));
+        }
+        if (body.landmarks && typeof body.landmarks === 'object' && Object.keys(body.landmarks).length) {
+          const lmPath = path.join(tmp, 'landmarks.json');
+          await fs.writeFile(lmPath, JSON.stringify(body.landmarks), 'utf8');
+          morphArgs.push('--landmarks', lmPath);
+        }
+
+        const morphRun = await runLive2DPythonScript('build_morph.py', morphArgs, {timeoutMs: 300000});
+        const morphMeta = parseTrailingJson(morphRun.stdout);
+        if (morphRun.code !== 0 || morphMeta?.ok === false) {
+          throw Error(morphMeta?.error || morphRun.stderr || `build_morph.py failed (${morphRun.code})`);
+        }
+
+        const headMorph = JSON.parse(await fs.readFile(path.join(tmp, 'multiview', 'head_morph.json'), 'utf8'));
+        const viewsOut = {};
+        const mvFiles = await fs.readdir(path.join(tmp, 'multiview'));
+        for (const fname of mvFiles) {
+          if (!/\.png$/i.test(fname)) continue;
+          const stem = fname.replace(/\.png$/i, '');
+          const cleanKey = stem.startsWith('head_') ? stem.slice(5) : stem;
+          const buf = await fs.readFile(path.join(tmp, 'multiview', fname));
+          viewsOut[cleanKey] = buf.toString('base64');
+        }
+
+        let lightingOut = null;
+        if (body.normalMap && typeof body.normalMap === 'string') {
+          const rawLightDir = path.join(tmp, 'raw_lighting');
+          await fs.mkdir(rawLightDir, {recursive: true});
+          await fs.mkdir(path.join(tmp, 'generated'), {recursive: true});
+
+          const rawNormalPath = path.join(rawLightDir, 'normal.png');
+          await fs.writeFile(rawNormalPath, decodeBase64OrDataUrl(body.normalMap));
+
+          const basePath = path.join(tmp, 'generated', 'base_neutral.png');
+          await fs.writeFile(
+            basePath,
+            decodeBase64OrDataUrl(typeof body.baseImage === 'string' && body.baseImage ? body.baseImage : viewsInput.front)
+          );
+
+          const ltArgs = ['--character-dir', tmp, '--normal', rawNormalPath, '--base', basePath];
+          if (body.depthMap && typeof body.depthMap === 'string') {
+            const rawDepthPath = path.join(rawLightDir, 'depth.png');
+            await fs.writeFile(rawDepthPath, decodeBase64OrDataUrl(body.depthMap));
+            ltArgs.push('--depth', rawDepthPath);
+          }
+
+          const ltRun = await runLive2DPythonScript('build_lighting.py', ltArgs, {timeoutMs: 180000});
+          const ltMeta = parseTrailingJson(ltRun.stdout);
+          if (ltRun.code !== 0 || ltMeta?.ok === false) {
+            throw Error(ltMeta?.error || ltRun.stderr || `build_lighting.py failed (${ltRun.code})`);
+          }
+
+          lightingOut = {meta: ltMeta?.lighting || {}};
+          const readB64IfExists = async rel => {
+            try { return (await fs.readFile(path.join(tmp, rel))).toString('base64'); } catch { return null; }
+          };
+          const normB64 = await readB64IfExists('lighting/normal_map.png');
+          const specB64 = await readB64IfExists('lighting/specular_mask.png');
+          const depthB64 = await readB64IfExists('lighting/depth_base.png');
+          if (normB64) lightingOut.normalMap = normB64;
+          if (specB64) lightingOut.specularMask = specB64;
+          if (depthB64) lightingOut.depthMapBase = depthB64;
+        }
+
+        sendJson(200, {
+          ok: true,
+          headMorph,
+          views: viewsOut,
+          ...(morphMeta ? {meta: morphMeta} : {}),
+          ...(lightingOut ? {lighting: lightingOut} : {}),
+        });
+        return true;
+      } finally {
+        await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
+      }
+    }
+
+    // 6.5 On-Demand PSD2Live Headless Engine Status / Progress / One-Click Installer (GPL-3.0 external tool)
+    if (pathname === '/api/node-graph/live2d/psd2live/status' && req.method === 'GET') {
+      const status = await probeLocalPsd2LiveStatus();
+      sendJson(200, status);
+      return true;
+    }
+
+    if (pathname === '/api/node-graph/live2d/psd2live/progress' && req.method === 'GET') {
+      sendJson(200, {ok: true, ...psd2liveInstallState});
+      return true;
+    }
+
+    if (pathname === '/api/node-graph/live2d/psd2live/install' && req.method === 'POST') {
+      const result = await installPsd2LiveHeadless();
+      sendJson(200, result);
+      return true;
     }
 
     sendJson(404, {error: 'Not found'});
