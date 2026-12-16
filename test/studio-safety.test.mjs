@@ -2,6 +2,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
+import * as graph from '../public/node-graph.mjs';
+import * as archiveIO from '../public/mgem-project.mjs';
 
 // Exercise the real handlers, replacing browser/Blender I/O and skipping startup restore.
 const source = readFileSync(new URL('../public/studio-app.mjs', import.meta.url), 'utf8');
@@ -12,7 +14,7 @@ const ok = id => Response.json({ok: true, active: {id}});
 const failed = () => Response.json({error: 'disk full'}, {status: 500});
 const archive = id => new Response(Uint8Array.of(id.charCodeAt(0)));
 
-function studio(fetch) {
+function studio(fetch, overrides = {}) {
   const elements = new Map();
   const element = () => ({classList: {add: noop, remove: noop}, addEventListener: noop, showModal: noop,
     close: noop, append(...children) { this.children = children; }});
@@ -23,7 +25,7 @@ function studio(fetch) {
   let seq = 0;
   const project = id => ({id, name: id, node: {data: {}}});
   const timers = new Set();
-  const app = vm.runInNewContext(`${controller}\n({hooks, state, saveManually, openRecentProjectsModal})`, {
+  const app = vm.runInNewContext(`${controller}\n({hooks, state, saveManually, openRecentProjectsModal, syncExternalDiskChangesFromServer, recordSyncedSnapshot})`, {
     document: {body: {}, querySelector: select, querySelectorAll: () => [], createElement: element, addEventListener: noop},
     window: {addEventListener: noop, dispatchEvent: noop}, CustomEvent: class {},
     setInterval: noop, clearTimeout: timer => timers.delete(timer),
@@ -35,7 +37,7 @@ function studio(fetch) {
     createNewProject: () => project(++seq === 1 ? 'A' : 'B'),
     packProject: async p => ({project: structuredClone(p), bytes: JSON.stringify(p)}),
     unpackProject: async bytes => ({project: project(String.fromCharCode(new Uint8Array(bytes)[0])), files: new Map()}),
-    fetch, structuredClone,
+    fetch, structuredClone, requestAnimationFrame: noop, ...overrides,
   });
   return {...app, select, timers, toast: () => select('#studioToast').textContent,
     fresh: () => select('#newProjectBtn').onclick(),
@@ -46,6 +48,55 @@ function studio(fetch) {
     },
   };
 }
+
+test('CLI audit hot sync preserves current and historical boards through confirmation, save and reopen', async () => {
+  const disk = archiveIO.createNewProject({preset: 'blender_mcp_auto_pipeline'});
+  const files = new Map();
+  let packed;
+  const app = studio(async (url, opts) => {
+    if (url === '/api/session/file') return new Response(packed.bytes, {headers: {'X-Project-Sha256': packed.sha256}});
+    assert.equal(url, '/api/session/save-manifest');
+    const manifest = JSON.parse(opts.body);
+    archiveIO.validateProject(manifest);
+    packed = await archiveIO.packProject(manifest, files);
+    return ok(disk.id);
+  }, {...graph, ...archiveIO, Uint8Array, console});
+  app.state.project = structuredClone(disk);
+  app.state.activeMeta = {id: disk.id};
+  app.recordSyncedSnapshot(disk);
+  const boards = [];
+  for (const type of ['balance_views', 'part_views', 'part_design']) {
+    const node = disk.nodeGraph.nodes.find(n => n.type === type);
+    const field = type === 'part_design' ? 'splitAudit' : 'viewsAudit';
+    const board = async name => graph.registerGraphDocument(disk, files, `${name}.png`, new TextEncoder().encode(`${type}-${name}`));
+    const current = await board('current');
+    const old = await board('history');
+    boards.push(current, old);
+    node.data[field] = {score: 96.2, boardImage: current};
+    node.data[`${field}History`] = [{boardImage: old}, {boardImage: current}];
+  }
+  packed = await archiveIO.packProject(disk, files);
+  assert.equal(await app.syncExternalDiskChangesFromServer(), true);
+  const live = app.state.project;
+  const whole = live.nodeGraph.nodes.find(n => n.type === 'balance_views');
+  assert.equal(whole.data.viewsAudit.score, 96.2);
+  for (const doc of boards) {
+    assert.equal(live.documents.filter(d => d.path === doc.path).length, 1);
+    assert.deepEqual(app.state.files.get(doc.path), files.get(doc.path));
+  }
+  // A repeated notification should also repair an incomplete in-memory snapshot.
+  app.state.files.delete(boards[0].path);
+  live.documents = live.documents.filter(d => d.path !== boards[0].path);
+  assert.equal(await app.syncExternalDiskChangesFromServer(), true);
+  whole.data.confirmed = true;
+  app.hooks.changed();
+  await app.saveManually();
+  for (const archive of [packed, await archiveIO.packProject(live, app.state.files)]) {
+    const reopened = await archiveIO.unpackProject(archive.bytes);
+    assert.equal(graph.getNode(reopened.project.nodeGraph, whole.id).data.confirmed, true);
+    for (const doc of boards) assert.deepEqual(reopened.files.get(doc.path), files.get(doc.path));
+  }
+});
 
 for (const op of ['runLocalScorer', 'runLocalUvColoring', 'runLocalPbrMaterial']) {
   test(`${op}: reject old archive even after intervening edits were saved`, async () => {

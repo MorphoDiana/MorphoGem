@@ -18,6 +18,7 @@ import {
   incomingEdges,
   isMeshNodeType,
   nodeInputStamp,
+  collectReferencedGraphPaths,
   pruneUnusedGraphDocuments,
   resolveDownstreamScorerNode,
   resolveUpstreamViewsNode,
@@ -228,6 +229,7 @@ function hasAnyNodeOutput(n) {
   if (Array.isArray(d.bomParts) && d.bomParts.length > 0) return true;
   if (Array.isArray(d.revisions) && d.revisions.length > 0) return true;
   if (Array.isArray(d.candidates) && d.candidates.length > 0) return true;
+  if (d.splitAudit || d.viewsAudit || d.splitAuditHistory?.length || d.viewsAuditHistory?.length) return true;
   if (d.currentScore != null || d.confirmed) return true;
   if (d.views && Object.values(d.views).some(v => Boolean(v?.path))) return true;
   return false;
@@ -389,39 +391,6 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
       const baseProj = lastSyncedProjectSnap?.id === diskProj.id ? lastSyncedProjectSnap : null;
       const baseGraph = baseProj ? ensureNodeGraph(baseProj) : null;
 
-      const existingDocPaths = new Set((state.project.documents || []).map(d => d.path));
-      const copyDocIfNeeded = docRef => {
-        if (!docRef?.path) return;
-        const bytes = diskFiles.get(docRef.path);
-        if (bytes) {
-          state.files.set(docRef.path, bytes);
-          if (!existingDocPaths.has(docRef.path)) {
-            state.project.documents ??= [];
-            state.project.documents.push({path: docRef.path, sha256: docRef.sha256});
-            existingDocPaths.add(docRef.path);
-          }
-        }
-      };
-
-      const adoptNodeDocs = nodeObj => {
-        const d = nodeObj?.data;
-        if (!d) return;
-        copyDocIfNeeded(d.image);
-        copyDocIfNeeded(d.maskImage);
-        copyDocIfNeeded(d.boardImage);
-        copyDocIfNeeded(d.previewImage);
-        for (const bp of d.bomParts || []) copyDocIfNeeded(bp?.cropImage);
-        for (const h of d.history || []) copyDocIfNeeded(h?.boardImage);
-        for (const rev of d.revisions || []) copyDocIfNeeded(rev);
-        if (d.views) {
-          for (const vDoc of Object.values(d.views)) copyDocIfNeeded(vDoc);
-        }
-        for (const c of d.candidates || []) {
-          copyDocIfNeeded(c);
-          for (const r of c?.resources || []) copyDocIfNeeded(r);
-        }
-      };
-
       const baseNodeMap = new Map((baseGraph?.nodes || []).map(n => [n.id, n]));
       const liveNodeMap = new Map(liveGraph.nodes.map(n => [n.id, n]));
 
@@ -433,7 +402,6 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
           if (cloned.data?.runtimeStatus) cloned.data.runtimeStatus = '';
           liveGraph.nodes.push(cloned);
           liveNodeMap.set(cloned.id, cloned);
-          adoptNodeDocs(cloned);
           addedNodeCount++;
         }
       }
@@ -485,7 +453,6 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
         const diskWasClean = Boolean(dn.data?.completedStamp && dn.data.completedStamp === nodeInputStamp(diskGraph, dn.id));
         ln.data = structuredClone(dn.data || {});
         if (ln.data.runtimeStatus) ln.data.runtimeStatus = '';
-        adoptNodeDocs(ln);
         if (diskWasClean) mergedStampNodes.push(ln);
 
         if (ln.type === 'auto_split') mergedAutoSplit++;
@@ -510,6 +477,23 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
         }
       }
 
+      // Use the same reference traversal as pruning, including current and historical
+      // audit boards. Reconcile unchanged nodes too, without replacing local-only files.
+      const referenced = collectReferencedGraphPaths(liveGraph);
+      const documents = state.project.documents ??= [];
+      const byPath = new Map(documents.map(doc => [doc.path, doc]));
+      for (const doc of diskProj.documents) {
+        if (!referenced.has(doc.path)) continue;
+        const existing = byPath.get(doc.path);
+        if (existing?.sha256 === doc.sha256 && state.files.has(doc.path)) continue;
+        // unpackProject already checked each disk payload against this manifest.
+        state.files.set(doc.path, diskFiles.get(doc.path));
+        if (existing) existing.sha256 = doc.sha256;
+        else {
+          documents.push(doc);
+          byPath.set(doc.path, doc);
+        }
+      }
       pruneUnusedGraphDocuments(state.project, state.files);
       if (diskSha) {
         lastSyncedDiskSha256 = diskSha;
