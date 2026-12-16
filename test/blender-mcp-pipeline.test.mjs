@@ -353,7 +353,7 @@ test('End-to-end Auto_AI_Model pipeline: whole_views -> confirm -> auto_split ->
   await fs.writeFile(viewsFailJson, JSON.stringify({
     score: 92,
     hasFatalMisalignment: false,
-    dimensionScores: {cross_view_alignment: 92, mirror_orientation: 92, ortho_purity: 92, design_fidelity: 92, detail_albedo_consistency: 92},
+    dimensionScores: {whole_model_consistency: 92, cross_view_alignment: 92, mirror_orientation: 92, ortho_purity: 92, design_fidelity: 92, detail_albedo_consistency: 92},
     auditSummary: 'Optimistic VLM must still be capped <= 69 by deterministic SIDE_MIRROR_NOT_FLIPPED check',
     defects: [],
     repairViews: ['right'],
@@ -392,7 +392,7 @@ test('End-to-end Auto_AI_Model pipeline: whole_views -> confirm -> auto_split ->
   await fs.writeFile(viewsPassJson, JSON.stringify({
     score: 94,
     hasFatalMisalignment: false,
-    dimensionScores: {cross_view_alignment: 95, mirror_orientation: 96, ortho_purity: 94, design_fidelity: 92, detail_albedo_consistency: 91},
+    dimensionScores: {whole_model_consistency: 95, cross_view_alignment: 95, mirror_orientation: 96, ortho_purity: 94, design_fidelity: 92, detail_albedo_consistency: 91},
     auditSummary: 'All 6 views close 3D visual hull cleanly',
     defects: [],
     repairViews: [],

@@ -11,6 +11,10 @@ description: MorphoGem 节点式 2D 转 3D 正交多视图拆解核心法则（�
 - 当画布启用前置整机视图（`balance_views` 连到 `auto_split`）时，**先完整画好整机正/左/右/背（+ 顶 `top` / 底 `bottom`）正交视图**，锁死全机空间高度、背面遮挡与各附属组件在屋顶/甲板上的真实独立坐标。
 - 尤其在 `top` 顶视图（Blender `NumPad 7` 俯视，正面朝下 `↓`、X 轴与 `front` 严格对齐）中，**务必把彼此分离的子建筑、炮塔、天线底座之间的空隙交代明确**，作为下游 `auto_split` 与拆分结构审计的最高空间真值。
 
+### 同支路已确认整机蓝图的 `part_views`（整机自身及无整机流程不变）
+- 继承同支路已确认的 `balance_views`，按角度裁剪目标局部，对照整机核定轮廓、比例、朝向及 BOM `mountBase` 安装关系。遮挡或不可见处仅据其他视角或母版佐证补全，不臆造、不抄邻件；本条优先于下文补全规则。母版与整机冲突时退回 `part_design` 修正。
+- 分件视图视觉审核：`whole_model_consistency` 30%、`cross_view_alignment` 25%、`mirror_orientation` 15%、`design_fidelity` 15%、`ortho_purity` 10%、`detail_albedo_consistency` 5%。严重偏离整机时以 `WHOLE_MODEL_MISMATCH` 一票否决。
+
 ## 1. 输入参考图职责严格分离
 
 当节点接入多张输入参考图时，必须先用读图工具逐张观察，并严格隔离各自职责，严禁属性串染：

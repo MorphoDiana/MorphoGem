@@ -14,7 +14,7 @@ import {
   splitAuditPassed,
   viewsAuditPassed,
   getViewKeysForNode,
-  computeViewsSignature,
+  viewsAuditFresh,
   HEAD_BODY_RATIO_PRESETS,
   PROPORTION_ARCHETYPES,
   createProportionSpecFromArchetype,
@@ -590,7 +590,7 @@ export function initNodeCanvas(hooks) {
     titleEl.textContent = `📐 ${vn.params?.partName || vn.id} — ${tr('正交多视图三维对齐审计', 'Orthographic Multi-View Alignment Audit')}`;
     const scVal = va.score;
     const thrVal = auditTarget(vn.params?.viewsThreshold);
-    const passTag = viewsAuditPassed(vn)
+    const passTag = viewsAuditPassed(vn, g)
       ? `<span class="ng-pill active" style="border-color:#34d399;color:#6ee7b7">✓ ${tr('通过', 'PASSED')} (${scVal}% ≥ ${thrVal}%)</span>`
       : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${va.hasFatalMisalignment ? tr('朝向/3D错位封顶', 'Fatal Misalignment Cap') : tr('未通过', 'NEEDS FIX')} (${scVal ?? '--'}% · ${tr('目标', 'Target')} ≥ ${thrVal}%)</span>`;
     const quantPill = va.quantScore != null
@@ -608,12 +608,14 @@ export function initNodeCanvas(hooks) {
       .filter(([, v]) => v != null)
       .map(([lbl, v]) => `<span class="ng-pill">${lbl}: ${v}%</span>`)
       .join('');
+    const linked = va.dimensionScores?.whole_model_consistency != null;
     const dimLabels = {
-      cross_view_alignment: tr('跨视角3D对齐(30%)', 'Cross-Align(30%)'),
-      mirror_orientation: tr('镜像朝向(25%)', 'Mirror(25%)'),
-      ortho_purity: tr('零透视正交(20%)', 'Ortho(20%)'),
+      whole_model_consistency: tr('整机一致性(30%)', 'Whole-model match (30%)'),
+      cross_view_alignment: tr('跨视角3D对齐', 'Cross-Align') + (linked ? '(25%)' : '(30%)'),
+      mirror_orientation: tr('镜像朝向', 'Mirror') + (linked ? '(15%)' : '(25%)'),
+      ortho_purity: tr('零透视正交', 'Ortho') + (linked ? '(10%)' : '(20%)'),
       design_fidelity: tr('原图还原(15%)', 'Fidelity(15%)'),
-      detail_albedo_consistency: tr('材质固有色(10%)', 'Albedo(10%)'),
+      detail_albedo_consistency: tr('材质固有色', 'Albedo') + (linked ? '(5%)' : '(10%)'),
     };
     const dimPills = Object.entries(va.dimensionScores || {})
       .map(([k, v]) => `<span class="ng-pill">${dimLabels[k] || k}: ${v}</span>`)
@@ -6040,10 +6042,10 @@ export function initNodeCanvas(hooks) {
       const allViewsLoaded = loadedViewCount >= keys.length;
       if ((allViewsLoaded || isWholeBlueprint) && (node.params?.enableViewsAudit || node.data?.viewsAudit)) {
         const va = node.data?.viewsAudit;
-        const vaFresh = Boolean(va && computeViewsSignature(node) === va.viewsSignature);
+        const vaFresh = viewsAuditFresh(node, g);
         if (va && vaFresh) {
           const auditBox = document.createElement('div');
-          const passed = viewsAuditPassed(node);
+          const passed = viewsAuditPassed(node, g);
           auditBox.className = `ng-views-audit-box ng-scorer-gauge ${passed ? 'pass' : 'fail'}`;
           auditBox.dataset.compactKeep = '1';
           const thrVal = auditTarget(node.params?.viewsThreshold);
@@ -6066,6 +6068,11 @@ export function initNodeCanvas(hooks) {
           `;
           const mPills = document.createElement('div');
           mPills.className = 'ng-scorer-metrics';
+          if (va.dimensionScores?.whole_model_consistency != null) {
+            const match = document.createElement('span');
+            match.textContent = `${tr('整机一致性', 'Whole-model match')}: ${va.dimensionScores.whole_model_consistency}%`;
+            mPills.append(match);
+          }
           if (va.quantScore != null) {
             const qp = document.createElement('span');
             qp.textContent = `Quant:${va.quantScore}%`;
@@ -6094,7 +6101,7 @@ export function initNodeCanvas(hooks) {
             img.alt = 'Views Audit Board';
             img.decoding = 'async';
             const cap = document.createElement('span');
-            cap.textContent = tr('🔍 点击查看多视 3D 对齐诊断板与 5 维评分', '🔍 Inspect Multi-View Alignment Audit Board');
+            cap.textContent = tr('🔍 查看多视对齐诊断板与分项评分', '🔍 Inspect alignment board and scores');
             thumb.append(img, cap);
             thumb.onclick = () => openViewsAuditModal(node.id);
             auditBox.append(thumb);
@@ -6149,7 +6156,7 @@ export function initNodeCanvas(hooks) {
         confirmBalBtn.textContent = isConfirmed
           ? tr('✅ 整机视图已确认定稿 · 下游自动拆件已解锁（点击撤回）', '✅ Confirmed Whole-Views · Auto-Split Unlocked (Revoke)')
           : loadedAll
-            ? node.params?.enableViewsAudit && !viewsAuditPassed(node)
+            ? node.params?.enableViewsAudit && !viewsAuditPassed(node, g)
               ? tr('手动定稿（跳过未通过的整机评分）', 'Approve manually without a passing audit')
               : tr('✓ 确认整机多视图定稿（解锁下游自动拆件）', '✓ Confirm Whole-Model Views (Unlock Auto-Split)')
             : tr('⏳ 待生成全部整机视图后确认定稿', '⏳ Generate All Whole Views Before Confirm');

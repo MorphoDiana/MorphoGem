@@ -1515,7 +1515,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       broadcastEvent('dispatch-start', {stage: activeStage, dispatchId, dispatch: dispatchRec});
       broadcastEvent('session-state', {stage: activeStage, dispatchId, session: sess});
       const inputsDir = path.join(projectDir, 'work', 'graph_inputs');
-      await exportInputsForProject(active.path, inputsDir);
+      const exportedInputs = await exportInputsForProject(active.path, inputsDir);
 
       let scoreResults = null;
       let splitAuditInputs = null;
@@ -1729,6 +1729,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         scoreResults,
         splitAuditInputs,
         viewsAuditInputs,
+        exportedInputs,
         existingWorkFiles,
         freshSession: effectiveForceNew,
       });

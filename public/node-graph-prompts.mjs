@@ -10,7 +10,8 @@ import {
   splitAuditPassed,
   viewsAuditPassed,
   getViewKeysForNode,
-  computeViewsSignature,
+  viewsAuditFresh,
+  resolvePartBlueprint,
   ensureNodeGraph,
   ensureGraphProportionSpec,
   getNode,
@@ -1050,6 +1051,13 @@ export function computeLockedNodesForStage(graph, stage, targetNodeIds = null) {
     for (const ie of incomingEdges(graph, t.id)) {
       locked.add(ie.fromNode);
     }
+    const pv = resolveUpstreamViewsNode(graph, t.id);
+    const blueprint = resolvePartBlueprint(graph, pv);
+    if (blueprint) {
+      for (const input of [pv, blueprint.design, blueprint.whole, blueprint.sourceImage]) {
+        if (input) locked.add(input.id);
+      }
+    }
     if (t.type === 'part_design') {
       const bal = resolveUpstreamBalanceViewsNode(graph, t.id);
       if (bal) locked.add(bal.id);
@@ -1086,6 +1094,7 @@ export function buildStageSessionPrompt({
   scoreResults = null,
   splitAuditInputs = null,
   viewsAuditInputs = null,
+  exportedInputs = null,
   existingWorkFiles = {},
   freshSession = false,
 } = {}) {
@@ -1105,6 +1114,30 @@ export function buildStageSessionPrompt({
   const alignScript = `${normRoot}/scripts/align_views.py`;
 
   const lines = [];
+  // Use this dispatch's export manifest, never a guessed crop left by a previous BOM.
+  const appendBlueprint = pv => {
+    const ref = resolvePartBlueprint(g, pv);
+    if (!ref) return;
+    const {whole, design, boxes, sourceImage} = ref;
+    const guide = exportedInputs?.splitGuides?.find(item => item.nodeId === design.id);
+    const files = exportedInputs?.inputs?.find(item => item.nodeId === whole.id)?.views;
+    const pathText = path => '`' + String(path).replace(/\\/g, '/') + '`';
+    const imagePath = n => exportedInputs?.inputs?.find(item => item.nodeId === n.id)?.savedPath || `${inputsDir}/${n.id}${fileExtOrPng(n.data?.image?.path)}`;
+    lines.push(`   - **${isEn ? 'Confirmed whole-model blueprint' : '已定稿整机空间基准'}**: ${whole.id} → ${design.id} → ${pv.id} | partId=${design.params?.partId || design.id} | mountBase=${design.params?.mountBase || '--'}`);
+    if (design.data?.image?.path) lines.push(`     * ${isEn ? 'Part master' : '分件母版'}: ${pathText(imagePath(design))}`);
+    if (sourceImage?.data?.image?.path) lines.push(`     * ${isEn ? 'Original (appearance only)' : '原画（仅外观参考）'}: ${pathText(imagePath(sourceImage))}`);
+    if (guide?.sourceCropPath) lines.push(`     * ${isEn ? 'Source detail' : '原画局部'}: ${pathText(guide.sourceCropPath)}`);
+    for (const key of getViewKeysForNode(whole)) {
+      const url = files?.[key] || `${inputsDir}/${whole.id}_${key}${fileExtOrPng(whole.data.views[key].path)}`;
+      const box = boxes?.[key];
+      const crop = box && (exportedInputs ? guide?.guideCrops?.[key] : `${inputsDir}/${design.id}_guide_${key}_crop.png`);
+      const locator = box && guide?.guideLocators?.[key];
+      lines.push(`     * ${key}: ${pathText(url)}${box ? ` | bbox=${JSON.stringify(box)}` : ''}${crop ? ` | crop=${pathText(crop)}` : ''}${locator ? ` | locator=${pathText(locator)}` : ''}`);
+    }
+    lines.push(isEn
+      ? '     * Inspect each matching angle and available crop. Lock orientation, thickness, visible contours, proportions and mounting interfaces to the whole. Keep identity and details from the part master. Infer hidden areas only from other views; never copy neighbors or invent bases. Report conflicts for upstream correction; do not redesign.'
+      : '     * 逐角度读对应整机图及可用裁剪，无裁剪时在整图定位。朝向、厚度、可见轮廓、比例与安装接口以整机为准，身份和细节以分件母版为准。遮挡区仅据其他视角补全，严禁复制邻件或添加底座；冲突时报告并退回上游，不得擅自重设计。');
+  };
   const pushFreshBanner = () => {
     if (!freshSession) return;
     lines.push(isEn
@@ -1162,6 +1195,7 @@ export function buildStageSessionPrompt({
         lines.push(isEn
           ? '   - **No Cross-Base Grouping Iron Law**: NEVER merge spatially separate structures sitting on different roofs/platforms/elevations into one BOM item (prevents hallucinated connecting bases). Specify `mountBase`, `sourceBbox`, and `guideBboxes` on every part.'
           : '   - **严禁跨底座硬打包**：凡是不共享同一物理底座、或被主体隔开位于不同平台/高度的子件，必须分别立项拆出；每件务必填写 `mountBase`、`sourceBbox` 与 `guideBboxes`。');
+        if (balNode) lines.push(isEn ? '   - Supply normalized guideBboxes for every visible angle; omit fully occluded angles.' : '   - 每个可见角度都要提供归一化 guideBboxes；完全遮挡的角度留空，不猜框。');
         if (note) lines.push(isEn ? `   - User Split Instruction: ${note}` : `   - 用户拆件要求: ${note}`);
       });
       lines.push('');
@@ -1360,7 +1394,7 @@ export function buildStageSessionPrompt({
       if (isEn) {
         lines.push(`${idx + 1}. **Node ID**: \`${node.id}\` | **Part**: **"${node.params?.partName || 'Views'}"** | Views: ${viewKeys.join(', ')} (${res}×${res})`);
         if (fromDesign) {
-          lines.push(`   - **LOCKED MASTER DESIGN**: Inspect \`${inputsDir}/${srcNode.id}${srcExt}\` and project all ${viewKeys.length} views strictly from it!`);
+          lines.push(`   - **LOCKED MASTER DESIGN**: Inspect \`${inputsDir}/${srcNode.id}${srcExt}\` and preserve its identity and details across all ${viewKeys.length} views.`);
           const sr = surfaceCraftRule(srcNode.params?.surfaceType, true, true);
           if (sr) lines.push(`   - ${sr}`);
         } else {
@@ -1373,7 +1407,7 @@ export function buildStageSessionPrompt({
       } else {
         lines.push(`${idx + 1}. **节点 ID**: \`${node.id}\` | **目标部件**: **「${node.params?.partName || '视图'}」** | 输出: ${viewKeys.join(', ')} (${res}×${res} RGBA)`);
         if (fromDesign) {
-          lines.push(`   - **锁定上游已细化母版**：读取 \`${inputsDir}/${srcNode.id}${srcExt}\` 作为唯一外观依据，100% 忠实投影全部 ${viewKeys.length} 个正交方向！`);
+          lines.push(`   - **锁定上游已细化母版**：读取 \`${inputsDir}/${srcNode.id}${srcExt}\` 保持分件身份与细节一致，生成全部 ${viewKeys.length} 个正交方向。`);
           const sr = surfaceCraftRule(srcNode.params?.surfaceType, false, true);
           if (sr) lines.push(`   - ${sr}`);
         } else {
@@ -1385,11 +1419,12 @@ export function buildStageSessionPrompt({
         for (const r of craftRules) lines.push(`   - 拆件规范: ${r}`);
       }
 
+      appendBlueprint(node);
       const va = node.data?.viewsAudit || null;
-      const vaFresh = Boolean(va && va.viewsSignature && va.viewsSignature === computeViewsSignature(node));
+      const vaFresh = viewsAuditFresh(node, g);
       const workInfo = existingWorkFiles?.[node.id] || {};
       const vaBoardPath = workInfo.latestViewsAuditBoardPath || '';
-      if (va && !viewsAuditPassed(node)) {
+      if (va && !viewsAuditPassed(node, g)) {
         const repViews = Array.isArray(va.repairViews) && va.repairViews.length ? va.repairViews : [];
         const qm = va.quantMetrics || {};
         if (isEn) {
@@ -1474,7 +1509,9 @@ export function buildStageSessionPrompt({
         const partName = pv?.params?.partName || n.params?.title || n.id;
         const pl = project?.placements?.[n.id] || {position: [0, 0, 0.85], rotation: [0, 0, 0], scale: 1};
         lines.push(`${idx + 1}. \`${n.id}\` (**${partName}**) | pos=${JSON.stringify(pl.position)}, rot=${JSON.stringify(pl.rotation)}, scale=${pl.scale}`);
+        appendBlueprint(pv);
       });
+      lines.push(isEn ? 'Before confirming, compare the assembled silhouettes, relative scale, gaps and contact points against every supplied whole view. Do not confirm conflicting placements.' : '确认前逐角度对照已提供的整机蓝图复核拼装轮廓、相对尺寸、间隙与接触面；不一致时禁止确认。');
       lines.push('');
       lines.push('```bash');
       lines.push(`node "${blenderOpsScript}" clay-assembly-check "${normPath}" "${normDir}/work/clay_fit" --out-preview "${normDir}/work/clay_assembly_preview.png"`);
@@ -1534,6 +1571,7 @@ export function buildStageSessionPrompt({
           ? `${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | Target Threshold: **>= ${effTarget}%** | Mode: \`${node.params?.modelingMode || 'procedural_bmesh'}\` | SymmetryX: ${Boolean(node.params?.symmetryX)} | Subdiv: ${node.params?.subdivLevels ?? 2} | Bevel: ${node.params?.bevelWidth ?? 0.004}`
           : `${idx + 1}. **建模节点**: \`${node.id}\` | **部件**: **「${partName}」** | 达标阈值: **>= ${effTarget}%** | 策略: \`${node.params?.modelingMode || 'procedural_bmesh'}\` · X对称=${Boolean(node.params?.symmetryX)} · 细分=${node.params?.subdivLevels ?? 2} · 倒角=${node.params?.bevelWidth ?? 0.004}`);
         lines.push(`   - ${isEn ? 'Blueprints' : '参考蓝图'}: ${viewKeys.map(vk => `\`${inputsDir}/${pv?.id || 'views'}_${vk}.png\``).join(', ')}`);
+        appendBlueprint(pv);
         if (workInfo.buildScriptPath) {
           lines.push(isEn
             ? `   - **Existing BMesh Builder Script (READ & SURGICALLY PATCH THIS FIRST — do NOT rewrite from scratch!)**: \`${workInfo.buildScriptPath}\``
@@ -1630,6 +1668,7 @@ export function buildStageSessionPrompt({
       lines.push(isEn
         ? `${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | Active Stage: \`${curStage}\` | Target Threshold: **>= ${effTarget}%** | UV Size: ${uvRes}px | DualScaleAO: ${node.params?.dualScaleAo !== false}`
         : `${idx + 1}. **建模节点**: \`${node.id}\` | **部件**: **「${partName}」** | 当前阶段: \`${curStage}\` | 达标阈值: **>= ${effTarget}%** | UV分辨率: ${uvRes}px | 双尺度有色AO: ${node.params?.dualScaleAo !== false}`);
+      appendBlueprint(pv);
       if (workInfo.latestBoardPath) {
         lines.push(`   - **${isEn ? 'Latest 4-Column Score Audit Board PNG (READ THIS IMAGE!)' : '最新四列打分诊断看板图（请对照修色/高光区域）'}**: \`${workInfo.latestBoardPath}\``);
       }
@@ -1790,9 +1829,9 @@ export function buildStageSessionPrompt({
         lines.push('# MorphoGem In-App Session 5/5: Independent Orthographic Multi-View Audit (`scoring · views_audit`)');
         pushFreshBanner();
         lines.push('You are a completely fresh, strict, read-only **Orthographic Multi-View Geometric Auditor** (with ZERO prior context from how the views were drawn).');
-        lines.push('**STRICT SESSION BOUNDARY**: Inspect the deterministic `views_audit_board.png` + `views_audit_metrics.json` + individual view PNGs + upstream `part_design`, inspect BOTH upper AND lower regions of every view, check for `BACK_JANUS_MIRROR_CLONE` (front-only structures cloned verbatim onto `back`) and `UNPUNCHED_WHITE_POCKETS` (`unpunched_white_px > 0` opaque white islands trapped inside cutouts/trusses), grade all 5 weighted criteria objectively, pinpoint exact misaligned views in `repairViews`, and save via `write-views-audit`. NEVER redraw or modify any view images!');
+        lines.push('**STRICT SESSION BOUNDARY**: Inspect the deterministic `views_audit_board.png` + `views_audit_metrics.json` + individual view PNGs + upstream `part_design`, inspect BOTH upper AND lower regions of every view, check for `BACK_JANUS_MIRROR_CLONE` (front-only structures cloned verbatim onto `back`) and `UNPUNCHED_WHITE_POCKETS` (`unpunched_white_px > 0` opaque white islands trapped inside cutouts/trusses), grade the applicable weighted criteria objectively, pinpoint exact misaligned views in `repairViews`, and save via `write-views-audit`. NEVER redraw or modify any view images!');
         lines.push('');
-        lines.push('### 5 Weighted Grading Criteria (Hard-Capped <= 69 if Fatal Misalignment Detected!)');
+        lines.push('### Base criteria for nodes WITHOUT a confirmed blueprint (fatal defects cap at 69)');
         lines.push('1. `cross_view_alignment` (**30%**): Do silhouettes match across horizontal Z-rails (`front/back/left/right`) and 3D Visual Hull projection (`top`/`bottom`)? Red overlay pixels on the board mark 3D geometric contradictions.');
         lines.push('2. `mirror_orientation` (**25%**): Strict Blender coordinate symmetry + NO Janus cloning: `back == flip_x(front)` silhouette/axis symmetry, **AND** `back` must show genuine rear surface (never `BACK_JANUS_MIRROR_CLONE` cloning front-only pipes/buckles onto the back when `top`/`left`/`right` show otherwise), `right == flip_x(left)` (left front faces `<--`, right front faces `-->`), `bottom == flip_y(top)`, `top` has X matching `front` and front facing DOWN (`↓`). Also flag `UNPUNCHED_WHITE_POCKETS` if cutouts retain solid white islands.');
         lines.push('3. `ortho_purity` (**20%**): Pure zero-perspective parallel projection, zero 3/4 tilt, consistent baseline/scale.');
@@ -1804,7 +1843,7 @@ export function buildStageSessionPrompt({
         lines.push('你正在 MorphoGem 软件内置的「**打分**」专属纯净新会话中担任**冷酷客观只读多视图几何对齐审计官**（零先入为主历史记忆）。请全程使用**简体中文**输出评测结论。');
         lines.push('**严格会话边界**：必须先读取并检查 `views_audit_board.png` 多视对齐诊断看板、`views_audit_metrics.json` 量化几何报告与各角度原图（**逐张检查上半部与下半部细节，并核查闭合镂空内孔是否留有 `UNPUNCHED_WHITE_POCKETS` 白斑，以及背面是否犯了 `BACK_JANUS_MIRROR_CLONE` 把正面独有部件双面复制当背面的致命错画**），结合上游拆分母版逐项严格打分、精确点名需返工的视角 `repairViews`，并调用 `write-views-audit` 写回 `.mgem`；**绝对禁止**在本会话修改或重画任何视图！');
         lines.push('');
-        lines.push('### 五项加权正交对齐评分标准（命中镜像/朝向/双面克隆/未镂空白孔/3D矛盾红线一律锁死封顶 ≤ 69 分且强制不通过！）');
+        lines.push('### 无已定稿整机参考时使用以下五维权重（命中镜像/朝向/双面克隆/未镂空白孔/3D矛盾红线一律锁死封顶 ≤ 69 分且强制不通过！）');
         lines.push('1. `cross_view_alignment`（**跨视角三维一致性 · 30%**）：正/背/左/右在连续水平高度辅助线（0%~100% Z）与 3D Visual Hull 视觉壳投影是否严格闭合；看板上的红色叠加像素代表三维不可能矛盾区域（`CROSS_VIEW_CONTRADICTION` / `Z_LEVEL_MISALIGNED`）。');
         lines.push('2. `mirror_orientation`（**正交镜像、真背面与镂空透明铁律 · 25%**）：严格核查 `back == flip_x(front)` 外框对称且严禁正面像素原封照搬背面导致双面正脸（`BACK_JANUS_MIRROR_CLONE`）、`right == flip_x(left)`（`left` 朝左 `<--`、`right` 朝右 `-->`，防 `SIDE_MIRROR_NOT_FLIPPED`）、`top` 顶视（`NumPad 7` X 同 `front`、正面朝下 `↓`，防 `TOP_ORIENTATION_WRONG`）、`bottom == flip_y(top)`，以及桁架/缝隙内孔是否残留未抠除白底（`UNPUNCHED_WHITE_POCKETS`）。');
         lines.push('3. `ortho_purity`（**零透视正交纯净度 · 20%**）：是否纯正交平行投影，无俯仰斜视或近大远小畸变（`NON_ORTHO_PERSPECTIVE`）。');
@@ -1817,6 +1856,14 @@ export function buildStageSessionPrompt({
         const vnId = it.viewsNodeId;
         const qm = it.quantMetrics || {};
         lines.push(`${idx + 1}. **Node ID**: \`${vnId}\` (${it.nodeType}) | **Part**: **「${it.partName}」** | Views: \`${(it.viewKeys || []).join(', ')}\` | Threshold: **>= ${it.threshold}%** | **Quant Math Score**: **${it.quantScore ?? '--'}%**`);
+        const vn = getNode(g, vnId);
+        const blueprint = resolvePartBlueprint(g, vn);
+        if (blueprint) {
+          appendBlueprint(vn);
+          lines.push(isEn
+            ? '   - REQUIRED six visual scores (0–100) instead of base weights: whole_model_consistency 30%, cross_view_alignment 25%, mirror_orientation 15%, design_fidelity 15%, ortho_purity 10%, detail_albedo_consistency 5%. Report angle-specific evidence. Severe drift: WHOLE_MODEL_MISMATCH, severity >= 0.7, hard fail, list repairViews.'
+            : '   - 本件必须按六维独立打分（0–100），替代基础权重：whole_model_consistency 整机一致性 30%、cross_view_alignment 25%、mirror_orientation 15%、design_fidelity 15%、ortho_purity 10%、detail_albedo_consistency 5%。逐角度说明证据。严重偏离用 WHOLE_MODEL_MISMATCH，severity >= 0.7 强制否决，列出 repairViews。');
+        }
         if (it.board_path) lines.push(`   - **Views Alignment Diagnostic Board PNG (READ FIRST!)**: \`${String(it.board_path).replace(/\\/g, '/')}\``);
         if (it.metrics_path) lines.push(`   - Quantitative Metrics JSON: \`${String(it.metrics_path).replace(/\\/g, '/')}\``);
         if (it.design_image_path) lines.push(`   - Upstream Reference Design: \`${String(it.design_image_path).replace(/\\/g, '/')}\``);
@@ -1831,17 +1878,19 @@ export function buildStageSessionPrompt({
         }
       });
       lines.push('');
-      const primaryAudit = auditItems[0] || {};
-      const primaryVnId = primaryAudit.viewsNodeId || 'part_views_1';
+      lines.push(isEn ? '### Write a separate JSON and run one command per node, using its own weights and metrics.' : '### 每个节点单独写出 JSON，分别使用自己的权重和定量报告执行对应命令。');
+      for (const item of auditItems) {
+      const primaryVnId = item.viewsNodeId;
       const auditJsonOut = `${normDir}/work/views_audit_${primaryVnId}.json`;
-      const metricsArg = primaryAudit.metrics_path ? ` --metrics "${String(primaryAudit.metrics_path).replace(/\\/g, '/')}"` : '';
-      const boardArg = primaryAudit.board_path ? ` --board "${String(primaryAudit.board_path).replace(/\\/g, '/')}"` : '';
-      lines.push(isEn ? '### Write Structured Views Audit JSON & Persist to `.mgem`' : '### 写出结构化多视图审计 JSON 并写入 `.mgem`');
+      const metricsArg = item.metrics_path ? ` --metrics "${String(item.metrics_path).replace(/\\/g, '/')}"` : '';
+      const boardArg = item.board_path ? ` --board "${String(item.board_path).replace(/\\/g, '/')}"` : '';
+      lines.push(`**${primaryVnId}**: \`${auditJsonOut}\``);
       lines.push('```json');
       lines.push(JSON.stringify({
         score: 88,
         hasFatalMisalignment: false,
         dimensionScores: {
+          ...(resolvePartBlueprint(g, getNode(g, primaryVnId)) ? {whole_model_consistency: 90} : {}),
           cross_view_alignment: 89,
           mirror_orientation: 90,
           ortho_purity: 88,
@@ -1868,6 +1917,7 @@ export function buildStageSessionPrompt({
       lines.push('```bash');
       lines.push(`node "${cliScript}" write-views-audit "${normPath}" "${primaryVnId}" "${auditJsonOut}"${metricsArg}${boardArg} --output "${normPath}"`);
       lines.push('```');
+      }
     } else {
       const scorerTargets = targets
         .map(n => (n.type === 'model_scorer' ? n : resolveDownstreamScorerNode(g, n.id)))
@@ -1893,6 +1943,7 @@ export function buildStageSessionPrompt({
         lines.push(isEn ? '### Freshly Computed Local Scorer Reports' : '### 本轮本地渲染与定量打分结果');
         reports.forEach((rep, idx) => {
           lines.push(`${idx + 1}. **Scorer Node**: \`${rep.scorerNodeId || scorerTargets[idx]?.id || 'scorer'}\` | **Stage**: \`${rep.stage}\` | **Score**: **${rep.score}%** (Threshold: >= ${rep.target_score}%) | **Passed**: ${Boolean(rep.passed)}`);
+          appendBlueprint(resolveUpstreamViewsNode(g, rep.scorerNodeId || scorerTargets[idx]?.id));
           if (rep.board_path) lines.push(`   - **4-Column Audit Board PNG (READ THIS IMAGE!)**: \`${String(rep.board_path).replace(/\\/g, '/')}\``);
           if (rep.metrics) lines.push(`   - Metrics: \`${JSON.stringify(rep.metrics)}\``);
           if (Array.isArray(rep.defects) && rep.defects.length) {
@@ -1907,6 +1958,7 @@ export function buildStageSessionPrompt({
         scorerTargets.forEach((sc, idx) => {
           const up = resolveUpstreamMeshNode(g, sc.id);
           lines.push(`${idx + 1}. **Scorer**: \`${sc.id}\` | **Model**: \`${up?.id || 'none'}\` | Stage: \`${sc.data?.evaluatedStage || up?.params?.stage || 'clay'}\` | Score: ${sc.data?.currentScore ?? '--'}% | Passed: ${scorerPassed(sc, g)}`);
+          appendBlueprint(resolveUpstreamViewsNode(g, sc.id));
           if (sc.data?.defects?.length) lines.push(`   - Defects: \`${JSON.stringify(sc.data.defects.slice(0, 4))}\``);
           if (sc.data?.surfaceDefects?.length) lines.push(`   - Surface Defects: \`${JSON.stringify(sc.data.surfaceDefects.slice(0, 4))}\``);
         });
@@ -2029,10 +2081,9 @@ export function buildGraphStatusSummary(project = {}) {
         if (n.data?.confirmed) counts.wholeViewsConfirmed++;
       }
       const va = n.data?.viewsAudit || null;
-      const sig = computeViewsSignature(n);
-      const hasFreshViewsAudit = Boolean(va && sig && va.viewsSignature === sig);
+      const hasFreshViewsAudit = viewsAuditFresh(n, g);
       if (hasFreshViewsAudit) counts.viewsAudited++;
-      const viewsPassed = viewsAuditPassed(n);
+      const viewsPassed = viewsAuditPassed(n, g);
       if (viewsPassed) counts.viewsAuditPassed++;
       const vThr = Number.isFinite(Number(n.params?.viewsThreshold)) ? Number(n.params.viewsThreshold) : 85;
       nodes.push({
@@ -2049,6 +2100,7 @@ export function buildGraphStatusSummary(project = {}) {
         viewsThreshold: vThr,
         viewsAuditScore: hasFreshViewsAudit ? (va.score ?? null) : null,
         viewsAuditQuantScore: hasFreshViewsAudit ? (va.quantScore ?? null) : null,
+        wholeModelConsistency: hasFreshViewsAudit ? va.dimensionScores?.whole_model_consistency ?? null : null,
         viewsAuditPassed: viewsPassed,
         needsViewsAudit: Boolean(st.needsViewsAudit),
         hasFatalMisalignment: hasFreshViewsAudit ? Boolean(va.hasFatalMisalignment) : false,

@@ -26,6 +26,7 @@ import {
   effectiveThresholdForStage,
   scorerAllStagesPassed,
   scorerPassed,
+  resolvePartBlueprint,
   viewsAuditPassed,
   getViewKeysForNode,
   computeViewsSignature,
@@ -816,7 +817,7 @@ export async function exportInputsForProject(projectPath, outDirArg) {
             ? {
                 score: n.data.viewsAudit.score ?? null,
                 quantScore: n.data.viewsAudit.quantScore ?? null,
-                passed: viewsAuditPassed(n),
+                passed: viewsAuditPassed(n, g),
                 hasFatalMisalignment: Boolean(n.data.viewsAudit.hasFatalMisalignment),
                 repairViews: n.data.viewsAudit.repairViews || [],
                 summary: n.data.viewsAudit.summary || '',
@@ -1317,7 +1318,9 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
 
   // Tie the generated metrics to the images actually inspected, not the ones present on write-back.
   const viewsSignature = computeViewsSignature(vn);
+  const blueprint = resolvePartBlueprint(g, vn);
   const metrics = {...gen.metrics, viewsSignature};
+  if (blueprint) metrics.blueprintSignature = blueprint.signature;
   await atomicWrite(gen.metricsPath || outMetricsPath, Buffer.from(JSON.stringify(metrics, null, 2)));
   return {
     ok: true,
@@ -1380,12 +1383,23 @@ export async function writeViewsAuditToProject(
     throw Error(`part_views/balance_views node not found: ${viewsNodeId}`);
   }
   const vKeys = getViewKeysForNode(vn);
-  if (quantMetrics.viewsSignature !== undefined && quantMetrics.viewsSignature !== computeViewsSignature(vn)) {
+  const blueprint = resolvePartBlueprint(g, vn);
+  if (quantMetrics.blueprintSignature !== blueprint?.signature) {
+    throw Error('Missing or stale blueprintSignature / 整机参考签名缺失或已更改，请重新生成定量审核报告');
+  }
+  if ((blueprint || quantMetrics.viewsSignature !== undefined) && quantMetrics.viewsSignature !== computeViewsSignature(vn)) {
     throw Error('Views changed since quantitative audit / 视图已更改，请重新生成定量审核报告');
   }
 
   const rawDims = payload.dimensionScores && typeof payload.dimensionScores === 'object' ? payload.dimensionScores : {};
-  const dimWeights = [
+  const dimWeights = blueprint ? [
+    ['whole_model_consistency', 0.30],
+    ['cross_view_alignment', 0.25],
+    ['mirror_orientation', 0.15],
+    ['design_fidelity', 0.15],
+    ['ortho_purity', 0.10],
+    ['detail_albedo_consistency', 0.05],
+  ] : [
     ['cross_view_alignment', 0.30],
     ['mirror_orientation', 0.25],
     ['ortho_purity', 0.20],
@@ -1396,6 +1410,9 @@ export async function writeViewsAuditToProject(
   let wSum = 0;
   let wTotal = 0;
   for (const [key, w] of dimWeights) {
+    if (blueprint && (!Number.isFinite(rawDims[key]) || rawDims[key] < 0 || rawDims[key] > 100)) {
+      throw Error(`Missing or invalid dimensionScores.${key} / 分件视图必须提供完整六维评分`);
+    }
     const val = Number(rawDims[key]);
     if (Number.isFinite(val)) {
       const clamped = Math.max(0, Math.min(100, val));
@@ -1405,10 +1422,14 @@ export async function writeViewsAuditToProject(
     }
   }
 
-  let vlmScore = Number.isFinite(Number(payload.score)) ? Math.max(0, Math.min(100, Number(payload.score))) : 0;
-  if (wTotal >= 0.99) {
-    const weighted = wSum / wTotal;
-    vlmScore = Number.isFinite(Number(payload.score)) ? (vlmScore + weighted) / 2 : weighted;
+  let vlmScore = wSum;
+  if (!blueprint) {
+    const score = Number(payload.score);
+    vlmScore = Number.isFinite(score) ? Math.max(0, Math.min(100, score)) : 0;
+    if (wTotal >= 0.99) {
+      const weighted = wSum / wTotal;
+      vlmScore = Number.isFinite(score) ? (vlmScore + weighted) / 2 : weighted;
+    }
   }
 
   const qScoreRaw = quantMetrics.quant_score_pct;
@@ -1423,10 +1444,16 @@ export async function writeViewsAuditToProject(
     cause: String(d?.cause || d?.description || '').trim().slice(0, 300),
     fixAction: String(d?.fixAction || d?.fix_action || '').trim().slice(0, 300),
   });
+  const allDefects = [
+    ...(Array.isArray(quantMetrics.auto_defects) ? quantMetrics.auto_defects : []),
+    ...(Array.isArray(payload.defects) ? payload.defects : []),
+  ].map(mapDefect);
+  // Keep a severe mismatch visible even behind duplicates or the 16-item report limit.
+  const mismatch = blueprint && allDefects.find(d => d.code.toUpperCase() === 'WHOLE_MODEL_MISMATCH' && d.severity >= 0.7);
+  if (mismatch) allDefects.unshift(mismatch);
   const mergedDefects = [];
   const seenDef = new Set();
-  for (const rawD of [...(Array.isArray(quantMetrics?.auto_defects) ? quantMetrics.auto_defects : []), ...(Array.isArray(payload.defects) ? payload.defects : [])]) {
-    const md = mapDefect(rawD);
+  for (const md of allDefects) {
     const dk = `${md.code.toUpperCase()}::${md.view.toLowerCase()}`;
     if (seenDef.has(dk)) continue;
     seenDef.add(dk);
@@ -1437,7 +1464,7 @@ export async function writeViewsAuditToProject(
   const quantHardFail = quantMetrics.mirror_pair_score_pct < 72 ||
     quantMetrics.visual_hull_consistency_pct < 74 ||
     quantMetrics.xyz_box_closure_pct < 72 || qScoreRaw < 72;
-  const fatalDefect = mergedDefects.some(d =>
+  const fatalDefect = mismatch || allDefects.some(d =>
     /SIDE_MIRROR_NOT_FLIPPED|BACK_NOT_MIRRORED|BACK_JANUS_MIRROR_CLONE|TOP_BOTTOM_AXIS_FLIPPED|TOP_ORIENTATION_WRONG|MIRROR_NOT_FLIPPED|CROSS_VIEW_CONTRADICTION/i.test(d.code) ||
     (/NON_ORTHO_PERSPECTIVE|Z_LEVEL_MISALIGNED|DESIGN_DRIFT|XYZ_ASPECT_MISMATCH|EMPTY_OR_BLANK_VIEW/i.test(d.code) && d.severity >= 0.7)
   );
@@ -1505,6 +1532,7 @@ export async function writeViewsAuditToProject(
     threshold,
     passed,
     viewsSignature: computeViewsSignature(vn),
+    ...(blueprint && {blueprintSignature: blueprint.signature}),
     quantScore: Number(qScoreRaw.toFixed(1)),
     quantMetrics: compactMetrics,
     vlmScore: Number(Math.max(0, Math.min(100, vlmScore)).toFixed(1)),
@@ -1523,6 +1551,7 @@ export async function writeViewsAuditToProject(
   vn.data.viewsAuditHistory = Array.isArray(vn.data.viewsAuditHistory) ? vn.data.viewsAuditHistory : [];
   vn.data.viewsAuditHistory.push({
     score: auditEntry.score,
+    ...(blueprint && {blueprintSignature: blueprint.signature}),
     quantScore: auditEntry.quantScore,
     threshold: auditEntry.threshold,
     passed: auditEntry.passed,

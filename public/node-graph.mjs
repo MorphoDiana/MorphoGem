@@ -76,9 +76,39 @@ export function splitAuditPassed(node) {
     Number.isFinite(audit.score) && audit.score >= auditThreshold(node.params?.splitThreshold));
 }
 
-export function viewsAuditPassed(node) {
+// Follow only this part's source chain. A different branch's guide (including the
+// final assembly guide) must never become the reference for an unrelated part.
+export function resolvePartBlueprint(graph, views) {
+  if (!graph || views?.type !== 'part_views') return null;
+  const source = incomingEdges(graph, views.id, 'source')[0];
+  const design = source && getNode(graph, source.fromNode);
+  if (design?.type !== 'part_design') return null;
+  const whole = resolveUpstreamBalanceViewsNode(graph, design.id);
+  if (!whole?.data?.confirmed || !getViewKeysForNode(whole).every(k => {
+    const doc = whole.data.views?.[k];
+    return doc?.path && doc.sha256;
+  })) return null;
+  const sourceEdge = incomingEdges(graph, whole.id, 'source')[0];
+  const original = sourceEdge && getNode(graph, sourceEdge.fromNode);
+  const sourceImage = original?.type === 'source_image' ? original : null;
+  const boxes = normalizeGuideBboxes(design.params?.guideBboxes);
+  const signature = JSON.stringify([whole.id, computeViewsSignature(whole), design.id,
+    design.data?.image?.sha256, design.params?.partId, design.params?.mountBase, boxes,
+    design.params?.sourceBbox, sourceImage?.data?.image?.sha256]);
+  return {whole, design, sourceImage, boxes, signature};
+}
+
+export function viewsAuditFresh(node, graph) {
   const audit = node?.data?.viewsAudit;
-  return Boolean(audit?.viewsSignature && audit.viewsSignature === computeViewsSignature(node) &&
+  if (!audit?.viewsSignature || audit.viewsSignature !== computeViewsSignature(node)) return false;
+  const blueprint = resolvePartBlueprint(graph, node);
+  if (!blueprint) return !audit.blueprintSignature;
+  return audit.blueprintSignature === blueprint.signature && Number.isFinite(audit.dimensionScores?.whole_model_consistency);
+}
+
+export function viewsAuditPassed(node, graph) {
+  const audit = node?.data?.viewsAudit;
+  return Boolean(viewsAuditFresh(node, graph) &&
     getViewKeysForNode(node).every(key => node.data.views?.[key]?.sha256) && !audit.hasFatalMisalignment &&
     Number.isFinite(audit.score) && audit.score >= auditThreshold(node.params?.viewsThreshold));
 }
@@ -1465,7 +1495,7 @@ export function resolveUpstreamBalanceViewsNode(graph, nodeId, visited = new Set
     const gn = getNode(graph, guideEdge.fromNode);
     if (gn?.type === 'balance_views') return gn;
   }
-  if (node.type === 'part_design') {
+  if (node.type === 'part_design' || node.type === 'part_views') {
     const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
     if (srcEdge) {
       const sn = getNode(graph, srcEdge.fromNode);
@@ -2596,13 +2626,12 @@ export function nodeStatus(graph, nodeId) {
       return {state: 'dirty', label: '上游已改 · 待重拆'};
     }
     const va = node.data?.viewsAudit;
-    const sig = computeViewsSignature(node);
-    const vaFresh = Boolean(va && sig && va.viewsSignature === sig);
+    const vaFresh = viewsAuditFresh(node, graph);
     if (node.data?.confirmed) {
       return {
         state: 'ready',
         confirmed: true,
-        viewsAuditPassed: viewsAuditPassed(node),
+        viewsAuditPassed: viewsAuditPassed(node, graph),
         label: `${readyLabel} · ✓ 已确认定稿`,
       };
     }
@@ -2618,7 +2647,7 @@ export function nodeStatus(graph, nodeId) {
           label: `${readyLabel} · 待多视结构打分`,
         };
       }
-      if (!viewsAuditPassed(node)) {
+      if (!viewsAuditPassed(node, graph)) {
         const scLbl = va.score != null ? `${va.score}%` : '--%';
         const repList = Array.isArray(va.repairViews) && va.repairViews.length ? ` (${va.repairViews.slice(0, 3).join(',')})` : '';
         return {
@@ -2648,7 +2677,7 @@ export function nodeStatus(graph, nodeId) {
     const viewsReady = pv && pv.type === 'part_views' && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256);
     const pvAuditBlocked = Boolean(
       pv && pv.type === 'part_views' && pv.params?.enableViewsAudit && !pv.data?.confirmed &&
-      !viewsAuditPassed(pv)
+      !viewsAuditPassed(pv, graph)
     );
     const hasMesh = Array.isArray(node.data?.candidates) && node.data.candidates.length > 0;
     const stage = BLENDER_MODEL_STAGES.includes(node.params?.stage) ? node.params.stage : 'clay';
@@ -2693,7 +2722,7 @@ export function nodeStatus(graph, nodeId) {
     const viewsReady = pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256);
     const pvAuditBlocked = Boolean(
       pv && pv.type === 'part_views' && pv.params?.enableViewsAudit && !pv.data?.confirmed &&
-      !viewsAuditPassed(pv)
+      !viewsAuditPassed(pv, graph)
     );
     const upHasMesh = Array.isArray(upMesh?.data?.candidates) && upMesh.data.candidates.length > 0;
     const curStage = upMesh?.params?.stage || 'clay';

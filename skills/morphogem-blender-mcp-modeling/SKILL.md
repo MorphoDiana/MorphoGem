@@ -16,6 +16,7 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
 ---
 
 ## 1. 第一阶段：白模阶段（`clay` — Structure-First Clay Lock · `clay` 独立会话）
+- **整机复核**：同支路有已确认的 `balance_views` 时，逐角度对照整机局部裁剪与 `part_views`，核验白模轮廓、比例、朝向及 BOM `mountBase` 接口；分件视图与整机冲突时退回上游修正。
 - **建模手段**：
   - 编写干净的 Blender Python / BMesh 构建脚本，并通过软件内执行器运行导出标准化 `.fbx`：
     `node scripts/blender-ops-cli.mjs run-bmesh --script build_part.py --blend part.blend --out-fbx part.fbx --part-id "part_01" --clear`
@@ -38,6 +39,7 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
 
 ## 1.5 第二阶段：白模预拼接与防穿模对位（`clay_assembly` — 保持分件独立、严禁合并网格）
 - **目的**：在耗费算力展开 UV 与上色之前，把全部已达标的独立白模在同一个 Blender 场景中按真实总高与参考三视图拼装对位，检查各部件比例、接口衔接与穿模/悬空问题。
+- **整机复核**：同支路有已确认的 `balance_views` 时，将拼接结果按对应角度正交投影，对照整机蓝图复核整体轮廓、相对尺度、方位、间隙及 BOM `mountBase` 落位。
 - **核心铁律（分件上色前提）**：
   1. **绝对禁止将多个部件布尔合并或 Join 为单一网格**！本阶段只校准每个部件的 `placements`（`position / rotation / scale`），或对个别部件接口做局部 BMesh 修形并仍作为**独立单件 `.fbx`** 导出。
   2. 写回命令：`node scripts/node-graph-cli.mjs register-clay-assembly register-clay-assembly.json "<active_project.mgem>"`。

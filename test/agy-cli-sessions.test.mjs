@@ -21,6 +21,7 @@ import {
   resolveAgySessionStage,
   getViewKeysForNode,
   computeViewsSignature,
+  resolvePartBlueprint,
   nodeInputStamp,
   confirmClayAssemblyAndAdvanceToColoring,
 } from '../public/node-graph.mjs';
@@ -285,7 +286,11 @@ test('5-stage agy CLI routing & isolated prompts contain zero cross-app MCP / JP
     assert.ok(!PERSONAL_DRIVE_REGEX.test(viewsAuditPromptZh));
 
     for (const pv of partViews) {
-      pv.data.viewsAudit = {score: 92, threshold: 85, passed: true, viewsSignature: computeViewsSignature(pv), defects: []};
+      pv.data.viewsAudit = {
+        score: 92, threshold: 85, passed: true, viewsSignature: computeViewsSignature(pv), defects: [],
+        blueprintSignature: resolvePartBlueprint(g, pv)?.signature,
+        dimensionScores: {whole_model_consistency: 92},
+      };
     }
     const selClay = selectAgyStageExecution(g, null);
     assert.equal(selClay.stage, 'clay');
@@ -1973,7 +1978,7 @@ const isFail = state.auditCount === 1;
 await fs.writeFile(auditJsonFile, JSON.stringify(isFail ? {
   score: 90,
   hasFatalMisalignment: false,
-  dimensionScores: {cross_view_alignment: 90, mirror_orientation: 90, ortho_purity: 90, design_fidelity: 90, detail_albedo_consistency: 90},
+  dimensionScores: {whole_model_consistency: 90, cross_view_alignment: 90, mirror_orientation: 90, ortho_purity: 90, design_fidelity: 90, detail_albedo_consistency: 90},
   auditSummary: 'Right view is unflipped duplicate of left (SIDE_MIRROR_NOT_FLIPPED)',
   defects: [{code: 'SIDE_MIRROR_NOT_FLIPPED', severity: 0.95, view: 'right', cause: 'Front faces left on right view', fixAction: 'Mirror horizontally so front faces -->'}],
   repairViews: ['right'],
@@ -1982,7 +1987,7 @@ await fs.writeFile(auditJsonFile, JSON.stringify(isFail ? {
 } : {
   score: 94,
   hasFatalMisalignment: false,
-  dimensionScores: {cross_view_alignment: 95, mirror_orientation: 95, ortho_purity: 94, design_fidelity: 93, detail_albedo_consistency: 92},
+  dimensionScores: {whole_model_consistency: 95, cross_view_alignment: 95, mirror_orientation: 95, ortho_purity: 94, design_fidelity: 93, detail_albedo_consistency: 92},
   auditSummary: 'All 6 orthographic views match 3D visual hull cleanly',
   defects: [],
   repairViews: [],
