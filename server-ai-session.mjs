@@ -740,6 +740,76 @@ export function createSessionManager(options = {}) {
     }
   }
 
+  async function beginInternalStageRun({stage = 'split', targetNodeIds = [], lockedNodeIds = [], locale = 'zh-CN', progress = ''} = {}) {
+    if (!state.active?.path || !fsSync.existsSync(state.active.path)) {
+      throw Error('No active saved MorphoGem project on disk.');
+    }
+    const reqObj = {
+      id: crypto.randomUUID(),
+      projectId: state.active.id,
+      stage,
+      status: 'running',
+      locale: normalizeLocale(locale),
+      targetNodeIds: Array.isArray(targetNodeIds) ? targetNodeIds : [],
+      lockedNodeIds: Array.isArray(lockedNodeIds) ? lockedNodeIds : [],
+      progress: String(progress || '').trim().slice(0, 240),
+      error: '',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedSha256: null,
+    };
+    state.request = reqObj;
+    await persistState();
+    broadcastSessionEvent('begin');
+    return reqObj;
+  }
+
+  function updateInternalProgress(message = '') {
+    if (!state.request) return;
+    state.request.status = 'running';
+    state.request.progress = String(message || '').trim().slice(0, 240);
+    state.request.updatedAt = new Date().toISOString();
+    void persistState().catch(() => {});
+    broadcastSessionEvent('progress');
+  }
+
+  async function finishInternalStageRun({ok = true, error = ''} = {}) {
+    if (!ok) {
+      if (state.request) {
+        state.request = null;
+        await persistState();
+        broadcastSessionEvent('fail');
+      }
+      return {ok: false, error};
+    }
+    if (state.active?.path && fsSync.existsSync(state.active.path)) {
+      try {
+        const diskBytes = await fs.readFile(state.active.path);
+        const manifest = readProjectManifestFast(diskBytes);
+        const newSha = await sha256BufferAsync(diskBytes);
+        await refreshActiveDiskStat(state.active.path);
+        state.active.sha256 = newSha;
+        state.active.name = manifest.name || state.active.name;
+        state.active.updatedAt = new Date().toISOString();
+        if (state.request) {
+          state.request.status = 'completed';
+          state.request.completedSha256 = newSha;
+          state.request.progress = '';
+          state.request.updatedAt = new Date().toISOString();
+        }
+        await persistState();
+        broadcastSessionEvent('complete');
+        return {ok: true, sha256: newSha};
+      } catch {
+        // fall through to unlock cleanly
+      }
+    }
+    state.request = null;
+    await persistState();
+    broadcastSessionEvent('complete');
+    return {ok: true};
+  }
+
   function close() {
     closeWatcher();
     for (const client of [...sseClients]) {
@@ -752,6 +822,12 @@ export function createSessionManager(options = {}) {
     projectsDir,
     stateFile,
     getState: () => state,
+    saveArchiveBytes,
+    syncActiveFromDiskIfChanged,
+    beginInternalStageRun,
+    updateInternalProgress,
+    finishInternalStageRun,
+    broadcastSessionEvent,
     handleSessionRequest,
     close,
   };

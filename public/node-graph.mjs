@@ -14,6 +14,15 @@ export const GRAPH_VIEWS_4 = Object.freeze(['front', 'left', 'right', 'back']);
 export const GRAPH_VIEWS_3 = Object.freeze(['front', 'side', 'back']);
 export const BLENDER_MODEL_STAGES = Object.freeze(['clay', 'clay_assembly', 'coloring', 'material']);
 
+export const AGY_SESSION_STAGES = Object.freeze([
+  {id: 'split', icon: '✂️', zh: '拆分图', en: 'Part Split'},
+  {id: 'views', icon: '📐', zh: '做视图', en: 'Multi-Views'},
+  {id: 'clay', icon: '🗿', zh: '做白模', en: 'Clay Model'},
+  {id: 'uv_coloring', icon: '🎨', zh: '上色展UV', en: 'UV & Color'},
+  {id: 'scoring', icon: '🎯', zh: '打分', en: '3D Scoring'},
+]);
+export const AGY_STAGE_IDS = Object.freeze(['split', 'views', 'clay', 'uv_coloring', 'scoring']);
+
 export function shouldUseClayAssemblyStage(graph, modelNode) {
   if (!modelNode || modelNode.type !== 'blender_model') return false;
   if (modelNode.params?.enableClayAssembly === false) return false;
@@ -384,6 +393,7 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       surfaceDefects: [],
       boardImage: null,
       history: [],
+      aiAudit: null,
       completedStamp: '',
       runtimeStatus: '',
     };
@@ -2587,6 +2597,298 @@ export function selectAiPipelineTargets(graph, targetNodeIds = null) {
 
 export function selectAi2DTargets(graph, targetNodeIds = null) {
   return selectAiPipelineTargets(graph, targetNodeIds);
+}
+
+/**
+ * Resolves which of the 5 isolated `agy` CLI sessions (`split` | `views` | `clay` | `uv_coloring` | `scoring`)
+ * owns the target selection or current pipeline step.
+ */
+export function selectAgyStageExecution(graph, targetNodeIds = null, explicitStage = null) {
+  const nodes = graph?.nodes || [];
+  const autoSplitNodes = nodes.filter(n => n.type === 'auto_split');
+  const designNodes = nodes.filter(n => n.type === 'part_design');
+  const viewNodes = nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
+  const blenderNodes = nodes.filter(n => n.type === 'blender_model');
+  const scorerNodes = nodes.filter(n => n.type === 'model_scorer');
+  const clayAsmNodes = nodes.filter(n => n.type === 'clay_assembly');
+  const retextureNodes = nodes.filter(n => n.type === 'tripo_retexture');
+
+  const isValidExplicit = AGY_STAGE_IDS.includes(explicitStage);
+  const pendingConfirmNodes = designNodes.filter(n => nodeStatus(graph, n.id).needsConfirm);
+  const waitingOnDesignViews = viewNodes.filter(n => {
+    if (nodeStatus(graph, n.id).state !== 'waiting') return false;
+    const srcEdge = incomingEdges(graph, n.id, 'source')[0];
+    const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
+    return srcNode?.type === 'part_design';
+  });
+
+  // Helper: pick nodes matching a stage when explicitStage is requested
+  const collectForStage = (stageId, filteredIds = null) => {
+    const idFilter = Array.isArray(filteredIds) && filteredIds.length > 0 ? new Set(filteredIds) : null;
+    const matchId = n => !idFilter || idFilter.has(n.id);
+
+    if (stageId === 'split') {
+      const splits = autoSplitNodes.filter(matchId);
+      const designs = designNodes.filter(matchId);
+      const dirtySplits = splits.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+      if (dirtySplits.length > 0) {
+        return {stage: 'split', subStage: 'auto_split', targets: dirtySplits, clayAssemblyNode: null, deferredViewCount: viewNodes.length, pendingConfirmNodes, awaitConfirm: false};
+      }
+      const dirtyDesigns = designs.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+      if (dirtyDesigns.length > 0) {
+        return {stage: 'split', subStage: 'part_design', targets: dirtyDesigns, clayAssemblyNode: null, deferredViewCount: viewNodes.length, pendingConfirmNodes, awaitConfirm: false};
+      }
+      if (idFilter) {
+        const chosen = [...splits, ...designs];
+        if (chosen.length > 0) {
+          const subStage = chosen.some(n => n.type === 'auto_split') ? 'auto_split' : 'part_design';
+          return {stage: 'split', subStage, targets: chosen, clayAssemblyNode: null, deferredViewCount: viewNodes.length, pendingConfirmNodes, awaitConfirm: false};
+        }
+      }
+      const fallback = autoSplitNodes.length ? autoSplitNodes : designNodes;
+      return {
+        stage: 'split',
+        subStage: autoSplitNodes.length && !designNodes.length ? 'auto_split' : (designNodes.length ? 'part_design' : 'auto_split'),
+        targets: fallback,
+        clayAssemblyNode: null,
+        deferredViewCount: viewNodes.length,
+        pendingConfirmNodes,
+        awaitConfirm: false,
+      };
+    }
+
+    if (stageId === 'views') {
+      const views = viewNodes.filter(matchId);
+      const dirty = views.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+      const targets = dirty.length > 0 ? dirty : views.length > 0 ? views : viewNodes;
+      return {stage: 'views', subStage: 'views', targets, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes, awaitConfirm: false};
+    }
+
+    if (stageId === 'clay') {
+      const chosenCa = clayAsmNodes.filter(matchId);
+      const chosenBm = blenderNodes.filter(matchId);
+      // If user explicitly targeted clay_assembly or all pending clay models are in clay_assembly
+      if (idFilter && chosenCa.length > 0 && chosenBm.length === 0) {
+        const caNode = chosenCa[0];
+        const parts = connectedClayAssemblyParts(graph, caNode.id).map(p => p.meshNode).filter(Boolean);
+        return {
+          stage: 'clay',
+          subStage: 'clay_assembly',
+          targets: parts.length ? parts : blenderNodes,
+          clayAssemblyNode: caNode,
+          deferredViewCount: 0,
+          pendingConfirmNodes: [],
+          awaitConfirm: false,
+        };
+      }
+      const clayModels = (chosenBm.length ? chosenBm : blenderNodes).filter(n => (n.params?.stage || 'clay') === 'clay');
+      const dirtyClay = clayModels.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+      if (dirtyClay.length > 0) {
+        return {stage: 'clay', subStage: 'clay', targets: dirtyClay, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+      }
+      const clayAsmModels = (chosenBm.length ? chosenBm : blenderNodes).filter(
+        n => n.params?.stage === 'clay_assembly' && !n.data?.completedStages?.clay_assembly && Array.isArray(n.data?.candidates) && n.data.candidates.length > 0
+      );
+      const dirtyCa = (chosenCa.length ? chosenCa : clayAsmNodes).find(n => nodeStatus(graph, n.id).state === 'dirty') || null;
+      if (clayAsmModels.length > 0 || dirtyCa) {
+        const caNode = dirtyCa || chosenCa[0] || clayAsmNodes[0] || null;
+        const tgs = clayAsmModels.length
+          ? clayAsmModels
+          : caNode
+            ? connectedClayAssemblyParts(graph, caNode.id).filter(p => p.hasClayMesh).map(p => p.meshNode)
+            : [];
+        return {
+          stage: 'clay',
+          subStage: 'clay_assembly',
+          targets: tgs.length ? tgs : (chosenBm.length ? chosenBm : blenderNodes),
+          clayAssemblyNode: caNode,
+          deferredViewCount: 0,
+          pendingConfirmNodes: [],
+          awaitConfirm: false,
+        };
+      }
+      const fallbackModels = chosenBm.length ? chosenBm : blenderNodes;
+      return {stage: 'clay', subStage: 'clay', targets: fallbackModels, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+    }
+
+    if (stageId === 'uv_coloring') {
+      const chosenBm = blenderNodes.filter(matchId);
+      const chosenRetex = retextureNodes.filter(matchId);
+      if (idFilter && chosenRetex.length > 0 && chosenBm.length === 0) {
+        return {stage: 'uv_coloring', subStage: 'coloring', targets: chosenRetex, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+      }
+      const pool = chosenBm.length ? chosenBm : blenderNodes;
+      const colorMatModels = pool.filter(n => n.params?.stage === 'coloring' || n.params?.stage === 'material');
+      const dirtyColorMat = colorMatModels.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+      const targets = dirtyColorMat.length > 0 ? dirtyColorMat : colorMatModels.length > 0 ? colorMatModels : pool;
+      const hasMat = targets.some(n => n.params?.stage === 'material');
+      const allMat = targets.length > 0 && targets.every(n => n.params?.stage === 'material');
+      return {
+        stage: 'uv_coloring',
+        subStage: allMat ? 'material' : (hasMat ? 'coloring' : 'coloring'),
+        targets,
+        clayAssemblyNode: null,
+        deferredViewCount: 0,
+        pendingConfirmNodes: [],
+        awaitConfirm: false,
+      };
+    }
+
+    // stageId === 'scoring'
+    const chosenSc = scorerNodes.filter(matchId);
+    const poolSc = chosenSc.length ? chosenSc : scorerNodes;
+    const mappedFromModels = idFilter
+      ? blenderNodes
+          .filter(bm => idFilter.has(bm.id))
+          .map(bm => resolveDownstreamScorerNode(graph, bm.id))
+          .filter(Boolean)
+      : [];
+    const combined = poolSc.length ? poolSc : mappedFromModels;
+    const readyToScore = combined.filter(sc => {
+      const up = resolveUpstreamMeshNode(graph, sc.id);
+      return Array.isArray(up?.data?.candidates) && up.data.candidates.length > 0;
+    });
+    const dirtyScorers = readyToScore.filter(sc => nodeStatus(graph, sc.id).state === 'dirty');
+    const targets = dirtyScorers.length > 0 ? dirtyScorers : readyToScore.length > 0 ? readyToScore : combined;
+    return {stage: 'scoring', subStage: 'scoring', targets, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+  };
+
+  if (isValidExplicit) {
+    return collectForStage(explicitStage, targetNodeIds);
+  }
+
+  // Node-specific routing without explicitStage
+  if (Array.isArray(targetNodeIds) && targetNodeIds.length > 0) {
+    const idSet = new Set(targetNodeIds);
+    const chosen = nodes.filter(n => idSet.has(n.id));
+    if (chosen.some(n => n.type === 'auto_split' || n.type === 'part_design')) {
+      return collectForStage('split', targetNodeIds);
+    }
+    if (chosen.some(n => n.type === 'part_views' || n.type === 'balance_views')) {
+      return collectForStage('views', targetNodeIds);
+    }
+    if (chosen.some(n => n.type === 'model_scorer')) {
+      return collectForStage('scoring', targetNodeIds);
+    }
+    if (chosen.some(n => n.type === 'clay_assembly')) {
+      return collectForStage('clay', targetNodeIds);
+    }
+    if (chosen.some(n => n.type === 'tripo_retexture')) {
+      return collectForStage('uv_coloring', targetNodeIds);
+    }
+    if (chosen.some(n => n.type === 'blender_model')) {
+      const bms = chosen.filter(n => n.type === 'blender_model');
+      const isUvStage = bms.some(n => n.params?.stage === 'coloring' || n.params?.stage === 'material');
+      return collectForStage(isUvStage ? 'uv_coloring' : 'clay', targetNodeIds);
+    }
+  }
+
+  // Auto pipeline progression across the 5 sessions
+  const dirtyAutoSplits = autoSplitNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  if (dirtyAutoSplits.length > 0) {
+    return {stage: 'split', subStage: 'auto_split', targets: dirtyAutoSplits, clayAssemblyNode: null, deferredViewCount: viewNodes.length, pendingConfirmNodes, awaitConfirm: false};
+  }
+  const dirtyDesigns = designNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  if (dirtyDesigns.length > 0) {
+    return {
+      stage: 'split',
+      subStage: 'part_design',
+      targets: dirtyDesigns,
+      clayAssemblyNode: null,
+      deferredViewCount: viewNodes.length,
+      pendingConfirmNodes,
+      awaitConfirm: false,
+    };
+  }
+  const dirtyViews = viewNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
+  if (dirtyViews.length > 0) {
+    return {stage: 'views', subStage: 'views', targets: dirtyViews, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes, awaitConfirm: false};
+  }
+  if (pendingConfirmNodes.length > 0) {
+    return {
+      stage: 'split',
+      subStage: 'await_confirm',
+      targets: [],
+      clayAssemblyNode: null,
+      deferredViewCount: waitingOnDesignViews.length,
+      pendingConfirmNodes,
+      awaitConfirm: true,
+    };
+  }
+
+  // Clay stage: dirty clay models -> then clay models needing initial clay scoring -> then clay_assembly
+  const dirtyClayModels = blenderNodes.filter(n => (n.params?.stage || 'clay') === 'clay' && nodeStatus(graph, n.id).state === 'dirty');
+  const unbuiltClay = dirtyClayModels.filter(n => !(Array.isArray(n.data?.candidates) && n.data.candidates.length > 0));
+  if (unbuiltClay.length > 0) {
+    return {stage: 'clay', subStage: 'clay', targets: unbuiltClay, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+  }
+  const unscoredClayScorers = scorerNodes.filter(sc => {
+    const up = resolveUpstreamMeshNode(graph, sc.id);
+    return up?.type === 'blender_model' && (up.params?.stage || 'clay') === 'clay'
+      && Array.isArray(up.data?.candidates) && up.data.candidates.length > 0
+      && nodeStatus(graph, sc.id).state === 'dirty';
+  });
+  if (unscoredClayScorers.length > 0) {
+    return {stage: 'scoring', subStage: 'scoring', targets: unscoredClayScorers, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+  }
+  if (dirtyClayModels.length > 0) {
+    return {stage: 'clay', subStage: 'clay', targets: dirtyClayModels, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+  }
+
+  const dirtyClayAsmNode = clayAsmNodes.find(n => nodeStatus(graph, n.id).state === 'dirty') || null;
+  const pendingClayFitModels = blenderNodes.filter(
+    n => n.params?.stage === 'clay_assembly' && !n.data?.completedStages?.clay_assembly && Array.isArray(n.data?.candidates) && n.data.candidates.length > 0
+  );
+  if (dirtyClayAsmNode || pendingClayFitModels.length > 0) {
+    const targets = pendingClayFitModels.length
+      ? pendingClayFitModels
+      : connectedClayAssemblyParts(graph, dirtyClayAsmNode?.id).filter(p => p.hasClayMesh).map(p => p.meshNode);
+    return {
+      stage: 'clay',
+      subStage: 'clay_assembly',
+      targets: targets.length ? targets : blenderNodes,
+      clayAssemblyNode: dirtyClayAsmNode || clayAsmNodes[0] || null,
+      deferredViewCount: 0,
+      pendingConfirmNodes: [],
+      awaitConfirm: false,
+    };
+  }
+
+  // UV & Coloring / Material stages
+  const dirtyUvModels = blenderNodes.filter(
+    n => (n.params?.stage === 'coloring' || n.params?.stage === 'material') && nodeStatus(graph, n.id).state === 'dirty'
+  );
+  const readyToScoreUv = scorerNodes.filter(sc => {
+    const up = resolveUpstreamMeshNode(graph, sc.id);
+    if (!up || up.type !== 'blender_model') return false;
+    const st = up.params?.stage || 'clay';
+    if (st !== 'coloring' && st !== 'material') return false;
+    return Array.isArray(up.data?.candidates) && up.data.candidates.length > 0 && nodeStatus(graph, sc.id).state === 'dirty' && sc.data?.evaluatedStage !== st;
+  });
+  if (readyToScoreUv.length > 0) {
+    return {stage: 'scoring', subStage: 'scoring', targets: readyToScoreUv, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+  }
+  if (dirtyUvModels.length > 0) {
+    const allMat = dirtyUvModels.every(n => n.params?.stage === 'material');
+    return {stage: 'uv_coloring', subStage: allMat ? 'material' : 'coloring', targets: dirtyUvModels, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+  }
+
+  const anyDirtyScorers = scorerNodes.filter(sc => nodeStatus(graph, sc.id).state === 'dirty');
+  if (anyDirtyScorers.length > 0) {
+    return {stage: 'scoring', subStage: 'scoring', targets: anyDirtyScorers, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+  }
+
+  // Fallbacks
+  if (autoSplitNodes.length > 0) return collectForStage('split');
+  if (designNodes.length > 0) return collectForStage('split');
+  if (viewNodes.length > 0) return collectForStage('views');
+  if (blenderNodes.length > 0) return collectForStage('clay');
+  if (scorerNodes.length > 0) return collectForStage('scoring');
+  return {stage: 'split', subStage: 'part_design', targets: [], clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
+}
+
+export function resolveAgySessionStage(graph, targetNodeIds = null, explicitStage = null) {
+  return selectAgyStageExecution(graph, targetNodeIds, explicitStage).stage;
 }
 
 /**

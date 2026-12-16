@@ -233,7 +233,9 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
       },
     }],
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath], {
+    env: {...process.env, BLENDER: '', MORPHOGEM_NO_BLENDER: '1', MORPHOGEM_SETTINGS_FILE: path.join(tmp, 'no-settings.json')},
+  });
 
   const afterR1 = await unpackProject(await fs.readFile(mgemPath));
   const bmR1 = getNode(afterR1.project.nodeGraph, bm0.id);
@@ -266,7 +268,9 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
       scoreReport: {score: 90.4, metrics: {sil_pct: 93.2}, defects: [], surfaceDefects: [], boardPng},
     }],
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath], {
+    env: {...process.env, BLENDER: '', MORPHOGEM_NO_BLENDER: '1', MORPHOGEM_SETTINGS_FILE: path.join(tmp, 'no-settings.json')},
+  });
   const afterR2 = await unpackProject(await fs.readFile(mgemPath));
   assert.equal(getNode(afterR2.project.nodeGraph, bm0.id).params.stage, 'clay_assembly', 'Clay pass must unlock Stage 2 Clay Assembly before per-part coloring');
   assert.equal(getNode(afterR2.project.nodeGraph, bm0.id).data.completedStages.clay, true);
@@ -319,7 +323,9 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
       scoreReport: {score: 89.1, metrics: {col_pct: 91.0, mean_delta_e: 4.2}, defects: [], boardPng},
     }],
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath], {
+    env: {...process.env, BLENDER: '', MORPHOGEM_NO_BLENDER: '1', MORPHOGEM_SETTINGS_FILE: path.join(tmp, 'no-settings.json')},
+  });
   const afterR3 = await unpackProject(await fs.readFile(mgemPath));
   assert.equal(getNode(afterR3.project.nodeGraph, bm0.id).params.stage, 'material', 'Coloring pass must unlock Material stage');
 
@@ -337,7 +343,9 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
       scoreReport: {score: 92.0, metrics: {sil_pct: 94.0, col_pct: 91.5, spec_pct: 89.2, bump_pct: 90.0}, defects: [], boardPng},
     }],
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath], {
+    env: {...process.env, BLENDER: '', MORPHOGEM_NO_BLENDER: '1', MORPHOGEM_SETTINGS_FILE: path.join(tmp, 'no-settings.json')},
+  });
 
   const finalUnpacked = await unpackProject(await fs.readFile(mgemPath));
   const fg = finalUnpacked.project.nodeGraph;

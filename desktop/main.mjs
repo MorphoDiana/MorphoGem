@@ -197,6 +197,7 @@ let tripoView = null;
 let workbenchSrv = null;
 let tripoDaemon = null;
 let jobsModRef = null;
+let agyModRef = null;
 let statusPollTimer = null;
 let updateRecheckTimer = null;
 let savedNoticeTimer = null;
@@ -211,6 +212,8 @@ const uiState = {
   userDownloadsDir,
   blenderFound: false,
   blenderPath: null,
+  agyFound: false,
+  agyPath: null,
   tripoReady: false,
   tripoCredits: null,
   tripoBlocked: null, // null | 'AUTH_REQUIRED' | 'CAPTCHA_OR_CHALLENGE'
@@ -1170,7 +1173,7 @@ function registerIpc() {
     }
     process.env.BLENDER = valid;
     await saveDesktopSettings({ blenderPath: valid });
-    const py = await jobsModRef?.findBundledPython?.();
+    const py = (await jobsModRef?.findVisionPython?.()) || (await jobsModRef?.findBundledPython?.());
     if (py) process.env.PYTHON = py;
     uiState.blenderFound = true;
     uiState.blenderPath = valid;
@@ -1181,7 +1184,7 @@ function registerIpc() {
     desktopSettings = loadDesktopSettingsSync();
     if (newPath) {
       process.env.BLENDER = newPath;
-      const py = await jobsModRef?.findBundledPython?.();
+      const py = (await jobsModRef?.findVisionPython?.()) || (await jobsModRef?.findBundledPython?.());
       if (py) process.env.PYTHON = py;
       uiState.blenderFound = true;
       uiState.blenderPath = newPath;
@@ -1189,6 +1192,47 @@ function registerIpc() {
       delete process.env.BLENDER;
       uiState.blenderFound = false;
       uiState.blenderPath = null;
+    }
+    pushUiState();
+    return true;
+  });
+  ipcMain.handle('desktop:choose-agy', async () => {
+    const res = await dialog.showOpenDialog(win, {
+      title: '选择本机 Antigravity CLI 可执行文件 (agy.exe / agy.cmd)',
+      defaultPath: uiState.agyPath ? path.dirname(uiState.agyPath) : (process.env.LOCALAPPDATA || process.env.ProgramFiles || 'C:\\Program Files'),
+      filters: [
+        { name: 'Antigravity CLI (agy)', extensions: process.platform === 'win32' ? ['exe', 'cmd', 'bat', 'mjs'] : ['*'] },
+      ],
+      properties: ['openFile'],
+    });
+    if (res.canceled || !res.filePaths?.[0]) return null;
+    const valid = await agyModRef?.validateAgyCliExecutable?.(res.filePaths[0]);
+    if (!valid) {
+      await dialog.showMessageBox(win, {
+        type: 'warning',
+        title: '无效的 agy CLI 文件',
+        message: '请选择有效的 Antigravity CLI 可执行文件（agy.exe / agy.cmd / agy）。',
+      });
+      return null;
+    }
+    process.env.AGY_CLI = valid;
+    await saveDesktopSettings({ agyCliPath: valid });
+    uiState.agyFound = true;
+    uiState.agyPath = valid;
+    pushUiState();
+    return valid;
+  });
+  ipcMain.handle('desktop:notify-agy-updated', async (_e, newPath) => {
+    desktopSettings = loadDesktopSettingsSync();
+    if (newPath) {
+      process.env.AGY_CLI = newPath;
+      uiState.agyFound = true;
+      uiState.agyPath = newPath;
+    } else {
+      delete process.env.AGY_CLI;
+      const detected = await agyModRef?.findAgyCliExecutable?.().catch(() => null);
+      uiState.agyFound = Boolean(detected);
+      uiState.agyPath = detected || null;
     }
     pushUiState();
     return true;
@@ -1321,9 +1365,18 @@ app.whenReady().then(async () => {
       uiState.blenderFound = true;
       uiState.blenderPath = blenderExe;
     }
-    const bundledPy = await jobsMod.findBundledPython();
-    if (bundledPy) {
-      process.env.PYTHON = bundledPy;
+    const visionPy = (await jobsMod.findVisionPython?.()) || (await jobsMod.findBundledPython?.());
+    if (visionPy) {
+      process.env.PYTHON = visionPy;
+    }
+
+    const agyMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'server-agy-cli.mjs')).href);
+    agyModRef = agyMod;
+    const agyBin = await agyMod.findAgyCliExecutable().catch(() => null);
+    if (agyBin) {
+      process.env.AGY_CLI = agyBin;
+      uiState.agyFound = true;
+      uiState.agyPath = agyBin;
     }
 
     const srvMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'server.mjs')).href);
@@ -1388,6 +1441,15 @@ app.whenReady().then(async () => {
         backgroundThrottling: false,
       },
     });
+    if (isSmokeTest) {
+      workbenchView.webContents.on('console-message', (...cArgs) => {
+        const lvl = typeof cArgs[1] === 'number' ? cArgs[1] : (cArgs[0]?.level === 'error' ? 3 : 0);
+        const msg = typeof cArgs[2] === 'string' ? cArgs[2] : (cArgs[0]?.message || '');
+        if (lvl >= 2 || /error|exception|uncaught/i.test(String(msg))) {
+          console.error('[WB_CONSOLE]', msg);
+        }
+      });
+    }
 
     tripoView = new WebContentsView({
       webPreferences: {
@@ -2134,6 +2196,42 @@ app.whenReady().then(async () => {
       }
       wbCheck.externalAgentSyncAndAutosaveSafeOk = externalAgentSyncAndAutosaveSafeOk;
 
+      const agyDrawerCheck = await workbenchView.webContents.executeJavaScript(`(() => {
+        const btn = document.getElementById('ngAgySessionsBtn');
+        const drawer = document.getElementById('agySessionsDrawer');
+        if (!btn || !drawer) return { ok: false, reason: 'missing drawer or btn' };
+        btn.click();
+        const opened = !drawer.hidden;
+        const tabs = [...document.querySelectorAll('#agyStageTabs .agy-stage-tab')];
+        const stageIds = tabs.map(t => t.dataset.agyStage);
+        const uvTab = tabs.find(t => t.dataset.agyStage === 'uv_coloring');
+        uvTab?.click();
+        const uvSelected = document.querySelector('#agyStageTabs .agy-stage-tab[data-agy-stage="uv_coloring"]')?.getAttribute('aria-selected') === 'true';
+        const hasFollowupInput = !!document.getElementById('agyFollowupInput');
+        const hasResetBtn = !!document.getElementById('agyDrawerResetBtn');
+        document.getElementById('agyDrawerCloseBtn')?.click();
+        const closed = drawer.hidden === true;
+        return {
+          ok: Boolean(opened && stageIds.join(',') === 'split,views,clay,uv_coloring,scoring' && uvSelected && hasFollowupInput && hasResetBtn && closed),
+          opened, stageIds, uvSelected, hasFollowupInput, hasResetBtn, closed,
+        };
+      })()`);
+      const apiHost = new URL(workbenchSrv.url).host;
+      const capJson = await (await fetch(`${workbenchSrv.url}/api/capabilities`, { headers: { host: apiHost } })).json();
+      const agyStatusJson = await (await fetch(`${workbenchSrv.url}/api/agy/status`, { headers: { host: apiHost } })).json();
+      const agySessJson = await (await fetch(`${workbenchSrv.url}/api/agy/sessions`, { headers: { host: apiHost } })).json();
+      wbCheck.agyCliSplitSessionsOk = Boolean(
+        agyDrawerCheck?.ok &&
+        capJson?.version === '2.6.0-beta.1' &&
+        Array.isArray(capJson?.agyStages) && capJson.agyStages.length === 5 &&
+        agyStatusJson?.ok === true && Array.isArray(agyStatusJson?.stages) && agyStatusJson.stages.length === 5 &&
+        agySessJson?.ok === true &&
+        ['split', 'views', 'clay', 'uv_coloring', 'scoring'].every(k => Boolean(agySessJson?.sessions?.[k]))
+      );
+      if (!wbCheck.agyCliSplitSessionsOk) {
+        wbCheck.agyCliDebug = { agyDrawerCheck, capJson, agyStatusJson, agySessJson };
+      }
+
       const sessRes = await fetch(`${workbenchSrv.url}/api/session`, { headers: { host: new URL(workbenchSrv.url).host } });
       const sessJson = await sessRes.json();
       const smokeResult = {
@@ -2180,7 +2278,8 @@ app.whenReady().then(async () => {
         !wbCheck.blenderUiMenusOk ||
         !wbCheck.compactModeWorked ||
         !wbCheck.boxSelectAndContextMenuOk ||
-        !wbCheck.externalAgentSyncAndAutosaveSafeOk
+        !wbCheck.externalAgentSyncAndAutosaveSafeOk ||
+        !wbCheck.agyCliSplitSessionsOk
       ) {
         throw new Error('Workbench UI layout, Blender UI, box-select/context-menu, template-switch, or tab-switch check failed: ' + JSON.stringify(wbCheck));
       }

@@ -9,15 +9,17 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
 
 ## 0. 铁律：阶段顺序门控与阈值闭环
 1. **绝对禁止跳过白模直接上色**：必须在第一阶段 `clay`（中性粘土白模，零色彩干扰）下把外轮廓、卡尺宽度、倒角棱线和曲面法线做到 `score >= targetScore`，系统自动解锁后才允许进入 `coloring`（上色阶段）与 `material`（材质阶段）。
-2. **禁止低分强行过关**：每一轮建模或材质修改后，必须调用 `score-blender-node`（或 MCP 工具 `part_render_and_score_stage`）获取真实分数与 4 列诊断看板图。只要 `score < targetScore` 且未达最大迭代轮数 `maxIterations`，必须读取红框/橙框缺陷报告定点修补后重跑打分，**直到 `score >= targetScore` 为止**！
-3. **支持实时观察与无头兜底**：若用户已通过 MorphoGem 顶栏开启了 Blender 实时桥接窗口（`127.0.0.1:9879`），`atomic_blender_mcp` 会自动实时推流至用户眼前的 Blender 视口；若未开启，则自动无头调用本机 `blender.exe --background`。
+2. **禁止低分强行过关**：每一轮建模或材质修改后，必须在隔离的 `scoring` 会话（或直接调用 `score-blender-node`）获取真实分数与 4 列诊断看板图。只要 `score < targetScore` 且未达最大迭代轮数 `maxIterations`，必须在 `clay` / `uv_coloring` 会话读取红框/橙框缺陷报告定点修补后重跑 `scoring` 打分，**直到 `score >= targetScore` 为止**！
+3. **全流程软件内 CLI 执行（无外部 MCP 跨软件依赖）**：所有 BMesh 建模、`UV_LookDev` projection 上色、Dual-Scale AO PBR 材质升级与渲染打分均直接通过 `scripts/blender-ops-cli.mjs` 与 `scripts/node-graph-cli.mjs` 调用本机 `blender.exe --background` 在软件内完成；若用户已开启实时视口桥接（`127.0.0.1:9879`），亦可同步预览。
 4. **Blender Z-up 六视图朝向铁律（防止左右侧打分与上色反向）**：所有建模部件必须保持**正面朝 `-Y`、背面朝 `+Y`、顶部朝 `+Z`**；角色/部件**自身左侧为世界 `+X`**（`left` 相机位于 `+X` 看向 `-X`，`Euler(90°,0°,+90°)`，正面 `-Y` 朝画面**左方 `<--`**），**自身右侧为世界 `-X`**（`right`/`side` 相机位于 `-X` 看向 `+X`，`Euler(90°,0°,-90°)`，正面 `-Y` 朝画面**右方 `-->`**），与阶段二正交六视图及 `lookdev_pipeline.py` 100% 一致。
 
 ---
 
-## 1. 第一阶段：白模阶段（`clay` — Structure-First Clay Lock）
+## 1. 第一阶段：白模阶段（`clay` — Structure-First Clay Lock · `clay` 独立会话）
 - **建模手段**：
-  - 通过 `atomic_blender_mcp`（`part_execute_bmesh_script` / `part_create_lathe` / `part_create_pipe` / `part_create_box_assembly` / `part_modify_transform`）构建干净四边面 BMesh / Subdivision(2) / Exact Boolean / Weighted Normal 硬表面与体积拓扑。
+  - 编写干净的 Blender Python / BMesh 构建脚本，并通过软件内执行器运行导出标准化 `.fbx`：
+    `node scripts/blender-ops-cli.mjs run-bmesh --script build_part.py --blend part.blend --out-fbx part.fbx --part-id "part_01" --clear`
+  - 构建干净四边面 BMesh / Subdivision(2) / Exact Boolean / Weighted Normal 硬表面与体积拓扑。
   - 若 `symmetryX: true`，严格保持左右 X 轴对称并及时清理重合顶点与反转法线。
 - **V2 纯几何双框打分（`strict_structure_scorer.py`）**：
   - 在中性 AO+Bevel Clay 材质覆盖下渲染与上游 `part_views` 同方向的 4/6 视图透明底正交图。
@@ -39,21 +41,21 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
 
 ---
 
-## 2. 第三阶段：分件上色阶段（`coloring` — Compact UV & 3D Z-Buffer Delighted Albedo）
+## 2. 第三阶段：分件上色阶段（`coloring` — Compact UV & 3D Z-Buffer Delighted Albedo · `uv_coloring` 独立会话）
 - **前提**：已锁定的达标白模几何（严禁破坏已达标的外轮廓）。
 - **核心工艺**：
   1. 展开紧凑无重叠的 **`UV_LookDev`**（`smart_project(angle_limit=58°, island_margin=0.002)`）。
   2. 利用 `extract_part_color_palette` 从上游正交多视图提取主色板与分色边界。
-  3. 通过 `part_apply_coloring_projection`（或 `lookdev_pipeline.py --mode apply_coloring`）执行 **3D Z-Buffer 遮挡射线检测 + 多视角法线加权反照率投射**，生成无接缝溢出（6-pass 边缘扩张）的 `T_Albedo_<part>.png` 并绑定到 `Principled BSDF Base Color`。
+  3. 通过 `node scripts/blender-ops-cli.mjs apply-uv-coloring "<active_project.mgem>" "<model_node_id>" "<directory>/work/uv_run" --output "<active_project.mgem>" --tex-size 1024` 执行 **3D Z-Buffer 遮挡射线检测 + 多视角法线加权反照率投射**，生成无接缝溢出（6-pass 边缘扩张）的 `T_Albedo_<part>.png` 并绑定到 `Principled BSDF Base Color` 与 `.mgem`。
 - **上色阶段打分（`vector_defect_scorer.py` coloring 模式）**：
   - 平光无阴影正交渲染，重点考核 **CIELAB 色差 `ΔE` (`Col%` 权重 48%) + 轮廓 `Sil%` + 分色边缘 `Edge%`**。
   - 若 `COLOR_DELTA_E` 黄区集中，校准对应材质槽 BaseColor 饱和度/明度或修正投射纹理边缘，直至 `score >= coloringThreshold` → 自动解锁 `material` 阶段！
 
 ---
 
-## 3. 第三阶段：材质阶段（`material` — Stylized PBR + Dual-Scale Colored AO + Blender 5.2 Studio）
+## 3. 第三阶段：材质阶段（`material` — Stylized PBR + Dual-Scale Colored AO + Blender 5.2 Studio · `uv_coloring` 独立会话）
 - **核心工艺**：
-  1. 调用 `part_apply_stylized_pbr_material`（或 `lookdev_pipeline.py --mode apply_material`）构建风格化 PBR 材质树：
+  1. 调用 `node scripts/blender-ops-cli.mjs apply-pbr-material "<active_project.mgem>" "<model_node_id>" "<directory>/work/mat_run" --output "<active_project.mgem>"` 构建风格化 PBR 材质树：
      - **双尺度有色 AO**：Tight Micro Contact (`0.09m`) × Broad Macro Sculptural (`0.48m`)，用有色阴影（冷紫/暖褐，严禁死黑）叠乘反照率；
      - **凹槽粗糙度抬升（Cavity Roughness Lift）**：缝隙更哑光、外露倒角更有金属/清漆高光；
      - **Bevel 法线柔化**：微倒角平滑反光边。
@@ -61,18 +63,22 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
      - 合成器必须使用 `scene.compositing_node_group` + `NodeGroupOutput`（严禁使用 5.2 已移除的 `CompositorNodeComposite`）；
      - `CompositorNodeGlare` 枚举使用 Title-Case（如 `"Bloom"`、`"High"`），渲染输出保持 `film_transparent = True`。
 - **材质阶段 5D 打分（`Sil% / Edge% / Col% / Spec% / Bump%`）**：
-  - 重点排查 `SPECULAR_REFLECTION_GAP`（调整 Metallic / Roughness / Coat Weight）与 `BUMP_OR_SEAM_DEFECT`，循环迭代直至 `score >= materialThreshold` 达标封板！
+  - 重点排查 `SPECULAR_REFLECTION_GAP`（调整 Metallic / Roughness / Coat Weight）与 `BUMP_OR_SEAM_DEFECT`，由 `scoring` 独立会话定量打分并记录审计摘要直至 `score >= materialThreshold` 达标封板！
 
 ---
 
-## 4. 标准化打分与注册回传命令
-在每轮产出 `part.fbx`（及贴图资源）后，优先使用一键打分与注册命令自动完成渲染、打分、看板生成与阶段推进：
-
+## 4. 软件内标准化分会话执行命令
 ```bash
-# 方式 A：先用 register-blender-stage 注册候选模型，再用 score-blender-node 自动调用 Blender 渲染+Python 打分+推进阶段
+# 1. [clay 会话] 执行 BMesh 脚本导出 FBX 并注册到节点，或检查白模拼接
+node scripts/blender-ops-cli.mjs run-bmesh --script build_part.py --blend part.blend --out-fbx part.fbx --part-id "part_01" --clear
 node scripts/node-graph-cli.mjs register-blender-stage blender_stage_config.json "<active_project.mgem>"
-node scripts/node-graph-cli.mjs score-blender-node "<active_project.mgem>" "<scorer_node_id>" "<directory>/work/score_run" --output "<active_project.mgem>"
+node scripts/blender-ops-cli.mjs clay-assembly-check "<active_project.mgem>" "<directory>/work/clay_check"
 
-# 达标封板后通知画布无损热刷新并解锁：
-node scripts/mgem-session.mjs complete <origin> <request_id>
+# 2. [uv_coloring 会话] 本机自动展开 UV_LookDev + 3D 投影上色 / Dual-Scale PBR
+node scripts/blender-ops-cli.mjs apply-uv-coloring "<active_project.mgem>" "<model_node_id>" "<directory>/work/uv_run" --output "<active_project.mgem>" --tex-size 1024
+node scripts/blender-ops-cli.mjs apply-pbr-material "<active_project.mgem>" "<model_node_id>" "<directory>/work/mat_run" --output "<active_project.mgem>"
+
+# 3. [scoring 会话] 本地渲染打分 + 写回只读视觉审计结论（严禁在本会话篡改模型）
+node scripts/node-graph-cli.mjs score-blender-node "<active_project.mgem>" "<scorer_node_id>" "<directory>/work/score_run" --output "<active_project.mgem>"
+node scripts/blender-ops-cli.mjs write-scoring-audit "<active_project.mgem>" "<scorer_node_id>" "<directory>/work/audit.json" --output "<active_project.mgem>"
 ```

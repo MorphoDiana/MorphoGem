@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('morphogemDesktop', {
   openModsDir: () => ipcRenderer.invoke('desktop:open-mods'),
   chooseBlenderExe: () => ipcRenderer.invoke('desktop:choose-blender'),
   notifyBlenderUpdated: (blenderPath) => ipcRenderer.invoke('desktop:notify-blender-updated', blenderPath),
+  chooseAgyExe: () => ipcRenderer.invoke('desktop:choose-agy'),
+  notifyAgyUpdated: (agyPath) => ipcRenderer.invoke('desktop:notify-agy-updated', agyPath),
   checkUpdates: () => ipcRenderer.invoke('desktop:check-updates'),
   downloadUpdate: () => ipcRenderer.invoke('desktop:download-update'),
   quitAndInstallUpdate: () => ipcRenderer.invoke('desktop:install-update'),

@@ -175,7 +175,7 @@ export function initModAndSystemUI(hooks) {
           updText.textContent = `✓ 新版本 v${u.version} 已下载就绪，点击右侧按钮重启即可自动升级（工程与 Mod 完整保留）`;
           chkBtn.hidden = true;
         } else if (u.status === 'up-to-date') {
-          updText.textContent = `✓ 当前已是最新版本 (v${st.appVersion || '2.1.0'})`;
+          updText.textContent = `✓ 当前已是最新版本 (v${st.appVersion || '2.6.0-beta.1'})`;
           chkBtn.textContent = '🔄 重新检查';
         } else if (u.status === 'error') {
           updText.textContent = `⚠ ${u.message || '检查更新失败，可直接前往 GitHub Releases 查看'}`;
@@ -201,10 +201,272 @@ export function initModAndSystemUI(hooks) {
       desktopBridge.getState().then(syncUpdateUI);
     }
 
+    // --- 1b. Mount In-App agy CLI Configuration Box right before .settings-project ---
+    const agyBox = document.createElement('div');
+    agyBox.className = 'settings-engine-box settings-agy-box';
+    agyBox.innerHTML = `
+      <div class="settings-sec-head">
+        <h3>🤖 Antigravity CLI (agy) 软件内执行引擎</h3>
+        <span id="agyStatusTag" class="sys-tag warn">检测中…</span>
+      </div>
+      <p class="small-note" style="margin:4px 0 8px;line-height:1.5">
+        所有拆图、多视图、白模、展 UV 上色与视觉打分均在软件内通过本机 <code>agy</code> CLI 分会话直连执行，无需外部 Agent 跨软件复制粘贴。
+      </p>
+      <div class="blender-path-row">
+        <input type="text" id="agyPathInput" class="ng-input" placeholder="例如：%LOCALAPPDATA%\\agy\\bin\\agy.exe（留空则自动从 PATH 探测）" autocomplete="off">
+        <button type="button" id="browseAgyBtn" class="ng-btn" hidden>📂 浏览…</button>
+        <button type="button" id="saveAgyBtn" class="ng-btn primary">校验并保存</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;margin-top:7px;flex-wrap:wrap">
+        <button type="button" id="scanAgyBtn" class="ng-btn">🔍 扫描 agy</button>
+        <button type="button" id="agyRefreshBtn" class="ng-btn">↻ 刷新状态</button>
+        <button type="button" id="agyLoginBtn" class="ng-btn cyan">🔑 agy login 登录授权</button>
+        <span id="agySaveMsg" style="font-size:11.5px;color:#94a3b8"></span>
+      </div>
+      <div id="agyScanCandidates" class="blender-scan-pills" hidden></div>
+      <div id="agyInstallHintBox" class="small-note" style="margin-top:8px;padding:7px 9px;background:rgba(15,23,42,.55);border:1px solid rgba(148,163,184,.2);border-radius:6px" hidden>
+        未检测到本机 <code>agy</code> CLI？可在 PowerShell 运行：<code id="agyInstallCmdText" style="user-select:all">irm https://antigravity.google/cli/install.ps1 | iex</code>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 130px auto auto;gap:8px;align-items:end;margin-top:10px">
+        <label class="ng-field">
+          <span>模型 (--model)</span>
+          <select id="agyModelSelect" class="ng-select" style="width:100%">
+            <option value="">默认模型（跟随 agy CLI 配置）</option>
+          </select>
+        </label>
+        <label class="ng-field">
+          <span>推理深度 (--effort)</span>
+          <select id="agyEffortSelect" class="ng-select" style="width:100%">
+            <option value="">默认</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+          </select>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#cbd5e1;padding-bottom:6px;cursor:pointer">
+          <input type="checkbox" id="agyAutoApproveChk" checked>
+          <span>全自动权限 (--yolo)</span>
+        </label>
+        <button type="button" id="agySavePrefsBtn" class="ng-btn emerald">保存策略</button>
+      </div>
+    `;
+    settingsProject.before(agyBox);
+
+    const agyStatusTag = agyBox.querySelector('#agyStatusTag');
+    const agyPathInput = agyBox.querySelector('#agyPathInput');
+    const browseAgyBtn = agyBox.querySelector('#browseAgyBtn');
+    const saveAgyBtn = agyBox.querySelector('#saveAgyBtn');
+    const scanAgyBtn = agyBox.querySelector('#scanAgyBtn');
+    const agyRefreshBtn = agyBox.querySelector('#agyRefreshBtn');
+    const agyLoginBtn = agyBox.querySelector('#agyLoginBtn');
+    const agySaveMsg = agyBox.querySelector('#agySaveMsg');
+    const agyScanBox = agyBox.querySelector('#agyScanCandidates');
+    const agyInstallBox = agyBox.querySelector('#agyInstallHintBox');
+    const agyInstallCmdText = agyBox.querySelector('#agyInstallCmdText');
+    const agyModelSelect = agyBox.querySelector('#agyModelSelect');
+    const agyEffortSelect = agyBox.querySelector('#agyEffortSelect');
+    const agyAutoApproveChk = agyBox.querySelector('#agyAutoApproveChk');
+    const agySavePrefsBtn = agyBox.querySelector('#agySavePrefsBtn');
+
+    function populateAgyModelOptions(models = [], selectedModel = '') {
+      const cur = selectedModel || '';
+      agyModelSelect.replaceChildren();
+      const defOpt = document.createElement('option');
+      defOpt.value = '';
+      defOpt.textContent = '默认模型（跟随 agy CLI 配置）';
+      agyModelSelect.append(defOpt);
+      let matched = cur === '';
+      for (const m of models) {
+        const opt = document.createElement('option');
+        opt.value = m.slug;
+        opt.textContent = m.label && m.label !== m.slug ? `${m.slug} — ${m.label}` : m.slug;
+        if (m.slug === cur) {
+          opt.selected = true;
+          matched = true;
+        }
+        agyModelSelect.append(opt);
+      }
+      if (cur && !matched) {
+        const customOpt = document.createElement('option');
+        customOpt.value = cur;
+        customOpt.textContent = cur;
+        customOpt.selected = true;
+        agyModelSelect.append(customOpt);
+      }
+      agyModelSelect.value = cur;
+    }
+
+    async function refreshAgySettingsUI() {
+      try {
+        const res = await fetch('/api/agy/status');
+        if (!res.ok) return;
+        const st = await res.json();
+        agyPathInput.value = st.agyPath || st.configuredPath || '';
+        if (st.installCommand) agyInstallCmdText.textContent = st.installCommand;
+        agyInstallBox.hidden = Boolean(st.installed);
+        if (!st.installed) {
+          agyStatusTag.className = 'sys-tag warn';
+          agyStatusTag.textContent = '⚠ 未检测到 agy';
+        } else if (!st.authenticated) {
+          agyStatusTag.className = 'sys-tag warn';
+          agyStatusTag.textContent = `⚠ 待登录 ${st.version || ''}`.trim();
+        } else {
+          agyStatusTag.className = 'sys-tag ok';
+          agyStatusTag.textContent = `✓ 已就绪 ${st.version || ''}`.trim();
+        }
+        populateAgyModelOptions(st.models || [], st.model || '');
+        agyEffortSelect.value = st.effort || '';
+        agyAutoApproveChk.checked = st.autoApprove !== false;
+        if (st.authStatusMessage && st.installed && !st.authenticated) {
+          agySaveMsg.style.color = '#fbbf24';
+          agySaveMsg.textContent = st.authStatusMessage;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    async function saveAgyPath(rawVal) {
+      agySaveMsg.style.color = '#94a3b8';
+      agySaveMsg.textContent = '正在校验 agy 路径…';
+      try {
+        const res = await fetch('/api/system/settings', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({agyCliPath: String(rawVal || '').trim()}),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          agySaveMsg.style.color = '#fca5a5';
+          agySaveMsg.textContent = data.error || '路径无效';
+          return;
+        }
+        agySaveMsg.style.color = '#86efac';
+        agySaveMsg.textContent = data.agyValid ? '✓ agy CLI 路径已保存！' : '已清空自定义 agy 路径';
+        desktopBridge?.notifyAgyUpdated?.(data.agyCliPath || '');
+        await refreshAgySettingsUI();
+        window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed'));
+      } catch (err) {
+        agySaveMsg.style.color = '#fca5a5';
+        agySaveMsg.textContent = err?.message || String(err);
+      }
+    }
+
+    if (desktopBridge?.chooseAgyExe) {
+      browseAgyBtn.hidden = false;
+      browseAgyBtn.onclick = async () => {
+        const chosen = await desktopBridge.chooseAgyExe();
+        if (chosen) {
+          agyPathInput.value = chosen;
+          await saveAgyPath(chosen);
+        }
+      };
+    }
+
+    saveAgyBtn.onclick = () => void saveAgyPath(agyPathInput.value);
+    agyPathInput.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        void saveAgyPath(agyPathInput.value);
+      }
+    });
+
+    scanAgyBtn.onclick = async () => {
+      agyScanBox.hidden = false;
+      agyScanBox.innerHTML = '<span style="font-size:11.5px;color:#94a3b8">正在扫描本机 agy 可执行文件…</span>';
+      try {
+        const res = await fetch('/api/system/scan-agy');
+        const {candidates = []} = await res.json();
+        agyScanBox.replaceChildren();
+        if (!candidates.length) {
+          agyScanBox.innerHTML = '<span style="font-size:11.5px;color:#fbbf24">未自动扫到 agy CLI，请先安装或点击「浏览…」手动指定。</span>';
+          return;
+        }
+        for (const cand of candidates) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'ng-pill';
+          b.textContent = `采用：${cand}`;
+          b.onclick = () => {
+            agyPathInput.value = cand;
+            void saveAgyPath(cand);
+          };
+          agyScanBox.append(b);
+        }
+      } catch (err) {
+        agyScanBox.textContent = err?.message || String(err);
+      }
+    };
+
+    agyRefreshBtn.onclick = async () => {
+      agySaveMsg.style.color = '#94a3b8';
+      agySaveMsg.textContent = '正在检测状态…';
+      await refreshAgySettingsUI();
+      agySaveMsg.style.color = '#86efac';
+      agySaveMsg.textContent = '✓ 状态已刷新';
+      window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed'));
+    };
+
+    agyLoginBtn.onclick = async () => {
+      agySaveMsg.style.color = '#94a3b8';
+      agySaveMsg.textContent = '正在唤起 agy login…';
+      try {
+        const res = await fetch('/api/agy/login', {method: 'POST'});
+        const data = await res.json();
+        if (!res.ok) {
+          agySaveMsg.style.color = '#fca5a5';
+          agySaveMsg.textContent = data.error || '登录触发失败';
+          return;
+        }
+        agySaveMsg.style.color = data.alreadyAuthenticated ? '#86efac' : '#93c5fd';
+        agySaveMsg.textContent = data.alreadyAuthenticated
+          ? '✓ agy CLI 已通过认证！'
+          : (data.message || '请在授权窗口完成登录后点击「刷新状态」');
+        if (data.alreadyAuthenticated) await refreshAgySettingsUI();
+      } catch (err) {
+        agySaveMsg.style.color = '#fca5a5';
+        agySaveMsg.textContent = err?.message || String(err);
+      }
+    };
+
+    agySavePrefsBtn.onclick = async () => {
+      agySaveMsg.style.color = '#94a3b8';
+      agySaveMsg.textContent = '正在保存运行策略…';
+      try {
+        const res = await fetch('/api/system/settings', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            agyModel: agyModelSelect.value,
+            agyEffort: agyEffortSelect.value,
+            agyAutoApprove: agyAutoApproveChk.checked,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          agySaveMsg.style.color = '#fca5a5';
+          agySaveMsg.textContent = data.error || '保存失败';
+          return;
+        }
+        agySaveMsg.style.color = '#86efac';
+        agySaveMsg.textContent = '✓ 模型与推理策略已保存！';
+        window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed'));
+      } catch (err) {
+        agySaveMsg.style.color = '#fca5a5';
+        agySaveMsg.textContent = err?.message || String(err);
+      }
+    };
+
+    window.addEventListener('morphogem-refresh-settings', () => {
+      void refreshBlenderSettingsUI();
+      void refreshAgySettingsUI();
+    });
     document.querySelector('#previewSettings')?.addEventListener('click', () => {
       void refreshBlenderSettingsUI();
+      void refreshAgySettingsUI();
     });
     void refreshBlenderSettingsUI();
+    void refreshAgySettingsUI();
   }
 
   // --- 2. Build Full Mod Manager & Mod Packager Dialog ---

@@ -447,6 +447,96 @@ def ensure_compact_uv_lookdev(mesh_objs: Sequence[bpy.types.Object], island_marg
         obj.select_set(False)
 
 
+def _load_rgba_u8(vpath: str) -> np.ndarray:
+    """Load an image file as `(H, W, 4)` uint8 RGBA, falling back to `bpy.data.images` if PIL is absent."""
+    try:
+        from PIL import Image
+        return np.array(Image.open(vpath).convert("RGBA"), dtype=np.uint8)
+    except ImportError:
+        pass
+    if bpy is None:
+        raise RuntimeError("Neither PIL nor Blender bpy is available to load images.")
+    img = bpy.data.images.load(os.path.abspath(vpath), check_existing=False)
+    try:
+        w, h = int(img.size[0]), int(img.size[1])
+        ch = int(img.channels) if getattr(img, "channels", 4) else 4
+        buf = np.empty(w * h * ch, dtype=np.float32)
+        img.pixels.foreach_get(buf)
+        arr = buf.reshape((h, w, ch))
+        if ch < 4:
+            rgba = np.ones((h, w, 4), dtype=np.float32)
+            rgba[:, :, :ch] = arr
+        else:
+            rgba = arr[:, :, :4]
+        # Blender stores bottom-to-top; flip vertically to match top-to-bottom image coordinates
+        rgba = rgba[::-1]
+        return np.clip(np.rint(rgba * 255.0), 0, 255).astype(np.uint8)
+    finally:
+        try:
+            bpy.data.images.remove(img, do_unlink=True)
+        except Exception:
+            pass
+
+
+def _rasterize_poly_mask(local_pts: Sequence[Tuple[int, int]], bw: int, bh: int) -> np.ndarray:
+    """Rasterize a convex/simple polygon into a `(bh, bw)` bool mask without requiring PIL."""
+    try:
+        from PIL import Image, ImageDraw
+        poly_im = Image.new("L", (bw, bh), 0)
+        ImageDraw.Draw(poly_im).polygon(list(local_pts), fill=1, outline=1)
+        return np.asarray(poly_im, dtype=np.uint8) > 0
+    except ImportError:
+        pass
+    mask = np.zeros((bh, bw), dtype=bool)
+    if len(local_pts) < 3:
+        return mask
+    gy, gx = np.mgrid[0:bh, 0:bw]
+    gx_f = gx.astype(np.float32)
+    gy_f = gy.astype(np.float32)
+    x0, y0 = float(local_pts[0][0]), float(local_pts[0][1])
+    for i in range(1, len(local_pts) - 1):
+        x1, y1 = float(local_pts[i][0]), float(local_pts[i][1])
+        x2, y2 = float(local_pts[i + 1][0]), float(local_pts[i + 1][1])
+        e0 = (x1 - x0) * (gy_f - y0) - (y1 - y0) * (gx_f - x0)
+        e1 = (x2 - x1) * (gy_f - y1) - (y2 - y1) * (gx_f - x1)
+        e2 = (x0 - x2) * (gy_f - y2) - (y0 - y2) * (gx_f - x2)
+        inside = ((e0 >= -0.5) & (e1 >= -0.5) & (e2 >= -0.5)) | ((e0 <= 0.5) & (e1 <= 0.5) & (e2 <= 0.5))
+        mask |= inside
+    if not np.any(mask):
+        for px, py in local_pts:
+            if 0 <= px < bw and 0 <= py < bh:
+                mask[py, px] = True
+    return mask
+
+
+def _save_rgb_u8(u8_rgb: np.ndarray, out_png_path: str) -> None:
+    """Save an `(H, W, 3)` uint8 sRGB image as PNG, falling back to `bpy.data.images` if PIL is absent."""
+    abs_out = os.path.abspath(out_png_path)
+    os.makedirs(os.path.dirname(abs_out), exist_ok=True)
+    try:
+        from PIL import Image
+        Image.fromarray(u8_rgb, mode="RGB").save(abs_out)
+        return
+    except ImportError:
+        pass
+    if bpy is None:
+        raise RuntimeError("Neither PIL nor Blender bpy is available to save images.")
+    h, w = int(u8_rgb.shape[0]), int(u8_rgb.shape[1])
+    rgba_f = np.ones((h, w, 4), dtype=np.float32)
+    rgba_f[:, :, :3] = u8_rgb[::-1].astype(np.float32) / 255.0
+    img = bpy.data.images.new("_MG_TmpAlbedoSave", width=w, height=h, alpha=False)
+    try:
+        img.pixels.foreach_set(rgba_f.ravel())
+        img.filepath_raw = abs_out
+        img.file_format = "PNG"
+        img.save()
+    finally:
+        try:
+            bpy.data.images.remove(img, do_unlink=True)
+        except Exception:
+            pass
+
+
 def project_multiview_albedo_texture(
     mesh_objs: Sequence[bpy.types.Object],
     ref_view_paths: Dict[str, str],
@@ -456,13 +546,11 @@ def project_multiview_albedo_texture(
     """Stage 2 Coloring: Project upstream multi-view RGBA blueprints onto `UV_LookDev` via 3D Z-buffer
     visibility raycasting (`BVHTree`) + directional normal weighting to synthesize `T_Albedo_<part>.png`.
     """
-    from PIL import Image, ImageDraw
-
     loaded_views = {}
     for vname, vpath in ref_view_paths.items():
         if vname not in ORTHO_VIEW_DIRS or not vpath or not os.path.isfile(vpath):
             continue
-        arr = np.array(Image.open(vpath).convert("RGBA"), dtype=np.uint8)
+        arr = _load_rgba_u8(vpath)
         alpha = arr[:, :, 3] > 28
         ys, xs = np.where(alpha)
         if len(xs) < 16:
@@ -576,9 +664,7 @@ def project_multiview_albedo_texture(
                     tex_wt[by0, bx0] += 1.0
                 else:
                     local_pts = [(pt[0] - bx0, pt[1] - by0) for pt in uv_pts]
-                    poly_im = Image.new("L", (bw, bh), 0)
-                    ImageDraw.Draw(poly_im).polygon(local_pts, fill=1, outline=1)
-                    sel = np.asarray(poly_im, dtype=np.uint8) > 0
+                    sel = _rasterize_poly_mask(local_pts, bw, bh)
                     tex_acc[by0:by1 + 1, bx0:bx1 + 1][sel] += avg_col
                     tex_wt[by0:by1 + 1, bx0:bx1 + 1][sel] += 1.0
 
@@ -613,7 +699,7 @@ def project_multiview_albedo_texture(
         u8 = np.full((tex_size, tex_size, 3), 186, dtype=np.uint8)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_png_path)), exist_ok=True)
-    Image.fromarray(u8, mode="RGB").save(out_png_path)
+    _save_rgb_u8(u8, out_png_path)
 
     # Bind texture cleanly to all target meshes
     img = bpy.data.images.load(os.path.abspath(out_png_path), check_existing=True)

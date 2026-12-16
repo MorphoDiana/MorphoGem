@@ -851,3 +851,250 @@ dialog::backdrop {
   z-index: 9999;
   pointer-events: none;
 }
+
+/* --- In-App agy CLI 5-Session Console Drawer --- */
+.agy-sessions-drawer {
+  position: absolute;
+  top: 46px;
+  right: 12px;
+  bottom: 44px;
+  width: min(500px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  background: rgba(24, 24, 28, 0.96);
+  border: 1px solid #3f3f46;
+  border-radius: 8px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(8px);
+  z-index: 52;
+  overflow: hidden;
+}
+
+.agy-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background: #1f1f24;
+  border-bottom: 1px solid #32323a;
+}
+
+.agy-drawer-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agy-drawer-title-row strong {
+  font-size: 12.5px;
+  color: #f4f4f5;
+  white-space: nowrap;
+}
+
+.agy-icon-btn {
+  width: 24px;
+  height: 24px;
+  border: 1px solid #3f3f46;
+  background: #27272e;
+  color: #d4d4d8;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1;
+  font-size: 15px;
+}
+
+.agy-stage-tabs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+  padding: 6px 8px;
+  background: #19191d;
+  border-bottom: 1px solid #2e2e36;
+}
+
+.agy-stage-tab {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 4px;
+  border-radius: 5px;
+  border: 1px solid #2f2f38;
+  background: #232329;
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.agy-stage-tab.active {
+  background: rgba(71, 114, 179, 0.34);
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+.agy-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #64748b;
+  flex-shrink: 0;
+}
+.agy-dot.running {
+  background: #38bdf8;
+  box-shadow: 0 0 8px #38bdf8;
+}
+.agy-dot.completed {
+  background: #34d399;
+}
+.agy-dot.error,
+.agy-dot.aborted {
+  background: #f87171;
+}
+
+.agy-tab-turns {
+  font-size: 9.5px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #e2e8f0;
+}
+
+.agy-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  background: #1e1e23;
+  border-bottom: 1px solid #2d2d35;
+}
+
+.agy-meta-badges,
+.agy-meta-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.agy-conv-badge,
+.agy-stat-badge {
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #27272e;
+  color: #a1a1aa;
+  border: 1px solid #3a3a44;
+  font-family: "JetBrains Mono", Consolas, monospace;
+}
+
+.agy-conv-badge.ready {
+  background: rgba(61, 153, 112, 0.2);
+  color: #86efac;
+  border-color: rgba(61, 153, 112, 0.45);
+}
+
+.agy-prompt-pre {
+  margin: 0;
+  max-height: 155px;
+  overflow: auto;
+  padding: 8px 10px;
+  background: #111318;
+  color: #cbd5e1;
+  border-bottom: 1px solid #2d2d35;
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.agy-log-view {
+  flex: 1;
+  min-height: 140px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: #151519;
+}
+
+.agy-log-empty {
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1.6;
+  padding: 16px 8px;
+  text-align: center;
+}
+
+.agy-log-sys {
+  font-size: 11px;
+  color: #93c5fd;
+  padding: 4px 8px;
+  border-left: 2px solid #3b82f6;
+  background: rgba(59, 130, 246, 0.08);
+  border-radius: 3px;
+}
+
+.agy-tool-chip {
+  font-size: 11px;
+  font-family: "JetBrains Mono", Consolas, monospace;
+  color: #fde68a;
+  background: rgba(234, 179, 8, 0.1);
+  border: 1px solid rgba(234, 179, 8, 0.28);
+  border-radius: 4px;
+  padding: 3px 8px;
+}
+
+.agy-log-text {
+  font-size: 12px;
+  line-height: 1.55;
+  color: #e4e4e7;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 6px 8px;
+  background: #1d1d22;
+  border: 1px solid #2b2b33;
+  border-radius: 5px;
+}
+
+.agy-log-error {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #fecaca;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  border-radius: 5px;
+  padding: 8px 10px;
+}
+
+.agy-followup-bar {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  background: #1d1d23;
+  border-top: 1px solid #303039;
+}
+
+.agy-followup-bar input {
+  flex: 1;
+}
+
+.settings-agy-box {
+  margin-top: 12px;
+  padding: 11px 13px;
+  border-radius: 5px;
+  background: #1f1f1f;
+  border: 1px solid #3b4b63;
+}
+
+.ng-btn.running {
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45);
+}

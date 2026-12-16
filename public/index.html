@@ -68,7 +68,7 @@
                 <span data-i18n="menuOpenModsDir">打开扩展包目录 (Mods)</span>
               </button>
               <button type="button" id="blCopyMcpConfigBtn" class="bl-menu-item" role="menuitem">
-                <span data-i18n="menuCopyMcp">复制 Agent MCP 配置</span>
+                <span data-i18n="menuCopyMcp">🤖 agy CLI 与本地引擎设置…</span>
               </button>
             </div>
           </div>
@@ -298,14 +298,14 @@
     </div>
   </dialog>
 
-  <!-- AI View-Decomposition Prompt Copy Modal -->
+  <!-- AI Stage Prompt Inspection Modal (internal agy CLI prompt view) -->
   <dialog id="aiPromptDialog" class="ng-modal studio-dialog wide-dialog">
     <div class="dialog-top">
-      <h2 data-i18n="promptModalTitle">✨ AI 正交多视图拆解指令已生成</h2>
+      <h2 data-i18n="promptModalTitle">🤖 软件内 agy CLI 阶段提示词详情</h2>
       <button type="button" id="closePromptDialogBtn">×</button>
     </div>
     <p class="small-note" style="margin:6px 0 10px;color:#cccccc;line-height:1.55" data-i18n="promptModalHint">
-      关联节点已自动进入局部锁定保护（画布中其他无关分支仍可自由编辑）。请复制下方指令发送给你的 AI 助手（Claude Code / Antigravity / Cursor 等），AI 完成后结果会自动热刷新回画布节点并自动解锁！
+      关联节点已进入局部锁定保护。软件将自动通过内置 agy CLI 独立会话执行当前阶段并实时回写工程，无需跨软件复制粘贴或配置外部 MCP；下方仅用于查看本次阶段提示词原文。
     </p>
     <textarea id="aiPromptTextarea" class="prompt-textarea" readonly spellcheck="false"></textarea>
     <div class="dialog-actions" style="margin-top:12px;justify-content:space-between;flex-wrap:wrap">

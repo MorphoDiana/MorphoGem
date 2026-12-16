@@ -14,34 +14,25 @@
 
 ---
 
-## 2. Standard AI Multi-View Decomposition Protocol
+## 2. In-App Antigravity CLI (`agy`) 5-Isolated-Session Workflow
 
-When the user pastes a MorphoGem AI decomposition prompt into your chat:
+MorphoGem runs all AI stages natively inside the application by spawning the user's local `agy` CLI in headless streaming mode (`--input-format stream-json --output-format stream-json`) with `--add-dir <projectDir>`. **No cross-software copy-paste or external MCP servers are required.**
 
-1. **Read Required MorphoGem Skills First**:
-   - [`skills/morphogem-orthographic-views/SKILL.md`](skills/morphogem-orthographic-views/SKILL.md) — Reference separation (`source_image` vs `style_ref` vs `ratio_ref`), zero-perspective orthographic camera rules, `front -> left / right / back` mirror laws, and watertight 3D part isolation contracts.
-   - [`skills/morphogem-albedo-shading/SKILL.md`](skills/morphogem-albedo-shading/SKILL.md) — Uniform 360° ambient lighting, zero cast shadows, closed outer contours on white garments, and pure albedo painting.
-   - [`skills/morphogem-alpha-alignment/SKILL.md`](skills/morphogem-alpha-alignment/SKILL.md) — Interior enclosed white-pocket cutout checklist, pixel-exact vertical baseline alignment, and granular node lock safety.
-2. **Begin Session (`saved: true`)**:
-   ```bash
-   node "<MorphoGemRoot>/scripts/mgem-session.mjs" begin <origin> <requestId>
-   ```
-3. **Export & Visually Inspect Reference Images**:
-   ```bash
-   node "<MorphoGemRoot>/scripts/node-graph-cli.mjs" export-inputs "<path>" "<directory>/work/graph_inputs"
-   ```
-4. **Generate & Align RGBA Orthographic PNGs**:
-   - Generate `front` first as the master design & scale anchor, then derive `left` (`<--`), `right` (`-->`), and horizontally mirrored `back`.
-   - Always run [`scripts/align_views.py`](scripts/align_views.py) so all views share identical `topY` and `bottomY` pixel coordinates and clean interior alpha holes.
-5. **Register Views & Complete Session (or Unlock on Failure)**:
-   ```bash
-   node "<MorphoGemRoot>/scripts/node-graph-cli.mjs" register-views "<directory>/work/register-views.json" "<path>"
-   node "<MorphoGemRoot>/scripts/mgem-session.mjs" complete <origin> <requestId>
-   ```
-   - On any error or early pause, ALWAYS run `node "<MorphoGemRoot>/scripts/mgem-session.mjs" fail <origin> <requestId> "<reason>"` to unlock the user's canvas nodes!
+Each project maintains **5 strictly isolated `agy` conversations** persisted in `<projectDir>/work/agy-sessions.json`:
+
+1. **`split` (拆分图 / Split & Refine)** — `auto_split` BOM planning + `part_design` isolation/refinement (`register-auto-split`, `register-designs`, `align_views.py --single`).
+2. **`views` (做视图 / Orthographic Views)** — `part_views` / `balance_views` 4/6-view orthographic decomposition (`align_views.py`, `register-views`).
+3. **`clay` (做白模 / Clay Modeling & Assembly)** — `blender_model` (`clay` / `clay_assembly`) + `clay_assembly` via `scripts/blender-ops-cli.mjs run-bmesh` / `clay-assembly-check` + `node-graph-cli.mjs register-blender-stage` / `register-clay-assembly`.
+4. **`uv_coloring` (上色展UV / UV & Coloring)** — `blender_model` (`coloring` / `material`) via `scripts/blender-ops-cli.mjs apply-uv-coloring` / `apply-pbr-material`.
+5. **`scoring` (打分 / Render & Audit)** — Local Blender rendering + Python V2/5D quantitative scoring (`node-graph-cli.mjs score-blender-node`) followed by a read-only visual critique logged with `scripts/blender-ops-cli.mjs write-scoring-audit`.
+
+### Required Skill References per Stage
+- `split` / `views`: [`skills/morphogem-auto-split-bom/SKILL.md`](skills/morphogem-auto-split-bom/SKILL.md), [`skills/morphogem-part-split-refine/SKILL.md`](skills/morphogem-part-split-refine/SKILL.md), [`skills/morphogem-orthographic-views/SKILL.md`](skills/morphogem-orthographic-views/SKILL.md), [`skills/morphogem-albedo-shading/SKILL.md`](skills/morphogem-albedo-shading/SKILL.md), [`skills/morphogem-alpha-alignment/SKILL.md`](skills/morphogem-alpha-alignment/SKILL.md).
+- `clay` / `uv_coloring` / `scoring`: [`skills/morphogem-blender-mcp-modeling/SKILL.md`](skills/morphogem-blender-mcp-modeling/SKILL.md).
 
 ---
 
-## 3. Built-in Silent Tripo Studio MCP (`tripo_mcp`)
+## 3. Built-in Local 3D & Tripo Support
 
-Users can either click **`▶ Run Tripo 3D Nodes`** directly on the MorphoGem canvas, or connect external AI Agents via [`tripo_mcp/server.mjs`](tripo_mcp/server.mjs) (9 MCP tools: `tripo_status`, `tripo_generate`, `tripo_wait`, `tripo_export`, `tripo_generate_and_export`, `tripo_upload_model`, `tripo_segment`, `tripo_retexture`, `tripo_rig`). See [`tripo_mcp/README.md`](tripo_mcp/README.md) for CLI and MCP configuration details.
+- All 3D BMesh modeling, `UV_LookDev` unwrapping, 3D Z-buffer albedo projection, Dual-Scale Colored AO PBR upgrade, clay assembly check, and V2/5D quantitative scoring execute locally inside MorphoGem using `scripts/blender-ops-cli.mjs` and the configured Blender executable (`blender.exe`).
+- Optional Tripo Studio integration remains available inside the embedded **Tripo** workspace tab for importing legacy `.glb`/`.fbx` assets.

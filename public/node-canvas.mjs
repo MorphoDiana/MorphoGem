@@ -45,6 +45,8 @@ import {
   nodeStatus,
   selectAi2DTargets,
   selectAiPipelineTargets,
+  selectAgyStageExecution,
+  AGY_SESSION_STAGES,
   connectedAssemblyMeshes,
   registerGraphDocument,
   pruneUnusedGraphDocuments,
@@ -170,8 +172,9 @@ export function initNodeCanvas(hooks) {
       </div>
       <div class="ng-toolbar-group">
         <button type="button" id="ngGalleryBtn" class="ng-btn cyan" title="同屏展开全角色所有拆分件与正交多视图效果图总览画廊">🖼️ 效果总览</button>
-        <button type="button" id="ngBlenderMcpBtn" class="ng-btn emerald" title="查看 BlenderMCP 实时建模桥接状态、一键启动可视化 Blender 窗口或复制 MCP 配置">🔌 BlenderMCP</button>
-        <button type="button" id="ngRequestViews" class="ng-btn primary">✨ 复制 AI 拆图指令</button>
+        <button type="button" id="ngBlenderMcpBtn" class="ng-btn emerald" title="查看本机 agy CLI 与 Blender 本地引擎运行状态">🔧 本地引擎</button>
+        <button type="button" id="ngAgySessionsBtn" class="ng-btn cyan" title="打开 software-native agy CLI 五阶段独立会话控制台（拆分图 / 做视图 / 做白模 / 上色展UV / 打分）">🤖 会话控制台 (5)</button>
+        <button type="button" id="ngRequestViews" class="ng-btn primary">✂️ 运行拆分图 (agy)</button>
       </div>
     </div>
     <div class="ng-exec-banner" id="ngExecBanner" hidden>
@@ -181,8 +184,8 @@ export function initNodeCanvas(hooks) {
         <span id="ngExecMsg" class="ng-exec-msg"></span>
       </div>
       <div class="ng-exec-actions">
-        <button type="button" id="ngExecViewPrompt" class="ng-btn" hidden>查看/复制指令</button>
-        <button type="button" id="ngExecCancel" class="ng-btn danger" hidden>取消锁定</button>
+        <button type="button" id="ngExecViewPrompt" class="ng-btn" hidden>📺 打开会话控制台</button>
+        <button type="button" id="ngExecCancel" class="ng-btn danger" hidden>⏹ 停止并解锁</button>
       </div>
     </div>
     <div class="ng-stage" id="ngStage">
@@ -338,22 +341,23 @@ export function initNodeCanvas(hooks) {
   `;
   document.body.append(previewDlg);
 
-  // BlenderMCP Live Bridge Status & Configuration Dialog
+  // In-App agy CLI + Local Blender Engine Status Dialog
   const blenderMcpDlg = document.createElement('dialog');
   blenderMcpDlg.id = 'ngBlenderMcpDialog';
   blenderMcpDlg.innerHTML = `
     <div class="dialog-top">
-      <h2 id="bmcpTitle">🔌 BlenderMCP 三阶建模实时桥接与配置</h2>
+      <h2 id="bmcpTitle">🔧 软件内 agy CLI 与本机 Blender 引擎状态</h2>
       <button type="button" id="bmcpCloseBtn">×</button>
     </div>
     <div id="bmcpStatusCard" style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.85);border:1px solid rgba(52,211,153,0.3);margin-bottom:10px;font-size:12px;color:#e2e8f0"></div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
-      <button type="button" id="bmcpLaunchBtn" class="ng-btn emerald">🚀 一键启动 Blender 实时建模窗口 (:9879)</button>
-      <button type="button" id="bmcpRefreshBtn" class="ng-btn cyan">🔄 刷新桥接状态</button>
-      <button type="button" id="bmcpCopyJsonBtn" class="ng-btn primary">📋 复制 MCP Server JSON 配置</button>
+      <button type="button" id="bmcpLaunchBtn" class="ng-btn emerald">🚀 启动可视化 Blender 视口 (:9879)</button>
+      <button type="button" id="bmcpRefreshBtn" class="ng-btn cyan">🔄 刷新引擎状态</button>
+      <button type="button" id="bmcpOpenSettingsBtn" class="ng-btn primary">⚙ 配置 agy CLI 与路径</button>
+      <button type="button" id="bmcpOpenSessionsBtn" class="ng-btn">🤖 打开五会话控制台</button>
     </div>
-    <div style="font-size:11.5px;color:#94a3b8;margin-bottom:6px">将以下配置粘贴到支持 MCP 的 AI 客户端（Cursor / Claude Code / Antigravity / Windsurf），即可直接调用 <code>atomic_blender_mcp</code> 执行「白模 → 上色 → 材质」闭环建模：</div>
-    <pre id="bmcpJsonPre" style="margin:0;padding:10px;border-radius:8px;background:#070b14;border:1px solid rgba(148,163,184,0.22);color:#a5f3fc;font-size:11px;overflow:auto;max-height:220px"></pre>
+    <div style="font-size:11.5px;color:#94a3b8;margin-bottom:6px">全流程建模、UV 展开投影与渲染打分均通过 <code>scripts/blender-ops-cli.mjs</code> 与本机 <code>agy</code> CLI 五会话在软件内直接完成，无需外部 Agent 跨软件调用或 MCP 复制配置：</div>
+    <pre id="bmcpJsonPre" style="margin:0;padding:10px;border-radius:8px;background:#070b14;border:1px solid rgba(148,163,184,0.22);color:#a5f3fc;font-size:11px;overflow:auto;max-height:190px"></pre>
     <div class="dialog-actions" style="margin-top:12px;justify-content:flex-end">
       <button type="button" id="bmcpDoneBtn" class="ng-btn">关闭</button>
     </div>
@@ -383,28 +387,51 @@ export function initNodeCanvas(hooks) {
     const card = blenderMcpDlg.querySelector('#bmcpStatusCard');
     const pre = blenderMcpDlg.querySelector('#bmcpJsonPre');
     const launchBtn = blenderMcpDlg.querySelector('#bmcpLaunchBtn');
-    const copyBtn = blenderMcpDlg.querySelector('#bmcpCopyJsonBtn');
-    card.textContent = tr('正在检测本机 Blender 与实时桥接端口 (:9879)…', 'Checking local Blender & live bridge (:9879)...');
+    const openCfgBtn = blenderMcpDlg.querySelector('#bmcpOpenSettingsBtn');
+    const openSessBtn = blenderMcpDlg.querySelector('#bmcpOpenSessionsBtn');
+    card.textContent = tr('正在检测 agy CLI 与本机 Blender 引擎…', 'Checking agy CLI & local Blender engine...');
     if (!blenderMcpDlg.open) blenderMcpDlg.showModal();
     try {
-      const res = await fetch('/api/node-graph/blender-mcp-status');
-      const data = await res.json();
+      const [blRes, agyRes] = await Promise.all([
+        fetch('/api/node-graph/blender-mcp-status'),
+        fetch('/api/agy/status'),
+      ]);
+      const data = await blRes.json();
+      const agy = await agyRes.json().catch(() => ({}));
       const liveOk = Boolean(data?.liveBridge?.connected);
+      const agyOk = Boolean(agy?.installed && agy?.authenticated);
+      const agyText = !agy?.installed
+        ? '<span style="color:#fbbf24">⚠ 未检测到 agy CLI（请点击下方「配置 agy CLI 与路径」扫描或安装）</span>'
+        : !agyOk
+          ? `<span style="color:#fbbf24">⚠ 已检测到 (${agy.agyPath})，等待登录：${agy.authStatusMessage || '未登录'}</span>`
+          : `<span style="color:#34d399">✓ 已连接 (${agy.version || 'agy CLI'} · ${agy.agyPath})</span>`;
       card.innerHTML = `
-        <div><strong>Blender 可执行文件：</strong> ${data.blenderFound ? `<span style="color:#34d399">✓ ${data.blenderPath}</span>` : '<span style="color:#fbbf24">⚠ 未配置（请在右上角「⚙ 设置」中指定 blender.exe）</span>'}</div>
-        <div><strong>实时建模窗口桥接 (127.0.0.1:${data.liveBridge?.port || 9879})：</strong> ${liveOk ? `<span style="color:#34d399">● 在线 (${data.liveBridge.blenderVersion || 'Blender Live'})</span>` : '<span style="color:#94a3b8">○ 未连接（未开启时自动回退为无头后台模式）</span>'}</div>
+        <div><strong>Antigravity CLI (agy)：</strong> ${agyText}</div>
+        <div><strong>Blender 可执行文件：</strong> ${data.blenderFound ? `<span style="color:#34d399">✓ ${data.blenderPath}</span>` : '<span style="color:#fbbf24">⚠ 未配置（请在「⚙ 设置」中指定 blender.exe）</span>'}</div>
+        <div><strong>可视化 Blender 桥接 (127.0.0.1:${data.liveBridge?.port || 9879})：</strong> ${liveOk ? `<span style="color:#34d399">● 在线 (${data.liveBridge.blenderVersion || 'Blender Live'})</span>` : '<span style="color:#94a3b8">○ 未连接（未开启时自动以无头后台模式快速执行）</span>'}</div>
       `;
-      const jsonText = JSON.stringify(data.mcpConfigSnippet || {}, null, 2);
-      pre.textContent = jsonText;
+      const summaryLines = [
+        `In-App Execution Mode: agy CLI 5-Isolated-Sessions + Local Blender CLI`,
+        `agy Path: ${agy?.agyPath || '(not configured)'}`,
+        `Model / Effort: ${agy?.model || '(CLI default)'} / ${agy?.effort || 'default'}`,
+        '',
+        '5 Isolated Sessions:',
+        ...AGY_SESSION_STAGES.map(s => `  - [${s.id}] ${s.zh} (${s.en})`),
+      ];
+      pre.textContent = summaryLines.join('\n');
       launchBtn.disabled = !data.blenderFound;
-      copyBtn.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(jsonText);
-          hooks.toast(tr('✓ 已复制 BlenderMCP Server JSON 配置', '✓ Copied BlenderMCP JSON config'));
-        } catch {
-          hooks.toast(tr('请手动选中下方 JSON 复制', 'Copy JSON from the preview box'));
-        }
-      };
+      if (openCfgBtn) {
+        openCfgBtn.onclick = () => {
+          blenderMcpDlg.close();
+          hooks.openSettings?.();
+        };
+      }
+      if (openSessBtn) {
+        openSessBtn.onclick = () => {
+          blenderMcpDlg.close();
+          hooks.openAgyDrawer?.();
+        };
+      }
     } catch (err) {
       card.textContent = err?.message || String(err);
     }
@@ -1318,34 +1345,38 @@ export function initNodeCanvas(hooks) {
 
     if (al.status === 'failed') {
       banner.dataset.state = 'failed';
-      titleEl.textContent = tr('⚠️ 上次 AI 拆图已中止', '⚠️ Previous AI task aborted');
-      msgEl.textContent = al.error || tr('请检查节点配置后重新发起拆图', 'Check node settings and retry');
-      viewBtn.hidden = true;
+      titleEl.textContent = tr('⚠️ 上次 agy 会话执行中止', '⚠️ Previous agy session aborted');
+      msgEl.textContent = al.error || tr('请检查 agy CLI 配置或节点输入后重试', 'Check agy CLI setup or node inputs and retry');
+      viewBtn.hidden = false;
+      viewBtn.textContent = tr('📺 打开会话控制台', '📺 Open Console');
       cancelBtn.hidden = false;
       cancelBtn.textContent = tr('关闭提示', 'Dismiss');
     } else if (al.active && (al.status === 'pending' || al.status === 'queued')) {
       banner.dataset.state = 'queued';
+      const stMeta = AGY_SESSION_STAGES.find(s => s.id === al.stage);
+      const stLbl = stMeta ? tr(stMeta.zh, stMeta.en) : (al.stage || 'agy');
       titleEl.textContent = tr(
-        `📋 待发送拆图指令（已锁定 ${al.lockedNodeIds.length} 个关联节点）`,
-        `📋 Waiting for AI Agent (${al.lockedNodeIds.length} nodes locked)`
+        `⏳ [${stLbl}] agy 会话准备中（已锁定 ${al.lockedNodeIds.length} 个关联节点）`,
+        `⏳ [${stLbl}] agy session queued (${al.lockedNodeIds.length} nodes locked)`
       );
-      msgEl.textContent = tr(
-        '请将指令粘贴给 AI；也可随时点击节点右上角「🔒点此解锁」单独解锁',
-        'Paste prompt into your AI Agent, or click "🔒 Unlock" on any node to unlock individually'
-      );
+      msgEl.textContent = al.message || tr('正在导出工程输入并启动独立会话…', 'Exporting inputs & starting isolated session...');
       viewBtn.hidden = false;
+      viewBtn.textContent = tr('📺 打开会话控制台', '📺 Open Console');
       cancelBtn.hidden = false;
-      cancelBtn.textContent = tr('🔓 取消全部锁定', '🔓 Unlock All');
+      cancelBtn.textContent = tr('⏹ 停止并解锁', '⏹ Stop & Unlock');
     } else if (al.active) {
       banner.dataset.state = 'running';
+      const stMeta = AGY_SESSION_STAGES.find(s => s.id === al.stage);
+      const stLbl = stMeta ? tr(stMeta.zh, stMeta.en) : (al.stage || 'agy');
       titleEl.textContent = tr(
-        `⚡ AI 拆图执行中（已锁定 ${al.lockedNodeIds.length} 个关联节点）`,
-        `⚡ AI Views Running (${al.lockedNodeIds.length} nodes locked)`
+        `⚡ [${stLbl}] agy 独立会话运行中（已锁定 ${al.lockedNodeIds.length} 个节点）`,
+        `⚡ [${stLbl}] agy session running (${al.lockedNodeIds.length} nodes locked)`
       );
-      msgEl.textContent = `${al.message || tr('正在拆解正交视图…', 'Generating orthographic views...')} · ${tr('若任务中断可点右侧查看指令或强制解锁', 'Click right to re-copy prompt or force unlock if interrupted')}`;
+      msgEl.textContent = `${al.message || tr('正在通过 agy CLI 执行当前阶段…', 'Running current stage via agy CLI...')} · ${tr('可在右下角查看实时输出或强制停止', 'View live stream in console or stop')}`;
       viewBtn.hidden = false;
+      viewBtn.textContent = tr('📺 打开会话控制台', '📺 Open Console');
       cancelBtn.hidden = false;
-      cancelBtn.textContent = tr('🔓 强制解锁', '🔓 Force Unlock');
+      cancelBtn.textContent = tr('⏹ 停止并解锁', '⏹ Stop & Unlock');
     } else if (tripoCount > 0) {
       banner.dataset.state = 'running';
       titleEl.textContent = tr(`🧊 Tripo 3D 建模执行中（${tripoCount} 个节点）`, `🧊 Tripo 3D Running (${tripoCount} nodes)`);
@@ -1620,18 +1651,24 @@ export function initNodeCanvas(hooks) {
     if (reqBtn) {
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       const g = currentGraph();
-      const sel = selectAiPipelineTargets(g, null);
-      if (sel.stage === 'auto_split') {
-        reqBtn.textContent = tr('✨ 复制 AI 自动拆件指令', '✨ Copy Auto-Split BOM Prompt');
-      } else if (sel.stage === 'part_design') {
-        reqBtn.textContent = tr('✨ 复制 AI 拆件/细化指令', '✨ Copy Part Split/Refine Prompt');
-      } else if (sel.stage === 'await_confirm') {
+      const sel = selectAgyStageExecution(g, null);
+      if (sel.awaitConfirm) {
         const cnt = sel.pendingConfirmNodes?.length || 1;
         reqBtn.textContent = tr(`✓ 请先确认拆件定稿 (${cnt})`, `✓ Confirm Split Designs (${cnt})`);
-      } else if (sel.stage === 'blender_mcp') {
-        reqBtn.textContent = tr('🧊 复制 BlenderMCP 建模闭环指令', '🧊 Copy BlenderMCP Loop Prompt');
+      } else if (sel.stage === 'split') {
+        reqBtn.textContent = tr('✂️ 运行拆分图 (agy)', '✂️ Run Split (agy)');
+      } else if (sel.stage === 'views') {
+        reqBtn.textContent = tr('📐 运行做视图 (agy)', '📐 Run Views (agy)');
+      } else if (sel.stage === 'clay') {
+        reqBtn.textContent = sel.subStage === 'clay_assembly'
+          ? tr('🧩 运行白模预拼接 (agy)', '🧩 Run Clay Fit (agy)')
+          : tr('🗿 运行做白模 (agy)', '🗿 Run Clay Model (agy)');
+      } else if (sel.stage === 'uv_coloring') {
+        reqBtn.textContent = tr('🎨 运行上色展UV (agy)', '🎨 Run UV & Color (agy)');
+      } else if (sel.stage === 'scoring') {
+        reqBtn.textContent = tr('🎯 运行打分会话 (agy)', '🎯 Run Scoring (agy)');
       } else {
-        reqBtn.textContent = tr('✨ 复制 AI 拆图指令', '✨ Copy AI Views Prompt');
+        reqBtn.textContent = tr('✂️ 运行拆分图 (agy)', '✂️ Run Split (agy)');
       }
     }
     syncExecBanner();
@@ -2422,8 +2459,8 @@ export function initNodeCanvas(hooks) {
     if (aiReqBtn) {
       aiReqBtn.hidden = aiTargetIds.length === 0;
       aiReqBtn.querySelector('span').textContent = aiTargetIds.length > 1
-        ? tr(`✨ 复制选中的 ${aiTargetIds.length} 个节点 AI 指令`, `✨ Copy AI Prompt (${aiTargetIds.length} Selected)`)
-        : tr('✨ 仅复制此节点 AI 指令', '✨ Copy Node AI Prompt');
+        ? tr(`🤖 用 agy 独立会话运行选中的 ${aiTargetIds.length} 个节点`, `🤖 Run ${aiTargetIds.length} Selected in agy Session`)
+        : tr('🤖 用 agy 独立会话运行此节点', '🤖 Run Node in agy Session');
     }
     if (confirmBtn) {
       confirmBtn.hidden = unconfirmedDesigns.length === 0;
@@ -4850,8 +4887,8 @@ export function initNodeCanvas(hooks) {
       reqBomBtn.dataset.allowWhenLocked = '1';
       reqBomBtn.style.justifyContent = 'center';
       reqBomBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      reqBomBtn.textContent = tr('📋 复制 AI 自动拆件指令', '📋 Copy AI Auto-Split Prompt');
-      reqBomBtn.onclick = () => hooks.requestGraphViews([node.id]);
+      reqBomBtn.textContent = tr('✂️ 启动拆分图会话 (BOM)', '✂️ Run Split Session (BOM)');
+      reqBomBtn.onclick = () => hooks.runAgyStage?.('split', [node.id]);
 
       const spawnBtn = document.createElement('button');
       spawnBtn.type = 'button';
@@ -5152,10 +5189,10 @@ export function initNodeCanvas(hooks) {
       singleReqBtn.style.justifyContent = 'center';
       singleReqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       singleReqBtn.textContent = hasDesign
-        ? tr('✨ 复制细化指令', '✨ Copy Refine Prompt')
-        : tr('📋 复制拆件指令', '📋 Copy Split Prompt');
-      singleReqBtn.title = tr('仅针对当前拆分件节点生成并复制 AI 拆件/细化指令', 'Generate & copy AI split/refinement prompt for this node');
-      singleReqBtn.onclick = () => hooks.requestGraphViews([node.id]);
+        ? tr('✂️ 拆分图会话 · 细化此件', '✂️ Split Session · Refine Part')
+        : tr('✂️ 启动拆分图会话 (拆件)', '✂️ Run Split Session (Isolate)');
+      singleReqBtn.title = tr('在软件内「拆分图」独立 agy 会话中执行此件拆件或细化', 'Run isolation/refinement for this part in the isolated Split agy session');
+      singleReqBtn.onclick = () => hooks.runAgyStage?.('split', [node.id]);
 
       const upBtn = document.createElement('button');
       upBtn.type = 'button';
@@ -5210,11 +5247,11 @@ export function initNodeCanvas(hooks) {
         runDownBtn.dataset.allowWhenLocked = '1';
         runDownBtn.style.justifyContent = 'center';
         runDownBtn.disabled = !hasDesign || Boolean(hooks.session?.()?.isRequestingViews?.());
-        runDownBtn.textContent = tr('➡️ 满意 · 生成下游四视图指令', '➡️ Approved · Prompt 4-Views');
+        runDownBtn.textContent = tr('📐 满意 · 运行下游做视图会话', '📐 Approved · Run Views Session');
         runDownBtn.title = hasDesign
-          ? tr('锁定当前细化母版并复制下游四视图节点的 AI 拆图指令', 'Lock this refined design and copy Stage 2 multi-view prompt')
+          ? tr('锁定当前细化母版并启动「做视图」独立 agy 会话生成正交四视图', 'Lock this refined design and start the isolated Views agy session')
           : tr('请先完成拆件/细化后再生成下游四视图', 'Complete split/refinement first');
-        runDownBtn.onclick = () => hooks.requestGraphViews(connectedDownViews.map(v => v.id));
+        runDownBtn.onclick = () => hooks.runAgyStage?.('views', connectedDownViews.map(v => v.id));
 
         const addMoreBtn = document.createElement('button');
         addMoreBtn.type = 'button';
@@ -5479,9 +5516,9 @@ export function initNodeCanvas(hooks) {
       singleReqBtn.dataset.allowWhenLocked = '1';
       singleReqBtn.style.justifyContent = 'center';
       singleReqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      singleReqBtn.textContent = tr('📋 仅复制此节点拆图指令', '📋 Copy Node Prompt');
-      singleReqBtn.title = tr('仅针对当前单个节点生成并复制 AI 拆图指令（即使节点已锁定也可重新生成复制）', 'Generate & copy AI prompt for this node only (works even when locked)');
-      singleReqBtn.onclick = () => hooks.requestGraphViews([node.id]);
+      singleReqBtn.textContent = tr('📐 运行此节点做视图会话', '📐 Run Views Session');
+      singleReqBtn.title = tr('仅针对当前节点启动软件内「做视图」agy 独立会话', 'Run the isolated Views agy session for this node');
+      singleReqBtn.onclick = () => hooks.runAgyStage?.('views', [node.id]);
 
       const exportNodeBtn = document.createElement('button');
       exportNodeBtn.type = 'button';
@@ -5695,14 +5732,41 @@ export function initNodeCanvas(hooks) {
       reqBtn.dataset.allowWhenLocked = '1';
       reqBtn.dataset.compactKeep = '1';
       reqBtn.style.justifyContent = 'center';
+      const isUvStage = stage === 'coloring' || stage === 'material';
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       reqBtn.textContent = stage === 'clay_assembly'
-        ? tr('🧩 复制 BlenderMCP 白模拼接对位指令', '🧩 Copy BlenderMCP Clay Fit Prompt')
-        : stage === 'coloring'
-          ? tr('🎨 复制此节点「分件上色」建模指令', '🎨 Copy Per-Part Coloring Prompt')
-          : tr('🧊 复制此节点 BlenderMCP 建模指令', '🧊 Copy BlenderMCP Modeling Prompt');
-      reqBtn.onclick = () => hooks.requestGraphViews([node.id]);
+        ? tr('🧩 启动白模预拼接会话 (agy)', '🧩 Run Clay Assembly Session (agy)')
+        : isUvStage
+          ? tr('🎨 启动上色展UV会话 (agy)', '🎨 Run UV & Coloring Session (agy)')
+          : tr('🗿 启动做白模会话 (agy)', '🗿 Run Clay Modeling Session (agy)');
+      reqBtn.onclick = () => hooks.runAgyStage?.(isUvStage ? 'uv_coloring' : 'clay', [node.id]);
       body.append(reqBtn);
+
+      if (isUvStage) {
+        const localLookRow = document.createElement('div');
+        localLookRow.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:5px';
+        localLookRow.dataset.compactKeep = '1';
+        const localUvBtn = document.createElement('button');
+        localUvBtn.type = 'button';
+        localUvBtn.className = 'ng-btn cyan';
+        localUvBtn.style.justifyContent = 'center';
+        localUvBtn.disabled = !(cands.length > 0);
+        localUvBtn.textContent = tr('🎨 本地展UV+投影上色', '🎨 Local UV & Color');
+        localUvBtn.title = tr('直接在软件内调用本机 Blender 执行 UV 展开与 3D Z-Buffer 四视图投影烘焙', 'Run native UV unwrap & 4-view Z-buffer projection directly in local Blender');
+        localUvBtn.onclick = () => void hooks.runLocalUvColoring?.(node.id);
+
+        const localPbrBtn = document.createElement('button');
+        localPbrBtn.type = 'button';
+        localPbrBtn.className = 'ng-btn emerald';
+        localPbrBtn.style.justifyContent = 'center';
+        localPbrBtn.disabled = !(cands.length > 0);
+        localPbrBtn.textContent = tr('✨ 本地 Dual-Scale PBR', '✨ Local Dual-Scale PBR');
+        localPbrBtn.title = tr('直接在软件内调用本机 Blender 升级双尺度 AO + PBR 材质', 'Upgrade Dual-Scale Colored AO + PBR materials directly in local Blender');
+        localPbrBtn.onclick = () => void hooks.runLocalPbrMaterial?.(node.id);
+
+        localLookRow.append(localUvBtn, localPbrBtn);
+        body.append(localLookRow);
+      }
 
       if (isNodeLocked(node.id)) {
         const unlockBtn = document.createElement('button');
@@ -5923,10 +5987,31 @@ export function initNodeCanvas(hooks) {
       loopBtn.dataset.allowWhenLocked = '1';
       loopBtn.style.justifyContent = 'center';
       loopBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      loopBtn.textContent = tr('🔁 复制闭环指令', '🔁 Copy Loop Prompt');
-      loopBtn.onclick = () => hooks.requestGraphViews([node.id]);
+      loopBtn.textContent = tr('🎯 启动打分会话 (agy)', '🎯 Run Scoring Session (agy)');
+      loopBtn.title = tr('在软件内「打分」独立 agy 会话中完成本地定量评分与只读视觉审计', 'Run quantitative scoring & independent read-only audit in the isolated Scoring agy session');
+      loopBtn.onclick = () => hooks.runAgyStage?.('scoring', [node.id]);
       btnRow.append(localBtn, loopBtn);
       body.append(btnRow);
+
+      const autoLoopBtn = document.createElement('button');
+      autoLoopBtn.type = 'button';
+      autoLoopBtn.className = 'ng-btn cyan';
+      autoLoopBtn.dataset.allowWhenLocked = '1';
+      autoLoopBtn.dataset.compactKeep = '1';
+      autoLoopBtn.style.justifyContent = 'center';
+      autoLoopBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+      autoLoopBtn.textContent = tr('🔁 跨会话自动闭环 (建模↔打分)', '🔁 Auto Cross-Session Loop (Model↔Score)');
+      autoLoopBtn.title = tr('自动在建模/上色独立会话与打分独立会话之间循环迭代直至达到分数阈值', 'Alternate isolated modeling/coloring and scoring agy sessions until score target passes');
+      autoLoopBtn.onclick = () => void hooks.runAgyClosedLoop?.(node.id);
+      body.append(autoLoopBtn);
+
+      if (node.data?.aiAudit?.summary) {
+        const auditBox = document.createElement('div');
+        auditBox.className = 'ng-audit-note';
+        auditBox.style.cssText = 'font-size:11px;line-height:1.45;padding:6px 8px;border-radius:6px;background:rgba(15,23,42,.75);border:1px solid rgba(56,189,248,.28);color:#bae6fd;word-break:break-word';
+        auditBox.textContent = `📝 ${node.data.aiAudit.summary}`;
+        body.append(auditBox);
+      }
 
       if (isNodeLocked(node.id)) {
         const unlockBtn = document.createElement('button');
@@ -6463,8 +6548,8 @@ export function initNodeCanvas(hooks) {
       aiFitBtn.dataset.allowWhenLocked = '1';
       aiFitBtn.style.justifyContent = 'center';
       aiFitBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      aiFitBtn.textContent = tr('🧩 复制 BlenderMCP 白模自动拼接指令', '🧩 Copy BlenderMCP Clay Assembly Prompt');
-      aiFitBtn.onclick = () => hooks.requestGraphViews([node.id]);
+      aiFitBtn.textContent = tr('🧩 启动白模拼接会话 (agy)', '🧩 Run Clay Assembly Session (agy)');
+      aiFitBtn.onclick = () => hooks.runAgyStage?.('clay', [node.id]);
       body.append(aiFitBtn);
 
       if (isNodeLocked(node.id)) {
@@ -7761,10 +7846,12 @@ export function initNodeCanvas(hooks) {
   $('#ngInspectAllViewsBtn').onclick = () => openMultiViewInspector(null, null, {matrixAll: true});
   $('#ngExportViewsBtn').onclick = () => openExportViewsModal();
   $('#ngBlenderMcpBtn').onclick = () => void openBlenderMcpModal();
+  const agySessBtn = $('#ngAgySessionsBtn');
+  if (agySessBtn) agySessBtn.onclick = () => hooks.toggleAgyDrawer?.();
   $('#ngRequestViews').onclick = () => {
     const g = currentGraph();
-    const sel = selectAiPipelineTargets(g, null);
-    if (sel.stage === 'await_confirm' && sel.pendingConfirmNodes?.length) {
+    const sel = selectAgyStageExecution(g, null);
+    if (sel.awaitConfirm && sel.pendingConfirmNodes?.length) {
       selectedNodeIds.clear();
       for (const pn of sel.pendingConfirmNodes) selectedNodeIds.add(pn.id);
       updateSelectionVisuals();

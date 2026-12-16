@@ -12,11 +12,13 @@ import {
   incomingEdges,
   nodeStatus,
   resolveUpstreamViewsNode,
+  resolveUpstreamMeshNode,
   resolveDownstreamScorerNode,
   resolveGraphHeadBodyRatio,
   resolveNumericHeadBodyRatio,
   selectAiPipelineTargets,
   selectAi2DTargets,
+  selectAgyStageExecution,
 } from './node-graph.mjs';
 import {normalizeLocale} from './i18n.mjs';
 
@@ -943,6 +945,609 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
   } else {
     lines.push(`进度汇报：node "${sessionScript}" progress ${origin} ${request.id} "${hasDesignTargets && !hasViewTargets ? '正在拆解/细化部件设计图...' : '正在绘制/对齐某部件视图...'}"`);
     lines.push(`异常中止（务必调用以解锁节点）：node "${sessionScript}" fail ${origin} ${request.id} "失败原因"`);
+  }
+
+  return lines.join('\n');
+}
+
+function formatModRulesBlock(g, targets, isEn) {
+  const modPromptBlocks = new Map();
+  if (g.modMeta?.promptRules) {
+    modPromptBlocks.set(g.modMeta.id || 'graph-mod', {
+      name: g.modMeta.name || (isEn ? 'Template Mod' : '画布模板 Mod'),
+      author: g.modMeta.author || '',
+      rules: g.modMeta.promptRules,
+    });
+  }
+  const activeModsList = Array.isArray(globalThis.__morphogemLoadedMods) ? globalThis.__morphogemLoadedMods : [];
+  for (const t of targets) {
+    if (t.params?.modId && !modPromptBlocks.has(t.params.modId)) {
+      const matched = activeModsList.find(m => m.enabled && m.id === t.params.modId && m.promptRules);
+      if (matched) {
+        modPromptBlocks.set(matched.id, {name: matched.name, author: matched.author, rules: matched.promptRules});
+      }
+    }
+  }
+  if (!modPromptBlocks.size) return [];
+  const out = [];
+  out.push(isEn ? '### Active Mod Custom Craft Rules (MUST Follow!)' : '### 已启用 Mod 专属拆图工艺规范（必须一并遵循！）');
+  for (const block of modPromptBlocks.values()) {
+    out.push(`#### Mod: ${block.name}${block.author ? ` (${block.author})` : ''}`);
+    out.push(block.rules);
+    out.push('');
+  }
+  return out;
+}
+
+function formatProportionLines(g, isEn, normDir) {
+  const propSpec = ensureGraphProportionSpec(g);
+  const globalRatio = resolveGraphHeadBodyRatio(g);
+  if (!globalRatio) return [];
+  const headPct = (100 / globalRatio).toFixed(1);
+  const bodyUnits = Number(Math.max(0.5, globalRatio - 1).toFixed(2));
+  const bodyPct = (100 - Number(headPct)).toFixed(1);
+  const legPct = Math.round((propSpec.legRatio || 0.56) * 100);
+  const torsoPct = 100 - legPct;
+  const out = [];
+  if (isEn) {
+    out.push(`### HIGH-WEIGHT CUSTOM BODY PROPORTION LOCK: **${globalRatio} Heads Tall (${globalRatio}H)**`);
+    out.push(`- **Mandatory Mannequin Ruler**: Inspect \`${normDir}/work/graph_inputs/proportion_ruler_${globalRatio}H.png\` — match its crown/chin/shoulder/waist/hip/crotch/feet landmarks strictly.`);
+    out.push(`- **Vertical Ratio**: Total height = **${globalRatio} × Head Height** -> Head = **1.0H (${headPct}%)** | Neck (\`${propSpec.neckLen}H\`) + Torso + Legs = **${bodyUnits}H (${bodyPct}%)** | Torso : Legs = **${torsoPct}% : ${legPct}%**.`);
+    out.push(`- **Horizontal Widths (multiples of Head Width \`HW = ${propSpec.headWidth}H\`)**: Shoulder=\`${propSpec.shoulderWidth}×HW\`, Chest=\`${propSpec.chestWidth}×HW\`, Waist=\`${propSpec.waistWidth}×HW\`, Hip=\`${propSpec.hipWidth}×HW\`, Limb=\`${propSpec.limbThickness}×\`, Arm=\`${propSpec.armSpan}×\`.`);
+    if (globalRatio <= 3.5) {
+      out.push(`- **Chibi Re-Proportioning Override**: Body height is ONLY **${bodyUnits}H** with shoulder width \`${propSpec.shoulderWidth}×HW\`; draw shortened rounded chibi limbs matching the ruler!`);
+    }
+    out.push('');
+  } else {
+    out.push(`### 最高权重自定义人体比例强约束：**严格锁定 ${globalRatio} 头身 (${globalRatio}H) 定制体态**`);
+    out.push(`- **必看 1:1 实时标尺图**：已导出 \`${normDir}/work/graph_inputs/proportion_ruler_${globalRatio}H.png\`，绘制全身及躯干节点时**必须读取并严格对齐图中的肩宽、胸腰胯剪影、裆部高低与四肢粗细**！`);
+    out.push(`- **纵向分段硬指标**：全身总高 = **${globalRatio} 个头高** -> 头部 **1.0H (${headPct}%)** | 脖子(\`${propSpec.neckLen}H\`) + 躯干 + 双腿总长 = **${bodyUnits}H (${bodyPct}%)** | 躯干 : 腿长 = **${torsoPct}% : ${legPct}%**。`);
+    out.push(`- **横向宽度硬指标（以头宽 \`HW = ${propSpec.headWidth}×头高\` 为基准）**：肩宽=\`${propSpec.shoulderWidth}×HW\` · 胸宽=\`${propSpec.chestWidth}×HW\` · 腰宽=\`${propSpec.waistWidth}×HW\` · 胯宽=\`${propSpec.hipWidth}×HW\` · 四肢粗细=\`${propSpec.limbThickness}×\` · 臂长=\`${propSpec.armSpan}×\`。`);
+    if (globalRatio <= 3.5) {
+      out.push(`- **Q版/盲盒体型强制改写**：无头身体仅 **${bodyUnits} 个头高**、肩宽仅 **${propSpec.shoulderWidth}×头宽**，必须严格按标尺人台缩短四肢并保持圆润体量！`);
+    }
+    out.push('');
+  }
+  return out;
+}
+
+export function computeLockedNodesForStage(graph, stage, targetNodeIds = null) {
+  const selection = selectAgyStageExecution(graph, targetNodeIds, stage);
+  const targets = selection.targets || [];
+  const locked = new Set();
+  if (selection.clayAssemblyNode?.id) {
+    locked.add(selection.clayAssemblyNode.id);
+  }
+  for (const t of targets) {
+    locked.add(t.id);
+    for (const ie of incomingEdges(graph, t.id)) {
+      locked.add(ie.fromNode);
+    }
+    if ((selection.stage === 'clay' || selection.stage === 'uv_coloring') && t.type === 'blender_model') {
+      const sc = resolveDownstreamScorerNode(graph, t.id);
+      if (sc) locked.add(sc.id);
+    }
+    if (selection.stage === 'scoring' && t.type === 'model_scorer') {
+      const upMesh = resolveUpstreamMeshNode(graph, t.id);
+      if (upMesh) locked.add(upMesh.id);
+    }
+  }
+  return {
+    stage: selection.stage,
+    subStage: selection.subStage,
+    deferredViewCount: selection.deferredViewCount || 0,
+    pendingConfirmNodes: (selection.pendingConfirmNodes || []).map(n => n.id),
+    targetNodeIds: targets.map(t => t.id),
+    lockedNodeIds: [...locked],
+  };
+}
+
+export function buildStageSessionPrompt({
+  stage = null,
+  subStage = null,
+  appRoot = '',
+  project = {},
+  projectPath = '',
+  projectDir = '',
+  targetNodeIds = null,
+  locale = 'zh-CN',
+  userMessage = '',
+  scoreResults = null,
+} = {}) {
+  const isEn = normalizeLocale(locale) === 'en';
+  const g = ensureNodeGraph(project);
+  const selection = selectAgyStageExecution(g, targetNodeIds, stage);
+  const activeStage = stage || selection.stage;
+  const activeSubStage = subStage || selection.subStage;
+  const targets = selection.targets || [];
+
+  const normRoot = String(appRoot || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const normPath = String(projectPath || '').replace(/\\/g, '/');
+  const normDir = String(projectDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const inputsDir = `${normDir}/work/graph_inputs`;
+  const cliScript = `${normRoot}/scripts/node-graph-cli.mjs`;
+  const blenderOpsScript = `${normRoot}/scripts/blender-ops-cli.mjs`;
+  const alignScript = `${normRoot}/scripts/align_views.py`;
+
+  const lines = [];
+
+  if (activeStage === 'split') {
+    const splitTargets = targets.filter(n => n.type === 'auto_split');
+    const designTargets = targets.filter(n => n.type === 'part_design');
+    if (isEn) {
+      lines.push('# MorphoGem In-App Session 1/5: Part Split & Design Refinement (`split`)');
+      lines.push('Execute ONLY **Part Split / BOM Planning / Single-Part Master Design** inside this isolated session. Report progress and results in **English**.');
+      lines.push('**STRICT SESSION BOUNDARY**: Do NOT generate 4/6 orthographic views, do NOT build 3D meshes, and do NOT run 3D scoring.');
+      lines.push('');
+      lines.push('### Workspace & Pre-Exported Inputs');
+      lines.push(`- Active \`.mgem\` Project: \`${normPath}\``);
+      lines.push(`- Pre-Exported Reference Inputs Directory: \`${inputsDir}\` (already exported by MorphoGem — read directly!)`);
+      lines.push(`- Required Skills: \`${normRoot}/skills/morphogem-auto-split-bom/SKILL.md\`, \`${normRoot}/skills/morphogem-part-split-refine/SKILL.md\`, \`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\`, \`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
+    } else {
+      lines.push('# MorphoGem 软件内独立会话 [1/5]：拆分图与设计细化（`split`）');
+      lines.push('你正在 MorphoGem 软件内置的「**拆分图**」专属会话中执行任务。请全程使用**简体中文**汇报进度与结果。');
+      lines.push('**严格会话边界**：本会话**只负责** AI 自动拆件 BOM 规划或单件正面设计拆分/细化；**严禁**在本会话中画四/六正交视图、**严禁**建模、**严禁**跑三维打分（这些由各自的独立会话负责）。');
+      lines.push('');
+      lines.push('### 当前工程与已预导出的输入路径');
+      lines.push(`- 当前活跃工程文件（\`.mgem\`）：\`${normPath}\``);
+      lines.push(`- 预导出参考输入目录（软件已自动解包就绪，可直接读图）：\`${inputsDir}\``);
+      lines.push(`- 必读技能规范：\`${normRoot}/skills/morphogem-auto-split-bom/SKILL.md\`、\`${normRoot}/skills/morphogem-part-split-refine/SKILL.md\`、\`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\`、\`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
+    }
+    lines.push('');
+
+    if (splitTargets.length > 0 && (activeSubStage === 'auto_split' || designTargets.length === 0)) {
+      lines.push(isEn ? '### Target Auto-Split BOM Node(s)' : '### 待规划的自动拆件 BOM 节点');
+      splitTargets.forEach((node, idx) => {
+        const strat = node.params?.splitStrategy || 'auto';
+        const maxParts = node.params?.maxParts || 6;
+        const defViews = Number(node.params?.defaultViews) === 4 ? 4 : 6;
+        const targetScore = node.params?.targetScore || 88;
+        const note = (node.params?.splitPrompt || '').trim();
+        const srcEdge = incomingEdges(g, node.id, 'source')[0];
+        const srcNode = srcEdge ? getNode(g, srcEdge.fromNode) : null;
+        const srcExt = fileExtOrPng(srcNode?.data?.image?.path);
+        lines.push(isEn
+          ? `${idx + 1}. **Node ID**: \`${node.id}\` | Strategy: \`${strat}\` | Max Parts: **${maxParts}** | Default Views: **${defViews}** | Target Score: **${targetScore}%** | Source: \`${inputsDir}/${srcNode?.id || 'source_image'}${srcExt}\``
+          : `${idx + 1}. **节点 ID**: \`${node.id}\` | 拆件策略: \`${strat}\` | 上限: **${maxParts} 件** | 默认视图: **${defViews}视图** | 目标分: **${targetScore}%** | 主设计图: \`${inputsDir}/${srcNode?.id || 'source_image'}${srcExt}\``);
+        if (note) lines.push(isEn ? `   - User Split Instruction: ${note}` : `   - 用户拆件要求: ${note}`);
+      });
+      lines.push('');
+      lines.push(isEn ? '### Register BOM via Local CLI' : '### 通过软件本地 CLI 写回 BOM');
+      lines.push(isEn
+        ? `Write \`${normDir}/work/register-auto-split.json\` (with \`"input": "${normPath}"\`) and run:`
+        : `写出 \`${normDir}/work/register-auto-split.json\`（其中 \`"input": "${normPath}"\`）并执行：`);
+      lines.push('```json');
+      lines.push(JSON.stringify({
+        input: normPath,
+        nodes: splitTargets.map(n => ({
+          nodeId: n.id,
+          summaryNote: isEn ? 'Concise BOM summary' : '简述拆件清单与装配边界',
+          autoSpawn: n.params?.autoSpawnNodes !== false,
+          bomParts: [{
+            partId: 'part_main_01',
+            partName: isEn ? 'Main Hard-Surface Part' : '主部件',
+            surfaceType: 'hard_surface',
+            symmetryX: true,
+            viewCount: Number(n.params?.defaultViews) === 4 ? 4 : 6,
+            splitHint: isEn ? 'Cleanly isolated with occluded faces reconstructed' : '独立拆出并补全被遮挡背面与结构接缝',
+          }],
+        })),
+      }, null, 2));
+      lines.push('```');
+      lines.push('```bash');
+      lines.push(`node "${cliScript}" register-auto-split "${normDir}/work/register-auto-split.json" "${normPath}"`);
+      lines.push('```');
+    } else if (designTargets.length > 0) {
+      lines.push(isEn ? '### Target Part Split & Design Node(s)' : '### 待拆分 / 细化的单件设计节点');
+      designTargets.forEach((node, idx) => {
+        const srcEdge = incomingEdges(g, node.id, 'source')[0];
+        const maskEdge = incomingEdges(g, node.id, 'mask')[0];
+        const styleEdge = incomingEdges(g, node.id, 'style')[0];
+        const srcNode = srcEdge ? getNode(g, srcEdge.fromNode) : null;
+        const maskNode = maskEdge ? getNode(g, maskEdge.fromNode) : null;
+        const styleNode = styleEdge ? getNode(g, styleEdge.fromNode) : null;
+        const isRefine = Boolean(node.data?.image?.sha256);
+        const nextRevNum = (Array.isArray(node.data?.revisions) ? node.data.revisions.length : 0) + 1;
+        const surfaceType = node.params?.surfaceType || 'general';
+        const res = node.params?.resolution || 1024;
+        const curExt = fileExtOrPng(node.data?.image?.path);
+        const srcExt = fileExtOrPng(srcNode?.data?.image?.path);
+        const craftRules = craftRulesForPart(node, isEn);
+
+        if (isEn) {
+          lines.push(`${idx + 1}. **Node ID**: \`${node.id}\` | **Part**: **"${node.params?.partName || 'Part'}"** | Resolution: \`${res}×${res}\` | Surface: \`${surfaceType}\``);
+          if (isRefine) {
+            lines.push(`   - **Phase B Refinement (\`v${nextRevNum}\`)**: Inspect \`${inputsDir}/${node.id}_current_design${curExt}\`; Mode: \`${node.params?.refineMode || 'enhance_detail'}\`; Prompt: ${node.params?.refinePrompt || 'Sharpen silhouette and structural detail'}`);
+          } else {
+            lines.push(`   - **Phase A Initial Split (\`v1\`)**: Isolate ONLY this part from \`${inputsDir}/${srcNode?.id || 'source_image'}${srcExt}\` cleanly in upright 90° front view.`);
+          }
+          if (node.params?.splitHint) lines.push(`   - Split Note: ${node.params.splitHint}`);
+          if (maskNode?.data?.image || node.data?.maskImage) lines.push(`   - **Mask Overlay**: \`${inputsDir}/${node.id}_mask_overlay.png\``);
+          if (styleNode?.data?.image) lines.push(`   - Style Ref: \`${inputsDir}/${styleNode.id}${fileExtOrPng(styleNode.data.image.path)}\``);
+          for (const r of craftRules) lines.push(`   - Craft Rule: ${r}`);
+        } else {
+          lines.push(`${idx + 1}. **节点 ID**: \`${node.id}\` | **目标部件**: **「${node.params?.partName || '部件'}」** | 分辨率: \`${res}×${res}\` | 表面: \`${surfaceType}\``);
+          if (isRefine) {
+            lines.push(`   - **Phase B 设计细化（目标 \`v${nextRevNum}\`）**：先读当前底图 \`${inputsDir}/${node.id}_current_design${curExt}\`，策略=\`${node.params?.refineMode || 'enhance_detail'}\`，指令=${node.params?.refinePrompt || '提升轮廓清晰度与结构分件细节'}`);
+          } else {
+            lines.push(`   - **Phase A 首次拆件（目标 \`v1\`）**：从 \`${inputsDir}/${srcNode?.id || 'source_image'}${srcExt}\` 独立拆出该部件正面无透视母版，剥离手部/邻近遮挡并补全闭合结构。`);
+          }
+          if (node.params?.splitHint) lines.push(`   - 拆件说明: ${node.params.splitHint}`);
+          if (maskNode?.data?.image || node.data?.maskImage) lines.push(`   - **Mask 高亮引导图**: \`${inputsDir}/${node.id}_mask_overlay.png\``);
+          if (styleNode?.data?.image) lines.push(`   - 画风参考图: \`${inputsDir}/${styleNode.id}${fileExtOrPng(styleNode.data.image.path)}\``);
+          for (const r of craftRules) lines.push(`   - 拆件准则: ${r}`);
+        }
+      });
+      lines.push('');
+      lines.push(isEn ? '### Mandatory Single-Image Alpha Cutout & Register' : '### 必跑去底居中与注册写回');
+      lines.push('```bash');
+      for (const n of designTargets) {
+        const res = n.params?.resolution || 1024;
+        lines.push(`python "${alignScript}" --single "${normDir}/work/${n.id}_raw_design.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
+      }
+      lines.push('```');
+      lines.push(isEn
+        ? `Write \`${normDir}/work/register-designs.json\` and register into \`${normPath}\`:`
+        : `写出 \`${normDir}/work/register-designs.json\` 并执行注册写回：`);
+      lines.push('```json');
+      lines.push(JSON.stringify({
+        input: normPath,
+        nodes: designTargets.map(n => ({
+          nodeId: n.id,
+          designImage: `${normDir}/images/${n.id}-design.png`,
+          revisionLabel: `v${(Array.isArray(n.data?.revisions) ? n.data.revisions.length : 0) + 1}`,
+          revisionNote: n.data?.image?.sha256 ? (isEn ? 'Design refinement' : '设计细化迭代') : (isEn ? 'Initial part split' : '首次独立拆件'),
+        })),
+      }, null, 2));
+      lines.push('```');
+      lines.push('```bash');
+      lines.push(`node "${cliScript}" register-designs "${normDir}/work/register-designs.json" "${normPath}"`);
+      lines.push('```');
+    } else {
+      lines.push(isEn ? 'No `auto_split` or `part_design` nodes found on canvas.' : '当前画布未找到 `auto_split` 或 `part_design` 节点。');
+    }
+  } else if (activeStage === 'views') {
+    const viewTargets = targets.filter(n => n.type === 'part_views' || n.type === 'balance_views');
+    const hasSix = viewTargets.some(n => n.type === 'part_views' && getViewKeysForNode(n).length === 6);
+    if (isEn) {
+      lines.push('# MorphoGem In-App Session 2/5: Orthographic Multi-Views (`views`)');
+      lines.push('Execute ONLY **Orthographic Multi-View Generation & Pixel-Exact Alignment** inside this isolated session. Report in **English**.');
+      lines.push('**STRICT SESSION BOUNDARY**: Do NOT alter part_design masters, build 3D meshes, unwrap UVs, or run scoring.');
+      lines.push('');
+      lines.push(`- Active \`.mgem\` Project: \`${normPath}\``);
+      lines.push(`- Pre-Exported Reference Inputs Directory: \`${inputsDir}\``);
+      lines.push(`- Required Skills: \`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\`, \`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\`, \`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
+      lines.push('- **Orthographic Laws**: `front` 0° anchor first; `left` character-left `<--`; `right` character-right `-->`; `back` 180° horizontally mirrored vs `front`. Pure flat albedo, closed outer contours on light fabrics, punch enclosed white pockets.');
+      if (hasSix) {
+        lines.push('- **6-View Blender NumPad 7 Law**: Both `top` (front faces `↓`) and `bottom` (front faces `↑`) keep X-axis identical to `front` without horizontal flip.');
+      }
+    } else {
+      lines.push('# MorphoGem 软件内独立会话 [2/5]：做视图（`views`）');
+      lines.push('你正在 MorphoGem 软件内置的「**做视图**」专属会话中执行任务。请全程使用**简体中文**汇报进度与结果。');
+      lines.push('**严格会话边界**：本会话**只负责**生成与像素对齐多方向正交视图（四视图/六视图/比例三视图）；**严禁**回退修改拆分件母版、**严禁**建模、**严禁**上色展UV或打分。');
+      lines.push('');
+      lines.push(`- 当前活跃工程文件（\`.mgem\`）：\`${normPath}\``);
+      lines.push(`- 预导出参考输入目录：\`${inputsDir}\``);
+      lines.push(`- 必读技能规范：\`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\`、\`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\`、\`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
+      lines.push('- **正交投影铁律**：先生成 `front` 0° 基准；`left` 自身左侧面（朝左 `<--`）；`right` 自身右侧面（朝右 `-->`）；`back` 180°（不对称饰品必须与正面水平镜像）。均匀平光固有色，闭合深色外轮廓，清理闭合白斑孤岛。');
+      if (hasSix) {
+        lines.push('- **六视图 Blender `NumPad 7` 铁律**：`top`（正面朝下 `↓`）与 `bottom`（正面朝上 `↑`）的左右 X 轴均与 `front` 严格同向、绝不左右翻转！');
+      }
+    }
+    lines.push('');
+    lines.push(...formatModRulesBlock(g, viewTargets, isEn));
+    lines.push(...formatProportionLines(g, isEn, normDir));
+
+    lines.push(isEn ? '### Target Multi-View Node(s)' : '### 待生成正交视图的节点契约');
+    viewTargets.forEach((node, idx) => {
+      const srcEdge = incomingEdges(g, node.id, 'source')[0];
+      const maskEdge = incomingEdges(g, node.id, 'mask')[0];
+      const styleEdge = incomingEdges(g, node.id, 'style')[0];
+      const srcNode = srcEdge ? getNode(g, srcEdge.fromNode) : null;
+      const maskNode = maskEdge ? getNode(g, maskEdge.fromNode) : null;
+      const styleNode = styleEdge ? getNode(g, styleEdge.fromNode) : null;
+      const viewKeys = getViewKeysForNode(node);
+      const res = node.params?.resolution || 1024;
+      const srcExt = fileExtOrPng(srcNode?.data?.image?.path);
+      const fromDesign = srcNode?.type === 'part_design';
+      const craftRules = craftRulesForPart(node, isEn);
+
+      if (isEn) {
+        lines.push(`${idx + 1}. **Node ID**: \`${node.id}\` | **Part**: **"${node.params?.partName || 'Views'}"** | Views: ${viewKeys.join(', ')} (${res}×${res})`);
+        if (fromDesign) {
+          lines.push(`   - **LOCKED MASTER DESIGN**: Inspect \`${inputsDir}/${srcNode.id}${srcExt}\` and project all ${viewKeys.length} views strictly from it!`);
+          const sr = surfaceCraftRule(srcNode.params?.surfaceType, true, true);
+          if (sr) lines.push(`   - ${sr}`);
+        } else {
+          lines.push(`   - Source Input: \`${inputsDir}/${srcNode?.id || 'source_image'}${srcExt}\``);
+        }
+        if (maskNode?.data?.image || node.data?.maskImage) lines.push(`   - **Mask Overlay**: \`${inputsDir}/${node.id}_mask_overlay.png\``);
+        if (styleNode?.data?.image) lines.push(`   - Style Ref: \`${inputsDir}/${styleNode.id}${fileExtOrPng(styleNode.data.image.path)}\``);
+        if (node.params?.promptHint) lines.push(`   - Note: ${node.params.promptHint}`);
+        for (const r of craftRules) lines.push(`   - Part Rule: ${r}`);
+      } else {
+        lines.push(`${idx + 1}. **节点 ID**: \`${node.id}\` | **目标部件**: **「${node.params?.partName || '视图'}」** | 输出: ${viewKeys.join(', ')} (${res}×${res} RGBA)`);
+        if (fromDesign) {
+          lines.push(`   - **锁定上游已细化母版**：读取 \`${inputsDir}/${srcNode.id}${srcExt}\` 作为唯一外观依据，100% 忠实投影全部 ${viewKeys.length} 个正交方向！`);
+          const sr = surfaceCraftRule(srcNode.params?.surfaceType, false, true);
+          if (sr) lines.push(`   - ${sr}`);
+        } else {
+          lines.push(`   - 上游设计图: \`${inputsDir}/${srcNode?.id || 'source_image'}${srcExt}\``);
+        }
+        if (maskNode?.data?.image || node.data?.maskImage) lines.push(`   - **Mask 高亮引导图**: \`${inputsDir}/${node.id}_mask_overlay.png\``);
+        if (styleNode?.data?.image) lines.push(`   - 画风参考: \`${inputsDir}/${styleNode.id}${fileExtOrPng(styleNode.data.image.path)}\``);
+        if (node.params?.promptHint) lines.push(`   - 用户补充要求: ${node.params.promptHint}`);
+        for (const r of craftRules) lines.push(`   - 拆件规范: ${r}`);
+      }
+    });
+    lines.push('');
+    lines.push(isEn ? '### Align & Register Views via Local CLI' : '### 对齐基准线并注册写回 `.mgem`');
+    lines.push('```bash');
+    for (const n of viewTargets) {
+      const res = n.params?.resolution || 1024;
+      if (n.type === 'balance_views') {
+        lines.push(`python "${alignScript}" --front "${normDir}/work/${n.id}_raw_front.png" --side "${normDir}/work/${n.id}_raw_side.png" --back "${normDir}/work/${n.id}_raw_back.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
+      } else if (getViewKeysForNode(n).length === 6) {
+        lines.push(`python "${alignScript}" --front "${normDir}/work/${n.id}_raw_front.png" --left "${normDir}/work/${n.id}_raw_left.png" --right "${normDir}/work/${n.id}_raw_right.png" --back "${normDir}/work/${n.id}_raw_back.png" --top "${normDir}/work/${n.id}_raw_top.png" --bottom "${normDir}/work/${n.id}_raw_bottom.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
+      } else {
+        lines.push(`python "${alignScript}" --front "${normDir}/work/${n.id}_raw_front.png" --left "${normDir}/work/${n.id}_raw_left.png" --right "${normDir}/work/${n.id}_raw_right.png" --back "${normDir}/work/${n.id}_raw_back.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
+      }
+    }
+    lines.push('```');
+    lines.push('```json');
+    lines.push(JSON.stringify({
+      input: normPath,
+      nodes: viewTargets.map(n => ({
+        nodeId: n.id,
+        views: Object.fromEntries(getViewKeysForNode(n).map(k => [k, `${normDir}/images/${n.id}-${k}.png`])),
+      })),
+    }, null, 2));
+    lines.push('```');
+    lines.push('```bash');
+    lines.push(`node "${cliScript}" register-views "${normDir}/work/register-views.json" "${normPath}"`);
+    lines.push('```');
+  } else if (activeStage === 'clay') {
+    const isAssemblyFit = activeSubStage === 'clay_assembly';
+    const modelTargets = targets.filter(n => n.type === 'blender_model');
+    const targetH = Number(project?.targetHeight) || 1.65;
+
+    if (isAssemblyFit) {
+      const clayAsmNode = selection.clayAssemblyNode || g.nodes.find(n => n.type === 'clay_assembly') || null;
+      if (isEn) {
+        lines.push('# MorphoGem In-App Session 3/5: Non-Merging Multi-Part Clay Assembly (`clay`)');
+        lines.push('Align all independent clay `.fbx` parts in one Blender verification scene **WITHOUT joining/merging meshes** (subsequent UV & Coloring must run per-part).');
+        lines.push(`- Active \`.mgem\` Project: \`${normPath}\` | Inputs Dir: \`${inputsDir}\``);
+        lines.push(`- Target Total Height: **${targetH.toFixed(2)}m** (Blender Z-up)`);
+      } else {
+        lines.push('# MorphoGem 软件内独立会话 [3/5]：白模预拼接对位（`clay` · 保持独立分件）');
+        lines.push('你正在 MorphoGem 软件内置的「**做白模**」专属会话中执行**多部件白模空间预拼接与防穿模校验**。请全程使用**简体中文**汇报。');
+        lines.push('**核心铁律**：严禁把多个部件合并或布尔 Join！只校准各分件 `position / rotation / scale`（如有接口微调仍输出独立单件 `.fbx`），为下一会话「上色展UV」保留完整独立分件。');
+        lines.push(`- 当前工程：\`${normPath}\` | 预导出目录：\`${inputsDir}\` | 目标总身高：**${targetH.toFixed(2)}m**`);
+      }
+      lines.push('');
+      modelTargets.forEach((n, idx) => {
+        const pv = resolveUpstreamViewsNode(g, n.id);
+        const partName = pv?.params?.partName || n.params?.title || n.id;
+        const pl = project?.placements?.[n.id] || {position: [0, 0, 0.85], rotation: [0, 0, 0], scale: 1};
+        lines.push(`${idx + 1}. \`${n.id}\` (**${partName}**) | pos=${JSON.stringify(pl.position)}, rot=${JSON.stringify(pl.rotation)}, scale=${pl.scale}`);
+      });
+      lines.push('');
+      lines.push('```bash');
+      lines.push(`node "${blenderOpsScript}" clay-assembly-check "${normPath}" "${normDir}/work/clay_fit" --out-preview "${normDir}/work/clay_assembly_preview.png"`);
+      lines.push('```');
+      lines.push('```json');
+      lines.push(JSON.stringify({
+        input: normPath,
+        clayAssemblyNodeId: clayAsmNode?.id || '',
+        targetHeight: targetH,
+        confirm: true,
+        summaryNote: isEn ? 'Aligned independent clay parts with zero clipping.' : '已完成独立白模空间对位与防穿模校验，保持分件进入上色展UV。',
+        previewPng: `${normDir}/work/clay_assembly_preview.png`,
+        parts: modelTargets.map(n => {
+          const pl = project?.placements?.[n.id] || {position: [0, 0, 0.85], rotation: [0, 0, 0], scale: 1};
+          return {nodeId: n.id, position: pl.position, rotation: pl.rotation, scale: pl.scale};
+        }),
+      }, null, 2));
+      lines.push('```');
+      lines.push('```bash');
+      lines.push(`node "${cliScript}" register-clay-assembly "${normDir}/work/register-clay-assembly.json" "${normPath}"`);
+      lines.push('```');
+    } else {
+      if (isEn) {
+        lines.push('# MorphoGem In-App Session 3/5: Per-Part Clay White-Mesh Modeling (`clay`)');
+        lines.push('Build or refine ONLY pure neutral **Clay White-Mesh Geometry** inside this isolated session via MorphoGem\'s built-in `blender-ops-cli.mjs` (NO external MCP servers!).');
+        lines.push('**STRICT SESSION BOUNDARY**: Do NOT unwrap final lookdev UVs, do NOT project color albedo, do NOT apply final PBR shaders, and do NOT run scoring (handled in separate sessions).');
+        lines.push('');
+        lines.push(`- Active \`.mgem\` Project: \`${normPath}\``);
+        lines.push(`- Pre-Exported Blueprints Directory: \`${inputsDir}\``);
+        lines.push(`- Skill Reference: \`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
+        lines.push('- **Blender Z-Up Axial Alignment**: Front faces **`-Y`**, Back faces **`+Y`**, Top faces **`+Z`**, anatomical Left is **`+X`**, anatomical Right is **`-X`**.');
+      } else {
+        lines.push('# MorphoGem 软件内独立会话 [3/5]：做白模（`clay`）');
+        lines.push('你正在 MorphoGem 软件内置的「**做白模**」专属会话中工作。全部 Blender 建模均通过软件内置命令 `blender-ops-cli.mjs` 在本地执行，**禁止依赖任何外部跨软件 Agent/MCP 调用**。请用**简体中文**汇报结果。');
+        lines.push('**严格会话边界**：本会话**只负责**单件纯白模几何拓扑构建与修补（`stage: "clay"`）；**严禁**在本会话展开终稿 UV、投射上色、加 PBR 材质或自己跑打分（分别在「上色展UV」和「打分」独立会话进行）。');
+        lines.push('');
+        lines.push(`- 当前工程：\`${normPath}\` | 正交蓝图导出目录：\`${inputsDir}\``);
+        lines.push(`- 建模规范参考：\`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
+        lines.push('- **Blender Z-up 朝向铁律**：正面朝 **`-Y`**、背面朝 **`+Y`**、顶部朝 **`+Z`**、自身左侧 **`+X`**、自身右侧 **`-X`**。');
+      }
+      lines.push('');
+      lines.push(isEn ? '### Target Clay Model Node(s) & Latest Scoring Feedback' : '### 待构建/修补的白模节点与上一轮打分缺陷反馈');
+      modelTargets.forEach((node, idx) => {
+        const pv = resolveUpstreamViewsNode(g, node.id);
+        const sc = resolveDownstreamScorerNode(g, node.id);
+        const viewKeys = pv ? getViewKeysForNode(pv) : GRAPH_VIEWS_4;
+        const partName = pv?.params?.partName || node.params?.title || node.id;
+        lines.push(isEn
+          ? `${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | Mode: \`${node.params?.modelingMode || 'procedural_bmesh'}\` | SymmetryX: ${Boolean(node.params?.symmetryX)} | Subdiv: ${node.params?.subdivLevels ?? 2} | Bevel: ${node.params?.bevelWidth ?? 0.004}`
+          : `${idx + 1}. **建模节点**: \`${node.id}\` | **部件**: **「${partName}」** | 策略: \`${node.params?.modelingMode || 'procedural_bmesh'}\` · X对称=${Boolean(node.params?.symmetryX)} · 细分=${node.params?.subdivLevels ?? 2} · 倒角=${node.params?.bevelWidth ?? 0.004}`);
+        lines.push(`   - ${isEn ? 'Blueprints' : '参考蓝图'}: ${viewKeys.map(vk => `\`${inputsDir}/${pv?.id || 'views'}_${vk}.png\``).join(', ')}`);
+        if (node.params?.modelingNote) lines.push(`   - ${isEn ? 'User Note' : '用户补充要求'}: ${node.params.modelingNote}`);
+        if (sc?.data?.currentScore != null && !sc?.data?.passed) {
+          lines.push(isEn
+            ? `   - **Latest Scorer Result (${sc.data.evaluatedStage || 'clay'})**: ${sc.data.currentScore}% (FIX THESE DEFECTS):`
+            : `   - **打分会话最新结果（${sc.data.evaluatedStage || 'clay'}）**: ${sc.data.currentScore}%（请优先按坐标修补以下红/橙框缺陷）：`);
+          for (const d of (sc.data.defects || []).slice(0, 4)) {
+            lines.push(`     * [RED ${d.id} ${d.view}] ${d.cause || d.dominant_cause} bbox=${JSON.stringify(d.bbox_px)} ${d.fix_action || ''}`);
+          }
+          for (const sd of (sc.data.surfaceDefects || []).slice(0, 4)) {
+            lines.push(`     * [ORANGE ${sd.id} ${sd.view}] ${sd.cause} bbox=${JSON.stringify(sd.bbox_px)}`);
+          }
+        }
+        if (sc?.data?.aiAudit?.summary) {
+          lines.push(`   - **${isEn ? 'Scoring Auditor Advice' : '打分会话视觉审查建议'}**: ${sc.data.aiAudit.summary}`);
+          if (sc.data.aiAudit.recommendedFixPrompt) {
+            lines.push(`     * ${sc.data.aiAudit.recommendedFixPrompt}`);
+          }
+        }
+      });
+      lines.push('');
+      lines.push(isEn ? '### Build BMesh Script -> Execute Local Blender CLI -> Register Clay Stage' : '### 编写 BMesh 脚本 → 调用内置 Blender CLI 生成白模 → 注册写回');
+      lines.push(isEn
+        ? 'Write a clean Python builder script (available globals: `bpy`, `bmesh`, `math`, `Vector`, `Matrix`, `Euler`, `ao`, `sco`, `PART_ID`, `SYMMETRY_X`) and run:'
+        : '编写干净的 Blender Python 建模脚本（内置全局对象：`bpy`、`bmesh`、`math`、`Vector`、`Matrix`、`Euler`、`ao`、`sco`、`PART_ID`、`SYMMETRY_X`）并执行：');
+      lines.push('```bash');
+      for (const n of modelTargets) {
+        const symFlag = n.params?.symmetryX ? ' --symmetry-x' : '';
+        lines.push(`node "${blenderOpsScript}" run-bmesh --script "${normDir}/work/${n.id}_clay_build.py" --blend "${normDir}/work/${n.id}.blend" --out-fbx "${normDir}/work/${n.id}_clay.fbx" --part-id "${n.id}"${symFlag} --clear`);
+      }
+      lines.push('```');
+      lines.push('```json');
+      lines.push(JSON.stringify({
+        input: normPath,
+        nodes: modelTargets.map(n => ({
+          nodeId: n.id,
+          scorerNodeId: resolveDownstreamScorerNode(g, n.id)?.id || '',
+          stage: 'clay',
+          fbx: `${normDir}/work/${n.id}_clay.fbx`,
+          resources: [],
+        })),
+      }, null, 2));
+      lines.push('```');
+      lines.push('```bash');
+      lines.push(`node "${cliScript}" register-blender-stage "${normDir}/work/register-clay.json" "${normPath}"`);
+      lines.push('```');
+    }
+  } else if (activeStage === 'uv_coloring') {
+    const modelTargets = targets.filter(n => n.type === 'blender_model');
+    if (isEn) {
+      lines.push('# MorphoGem In-App Session 4/5: Per-Part UV Unwrap, Coloring & Stylized PBR (`uv_coloring`)');
+      lines.push('Execute ONLY **Per-Part Compact UV Unwrap (`UV_LookDev`), 3D Z-Buffer Albedo Projection (`coloring`), and Dual-Scale Colored AO Stylized PBR (`material`)** inside this isolated session via MorphoGem\'s built-in `blender-ops-cli.mjs`.');
+      lines.push('**STRICT SESSION BOUNDARY**: Preserve white-mesh outer silhouette 100%; never merge separate parts; do NOT run scoring inside this session.');
+      lines.push('');
+      lines.push(`- Active \`.mgem\` Project: \`${normPath}\``);
+      lines.push(`- Pre-Exported Blueprints & Meshes Directory: \`${inputsDir}\``);
+      lines.push(`- Skill Reference: \`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
+    } else {
+      lines.push('# MorphoGem 软件内独立会话 [4/5]：上色展UV（`uv_coloring`）');
+      lines.push('你正在 MorphoGem 软件内置的「**上色展UV**」专属会话中工作。全部展 UV、多视角 Z-Buffer 反照率投射与双尺度有色 AO PBR 材质均通过软件内置 `blender-ops-cli.mjs` 在本地完成。请用**简体中文**汇报结果。');
+      lines.push('**严格会话边界**：必须 100% 保持白模几何外轮廓不变、严格按单件分件上色（禁止合并不同部件）；**严禁**在本会话自行跑打分（请交由独立「打分」会话）。');
+      lines.push('');
+      lines.push(`- 当前工程：\`${normPath}\` | 蓝图与白模导出目录：\`${inputsDir}\``);
+      lines.push(`- 材质与 UV 工艺规范：\`${normRoot}/skills/morphogem-blender-mcp-modeling/SKILL.md\``);
+    }
+    lines.push('');
+    modelTargets.forEach((node, idx) => {
+      const pv = resolveUpstreamViewsNode(g, node.id);
+      const sc = resolveDownstreamScorerNode(g, node.id);
+      const partName = pv?.params?.partName || node.params?.title || node.id;
+      const curStage = node.params?.stage === 'material' ? 'material' : 'coloring';
+      const uvRes = Number(node.params?.uvResolution) === 2048 ? 2048 : 1024;
+      lines.push(isEn
+        ? `${idx + 1}. **Model Node**: \`${node.id}\` | **Part**: **${partName}** | Active Stage: \`${curStage}\` | UV Size: ${uvRes}px | DualScaleAO: ${node.params?.dualScaleAo !== false}`
+        : `${idx + 1}. **建模节点**: \`${node.id}\` | **部件**: **「${partName}」** | 当前阶段: \`${curStage}\` | UV分辨率: ${uvRes}px | 双尺度有色AO: ${node.params?.dualScaleAo !== false}`);
+      if (sc?.data?.currentScore != null && !sc?.data?.passed) {
+        lines.push(`   - ${isEn ? 'Previous Score' : '上轮得分'}: ${sc.data.currentScore}% (${sc.data.evaluatedStage})`);
+        for (const d of (sc.data.defects || []).slice(0, 4)) {
+          lines.push(`     * [${d.id} ${d.view}] ${d.cause || d.dominant_cause} bbox=${JSON.stringify(d.bbox_px)} ${d.fix_action || ''}`);
+        }
+      }
+      if (sc?.data?.aiAudit?.summary) {
+        lines.push(`   - **${isEn ? 'Scoring Auditor Advice' : '打分会话修改建议'}**: ${sc.data.aiAudit.summary}`);
+        if (sc.data.aiAudit.recommendedFixPrompt) lines.push(`     * ${sc.data.aiAudit.recommendedFixPrompt}`);
+      }
+    });
+    lines.push('');
+    lines.push(isEn ? '### Built-In UV Unwrap / Coloring / Material Commands' : '### 软件内置展 UV 与上色 / PBR 材质命令');
+    lines.push('```bash');
+    for (const n of modelTargets) {
+      const uvRes = Number(n.params?.uvResolution) === 2048 ? 2048 : 1024;
+      if (n.params?.stage === 'material') {
+        lines.push(`node "${blenderOpsScript}" apply-pbr-material "${normPath}" "${n.id}" "${normDir}/work/mat_${n.id}" --output "${normPath}"`);
+      } else {
+        lines.push(`node "${blenderOpsScript}" apply-uv-coloring "${normPath}" "${n.id}" "${normDir}/work/uv_${n.id}" --output "${normPath}" --tex-size ${uvRes}`);
+      }
+    }
+    lines.push('```');
+    lines.push(isEn
+      ? 'If the Scoring session flagged localized color/specular defects (`COLOR_DELTA_E`, `SPECULAR_REFLECTION_GAP`, `BUMP_OR_SEAM_DEFECT`), refine the UV/shader or texture directly via `run-bmesh` + `register-blender-stage`.'
+      : '若打分会话指出局部色差或高光/接缝缺陷（`COLOR_DELTA_E`、`SPECULAR_REFLECTION_GAP`、`BUMP_OR_SEAM_DEFECT`），可编写局部 UV/纹理/材质节点修补脚本并用 `run-bmesh` + `register-blender-stage` 写回。');
+  } else {
+    // activeStage === 'scoring'
+    const scorerTargets = targets
+      .map(n => (n.type === 'model_scorer' ? n : resolveDownstreamScorerNode(g, n.id)))
+      .filter(Boolean);
+    const reports = Array.isArray(scoreResults) ? scoreResults : scoreResults ? [scoreResults] : [];
+
+    if (isEn) {
+      lines.push('# MorphoGem In-App Session 5/5: Independent Visual Audit & Defect Diagnostics (`scoring`)');
+      lines.push('You are an independent, read-only **3D Quality Auditor** inside MorphoGem\'s dedicated `scoring` session.');
+      lines.push('**STRICT SESSION BOUNDARY**: Inspect the quantitative score report and 4-column diagnostic audit board PNGs computed by MorphoGem\'s local Blender scorer, verify every defect coordinate, and persist structured repair instructions via `write-scoring-audit`. NEVER modify meshes, UVs, or materials!');
+    } else {
+      lines.push('# MorphoGem 软件内独立会话 [5/5]：打分与诊断审阅（`scoring`）');
+      lines.push('你正在 MorphoGem 软件内置的「**打分**」专属独立会话中担任**只读三维质量评审官**。请全程使用**简体中文**输出客观评审结论与定点修补方案。');
+      lines.push('**严格会话边界**：本会话仅审阅软件本地 Blender + Python 打分器已生成的分数与 4 列诊断看板图，并调用 `write-scoring-audit` 将结构化缺陷与修改指令写回打分节点；**绝对禁止**在本会话修改任何 `.fbx`、UV 或材质参数！');
+    }
+    lines.push('');
+    lines.push(`- ${isEn ? 'Active `.mgem` Project' : '当前工程'}: \`${normPath}\` | ${isEn ? 'Inputs Dir' : '参考目录'}: \`${inputsDir}\``);
+    lines.push('');
+
+    if (reports.length > 0) {
+      lines.push(isEn ? '### Freshly Computed Local Scorer Reports' : '### 本轮本地渲染与定量打分结果');
+      reports.forEach((rep, idx) => {
+        lines.push(`${idx + 1}. **Scorer Node**: \`${rep.scorerNodeId || scorerTargets[idx]?.id || 'scorer'}\` | **Stage**: \`${rep.stage}\` | **Score**: **${rep.score}%** (Threshold: >= ${rep.target_score}%) | **Passed**: ${Boolean(rep.passed)}`);
+        if (rep.board_path) lines.push(`   - **4-Column Audit Board PNG (READ THIS IMAGE!)**: \`${String(rep.board_path).replace(/\\/g, '/')}\``);
+        if (rep.metrics) lines.push(`   - Metrics: \`${JSON.stringify(rep.metrics)}\``);
+        if (Array.isArray(rep.defects) && rep.defects.length) {
+          lines.push(`   - Red Defects: \`${JSON.stringify(rep.defects.slice(0, 5))}\``);
+        }
+        if (Array.isArray(rep.surface_defects) && rep.surface_defects.length) {
+          lines.push(`   - Orange Surface Defects: \`${JSON.stringify(rep.surface_defects.slice(0, 5))}\``);
+        }
+      });
+    } else {
+      lines.push(isEn ? '### Current Scorer Nodes on Canvas' : '### 当前画布打分节点状态');
+      scorerTargets.forEach((sc, idx) => {
+        const up = resolveUpstreamMeshNode(g, sc.id);
+        lines.push(`${idx + 1}. **Scorer**: \`${sc.id}\` | **Model**: \`${up?.id || 'none'}\` | Stage: \`${sc.data?.evaluatedStage || up?.params?.stage || 'clay'}\` | Score: ${sc.data?.currentScore ?? '--'}% | Passed: ${Boolean(sc.data?.passed)}`);
+        if (sc.data?.defects?.length) lines.push(`   - Defects: \`${JSON.stringify(sc.data.defects.slice(0, 4))}\``);
+        if (sc.data?.surfaceDefects?.length) lines.push(`   - Surface Defects: \`${JSON.stringify(sc.data.surfaceDefects.slice(0, 4))}\``);
+      });
+    }
+    lines.push('');
+    lines.push(isEn ? '### Persist Structured Audit Report for Modeling / UV Sessions' : '### 写回结构化审阅建议供「做白模 / 上色展UV」会话消费');
+    const primaryScorerId = reports[0]?.scorerNodeId || scorerTargets[0]?.id || 'scorer';
+    const auditOutJson = `${normDir}/work/audit_${primaryScorerId}.json`;
+    lines.push('```json');
+    lines.push(JSON.stringify({
+      auditSummary: isEn ? 'Concise verdict summarizing silhouette, surface curvature, color delta-E, or pass confirmation' : '简明总结本轮轮廓/曲面/色彩打分结论与核心问题',
+      passedVerdict: Boolean(reports[0]?.passed),
+      repairActions: [
+        isEn ? 'Specific coordinate/axis action item for clay or uv_coloring session' : '给出可直接执行的具体坐标/部位修补动作',
+      ],
+      recommendedFixPrompt: isEn ? 'Direct actionable instruction passed to the next clay/uv_coloring iteration' : '直接转发给「做白模」或「上色展UV」会话的下一轮定点修补指令',
+    }, null, 2));
+    lines.push('```');
+    lines.push('```bash');
+    lines.push(`node "${blenderOpsScript}" write-scoring-audit "${normPath}" "${primaryScorerId}" "${auditOutJson}" --output "${normPath}"`);
+    lines.push('```');
+  }
+
+  const trimmedMsg = String(userMessage || '').trim();
+  if (trimmedMsg) {
+    lines.push('');
+    lines.push(isEn ? '### User Follow-Up Instruction for This Session' : '### 用户在本会话中的追加指令');
+    lines.push(trimmedMsg);
   }
 
   return lines.join('\n');

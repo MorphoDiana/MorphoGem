@@ -58,5 +58,5 @@ description: MorphoGem「先拆件 → 设计细化迭代 → 正交多视图」
    python "<appRoot>/scripts/align_views.py" --single "<directory>/work/<nodeId>_raw_design.png" --out-dir "<directory>/images" --size <resolution> --prefix "<nodeId>"
    ```
    脚本会输出 `<directory>/images/<nodeId>-design.png`（标准正方形 RGBA 透明底 PNG）。
-2. 将 `<directory>/images/<nodeId>-design.png` 写入 `register-views.json`（含 `nodeId`、`designImage`、`revisionLabel`、`revisionNote`），运行 `node-graph-cli.mjs register-designs`（或 `register-views`）并执行 `mgem-session.mjs complete` 通知前端热刷新。
-3. 本轮若仅为阶段一拆件/细化，写回完成后直接向用户展示拆出/细化成果，引导用户审阅、继续填写细化指令迭代，或满意后一键触发下游 `part_views` 正交四视图生成。
+2. 将 `<directory>/images/<nodeId>-design.png` 写入 `register-views.json`（含 `nodeId`、`designImage`、`revisionLabel`、`revisionNote`），运行 `node scripts/node-graph-cli.mjs register-designs <json> "<active_project.mgem>"`（或 `register-views`），当前 `split` 独立会话结束时前端将自动热刷新并解锁。
+3. 本轮若仅为阶段一拆件/细化，完成后可直接让用户审阅、在 `split` 会话继续追问微调，或确认定稿后切换到 `views` 独立会话生成下游正交多视图。

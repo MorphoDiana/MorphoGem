@@ -19,6 +19,7 @@ import {
   pruneUnusedGraphDocuments,
 } from './public/node-graph.mjs';
 import {registerMeshCandidatesIntoNode, runScoreBlenderNode} from './scripts/node-graph-cli.mjs';
+import {runApplyUvColoringNode, runApplyPbrMaterialNode} from './scripts/blender-ops-cli.mjs';
 import {DAEMON_STATE_FILE} from './tripo_mcp/daemon.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -722,6 +723,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       };
       sendJson(200, {
         ok: true,
+        localCliMode: true,
         blenderFound: Boolean(blenderPath),
         blenderPath: blenderPath || '',
         pythonCommand: pyCmd,
@@ -783,6 +785,63 @@ export async function handleNodeGraphRequest(req, res, pathname) {
             passed: resObj.passed,
             nextStage: resObj.registration?.nextStage || resObj.stage,
             allStagesPassed: Boolean(resObj.registration?.allStagesPassed),
+          })),
+          'Cache-Control': 'no-store',
+        });
+        res.end(outBytes);
+        return true;
+      } finally {
+        await fs.rm(tmpDir, {recursive: true, force: true}).catch(() => {});
+      }
+    }
+
+    if (pathname === '/api/node-graph/run-uv-coloring' && req.method === 'POST') {
+      const targetNodeId = String(req.headers['x-node-id'] || '').trim();
+      if (!targetNodeId) throw Error('缺少目标建模节点 ID (x-node-id)');
+      const texSize = Number(req.headers['x-tex-size'] || '1024') === 2048 ? 2048 : 1024;
+      const rawKit = await readBodyBuffer(req);
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-uvcol-'));
+      try {
+        const inMgem = path.join(tmpDir, 'input.mgem');
+        const outMgem = path.join(tmpDir, 'colored.mgem');
+        await fs.writeFile(inMgem, rawKit);
+        const resObj = await runApplyUvColoringNode(inMgem, targetNodeId, path.join(tmpDir, 'work'), outMgem, {texSize});
+        const outBytes = Buffer.from(resObj.packedBytes);
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': outBytes.length,
+          'X-Lookdev-Summary': encodeURIComponent(JSON.stringify({
+            stage: resObj.stage,
+            modelNodeId: resObj.modelNodeId,
+            albedoTexture: resObj.albedoTexture ? path.basename(resObj.albedoTexture) : '',
+          })),
+          'Cache-Control': 'no-store',
+        });
+        res.end(outBytes);
+        return true;
+      } finally {
+        await fs.rm(tmpDir, {recursive: true, force: true}).catch(() => {});
+      }
+    }
+
+    if (pathname === '/api/node-graph/run-pbr-material' && req.method === 'POST') {
+      const targetNodeId = String(req.headers['x-node-id'] || '').trim();
+      if (!targetNodeId) throw Error('缺少目标建模节点 ID (x-node-id)');
+      const rawKit = await readBodyBuffer(req);
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-mat-'));
+      try {
+        const inMgem = path.join(tmpDir, 'input.mgem');
+        const outMgem = path.join(tmpDir, 'material.mgem');
+        await fs.writeFile(inMgem, rawKit);
+        const resObj = await runApplyPbrMaterialNode(inMgem, targetNodeId, path.join(tmpDir, 'work'), outMgem);
+        const outBytes = Buffer.from(resObj.packedBytes);
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': outBytes.length,
+          'X-Lookdev-Summary': encodeURIComponent(JSON.stringify({
+            stage: resObj.stage,
+            modelNodeId: resObj.modelNodeId,
+            upgradedMaterials: resObj.upgradedMaterials || 0,
           })),
           'Cache-Control': 'no-store',
         });

@@ -45,6 +45,7 @@ import {
 import {
   findBlender,
   findBundledPython,
+  findVisionPython,
   atomicWrite,
   generatePreviewGlbFromBuffer,
   PREVIEW_PROXY_MIN_BYTES,
@@ -55,6 +56,9 @@ import {
 } from './mask-and-ratio-guides.mjs';
 
 async function measureFbxNormalization(fbxPath, targetHeight) {
+  if (process.env.MORPHOGEM_NO_BLENDER === '1') {
+    return {scale: 1, offset: [0, 0, 0], height: targetHeight, autoFit: true};
+  }
   const blender = await findBlender();
   if (!blender) {
     // Graceful fallback when Blender has not been configured yet;
@@ -139,6 +143,13 @@ with open(out_path, 'w', encoding='utf-8') as fh:
 const CLI_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 async function resolvePythonExecutable() {
+  if (process.env.MORPHOGEM_PYTHON) return process.env.MORPHOGEM_PYTHON;
+  try {
+    const py = await findVisionPython();
+    if (py) return py;
+  } catch {
+    // ignore
+  }
   if (process.env.PYTHON) return process.env.PYTHON;
   try {
     const bundled = await findBundledPython();
@@ -646,204 +657,209 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
   };
 }
 
+export async function exportInputsForProject(projectPath, outDirArg) {
+  const kitBytes = await fs.readFile(path.resolve(projectPath));
+  const {project: p, files} = await unpackProject(kitBytes);
+  const g = ensureNodeGraph(p);
+  const outDir = path.resolve(outDirArg);
+  await fs.mkdir(outDir, {recursive: true});
+
+  const exported = [];
+  const savedByNodeId = new Map();
+  for (const n of g.nodes) {
+    if (['source_image', 'mask_ref', 'style_ref', 'ratio_ref'].includes(n.type) && n.data?.image?.path) {
+      const bytes = files.get(n.data.image.path);
+      if (!bytes) continue;
+      const ext = path.extname(n.data.image.path) || '.png';
+      const outFile = path.join(outDir, `${n.id}${ext}`);
+      await fs.writeFile(outFile, bytes);
+      savedByNodeId.set(n.id, outFile);
+      exported.push({
+        nodeId: n.id,
+        type: n.type,
+        filename: n.data.image.filename,
+        note: n.params?.note || '',
+        savedPath: outFile,
+      });
+    }
+    if (n.type === 'part_design' && n.data?.image?.path) {
+      const bytes = files.get(n.data.image.path);
+      if (bytes) {
+        const ext = path.extname(n.data.image.path) || '.png';
+        const outFile = path.join(outDir, `${n.id}${ext}`);
+        const currentDesignFile = path.join(outDir, `${n.id}_current_design${ext}`);
+        await fs.writeFile(outFile, bytes);
+        await fs.writeFile(currentDesignFile, bytes);
+        savedByNodeId.set(n.id, outFile);
+        exported.push({
+          nodeId: n.id,
+          type: 'part_design',
+          partName: n.params?.partName || '',
+          surfaceType: n.params?.surfaceType || 'general',
+          selectedRevisionId: n.data?.selectedRevisionId || '',
+          filename: n.data.image.filename,
+          savedPath: outFile,
+          currentDesignPath: currentDesignFile,
+        });
+      }
+    }
+    if ((n.type === 'part_views' || n.type === 'part_design') && n.data?.maskImage?.path) {
+      const bytes = files.get(n.data.maskImage.path);
+      if (bytes) {
+        const ext = path.extname(n.data.maskImage.path) || '.png';
+        const outMaskFile = path.join(outDir, `${n.id}_mask${ext}`);
+        await fs.writeFile(outMaskFile, bytes);
+        savedByNodeId.set(`${n.id}:inline_mask`, outMaskFile);
+        exported.push({
+          nodeId: n.id,
+          type: 'inline_part_mask',
+          partName: n.params?.partName || '',
+          filename: n.data.maskImage.filename,
+          savedPath: outMaskFile,
+        });
+      }
+    }
+    if (n.type === 'part_views' && n.data?.views) {
+      const viewPaths = {};
+      for (const vk of getViewKeysForNode(n)) {
+        const vdoc = n.data.views[vk];
+        if (!vdoc?.path) continue;
+        const vbytes = files.get(vdoc.path);
+        if (!vbytes) continue;
+        const ext = path.extname(vdoc.path) || '.png';
+        const outView = path.join(outDir, `${n.id}_${vk}${ext}`);
+        await fs.writeFile(outView, vbytes);
+        viewPaths[vk] = outView;
+      }
+      if (Object.keys(viewPaths).length) {
+        exported.push({
+          nodeId: n.id,
+          type: 'part_views',
+          partName: n.params?.partName || '',
+          viewCount: getViewKeysForNode(n).length,
+          views: viewPaths,
+        });
+      }
+    }
+    if (n.type === 'auto_split') {
+      exported.push({
+        nodeId: n.id,
+        type: 'auto_split',
+        splitStrategy: n.params?.splitStrategy || 'auto',
+        maxParts: n.params?.maxParts || 6,
+        defaultViews: n.params?.defaultViews || 6,
+        targetScore: n.params?.targetScore || 88,
+        bomParts: n.data?.bomParts || [],
+      });
+    }
+    if (n.type === 'blender_model') {
+      const cands = n.data?.candidates || [];
+      const sel = cands.find(c => c.id === n.data?.selectedId) || cands[0] || null;
+      let candFbxPath = null;
+      if (sel?.path && files.has(sel.path)) {
+        const outFbx = path.join(outDir, `${n.id}_current_${path.basename(sel.path)}`);
+        await fs.writeFile(outFbx, files.get(sel.path));
+        candFbxPath = outFbx;
+      }
+      const sc = resolveDownstreamScorerNode(g, n.id);
+      exported.push({
+        nodeId: n.id,
+        type: 'blender_model',
+        title: n.params?.title || '',
+        stage: n.params?.stage || 'clay',
+        completedStages: n.data?.completedStages || {},
+        stageScores: n.data?.stageScores || {},
+        candidateFbxPath: candFbxPath,
+        scorerNodeId: sc?.id || null,
+        targetScore: sc ? effectiveThresholdForStage(sc, n.params?.stage || 'clay') : 88,
+        previousDefects: sc?.data?.defects || [],
+        previousSurfaceDefects: sc?.data?.surfaceDefects || [],
+      });
+    }
+    if (n.type === 'clay_assembly') {
+      const parts = connectedClayAssemblyParts(g, n.id);
+      exported.push({
+        nodeId: n.id,
+        type: 'clay_assembly',
+        title: n.params?.title || '',
+        confirmed: Boolean(n.data?.confirmed),
+        checkClipping: n.params?.checkClipping !== false,
+        assemblyNote: n.params?.assemblyNote || '',
+        targetHeight: Number(p.targetHeight) || 1.65,
+        parts: parts.map(pt => ({
+          nodeId: pt.meshNodeId,
+          partLabel: pt.partLabel,
+          hasClayMesh: pt.hasClayMesh,
+          stage: pt.stage,
+          placement: p.placements?.[pt.meshNodeId] || null,
+        })),
+      });
+    }
+  }
+
+  // Generate Mask Highlight Overlays (`<partNodeId>_mask_overlay.png`) for all masked part_design & part_views nodes
+  const maskGuides = [];
+  for (const n of g.nodes) {
+    if (n.type !== 'part_views' && n.type !== 'part_design') continue;
+    const inEdges = incomingEdges(g, n.id);
+    const srcEdge = inEdges.find(e => e.toPort === 'source');
+    const mskEdge = inEdges.find(e => e.toPort === 'mask');
+    const srcPath = srcEdge ? savedByNodeId.get(srcEdge.fromNode) : null;
+    const mskPath = mskEdge
+      ? savedByNodeId.get(mskEdge.fromNode)
+      : savedByNodeId.get(`${n.id}:inline_mask`);
+    if (srcPath && mskPath) {
+      const overlayPath = path.join(outDir, `${n.id}_mask_overlay.png`);
+      const built = await generateMaskOverlayGuide({
+        sourcePath: srcPath,
+        maskPath: mskPath,
+        mode: n.params?.maskMode || 'auto',
+        colorHex: n.params?.maskColor || '#ff3b30',
+        outPath: overlayPath,
+      });
+      maskGuides.push({
+        nodeId: n.id,
+        partName: n.params?.partName || '',
+        maskMode: n.params?.maskMode || 'auto',
+        maskColor: n.params?.maskColor || '#ff3b30',
+        maskPath: mskPath,
+        overlayPath: built || null,
+      });
+    }
+  }
+
+  // Generate WYSIWYG Orthographic Body Proportion Ruler PNG when parametric proportion lock is enabled
+  const propSpec = ensureGraphProportionSpec(g);
+  const globalRatio = resolveGraphHeadBodyRatio(g);
+  let proportionRulerPath = null;
+  if (globalRatio) {
+    const rulerOut = path.join(outDir, `proportion_ruler_${globalRatio}H.png`);
+    proportionRulerPath = await generateRatioRulerGuide({
+      spec: propSpec.enabled ? propSpec : null,
+      ratio: globalRatio,
+      size: 1024,
+      pose: propSpec.pose || 't',
+      outPath: rulerOut,
+    });
+  }
+
+  return {
+    projectId: p.id,
+    projectName: p.name,
+    headBodyRatio: globalRatio,
+    proportionSpec: propSpec.enabled ? propSpec : null,
+    proportionRulerPath,
+    maskGuides,
+    inputs: exported,
+  };
+}
+
 async function main() {
   const [cmd, arg1, arg2] = process.argv.slice(2);
   if (cmd === 'export-inputs') {
     if (!arg1 || !arg2) throw Error('Usage: node scripts/node-graph-cli.mjs export-inputs <project.mgem> <outDir>');
-    const kitBytes = await fs.readFile(path.resolve(arg1));
-    const {project: p, files} = await unpackProject(kitBytes);
-    const g = ensureNodeGraph(p);
-    const outDir = path.resolve(arg2);
-    await fs.mkdir(outDir, {recursive: true});
-
-    const exported = [];
-    const savedByNodeId = new Map();
-    for (const n of g.nodes) {
-      if (['source_image', 'mask_ref', 'style_ref', 'ratio_ref'].includes(n.type) && n.data?.image?.path) {
-        const bytes = files.get(n.data.image.path);
-        if (!bytes) continue;
-        const ext = path.extname(n.data.image.path) || '.png';
-        const outFile = path.join(outDir, `${n.id}${ext}`);
-        await fs.writeFile(outFile, bytes);
-        savedByNodeId.set(n.id, outFile);
-        exported.push({
-          nodeId: n.id,
-          type: n.type,
-          filename: n.data.image.filename,
-          note: n.params?.note || '',
-          savedPath: outFile,
-        });
-      }
-      if (n.type === 'part_design' && n.data?.image?.path) {
-        const bytes = files.get(n.data.image.path);
-        if (bytes) {
-          const ext = path.extname(n.data.image.path) || '.png';
-          const outFile = path.join(outDir, `${n.id}${ext}`);
-          const currentDesignFile = path.join(outDir, `${n.id}_current_design${ext}`);
-          await fs.writeFile(outFile, bytes);
-          await fs.writeFile(currentDesignFile, bytes);
-          savedByNodeId.set(n.id, outFile);
-          exported.push({
-            nodeId: n.id,
-            type: 'part_design',
-            partName: n.params?.partName || '',
-            surfaceType: n.params?.surfaceType || 'general',
-            selectedRevisionId: n.data?.selectedRevisionId || '',
-            filename: n.data.image.filename,
-            savedPath: outFile,
-            currentDesignPath: currentDesignFile,
-          });
-        }
-      }
-      if ((n.type === 'part_views' || n.type === 'part_design') && n.data?.maskImage?.path) {
-        const bytes = files.get(n.data.maskImage.path);
-        if (bytes) {
-          const ext = path.extname(n.data.maskImage.path) || '.png';
-          const outMaskFile = path.join(outDir, `${n.id}_mask${ext}`);
-          await fs.writeFile(outMaskFile, bytes);
-          savedByNodeId.set(`${n.id}:inline_mask`, outMaskFile);
-          exported.push({
-            nodeId: n.id,
-            type: 'inline_part_mask',
-            partName: n.params?.partName || '',
-            filename: n.data.maskImage.filename,
-            savedPath: outMaskFile,
-          });
-        }
-      }
-      if (n.type === 'part_views' && n.data?.views) {
-        const viewPaths = {};
-        for (const vk of getViewKeysForNode(n)) {
-          const vdoc = n.data.views[vk];
-          if (!vdoc?.path) continue;
-          const vbytes = files.get(vdoc.path);
-          if (!vbytes) continue;
-          const ext = path.extname(vdoc.path) || '.png';
-          const outView = path.join(outDir, `${n.id}_${vk}${ext}`);
-          await fs.writeFile(outView, vbytes);
-          viewPaths[vk] = outView;
-        }
-        if (Object.keys(viewPaths).length) {
-          exported.push({
-            nodeId: n.id,
-            type: 'part_views',
-            partName: n.params?.partName || '',
-            viewCount: getViewKeysForNode(n).length,
-            views: viewPaths,
-          });
-        }
-      }
-      if (n.type === 'auto_split') {
-        exported.push({
-          nodeId: n.id,
-          type: 'auto_split',
-          splitStrategy: n.params?.splitStrategy || 'auto',
-          maxParts: n.params?.maxParts || 6,
-          defaultViews: n.params?.defaultViews || 6,
-          targetScore: n.params?.targetScore || 88,
-          bomParts: n.data?.bomParts || [],
-        });
-      }
-      if (n.type === 'blender_model') {
-        const cands = n.data?.candidates || [];
-        const sel = cands.find(c => c.id === n.data?.selectedId) || cands[0] || null;
-        let candFbxPath = null;
-        if (sel?.path && files.has(sel.path)) {
-          const outFbx = path.join(outDir, `${n.id}_current_${path.basename(sel.path)}`);
-          await fs.writeFile(outFbx, files.get(sel.path));
-          candFbxPath = outFbx;
-        }
-        const sc = resolveDownstreamScorerNode(g, n.id);
-        exported.push({
-          nodeId: n.id,
-          type: 'blender_model',
-          title: n.params?.title || '',
-          stage: n.params?.stage || 'clay',
-          completedStages: n.data?.completedStages || {},
-          stageScores: n.data?.stageScores || {},
-          candidateFbxPath: candFbxPath,
-          scorerNodeId: sc?.id || null,
-          targetScore: sc ? effectiveThresholdForStage(sc, n.params?.stage || 'clay') : 88,
-          previousDefects: sc?.data?.defects || [],
-          previousSurfaceDefects: sc?.data?.surfaceDefects || [],
-        });
-      }
-      if (n.type === 'clay_assembly') {
-        const parts = connectedClayAssemblyParts(g, n.id);
-        exported.push({
-          nodeId: n.id,
-          type: 'clay_assembly',
-          title: n.params?.title || '',
-          confirmed: Boolean(n.data?.confirmed),
-          checkClipping: n.params?.checkClipping !== false,
-          assemblyNote: n.params?.assemblyNote || '',
-          targetHeight: Number(p.targetHeight) || 1.65,
-          parts: parts.map(pt => ({
-            nodeId: pt.meshNodeId,
-            partLabel: pt.partLabel,
-            hasClayMesh: pt.hasClayMesh,
-            stage: pt.stage,
-            placement: p.placements?.[pt.meshNodeId] || null,
-          })),
-        });
-      }
-    }
-
-    // Generate Mask Highlight Overlays (`<partNodeId>_mask_overlay.png`) for all masked part_design & part_views nodes
-    const maskGuides = [];
-    for (const n of g.nodes) {
-      if (n.type !== 'part_views' && n.type !== 'part_design') continue;
-      const inEdges = incomingEdges(g, n.id);
-      const srcEdge = inEdges.find(e => e.toPort === 'source');
-      const mskEdge = inEdges.find(e => e.toPort === 'mask');
-      const srcPath = srcEdge ? savedByNodeId.get(srcEdge.fromNode) : null;
-      const mskPath = mskEdge
-        ? savedByNodeId.get(mskEdge.fromNode)
-        : savedByNodeId.get(`${n.id}:inline_mask`);
-      if (srcPath && mskPath) {
-        const overlayPath = path.join(outDir, `${n.id}_mask_overlay.png`);
-        const built = await generateMaskOverlayGuide({
-          sourcePath: srcPath,
-          maskPath: mskPath,
-          mode: n.params?.maskMode || 'auto',
-          colorHex: n.params?.maskColor || '#ff3b30',
-          outPath: overlayPath,
-        });
-        maskGuides.push({
-          nodeId: n.id,
-          partName: n.params?.partName || '',
-          maskMode: n.params?.maskMode || 'auto',
-          maskColor: n.params?.maskColor || '#ff3b30',
-          maskPath: mskPath,
-          overlayPath: built || null,
-        });
-      }
-    }
-
-    // Generate WYSIWYG Orthographic Body Proportion Ruler PNG when parametric proportion lock is enabled
-    const propSpec = ensureGraphProportionSpec(g);
-    const globalRatio = resolveGraphHeadBodyRatio(g);
-    let proportionRulerPath = null;
-    if (globalRatio) {
-      const rulerOut = path.join(outDir, `proportion_ruler_${globalRatio}H.png`);
-      proportionRulerPath = await generateRatioRulerGuide({
-        spec: propSpec.enabled ? propSpec : null,
-        ratio: globalRatio,
-        size: 1024,
-        pose: propSpec.pose || 't',
-        outPath: rulerOut,
-      });
-    }
-
-    console.log(JSON.stringify({
-      projectId: p.id,
-      projectName: p.name,
-      headBodyRatio: globalRatio,
-      proportionSpec: propSpec.enabled ? propSpec : null,
-      proportionRulerPath,
-      maskGuides,
-      inputs: exported,
-    }, null, 2));
+    const summary = await exportInputsForProject(arg1, arg2);
+    console.log(JSON.stringify(summary, null, 2));
     return;
   }
 

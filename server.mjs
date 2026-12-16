@@ -10,10 +10,18 @@ import {
   validateBlenderExecutable,
   findBlender,
   findBundledPython,
+  findVisionPython,
   scanSystemBlenderCandidates,
   getPreviewGlbPath,
 } from './server-blender.mjs';
 import {createSessionManager} from './server-ai-session.mjs';
+import {
+  createAgySessionManager,
+  findAgyCliExecutable,
+  validateAgyCliExecutable,
+  scanSystemAgyCandidates,
+} from './server-agy-cli.mjs';
+import {AGY_STAGE_IDS} from './public/node-graph.mjs';
 import {handleModsRequest} from './server-mods.mjs';
 import {handleNodeGraphRequest} from './server-node-graph.mjs';
 
@@ -53,6 +61,7 @@ export async function startMorphoGemServer({
   sessionOptions = {},
 } = {}) {
   const sessionMgr = createSessionManager(sessionOptions);
+  const agyMgr = createAgySessionManager({sessionMgr, appRoot: root});
 
   const server = http.createServer(async (req, res) => {
     const sendJson = (code, obj) => {
@@ -67,55 +76,122 @@ export async function startMorphoGemServer({
       const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = decodeURIComponent(parsedUrl.pathname);
 
-      // --- System & Blender Configuration Endpoints ---
+      // --- System, Blender & agy CLI Configuration Endpoints ---
       if (pathname === '/api/capabilities' && req.method === 'GET') {
         if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
-        const blenderPath = await findBlender();
+        const [blenderPath, agyCliPath] = await Promise.all([
+          findBlender(),
+          findAgyCliExecutable(),
+        ]);
         return sendJson(200, {
           ok: true,
-          version: '2.5.0-beta.5',
+          version: '2.6.0-beta.1',
           blenderAvailable: Boolean(blenderPath),
           blenderPath: blenderPath || null,
+          agyCliAvailable: Boolean(agyCliPath),
+          agyCliPath: agyCliPath || null,
+          agyStages: AGY_STAGE_IDS,
         });
       }
 
       if (pathname === '/api/system/settings' && req.method === 'GET') {
         if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
         const rawCfg = await readSystemSettings();
-        const blenderPath = await findBlender();
+        const [blenderPath, agyCliPath] = await Promise.all([
+          findBlender(),
+          findAgyCliExecutable(),
+        ]);
         return sendJson(200, {
           ok: true,
           configuredRaw: rawCfg.blenderPath || '',
           blenderPath: blenderPath || '',
           blenderValid: Boolean(blenderPath),
+          agyConfiguredRaw: rawCfg.agyCliPath || '',
+          agyCliPath: agyCliPath || '',
+          agyValid: Boolean(agyCliPath),
+          agyModel: rawCfg.agyModel || '',
+          agyEffort: rawCfg.agyEffort || '',
+          agyAutoApprove: rawCfg.agyAutoApprove !== false,
+          agyTimeoutSec: Number.isFinite(Number(rawCfg.agyTimeoutSec)) ? Number(rawCfg.agyTimeoutSec) : 0,
         });
       }
 
-      if (pathname === '/api/system/settings' && req.method === 'PUT') {
+      if (pathname === '/api/system/settings' && (req.method === 'PUT' || req.method === 'POST')) {
         if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
         const body = await readJsonBody(req);
-        const rawInput = String(body.blenderPath || '').trim();
-        if (!rawInput) {
-          delete process.env.BLENDER;
-          await writeSystemSettings({blenderPath: ''});
-          return sendJson(200, {ok: true, blenderPath: '', blenderValid: false});
+        const patch = {};
+
+        if ('blenderPath' in body) {
+          const rawInput = String(body.blenderPath || '').trim();
+          if (!rawInput) {
+            delete process.env.BLENDER;
+            patch.blenderPath = '';
+          } else {
+            const validated = await validateBlenderExecutable(rawInput);
+            if (!validated) {
+              return sendJson(400, {
+                error: 'Invalid Blender path: please select blender.exe (Blender 4.2 ~ 5.2 recommended). / 无效的 Blender 路径：请选择本机安装的 blender.exe 可执行文件。',
+              });
+            }
+            process.env.BLENDER = validated;
+            const py = await findVisionPython();
+            if (py) process.env.PYTHON = py;
+            patch.blenderPath = validated;
+          }
         }
-        const validated = await validateBlenderExecutable(rawInput);
-        if (!validated) {
-          return sendJson(400, {
-            error: 'Invalid Blender path: please select blender.exe (Blender 4.2 ~ 5.2 recommended). / 无效的 Blender 路径：请选择本机安装的 blender.exe 可执行文件。',
-          });
+
+        if ('agyCliPath' in body) {
+          const rawAgy = String(body.agyCliPath || '').trim();
+          if (!rawAgy) {
+            delete process.env.AGY_CLI;
+            patch.agyCliPath = '';
+          } else {
+            const validatedAgy = await validateAgyCliExecutable(rawAgy);
+            if (!validatedAgy) {
+              return sendJson(400, {
+                error: 'Invalid agy CLI path: please select agy.exe / agy.cmd / agy binary. / 无效的 agy CLI 路径：请选择有效的 agy 可执行文件。',
+              });
+            }
+            process.env.AGY_CLI = validatedAgy;
+            patch.agyCliPath = validatedAgy;
+          }
         }
-        process.env.BLENDER = validated;
-        const py = await findBundledPython();
-        if (py) process.env.PYTHON = py;
-        await writeSystemSettings({blenderPath: validated});
-        return sendJson(200, {ok: true, blenderPath: validated, blenderValid: true});
+
+        if ('agyModel' in body) patch.agyModel = String(body.agyModel || '').trim().slice(0, 120);
+        if ('agyEffort' in body) patch.agyEffort = String(body.agyEffort || '').trim().slice(0, 32);
+        if ('agyAutoApprove' in body) patch.agyAutoApprove = Boolean(body.agyAutoApprove);
+        if ('agyTimeoutSec' in body) {
+          const sec = Number(body.agyTimeoutSec);
+          patch.agyTimeoutSec = Number.isFinite(sec) && sec >= 0 ? Math.min(3600, Math.round(sec)) : 0;
+        }
+
+        const merged = Object.keys(patch).length ? await writeSystemSettings(patch) : await readSystemSettings();
+        const [blenderPath, agyCliPath] = await Promise.all([
+          findBlender(),
+          findAgyCliExecutable(),
+        ]);
+        return sendJson(200, {
+          ok: true,
+          blenderPath: blenderPath || '',
+          blenderValid: Boolean(blenderPath),
+          agyCliPath: agyCliPath || '',
+          agyValid: Boolean(agyCliPath),
+          agyModel: merged.agyModel || '',
+          agyEffort: merged.agyEffort || '',
+          agyAutoApprove: merged.agyAutoApprove !== false,
+          agyTimeoutSec: Number.isFinite(Number(merged.agyTimeoutSec)) ? Number(merged.agyTimeoutSec) : 0,
+        });
       }
 
       if (pathname === '/api/system/scan-blender' && req.method === 'GET') {
         if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
         const candidates = await scanSystemBlenderCandidates();
+        return sendJson(200, {ok: true, candidates});
+      }
+
+      if (pathname === '/api/system/scan-agy' && req.method === 'GET') {
+        if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
+        const candidates = await scanSystemAgyCandidates();
         return sendJson(200, {ok: true, candidates});
       }
 
@@ -139,9 +215,10 @@ export async function startMorphoGemServer({
         }
       }
 
-      // --- Mods, Node-Graph, and Session Routers ---
+      // --- Mods, Node-Graph, agy CLI, and Session Routers ---
       if (await handleModsRequest(req, res, pathname)) return;
       if (await handleNodeGraphRequest(req, res, pathname)) return;
+      if (await agyMgr.handleAgyRequest(req, res, pathname)) return;
       if (await sessionMgr.handleSessionRequest(req, res, pathname)) return;
 
       // --- Static Frontend Assets (`public/`) ---
@@ -187,6 +264,7 @@ export async function startMorphoGemServer({
   server.timeout = 0;
   server.keepAliveTimeout = 65000;
   server.on('close', () => {
+    agyMgr.close?.();
     sessionMgr.close?.();
   });
 
@@ -197,7 +275,7 @@ export async function startMorphoGemServer({
 
   const actualPort = server.address().port;
   const url = `http://${host}:${actualPort}`;
-  return {server, port: actualPort, url, sessionMgr};
+  return {server, port: actualPort, url, sessionMgr, agyMgr};
 }
 
 if (

@@ -42,10 +42,9 @@ description: MorphoGem Stage 0 Auto Part-Split BOM Planning Skill — analyzes c
 }
 ```
 
-然后执行注册命令与会话完成回传：
+然后执行 BOM 注册命令（软件内 `split` 独立会话结束后画布将自动热刷新并解锁）：
 ```bash
 node scripts/node-graph-cli.mjs register-auto-split auto_split_config.json "<active_project.mgem>"
-node scripts/mgem-session.mjs complete <origin> <request_id>
 ```
 
 执行后，MorphoGem 会自动把 BOM 部件同步成右侧连好线的 **`part_design（需用户确认定稿） → part_views → blender_model → model_scorer → assembly_export`** 节点链，用户可在画布中增删改部件后继续进入下一阶段。

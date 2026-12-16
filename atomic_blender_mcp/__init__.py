@@ -7,13 +7,24 @@ Stages:
 """
 
 from .blender_bridge import BlenderBridge, find_blender_executable, ping_live_blender
-from .strict_structure_scorer import build_strict_structure_board, score_strict_structure_view
-from .vector_defect_scorer import (
-    build_vector_defect_report_board,
-    evaluate_model_stage,
-    score_view_vector_5d,
-)
-from .vision_aligner import OrthoCameraSpec, extract_part_color_palette
+
+try:
+    from .strict_structure_scorer import build_strict_structure_board, score_strict_structure_view
+    from .vector_defect_scorer import (
+        build_vector_defect_report_board,
+        evaluate_model_stage,
+        score_view_vector_5d,
+    )
+    from .vision_aligner import OrthoCameraSpec, extract_part_color_palette
+except ImportError:
+    # Blender's embedded Python omits cv2/PIL; keep atomic_blender_mcp.* submodules importable inside Blender.
+    OrthoCameraSpec = None  # type: ignore[assignment]
+    extract_part_color_palette = None  # type: ignore[assignment]
+    score_strict_structure_view = None  # type: ignore[assignment]
+    build_strict_structure_board = None  # type: ignore[assignment]
+    score_view_vector_5d = None  # type: ignore[assignment]
+    build_vector_defect_report_board = None  # type: ignore[assignment]
+    evaluate_model_stage = None  # type: ignore[assignment]
 
 __all__ = [
     "BlenderBridge",

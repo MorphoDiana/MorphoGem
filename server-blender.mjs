@@ -4,8 +4,11 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import {spawn} from 'node:child_process';
+import {spawn, execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
+
+const execFileAsync = promisify(execFile);
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 
@@ -127,6 +130,60 @@ export async function findBundledPython() {
     }
   }
   return 'python';
+}
+
+let cachedVisionPython = null;
+export async function findVisionPython({forceRefresh = false} = {}) {
+  if (process.env.MORPHOGEM_PYTHON && fsSync.existsSync(process.env.MORPHOGEM_PYTHON)) {
+    return process.env.MORPHOGEM_PYTHON;
+  }
+  if (!forceRefresh && cachedVisionPython) return cachedVisionPython;
+
+  const candidates = [];
+  const pushUnique = p => {
+    if (!p) return;
+    const s = String(p).trim();
+    if (s && !candidates.includes(s)) candidates.push(s);
+  };
+  pushUnique(process.env.PYTHON);
+  pushUnique(process.platform === 'win32' ? 'python' : 'python3');
+  if (process.platform === 'win32') {
+    pushUnique('python3');
+    const localPyRoot = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python');
+    try {
+      const dirs = await fs.readdir(localPyRoot, {withFileTypes: true});
+      for (const d of dirs.filter(x => x.isDirectory()).sort((a, b) => b.name.localeCompare(a.name))) {
+        const exe = path.join(localPyRoot, d.name, 'python.exe');
+        if (fsSync.existsSync(exe)) pushUnique(exe);
+      }
+    } catch {
+      // ignore
+    }
+  } else {
+    pushUnique('python');
+  }
+  const bundled = await findBundledPython().catch(() => null);
+  pushUnique(bundled);
+
+  let pilOnlyFallback = null;
+  for (const cand of candidates) {
+    try {
+      await execFileAsync(cand, ['-c', 'import PIL, cv2, numpy'], {timeout: 4000, windowsHide: true});
+      cachedVisionPython = cand;
+      return cand;
+    } catch {
+      if (!pilOnlyFallback) {
+        try {
+          await execFileAsync(cand, ['-c', 'import PIL'], {timeout: 3000, windowsHide: true});
+          pilOnlyFallback = cand;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  cachedVisionPython = pilOnlyFallback || bundled || (process.platform === 'win32' ? 'python' : 'python3');
+  return cachedVisionPython;
 }
 
 export async function scanSystemBlenderCandidates() {

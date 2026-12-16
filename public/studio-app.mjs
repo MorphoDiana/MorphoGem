@@ -23,9 +23,12 @@ import {
   resolveUpstreamViewsNode,
   selectAi2DTargets,
   selectAiPipelineTargets,
+  selectAgyStageExecution,
+  AGY_STAGE_IDS,
 } from './node-graph.mjs';
 import {initNodeCanvas} from './node-canvas.mjs';
 import {initViewport3D} from './viewport-3d.mjs';
+import {initAgySessionsUI} from './agy-sessions-ui.mjs';
 
 const UI_STRINGS = {
   menuFile: ['文件', 'File'],
@@ -40,7 +43,7 @@ const UI_STRINGS = {
   menuOpenExportsDir: ['打开导出目录 (Exports)', 'Open Exports Folder'],
   menuChooseExportsDir: ['更改默认导出目录…', 'Change Default Export Folder...'],
   menuOpenModsDir: ['打开扩展包目录 (Mods)', 'Open Mods Folder'],
-  menuCopyMcp: ['复制 Agent MCP 配置', 'Copy Agent MCP Config'],
+  menuCopyMcp: ['🤖 agy CLI 与本地引擎设置…', '🤖 agy CLI & Local Engines...'],
   menuPrefs: ['偏好设置…', 'Preferences...'],
   hdrNew: ['+ 新建', '+ New'],
   hdrRecent: ['📂 历史项目', '📂 Projects'],
@@ -89,10 +92,10 @@ const UI_STRINGS = {
   settingsLangTitle: ['🌐 界面与 AI 提示词语言 / Language', '🌐 UI & AI Prompt Language'],
   settingsDirTitle: ['📁 当前活跃工程存储位置', '📁 Active Project Storage Path'],
   recentTitle: ['📂 本地历史项目 (Projects)', '📂 Recent Local Projects'],
-  promptModalTitle: ['✨ AI 正交多视图拆解指令已生成', '✨ AI Orthographic Views Prompt Ready'],
+  promptModalTitle: ['🤖 软件内 agy CLI 阶段提示词详情', '🤖 In-App agy CLI Stage Prompt'],
   promptModalHint: [
-    '关联节点已自动进入局部锁定保护（画布中其他无关分支仍可自由编辑）。请复制下方指令发送给你的 AI 助手（Claude Code / Antigravity / Cursor 等），AI 完成后结果会自动热刷新回画布节点并自动解锁！',
-    'Target nodes are now locally locked for safety (all other unrelated branches remain freely editable). Paste this prompt into your AI Agent (Claude Code / Antigravity / Cursor); views will hot-reload automatically upon completion!',
+    '关联节点已进入局部锁定保护。软件将自动通过内置 agy CLI 独立会话执行当前阶段并实时回写工程，无需跨软件复制粘贴或配置外部 MCP；下方仅用于查看本次阶段提示词原文。',
+    'Target nodes are locally locked for safety. MorphoGem executes this stage via an isolated in-app agy CLI session and syncs outputs directly—no cross-app copy/paste or external MCP required.',
   ],
   btnCancelLock: ['🔓 取消本次任务并解锁节点', '🔓 Cancel & Unlock Nodes'],
   btnCopyPrompt: ['📋 一键复制完整指令', '📋 Copy Full Prompt'],
@@ -109,6 +112,7 @@ let state = {
     active: false,
     status: 'idle',
     id: null,
+    stage: null,
     lockedNodeIds: [],
     targetNodeIds: [],
     progress: '',
@@ -310,6 +314,7 @@ function updateLockStateFromRequest(reqObj) {
       active: false,
       status: 'idle',
       id: null,
+      stage: null,
       lockedNodeIds: [],
       targetNodeIds: [],
       progress: '',
@@ -321,6 +326,7 @@ function updateLockStateFromRequest(reqObj) {
       active: true,
       status: reqObj.status,
       id: reqObj.id,
+      stage: reqObj.stage || null,
       lockedNodeIds: Array.isArray(reqObj.lockedNodeIds) ? reqObj.lockedNodeIds : [],
       targetNodeIds: Array.isArray(reqObj.targetNodeIds) ? reqObj.targetNodeIds : [],
       progress: reqObj.progress || '',
@@ -661,6 +667,57 @@ async function mergeReturnedMeshArchiveIntoState(nodeId, retBytes) {
   }
 }
 
+let agyUiCtrl = null;
+
+function openSettingsModal() {
+  const pathText = document.querySelector('#settingsProjectPathText');
+  if (pathText) {
+    pathText.textContent = state.activeMeta?.path || tr('尚未写入磁盘', 'Not saved to disk yet');
+  }
+  window.dispatchEvent(new CustomEvent('morphogem-refresh-settings'));
+  settingsDlg?.showModal?.();
+}
+
+async function runLocalLookdevOp(nodeId, endpoint, busyZh, busyEn, onSuccessToast) {
+  const g = ensureNodeGraph(state.project);
+  const node = getNode(g, nodeId);
+  if (!node) return;
+  node.data.runtimeStatus = tr(busyZh, busyEn);
+  canvasCtrl.render();
+  try {
+    await flushSaveNow();
+    pruneUnusedGraphDocuments(state.project, state.files);
+    const packed = await packProject(state.project, state.files);
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Node-Id': nodeId,
+      },
+      body: packed.bytes,
+    });
+    if (!res.ok) {
+      const errObj = await res.json().catch(() => ({}));
+      throw Error(errObj.error || `Local Blender operation failed (${res.status})`);
+    }
+    const sumHdr = res.headers.get('X-Lookdev-Summary');
+    const summary = sumHdr ? JSON.parse(decodeURIComponent(sumHdr)) : null;
+    const retBytes = new Uint8Array(await res.arrayBuffer());
+    const {project: retProj, files: retFiles} = await unpackProject(retBytes);
+    state.project = retProj;
+    state.files = retFiles;
+    canvasCtrl.clearBlobUrls();
+    canvasCtrl.render();
+    void viewportCtrl.sync();
+    await flushSaveNow();
+    onSuccessToast?.(summary);
+  } catch (err) {
+    node.data.runtimeStatus = '';
+    canvasCtrl.render();
+    showToast(err?.message || String(err), 5200);
+  }
+}
+
 // --- Initialize Viewport & Node Canvas ---
 const hooks = {
   get: () => ({project: state.project, files: state.files}),
@@ -682,9 +739,13 @@ const hooks = {
     canvasCtrl?.render?.();
     void viewportCtrl?.sync?.();
     await flushSaveNow();
+    void agyUiCtrl?.refreshSessions?.();
   },
   toast: msg => showToast(msg),
   download: (blob, filename) => triggerDownload(blob, filename),
+  openSettings: () => openSettingsModal(),
+  openAgyDrawer: (stageId = null) => agyUiCtrl?.openDrawer?.(stageId),
+  toggleAgyDrawer: (stageId = null) => agyUiCtrl?.toggleDrawer?.(stageId),
   syncViewportMeshes: () => {
     if (!document.body.classList.contains('node-graph-active')) {
       void viewportCtrl?.sync?.();
@@ -702,11 +763,14 @@ const hooks = {
     getNodeLockState: () => state.lockState,
     isRequestingViews: () => viewsRequestInFlight,
     reopenPromptDialog: () => {
-      if (state.lastPromptText) {
+      if (agyUiCtrl) {
+        agyUiCtrl.openDrawer(state.lockState?.stage || null);
+      } else if (state.lastPromptText) {
         promptTextarea.value = state.lastPromptText;
         promptDlg.showModal();
       } else {
-        void hooks.requestGraphViews(
+        void hooks.runAgyStage(
+          state.lockState?.stage || null,
           Array.isArray(state.lockState.targetNodeIds) && state.lockState.targetNodeIds.length
             ? state.lockState.targetNodeIds
             : null
@@ -714,10 +778,12 @@ const hooks = {
       }
     },
     cancelActiveRequest: async () => {
+      await fetch('/api/agy/stop', {method: 'POST'}).catch(() => {});
       await fetch('/api/session/cancel', {method: 'POST'}).catch(() => {});
       updateLockStateFromRequest(null);
       if (promptDlg.open) promptDlg.close();
-      showToast(tr('🔓 已取消本次 AI 任务锁定', '🔓 AI node lock cancelled'));
+      void agyUiCtrl?.refreshSessions?.();
+      showToast(tr('⏹ 已停止当前 agy 会话并解除节点锁定', '⏹ Stopped active agy session & unlocked'));
     },
     unlockNodes: async (nodeIds = []) => {
       try {
@@ -731,7 +797,7 @@ const hooks = {
         if (!data.request && promptDlg.open) promptDlg.close();
         showToast(
           nodeIds.length === 1
-            ? tr('🔓 已解锁该节点，现在可自由编辑或重新复制指令', '🔓 Node unlocked!')
+            ? tr('🔓 已解锁该节点，现在可自由编辑或重新启动会话', '🔓 Node unlocked!')
             : tr(`🔓 已解锁 ${nodeIds.length || '全部'} 个节点`, `🔓 Unlocked ${nodeIds.length || 'all'} nodes!`)
         );
       } catch {
@@ -739,20 +805,45 @@ const hooks = {
       }
     },
   }),
-  requestGraphViews: async (targetNodeIds = null) => {
-    if (viewsRequestInFlight) return;
+  stopAgyRun: async () => {
+    await fetch('/api/agy/stop', {method: 'POST'}).catch(() => {});
+    await fetch('/api/session/cancel', {method: 'POST'}).catch(() => {});
+    updateLockStateFromRequest(null);
+    void agyUiCtrl?.refreshSessions?.();
+    showToast(tr('⏹ 已停止当前 agy CLI 会话并解除锁定', '⏹ Stopped agy CLI run & unlocked'));
+  },
+  runAgyStage: async (stageId = null, targetNodeIds = null, options = {}) => {
+    if (viewsRequestInFlight) {
+      showToast(tr('已有 agy 会话任务正在执行，请稍候或先点击停止', 'An agy session run is already in progress.'));
+      return;
+    }
     viewsRequestInFlight = true;
     canvasCtrl?.render?.();
     try {
       await pollSessionStatus();
       const g = ensureNodeGraph(state.project);
-      const selection = selectAiPipelineTargets(g, targetNodeIds);
-      const blockedOnUpstreamDesign = selection.targets.find(t => {
-        if (t.type !== 'part_views' && t.type !== 'balance_views') return false;
-        const se = incomingEdges(g, t.id, 'source')[0];
-        const up = se ? getNode(g, se.fromNode) : null;
-        return up?.type === 'part_design' && (!up.data?.image?.sha256 || (up.params?.requireConfirm && !up.data?.confirmed));
-      });
+      const explicitStage = AGY_STAGE_IDS.includes(stageId) ? stageId : null;
+      const selection = selectAgyStageExecution(g, targetNodeIds, explicitStage);
+
+      if (!explicitStage && selection.awaitConfirm && selection.pendingConfirmNodes?.length && !options.userMessage) {
+        showToast(
+          tr(
+            `⏳ 还有 ${selection.pendingConfirmNodes.length} 个拆分件待确认定稿！请先点击节点上的「✓ 确认此拆分件定稿」后再运行多视图。`,
+            `⏳ ${selection.pendingConfirmNodes.length} split part(s) await confirmation before generating views.`
+          ),
+          5200
+        );
+        return;
+      }
+
+      const blockedOnUpstreamDesign = selection.stage === 'views' && !options.userMessage
+        ? selection.targets.find(t => {
+            if (t.type !== 'part_views' && t.type !== 'balance_views') return false;
+            const se = incomingEdges(g, t.id, 'source')[0];
+            const up = se ? getNode(g, se.fromNode) : null;
+            return up?.type === 'part_design' && (!up.data?.image?.sha256 || (up.params?.requireConfirm && !up.data?.confirmed));
+          })
+        : null;
       if (blockedOnUpstreamDesign) {
         const se = incomingEdges(g, blockedOnUpstreamDesign.id, 'source')[0];
         const up = se ? getNode(g, se.fromNode) : null;
@@ -771,96 +862,174 @@ const hooks = {
         );
         return;
       }
-      if (selection.stage === 'blender_mcp') {
+
+      if ((selection.stage === 'clay' || selection.stage === 'uv_coloring') && selection.subStage !== 'clay_assembly' && !options.userMessage) {
         const missingViews = selection.targets.find(t => {
           const pv = resolveUpstreamViewsNode(g, t.id);
           return !(pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256));
         });
         if (missingViews) {
-          showToast(tr('请先完成上游正交多视图拆图，再启动 BlenderMCP 建模与打分闭环！', 'Complete upstream orthographic views before starting BlenderMCP modeling!'), 4800);
+          showToast(
+            tr('请先在「做视图」会话完成上游 4 张正交视图，再启动 3D 白模/上色展UV会话！', 'Complete upstream 4 orthographic views before starting Clay / UV Coloring session!'),
+            4800
+          );
           return;
         }
       }
+
       const srcNode = g.nodes.find(n => n.type === 'source_image');
-      const allTargetsSelfReady = selection.stage === 'clay_assembly' || (selection.targets.length > 0 && selection.targets.every(t => {
-        if (t.type === 'blender_model' || t.type === 'model_scorer' || t.type === 'clay_assembly') {
-          const pv = resolveUpstreamViewsNode(g, t.id);
-          return Boolean(t.type === 'clay_assembly' || (pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256)));
-        }
-        if (t.type === 'part_design' && t.data?.image?.sha256) return true;
-        const se = incomingEdges(g, t.id, 'source')[0];
-        const up = se ? getNode(g, se.fromNode) : null;
-        return Boolean(up?.data?.image?.sha256);
-      }));
+      const allTargetsSelfReady = selection.stage === 'scoring' || selection.subStage === 'clay_assembly' || Boolean(options.userMessage) || (
+        selection.targets.length > 0 && selection.targets.every(t => {
+          if (t.type === 'blender_model' || t.type === 'model_scorer' || t.type === 'clay_assembly' || t.type === 'tripo_retexture') {
+            const pv = resolveUpstreamViewsNode(g, t.id);
+            return Boolean(t.type === 'clay_assembly' || (pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256)));
+          }
+          if (t.type === 'part_design' && t.data?.image?.sha256) return true;
+          const se = incomingEdges(g, t.id, 'source')[0];
+          const up = se ? getNode(g, se.fromNode) : null;
+          return Boolean(up?.data?.image?.sha256);
+        })
+      );
       if (!srcNode?.data?.image?.sha256 && !allTargetsSelfReady) {
         showToast(tr('请先在左侧「主立绘」节点上传一张角色或物件原画！', 'Please upload a Source Concept Image on the canvas first!'));
         return;
       }
-      setSaveBadge('saving', tr('正在生成指令…', 'Preparing prompt...'));
+
+      agyUiCtrl?.openDrawer?.(selection.stage);
+      setSaveBadge('saving', tr('正在调度 agy 会话…', 'Launching agy session...'));
       pruneUnusedGraphDocuments(state.project, state.files);
       const packed = await packProject(state.project, state.files);
+      hasUnsavedLocalEdits = false;
+      lastSavedDocsKey = computeProjectDocsKey(packed.project);
+      recordSyncedSnapshot(packed.project);
+
       const headers = {
         'Content-Type': 'application/octet-stream',
         'X-Locale': getLocale(),
+        'X-Agy-Stage': selection.stage,
       };
       if (Array.isArray(targetNodeIds) && targetNodeIds.length) {
         headers['X-Target-Nodes'] = targetNodeIds.join(',');
       }
-      const res = await fetch('/api/session/request', {
+      if (options.userMessage) {
+        headers['X-User-Message'] = encodeURIComponent(String(options.userMessage));
+      }
+      if (options.forceNewSession) {
+        headers['X-Force-New'] = '1';
+      }
+
+      const res = await fetch('/api/agy/run-stage', {
         method: 'POST',
         headers,
         body: packed.bytes,
       });
-      const data = await res.json();
-      if (!res.ok) throw Error(data.error || 'Failed to create AI session');
-
-      state.activeMeta = data.active || state.activeMeta;
-      state.lastPromptText = data.prompt || '';
-      hasUnsavedLocalEdits = false;
-      lastSavedDocsKey = computeProjectDocsKey(packed.project);
-      recordSyncedSnapshot(packed.project, data.active?.sha256);
-      updateLockStateFromRequest(data.request);
-      setSaveBadge('saved');
-
-      const dlgTitle = promptDlg.querySelector('[data-i18n="promptModalTitle"]');
-      if (dlgTitle) {
-        dlgTitle.textContent = selection.stage === 'auto_split'
-          ? tr('🧩 阶段 0 · AI 自动拆件 BOM 规划指令已生成', '🧩 Stage 0 · AI Auto-Split BOM Prompt Ready')
-          : selection.stage === 'clay_assembly'
-            ? tr('🧩 阶段 2 · BlenderMCP 多部件白模预拼接对位指令已生成（保持分件上色）', '🧩 Stage 2 · BlenderMCP Multi-Part Clay Assembly Prompt Ready (Per-Part Coloring)')
-            : selection.stage === 'blender_mcp'
-              ? tr('🧊 BlenderMCP 四阶建模与阈值打分闭环指令已生成', '🧊 BlenderMCP 4-Stage Modeling & Scorer Loop Prompt Ready')
-              : selection.stage === 'part_design'
-                ? tr('✨ 阶段一 · AI 拆分件 / 设计细化指令已生成', '✨ Stage 1 · AI Part Split & Design Refinement Prompt Ready')
-                : tr('✨ AI 正交多视图拆解指令已生成', '✨ AI Orthographic Views Prompt Ready');
-      }
-      promptTextarea.value = state.lastPromptText;
-      promptDlg.showModal();
-      try {
-        await navigator.clipboard.writeText(state.lastPromptText);
-        if (selection.stage === 'part_design') {
-          showToast(
-            selection.deferredViewCount > 0
-              ? tr(
-                  `📋 已复制「阶段一：拆分件/细化」指令（下游 ${selection.deferredViewCount} 个多视图节点已暂缓，待确认细化稿后再生成）`,
-                  `📋 Copied Stage 1 Part Split/Refinement prompt (${selection.deferredViewCount} downstream view nodes deferred to Stage 2)`
-                )
-              : tr('📋 拆分件 / 设计细化指令已复制到剪贴板，关联节点已保护锁定！', '📋 Part Split / Refinement prompt copied & nodes locked!'),
-            5000
-          );
-        } else {
-          showToast(tr('📋 AI 拆图指令已自动复制到剪贴板，关联节点已保护锁定！', '📋 AI prompt copied to clipboard & target nodes locked!'));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 400 && data.code === 'AGY_NOT_FOUND') {
+          showToast(tr('未检测到可用的 agy CLI，请在设置中配置或扫描 agy 路径！', 'agy CLI not found; please configure or scan it in Settings!'), 5200);
+          openSettingsModal();
+          return;
         }
-      } catch {
-        // user can click copy button inside dialog
+        throw Error(data.error || `agy stage run failed (${res.status})`);
       }
+
+      if (data.session?.lastPrompt) {
+        state.lastPromptText = data.session.lastPrompt;
+      }
+      const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
+      await syncExternalDiskChangesFromServer({sessionData: sessJson});
+      await fetch('/api/session/ack', {method: 'POST'}).catch(() => {});
+      updateLockStateFromRequest(null);
+      await agyUiCtrl?.refreshSessions?.();
+      setSaveBadge('saved');
+      showToast(
+        tr(`✓ 「${selection.stage}」独立 agy 会话本轮执行完成！`, `✓ [${selection.stage}] isolated agy session finished!`),
+        4200
+      );
     } catch (err) {
       setSaveBadge('idle');
-      showToast(err.message || String(err));
+      const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
+      await syncExternalDiskChangesFromServer({sessionData: sessJson}).catch(() => {});
+      await agyUiCtrl?.refreshSessions?.();
+      showToast(err?.message || String(err), 5200);
     } finally {
       viewsRequestInFlight = false;
       canvasCtrl?.render?.();
     }
+  },
+  runAgyClosedLoop: async targetNodeId => {
+    if (viewsRequestInFlight) {
+      showToast(tr('已有 agy 会话任务正在执行，请稍候或先点击停止', 'An agy session run is already in progress.'));
+      return;
+    }
+    viewsRequestInFlight = true;
+    canvasCtrl?.render?.();
+    try {
+      await flushSaveNow();
+      agyUiCtrl?.openDrawer?.('clay');
+      setSaveBadge('saving', tr('正在运行跨会话闭环…', 'Running cross-session loop...'));
+      const res = await fetch('/api/agy/run-closed-loop', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({targetNodeId, locale: getLocale()}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 400 && data.code === 'AGY_NOT_FOUND') {
+          showToast(tr('未检测到可用的 agy CLI，请在设置中配置路径！', 'agy CLI not found; please configure it in Settings!'), 5200);
+          openSettingsModal();
+          return;
+        }
+        throw Error(data.error || `Closed loop failed (${res.status})`);
+      }
+      const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
+      await syncExternalDiskChangesFromServer({sessionData: sessJson});
+      await fetch('/api/session/ack', {method: 'POST'}).catch(() => {});
+      updateLockStateFromRequest(null);
+      await agyUiCtrl?.refreshSessions?.();
+      setSaveBadge('saved');
+      showToast(
+        data.passed
+          ? tr(`🎉 跨会话自动闭环达标（共 ${data.iterations || 1} 轮，最新得分 ${data.score ?? '-'}%）！`, `🎉 Closed loop passed in ${data.iterations || 1} iteration(s) (${data.score ?? '-'}%)!`)
+          : tr(`ℹ️ 闭环执行 ${data.iterations || 1} 轮结束（最新得分 ${data.score ?? '-'}%）`, `ℹ️ Closed loop finished ${data.iterations || 1} iteration(s) (${data.score ?? '-'}%)`),
+        5200
+      );
+    } catch (err) {
+      setSaveBadge('idle');
+      await syncExternalDiskChangesFromServer().catch(() => {});
+      await agyUiCtrl?.refreshSessions?.();
+      showToast(err?.message || String(err), 5200);
+    } finally {
+      viewsRequestInFlight = false;
+      canvasCtrl?.render?.();
+    }
+  },
+  runLocalUvColoring: async modelNodeId => {
+    await runLocalLookdevOp(
+      modelNodeId,
+      '/api/node-graph/run-uv-coloring',
+      '正在本机 Blender 执行 UV 展开与 Z-Buffer 多视图投影上色…',
+      'Unwrapping UV & projecting 4-view albedo in local Blender...',
+      sum => showToast(
+        tr(`🎨 本机 UV 展开与 3D 投影上色完成！${sum?.albedoTexture ? `(${sum.albedoTexture})` : ''}`, `🎨 Local UV & projection coloring done! ${sum?.albedoTexture || ''}`),
+        4600
+      )
+    );
+  },
+  runLocalPbrMaterial: async modelNodeId => {
+    await runLocalLookdevOp(
+      modelNodeId,
+      '/api/node-graph/run-pbr-material',
+      '正在本机 Blender 升级 Dual-Scale Colored AO + PBR 材质…',
+      'Upgrading Dual-Scale Colored AO + PBR materials in local Blender...',
+      sum => showToast(
+        tr(`✨ 本机 PBR + 双尺度 AO 材质升级完成（${sum?.upgradedMaterials ?? 0} 个材质）！`, `✨ Local PBR + Dual-Scale AO upgrade complete (${sum?.upgradedMaterials ?? 0} materials)!`),
+        4600
+      )
+    );
+  },
+  requestGraphViews: async (targetNodeIds = null, options = {}) => {
+    return hooks.runAgyStage(null, targetNodeIds, options);
   },
   runLocalScorer: async scorerNodeId => {
     const g = ensureNodeGraph(state.project);
@@ -898,7 +1067,7 @@ const hooks = {
         showToast(
           summary.passed
             ? tr(`🎯 本机打分达标：${summary.stage} ${summary.score}% ≥ ${summary.targetScore}% ✓（下一阶段：${summary.nextStage}）`, `🎯 Score Passed: ${summary.stage} ${summary.score}% >= ${summary.targetScore}%`)
-            : tr(`⚠ 本机打分未达标：${summary.stage} ${summary.score}% < ${summary.targetScore}%（请查看 4 列诊断看板或复制修补指令）`, `⚠ Below threshold: ${summary.stage} ${summary.score}% < ${summary.targetScore}%`),
+            : tr(`⚠ 本机打分未达标：${summary.stage} ${summary.score}% < ${summary.targetScore}%（可启动独立打分/跨会话闭环优化）`, `⚠ Below threshold: ${summary.stage} ${summary.score}% < ${summary.targetScore}% (launch agy scoring or closed-loop)`),
           5200
         );
       }
@@ -1091,6 +1260,10 @@ const hooks = {
 
 const viewportCtrl = initViewport3D(hooks);
 const canvasCtrl = initNodeCanvas(hooks);
+agyUiCtrl = initAgySessionsUI(hooks);
+window.addEventListener('morphogem-agy-settings-changed', () => {
+  void agyUiCtrl?.refreshStatus?.();
+});
 
 // --- Bilingual UI Application (`zh-CN` & `en` ONLY) ---
 function applyLocaleToDOM() {
@@ -1138,7 +1311,8 @@ function applyLocaleToDOM() {
   setTxt('#ngMenuToggleCompact .bl-menu-label', '👁️ 切换紧凑看图模式', '👁️ Toggle Compact Preview');
   setTxt('#ngInspectAllViewsBtn .bl-menu-label', '🔍 全图多视图总览', '🔍 All-Views Matrix');
   setTxt('#ngExportViewsBtn .bl-menu-label', '📤 导出部件多视图 (.zip)…', '📤 Export Part Views (.zip)...');
-  setTxt('#ngBlenderMcpBtn', '🔌 BlenderMCP', '🔌 BlenderMCP');
+  setTxt('#ngBlenderMcpBtn', '🔧 本地引擎', '🔧 Local Engines');
+  setTxt('#ngAgySessionsBtn', '🤖 会话控制台 (5)', '🤖 agy Sessions (5)');
   setTxt('#ngRunAllTripo .bl-menu-label', '▶ 批量运行旧版 Tripo 节点', '▶ Batch Run Tripo Nodes');
   canvasCtrl?.render?.();
   setTxt(
@@ -1239,9 +1413,8 @@ if (window.morphogemDesktop) {
   document.querySelector('#blOpenExportsDirBtn')?.addEventListener('click', () => desktopBridge.openDownloadsDir?.());
   document.querySelector('#blChooseExportsDirBtn')?.addEventListener('click', () => desktopBridge.chooseDownloadsDir?.());
   document.querySelector('#blOpenModsDirBtn')?.addEventListener('click', () => desktopBridge.openModsDir?.());
-  document.querySelector('#blCopyMcpConfigBtn')?.addEventListener('click', async () => {
-    const ok = await desktopBridge.copyMcpConfig?.();
-    if (ok) showToast(tr('✓ 已复制 Agent MCP 配置到剪贴板', '✓ Agent MCP config copied to clipboard'));
+  document.querySelector('#blCopyMcpConfigBtn')?.addEventListener('click', () => {
+    openSettingsModal();
   });
 
   desktopBridge.onWorkspaceMode?.(mode => {
@@ -1360,6 +1533,7 @@ document.querySelector('#openProjectInput').onchange = async ev => {
     canvasCtrl.render();
     canvasCtrl.fitCanvas();
     void viewportCtrl.sync();
+    void agyUiCtrl?.refreshSessions?.();
     setSaveBadge('saved');
     showToast(tr(`✓ 已载入项目「${project.name}」`, `✓ Opened project "${project.name}"`));
   } catch (err) {
@@ -1436,6 +1610,7 @@ async function openRecentProjectsModal() {
         canvasCtrl.render();
         canvasCtrl.fitCanvas();
         void viewportCtrl.sync();
+        void agyUiCtrl?.refreshSessions?.();
         recentDlg.close();
         showToast(tr(`✓ 已切换至项目「${project.name}」`, `✓ Switched to "${project.name}"`));
       };
@@ -1453,11 +1628,7 @@ document.querySelector('#closeRecentFooterBtn').onclick = () => recentDlg.close(
 
 // --- Settings Dialog ---
 document.querySelector('#openSettingsBtn').onclick = () => {
-  const pathText = document.querySelector('#settingsProjectPathText');
-  if (pathText) {
-    pathText.textContent = state.activeMeta?.path || tr('尚未写入磁盘', 'Not saved to disk yet');
-  }
-  settingsDlg.showModal();
+  openSettingsModal();
 };
 document.querySelector('#closeSettingsBtn').onclick = () => settingsDlg.close();
 document.querySelector('#closeSettingsFooterBtn').onclick = () => settingsDlg.close();
