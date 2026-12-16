@@ -389,17 +389,29 @@ export function initModAndSystemUI(hooks) {
       }
     }
 
-    async function refreshAgySettingsUI() {
+    let agyRequest = 0;
+    async function refreshAgySettingsUI(status = null) {
+      const request = ++agyRequest;
+      const previousInput = agyPathInput.value;
+      agyStatusTag.className = 'sys-tag warn';
+      agyStatusTag.textContent = '检测中…';
+      agyInstallBox.hidden = true;
       try {
-        const res = await fetch('/api/agy/status');
-        if (!res.ok) return;
-        const st = await res.json();
-        agyPathInput.value = st.agyPath || st.configuredPath || '';
+        let st = status;
+        if (!st) {
+          const res = await fetch('/api/agy/status', {cache: 'no-store'});
+          if (!res.ok) throw Error(`HTTP ${res.status}`);
+          st = await res.json();
+        }
+        if (request !== agyRequest) return;
+        if (typeof st?.installed !== 'boolean') throw Error('无效的 agy 状态响应');
+        window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed', {detail: {status: st}}));
+        if (agyPathInput.value === previousInput) agyPathInput.value = st.configuredPath || st.agyPath || '';
         if (st.installCommand) agyInstallCmdText.textContent = st.installCommand;
         agyInstallBox.hidden = Boolean(st.installed);
         if (!st.installed) {
           agyStatusTag.className = 'sys-tag warn';
-          agyStatusTag.textContent = '⚠ 未检测到 agy';
+          agyStatusTag.textContent = st.configuredPath ? '⚠ agy 配置路径无效' : '⚠ 未检测到 agy';
         } else if (!st.authenticated) {
           agyStatusTag.className = 'sys-tag warn';
           agyStatusTag.textContent = `⚠ 待登录 ${st.version || ''}`.trim();
@@ -420,8 +432,14 @@ export function initModAndSystemUI(hooks) {
           agySaveMsg.style.color = '#fbbf24';
           agySaveMsg.textContent = st.authStatusMessage;
         }
-      } catch {
-        // ignore
+        return st;
+      } catch (err) {
+        if (request !== agyRequest) return;
+        agyStatusTag.className = 'sys-tag warn';
+        agyStatusTag.textContent = '⚠ agy 检测失败';
+        agySaveMsg.style.color = '#fca5a5';
+        agySaveMsg.textContent = err?.message || String(err);
+        window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed'));
       }
     }
 
@@ -443,6 +461,7 @@ export function initModAndSystemUI(hooks) {
 
     async function saveAgyPath(rawVal) {
       agySaveMsg.style.color = '#94a3b8';
+      ++agyRequest;
       agySaveMsg.textContent = '正在校验 agy 路径…';
       try {
         const res = await fetch('/api/system/settings', {
@@ -457,10 +476,10 @@ export function initModAndSystemUI(hooks) {
           return;
         }
         agySaveMsg.style.color = '#86efac';
-        agySaveMsg.textContent = data.agyValid ? '✓ agy CLI 路径已保存！' : '已清空自定义 agy 路径';
+        agySaveMsg.textContent = data.agyConfiguredRaw ? '✓ agy CLI 路径已保存！' : '已清空自定义 agy 路径';
+        const refreshed = refreshAgySettingsUI();
         desktopBridge?.notifyAgyUpdated?.(data.agyCliPath || '');
-        await refreshAgySettingsUI();
-        window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed'));
+        await refreshed;
       } catch (err) {
         agySaveMsg.style.color = '#fca5a5';
         agySaveMsg.textContent = err?.message || String(err);
@@ -516,18 +535,21 @@ export function initModAndSystemUI(hooks) {
     agyRefreshBtn.onclick = async () => {
       agySaveMsg.style.color = '#94a3b8';
       agySaveMsg.textContent = '正在检测状态…';
-      await refreshAgySettingsUI();
+      const st = await refreshAgySettingsUI();
+      if (!st || (st.installed && !st.authenticated && st.authStatusMessage)) return;
       agySaveMsg.style.color = '#86efac';
       agySaveMsg.textContent = '✓ 状态已刷新';
-      window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed'));
     };
 
     agyLoginBtn.onclick = async () => {
       agySaveMsg.style.color = '#94a3b8';
       agySaveMsg.textContent = '正在唤起 agy login…';
       try {
+        const request = ++agyRequest;
         const res = await fetch('/api/agy/login', {method: 'POST'});
         const data = await res.json();
+        if (request !== agyRequest) return;
+        if (data.status || res.ok) await refreshAgySettingsUI(data.status);
         if (!res.ok) {
           agySaveMsg.style.color = '#fca5a5';
           agySaveMsg.textContent = data.error || '登录触发失败';
@@ -537,7 +559,6 @@ export function initModAndSystemUI(hooks) {
         agySaveMsg.textContent = data.alreadyAuthenticated
           ? '✓ agy CLI 已通过认证！'
           : (data.message || '请在授权窗口完成登录后点击「刷新状态」');
-        if (data.alreadyAuthenticated) await refreshAgySettingsUI();
       } catch (err) {
         agySaveMsg.style.color = '#fca5a5';
         agySaveMsg.textContent = err?.message || String(err);
@@ -573,7 +594,7 @@ export function initModAndSystemUI(hooks) {
         }
         agySaveMsg.style.color = '#86efac';
         agySaveMsg.textContent = '✓ 主会话 / 子会话模型与推理策略已保存！';
-        window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed'));
+        await refreshAgySettingsUI();
       } catch (err) {
         agySaveMsg.style.color = '#fca5a5';
         agySaveMsg.textContent = err?.message || String(err);

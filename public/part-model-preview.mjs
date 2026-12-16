@@ -3,6 +3,8 @@
 // demand-driven rendering (0% idle CPU/GPU) and bounded LRU geometry/material disposal.
 
 import * as THREE from 'three';
+import {tr} from './i18n.mjs';
+import {openImageZoom} from './image-zoom.mjs';
 import {OrbitControls} from './vendor/OrbitControls.js';
 import {GLTFLoader} from './vendor/GLTFLoader.js';
 import {FBXLoader} from './vendor/FBXLoader.js';
@@ -616,6 +618,18 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     }
   }
 
+  function createZoomButton(index) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'pmp-tool-btn';
+    button.style.cssText = 'position:absolute;top:6px;right:6px;cursor:zoom-in';
+    button.textContent = tr('放大', 'Zoom');
+    button.title = tr('放大查看单图', 'Enlarge image');
+    button.setAttribute('aria-label', `${button.title}: ${currentViews[index].label}`);
+    button.onclick = () => openImageZoom(currentViews, index);
+    return button;
+  }
+
   function renderViewsPane() {
     viewSingleModeBtn.classList.toggle('active', viewLayoutMode === 'single');
     viewGridModeBtn.classList.toggle('active', viewLayoutMode === 'grid');
@@ -661,12 +675,15 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
       cap.textContent = DIRECTIONAL_VIEWS.has(cur.key)
         ? `${cur.label}（点击其他方向标签可与右侧 3D 正交视角同步）`
         : cur.label;
-      fig.append(img, cap);
+      fig.style.position = 'relative';
+      fig.append(img, cap, createZoomButton(currentViews.indexOf(cur)));
       viewsContainerEl.append(fig);
     } else {
       const grid = document.createElement('div');
       grid.className = `pmp-views-grid${currentViews.length >= 5 ? ' cols-3' : ' cols-2'}`;
-      for (const item of currentViews) {
+      for (const [index, item] of currentViews.entries()) {
+        const cell = document.createElement('div');
+        cell.style.cssText = 'position:relative;display:grid';
         const card = document.createElement('button');
         card.type = 'button';
         card.className = `pmp-grid-card${item.key === activeViewKey ? ' active' : ''}`;
@@ -686,7 +703,8 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
             setCameraPreset(item.key, {syncView: false});
           }
         };
-        grid.append(card);
+        cell.append(card, createZoomButton(index));
+        grid.append(cell);
       }
       viewsContainerEl.append(grid);
     }

@@ -1462,8 +1462,8 @@ const hooks = {
 const viewportCtrl = initViewport3D(hooks);
 const canvasCtrl = initNodeCanvas(hooks);
 agyUiCtrl = initAgySessionsUI(hooks);
-window.addEventListener('morphogem-agy-settings-changed', () => {
-  void agyUiCtrl?.refreshStatus?.();
+window.addEventListener('morphogem-agy-settings-changed', event => {
+  void agyUiCtrl?.refreshStatus?.(event.detail?.status);
 });
 
 // --- Bilingual UI Application (`zh-CN` & `en` ONLY) ---

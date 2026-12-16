@@ -1,3 +1,4 @@
+import {openImageZoom} from './image-zoom.mjs';
 import {
   NODE_SPECS,
   GRAPH_VIEWS_6,
@@ -389,6 +390,7 @@ export function initNodeCanvas(hooks) {
     </div>
   `;
   document.body.append(scorerAuditDlg);
+  bindImageZoom(scorerAuditDlg.querySelector('#scorerAuditImg'), () => scorerAuditDlg.querySelector('#scorerAuditTitle').textContent);
 
   async function openBlenderMcpModal() {
     const card = blenderMcpDlg.querySelector('#bmcpStatusCard');
@@ -955,6 +957,7 @@ export function initNodeCanvas(hooks) {
     </div>
   `;
   document.body.append(designPreviewDlg);
+  bindImageZoom(designPreviewDlg.querySelector('#ngDesignPrevImg'), () => designPreviewDlg.querySelector('#ngDesignPrevTitle').textContent);
   designPreviewDlg.querySelector('#ngDesignPrevCloseX').onclick = () => designPreviewDlg.close();
   designPreviewDlg.querySelector('#ngDesignPrevCloseBtn').onclick = () => designPreviewDlg.close();
   for (const bgBtn of designPreviewDlg.querySelectorAll('[data-dp-bg]')) {
@@ -3197,6 +3200,37 @@ export function initNodeCanvas(hooks) {
     };
   }
 
+  function bindImageZoom(img, label) {
+    img.tabIndex = 0;
+    img.setAttribute('role', 'button');
+    img.title = tr('点击放大单图', 'Click to enlarge');
+    img.style.cursor = 'zoom-in';
+    img.onclick = () => openImageZoom([{url: img.src, label: label()}], 0, img.parentElement.dataset.bg);
+    img.onkeydown = ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); img.click(); }
+    };
+  }
+
+  function zoomShortcut(parent, action) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ng-zoom-shortcut';
+    btn.dataset.allowWhenLocked = '1';
+    btn.textContent = '🔍';
+    btn.title = tr('放大查看单图', 'Enlarge image');
+    btn.setAttribute('aria-label', btn.title);
+    btn.onclick = ev => { ev.stopPropagation(); action(); };
+    parent.append(btn);
+  }
+
+  function zoomView(node, key, background) {
+    const items = getViewKeysForNode(node).map(k => ({
+      key: k, url: fileUrl(node.data?.views?.[k]),
+      label: `${node.params?.partName || node.id} · ${VIEW_FULL_LABELS[k] ? tr(...VIEW_FULL_LABELS[k]) : k}`,
+    })).filter(item => item.url);
+    openImageZoom(items, items.findIndex(item => item.key === key), background);
+  }
+
   function buildInspectorRowGrid(g, node, gridEl, {highlightKey = null, activeBg = 'checker'} = {}) {
     const keys = getViewKeysForNode(node);
     const locked = isNodeLocked(node.id);
@@ -3247,6 +3281,11 @@ export function initNodeCanvas(hooks) {
         lnBot.className = 'mv-laser-line bot';
         lnBot.hidden = true;
         frame.append(img, lnTop, lnMid, lnBot);
+        img.draggable = false;
+        frame.style.cursor = 'zoom-in';
+        frame.title = tr('点击放大单图', 'Click to enlarge');
+        frame.onclick = () => zoomView(node, k, gridEl.dataset.bg);
+        zoomShortcut(frame, frame.onclick);
       } else {
         const empty = document.createElement('div');
         empty.className = 'mv-empty-hint';
@@ -3536,8 +3575,8 @@ export function initNodeCanvas(hooks) {
     );
     previewDlg.querySelector('#mvBgLabel').textContent = tr('检视底色:', 'Backdrop:');
     previewDlg.querySelector('#mvFooterTip').textContent = tr(
-      '提示：可直接拖拽本地图片替换槽位，或点击部件右侧「🎯 定位节点」在画布居中聚焦',
-      'Tip: Drag images onto any slot to replace, or click "🎯 Locate" to focus the node on canvas'
+      '点击图片放大，滚轮缩放，左右键切图。拖入本地图片可替换槽位。',
+      'Click to enlarge, scroll to zoom, use arrow keys to browse. Drop an image to replace a slot.'
     );
     previewDlg.querySelector('#ngClosePreviewBtn').textContent = tr('关闭检视窗', 'Close Inspector');
 
@@ -4804,6 +4843,7 @@ export function initNodeCanvas(hooks) {
         img.alt = node.data.image.filename || '';
         img.decoding = 'async';
         drop.append(img);
+        zoomShortcut(drop, () => openImageZoom([{url: u, label: img.alt || node.id}]));
       } else {
         const hint = document.createElement('div');
         hint.className = 'ng-drop-hint';
@@ -5877,6 +5917,7 @@ export function initNodeCanvas(hooks) {
           img.alt = k;
           img.decoding = 'async';
           cell.append(img);
+          zoomShortcut(cell, () => zoomView(node, k));
         }
         const tag = document.createElement('span');
         tag.textContent = VIEW_LABELS[k] || k;
@@ -5931,13 +5972,15 @@ export function initNodeCanvas(hooks) {
           : tr(`🔍 同屏展开四视图对比 (${loadedViewCount}/4)`, `🔍 Inspect All 4 Views (${loadedViewCount}/4)`);
       expandAllBtn.onclick = () => openMultiViewInspector(node.id, null);
 
+      const isWholeBlueprint = node.type === 'balance_views' && isUpstreamWholeViewsNode(g, node.id);
       const vaCtrlRow = document.createElement('div');
       vaCtrlRow.className = 'ng-row2';
-      vaCtrlRow.dataset.compactHide = '1';
+      if (isWholeBlueprint) vaCtrlRow.dataset.compactKeep = '1';
+      else vaCtrlRow.dataset.compactHide = '1';
       const vaEnableField = document.createElement('label');
       vaEnableField.className = 'ng-field';
-      vaEnableField.innerHTML = `<span>${tr('多视对齐打分', 'Views Align Audit')}</span><select class="ng-views-audit-select">
-        <option value="on">${tr('开启 (达标解锁建模)', 'Enabled')}</option>
+      vaEnableField.innerHTML = `<span>${isWholeBlueprint ? tr('整机正交评分', 'Whole-model audit') : tr('多视对齐打分', 'Views Align Audit')}</span><select class="ng-views-audit-select">
+        <option value="on">${isWholeBlueprint ? tr('开启（拆件前评分）', 'Before split') : tr('开启 (达标解锁建模)', 'Enabled')}</option>
         <option value="off">${tr('关闭', 'Disabled')}</option>
       </select>`;
       const vaEnableSel = vaEnableField.querySelector('select');
@@ -5995,7 +6038,7 @@ export function initNodeCanvas(hooks) {
       body.append(expandAllBtn, actRow);
 
       const allViewsLoaded = loadedViewCount >= keys.length;
-      if (allViewsLoaded && (node.params?.enableViewsAudit || node.data?.viewsAudit)) {
+      if ((allViewsLoaded || isWholeBlueprint) && (node.params?.enableViewsAudit || node.data?.viewsAudit)) {
         const va = node.data?.viewsAudit;
         const vaFresh = Boolean(va && computeViewsSignature(node) === va.viewsSignature);
         if (va && vaFresh) {
@@ -6063,9 +6106,14 @@ export function initNodeCanvas(hooks) {
         scoreViewsBtn.type = 'button';
         scoreViewsBtn.className = 'ng-btn cyan';
         scoreViewsBtn.dataset.allowWhenLocked = '1';
+        scoreViewsBtn.dataset.compactKeep = '1';
         scoreViewsBtn.style.justifyContent = 'center';
-        scoreViewsBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-        scoreViewsBtn.textContent = tr('🎯 主会话派发：多视结构打分', '🎯 Dispatch Views Audit');
+        scoreViewsBtn.disabled = !allViewsLoaded || Boolean(hooks.session?.()?.isRequestingViews?.());
+        scoreViewsBtn.textContent = !allViewsLoaded
+          ? tr(`整机评分 · 等待视图 (${loadedViewCount}/${keys.length})`, `Whole-model audit · Waiting (${loadedViewCount}/${keys.length})`)
+          : isWholeBlueprint
+            ? (vaFresh ? tr('🎯 重新评分：整机正交多视图', '🎯 Re-score whole-model views') : tr('🎯 整机正交多视图评分', '🎯 Score whole-model views'))
+            : tr('🎯 主会话派发：多视结构打分', '🎯 Dispatch Views Audit');
         scoreViewsBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'scoring', targetNodeIds: [node.id]});
         body.append(scoreViewsBtn);
 
@@ -6101,7 +6149,9 @@ export function initNodeCanvas(hooks) {
         confirmBalBtn.textContent = isConfirmed
           ? tr('✅ 整机视图已确认定稿 · 下游自动拆件已解锁（点击撤回）', '✅ Confirmed Whole-Views · Auto-Split Unlocked (Revoke)')
           : loadedAll
-            ? tr('✓ 确认整机多视图定稿（解锁下游自动拆件）', '✓ Confirm Whole-Model Views (Unlock Auto-Split)')
+            ? node.params?.enableViewsAudit && !viewsAuditPassed(node)
+              ? tr('手动定稿（跳过未通过的整机评分）', 'Approve manually without a passing audit')
+              : tr('✓ 确认整机多视图定稿（解锁下游自动拆件）', '✓ Confirm Whole-Model Views (Unlock Auto-Split)')
             : tr('⏳ 待生成全部整机视图后确认定稿', '⏳ Generate All Whole Views Before Confirm');
         confirmBalBtn.onclick = () => {
           if (!loadedAll || isNodeLocked(node.id)) return;

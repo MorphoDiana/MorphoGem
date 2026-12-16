@@ -120,7 +120,7 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
         const rawCfg = await readSystemSettings();
         const [blenderPath, agyCliPath] = await Promise.all([
           findBlender(),
-          findAgyCliExecutable(),
+          findAgyCliExecutable(rawCfg),
         ]);
         return sendJson(200, {
           ok: true,
@@ -171,7 +171,6 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
         if ('agyCliPath' in body) {
           const rawAgy = String(body.agyCliPath || '').trim();
           if (!rawAgy) {
-            delete process.env.AGY_CLI;
             patch.agyCliPath = '';
           } else {
             const validatedAgy = await validateAgyCliExecutable(rawAgy);
@@ -180,7 +179,6 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
                 error: 'Invalid agy CLI path: please select agy.exe / agy.cmd / agy binary. / 无效的 agy CLI 路径：请选择有效的 agy 可执行文件。',
               });
             }
-            process.env.AGY_CLI = validatedAgy;
             patch.agyCliPath = validatedAgy;
           }
         }
@@ -231,12 +229,18 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
         }
 
         const merged = Object.keys(patch).length ? await writeSystemSettings(patch) : rawExisting;
+        // Do not switch the running CLI if persistence failed.
+        if ('agyCliPath' in patch) {
+          if (patch.agyCliPath) process.env.AGY_CLI = patch.agyCliPath;
+          else delete process.env.AGY_CLI;
+        }
         const [blenderPath, agyCliPath] = await Promise.all([
           findBlender(),
-          findAgyCliExecutable(),
+          findAgyCliExecutable(merged),
         ]);
         return sendJson(200, {
           ok: true,
+          agyConfiguredRaw: merged.agyCliPath || '',
           blenderPath: blenderPath || '',
           blenderValid: Boolean(blenderPath),
           agyCliPath: agyCliPath || '',

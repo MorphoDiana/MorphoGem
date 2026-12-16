@@ -78,7 +78,14 @@ function createEmptySessionsMap() {
 
 export async function validateAgyCliExecutable(rawPath) {
   if (!rawPath || typeof rawPath !== 'string') return null;
-  const cleaned = rawPath.trim().replace(/^"+|"+$/g, '');
+  let cleaned = rawPath.trim().replace(/^"+|"+$/g, '');
+  // Accept the Windows paths shown in Settings without invoking a shell.
+  if (process.platform === 'win32') {
+    cleaned = cleaned.replace(/%(LOCALAPPDATA|APPDATA|USERPROFILE|ProgramFiles|ProgramFiles\(x86\))%/gi,
+      (token, key) => process.env[key] || token);
+  }
+  const home = process.env.USERPROFILE || process.env.HOME;
+  if (home && /^~[\\/]/.test(cleaned)) cleaned = path.join(home, cleaned.slice(2));
   if (!cleaned) return null;
   try {
     const st = await fs.stat(cleaned);
@@ -149,19 +156,16 @@ function knownAgyInstallLocations() {
   return out;
 }
 
-export async function findAgyCliExecutable() {
-  for (const envKey of ['MORPHOGEM_AGY_CLI', 'AGY_CLI', 'AGY_BIN']) {
-    if (process.env[envKey]) {
-      const valid = await validateAgyCliExecutable(process.env[envKey]);
-      if (valid) return valid;
-    }
-  }
-  const settings = await readSystemSettings();
-  if (settings.agyCliPath) {
-    const valid = await validateAgyCliExecutable(settings.agyCliPath);
-    if (valid) return valid;
-  }
-  for (const loc of knownAgyInstallLocations()) {
+// Desktop caches its startup discovery in AGY_CLI. Only the explicit
+// MorphoGem override should take precedence over the user's saved path.
+function agyPathCandidates(settings) {
+  return [process.env.MORPHOGEM_AGY_CLI, settings.agyCliPath, process.env.AGY_CLI,
+    process.env.AGY_BIN, ...knownAgyInstallLocations()].filter(Boolean);
+}
+
+export async function findAgyCliExecutable(settings = null) {
+  settings ??= await readSystemSettings();
+  for (const loc of agyPathCandidates(settings)) {
     const valid = await validateAgyCliExecutable(loc);
     if (valid) return valid;
   }
@@ -180,12 +184,8 @@ export async function scanSystemAgyCandidates() {
       found.push(v);
     }
   };
-  for (const envKey of ['MORPHOGEM_AGY_CLI', 'AGY_CLI', 'AGY_BIN']) {
-    if (process.env[envKey]) await pushValid(process.env[envKey]);
-  }
   const settings = await readSystemSettings();
-  if (settings.agyCliPath) await pushValid(settings.agyCliPath);
-  for (const loc of knownAgyInstallLocations()) {
+  for (const loc of agyPathCandidates(settings)) {
     await pushValid(loc);
   }
   const onPath = await resolveCommandOnPath('agy');
@@ -303,7 +303,7 @@ export function resolveEffectiveAgyModelConfig(sysCfg = {}, roleOrStage = 'maste
 
 export async function probeAgyCliStatus() {
   const settings = await readSystemSettings();
-  const agyPath = await findAgyCliExecutable();
+  const agyPath = await findAgyCliExecutable(settings);
   const installCommand = process.platform === 'win32'
     ? 'irm https://antigravity.google/cli/install.ps1 | iex'
     : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
@@ -794,6 +794,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
               : `${tName} [${tState}]`;
           appendSessionLog(stageId, {
             kind: 'tool',
+            stepIndex: su.step_index,
+            error: errMsg || null,
             toolName: tName,
             state: tState,
             durationSec: dur ?? null,
@@ -803,6 +805,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             sessionMgr?.updateInternalProgress?.(`${tName} (${tState})...`);
           }
           broadcastEvent('tool-step', {
+            stepIndex: su.step_index,
             stage: stageId,
             dispatchId,
             toolName: tName,
@@ -1988,14 +1991,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       }
 
       if (pathname === '/api/agy/login' && req.method === 'POST') {
-        const agyBin = await findAgyCliExecutable();
+        const status = await probeAgyCliStatus();
+        const agyBin = status.agyPath;
         if (!agyBin) {
-          sendJson(400, {error: '未找到 agy CLI 可执行文件，请先安装或配置路径。', code: 'AGY_NOT_FOUND'});
+          sendJson(400, {error: '未找到 agy CLI 可执行文件，请先安装或配置路径。', code: 'AGY_NOT_FOUND', status});
           return true;
         }
-        const statusRes = await runShortAgyCmd(agyBin, ['login', '--status'], 4000);
-        if (statusRes.code === 0) {
-          sendJson(200, {ok: true, alreadyAuthenticated: true, status: await probeAgyCliStatus()});
+        if (status.authenticated) {
+          sendJson(200, {ok: true, alreadyAuthenticated: true, status});
           return true;
         }
         const spec = buildSpawnSpec(agyBin, ['login'], {detached: true, stdio: 'ignore'});
@@ -2004,6 +2007,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         sendJson(200, {
           ok: true,
           launched: true,
+          status,
           message: '已触发 agy login 登录流程，请在弹出的浏览器窗口完成授权后点击「刷新状态」。',
         });
         return true;

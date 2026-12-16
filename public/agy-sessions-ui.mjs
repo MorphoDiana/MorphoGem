@@ -137,7 +137,11 @@ export function initAgySessionsUI(hooks = {}) {
 
   let activeTab = 'master';
   let inspectedDispatchId = null;
-  let agyStatus = {installed: false, authenticated: false, agyPath: '', version: '', model: ''};
+  let agyStatus = {installed: null, authenticated: false, agyPath: '', version: '', model: ''};
+  let probeRevision = 0;
+  let probeFailed = false;
+  let checking = false;
+  const expandedTools = new Set();
   const emptySess = id => ({stage: id, conversationId: '', status: 'idle', turnCount: 0, logs: []});
   let sessionsState = {
     masterRunning: false,
@@ -327,9 +331,16 @@ export function initAgySessionsUI(hooks = {}) {
   }
 
   function renderStatusPill() {
-    if (!agyStatus.installed) {
+    statusPill.title = agyStatus.agyPath || agyStatus.configuredPath || tr('点击配置 agy CLI', 'Configure agy CLI');
+    if (probeFailed) {
       statusPill.className = 'sys-tag warn';
-      statusPill.textContent = tr('⚠ agy 未安装', '⚠ agy Missing');
+      statusPill.textContent = tr('⚠ agy 检测失败', '⚠ agy Check failed');
+    } else if (agyStatus.installed == null || (checking && !agyStatus.installed)) {
+      statusPill.className = 'sys-tag';
+      statusPill.textContent = tr('agy 检测中…', 'Checking agy…');
+    } else if (!agyStatus.installed) {
+      statusPill.className = 'sys-tag warn';
+      statusPill.textContent = agyStatus.configuredPath ? tr('⚠ agy 路径无效', '⚠ Invalid agy path') : tr('⚠ 未检测到 agy', '⚠ agy Not found');
     } else if (!agyStatus.authenticated) {
       statusPill.className = 'sys-tag warn';
       statusPill.textContent = tr('🔑 待登录 agy', '🔑 Sign In agy');
@@ -473,6 +484,42 @@ export function initAgySessionsUI(hooks = {}) {
     return card;
   }
 
+  function toolFailed(entry) {
+    return entry.error || /^(ERROR|FAILED|FAILURE|ABORTED|CANCELLED)$/i.test(entry.state) ||
+      /\[(?:ERROR|FAILED|FAILURE|ABORTED|CANCELLED)\]|\[DONE\] \((?![\d.]+s\))/.test(entry.text || '');
+  }
+
+  function toolGroup(entries, start) {
+    const details = document.createElement('details');
+    details.className = 'agy-tool-group';
+    const first = entries[0];
+    const key = JSON.stringify([sessionsState.projectId, activeTab, inspectedDispatchId, start, first.stepIndex, first.toolName]);
+    details.open = expandedTools.has(key);
+    details.ontoggle = () => {
+      if (!details.isConnected) return;
+      if (details.open) expandedTools.add(key);
+      else expandedTools.delete(key);
+    };
+    const summary = document.createElement('summary');
+    summary.onclick = event => {
+      // Save the choice synchronously: the next streaming event may replace this DOM node before 'toggle'.
+      event.preventDefault();
+      details.open = !details.open;
+      if (details.open) expandedTools.add(key);
+      else expandedTools.delete(key);
+    };
+    const last = entries.at(-1);
+    summary.textContent = tr(`工具日志 · ${entries.length} 条`, `Tool log · ${entries.length} events`) + ` · ${last.text || last.toolName}`;
+    details.append(summary);
+    for (const item of entries) {
+      const row = document.createElement('div');
+      row.className = 'agy-tool-chip';
+      row.textContent = `⚙ ${item.text || item.toolName || 'tool'}`;
+      details.append(row);
+    }
+    return details;
+  }
+
   function renderActiveSession() {
     const isMaster = activeTab === 'master';
     const s = currentSessionObj();
@@ -575,7 +622,8 @@ export function initAgySessionsUI(hooks = {}) {
           );
       logView.append(empty);
     } else {
-      for (const entry of logs) {
+      for (let i = 0; i < logs.length; i++) {
+        const entry = logs[i];
         if (entry.kind === 'user') {
           const u = document.createElement('div');
           u.className = 'agy-log-user';
@@ -583,18 +631,17 @@ export function initAgySessionsUI(hooks = {}) {
           logView.append(u);
         } else if (entry.kind === 'dispatch') {
           logView.append(renderDispatchCard(entry));
-        } else if (entry.kind === 'tool') {
-          const row = document.createElement('div');
-          row.className = 'agy-tool-chip';
-          row.textContent = `⚙ ${entry.text || entry.toolName || 'tool'}`;
-          logView.append(row);
-        } else if (entry.kind === 'error') {
+        } else if (entry.kind === 'tool' && !toolFailed(entry)) {
+          const start = i;
+          while (logs[i + 1]?.kind === 'tool' && !toolFailed(logs[i + 1])) i++;
+          logView.append(toolGroup(logs.slice(start, i + 1), start));
+        } else if (entry.kind === 'error' || entry.kind === 'tool') {
           const box = document.createElement('div');
           box.className = 'agy-log-error';
           const msg = document.createElement('div');
           msg.textContent = `✖ ${entry.text || 'Error'}`;
           box.append(msg);
-          if (!agyStatus.installed || !agyStatus.authenticated) {
+          if (entry.kind === 'error' && (agyStatus.installed === false || (agyStatus.installed && !agyStatus.authenticated))) {
             const cfgBtn = document.createElement('button');
             cfgBtn.type = 'button';
             cfgBtn.className = 'ng-btn amber';
@@ -633,23 +680,42 @@ export function initAgySessionsUI(hooks = {}) {
     }
   }
 
-  async function refreshStatus() {
+  async function refreshStatus(status = null) {
+    const revision = ++probeRevision;
+    checking = true;
+    probeFailed = false;
+    renderStatusPill();
     try {
-      const res = await fetch('/api/agy/status', {cache: 'no-store'});
-      if (res.ok) {
-        agyStatus = await res.json();
-        renderStatusPill();
-        hooks.onAgyStatusChange?.(agyStatus);
+      if (typeof status?.installed !== 'boolean') {
+        const res = await fetch('/api/agy/status', {cache: 'no-store'});
+        if (!res.ok) throw Error(`HTTP ${res.status}`);
+        status = await res.json();
       }
+      if (typeof status?.installed !== 'boolean' || status.ok === false) throw Error('Invalid agy status');
+      if (revision !== probeRevision) return agyStatus;
+      agyStatus = status;
     } catch {
-      // ignore offline
+      if (revision !== probeRevision) return agyStatus;
+      probeFailed = true;
+    }
+    checking = false;
+    renderStatusPill();
+    if (!probeFailed) {
+      renderModelSelectors(inspectingHistory() || sessionsState.running || sessionsState.masterRunning || sessionsState.workerRunning);
+      hooks.onAgyStatusChange?.(agyStatus);
     }
     return agyStatus;
   }
 
+  function refreshIfNeeded() {
+    if (!checking && (probeFailed || !agyStatus.installed || !agyStatus.authenticated)) void refreshStatus();
+  }
+
   function applySnapshot(data) {
     if (!data || typeof data !== 'object') return;
+    if (data.projectId !== sessionsState.projectId) expandedTools.clear();
     sessionsState = {
+      projectId: data.projectId,
       masterRunning: Boolean(data.masterRunning),
       workerRunning: Boolean(data.workerRunning),
       running: Boolean(data.running),
@@ -720,6 +786,7 @@ export function initAgySessionsUI(hooks = {}) {
             return;
           }
           if (data.event === 'session-reset') {
+            expandedTools.clear();
             if (data.stage === 'all') {
               sessionsState.master = data.master || emptySess('master');
               sessionsState.sessions = data.sessions || sessionsState.sessions;
@@ -783,7 +850,7 @@ export function initAgySessionsUI(hooks = {}) {
               const logs = s.logs || (s.logs = []);
               const dur = data.durationSec != null ? ` (${Number(data.durationSec).toFixed(2)}s)` : '';
               const err = data.error ? ` (${data.error})` : '';
-              logs.push({kind: 'tool', toolName: data.toolName, text: `${data.toolName} [${data.state}]${dur}${err}`});
+              logs.push({kind: 'tool', stepIndex: data.stepIndex, toolName: data.toolName, state: data.state, error: data.error, text: `${data.toolName} [${data.state}]${dur}${err}`});
               if (data.stage === activeTab) renderActiveSession();
             }
             return;
@@ -850,7 +917,7 @@ export function initAgySessionsUI(hooks = {}) {
       if (!res.ok) throw Error(`HTTP ${res.status}`);
       await refreshStatus();
       renderAll();
-      window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed'));
+      if (!probeFailed) window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed', {detail: {status: agyStatus}}));
       hooks.toast?.(label);
     } catch (err) {
       hooks.toast?.(err?.message || String(err));
@@ -933,6 +1000,7 @@ export function initAgySessionsUI(hooks = {}) {
 
   return {
     openDrawer: (tabId = null) => {
+      refreshIfNeeded();
       if (ALL_TAB_IDS.includes(tabId)) {
         activeTab = tabId;
         inspectedDispatchId = null;
@@ -952,6 +1020,7 @@ export function initAgySessionsUI(hooks = {}) {
       } else {
         drawer.hidden = !drawer.hidden;
       }
+      if (!drawer.hidden) refreshIfNeeded();
       renderAll();
     },
     setActiveStage: tabId => {

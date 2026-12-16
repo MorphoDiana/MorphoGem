@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import * as graph from '../public/node-graph.mjs';
+import {createNewProject} from '../public/mgem-project.mjs';
 
 const source = name => readFileSync(new URL(`../public/${name}.mjs`, import.meta.url), 'utf8');
 const noop = () => {};
@@ -20,6 +21,80 @@ function browser() {
   return {...graph, select, document: {querySelector: select, createElement: element},
     window: {addEventListener: noop}, tr: (_, en) => en, getLocale: () => 'en', onLocaleChange: noop};
 }
+
+function consoleFixture(probe = () => new Promise(noop)) {
+  const ctx = browser();
+  ctx.fetch = url => url === '/api/agy/status' ? probe() : new Promise(noop);
+  let stream;
+  ctx.EventSource = class { constructor() { stream = this; } };
+  const src = source('agy-sessions-ui');
+  const ui = vm.runInNewContext(src.slice(src.indexOf('const ALL_TAB_IDS')).replace('export function', 'function') + '\ninitAgySessionsUI()', ctx);
+  ui.openDrawer('master');
+  return {ui, $: ctx.select, emit: payload => stream.onmessage({data: JSON.stringify({stage: 'master', ...payload})})};
+}
+
+test('tool activity folds by default, retains expansion during streaming and leaves errors and replies visible', () => {
+  const {ui, $, emit} = consoleFixture();
+  const log = $('#agyLogViewport');
+  const tool = (state, error) => emit({event: 'tool-step', stepIndex: 1, toolName: 'read_file', state, error});
+  tool('ACTIVE');
+  assert.equal(log.children[0].open, false);
+  log.children[0].children[0].onclick({preventDefault: noop});
+  tool('DONE');
+  assert.equal(log.children.length, 1);
+  assert.equal(log.children[0].open, true);
+  assert.match(log.children[0].children[0].textContent, /2 events.*DONE/);
+  log.children[0].children[0].onclick({preventDefault: noop});
+  emit({event: 'text-delta', stepIndex: 2, text: 'progress'});
+  tool('FAILED', 'missing input');
+  tool('ACTIVE');
+  assert.equal(log.children[0].open, false);
+  assert.equal(log.children[1].textContent, 'progress');
+  assert.match(log.children[2].children[0].textContent, /missing input/);
+  assert.equal(log.children[3].open, false);
+  assert.equal(ui.getSessionsState().master.logs.length, 5);
+});
+
+test('drawer ignores an old missing result after settings and distinguishes probe failure from missing agy', async () => {
+  const initial = Promise.withResolvers();
+  const {ui, $} = consoleFixture(() => initial.promise);
+  const pill = $('#agyDrawerStatusPill');
+  assert.match(pill.textContent, /Checking/);
+  await ui.refreshStatus({installed: true, authenticated: true, model: 'local'});
+  initial.resolve(Response.json({installed: false}));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(pill.textContent, /✓ agy.*local/);
+  await ui.refreshStatus({installed: true, authenticated: false});
+  assert.match(pill.textContent, /Sign In/);
+  await ui.refreshStatus({installed: false, configuredPath: 'old'});
+  assert.match(pill.textContent, /Invalid/);
+  await ui.refreshStatus({installed: false, ok: false});
+  assert.match(pill.textContent, /Check failed/);
+});
+
+test('whole-model score action stays in compact mode and routes only complete blueprints to views_audit', () => {
+  const g = createNewProject({preset: 'blender_mcp_auto_pipeline'}).nodeGraph;
+  const node = g.nodes.find(n => n.type === 'balance_views');
+  assert.equal(node.params.viewsThreshold, 85);
+  assert.equal(node.params.enableViewsAudit, true);
+  const src = source('node-canvas');
+  const start = src.indexOf('const allViewsLoaded = loadedViewCount');
+  for (const loadedViewCount of [4, 6]) {
+    const ctx = browser();
+    let request;
+    Object.assign(ctx, {node, g, keys: graph.getViewKeysForNode(node), loadedViewCount, body: ctx.document.createElement(),
+      isWholeBlueprint: graph.isUpstreamWholeViewsNode(g, node.id), hooks: {runAgyMaster: args => {request = args;}}});
+    vm.runInNewContext(src.slice(start, src.indexOf("if (node.type === 'balance_views' && (isUpstreamWholeViewsNode", start)), ctx);
+    const btn = ctx.body.children[0];
+    assert.equal(btn.dataset.compactKeep, '1');
+    assert.equal(btn.disabled, loadedViewCount < 6);
+    if (btn.disabled) continue;
+    btn.onclick();
+    const selection = graph.selectAgyStageExecution(g, Array.from(request.targetNodeIds), request.intentStage);
+    assert.equal(selection.subStage, 'views_audit');
+    assert.deepEqual(selection.targets.map(n => n.id), [node.id]);
+  }
+});
 
 test('historical dispatch stays read-only even when its logs disappear', async () => {
   const ctx = browser();

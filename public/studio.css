@@ -1167,6 +1167,29 @@ dialog::backdrop {
   border-radius: 3px;
 }
 
+.agy-tool-group {
+  flex: none;
+  min-width: 0;
+  color: #cbd5e1;
+  font-size: 11px;
+  background: #1d1d22;
+  border: 1px solid #34343c;
+  border-radius: 5px;
+}
+
+.agy-tool-group > summary {
+  cursor: pointer;
+  padding: 5px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: Consolas, monospace;
+}
+
+.agy-tool-group > summary:hover,
+.agy-tool-group > summary:focus-visible { color: #fde68a; }
+.agy-tool-group > .agy-tool-chip { margin: 0 6px 4px; overflow-wrap: anywhere; }
+
 .agy-tool-chip {
   font-size: 11px;
   font-family: "JetBrains Mono", Consolas, monospace;
