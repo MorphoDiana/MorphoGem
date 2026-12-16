@@ -454,13 +454,32 @@ async function handleCliFileArgs(argv = []) {
 }
 
 function compareSemver(a, b) {
-  const pa = String(a || '').replace(/^v/i, '').split('.').map(n => Number.parseInt(n, 10) || 0);
-  const pb = String(b || '').replace(/^v/i, '').split('.').map(n => Number.parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    if ((pa[i] || 0) > (pb[i] || 0)) return 1;
-    if ((pa[i] || 0) < (pb[i] || 0)) return -1;
+  function parse(version) {
+    const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\da-z-]+(?:\.[\da-z-]+)*))?(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?$/i.exec(String(version).trim());
+    const pre = match?.[4]?.split('.') || [];
+    if (!match || pre.some(id => /^0\d+$/.test(id))) return null;
+    return { core: match.slice(1, 4), pre };
   }
-  return 0;
+  function compareId(x, y) {
+    if (x === y) return 0;
+    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+    if (nx !== ny) return nx ? -1 : 1;
+    if (nx && x.length !== y.length) return x.length > y.length ? 1 : -1;
+    return x > y ? 1 : -1;
+  }
+  const left = parse(a), right = parse(b);
+  if (!left || !right) return NaN; // Invalid metadata must not trigger a download.
+  for (let i = 0; i < 3; i++) {
+    const order = compareId(left.core[i], right.core[i]);
+    if (order) return order;
+  }
+  const x = left.pre, y = right.pre;
+  if (!x.length || !y.length) return Math.sign(y.length - x.length);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const order = compareId(x[i], y[i]);
+    if (order) return order;
+  }
+  return Math.sign(x.length - y.length);
 }
 
 function hasPackagedUpdateConfig() {
@@ -468,10 +487,27 @@ function hasPackagedUpdateConfig() {
 }
 
 let manualAutoDownloadPending = false;
+let installPending = false;
+
+async function downloadFreshUpdate(minimumVersion) {
+  manualAutoDownloadPending = false;
+  try {
+    const fresh = await autoUpdater.checkForUpdates();
+    if (!fresh?.isUpdateAvailable || (minimumVersion && !(compareSemver(fresh.updateInfo?.version, minimumVersion) >= 0))) {
+      throw new Error('Update metadata changed');
+    }
+    await autoUpdater.downloadUpdate();
+    return uiState.update.status === 'downloaded';
+  } catch {
+    uiState.update = { status: 'error', version: null, percent: 0, message: '更新检查或下载失败，请重试。当前服务未停止。' };
+    pushUiState();
+    return false;
+  }
+}
 
 function setupAutoUpdater() {
   autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.autoInstallOnAppQuit = false;
   autoUpdater.disableWebInstaller = true;
   autoUpdater.requestHeaders = { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' };
 
@@ -550,7 +586,7 @@ async function fetchLatestVersionFromCdnYml(timeoutMs = 8000) {
 }
 
 async function triggerUpdateCheck({ manual = false } = {}) {
-  if (uiState.update.status === 'checking' || uiState.update.status === 'downloading') {
+  if (installPending || uiState.update.status === 'checking' || uiState.update.status === 'downloading') {
     return uiState.update;
   }
   if (hasPackagedUpdateConfig()) {
@@ -1244,52 +1280,36 @@ function registerIpc() {
     if (hasPackagedUpdateConfig()) {
       // Always re-query latest.yml right before downloading so if a newer release was published AFTER
       // startup detection (`this.updateInfoAndProvider`), we jump straight to the newest version in one hop!
-      manualAutoDownloadPending = false;
-      const fresh = await autoUpdater.checkForUpdates().catch(() => null);
-      if (fresh?.isUpdateAvailable === false) {
-        return false;
-      }
-      await autoUpdater.downloadUpdate();
-      return true;
+      if (installPending || uiState.update.status !== 'available') return false;
+      return downloadFreshUpdate();
     }
     const targetUrl = uiState.update?.htmlUrl || 'https://github.com/MorphoDiana/MorphoGem/releases/latest';
     await shell.openExternal(targetUrl);
     return true;
   });
   ipcMain.handle('desktop:install-update', async () => {
-    if (hasPackagedUpdateConfig() && uiState.update.status === 'downloaded') {
-      // Even if an earlier update was already downloaded, verify in <=2.5s whether an even newer release
-      // was published in the meantime. If so, download the newest release directly instead of installing twice!
-      try {
-        const latestCdn = await fetchLatestVersionFromCdnYml(2500);
-        if (latestCdn.version && uiState.update.version && compareSemver(latestCdn.version, uiState.update.version) > 0) {
-          uiState.update = {
-            status: 'downloading',
-            version: latestCdn.version,
-            percent: 0,
-            message: `检测到更新版本 v${latestCdn.version}，正在直升最新版…`,
-          };
-          pushUiState();
-          manualAutoDownloadPending = false;
-          await autoUpdater.checkForUpdates();
-          await autoUpdater.downloadUpdate();
-          return false;
-        }
-      } catch {
-        // Proceed with the already-downloaded installer if offline or timeout
+    if (installPending || cleanupStarted || !hasPackagedUpdateConfig() || uiState.update.status !== 'downloaded') return false;
+    const ready = uiState.update;
+    installPending = true;
+    try {
+      // Only a failed CDN probe permits offline installation of the cached package.
+      const latest = await fetchLatestVersionFromCdnYml(2500).catch(() => null);
+      if (uiState.update !== ready || cleanupStarted) return false;
+      if (latest?.version && compareSemver(latest.version, ready.version) > 0) {
+        await downloadFreshUpdate(latest.version);
+        return false; // Require a new click even after a successful replacement.
       }
-
-      // Close background HTTP/CDP servers & keep-alive sockets BEFORE spawning NSIS so MorphoGem.exe
-      // releases all file locks immediately and exits through Electron's real 'quit' lifecycle!
-      cleanupStarted = true;
-      await shutdownServicesFast(1200);
-      cleanupFinished = true;
-      setImmediate(() => {
-        autoUpdater.quitAndInstall(false, true);
-      });
-      return true;
+      if (!autoUpdater.installerPath || !fsSync.existsSync(autoUpdater.installerPath)) {
+        uiState.update = { status: 'error', version: null, percent: 0, message: '安装包已失效，请重新下载。' };
+        pushUiState();
+        return false;
+      }
+      // Electron's before-quit handler closes services only if the updater actually requests exit.
+      autoUpdater.quitAndInstall(false, true);
+      return uiState.update.status === 'downloaded';
+    } finally {
+      installPending = false;
     }
-    return false;
   });
   ipcMain.handle('desktop:reveal-last-download', () => {
     if (uiState.lastSavedDownload?.fullPath) {
@@ -1596,7 +1616,7 @@ app.whenReady().then(async () => {
         if (st === 'downloaded' && uiState.update?.version) {
           try {
             const latestCdn = await fetchLatestVersionFromCdnYml(5000);
-            if (!latestCdn.version || compareSemver(latestCdn.version, uiState.update.version) <= 0) return;
+            if (!(compareSemver(latestCdn.version, uiState.update.version) > 0)) return;
           } catch {
             return;
           }

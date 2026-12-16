@@ -5,6 +5,10 @@ import {
   BLENDER_MODEL_STAGES,
   shouldUseClayAssemblyStage,
   effectiveThresholdForStage,
+  scorerPassed,
+  scorerAllStagesPassed,
+  splitAuditPassed,
+  viewsAuditPassed,
   getViewKeysForNode,
   computeViewsSignature,
   ensureNodeGraph,
@@ -435,8 +439,8 @@ function buildBlenderMcpPrompt(request, normRoot, origin, g, targets, isEn) {
       lines.push(`   - **Modeling Config**: mode=\`${node.params?.modelingMode || 'procedural_bmesh'}\`, symmetryX=${Boolean(node.params?.symmetryX)}, subdiv=${node.params?.subdivLevels ?? 2}, bevel=${node.params?.bevelWidth ?? 0.004}, dualScaleAO=${node.params?.dualScaleAo !== false}, residualProjection=${node.params?.residualProjection !== false}`);
       lines.push(`   - **Reference Blueprints**: ${viewKeys.map(vk => `\`<directory>/work/graph_inputs/${pv?.id || 'views'}_${vk}.png\``).join(', ')}`);
       if (node.params?.modelingNote) lines.push(`   - User Note: ${node.params.modelingNote}`);
-      if (prevScore != null && !sc?.data?.passed) {
-        lines.push(`   - **Previous Iteration Score**: ${prevScore}% (< ${threshold}% — MUST FIX DEFECTS BELOW):`);
+      if (prevScore != null && !scorerPassed(sc, g)) {
+        lines.push(`   - **Previous Iteration Score**: ${prevScore}% (target ${threshold}% — MUST FIX DEFECTS BELOW):`);
         for (const d of prevDefects) {
           lines.push(`     * [RED ${d.id} ${d.view}] ${d.cause || d.dominant_cause} @ bbox=${JSON.stringify(d.bbox_px)} ${d.fix_action || ''}`);
         }
@@ -451,8 +455,8 @@ function buildBlenderMcpPrompt(request, normRoot, origin, g, targets, isEn) {
       lines.push(`   - **建模与材质参数**: 模式=\`${node.params?.modelingMode || 'procedural_bmesh'}\` · X对称=${Boolean(node.params?.symmetryX)} · 细分=${node.params?.subdivLevels ?? 2} · 倒角=${node.params?.bevelWidth ?? 0.004} · 残差上色=${node.params?.residualProjection !== false} · 双尺度有色AO=${node.params?.dualScaleAo !== false}`);
       lines.push(`   - **基准正交多视图**: ${viewKeys.map(vk => `\`<directory>/work/graph_inputs/${pv?.id || 'views'}_${vk}.png\``).join('、')}`);
       if (node.params?.modelingNote) lines.push(`   - 用户补充建模要求: ${node.params.modelingNote}`);
-      if (prevScore != null && !sc?.data?.passed) {
-        lines.push(`   - **上一轮打分结果**: ${prevScore}%（低于阈值 ${threshold}%，本轮必须优先修补以下缺陷）：`);
+      if (prevScore != null && !scorerPassed(sc, g)) {
+        lines.push(`   - **上一轮打分结果**: ${prevScore}%（目标 ${threshold}%，本轮必须优先修补以下缺陷）：`);
         for (const d of prevDefects) {
           lines.push(`     * [红框 ${d.id} · ${d.view}] ${d.cause || d.dominant_cause} 区域=${JSON.stringify(d.bbox_px)} ${d.fix_action || ''}`);
         }
@@ -1233,8 +1237,8 @@ export function buildStageSessionPrompt({
           if (node.params?.splitHint) lines.push(`   - Split Note: ${node.params.splitHint}`);
           if (maskNode?.data?.image || node.data?.maskImage) lines.push(`   - **Mask Overlay**: \`${inputsDir}/${node.id}_mask_overlay.png\``);
           if (styleNode?.data?.image) lines.push(`   - Style Ref: \`${inputsDir}/${styleNode.id}${fileExtOrPng(styleNode.data.image.path)}\``);
-          if (sa && !sa.passed) {
-            lines.push(`   - **LATEST SPLIT AUDIT FAILED**: Score **${sa.score}%** < Threshold **${sa.threshold}%**${sa.bomOverGrouped ? ' (**BOM OVER-GROUPED — consider reporting to Master to split BOM finer!**)' : ''}`);
+          if (sa && !splitAuditPassed(node)) {
+            lines.push(`   - **LATEST SPLIT AUDIT FAILED**: Score **${sa.score}%** vs Threshold **${node.params?.splitThreshold ?? 85}%**${sa.bomOverGrouped ? ' (**BOM OVER-GROUPED — consider reporting to Master to split BOM finer!**)' : ''}`);
             lines.push(`   - **Split Audit Board PNG (READ FIRST!)**: \`${inputsDir}/${node.id}_latest_split_audit_board.png\``);
             for (const d of (sa.defects || []).slice(0, 4)) lines.push(`     * [${d.code}] ${d.cause} -> ${d.fixAction}`);
             for (const act of (sa.repairActions || []).slice(0, 4)) lines.push(`     * [FIX] ${act}`);
@@ -1258,8 +1262,8 @@ export function buildStageSessionPrompt({
           if (node.params?.splitHint) lines.push(`   - 拆件说明: ${node.params.splitHint}`);
           if (maskNode?.data?.image || node.data?.maskImage) lines.push(`   - **Mask 高亮引导图**: \`${inputsDir}/${node.id}_mask_overlay.png\``);
           if (styleNode?.data?.image) lines.push(`   - 画风参考图: \`${inputsDir}/${styleNode.id}${fileExtOrPng(styleNode.data.image.path)}\``);
-          if (sa && !sa.passed) {
-            lines.push(`   - **上轮拆分结构打分未通过**: **${sa.score}%** < 阈值 **${sa.threshold}%**${sa.bomOverGrouped ? '（⚠️ **BOM 疑似过粗跨底座打包**：若发现确为多分离件无法共存，请说明需重拆 BOM！）' : ''}`);
+          if (sa && !splitAuditPassed(node)) {
+            lines.push(`   - **上轮拆分结构打分未通过**: **${sa.score}%** / 阈值 **${node.params?.splitThreshold ?? 85}%**${sa.bomOverGrouped ? '（⚠️ **BOM 疑似过粗跨底座打包**：若发现确为多分离件无法共存，请说明需重拆 BOM！）' : ''}`);
             lines.push(`   - **最新拆件三联诊断看板图（请先看图核对问题！）**: \`${inputsDir}/${node.id}_latest_split_audit_board.png\``);
             for (const d of (sa.defects || []).slice(0, 4)) lines.push(`     * [${d.code}] ${d.cause}${d.fixAction ? ` -> ${d.fixAction}` : ''}`);
             for (const act of (sa.repairActions || []).slice(0, 4)) lines.push(`     * [FIX] ${act}`);
@@ -1385,11 +1389,11 @@ export function buildStageSessionPrompt({
       const vaFresh = Boolean(va && va.viewsSignature && va.viewsSignature === computeViewsSignature(node));
       const workInfo = existingWorkFiles?.[node.id] || {};
       const vaBoardPath = workInfo.latestViewsAuditBoardPath || '';
-      if (va && (!va.passed || va.hasFatalMisalignment)) {
+      if (va && !viewsAuditPassed(node)) {
         const repViews = Array.isArray(va.repairViews) && va.repairViews.length ? va.repairViews : [];
         const qm = va.quantMetrics || {};
         if (isEn) {
-          lines.push(`   - **LATEST MULTI-VIEW ALIGNMENT AUDIT (${vaFresh ? 'FRESH' : 'PRIOR'})**: **${va.score ?? '--'}%** vs Threshold **>= ${va.threshold || node.params?.viewsThreshold || 85}%** | Quant Math: **${va.quantScore ?? '--'}%**${va.hasFatalMisalignment ? ' **[FATAL_MISALIGNMENT_CAP <= 69]**' : ''}`);
+          lines.push(`   - **LATEST MULTI-VIEW ALIGNMENT AUDIT (${vaFresh ? 'FRESH' : 'PRIOR'})**: **${va.score ?? '--'}%** vs Threshold **>= ${node.params?.viewsThreshold ?? 85}%** | Quant Math: **${va.quantScore ?? '--'}%**${va.hasFatalMisalignment ? ' **[FATAL_MISALIGNMENT_CAP <= 69]**' : ''}`);
           lines.push(`     * Metrics: F<->B=${qm.front_back_mirror_pct ?? '--'}% | L<->R=${qm.left_right_mirror_pct ?? '--'}% | T<->B=${qm.top_bottom_mirror_pct ?? '--'}% | 3D Hull=${qm.visual_hull_consistency_pct ?? '--'}% | XYZ Box=${qm.xyz_box_closure_pct ?? '--'}%`);
           if (vaBoardPath) lines.push(`     * **Diagnostic Audit Board PNG (READ THIS IMAGE FIRST!)**: \`${vaBoardPath}\``);
           if (repViews.length) {
@@ -1402,7 +1406,7 @@ export function buildStageSessionPrompt({
           for (const act of (va.repairActions || []).slice(0, 5)) lines.push(`     * [REPAIR] ${act}`);
           if (va.recommendedFixPrompt) lines.push(`     * [NEXT INSTRUCTION] ${va.recommendedFixPrompt}`);
         } else {
-          lines.push(`   - **多视图结构与对齐打分反馈（${vaFresh ? '最新' : '上一轮'}）**: **${va.score ?? '--'}%** / 达标线 **>= ${va.threshold || node.params?.viewsThreshold || 85}%** | 纯数学量化分: **${va.quantScore ?? '--'}%**${va.hasFatalMisalignment ? ' **【命中朝向/镜像致命错位·锁顶 ≤ 69】**' : ''}`);
+          lines.push(`   - **多视图结构与对齐打分反馈（${vaFresh ? '最新' : '上一轮'}）**: **${va.score ?? '--'}%** / 达标线 **>= ${node.params?.viewsThreshold ?? 85}%** | 纯数学量化分: **${va.quantScore ?? '--'}%**${va.hasFatalMisalignment ? ' **【命中朝向/镜像致命错位·锁顶 ≤ 69】**' : ''}`);
           lines.push(`     * 量化指标: F<->B对称=${qm.front_back_mirror_pct ?? '--'}% | L<->R镜像=${qm.left_right_mirror_pct ?? '--'}% | T<->B投影=${qm.top_bottom_mirror_pct ?? '--'}% | 3D视觉壳=${qm.visual_hull_consistency_pct ?? '--'}% | XYZ包围盒=${qm.xyz_box_closure_pct ?? '--'}%`);
           if (vaBoardPath) lines.push(`     * **多视对齐诊断看板图（请先读图查看红斑错位位置！）**: \`${vaBoardPath}\``);
           if (repViews.length) {
@@ -1544,7 +1548,7 @@ export function buildStageSessionPrompt({
             : `   - **最新四列打分缺陷诊断看板图（请直接看图定位红/橙框问题）**: \`${workInfo.latestBoardPath}\``);
         }
         if (node.params?.modelingNote) lines.push(`   - ${isEn ? 'User Note' : '用户补充要求'}: ${node.params.modelingNote}`);
-        if (curScore != null && !sc?.data?.passed) {
+        if (curScore != null && !scorerPassed(sc, g)) {
           lines.push(isEn
             ? `   - **Latest Scorer Result (${sc.data.evaluatedStage || 'clay'})**: **${curScore}%** vs Threshold **>= ${effTarget}%** (Gap: **-${scoreGap}%** — FIX THESE DEFECTS):`
             : `   - **打分会话最新结果（${sc.data.evaluatedStage || 'clay'}）**: **${curScore}%** / 目标 **>= ${effTarget}%**（差 **${scoreGap}%**，请优先按坐标修补以下红/橙框缺陷）：`);
@@ -1629,7 +1633,7 @@ export function buildStageSessionPrompt({
       if (workInfo.latestBoardPath) {
         lines.push(`   - **${isEn ? 'Latest 4-Column Score Audit Board PNG (READ THIS IMAGE!)' : '最新四列打分诊断看板图（请对照修色/高光区域）'}**: \`${workInfo.latestBoardPath}\``);
       }
-      if (curScore != null && !sc?.data?.passed) {
+      if (curScore != null && !scorerPassed(sc, g)) {
         lines.push(`   - ${isEn ? 'Previous Score' : '上轮得分'}: **${curScore}%** / >= ${effTarget}% (${isEn ? `gap -${scoreGap}%` : `差 ${scoreGap}%`}, ${sc.data.evaluatedStage || curStage})`);
         for (const d of (sc.data.defects || []).slice(0, 4)) {
           lines.push(`     * [${d.id} ${d.view}] ${d.cause || d.dominant_cause} bbox=${JSON.stringify(d.bbox_px)} ${d.fix_action || ''}`);
@@ -1734,6 +1738,7 @@ export function buildStageSessionPrompt({
       lines.push(isEn ? '### Write Structured Split Audit Report into `.mgem`' : '### 写出结构化拆分审计 JSON 并写入 `.mgem`');
       lines.push('```json');
       lines.push(JSON.stringify({
+        imageSha256: primaryAudit.imageSha256,
         score: 88,
         bomOverGrouped: false,
         hasHallucinatedBase: false,
@@ -1901,7 +1906,7 @@ export function buildStageSessionPrompt({
         lines.push(isEn ? '### Current Scorer Nodes on Canvas' : '### 当前画布打分节点状态');
         scorerTargets.forEach((sc, idx) => {
           const up = resolveUpstreamMeshNode(g, sc.id);
-          lines.push(`${idx + 1}. **Scorer**: \`${sc.id}\` | **Model**: \`${up?.id || 'none'}\` | Stage: \`${sc.data?.evaluatedStage || up?.params?.stage || 'clay'}\` | Score: ${sc.data?.currentScore ?? '--'}% | Passed: ${Boolean(sc.data?.passed)}`);
+          lines.push(`${idx + 1}. **Scorer**: \`${sc.id}\` | **Model**: \`${up?.id || 'none'}\` | Stage: \`${sc.data?.evaluatedStage || up?.params?.stage || 'clay'}\` | Score: ${sc.data?.currentScore ?? '--'}% | Passed: ${scorerPassed(sc, g)}`);
           if (sc.data?.defects?.length) lines.push(`   - Defects: \`${JSON.stringify(sc.data.defects.slice(0, 4))}\``);
           if (sc.data?.surfaceDefects?.length) lines.push(`   - Surface Defects: \`${JSON.stringify(sc.data.surfaceDefects.slice(0, 4))}\``);
         });
@@ -1913,6 +1918,8 @@ export function buildStageSessionPrompt({
       lines.push('```json');
       lines.push(JSON.stringify({
         auditSummary: isEn ? 'Concise verdict summarizing silhouette, surface curvature, color delta-E, or pass confirmation' : '简明总结本轮轮廓/曲面/色彩打分结论与核心问题',
+        evaluatedStage: reports[0]?.stage,
+        iteration: getNode(g, primaryScorerId)?.data?.iteration,
         passedVerdict: Boolean(reports[0]?.passed),
         repairActions: [
           isEn ? 'Specific coordinate/axis action item for clay or uv_coloring session' : '给出可直接执行的具体坐标/部位修补动作',
@@ -1986,7 +1993,8 @@ export function buildGraphStatusSummary(project = {}) {
       const curSha = n.data?.image?.sha256 || '';
       const hasFreshAudit = Boolean(sa && curSha && sa.imageSha256 === curSha);
       if (hasFreshAudit) counts.partDesignAudited++;
-      if (hasFreshAudit && sa.passed) counts.partDesignAuditPassed++;
+      const splitPassed = splitAuditPassed(n);
+      if (splitPassed) counts.partDesignAuditPassed++;
       const thr = Number.isFinite(Number(n.params?.splitThreshold)) ? Number(n.params.splitThreshold) : 85;
       nodes.push({
         id: n.id,
@@ -2001,7 +2009,7 @@ export function buildGraphStatusSummary(project = {}) {
         enableSplitAudit: Boolean(n.params?.enableSplitAudit),
         splitThreshold: thr,
         splitAuditScore: hasFreshAudit ? (sa.score ?? null) : null,
-        splitAuditPassed: hasFreshAudit ? Boolean(sa.passed) : false,
+        splitAuditPassed: splitPassed,
         needsSplitAudit: Boolean(st.needsSplitAudit),
         bomOverGrouped: hasFreshAudit ? Boolean(sa.bomOverGrouped) : false,
         hasHallucinatedBase: hasFreshAudit ? Boolean(sa.hasHallucinatedBase) : false,
@@ -2024,7 +2032,8 @@ export function buildGraphStatusSummary(project = {}) {
       const sig = computeViewsSignature(n);
       const hasFreshViewsAudit = Boolean(va && sig && va.viewsSignature === sig);
       if (hasFreshViewsAudit) counts.viewsAudited++;
-      if (hasFreshViewsAudit && va.passed) counts.viewsAuditPassed++;
+      const viewsPassed = viewsAuditPassed(n);
+      if (viewsPassed) counts.viewsAuditPassed++;
       const vThr = Number.isFinite(Number(n.params?.viewsThreshold)) ? Number(n.params.viewsThreshold) : 85;
       nodes.push({
         id: n.id,
@@ -2040,7 +2049,7 @@ export function buildGraphStatusSummary(project = {}) {
         viewsThreshold: vThr,
         viewsAuditScore: hasFreshViewsAudit ? (va.score ?? null) : null,
         viewsAuditQuantScore: hasFreshViewsAudit ? (va.quantScore ?? null) : null,
-        viewsAuditPassed: hasFreshViewsAudit ? Boolean(va.passed) : false,
+        viewsAuditPassed: viewsPassed,
         needsViewsAudit: Boolean(st.needsViewsAudit),
         hasFatalMisalignment: hasFreshViewsAudit ? Boolean(va.hasFatalMisalignment) : false,
         viewsRepairViews: hasFreshViewsAudit && Array.isArray(va.repairViews) ? va.repairViews.slice(0, 6) : [],
@@ -2070,7 +2079,8 @@ export function buildGraphStatusSummary(project = {}) {
       });
     } else if (n.type === 'model_scorer') {
       counts.scorersTotal++;
-      if (n.data?.passed) counts.scorersPassed++;
+      const passed = scorerPassed(n, g);
+      if (passed) counts.scorersPassed++;
       const up = resolveUpstreamMeshNode(g, n.id);
       const activeStage = n.data?.evaluatedStage || up?.params?.stage || 'clay';
       const effectiveThreshold = effectiveThresholdForStage(n, activeStage);
@@ -2090,8 +2100,10 @@ export function buildGraphStatusSummary(project = {}) {
         materialThreshold: n.params?.materialThreshold ?? null,
         targetScore: n.params?.targetScore ?? 88,
         scoreGap,
-        passed: Boolean(n.data?.passed),
-        allStagesPassed: Boolean(n.data?.allStagesPassed),
+        passed,
+        allStagesPassed: scorerAllStagesPassed(n, g),
+        auditRequired: n.data?.auditRequired === true,
+        auditVerdict: n.data?.aiAudit?.passedVerdict ?? null,
         auditSummary: n.data?.aiAudit?.summary || null,
         repairActions: Array.isArray(n.data?.aiAudit?.repairActions) ? n.data.aiAudit.repairActions.slice(0, 6) : [],
         recommendedFixPrompt: n.data?.aiAudit?.recommendedFixPrompt || null,

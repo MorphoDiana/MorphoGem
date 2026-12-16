@@ -179,6 +179,35 @@ let lastSyncedDiskSha256 = '';
 let lastSyncedProjectSnap = null;
 let hasUnsavedLocalEdits = false;
 let externalSyncPromise = null;
+let projectRevision = 0;
+let switchingProject = false;
+
+function projectToken() {
+  return {id: state.project.id, revision: projectRevision};
+}
+
+function requireCurrentProject(token, returned = state.project) {
+  if (switchingProject || token.id !== state.project.id || token.id !== returned?.id || token.revision !== projectRevision) {
+    throw Error(tr('工程已切换或修改，已忽略过期结果，请重试。', 'Project changed. Stale result discarded; please retry.'));
+  }
+}
+
+function markEdited() {
+  projectRevision++;
+  hasUnsavedLocalEdits = true;
+}
+
+function reportError(err) {
+  showToast(err?.message || String(err), 5200);
+}
+
+async function readSessionResult(res, expectedId) {
+  const data = await res.json();
+  if (!res.ok || data?.ok === false || !data?.active?.id || data.active.id !== expectedId) {
+    throw Error(data?.error || tr(`工程操作失败 (${res.status})`, `Project operation failed (${res.status})`));
+  }
+  return data.active;
+}
 
 function computeProjectDocsKey(proj) {
   if (!proj?.id) return '';
@@ -205,18 +234,34 @@ function hasAnyNodeOutput(n) {
 }
 
 async function flushSaveNow() {
-  if (saveTimer) {
+  if (savingPromise) return savingPromise;
+  const pending = drainSaves();
+  savingPromise = pending;
+  try {
+    await pending;
+  } catch (err) {
+    hasUnsavedLocalEdits = true;
+    setSaveBadge('idle', tr('未保存', 'Not saved'));
+    throw err;
+  } finally {
+    savingPromise = null;
+  }
+}
+
+async function drainSaves() {
+  if (externalSyncPromise) await externalSyncPromise;
+  do {
     clearTimeout(saveTimer);
     saveTimer = null;
-  }
-  if (externalSyncPromise) {
-    await externalSyncPromise.catch(() => {});
-  }
-  if (savingPromise) {
-    await savingPromise.catch(() => {});
-  }
-  savingPromise = (async () => {
-    try {
+    const revision = projectRevision;
+    await saveSnapshot();
+    // A change during packing or either HTTP request needs its own acknowledged write.
+    hasUnsavedLocalEdits = revision !== projectRevision;
+  } while (hasUnsavedLocalEdits);
+  setSaveBadge('saved');
+}
+
+async function saveSnapshot() {
       setSaveBadge('saving');
       pruneUnusedGraphDocuments(state.project, state.files);
       const curDocsKey = computeProjectDocsKey(state.project);
@@ -238,17 +283,15 @@ async function flushSaveNow() {
           body: JSON.stringify(cloned),
         });
         if (fastRes.ok) {
-          const data = await fastRes.json();
-          hasUnsavedLocalEdits = false;
-          state.activeMeta = data.active || state.activeMeta;
-          recordSyncedSnapshot(cloned, data.active?.sha256);
-          setSaveBadge('saved');
+          state.activeMeta = await readSessionResult(fastRes, cloned.id);
+          recordSyncedSnapshot(cloned, state.activeMeta.sha256);
           return;
         }
-        if (fastRes.status === 409) {
-          const errData = await fastRes.json().catch(() => ({}));
-          if (errData?.code === 'DISK_UPDATED_EXTERNALLY') {
-            await syncExternalDiskChangesFromServer({sessionData: errData, fromSaveConflict: true});
+        if (fastRes.status !== 409) throw Error(tr(`保存失败 (${fastRes.status})`, `Save failed (${fastRes.status})`));
+        const errData = await fastRes.json();
+        if (errData?.code === 'DISK_UPDATED_EXTERNALLY') {
+          if (!await syncExternalDiskChangesFromServer({sessionData: errData, fromSaveConflict: true})) {
+            throw Error(errData.error || tr('无法合并磁盘更改', 'Cannot merge disk changes'));
           }
         }
       }
@@ -272,37 +315,26 @@ async function flushSaveNow() {
       if (res.status === 409) {
         const errData = await res.json().catch(() => ({}));
         if (errData?.code === 'DISK_UPDATED_EXTERNALLY') {
-          await syncExternalDiskChangesFromServer({sessionData: errData, fromSaveConflict: true});
+          if (!await syncExternalDiskChangesFromServer({sessionData: errData, fromSaveConflict: true})) {
+            throw Error(errData.error || tr('无法合并磁盘更改', 'Cannot merge disk changes'));
+          }
           ({res, packed} = await sendFullSave());
+        } else {
+          throw Error(errData.error || tr('保存冲突', 'Save conflict'));
         }
       }
 
-      if (res.ok) {
-        const data = await res.json();
-        hasUnsavedLocalEdits = false;
-        state.activeMeta = data.active || state.activeMeta;
-        lastSavedDocsKey = computeProjectDocsKey(packed.project);
-        recordSyncedSnapshot(packed.project, data.active?.sha256);
-        setSaveBadge('saved');
-      } else {
-        setSaveBadge('idle', tr('本地暂存', 'In-Memory'));
-      }
-    } catch (err) {
-      console.warn('Auto-save warning:', err);
-      setSaveBadge('idle');
-    } finally {
-      savingPromise = null;
-    }
-  })();
-  return savingPromise;
+      state.activeMeta = await readSessionResult(res, packed.project.id);
+      lastSavedDocsKey = computeProjectDocsKey(packed.project);
+      recordSyncedSnapshot(packed.project, state.activeMeta.sha256);
 }
 
 function scheduleSave() {
-  hasUnsavedLocalEdits = true;
+  markEdited();
   setSaveBadge('saving');
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    void flushSaveNow();
+    if (!switchingProject) void flushSaveNow().catch(reportError);
   }, 420);
 }
 
@@ -340,6 +372,7 @@ function updateLockStateFromRequest(reqObj) {
 }
 
 async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveConflict = false} = {}) {
+  if (switchingProject && !fromSaveConflict) return false;
   if (externalSyncPromise) return externalSyncPromise;
   externalSyncPromise = (async () => {
     try {
@@ -349,6 +382,7 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
       const buf = new Uint8Array(await res.arrayBuffer());
       const {project: diskProj, files: diskFiles} = await unpackProject(buf);
       if (diskProj.id !== state.project.id) return false;
+      projectRevision++;
 
       const diskGraph = ensureNodeGraph(diskProj);
       const liveGraph = ensureNodeGraph(state.project);
@@ -525,8 +559,8 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
         showToast(toastMsg, 5000);
       }
 
-      if (!fromSaveConflict && hasUnsavedLocalEdits) {
-        void flushSaveNow();
+      if (!fromSaveConflict && !switchingProject && hasUnsavedLocalEdits) {
+        void flushSaveNow().catch(reportError);
       }
       return true;
     } catch (err) {
@@ -540,7 +574,8 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
 }
 
 async function handleSessionSnapshot(data) {
-  if (!data || typeof data !== 'object') return;
+  if (switchingProject || !data || typeof data !== 'object') return;
+  if (data.active && data.active.id !== state.project.id) return;
   if (data.active) state.activeMeta = data.active;
   const req = data.request;
   const incomingSha = String(data.active?.sha256 || '').trim().toLowerCase();
@@ -637,11 +672,13 @@ async function buildSlimTripoInputArchive(project, filesMap, targetNodeId) {
   return packProject(slimProj, slimFiles);
 }
 
-async function mergeReturnedMeshArchiveIntoState(nodeId, retBytes) {
+async function mergeReturnedMeshArchiveIntoState(nodeId, retBytes, token) {
   const {project: retProj, files: retFiles} = await unpackProject(retBytes);
+  requireCurrentProject(token, retProj);
   const retMeshNode = getNode(ensureNodeGraph(retProj), nodeId);
   const liveMeshNode = getNode(ensureNodeGraph(state.project), nodeId);
   if (retMeshNode && liveMeshNode) {
+    markEdited();
     liveMeshNode.data.candidates = structuredClone(retMeshNode.data.candidates || []);
     liveMeshNode.data.selectedId = retMeshNode.data.selectedId;
     liveMeshNode.data.completedStamp = retMeshNode.data.completedStamp;
@@ -682,10 +719,12 @@ async function runLocalLookdevOp(nodeId, endpoint, busyZh, busyEn, onSuccessToas
   const g = ensureNodeGraph(state.project);
   const node = getNode(g, nodeId);
   if (!node) return;
+  const token = projectToken();
   node.data.runtimeStatus = tr(busyZh, busyEn);
   canvasCtrl.render();
   try {
     await flushSaveNow();
+    requireCurrentProject(token);
     pruneUnusedGraphDocuments(state.project, state.files);
     const packed = await packProject(state.project, state.files);
     const res = await fetch(endpoint, {
@@ -704,6 +743,8 @@ async function runLocalLookdevOp(nodeId, endpoint, busyZh, busyEn, onSuccessToas
     const summary = sumHdr ? JSON.parse(decodeURIComponent(sumHdr)) : null;
     const retBytes = new Uint8Array(await res.arrayBuffer());
     const {project: retProj, files: retFiles} = await unpackProject(retBytes);
+    requireCurrentProject(token, retProj);
+    markEdited();
     state.project = retProj;
     state.files = retFiles;
     canvasCtrl.clearBlobUrls();
@@ -726,14 +767,10 @@ const hooks = {
     scheduleSave();
   },
   commit: async (nextProject, nextFiles) => {
-    if (nextProject?.id !== state.activeMeta?.id) {
-      lastSyncedDiskSha256 = '';
-      lastSyncedProjectSnap = null;
-      lastSavedDocsKey = '';
-    }
+    requireCurrentProject({id: nextProject?.id, revision: projectRevision});
+    markEdited();
     state.project = nextProject;
     state.files = nextFiles;
-    hasUnsavedLocalEdits = true;
     nameInput.value = state.project.name || '';
     canvasCtrl?.clearBlobUrls?.();
     canvasCtrl?.render?.();
@@ -1187,12 +1224,14 @@ const hooks = {
   },
   runLocalScorer: async scorerNodeId => {
     const g = ensureNodeGraph(state.project);
+    const token = projectToken();
     const scNode = getNode(g, scorerNodeId);
     if (!scNode) return;
     scNode.data.runtimeStatus = tr('正在调用本机 Blender 渲染并执行 V2/5D 打分…', 'Rendering & scoring locally with Blender...');
     canvasCtrl.render();
     try {
       await flushSaveNow();
+      requireCurrentProject(token);
       pruneUnusedGraphDocuments(state.project, state.files);
       const packed = await packProject(state.project, state.files);
       const res = await fetch('/api/node-graph/run-scorer', {
@@ -1211,6 +1250,8 @@ const hooks = {
       const summary = sumHdr ? JSON.parse(decodeURIComponent(sumHdr)) : null;
       const retBytes = new Uint8Array(await res.arrayBuffer());
       const {project: retProj, files: retFiles} = await unpackProject(retBytes);
+      requireCurrentProject(token, retProj);
+      markEdited();
       state.project = retProj;
       state.files = retFiles;
       canvasCtrl.clearBlobUrls();
@@ -1238,7 +1279,9 @@ const hooks = {
     return data;
   },
   importTripoModelToNode: async (nodeId, modelId, onStatus) => {
+    const token = projectToken();
     await flushSaveNow();
+    requireCurrentProject(token);
     onStatus?.(nodeId, tr('正在从 Tripo 导出已生成模型…', 'Exporting ready model from Tripo...'));
     const slimPacked = await buildSlimTripoInputArchive(state.project, state.files, nodeId);
     const headers = {
@@ -1256,15 +1299,17 @@ const hooks = {
       throw Error(errObj.error || `Tripo import failed (${res.status})`);
     }
     const retBytes = new Uint8Array(await res.arrayBuffer());
-    await mergeReturnedMeshArchiveIntoState(nodeId, retBytes);
+    await mergeReturnedMeshArchiveIntoState(nodeId, retBytes, token);
     onStatus?.(nodeId, '');
     canvasCtrl.render();
     await flushSaveNow();
     showToast(tr('🎉 已直接从 Tripo 导入模型并接入合体节点（0 积分消耗）！', '🎉 Imported ready 3D model from Tripo (0 credits spent)!'));
   },
   executeTripoNodes: async (nodeIds, onStatus) => {
+    let token = projectToken();
     await flushSaveNow();
     for (const nodeId of nodeIds) {
+      requireCurrentProject(token);
       onStatus?.(nodeId, tr('正在调用 Tripo 生成 3D…', 'Generating 3D in Tripo...'));
       const slimPacked = await buildSlimTripoInputArchive(state.project, state.files, nodeId);
       const res = await fetch('/api/node-graph/run-tripo', {
@@ -1280,7 +1325,8 @@ const hooks = {
         throw Error(errObj.error || `Tripo generation failed (${res.status})`);
       }
       const retBytes = new Uint8Array(await res.arrayBuffer());
-      await mergeReturnedMeshArchiveIntoState(nodeId, retBytes);
+      await mergeReturnedMeshArchiveIntoState(nodeId, retBytes, token);
+      token = projectToken();
       onStatus?.(nodeId, '');
       canvasCtrl.render();
       await flushSaveNow();
@@ -1310,6 +1356,7 @@ const hooks = {
       const safeName = (state.project.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim() || 'character';
       triggerDownload(zipBlob, `${safeName}-assets.zip`);
       if (asm) {
+        markEdited();
         asm.data.exportRecord = {
           exportedAt: new Date().toISOString(),
           sourceStamp: nodeInputStamp(g, asm.id),
@@ -1405,7 +1452,7 @@ const hooks = {
     } finally {
       stopProgress();
       rigExportInFlight = false;
-      setSaveBadge('saved');
+      if (!hasUnsavedLocalEdits) setSaveBadge('saved');
       syncVpRigBtn();
       canvasCtrl?.render?.();
     }
@@ -1539,7 +1586,7 @@ document.addEventListener('keydown', ev => {
     if (ev.shiftKey) {
       document.querySelector('#downloadMgemBtn')?.click();
     } else {
-      void flushSaveNow().then(() => showToast(tr('✓ 工程已保存', '✓ Project saved'), 1800));
+      void saveManually();
     }
   } else if (!typing && ev.key.toLowerCase() === 'o') {
     ev.preventDefault();
@@ -1547,9 +1594,17 @@ document.addEventListener('keydown', ev => {
   }
 });
 
-document.querySelector('#blQuickSaveBtn')?.addEventListener('click', () => {
-  void flushSaveNow().then(() => showToast(tr('✓ 工程已保存', '✓ Project saved'), 1800));
-});
+async function saveManually() {
+  if (switchingProject) return;
+  try {
+    await flushSaveNow();
+    showToast(tr('✓ 工程已保存', '✓ Project saved'), 1800);
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+document.querySelector('#blQuickSaveBtn')?.addEventListener('click', saveManually);
 document.querySelector('#blExportMergedMenuBtn')?.addEventListener('click', () => {
   void hooks.exportGraphAssets('');
 });
@@ -1648,23 +1703,65 @@ nameInput.onchange = () => {
   scheduleSave();
 };
 
-document.querySelector('#newProjectBtn').onclick = async () => {
-  if (state.lockState.active) {
-    showToast(tr('请先等待当前 AI 任务完成或点击取消锁定后再新建项目', 'Finish or cancel the active AI lock before creating a new project'));
+// Serialize changes of the server's active archive. Never publish the destination
+// until both the old project's final write and the new session are confirmed.
+async function switchProject(load, successMessage, {fresh = false, recent = false} = {}) {
+  if (switchingProject) return;
+  if (state.lockState.active || viewsRequestInFlight) {
+    showToast(tr('请先结束当前 AI 任务再切换工程', 'Finish the active AI task before switching projects'));
     return;
   }
-  const fresh = createNewProject({locale: getLocale(), preset: 'blender_mcp_auto_pipeline'});
-  await hooks.commit(fresh, new Map());
-  canvasCtrl.setWorkspaceMode('canvas');
-  canvasCtrl.fitCanvas();
-  showToast(tr('✓ 已创建全新 BlenderMCP 闭环建模工程', '✓ Created new BlenderMCP closed-loop project'));
-};
+  switchingProject = true;
+  document.body.inert = true;
+  try {
+    if (externalSyncPromise) await externalSyncPromise;
+    if (savingPromise || saveTimer || hasUnsavedLocalEdits) await flushSaveNow();
+    const token = projectToken();
+    const {project, files, active} = await load();
+    if (token.revision !== projectRevision || hasUnsavedLocalEdits) {
+      throw Error(tr('工程发生更改，已取消切换', 'Project changed; switch cancelled'));
+    }
+    projectRevision++;
+    state.project = project;
+    state.files = files;
+    state.activeMeta = active;
+    lastSyncedDiskSha256 = '';
+    lastSavedDocsKey = computeProjectDocsKey(project);
+    recordSyncedSnapshot(project, active.sha256);
+    updateLockStateFromRequest(null);
+    nameInput.value = project.name;
+    canvasCtrl.clearBlobUrls();
+    if (fresh) canvasCtrl.setWorkspaceMode('canvas');
+    canvasCtrl.render();
+    canvasCtrl.fitCanvas();
+    void viewportCtrl.sync();
+    void agyUiCtrl?.refreshSessions?.();
+    if (recent) recentDlg.close();
+    setSaveBadge('saved');
+    showToast(successMessage(project));
+  } catch (err) {
+    reportError(err);
+  } finally {
+    document.body.inert = false;
+    switchingProject = false;
+  }
+}
+
+document.querySelector('#newProjectBtn').onclick = () => switchProject(async () => {
+  const project = createNewProject({locale: getLocale(), preset: 'blender_mcp_auto_pipeline'});
+  const files = new Map();
+  const packed = await packProject(project, files);
+  const res = await fetch('/api/session/save', {
+    method: 'PUT', headers: {'Content-Type': 'application/octet-stream'}, body: packed.bytes,
+  });
+  return {project, files, active: await readSessionResult(res, project.id)};
+}, () => tr('✓ 已创建全新 BlenderMCP 闭环建模工程', '✓ Created new BlenderMCP closed-loop project'), {fresh: true});
 
 document.querySelector('#openProjectInput').onchange = async ev => {
   const file = ev.target.files?.[0];
   ev.target.value = '';
   if (!file) return;
-  try {
+  return switchProject(async () => {
     const ab = await file.arrayBuffer();
     const {project, files} = await unpackProject(ab);
     const res = await fetch('/api/session/open', {
@@ -1672,27 +1769,8 @@ document.querySelector('#openProjectInput').onchange = async ev => {
       headers: {'Content-Type': 'application/octet-stream'},
       body: new Uint8Array(ab),
     });
-    if (res.ok) {
-      const d = await res.json();
-      state.activeMeta = d.active || null;
-      hasUnsavedLocalEdits = false;
-      lastSavedDocsKey = computeProjectDocsKey(project);
-      recordSyncedSnapshot(project, d.active?.sha256);
-    }
-    updateLockStateFromRequest(null);
-    state.project = project;
-    state.files = files;
-    nameInput.value = project.name;
-    canvasCtrl.clearBlobUrls();
-    canvasCtrl.render();
-    canvasCtrl.fitCanvas();
-    void viewportCtrl.sync();
-    void agyUiCtrl?.refreshSessions?.();
-    setSaveBadge('saved');
-    showToast(tr(`✓ 已载入项目「${project.name}」`, `✓ Opened project "${project.name}"`));
-  } catch (err) {
-    showToast(err.message || String(err));
-  }
+    return {project, files, active: await readSessionResult(res, project.id)};
+  }, project => tr(`✓ 已载入项目「${project.name}」`, `✓ Opened project "${project.name}"`));
 };
 
 document.querySelector('#downloadMgemBtn').onclick = async () => {
@@ -1741,33 +1819,20 @@ async function openRecentProjectsModal() {
       openBtn.className = item.id === state.project.id ? 'ng-btn' : 'ng-btn primary';
       openBtn.textContent = item.id === state.project.id ? tr('当前项目', 'Current') : tr('载入', 'Open');
       openBtn.disabled = item.id === state.project.id;
-      openBtn.onclick = async () => {
+      openBtn.onclick = () => switchProject(async () => {
         const sw = await fetch('/api/session/open-recent', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({path: item.path}),
         });
-        if (!sw.ok) return;
-        const swData = await sw.json().catch(() => ({}));
-        const fileRes = await fetch('/api/session/file');
-        if (!fileRes.ok) return;
+        const active = await readSessionResult(sw, item.id);
+        const fileRes = await fetch('/api/session/file', {cache: 'no-store'});
+        if (!fileRes.ok) throw Error(tr(`读取工程失败 (${fileRes.status})`, `Cannot read project (${fileRes.status})`));
         const {project, files} = await unpackProject(await fileRes.arrayBuffer());
-        state.project = project;
-        state.files = files;
-        state.activeMeta = swData.active || state.activeMeta;
-        hasUnsavedLocalEdits = false;
-        lastSavedDocsKey = computeProjectDocsKey(project);
-        recordSyncedSnapshot(project, fileRes.headers.get('X-Project-Sha256') || swData.active?.sha256);
-        nameInput.value = project.name;
-        updateLockStateFromRequest(null);
-        canvasCtrl.clearBlobUrls();
-        canvasCtrl.render();
-        canvasCtrl.fitCanvas();
-        void viewportCtrl.sync();
-        void agyUiCtrl?.refreshSessions?.();
-        recentDlg.close();
-        showToast(tr(`✓ 已切换至项目「${project.name}」`, `✓ Switched to "${project.name}"`));
-      };
+        if (project.id !== active.id) throw Error(tr('工程 ID 不匹配', 'Project ID mismatch'));
+        active.sha256 = fileRes.headers.get('X-Project-Sha256') || active.sha256;
+        return {project, files, active};
+      }, project => tr(`✓ 已切换至项目「${project.name}」`, `✓ Switched to "${project.name}"`), {recent: true});
       row.append(infoDiv, openBtn);
       listEl.append(row);
     }
@@ -1836,8 +1901,13 @@ async function bootstrap() {
   nameInput.value = state.project.name;
   canvasCtrl.render();
   canvasCtrl.fitCanvas();
-  await flushSaveNow();
+  await flushSaveNow().catch(reportError);
   connectSessionEvents();
 }
 
-void bootstrap();
+switchingProject = true;
+document.body.inert = true;
+void bootstrap().catch(reportError).finally(() => {
+  switchingProject = false;
+  document.body.inert = false;
+});

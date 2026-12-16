@@ -8,6 +8,10 @@ import {
   connectedClayAssemblyParts,
   confirmClayAssemblyAndAdvanceToColoring,
   effectiveThresholdForStage,
+  scorerPassed,
+  scorerAllStagesPassed,
+  splitAuditPassed,
+  viewsAuditPassed,
   getViewKeysForNode,
   computeViewsSignature,
   HEAD_BODY_RATIO_PRESETS,
@@ -455,6 +459,19 @@ export function initNodeCanvas(hooks) {
     }
   };
 
+  function scoreStageLabel(stage) {
+    switch (stage) {
+      case 'clay_assembly': return tr('白模拼接', 'Clay Assembly');
+      case 'coloring': return tr('上色 ΔE', 'Coloring ΔE');
+      case 'material': return tr('材质 5D PBR', 'Material 5D PBR');
+      default: return tr('白模 V2', 'Clay V2');
+    }
+  }
+
+  function auditTarget(value) {
+    return Number.isFinite(Number(value)) ? Math.max(60, Math.min(98, Number(value))) : 85;
+  }
+
   function openScorerAuditModal(scorerNodeId) {
     const g = currentGraph();
     const sc = getNode(g, scorerNodeId);
@@ -465,15 +482,13 @@ export function initNodeCanvas(hooks) {
     const imgEl = scorerAuditDlg.querySelector('#scorerAuditImg');
     const defEl = scorerAuditDlg.querySelector('#scorerAuditDefects');
     const stg = sc.data?.evaluatedStage || 'clay';
-    const stgLbl = stg === 'clay' ? tr('阶段 1 · 白模 V2 几何双框诊断', 'Stage 1 · Clay V2 Dual-Box Audit')
-      : stg === 'coloring' ? tr('阶段 2 · 上色 ΔE 色差诊断', 'Stage 2 · Coloring ΔE Audit')
-      : tr('阶段 3 · 材质 5D PBR 诊断', 'Stage 3 · Material 5D PBR Audit');
+    const stgLbl = scoreStageLabel(stg);
     titleEl.textContent = `🎯 ${sc.params?.title || '打分闭环'} — ${stgLbl}`;
     const scVal = sc.data?.currentScore;
-    const thrVal = sc.data?.targetUsed || effectiveThresholdForStage(sc, stg);
-    const passTag = sc.data?.passed
-      ? `<span class="ng-pill active" style="border-color:#34d399;color:#6ee7b7">✓ 已达标 (${scVal}% ≥ ${thrVal}%)</span>`
-      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ 未达标 (${scVal ?? '--'}% < ${thrVal}%)</span>`;
+    const thrVal = effectiveThresholdForStage(sc, stg);
+    const passTag = scorerPassed(sc, g)
+      ? `<span class="ng-pill active" style="border-color:#34d399;color:#6ee7b7">✓ ${tr('已达标', 'Passed')} (${scVal}% ≥ ${thrVal}%)</span>`
+      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${tr('未通过', 'Not passed')} (${scVal ?? '--'}% · ${tr('目标', 'Target')} ≥ ${thrVal}%)</span>`;
     const m = sc.data?.metrics || {};
     const metricPills = Object.entries(m).slice(0, 7).map(([k, v]) => `<span class="ng-pill">${k}: ${v}</span>`).join('');
     sumEl.innerHTML = passTag + metricPills;
@@ -515,10 +530,10 @@ export function initNodeCanvas(hooks) {
     const defEl = scorerAuditDlg.querySelector('#scorerAuditDefects');
     titleEl.textContent = `✂️ ${pd.params?.partName || pd.id} — ${tr('拆分结构五维审计诊断', 'Split Structural Audit')}`;
     const scVal = sa.score;
-    const thrVal = sa.threshold || Number(pd.params?.splitThreshold) || 85;
-    const passTag = sa.passed
+    const thrVal = auditTarget(pd.params?.splitThreshold);
+    const passTag = splitAuditPassed(pd)
       ? `<span class="ng-pill active" style="border-color:#34d399;color:#6ee7b7">✓ ${tr('通过', 'PASSED')} (${scVal}% ≥ ${thrVal}%)</span>`
-      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${sa.bomOverGrouped ? tr('BOM过粗建议拆细', 'BOM Over-Grouped') : tr('未通过', 'NEEDS FIX')} (${scVal ?? '--'}% < ${thrVal}%)</span>`;
+      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${sa.bomOverGrouped ? tr('BOM过粗建议拆细', 'BOM Over-Grouped') : tr('未通过', 'NEEDS FIX')} (${scVal ?? '--'}% · ${tr('目标', 'Target')} ≥ ${thrVal}%)</span>`;
     const dimLabels = {
       anti_hallucination: tr('防脑补(30%)', 'NoHalluc(30%)'),
       topology_layout: tr('拓扑布局(25%)', 'Topology(25%)'),
@@ -572,10 +587,10 @@ export function initNodeCanvas(hooks) {
     const defEl = scorerAuditDlg.querySelector('#scorerAuditDefects');
     titleEl.textContent = `📐 ${vn.params?.partName || vn.id} — ${tr('正交多视图三维对齐审计', 'Orthographic Multi-View Alignment Audit')}`;
     const scVal = va.score;
-    const thrVal = va.threshold || Number(vn.params?.viewsThreshold) || 85;
-    const passTag = va.passed
+    const thrVal = auditTarget(vn.params?.viewsThreshold);
+    const passTag = viewsAuditPassed(vn)
       ? `<span class="ng-pill active" style="border-color:#34d399;color:#6ee7b7">✓ ${tr('通过', 'PASSED')} (${scVal}% ≥ ${thrVal}%)</span>`
-      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${va.hasFatalMisalignment ? tr('朝向/3D错位封顶', 'Fatal Misalignment Cap') : tr('未通过', 'NEEDS FIX')} (${scVal ?? '--'}% < ${thrVal}%)</span>`;
+      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${va.hasFatalMisalignment ? tr('朝向/3D错位封顶', 'Fatal Misalignment Cap') : tr('未通过', 'NEEDS FIX')} (${scVal ?? '--'}% · ${tr('目标', 'Target')} ≥ ${thrVal}%)</span>`;
     const quantPill = va.quantScore != null
       ? `<span class="ng-pill" style="border-color:#38bdf8;color:#7dd3fc">${tr('纯数学量化', 'Quant Math')}: ${va.quantScore}%</span>`
       : '';
@@ -4971,6 +4986,7 @@ export function initNodeCanvas(hooks) {
         node.params.splitAuditThreshold = Math.max(60, Math.min(98, Math.round(Number(splitThrInp.value) || 85)));
         splitThrInp.value = String(node.params.splitAuditThreshold);
         hooks.changed();
+        render();
       };
       splitThrField.append(splitThrInp);
       auditRow.append(auditToggleField, splitThrField);
@@ -5004,6 +5020,7 @@ export function initNodeCanvas(hooks) {
         node.params.viewsAuditThreshold = Math.max(60, Math.min(98, Math.round(Number(vaThrInp.value) || 85)));
         vaThrInp.value = String(node.params.viewsAuditThreshold);
         hooks.changed();
+        render();
       };
       vaThrField.append(vaThrInp);
       viewsAuditRow.append(vaToggleField, vaThrField);
@@ -5303,7 +5320,7 @@ export function initNodeCanvas(hooks) {
         node.params.splitThreshold = Math.max(60, Math.min(98, Math.round(Number(pdThrInp.value) || 85)));
         pdThrInp.value = String(node.params.splitThreshold);
         hooks.changed();
-        updateStatusesOnly();
+        render();
       };
       pdThrField.append(pdThrInp);
       pdAuditRow.append(pdAuditToggleField, pdThrField);
@@ -5542,13 +5559,14 @@ export function initNodeCanvas(hooks) {
         const saStale = sa && node.data?.image?.sha256 && sa.imageSha256 !== node.data.image.sha256;
         if (sa && !saStale) {
           const auditBox = document.createElement('div');
-          auditBox.className = `ng-split-audit-box ng-scorer-gauge ${sa.passed ? 'pass' : 'fail'}`;
+          const passed = splitAuditPassed(node);
+          auditBox.className = `ng-split-audit-box ng-scorer-gauge ${passed ? 'pass' : 'fail'}`;
           auditBox.dataset.compactKeep = '1';
-          const thrVal = sa.threshold || Number(node.params?.splitThreshold) || 85;
+          const thrVal = auditTarget(node.params?.splitThreshold);
           const pct = sa.score != null ? Math.max(0, Math.min(100, Number(sa.score))) : 0;
           const tag = sa.bomOverGrouped
             ? tr('BOM过粗·建议拆细', 'BOM Over-Grouped')
-            : sa.passed
+            : passed
               ? tr('结构通过 ✓', 'Audit Passed ✓')
               : tr('待修补返工', 'Needs Re-Split');
           auditBox.innerHTML = `
@@ -5942,7 +5960,7 @@ export function initNodeCanvas(hooks) {
         node.params.viewsThreshold = Math.max(60, Math.min(98, Math.round(Number(vaThrInput.value) || 85)));
         vaThrInput.value = String(node.params.viewsThreshold);
         hooks.changed();
-        updateStatusesOnly();
+        render();
       };
       vaThrField.append(vaThrInput);
       vaCtrlRow.append(vaEnableField, vaThrField);
@@ -5982,13 +6000,14 @@ export function initNodeCanvas(hooks) {
         const vaFresh = Boolean(va && computeViewsSignature(node) === va.viewsSignature);
         if (va && vaFresh) {
           const auditBox = document.createElement('div');
-          auditBox.className = `ng-views-audit-box ng-scorer-gauge ${va.passed ? 'pass' : 'fail'}`;
+          const passed = viewsAuditPassed(node);
+          auditBox.className = `ng-views-audit-box ng-scorer-gauge ${passed ? 'pass' : 'fail'}`;
           auditBox.dataset.compactKeep = '1';
-          const thrVal = va.threshold || Number(node.params?.viewsThreshold) || 85;
+          const thrVal = auditTarget(node.params?.viewsThreshold);
           const pct = va.score != null ? Math.max(0, Math.min(100, Number(va.score))) : 0;
           const tag = va.hasFatalMisalignment
             ? tr('镜像/3D错位封顶', 'Fatal Misaligned')
-            : va.passed
+            : passed
               ? tr('多视对齐通过 ✓', 'Views Aligned ✓')
               : tr('多视待重修', 'Needs View Fix');
           auditBox.innerHTML = `
@@ -6116,7 +6135,6 @@ export function initNodeCanvas(hooks) {
     if (node.type === 'blender_model') {
       const stage = BLENDER_MODEL_STAGES.includes(node.params?.stage) ? node.params.stage : 'clay';
       const completed = node.data?.completedStages || {};
-      const stageScores = node.data?.stageScores || {};
       const useClayAsm = shouldUseClayAssemblyStage(g, node);
 
       // 4-Stage Stepper Bar: [1.白模] -> [2.白模拼接] -> [3.分件上色] -> [4.材质]
@@ -6138,12 +6156,9 @@ export function initNodeCanvas(hooks) {
       stageMeta.forEach(([sKey, sLbl]) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        const isDone = Boolean(completed[sKey]);
-        const isCur = stage === sKey;
-        btn.className = 'ng-stage-step' + (isCur ? ' active' : '') + (isDone ? ' done' : '');
+        btn.className = 'ng-stage-step' + (stage === sKey ? ' active' : '');
         btn.dataset.stage = sKey;
-        const scVal = stageScores[sKey];
-        btn.textContent = `${isDone ? '✓' : ''}${sLbl}${scVal != null ? ` ${scVal}%` : ''}`;
+        btn.dataset.label = sLbl;
         btn.title = sKey === 'clay'
           ? tr('阶段 1：单件白模（纯几何结构 + V2 红橙双框打分）', 'Stage 1: Per-Part Clay White-Mesh (V2 Structure Audit)')
           : sKey === 'clay_assembly'
@@ -6168,6 +6183,7 @@ export function initNodeCanvas(hooks) {
         };
         stepper.append(btn);
       });
+      refreshModelSteps(g, node, stepper);
       body.append(stepper);
 
       const modeRow = document.createElement('div');
@@ -6348,15 +6364,15 @@ export function initNodeCanvas(hooks) {
 
     if (node.type === 'model_scorer') {
       const upModel = resolveUpstreamMeshNode(g, node.id);
-      const activeStage = upModel?.params?.stage || node.data?.evaluatedStage || 'clay';
-      const effTarget = effectiveThresholdForStage(node, activeStage);
       const curScore = node.data?.currentScore;
-      const passed = Boolean(node.data?.passed);
+      // Auto-advance moves the model, not the score or its diagnostic board.
+      const modelStage = upModel?.params?.stage || (upModel?.type === 'clay_assembly' ? 'clay_assembly' : 'clay');
+      const activeStage = curScore == null ? modelStage : node.data?.evaluatedStage || 'clay';
 
       // Target Score Threshold Slider + Number Input
       const thrField = document.createElement('div');
       thrField.className = 'ng-field';
-      thrField.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><span>${tr('目标达标分数阈值（未达标自动循环修补）', 'Target Score Threshold (Auto-Iterate Until Reached)')}</span><strong style="color:#fbbf24">${node.params?.targetScore ?? 88}%</strong></div>`;
+      thrField.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><span>${node.params?.usePerStageThresholds ? tr('全局备用阈值', 'Global fallback threshold') : tr('目标达标分数阈值（未达标自动循环修补）', 'Target Score Threshold (Auto-Iterate Until Reached)')}</span><strong style="color:#fbbf24">${node.params?.targetScore ?? 88}%</strong></div>`;
       const thrValEl = thrField.querySelector('strong');
       const thrRow = document.createElement('div');
       thrRow.style.cssText = 'display:grid;grid-template-columns:1fr 62px;gap:6px;align-items:center';
@@ -6379,6 +6395,7 @@ export function initNodeCanvas(hooks) {
         thrNum.value = String(v);
         thrValEl.textContent = `${v}%`;
         hooks.changed();
+        refreshGauge();
         updateStatusesOnly();
       };
       thrSlider.oninput = () => syncThr(thrSlider.value);
@@ -6445,11 +6462,12 @@ export function initNodeCanvas(hooks) {
           pi.className = 'ng-input';
           pi.min = '60';
           pi.max = '98';
-          pi.value = String(node.params?.[pk] ?? pdef);
+          pi.value = String(effectiveThresholdForStage(node, pk.replace('Threshold', '')));
           pi.onchange = () => {
             node.params[pk] = Math.max(60, Math.min(98, Math.round(Number(pi.value) || pdef)));
             pi.value = String(node.params[pk]);
             hooks.changed();
+            refreshGauge();
             updateStatusesOnly();
           };
           pf.append(pi);
@@ -6460,32 +6478,42 @@ export function initNodeCanvas(hooks) {
 
       // Live Score Gauge Card
       const gauge = document.createElement('div');
-      const gaugeCls = node.data?.allStagesPassed || (curScore != null && passed)
-        ? 'pass'
-        : curScore != null
-          ? 'fail'
-          : 'idle';
-      gauge.className = `ng-scorer-gauge ${gaugeCls}`;
       gauge.dataset.compactKeep = '1';
-      const stgName = activeStage === 'clay' ? tr('白模 Clay', 'Clay') : activeStage === 'coloring' ? tr('上色 Color', 'Coloring') : tr('材质 Mat', 'Material');
+      const stgName = scoreStageLabel(activeStage);
       const pctBar = curScore != null ? Math.max(0, Math.min(100, Number(curScore))) : 0;
-      const thrBar = Math.max(0, Math.min(100, effTarget));
       gauge.innerHTML = `
         <div class="ng-scorer-gauge-top">
           <span class="ng-scorer-stage-tag">${stgName} · R${node.data?.iteration || 0}</span>
           <strong class="ng-scorer-big">${curScore != null ? `${curScore}%` : '--%'}</strong>
-          <span class="ng-scorer-target">${tr('目标', 'Target')} ≥ ${effTarget}%</span>
+          <span class="ng-scorer-target"></span>
         </div>
         <div class="ng-scorer-bar-track">
           <div class="ng-scorer-bar-fill" style="width:${pctBar}%"></div>
-          <div class="ng-scorer-bar-marker" style="left:${thrBar}%"></div>
+          <div class="ng-scorer-bar-marker"></div>
         </div>
+        <div class="ng-scorer-history"></div>
       `;
+      // Keep the slider mounted while dragging.
+      function refreshGauge() {
+        const target = effectiveThresholdForStage(node, activeStage);
+        const passed = scorerPassed(node, g);
+        gauge.className = `ng-scorer-gauge ${curScore == null ? 'idle' : passed ? 'pass' : 'fail'}`;
+        gauge.querySelector('.ng-scorer-target').textContent = `${tr('目标', 'Target')} ≥ ${target}%`;
+        gauge.querySelector('.ng-scorer-bar-marker').style.left = `${target}%`;
+        const notes = [];
+        if (scorerAllStagesPassed(node, g)) notes.push(tr('全部阶段已通过 ✓', 'All stages passed ✓'));
+        else if (curScore != null && !passed) notes.push(tr('未通过 · 待复核', 'Not passed · Review required'));
+        if (upModel && modelStage !== activeStage) {
+          notes.push(`${tr('当前模型', 'Current model')}: ${scoreStageLabel(modelStage)} ≥ ${effectiveThresholdForStage(node, modelStage)}%`);
+        }
+        gauge.querySelector('.ng-scorer-history').textContent = notes.join(' · ');
+      }
+      refreshGauge();
       const metrics = node.data?.metrics;
       if (metrics && typeof metrics === 'object') {
         const mPills = document.createElement('div');
         mPills.className = 'ng-scorer-metrics';
-        const showKeys = activeStage === 'clay'
+        const showKeys = activeStage === 'clay' || activeStage === 'clay_assembly'
           ? [['sil_pct', '轮廓'], ['caliper_16_pct', '卡尺'], ['struct_edge_pct', '棱线'], ['surface_shading_pct', '曲率']]
           : [['sil_pct', '轮廓'], ['col_pct', '色彩'], ['mean_delta_e', 'ΔE'], ['spec_pct', '高光'], ['bump_pct', '凹凸']];
         for (const [mk, ml] of showKeys) {
@@ -6500,7 +6528,7 @@ export function initNodeCanvas(hooks) {
       if (hist.length > 0) {
         const hLine = document.createElement('div');
         hLine.className = 'ng-scorer-history';
-        hLine.textContent = hist.slice(-4).map(h => `R${h.iteration}(${h.stage[0].toUpperCase()}):${h.score}%${h.passed ? '✓' : ''}`).join(' → ');
+        hLine.textContent = hist.slice(-4).map(h => `R${h.iteration}(${scoreStageLabel(h.stage)}):${h.score}%${h.passed ? '✓' : ''}`).join(' → ');
         gauge.append(hLine);
       }
       body.append(gauge);
@@ -7196,6 +7224,19 @@ export function initNodeCanvas(hooks) {
     return body;
   }
 
+  function refreshModelSteps(graph, model, stepper) {
+    const sc = resolveDownstreamScorerNode(graph, model.id);
+    for (const btn of stepper.querySelectorAll('[data-stage]')) {
+      const stage = btn.dataset.stage;
+      const score = model.data?.stageScores?.[stage];
+      const done = Boolean(model.data?.completedStages?.[stage]) && (!sc || stage === 'clay_assembly' ||
+        (Number.isFinite(score) && score >= effectiveThresholdForStage(sc, stage) &&
+         (sc.data?.evaluatedStage !== stage || scorerPassed(sc, graph))));
+      btn.classList.toggle('done', done);
+      btn.textContent = `${done ? '✓' : ''}${btn.dataset.label}${score != null ? ` ${score}%` : ''}`;
+    }
+  }
+
   function updateStatusesOnly() {
     const g = currentGraph();
     for (const n of g.nodes) {
@@ -7205,6 +7246,7 @@ export function initNodeCanvas(hooks) {
       const card = nodesLayer.querySelector(`.ng-node[data-node-id="${n.id}"]`);
       if (!card) continue;
       const st = nodeStatus(g, n.id);
+      if (n.type === 'blender_model') refreshModelSteps(g, n, card);
       const pill = card.querySelector('.ng-status-pill');
       if (pill) {
         pill.dataset.state = st.state;

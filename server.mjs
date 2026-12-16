@@ -61,7 +61,7 @@ export async function startMorphoGemServer({
   sessionOptions = {},
 } = {}) {
   let serverOrigin = '';
-  const sessionMgr = createSessionManager(sessionOptions);
+  const sessionMgr = createSessionManager({...sessionOptions, isAgyRunning: () => agyMgr.isRunning()});
   const agyMgr = createAgySessionManager({
     sessionMgr,
     appRoot: root,

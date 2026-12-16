@@ -1,0 +1,135 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+
+// Exercise the real handlers, replacing browser/Blender I/O and skipping startup restore.
+const source = readFileSync(new URL('../public/studio-app.mjs', import.meta.url), 'utf8');
+const controller = source.slice(source.indexOf('const UI_STRINGS'), source.indexOf('// --- Initial Session Restore ---'))
+  .replace('export function showToast', 'function showToast');
+const noop = () => {};
+const ok = id => Response.json({ok: true, active: {id}});
+const failed = () => Response.json({error: 'disk full'}, {status: 500});
+const archive = id => new Response(Uint8Array.of(id.charCodeAt(0)));
+
+function studio(fetch) {
+  const elements = new Map();
+  const element = () => ({classList: {add: noop, remove: noop}, addEventListener: noop, showModal: noop,
+    close: noop, append(...children) { this.children = children; }});
+  const select = id => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  let seq = 0;
+  const project = id => ({id, name: id, node: {data: {}}});
+  const timers = new Set();
+  const app = vm.runInNewContext(`${controller}\n({hooks, state, saveManually, openRecentProjectsModal})`, {
+    document: {body: {}, querySelector: select, querySelectorAll: () => [], createElement: element, addEventListener: noop},
+    window: {addEventListener: noop, dispatchEvent: noop}, CustomEvent: class {},
+    setInterval: noop, clearTimeout: timer => timers.delete(timer),
+    setTimeout(fn, delay) { if (delay === 420) timers.add(fn); return fn; },
+    getLocale: () => 'en', onLocaleChange: noop, tr: (_, en) => en,
+    initViewport3D: () => ({sync: noop}), initAgySessionsUI: noop,
+    initNodeCanvas: () => ({render: noop, clearBlobUrls: noop, fitCanvas: noop, setWorkspaceMode: noop}),
+    ensureNodeGraph: p => p, getNode: p => p.node, pruneUnusedGraphDocuments: noop, validateProject: noop,
+    createNewProject: () => project(++seq === 1 ? 'A' : 'B'),
+    packProject: async p => ({project: structuredClone(p), bytes: JSON.stringify(p)}),
+    unpackProject: async bytes => ({project: project(String.fromCharCode(new Uint8Array(bytes)[0])), files: new Map()}),
+    fetch, structuredClone,
+  });
+  return {...app, select, timers, toast: () => select('#studioToast').textContent,
+    fresh: () => select('#newProjectBtn').onclick(),
+    open: id => select('#openProjectInput').onchange({target: {files: [archive(id)]}}),
+    async recent() {
+      await app.openRecentProjectsModal();
+      await select('#recentProjectsList').children[0].children[1].onclick();
+    },
+  };
+}
+
+for (const op of ['runLocalScorer', 'runLocalUvColoring', 'runLocalPbrMaterial']) {
+  test(`${op}: reject old archive even after intervening edits were saved`, async () => {
+    const started = Promise.withResolvers();
+    const result = Promise.withResolvers();
+    const app = studio(url => {
+      if (url.startsWith('/api/node-graph/')) { started.resolve(); return result.promise; }
+      return ok('A');
+    });
+    const pending = app.hooks[op]('node');
+    await started.promise;
+    app.state.project.name = 'edited';
+    app.hooks.changed();
+    await app.saveManually();
+    result.resolve(archive('A'));
+    await pending;
+    assert.equal(app.state.project.name, 'edited');
+    assert.match(app.toast(), /Stale result/);
+  });
+}
+
+test('reopening the same project ID invalidates the preceding scorer request', async () => {
+  const started = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  const app = studio(url => {
+    if (url.endsWith('run-scorer')) { started.resolve(); return result.promise; }
+    return ok('A');
+  });
+  const pending = app.hooks.runLocalScorer('node');
+  await started.promise;
+  await app.open('A');
+  const opened = app.state.project;
+  result.resolve(archive('A'));
+  await pending;
+  assert.equal(app.state.project, opened);
+  assert.match(app.toast(), /Stale result/);
+});
+
+for (const action of ['fresh', 'open', 'recent']) {
+  test(`${action}: drain debounce and edits arriving in flight before switching`, async () => {
+    const started = Promise.withResolvers();
+    const first = Promise.withResolvers();
+    const writes = [];
+    const app = studio((url, opts) => {
+      if (url.endsWith('/projects')) return Response.json({projects: [{id: 'B'}]});
+      if (url.endsWith('/file')) return archive('B');
+      if (url.includes('/open')) { writes.push('B'); return ok('B'); }
+      const p = JSON.parse(opts.body);
+      writes.push(p.name);
+      if (writes.length === 1) { started.resolve(); return first.promise; }
+      return ok(p.id);
+    });
+    app.hooks.changed();
+    assert.equal(app.timers.size, 1);
+    const pending = app[action]('B');
+    await started.promise;
+    assert.equal(app.state.project.id, 'A');
+    app.state.project.name = 'last edit';
+    app.hooks.changed();
+    first.resolve(ok('A'));
+    await pending;
+    assert.deepEqual(writes, ['A', 'last edit', 'B']);
+    assert.equal(app.state.project.id, 'B');
+    assert.equal(app.timers.size, 0);
+  });
+}
+
+test('manual save and switching report failed saves, retain edits and allow retry', async () => {
+  let calls = 0;
+  const app = studio(() => ++calls <= 2 ? failed() : ok('A'));
+  app.hooks.changed();
+  await app.saveManually();
+  assert.equal(app.toast(), 'disk full');
+  assert.equal(app.select('#saveStatusPill').textContent, 'Not saved');
+  await app.fresh();
+  assert.equal(calls, 2);
+  assert.equal(app.state.project.id, 'A');
+  await app.saveManually();
+  assert.match(app.toast(), /Project saved/);
+});
+
+test('failed open never installs the file or reports success', async () => {
+  const app = studio(failed);
+  await app.open('B');
+  assert.equal(app.state.project.id, 'A');
+  assert.equal(app.toast(), 'disk full');
+});

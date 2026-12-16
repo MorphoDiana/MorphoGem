@@ -24,6 +24,9 @@ import {
   confirmClayAssemblyAndAdvanceToColoring,
   connectedClayAssemblyParts,
   effectiveThresholdForStage,
+  scorerAllStagesPassed,
+  scorerPassed,
+  viewsAuditPassed,
   getViewKeysForNode,
   computeViewsSignature,
   ensureNodeGraph,
@@ -285,6 +288,27 @@ export async function applyAutoSplitRegistration(p, files, items = [], baseDir =
   return results;
 }
 
+// A fresh evaluation invalidates dependent approvals, not their historical scores.
+export function invalidateStageCompletion(modelNode, stage) {
+  const completed = modelNode.data.completedStages ??= {};
+  for (const key of BLENDER_MODEL_STAGES.slice(BLENDER_MODEL_STAGES.indexOf(stage))) {
+    completed[key] = false;
+  }
+}
+
+// Manual local scoring can advance immediately. A combined run waits for its visual verdict.
+export function advanceApprovedStage(g, modelNode, scorerNode, stage) {
+  if (!scorerPassed(scorerNode, g)) return;
+  modelNode.data.completedStages[stage] = true;
+  if (stage === 'material') {
+    scorerNode.data.allStagesPassed = scorerAllStagesPassed(scorerNode, g);
+  } else if (scorerNode.params?.autoAdvanceStage !== false && modelNode.params.stage === stage) {
+    modelNode.params.stage = stage === 'clay' && shouldUseClayAssemblyStage(g, modelNode)
+      ? 'clay_assembly' : stage === 'coloring' ? 'material' : 'coloring';
+  }
+  modelNode.data.completedStamp = nodeInputStamp(g, modelNode.id);
+}
+
 export async function applyBlenderStageRegistration(p, files, items = [], baseDir = process.cwd(), {waitPreviewGlb = false} = {}) {
   const g = ensureNodeGraph(p);
   const summaries = [];
@@ -336,12 +360,17 @@ export async function applyBlenderStageRegistration(p, files, items = [], baseDi
 
     if (item.scoreReport && typeof item.scoreReport === 'object') {
       const sr = item.scoreReport;
-      scoreValue = Number.isFinite(Number(sr.score)) ? Math.round(Number(sr.score) * 10) / 10 : null;
+      scoreValue = Number.isFinite(sr.score) && sr.score >= 0 && sr.score <= 100
+        ? Math.round(sr.score * 10) / 10 : null;
+      if (sr.passed !== undefined && typeof sr.passed !== 'boolean') {
+        throw Error('scoreReport.passed must be a boolean');
+      }
+      const meetsThreshold = scoreValue !== null && scoreValue >= thresholdUsed;
+      stagePassed = meetsThreshold && sr.passed !== false;
+      invalidateStageCompletion(modelNode, stage);
+      modelNode.data.stageScores[stage] = scoreValue;
+      modelNode.data.completedStages[stage] = stagePassed && sr.requireVisualAudit !== true;
       if (scorerNode && scorerNode.type === 'model_scorer') {
-        thresholdUsed = effectiveThresholdForStage(scorerNode, stage);
-        stagePassed = sr.passed !== undefined
-          ? Boolean(sr.passed)
-          : (scoreValue !== null && scoreValue >= thresholdUsed);
 
         let boardDoc = null;
         if (sr.boardPng) {
@@ -375,54 +404,31 @@ export async function applyBlenderStageRegistration(p, files, items = [], baseDi
         scorerNode.data.currentScore = scoreValue;
         scorerNode.data.targetUsed = thresholdUsed;
         scorerNode.data.passed = stagePassed;
+        scorerNode.data.quantRejected = meetsThreshold && sr.passed === false;
+        scorerNode.data.aiAudit = null;
+        scorerNode.data.auditRequired = sr.requireVisualAudit === true;
+        scorerNode.data.allStagesPassed = false;
         scorerNode.data.metrics = sr.metrics ? structuredClone(sr.metrics) : null;
         scorerNode.data.defects = Array.isArray(sr.defects) ? structuredClone(sr.defects.slice(0, 12)) : [];
         scorerNode.data.surfaceDefects = Array.isArray(sr.surfaceDefects) ? structuredClone(sr.surfaceDefects.slice(0, 12)) : [];
-        if (boardDoc) scorerNode.data.boardImage = boardDoc;
+        scorerNode.data.boardImage = boardDoc;
         scorerNode.data.completedStamp = nodeInputStamp(g, scorerNode.id);
 
-        if (scoreValue !== null) {
-          modelNode.data.stageScores[stage] = scoreValue;
-        }
         modelNode.data.stageHistory[stage] = {
           score: scoreValue,
           threshold: thresholdUsed,
           passed: stagePassed,
           updatedAt: histEntry.createdAt,
         };
-        if (stagePassed) {
-          modelNode.data.completedStages[stage] = true;
-          const autoAdv = scorerNode.params?.autoAdvanceStage !== false;
-          if (stage === 'clay' && autoAdv) {
-            const nextSt = shouldUseClayAssemblyStage(g, modelNode) ? 'clay_assembly' : 'coloring';
-            advancedToStage = nextSt;
-            modelNode.params.stage = nextSt;
-          } else if (stage === 'clay_assembly' && autoAdv) {
-            advancedToStage = 'coloring';
-            modelNode.params.stage = 'coloring';
-          } else if (stage === 'coloring' && autoAdv) {
-            advancedToStage = 'material';
-            modelNode.params.stage = 'material';
-          } else if (stage === 'material') {
-            const needClayAsm = shouldUseClayAssemblyStage(g, modelNode);
-            scorerNode.data.allStagesPassed = Boolean(
-              modelNode.data.completedStages.clay &&
-              (!needClayAsm || modelNode.data.completedStages.clay_assembly) &&
-              modelNode.data.completedStages.coloring &&
-              modelNode.data.completedStages.material
-            );
-            if (!scorerNode.data.allStagesPassed) {
-              scorerNode.data.allStagesPassed = true;
-            }
-          }
-        } else {
-          scorerNode.data.allStagesPassed = false;
+        if (stagePassed && !scorerNode.data.auditRequired) {
+          advanceApprovedStage(g, modelNode, scorerNode, stage);
+          advancedToStage = modelNode.params.stage;
         }
-      } else if (scoreValue !== null) {
-        stagePassed = scoreValue >= thresholdUsed;
-        modelNode.data.stageScores[stage] = scoreValue;
-        if (stagePassed) modelNode.data.completedStages[stage] = true;
       }
+    } else if (item.fbx) {
+      // A replacement mesh is not evidence that any stage has passed.
+      invalidateStageCompletion(modelNode, stage);
+      if (scorerNode?.type === 'model_scorer') scorerNode.data.allStagesPassed = false;
     }
 
     modelNode.data.completedStamp = nodeInputStamp(g, modelNode.id);
@@ -518,7 +524,7 @@ export async function applyClayAssemblyRegistration(p, files, cfg = {}, baseDir 
   };
 }
 
-export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, outputMgemPath = '') {
+export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, outputMgemPath = '', {requireVisualAudit = false} = {}) {
   const srcKit = path.resolve(projectPath);
   const wDir = path.resolve(workDir);
   await fs.mkdir(wDir, {recursive: true});
@@ -669,6 +675,7 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
       scorerNodeId: scorerNode?.id || '',
       stage,
       scoreReport: {
+        requireVisualAudit,
         score: scoreJson.score,
         passed: scoreJson.passed,
         metrics: scoreJson.metrics,
@@ -684,12 +691,16 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
   pruneUnusedGraphDocuments(p, files);
   const packed = await packProject(p, files);
   if (outputMgemPath) {
+    if (path.resolve(outputMgemPath) === srcKit && !(await fs.readFile(srcKit)).equals(origBytes)) {
+      throw Error('Project changed during rendering; retry scoring / 渲染期间工程已更改，请重新打分');
+    }
     await atomicWrite(path.resolve(outputMgemPath), Buffer.from(packed.bytes));
   }
 
   return {
     ok: true,
     ...scoreJson,
+    passed: regSummaries[0].passed,
     registration: regSummaries[0] || null,
     packedBytes: packed.bytes,
   };
@@ -805,7 +816,7 @@ export async function exportInputsForProject(projectPath, outDirArg) {
             ? {
                 score: n.data.viewsAudit.score ?? null,
                 quantScore: n.data.viewsAudit.quantScore ?? null,
-                passed: Boolean(n.data.viewsAudit.passed),
+                passed: viewsAuditPassed(n),
                 hasFatalMisalignment: Boolean(n.data.viewsAudit.hasFatalMisalignment),
                 repairViews: n.data.viewsAudit.repairViews || [],
                 summary: n.data.viewsAudit.summary || '',
@@ -1120,6 +1131,9 @@ export async function writeSplitAuditToProject(projectPath, partDesignId, auditJ
     throw Error(`part_design node not found: ${partDesignId}`);
   }
 
+  if (!pd.data?.image?.sha256 || (payload.imageSha256 !== undefined && payload.imageSha256 !== pd.data.image.sha256)) {
+    throw Error('Missing or changed split image / 拆分图缺失或已更改，请重新审核');
+  }
   const rawDims = payload.dimensionScores && typeof payload.dimensionScores === 'object' ? payload.dimensionScores : {};
   const dimWeights = [
     ['anti_hallucination', 0.30],
@@ -1301,6 +1315,10 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
     workDir: wDir,
   });
 
+  // Tie the generated metrics to the images actually inspected, not the ones present on write-back.
+  const viewsSignature = computeViewsSignature(vn);
+  const metrics = {...gen.metrics, viewsSignature};
+  await atomicWrite(gen.metricsPath || outMetricsPath, Buffer.from(JSON.stringify(metrics, null, 2)));
   return {
     ok: true,
     viewsNodeId: vn.id,
@@ -1309,9 +1327,9 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
     viewKeys: vKeys,
     threshold,
     symmetryX,
-    viewsSignature: computeViewsSignature(vn),
+    viewsSignature,
     quantScore: gen.quantScore,
-    quantMetrics: gen.metrics,
+    quantMetrics: metrics,
     autoDefects: gen.autoDefects,
     suspectViews: gen.suspectViews,
     board_path: gen.boardPath || outBoardPath,
@@ -1340,12 +1358,18 @@ export async function writeViewsAuditToProject(
     : jsonMetrics
       ? path.resolve(auditDir, jsonMetrics)
       : '';
-  let quantMetrics = payload.quantMetrics && typeof payload.quantMetrics === 'object' ? payload.quantMetrics : null;
-  if (metricsAbs && fsSync.existsSync(metricsAbs)) {
-    try {
-      quantMetrics = JSON.parse(await fs.readFile(metricsAbs, 'utf8'));
-    } catch {
-      // keep existing quantMetrics fallback
+  // An explicit metrics file is authoritative: never mask a failed read with inline data.
+  const quantMetrics = metricsAbs
+    ? JSON.parse(await fs.readFile(metricsAbs, 'utf8'))
+    : payload.quantMetrics;
+  if (!quantMetrics || (quantMetrics.ok !== undefined && quantMetrics.ok !== true) ||
+      (quantMetrics.part_id !== undefined && quantMetrics.part_id !== viewsNodeId)) {
+    throw Error(`Missing or invalid quantitative metrics for ${viewsNodeId}`);
+  }
+  for (const key of ['quant_score_pct', 'mirror_pair_score_pct', 'visual_hull_consistency_pct', 'xyz_box_closure_pct']) {
+    const value = quantMetrics[key];
+    if (!Number.isFinite(value) || value < 0 || value > 100) {
+      throw Error(`Missing or invalid quantitative metric: ${key}`);
     }
   }
 
@@ -1356,6 +1380,9 @@ export async function writeViewsAuditToProject(
     throw Error(`part_views/balance_views node not found: ${viewsNodeId}`);
   }
   const vKeys = getViewKeysForNode(vn);
+  if (quantMetrics.viewsSignature !== undefined && quantMetrics.viewsSignature !== computeViewsSignature(vn)) {
+    throw Error('Views changed since quantitative audit / 视图已更改，请重新生成定量审核报告');
+  }
 
   const rawDims = payload.dimensionScores && typeof payload.dimensionScores === 'object' ? payload.dimensionScores : {};
   const dimWeights = [
@@ -1384,11 +1411,8 @@ export async function writeViewsAuditToProject(
     vlmScore = Number.isFinite(Number(payload.score)) ? (vlmScore + weighted) / 2 : weighted;
   }
 
-  const qScoreRaw = Number(quantMetrics?.quant_score_pct);
-  const hasQuant = Number.isFinite(qScoreRaw);
-  let finalScore = hasQuant
-    ? Math.min(0.55 * qScoreRaw + 0.45 * vlmScore, qScoreRaw + 10)
-    : vlmScore;
+  const qScoreRaw = quantMetrics.quant_score_pct;
+  let finalScore = Math.min(0.55 * qScoreRaw + 0.45 * vlmScore, qScoreRaw + 10);
   finalScore = Number(Math.max(0, Math.min(100, finalScore)).toFixed(1));
 
   const mapDefect = d => ({
@@ -1410,14 +1434,9 @@ export async function writeViewsAuditToProject(
     if (mergedDefects.length >= 16) break;
   }
 
-  const quantHardFail = Boolean(
-    hasQuant && (
-      Number(quantMetrics.mirror_pair_score_pct ?? 100) < 72 ||
-      Number(quantMetrics.visual_hull_consistency_pct ?? 100) < 74 ||
-      Number(quantMetrics.xyz_box_closure_pct ?? 100) < 72 ||
-      qScoreRaw < 72
-    )
-  );
+  const quantHardFail = quantMetrics.mirror_pair_score_pct < 72 ||
+    quantMetrics.visual_hull_consistency_pct < 74 ||
+    quantMetrics.xyz_box_closure_pct < 72 || qScoreRaw < 72;
   const fatalDefect = mergedDefects.some(d =>
     /SIDE_MIRROR_NOT_FLIPPED|BACK_NOT_MIRRORED|BACK_JANUS_MIRROR_CLONE|TOP_BOTTOM_AXIS_FLIPPED|TOP_ORIENTATION_WRONG|MIRROR_NOT_FLIPPED|CROSS_VIEW_CONTRADICTION/i.test(d.code) ||
     (/NON_ORTHO_PERSPECTIVE|Z_LEVEL_MISALIGNED|DESIGN_DRIFT|XYZ_ASPECT_MISMATCH|EMPTY_OR_BLANK_VIEW/i.test(d.code) && d.severity >= 0.7)
@@ -1486,7 +1505,7 @@ export async function writeViewsAuditToProject(
     threshold,
     passed,
     viewsSignature: computeViewsSignature(vn),
-    quantScore: hasQuant ? Number(qScoreRaw.toFixed(1)) : null,
+    quantScore: Number(qScoreRaw.toFixed(1)),
     quantMetrics: compactMetrics,
     vlmScore: Number(Math.max(0, Math.min(100, vlmScore)).toFixed(1)),
     dimensionScores,

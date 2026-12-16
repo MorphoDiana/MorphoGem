@@ -12,7 +12,7 @@ import {
   AGY_MASTER_SESSION_META,
   AGY_STAGE_IDS,
   AGY_SESSION_STAGES,
-  effectiveThresholdForStage,
+  scorerPassed,
   getViewKeysForNode,
   ensureNodeGraph,
   getNode,
@@ -487,37 +487,89 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     };
   }
 
+  let loadedProjectKey = '';
+  let loading = null;
+  const isRunning = () => Boolean(masterRun || workerRun);
+  const projectKey = active => JSON.stringify([active?.id, active?.directory, active?.path]);
+  const conflict = message => Object.assign(Error(message), {statusCode: 409});
+
+  function assertRunCurrent(run) {
+    if (run.aborted) throw Object.assign(Error('Session stopped by user / 会话已停止'), {code: 'AGY_ABORTED'});
+    if (run.key !== projectKey(sessionMgr?.getState?.()?.active)) {
+      throw conflict('Active project changed during agy run.');
+    }
+  }
+
+  // Reserve synchronously, including session loading, graph selection and beginInternalStageRun.
+  // Only the private loop implementation can reuse an already reserved worker slot.
+  async function withRunSlot(kind, params, execute) {
+    sessionMgr?.assertProjectStable?.();
+    const master = kind === 'master';
+    if (workerRun || (masterRun && (master || params.dispatchedBy !== 'master' || masterRun.aborted))) {
+      throw conflict('Another agy session is already running. / 已有会话正在运行。');
+    }
+    const active = sessionMgr?.getState?.()?.active;
+    const run = {key: projectKey(active), child: null, aborted: false, stage: params.stage || kind, loopMode: kind === 'loop'};
+    if (master) masterRun = run;
+    else workerRun = run;
+    try {
+      await ensureProjectSessionsLoaded();
+      assertRunCurrent(run);
+      return await execute(params, {...active});
+    } finally {
+      if (master) masterRun = null;
+      else workerRun = null;
+    }
+  }
+
+  const runMasterSession = (params = {}) => withRunSlot('master', params, executeMaster);
+  const runStageSession = (params = {}) => withRunSlot('worker', params, executeStage);
+  const runClosedLoop = (params = {}) => withRunSlot('loop', params, executeLoop);
+
   async function ensureProjectSessionsLoaded() {
     const active = sessionMgr?.getState?.()?.active || null;
+    const key = projectKey(active);
+    if ((masterRun && masterRun.key !== key) || (workerRun && workerRun.key !== key)) {
+      throw conflict('Cannot switch agy projects while running.');
+    }
+    if (key === loadedProjectKey) return;
+    if (loading?.key !== key) loading = {key, promise: loadProjectSessions(active, key)};
+    const pending = loading;
+    try {
+      await pending.promise;
+    } finally {
+      if (loading === pending) loading = null;
+    }
+    if (key !== loadedProjectKey || key !== projectKey(sessionMgr?.getState?.()?.active)) {
+      throw conflict('Active project changed while loading agy sessions.');
+    }
+  }
+
+  async function loadProjectSessions(active, key) {
     const curId = active?.id || '';
     const curDir = active?.directory || (active?.path ? path.dirname(active.path) : '');
-    if (curId === loadedProjectId && curDir === loadedProjectDir) {
-      return {active, sessionsFile: sessionsFileForDir(curDir)};
-    }
-    loadedProjectId = curId;
-    loadedProjectDir = curDir;
-    masterSession = defaultEmptyStageSession('master');
-    sessions = createEmptySessionsMap();
-    dispatches = [];
     const sf = sessionsFileForDir(curDir);
-    if (sf && fsSync.existsSync(sf)) {
+    let parsed;
+    if (sf) {
       try {
-        const parsed = JSON.parse(await fs.readFile(sf, 'utf8'));
-        const srcMap = parsed?.sessions || parsed || {};
-        masterSession = normalizeLoadedSession('master', parsed?.master || srcMap.master);
-        for (const id of AGY_STAGE_IDS) {
-          sessions[id] = normalizeLoadedSession(id, srcMap[id]);
-        }
-        if (Array.isArray(parsed?.dispatches)) {
-          dispatches = parsed.dispatches
-            .slice(-MAX_DISPATCH_HISTORY)
-            .map(d => (d?.status === 'running' ? {...d, status: 'aborted'} : d));
-        }
+        parsed = JSON.parse(await fs.readFile(sf, 'utf8'));
       } catch {
-        // start clean
+        // Missing or invalid session file: start clean.
       }
     }
-    return {active, sessionsFile: sf};
+    // Publish the entire snapshot together; a stale read must never replace a live run.
+    if (key !== projectKey(sessionMgr?.getState?.()?.active) || key === loadedProjectKey) return;
+    loadedProjectKey = key;
+    loadedProjectId = curId;
+    loadedProjectDir = curDir;
+    if (parsed?.projectId && parsed.projectId !== curId) parsed = null;
+    const srcMap = parsed?.sessions || parsed || {};
+    masterSession = normalizeLoadedSession('master', parsed?.master || srcMap.master);
+    sessions = createEmptySessionsMap();
+    for (const id of AGY_STAGE_IDS) sessions[id] = normalizeLoadedSession(id, srcMap[id]);
+    dispatches = Array.isArray(parsed?.dispatches)
+      ? parsed.dispatches.slice(-MAX_DISPATCH_HISTORY).map(d => d?.status === 'running' ? {...d, status: 'aborted'} : d)
+      : [];
   }
 
   async function persistSessions() {
@@ -594,7 +646,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       projectId: loadedProjectId || null,
       activeStage: workerRun?.stage || (masterRun ? 'master' : null),
       activeDispatchId: workerRun?.dispatchId || null,
-      running: Boolean(masterRun || workerRun),
+      running: isRunning(),
       masterRunning: Boolean(masterRun),
       workerRunning: Boolean(workerRun),
       loopRunning: Boolean(workerRun?.loopMode),
@@ -672,6 +724,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     });
 
     const isMaster = stageId === 'master';
+    const run = isMaster ? masterRun : workerRun;
+    assertRunCurrent(run);
     const child = spawn(spec.command, spec.args, spec.options);
     if (isMaster && masterRun) masterRun.child = child;
     if (!isMaster && workerRun) workerRun.child = child;
@@ -694,7 +748,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         return;
       }
 
-      if (evt.event === 'init') {
+      if (evt?.event === 'init') {
         const cid = evt.conversation_id || evt.init?.conversation_id || '';
         if (cid) {
           sess.conversationId = cid;
@@ -703,7 +757,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         return;
       }
 
-      if (evt.event === 'step_update' && evt.step_update) {
+      if (evt?.event === 'step_update' && evt.step_update) {
         const su = evt.step_update;
         if (su.conversation_id && !sess.conversationId) {
           sess.conversationId = su.conversation_id;
@@ -760,8 +814,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         return;
       }
 
-      if (evt.event === 'result' && evt.result) {
+      if (evt?.event === 'result') {
         finalResult = evt.result;
+        if (!finalResult) return;
         if (finalResult.conversation_id) {
           sess.conversationId = finalResult.conversation_id;
         }
@@ -775,8 +830,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       }
     };
 
+    child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
-      stdoutBuf += chunk.toString('utf8');
+      stdoutBuf += chunk;
       let nlIdx;
       while ((nlIdx = stdoutBuf.indexOf('\n')) >= 0) {
         const line = stdoutBuf.slice(0, nlIdx);
@@ -791,8 +847,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     });
 
     const payload = JSON.stringify({event: 'user', message: {content: prompt}}) + '\n';
-    child.stdin.write(payload, 'utf8');
-    child.stdin.end();
+    let inputError;
+    child.stdin.on('error', err => { inputError = err; });
+    child.stdin.end(payload, 'utf8');
 
     const exitCode = await new Promise((resolve, reject) => {
       child.on('error', err => reject(err));
@@ -807,18 +864,15 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       slotAfter.child = null;
     }
 
-    if ((isMaster ? masterRun?.aborted : workerRun?.aborted)) {
-      const abortErr = Error(locale === 'en' ? 'Session stopped by user' : '会话已被用户手动停止');
-      abortErr.code = 'AGY_ABORTED';
-      throw abortErr;
+    assertRunCurrent(run);
+    if (exitCode !== 0 || inputError) {
+      throw Error(finalResult?.error || stderrText.trim() || inputError?.message || `agy CLI exited with code ${exitCode}`);
     }
-
-    if (finalResult && finalResult.status && finalResult.status !== 'SUCCESS') {
-      throw Error(finalResult.error || `agy CLI exited with status ${finalResult.status}`);
+    if (finalResult?.status !== 'SUCCESS' || finalResult.error ||
+        typeof finalResult.response !== 'string' || !finalResult.response.trim()) {
+      throw Error(finalResult?.error || `Missing or invalid agy CLI result (${finalResult?.status || 'no status'})`);
     }
-    if (exitCode !== 0 && !finalResult) {
-      throw Error(stderrText.trim() || `agy CLI exited with code ${exitCode}`);
-    }
+    sess.lastResponse = trimText(finalResult.response);
 
     return {
       conversationId: sess.conversationId,
@@ -890,10 +944,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   }
 
   function evaluateGoalGroundTruth(graphSummary, runDispatches = [], {intentStage = null, targetNodeIds = [], userMessage = ''} = {}) {
-    if (!graphSummary) {
-      return {okToComplete: true, reason: ''};
+    if (!Array.isArray(graphSummary?.nodes)) {
+      return {okToComplete: false, reason: 'Cannot verify goal: on-disk .mgem graph summary unavailable.'};
     }
     const msgText = String(userMessage || '');
+    // A request to report a score once is not an instruction to iterate until PASS.
+    const wantsPass = /(达标|通过|阈值|合格|闭环|迭代|直到|至少|不低于|达到|满足|>=|≥|\b(pass(?:es|ed|ing)?|threshold|until|at least|iterate|loop|meet|exceed)\b|\d+(?:\.\d+)?\s*[%％分])/i.test(msgText);
+    const scoreOnly = intentStage === 'scoring' && !wantsPass;
     const touchedIds = new Set(Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : []);
     for (const d of runDispatches) {
       for (const id of d.targetNodeIds || []) touchedIds.add(id);
@@ -907,7 +964,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       allAuditedPds.length > 0 && (
         intentStage === 'split' ||
         dispatchedSplitOnPd ||
-        (msgMentionsSplitAudit && intentStage !== 'clay' && intentStage !== 'uv_coloring' && intentStage !== 'views') ||
+        (!scoreOnly && msgMentionsSplitAudit && intentStage !== 'clay' && intentStage !== 'uv_coloring' && intentStage !== 'views') ||
+        (intentStage === 'scoring' && wantsPass && allAuditedPds.some(pd => touchedIds.has(pd.id))) ||
         (!intentStage && ['split', 'scoring'].includes(graphSummary.nextStage) && graphSummary.nextSubStage !== 'views_audit' && allAuditedPds.some(pd => pd.hasImage && !pd.splitAuditPassed))
       )
     );
@@ -954,7 +1012,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       allAuditedViews.length > 0 && (
         intentStage === 'views' ||
         dispatchedViews ||
-        (msgMentionsViewsAudit && intentStage !== 'clay' && intentStage !== 'uv_coloring' && intentStage !== 'split') ||
+        (!scoreOnly && msgMentionsViewsAudit && intentStage !== 'clay' && intentStage !== 'uv_coloring' && intentStage !== 'split') ||
+        (intentStage === 'scoring' && wantsPass && allAuditedViews.some(v => touchedIds.has(v.id))) ||
         (!intentStage && ['views', 'scoring'].includes(graphSummary.nextStage) && graphSummary.nextSubStage !== 'split_audit' && allAuditedViews.some(vn => vn.filledViews >= vn.expectedViews && !vn.viewsAuditPassed))
       )
     );
@@ -992,12 +1051,22 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     }
 
     // 2. Verify 3D model_scorer thresholds when 3D modeling/scoring is in scope
+    const auditTargets = graphSummary.nodes.filter(n => ['part_design', 'part_views', 'balance_views'].includes(n.type) && touchedIds.has(n.id));
+    if (intentStage === 'scoring' && wantsPass) {
+      const missing = graphSummary.nodes.find(n => touchedIds.has(n.id) && !n.confirmed && (
+        (n.type === 'part_design' && (!n.hasImage || !n.splitAuditPassed)) ||
+        (['part_views', 'balance_views'].includes(n.type) && (n.filledViews < n.expectedViews || !n.viewsAuditPassed))));
+      if (missing) return {okToComplete: false, reason: `Missing or failed audit for requested node ${missing.id}.`};
+    }
+    const requiresModelPass = intentStage === 'scoring' && wantsPass && (!touchedIds.size || auditTargets.length !== touchedIds.size);
+    const noScorer = {okToComplete: false, reason: 'No matching model_scorer found on disk to verify the requested threshold.'};
     if (!graphSummary.counts?.scorersTotal) {
-      return {okToComplete: true, reason: ''};
+      return requiresModelPass ? noScorer : {okToComplete: true, reason: ''};
     }
     const msgMentionsQuality = /(白模|上色|材质|建模|打分|评分|阈值|达标|闭环|迭代|clay|color|uv|pbr|score|threshold|pass|goal|loop)/i.test(msgText);
     const dispatchedModeling = runDispatches.some(d => d.stage === 'clay' || d.stage === 'uv_coloring');
     const shouldVerifyScorers = Boolean(
+      requiresModelPass ||
       intentStage === 'clay' ||
       intentStage === 'uv_coloring' ||
       dispatchedModeling ||
@@ -1009,11 +1078,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     }
 
     const allScorers = (graphSummary.nodes || []).filter(n => n.type === 'model_scorer');
-    if (!allScorers.length) return {okToComplete: true, reason: ''};
+    if (!allScorers.length) return requiresModelPass ? noScorer : {okToComplete: true, reason: ''};
 
     let relevantScorers = touchedIds.size > 0
       ? allScorers.filter(sc => touchedIds.has(sc.id) || (sc.upstreamModelId && touchedIds.has(sc.upstreamModelId)))
       : [];
+    if (requiresModelPass && targetNodeIds.some(id => !auditTargets.some(n => n.id === id) &&
+        !relevantScorers.some(sc => sc.id === id || sc.upstreamModelId === id))) return noScorer;
     if (!relevantScorers.length) {
       relevantScorers = allScorers.filter(sc => {
         if (!sc.upstreamModelId) return false;
@@ -1021,7 +1092,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         return Boolean((mn && mn.candidateCount > 0) || sc.currentScore != null || dispatchedModeling);
       });
     }
-    if (!relevantScorers.length) return {okToComplete: true, reason: ''};
+    if (!relevantScorers.length) return requiresModelPass ? noScorer : {okToComplete: true, reason: ''};
 
     let lastModelIdx = -1;
     let lastScoreIdx = -1;
@@ -1039,7 +1110,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const unpassed = relevantScorers.filter(sc => !sc.passed);
     if (unpassed.length > 0) {
       const details = unpassed
-        .map(sc => `${sc.id}[${sc.activeStage}]=${sc.currentScore ?? 'unscored'}% < >=${sc.effectiveThreshold}%`)
+        .map(sc => `${sc.id}[${sc.activeStage}]=${sc.currentScore ?? 'unscored'}%, target >=${sc.effectiveThreshold}%${sc.auditVerdict === false ? ' [visual veto]' : sc.auditRequired && sc.auditVerdict == null ? ' [visual review pending]' : ''}`)
         .join('; ');
       return {
         okToComplete: false,
@@ -1049,7 +1120,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     return {okToComplete: true, reason: ''};
   }
 
-  async function runMasterSession({
+  async function executeMaster({
     intentStage = null,
     targetNodeIds = null,
     userMessage = '',
@@ -1060,19 +1131,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     goalMode = false,
     maxGoalRounds = 8,
     freshWorkers = true,
-  } = {}) {
-    await ensureProjectSessionsLoaded();
-    if (masterRun) {
-      const err = Error(
-        locale === 'en'
-          ? 'Master Studio session is already running; wait for completion or stop it first.'
-          : '主控会话正在执行调度中，请等待本轮完成或先点击停止。'
-      );
-      err.statusCode = 409;
-      throw err;
-    }
-
-    const active = sessionMgr?.getState?.()?.active;
+  }, active) {
     if (!active?.path || !fsSync.existsSync(active.path)) {
       const err = Error(
         locale === 'en'
@@ -1112,18 +1171,18 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           : (locale === 'en' ? 'Analyze canvas & advance pipeline automatically' : '智能分析当前画布进度并推进下一步')),
     });
 
-    masterRun = {
-      child: null,
-      aborted: false,
+    // The persisted UI history rolls over at 50; verification needs every dispatch in this run.
+    const allRunDispatches = [];
+    Object.assign(masterRun, {
+      evidence: allRunDispatches,
       goalMode: isGoal,
       goalRound: 0,
       maxGoalRounds: clampedMaxRounds,
       freshWorkers: isFreshWorkers,
-    };
+    });
     broadcastEvent('session-state', {stage: 'master', session: masterSession});
 
     const projectDir = loadedProjectDir || path.dirname(active.path);
-    const runStartDispatchIdx = dispatches.length;
     let goalRoundsRan = 0;
     let goalStatus = isGoal ? 'running' : 'single_turn';
     let previousRoundFeedback = '';
@@ -1137,10 +1196,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       const timeoutSec = Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0;
 
       for (let round = 1; round <= clampedMaxRounds; round++) {
-        if (masterRun.aborted) {
-          goalStatus = 'aborted';
-          break;
-        }
+        assertRunCurrent(masterRun);
+        masterSession.lastResponse = '';
+        const dispatchesBeforeRound = allRunDispatches.length;
         masterRun.goalRound = round;
         goalRoundsRan = round;
 
@@ -1182,8 +1240,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         });
         masterSession.lastPrompt = trimText(prompt);
 
-        const dispatchesBeforeRound = dispatches.length;
-        await runSingleAgyTurn({
+        const turn = await runSingleAgyTurn({
           stageId: 'master',
           projectDir,
           prompt,
@@ -1205,9 +1262,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         }
 
         const roundSummary = await readGraphSummaryForPath(active.path);
-        const respText = String(masterSession.lastResponse || '');
-        const roundDispatches = dispatches.slice(dispatchesBeforeRound);
-        const allRunDispatches = dispatches.slice(runStartDispatchIdx);
+        assertRunCurrent(masterRun);
+        const respText = turn.response;
+        const roundDispatches = allRunDispatches.slice(dispatchesBeforeRound);
 
         if (respText.includes(GOAL_WAITING_USER_MARKER)) {
           goalStatus = 'waiting_user';
@@ -1320,7 +1377,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           freshWorkers: isFreshWorkers,
         });
       }
-      if (!workerRun && sessionMgr?.getState?.()?.request?.status === 'running') {
+      if (!workerRun && masterRun.key === projectKey(sessionMgr?.getState?.()?.active) && sessionMgr?.getState?.()?.request?.status === 'running') {
         await sessionMgr?.finishInternalStageRun?.({ok: false, error: masterSession.lastError}).catch(() => {});
       }
       await persistSessions().catch(() => {});
@@ -1331,12 +1388,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         session: masterSession,
       });
       throw err;
-    } finally {
-      masterRun = null;
     }
   }
 
-  async function runStageSession({
+  async function executeStage({
     stage = null,
     targetNodeIds = null,
     userMessage = '',
@@ -1348,19 +1403,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     effort = '',
     skipAgyAuditForLocalScore = false,
     dispatchedBy = 'direct',
-  } = {}, {withinLoop = false} = {}) {
-    await ensureProjectSessionsLoaded();
-    if (!withinLoop && workerRun) {
-      const err = Error(
-        locale === 'en'
-          ? `Another specialist worker (${workerRun.stage}) is already running.`
-          : `专职子会话（${workerRun.stage}）正在执行，请等待完成或先点击停止。`
-      );
-      err.statusCode = 409;
-      throw err;
-    }
-
-    const active = sessionMgr?.getState?.()?.active;
+  }, active) {
+    const withinLoop = workerRun.loopMode;
+    assertRunCurrent(workerRun);
     if (!active?.path || !fsSync.existsSync(active.path)) {
       const err = Error(
         locale === 'en'
@@ -1431,13 +1476,16 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       error: '',
       logs: [],
     };
+    assertRunCurrent(workerRun);
     dispatches.push(dispatchRec);
+    masterRun?.evidence?.push(dispatchRec);
     if (dispatches.length > MAX_DISPATCH_HISTORY) {
       dispatches = dispatches.slice(-MAX_DISPATCH_HISTORY);
     }
     syncMasterDispatchCard(dispatchRec);
 
     sess.status = 'running';
+    sess.lastResponse = '';
     sess.lastError = '';
     sess.targetNodeIds = lockInfo.targetNodeIds;
     sess.lastRunAt = dispatchRec.startedAt;
@@ -1448,26 +1496,21 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         : `已派发「${AGY_SESSION_STAGES.find(s => s.id === activeStage)?.zh || activeStage}」${effectiveForceNew ? '【纯净新会话】' : ''}子会话（目标 ${lockInfo.targetNodeIds.length} 个节点）…`,
     });
 
-    if (!withinLoop) {
-      workerRun = {stage: activeStage, dispatchId, child: null, aborted: false, loopMode: false};
-    } else if (workerRun) {
-      workerRun.stage = activeStage;
-      workerRun.dispatchId = dispatchId;
-    }
-
-    await sessionMgr?.beginInternalStageRun?.({
-      stage: activeStage,
-      targetNodeIds: lockInfo.targetNodeIds,
-      lockedNodeIds: lockInfo.lockedNodeIds,
-      locale,
-      progress: locale === 'en'
-        ? `[${activeStage}] Worker exporting inputs & running agy CLI...`
-        : `[${activeStage}] 子会话正在导出工程输入并连接 agy CLI…`,
-    });
-    broadcastEvent('dispatch-start', {stage: activeStage, dispatchId, dispatch: dispatchRec});
-    broadcastEvent('session-state', {stage: activeStage, dispatchId, session: sess});
-
+    workerRun.stage = activeStage;
+    workerRun.dispatchId = dispatchId;
     try {
+      await sessionMgr?.beginInternalStageRun?.({
+        stage: activeStage,
+        targetNodeIds: lockInfo.targetNodeIds,
+        lockedNodeIds: lockInfo.lockedNodeIds,
+        locale,
+        progress: locale === 'en'
+          ? `[${activeStage}] Worker exporting inputs & running agy CLI...`
+          : `[${activeStage}] 子会话正在导出工程输入并连接 agy CLI…`,
+      });
+      assertRunCurrent(workerRun);
+      broadcastEvent('dispatch-start', {stage: activeStage, dispatchId, dispatch: dispatchRec});
+      broadcastEvent('session-state', {stage: activeStage, dispatchId, session: sess});
       const inputsDir = path.join(projectDir, 'work', 'graph_inputs');
       await exportInputsForProject(active.path, inputsDir);
 
@@ -1567,10 +1610,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         if (isFollowupWithExistingScores) {
           scoreResults = scorerNodes.map(sc => ({
             scorerNodeId: sc.id,
-            stage: sc.data?.evaluatedStage || 'clay',
+            stage: sc.data?.evaluatedStage || resolveUpstreamMeshNode(g, sc.id)?.params?.stage || 'clay',
             score: sc.data?.currentScore,
-            target_score: sc.data?.targetUsed ?? 88,
-            passed: Boolean(sc.data?.passed),
+            passed: scorerPassed(sc, g),
             metrics: sc.data?.metrics || null,
             defects: sc.data?.defects || [],
             surface_defects: sc.data?.surfaceDefects || [],
@@ -1596,14 +1638,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             if (noBlenderMock) {
               const up = resolveUpstreamMeshNode(g, sc.id);
               const activeStageName = sc.data?.evaluatedStage || up?.params?.stage || 'clay';
-              const effTarget = sc.data?.targetUsed ?? effectiveThresholdForStage(sc, activeStageName);
+              const effTarget = buildGraphStatusSummary(project).nodes.find(n => n.id === sc.id)?.effectiveThreshold;
               const curScore = sc.data?.currentScore ?? null;
               scoreResults.push({
                 scorerNodeId: sc.id,
                 stage: activeStageName,
                 score: curScore,
                 target_score: effTarget,
-                passed: Boolean(sc.data?.passed),
+                passed: scorerPassed(sc, g),
                 metrics: sc.data?.metrics || null,
                 defects: sc.data?.defects || [],
                 surface_defects: sc.data?.surfaceDefects || [],
@@ -1622,7 +1664,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
                 : `正在调用本机 Blender 渲染并定量打分 (${sc.id})…`
             );
             const workScoreDir = path.join(projectDir, 'work', `score_${sc.id}`);
-            const resObj = await runScoreBlenderNode(active.path, sc.id, workScoreDir, active.path);
+            const resObj = await runScoreBlenderNode(active.path, sc.id, workScoreDir, active.path, {requireVisualAudit: !skipAgyAuditForLocalScore});
             scoreResults.push({
               scorerNodeId: sc.id,
               stage: resObj.stage,
@@ -1643,6 +1685,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
         }
 
+        assertRunCurrent(workerRun);
+        const scoreSummary = await readGraphSummaryForPath(active.path);
+        // The reviewer must see the raw quantitative outcome, not a failure caused by its own pending verdict.
+        refreshScoreResults(scoreResults, scoreSummary, {beforeAudit: !skipAgyAuditForLocalScore});
         if (skipAgyAuditForLocalScore) {
           sess.status = 'completed';
           sess.lastResponse = scoreResults
@@ -1711,6 +1757,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       sess.status = 'completed';
       await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
 
+      const graphSummary = await readGraphSummaryForPath(active.path);
+      if (scoreResults) refreshScoreResults(scoreResults, graphSummary);
+      assertRunCurrent(workerRun);
       dispatchRec.status = 'completed';
       dispatchRec.finishedAt = new Date().toISOString();
       dispatchRec.durationMs = Math.max(0, Date.now() - startedMs);
@@ -1722,7 +1771,6 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
       await persistSessions();
       await sessionMgr?.finishInternalStageRun?.({ok: true});
-      const graphSummary = await readGraphSummaryForPath(active.path);
       broadcastEvent('dispatch-complete', {stage: activeStage, dispatchId, dispatch: dispatchRec});
       broadcastEvent('run-complete', {stage: activeStage, dispatchId, session: sess, scoreResults, graphSummary});
       return {
@@ -1753,7 +1801,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       syncMasterDispatchCard(dispatchRec);
 
       await persistSessions().catch(() => {});
-      await sessionMgr?.finishInternalStageRun?.({ok: false, error: sess.lastError});
+      if (workerRun.key === projectKey(sessionMgr?.getState?.()?.active)) {
+        await sessionMgr?.finishInternalStageRun?.({ok: false, error: sess.lastError});
+      }
       broadcastEvent('dispatch-error', {
         stage: activeStage,
         dispatchId,
@@ -1768,21 +1818,21 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         session: sess,
       });
       throw err;
-    } finally {
-      if (!withinLoop) {
-        workerRun = null;
-      }
     }
   }
 
-  async function runClosedLoop({targetNodeId = '', locale = 'zh-CN', maxIterations = null, userMessage = '', dispatchedBy = 'direct'} = {}) {
-    await ensureProjectSessionsLoaded();
-    if (workerRun) {
-      const err = Error(`Another specialist worker (${workerRun.stage}) is already running.`);
-      err.statusCode = 409;
-      throw err;
+  function refreshScoreResults(results, summary, {beforeAudit = false} = {}) {
+    for (const result of results) {
+      const sc = summary?.nodes?.find(n => n.type === 'model_scorer' && n.id === result.scorerNodeId);
+      if (!sc) throw Error(`Cannot verify scorer ${result.scorerNodeId} on disk.`);
+      result.stage = sc.activeStage;
+      result.score = sc.currentScore;
+      result.target_score = sc.effectiveThreshold;
+      if (!(beforeAudit && sc.auditRequired && sc.auditVerdict == null)) result.passed = sc.passed === true;
     }
-    const active = sessionMgr?.getState?.()?.active;
+  }
+
+  async function executeLoop({targetNodeId = '', locale = 'zh-CN', maxIterations = null, userMessage = '', dispatchedBy = 'direct'}, active) {
     if (!active?.path || !fsSync.existsSync(active.path)) {
       throw Error('No active saved project on disk.');
     }
@@ -1797,16 +1847,15 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const scorerNode0 = rawTarget?.type === 'model_scorer' ? rawTarget : resolveDownstreamScorerNode(g0, modelNode0.id);
     const maxIter = Math.max(1, Math.min(12, Number(maxIterations || scorerNode0?.params?.maxIterations || 5)));
 
-    workerRun = {stage: 'clay', dispatchId: '', child: null, aborted: false, loopMode: true};
+    const runLoopStage = params => executeStage({...params, userMessage: params.userMessage || '', forceNewSession: true, freshSession: true, locale, dispatchedBy}, active);
     let lastPassed = false;
     let lastScore = null;
     let lastStage = modelNode0.params?.stage || 'clay';
     let ran = 0;
     const history = [];
 
-    try {
-      for (let iter = 1; iter <= maxIter; iter++) {
-        if (workerRun.aborted) break;
+    for (let iter = 1; iter <= maxIter; iter++) {
+        assertRunCurrent(workerRun);
         const curProj = (await unpackProject(await fs.readFile(active.path))).project;
         const curG = ensureNodeGraph(curProj);
         const curModel = getNode(curG, modelNode0.id);
@@ -1816,10 +1865,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         if (curStage === 'clay_assembly') {
           ran++;
           broadcastEvent('loop-step', {iteration: iter, maxIterations: maxIter, step: 'clay_assembly', stage: 'clay'});
-          const asmOut = await runStageSession(
-            {stage: 'clay', targetNodeIds: [curModel.id], userMessage, forceNewSession: true, freshSession: true, locale, dispatchedBy},
-            {withinLoop: true}
-          );
+          const asmOut = await runLoopStage({stage: 'clay', targetNodeIds: [curModel.id], userMessage});
           history.push({
             iteration: iter,
             workStage: 'clay',
@@ -1837,23 +1883,17 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         const workStage = (curStage === 'coloring' || curStage === 'material') ? 'uv_coloring' : 'clay';
         ran++;
         broadcastEvent('loop-step', {iteration: iter, maxIterations: maxIter, step: 'model', stage: workStage});
-        const workOut = await runStageSession(
-          {stage: workStage, targetNodeIds: [curModel.id], userMessage, forceNewSession: true, freshSession: true, locale, dispatchedBy},
-          {withinLoop: true}
-        );
+        const workOut = await runLoopStage({stage: workStage, targetNodeIds: [curModel.id], userMessage});
         if (workerRun.aborted) break;
 
         if (scorerNode0) {
           broadcastEvent('loop-step', {iteration: iter, maxIterations: maxIter, step: 'scoring', stage: 'scoring'});
-          const scoreOut = await runStageSession(
-            {stage: 'scoring', targetNodeIds: [scorerNode0.id], forceNewSession: true, freshSession: true, locale, dispatchedBy},
-            {withinLoop: true}
-          );
-          const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
-          const latestSc = getNode(ensureNodeGraph(latestProj), scorerNode0.id);
-          lastPassed = Boolean(latestSc?.data?.passed);
-          lastScore = latestSc?.data?.currentScore ?? scoreOut?.scoreResults?.[0]?.score ?? null;
-          const targetScore = latestSc?.data?.targetUsed ?? effectiveThresholdForStage(latestSc || scorerNode0, curStage);
+          const scoreOut = await runLoopStage({stage: 'scoring', targetNodeIds: [scorerNode0.id]});
+          const latestSc = scoreOut.graphSummary?.nodes?.find(n => n.id === scorerNode0.id && n.type === 'model_scorer');
+          if (!latestSc) throw Error('Cannot verify closed-loop scorer on disk.');
+          lastPassed = latestSc.passed === true;
+          lastScore = latestSc.currentScore;
+          const targetScore = latestSc.effectiveThreshold;
           history.push({
             iteration: iter,
             workStage,
@@ -1880,12 +1920,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           });
           break;
         }
-      }
-      const graphSummary = await readGraphSummaryForPath(active.path);
-      return {ok: true, iterations: ran, passed: lastPassed, stage: lastStage, score: lastScore, history, graphSummary};
-    } finally {
-      workerRun = null;
     }
+    const graphSummary = await readGraphSummaryForPath(active.path);
+    return {ok: true, iterations: ran, passed: lastPassed, stage: lastStage, score: lastScore, history, graphSummary};
   }
 
   async function stopActiveRun() {
@@ -1916,8 +1953,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         syncMasterDispatchCard(d);
       }
     }
-    await persistSessions().catch(() => {});
-    await sessionMgr?.finishInternalStageRun?.({ok: false, error: 'Stopped by user'});
+    if (loadedProjectKey === projectKey(sessionMgr?.getState?.()?.active)) {
+      await persistSessions().catch(() => {});
+    }
     return {ok: true, stopped: true, stage: stoppedWorker, stoppedMaster};
   }
 
@@ -2007,6 +2045,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         let params;
         if (contentType.includes('application/octet-stream')) {
           const rawBuf = await readBodyBuffer(req);
+          if (isRunning()) throw conflict('Cannot upload a project during an agy run.');
           await sessionMgr?.saveArchiveBytes?.(rawBuf);
           const tgtHdr = String(req.headers['x-target-nodes'] || '').trim();
           const msgHdr = String(req.headers['x-user-message'] || '').trim();
@@ -2053,6 +2092,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         let params;
         if (contentType.includes('application/octet-stream')) {
           const rawBuf = await readBodyBuffer(req);
+          if (isRunning()) throw conflict('Cannot upload a project during an agy run.');
           await sessionMgr?.saveArchiveBytes?.(rawBuf);
           const tgtHdr = String(req.headers['x-target-nodes'] || '').trim();
           const msgHdr = String(req.headers['x-user-message'] || '').trim();
@@ -2088,8 +2128,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       }
 
       if (pathname === '/api/agy/reset-session' && req.method === 'POST') {
-        await ensureProjectSessionsLoaded();
         const raw = await readBodyBuffer(req, 65536);
+        await ensureProjectSessionsLoaded();
+        if (isRunning()) throw conflict('Cannot reset sessions while an agy run is active.');
         const body = JSON.parse(raw.toString('utf8') || '{}');
         const stageId = String(body.stage || '').trim();
         if (stageId === 'all') {
@@ -2147,12 +2188,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
   function close() {
     for (const runObj of [workerRun, masterRun]) {
+      if (runObj) runObj.aborted = true;
       if (runObj?.child && !runObj.child.killed) {
         try { runObj.child.kill('SIGTERM'); } catch {}
       }
     }
-    workerRun = null;
-    masterRun = null;
     for (const client of [...sseClients]) {
       try { client.end(); } catch {}
     }
@@ -2161,6 +2201,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
   return {
     handleAgyRequest,
+    isRunning,
     runMasterSession,
     runStageSession,
     runClosedLoop,

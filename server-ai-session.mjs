@@ -160,20 +160,21 @@ export function createSessionManager(options = {}) {
   }
 
   async function syncActiveFromDiskIfChanged({broadcast = false} = {}) {
-    if (!state.active?.path) return false;
+    const observed = state.active;
+    if (!observed?.path || switchingProject) return false;
     let st;
     try {
-      st = await fs.stat(state.active.path);
+      st = await fs.stat(observed.path);
     } catch {
       return false;
     }
-    if (!st.isFile()) return false;
+    if (!st.isFile() || state.active !== observed || switchingProject) return false;
     ensureActiveDirectoryWatcher();
     if (st.mtimeMs === lastKnownMtimeMs && st.size === lastKnownSize) return false;
 
     let diskBytes;
     try {
-      diskBytes = await fs.readFile(state.active.path);
+      diskBytes = await fs.readFile(observed.path);
     } catch {
       return false;
     }
@@ -185,6 +186,7 @@ export function createSessionManager(options = {}) {
       return false;
     }
     const newSha = await sha256BufferAsync(diskBytes);
+    if (state.active !== observed || switchingProject || manifest.id !== observed.id) return false;
     lastKnownMtimeMs = st.mtimeMs;
     lastKnownSize = st.size;
     if (newSha === state.active.sha256) return false;
@@ -265,8 +267,33 @@ export function createSessionManager(options = {}) {
     }
   }
 
+  // Reserve before any asynchronous I/O. agy checks the same reservation on startup.
+  let switchingProject = false;
+  function assertProjectStable() {
+    if (switchingProject) throw Object.assign(Error('Project switch in progress / 正在切换工程'), {statusCode: 409});
+  }
+
+  async function withProjectSwitch(action, allowSameProjectSave = false) {
+    assertProjectStable();
+    if (!allowSameProjectSave && options.isAgyRunning?.()) {
+      throw Object.assign(Error('Stop the running agy task before switching projects / 请先停止正在运行的 agy 任务再切换工程'), {statusCode: 409});
+    }
+    switchingProject = true;
+    try {
+      return await action();
+    } finally {
+      switchingProject = false;
+    }
+  }
+
   async function saveArchiveBytes(rawBuffer, {validateFull = false, clearRequest = false} = {}) {
     const project = validateFull ? (await unpackProject(rawBuffer)).project : readProjectManifestFast(rawBuffer);
+    assertProjectStable();
+    const save = () => persistArchive(rawBuffer, project, clearRequest);
+    return withProjectSwitch(save, !clearRequest && state.active?.id === project.id);
+  }
+
+  async function persistArchive(rawBuffer, project, clearRequest) {
     const destFile = await resolveProjectFileForSave(project);
     const projFolder = path.dirname(destFile);
     await fs.mkdir(path.join(projFolder, 'work'), {recursive: true});
@@ -431,12 +458,16 @@ export function createSessionManager(options = {}) {
 
       // 3. Save current frontend project to disk (`Projects/<Name>_<id8>/project.mgem`)
       if (pathname === '/api/session/save' && (req.method === 'PUT' || req.method === 'POST')) {
-        await syncActiveFromDiskIfChanged({broadcast: false});
         const raw = await readBodyBuffer(req);
+        await syncActiveFromDiskIfChanged({broadcast: false});
         const baseSha = String(req.headers['x-base-sha256'] || '').trim().toLowerCase();
         if (baseSha && state.active?.sha256) {
           const incomingManifest = readProjectManifestFast(raw);
-          if (state.active.id === incomingManifest.id && state.active.sha256.toLowerCase() !== baseSha) {
+          if (state.active.id !== incomingManifest.id) {
+            sendJson(409, {error: 'Project changed during save / 保存期间工程已切换'});
+            return true;
+          }
+          if (state.active.sha256.toLowerCase() !== baseSha) {
             sendJson(409, {
               error: 'Active project on disk was updated externally by AI Agent.',
               code: 'DISK_UPDATED_EXTERNALLY',
@@ -453,8 +484,9 @@ export function createSessionManager(options = {}) {
 
       // 3b. Fast manifest-only update (`project.json` ~4 KB) when binary documents are unchanged — zero UI-thread zipSync!
       if (pathname === '/api/session/save-manifest' && req.method === 'PATCH') {
-        await syncActiveFromDiskIfChanged({broadcast: false});
         const rawJson = await readBodyBuffer(req, 8 * 1024 * 1024);
+        await syncActiveFromDiskIfChanged({broadcast: false});
+        const snapshot = state.active;
         const incoming = JSON.parse(rawJson.toString('utf8'));
         incoming.format = 'morphogem-project';
         incoming.version = 2;
@@ -493,6 +525,11 @@ export function createSessionManager(options = {}) {
         }
         nextEntries['project.json'] = Buffer.from(JSON.stringify(incoming, null, 2), 'utf8');
         const updatedArchive = Buffer.from(zipStoreBytes(nextEntries));
+        await syncActiveFromDiskIfChanged({broadcast: false});
+        if (state.active !== snapshot) {
+          sendJson(409, {error: 'Project changed during save / 保存期间工程已更改', code: 'DISK_UPDATED_EXTERNALLY', active: state.active, request: state.request});
+          return true;
+        }
         const {active} = await saveArchiveBytes(updatedArchive);
         sendJson(200, {ok: true, active, request: state.request});
         return true;
@@ -522,21 +559,23 @@ export function createSessionManager(options = {}) {
           sendJson(404, {error: 'Project file not found in Projects directory'});
           return true;
         }
-        const raw = await fs.readFile(targetPath);
-        const {project} = await unpackProject(raw);
-        await refreshActiveDiskStat(targetPath);
-        state.active = {
-          id: project.id,
-          name: project.name,
-          path: targetPath,
-          directory: path.dirname(targetPath),
-          sha256: sha256Hex(raw),
-          updatedAt: new Date().toISOString(),
-        };
-        state.request = null;
-        await persistState();
-        ensureActiveDirectoryWatcher();
-        broadcastSessionEvent('open-recent');
+        await withProjectSwitch(async () => {
+          const raw = await fs.readFile(targetPath);
+          const {project} = await unpackProject(raw);
+          await refreshActiveDiskStat(targetPath);
+          state.active = {
+            id: project.id,
+            name: project.name,
+            path: targetPath,
+            directory: path.dirname(targetPath),
+            sha256: sha256Hex(raw),
+            updatedAt: new Date().toISOString(),
+          };
+          state.request = null;
+          await persistState();
+          ensureActiveDirectoryWatcher();
+          broadcastSessionEvent('open-recent');
+        });
         sendJson(200, {ok: true, active: state.active});
         return true;
       }
@@ -550,6 +589,10 @@ export function createSessionManager(options = {}) {
           ? targetHeader.split(',').map(s => s.trim()).filter(Boolean)
           : null;
 
+        if (options.isAgyRunning?.()) {
+          sendJson(409, {error: 'An agy task is running / agy 任务正在运行'});
+          return true;
+        }
         const {project, active} = await saveArchiveBytes(raw);
         const {targetNodeIds, lockedNodeIds} = computeLockedNodesForViews(project.nodeGraph, requestedTargets);
         const reqId = crypto.randomUUID();
@@ -736,7 +779,7 @@ export function createSessionManager(options = {}) {
       sendJson(404, {error: 'Unknown session endpoint'});
       return true;
     } catch (err) {
-      sendJson(400, {error: err?.message || String(err)});
+      sendJson(err?.statusCode || 400, {error: err?.message || String(err)});
       return true;
     }
   }
@@ -824,6 +867,7 @@ export function createSessionManager(options = {}) {
     projectsDir,
     stateFile,
     getState: () => state,
+    assertProjectStable,
     saveArchiveBytes,
     syncActiveFromDiskIfChanged,
     beginInternalStageRun,

@@ -1,0 +1,122 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import vm from 'node:vm';
+
+const read = file => readFileSync(new URL(`../desktop/${file}`, import.meta.url), 'utf8');
+const main = read('main.mjs');
+const installer = read('build/installer.nsh');
+const tx = read('build/payload-transaction.nsh');
+const hooks = read('build/builder-hooks.nsh');
+function between(start, end) {
+  const from = main.indexOf(start), to = main.indexOf(end, from);
+  assert.ok(from >= 0 && to > from);
+  return main.slice(from, to);
+}
+
+// Exercise the actual main-process functions without starting Electron, touching
+// user settings, accessing the network, or ever executing an installer.
+const semver = between('function compareSemver', 'function hasPackagedUpdateConfig');
+test('SemVer prerelease precedence, build metadata and invalid input', () => {
+  const compare = vm.runInNewContext(`${semver}\ncompareSemver`);
+  const versions = ['1.9.9', '2.0.0-alpha', '2.0.0-alpha.1', '2.0.0-alpha.beta', '2.0.0-beta',
+    '2.0.0-beta.2', '2.0.0-beta.10', '2.0.0-beta.9007199254740992', '2.0.0-beta.9007199254740993',
+    '2.0.0-rc.1', '2.0.0', '2.0.1-beta', '2.10.0'];
+  versions.forEach((a, i) => versions.forEach((b, j) => assert.equal(compare(a, b), Math.sign(i - j))));
+  assert.equal(compare('v2.6.0-beta.1+abc', '2.6.0-beta.1+123'), 0);
+  for (const value of ['3.0', '3.0.0-beta.01', '3.0.0+', '3.00.1', null]) {
+    assert.ok(!(compare(value, '2.0.0') > 0));
+  }
+});
+
+function harness() {
+  const handlers = {}, calls = [], latest = '2.6.0-beta.2';
+  const uiState = { update: { status: 'downloaded', version: '2.6.0-beta.1' } };
+  const autoUpdater = {
+    installerPath: 'mock',
+    checkForUpdates: async () => ({ isUpdateAvailable: true, updateInfo: { version: latest } }),
+    downloadUpdate: async () => { calls.push('download'); uiState.update = { status: 'downloaded', version: latest }; },
+    quitAndInstall: () => calls.push('quit'),
+  };
+  const ctx = {
+    autoUpdater, uiState, cleanupStarted: false, cleanupFinished: false,
+    hasPackagedUpdateConfig: () => true, fsSync: { existsSync: () => true },
+    fetchLatestVersionFromCdnYml: async () => ({ version: latest }),
+    ipcMain: { handle: (name, handler) => { handlers[name] = handler; } },
+    pushUiState() {}, shutdownServicesFast: () => calls.push('shutdown'), setImmediate: fn => fn(),
+  };
+  vm.runInNewContext(semver + between('let manualAutoDownloadPending', 'function setupAutoUpdater') +
+    between("ipcMain.handle('desktop:download-update'", "ipcMain.handle('desktop:reveal-last-download'"), ctx);
+  return { calls, ctx, autoUpdater, uiState, install: handlers['desktop:install-update'], download: handlers['desktop:download-update'] };
+}
+
+for (const failure of ['check', 'absent', 'stale', 'download']) {
+  test(`replacement ${failure} failure never shuts down services or launches a stale package`, async () => {
+    const { autoUpdater, calls, install, uiState, ctx } = harness();
+    const reject = async () => { throw new Error('offline'); };
+    if (failure === 'check') autoUpdater.checkForUpdates = reject;
+    if (failure === 'absent') autoUpdater.checkForUpdates = async () => null;
+    if (failure === 'stale') autoUpdater.checkForUpdates = async () => ({ isUpdateAvailable: true, updateInfo: { version: '2.6.0-beta.1' } });
+    if (failure === 'download') autoUpdater.downloadUpdate = reject;
+    assert.equal(await install(), false);
+    assert.equal(ctx.cleanupStarted, false);
+    assert.deepEqual(calls, []);
+    assert.equal(uiState.update.status, 'error');
+    assert.equal(await install(), false);
+  });
+}
+
+test('replacement requires confirmation, concurrent clicks cannot launch twice', async () => {
+  const { install, calls } = harness();
+  assert.deepEqual(await Promise.all([install(), install()]), [false, false]);
+  assert.deepEqual(calls, ['download']);
+  assert.equal(await install(), true);
+  assert.deepEqual(calls, ['download', 'quit']);
+  assert.match(main, /autoUpdater\.autoInstallOnAppQuit = false/);
+});
+
+test('offline probe allows only an existing cached installer', async () => {
+  for (const exists of [true, false]) {
+    const { ctx, install, calls } = harness();
+    ctx.fetchLatestVersionFromCdnYml = async () => { throw new Error('timeout'); };
+    ctx.fsSync.existsSync = () => exists;
+    assert.equal(await install(), exists);
+    assert.deepEqual(calls, exists ? ['quit'] : []);
+  }
+});
+
+test('explicit download does not reuse stale metadata after a failed recheck', async () => {
+  const { download, uiState, autoUpdater, calls } = harness();
+  uiState.update.status = 'available';
+  autoUpdater.checkForUpdates = async () => null;
+  assert.equal(await download(), false);
+  assert.deepEqual(calls, []);
+});
+
+const payload = [...installer.matchAll(/!insertmacro \$\{action\} "([^"]+)"/g)].map(m => m[1]);
+test('NSIS limits mutation to the shared payload and private staging area', () => {
+  assert.equal(payload.length, new Set(payload).size);
+  for (const name of ['${APP_EXECUTABLE_FILENAME}', '${UNINSTALL_FILENAME}', 'resources', 'locales', 'vk_swiftshader_icd.json']) assert.ok(payload.includes(name));
+  for (const name of ['Projects', 'Exports', 'Mods', 'userdata', 'tools', 'LICENSE', 'custom.json', 'custom.dll']) assert.ok(!payload.includes(name));
+  assert.doesNotMatch(payload.join(''), /[*?\\/]/);
+  for (const line of (installer + tx + hooks).split('\n')) {
+    if (/^\s*(?:Delete|RMDir)\b/i.test(line)) assert.equal(line.trim(), 'RMDir /r "$mgStage"');
+  }
+  assert.match(tx, /!macroundef uninstallOldVersion/);
+  assert.doesNotMatch(hooks, /\bCall uninstallOldVersion|ExecWait/);
+  assert.match(tx, /ReadRegStr .* HKCU .* InstallLocation/);
+  assert.match(tx, /ReadRegStr .* HKLM .* InstallLocation/);
+  assert.match(tx, /mgCheckLocation[\s\S]*CreateDirectoryW[\s\S]*mgPayload mgRequire[\s\S]*mgPayload mgBackup[\s\S]*mgPayload mgPublish/);
+});
+
+test('NSIS journals only successful moves, unwinds published files before restoring old files', () => {
+  assert.match(tx, /IfErrors mgRollback\s+Push "\$\{name\}"/);
+  assert.match(tx, /IfErrors mgUnpublish\s+Push "\$\{name\}"/);
+  assert.match(tx, /mgUndo mgUnpublish "\$mgRoot" "\$mgStage\\new"[\s\S]*mgUndo mgRollback "\$mgStage\\old" "\$mgRoot"/);
+  assert.match(tx, /\$mgFailed != 0[\s\S]*Goto mgAbort[\s\S]*mgDiscard:[\s\S]*mgAbort:[\s\S]*SetErrorLevel 2\s+Abort/);
+});
+
+test('optional clean electron-builder output matches the mandatory NSIS payload', { skip: !process.env.MG_TEST_UNPACKED }, () => {
+  const expected = payload.filter(name => name !== '${UNINSTALL_FILENAME}').map(name => name.replace('${APP_EXECUTABLE_FILENAME}', 'MorphoGem.exe'));
+  assert.deepEqual(readdirSync(process.env.MG_TEST_UNPACKED).sort(), expected.sort());
+});

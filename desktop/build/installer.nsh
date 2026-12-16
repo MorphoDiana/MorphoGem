@@ -1,5 +1,28 @@
-# MorphoGem Custom NSIS Lifecycle Hooks
-# Preserves user subfolders ($INSTDIR\Projects, Exports, Mods, userdata) across all updates and uninstalls.
+# Shared by upgrades and standalone uninstall. Only these Electron payloads
+# belong to us. Never enumerate the install root or stage user data.
+!macro mgPayload action
+  !insertmacro ${action} "${APP_EXECUTABLE_FILENAME}"
+  !insertmacro ${action} "${UNINSTALL_FILENAME}"
+  !insertmacro ${action} "LICENSE.electron.txt"
+  !insertmacro ${action} "LICENSES.chromium.html"
+  !insertmacro ${action} "chrome_100_percent.pak"
+  !insertmacro ${action} "chrome_200_percent.pak"
+  !insertmacro ${action} "d3dcompiler_47.dll"
+  !insertmacro ${action} "ffmpeg.dll"
+  !insertmacro ${action} "icudtl.dat"
+  !insertmacro ${action} "libEGL.dll"
+  !insertmacro ${action} "libGLESv2.dll"
+  !insertmacro ${action} "resources.pak"
+  !insertmacro ${action} "snapshot_blob.bin"
+  !insertmacro ${action} "v8_context_snapshot.bin"
+  !insertmacro ${action} "vk_swiftshader.dll"
+  !insertmacro ${action} "vk_swiftshader_icd.json"
+  !insertmacro ${action} "vulkan-1.dll"
+  !insertmacro ${action} "locales"
+  !insertmacro ${action} "resources"
+!macroend
+
+!include "${BUILD_RESOURCES_DIR}\payload-transaction.nsh"
 
 !macro customInstall
   CreateDirectory "$INSTDIR\Projects"
@@ -9,19 +32,5 @@
 !macroend
 
 !macro customRemoveFiles
-  SetOutPath $TEMP
-  RMDir /r "$INSTDIR\resources"
-  RMDir /r "$INSTDIR\locales"
-  RMDir /r "$INSTDIR\swiftshader"
-  Delete "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
-  Delete "$INSTDIR\${UNINSTALL_FILENAME}"
-  Delete "$INSTDIR\*.dll"
-  Delete "$INSTDIR\*.pak"
-  Delete "$INSTDIR\*.bin"
-  Delete "$INSTDIR\*.dat"
-  Delete "$INSTDIR\*.json"
-  Delete "$INSTDIR\LICENSE*"
-  Delete "$INSTDIR\uninstallerIcon.ico"
-  # Non-recursive RMDir: cleans up $INSTDIR only if empty; keeps Projects/Exports/Mods/userdata intact!
-  RMDir "$INSTDIR"
+  !insertmacro mgTransaction
 !macroend

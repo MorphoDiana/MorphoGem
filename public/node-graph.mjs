@@ -64,6 +64,58 @@ export function computeViewsSignature(node) {
     .join('|');
 }
 
+// Audit booleans are historical snapshots. Recheck current inputs and policy at every gate.
+function auditThreshold(value) {
+  return Number.isFinite(Number(value)) ? Math.max(60, Math.min(98, Number(value))) : 85;
+}
+
+export function splitAuditPassed(node) {
+  const audit = node?.data?.splitAudit;
+  const sha = node?.data?.image?.sha256;
+  return Boolean(sha && audit?.imageSha256 === sha && !audit.hasHallucinatedBase && !audit.bomOverGrouped &&
+    Number.isFinite(audit.score) && audit.score >= auditThreshold(node.params?.splitThreshold));
+}
+
+export function viewsAuditPassed(node) {
+  const audit = node?.data?.viewsAudit;
+  return Boolean(audit?.viewsSignature && audit.viewsSignature === computeViewsSignature(node) &&
+    getViewKeysForNode(node).every(key => node.data.views?.[key]?.sha256) && !audit.hasFatalMisalignment &&
+    Number.isFinite(audit.score) && audit.score >= auditThreshold(node.params?.viewsThreshold));
+}
+
+export function scorerPassed(node, graph = null) {
+  const d = node?.data;
+  if (!Number.isFinite(d?.currentScore) || d.quantRejected || d.aiAudit?.passedVerdict === false) return false;
+  if (d.auditRequired && d.aiAudit?.passedVerdict !== true) return false;
+  if (d.currentScore < effectiveThresholdForStage(node, d.evaluatedStage || 'clay')) return false;
+  // A historical failure is reversible only if it was a threshold miss, not a veto.
+  if (d.passed !== true && !(d.passed === false && d.currentScore < d.targetUsed)) return false;
+  if (graph && d.completedStamp) {
+    // Auto-advance changes the stage and editing a threshold changes the target, not the scored inputs.
+    try {
+      const previous = JSON.parse(d.completedStamp);
+      const current = JSON.parse(nodeInputStamp(graph, node.id));
+      if (previous[0] !== 'model_scorer' || previous[1] !== current[1] ||
+          JSON.stringify(previous[4]) !== JSON.stringify(current[4]) ||
+          JSON.stringify(previous[5] ?? []) !== JSON.stringify(current[5])) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function scorerAllStagesPassed(node, graph) {
+  if (!scorerPassed(node, graph) || node.data.evaluatedStage !== 'material') return false;
+  const model = resolveUpstreamMeshNode(graph, node.id);
+  const done = model?.data?.completedStages;
+  if (!done || (shouldUseClayAssemblyStage(graph, model) && !done.clay_assembly)) return false;
+  return ['clay', 'coloring', 'material'].every(stage => {
+    const score = model.data.stageScores?.[stage] ?? model.data.stageHistory?.[stage]?.score;
+    return done[stage] && Number.isFinite(score) && score >= effectiveThresholdForStage(node, stage);
+  });
+}
+
 export function normalizeNormalizedBbox(raw) {
   if (!Array.isArray(raw) || raw.length !== 4) return null;
   const nums = raw.map(v => Number(v));
@@ -2311,6 +2363,7 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
       curStage,
       effectiveThresholdForStage(node, curStage),
       viewHashes,
+      (selMesh?.resources || []).map(doc => doc.sha256 || doc.path),
     ]);
   }
   if (node.type === 'tripo_mesh') {
@@ -2426,10 +2479,7 @@ export function nodeStatus(graph, nodeId) {
         return {state: 'waiting', label: '等待整机正交多视图生成'};
       }
       if (!guideBal.data?.confirmed && guideBal.params?.enableViewsAudit) {
-        const balSig = computeViewsSignature(guideBal);
-        const balVa = guideBal.data?.viewsAudit;
-        const balPassed = Boolean(balVa && balSig && balVa.viewsSignature === balSig && balVa.passed);
-        if (!balPassed) {
+        if (!viewsAuditPassed(guideBal)) {
           return {state: 'waiting', label: '等待整机多视图结构评分通过'};
         }
       }
@@ -2488,7 +2538,7 @@ export function nodeStatus(graph, nodeId) {
           label: `${revLabel} · 待结构打分审计`,
         };
       }
-      if (!sa.passed) {
+      if (!splitAuditPassed(node)) {
         const scLbl = sa.score != null ? `${sa.score}%` : '--%';
         return {
           state: 'dirty',
@@ -2531,7 +2581,7 @@ export function nodeStatus(graph, nodeId) {
       if (srcNode.params?.requireConfirm && !srcNode.data?.confirmed) {
         return {state: 'waiting', label: '等待上游拆分件确认定稿'};
       }
-      if (srcNode.params?.enableSplitAudit && !srcNode.data?.confirmed && !srcNode.data?.splitAudit?.passed) {
+      if (srcNode.params?.enableSplitAudit && !srcNode.data?.confirmed && !splitAuditPassed(srcNode)) {
         return {state: 'waiting', label: '等待上游拆分件结构审计通过'};
       }
     }
@@ -2552,7 +2602,7 @@ export function nodeStatus(graph, nodeId) {
       return {
         state: 'ready',
         confirmed: true,
-        viewsAuditPassed: Boolean(vaFresh && va.passed),
+        viewsAuditPassed: viewsAuditPassed(node),
         label: `${readyLabel} · ✓ 已确认定稿`,
       };
     }
@@ -2568,7 +2618,7 @@ export function nodeStatus(graph, nodeId) {
           label: `${readyLabel} · 待多视结构打分`,
         };
       }
-      if (!va.passed) {
+      if (!viewsAuditPassed(node)) {
         const scLbl = va.score != null ? `${va.score}%` : '--%';
         const repList = Array.isArray(va.repairViews) && va.repairViews.length ? ` (${va.repairViews.slice(0, 3).join(',')})` : '';
         return {
@@ -2598,7 +2648,7 @@ export function nodeStatus(graph, nodeId) {
     const viewsReady = pv && pv.type === 'part_views' && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256);
     const pvAuditBlocked = Boolean(
       pv && pv.type === 'part_views' && pv.params?.enableViewsAudit && !pv.data?.confirmed &&
-      !(pv.data?.viewsAudit?.passed && pv.data.viewsAudit.viewsSignature === computeViewsSignature(pv))
+      !viewsAuditPassed(pv)
     );
     const hasMesh = Array.isArray(node.data?.candidates) && node.data.candidates.length > 0;
     const stage = BLENDER_MODEL_STAGES.includes(node.params?.stage) ? node.params.stage : 'clay';
@@ -2613,7 +2663,11 @@ export function nodeStatus(graph, nodeId) {
     const completed = node.data?.completedStages || {};
     if (!viewsReady && !hasMesh) return {state: 'waiting', label: '等待上游多视图就绪'};
     if (pvAuditBlocked && !hasMesh) return {state: 'waiting', label: '等待上游单件多视图结构评分通过'};
-    if (completed.clay && (completed.clay_assembly || !useClayAsm) && completed.coloring && completed.material && hasMesh) {
+    const scorer = resolveDownstreamScorerNode(graph, nodeId);
+    if (hasMesh && scorer?.data?.currentScore != null && !scorerPassed(scorer, graph)) {
+      return {state: 'dirty', label: `${scorer.data.evaluatedStage || stage} ${scorer.data.currentScore}% · 待复核`};
+    }
+    if (hasMesh && (scorer ? scorerAllStagesPassed(scorer, graph) : completed.clay && (completed.clay_assembly || !useClayAsm) && completed.coloring && completed.material)) {
       return {state: 'ready', label: useClayAsm ? '四阶建模已全部达标 ✓' : '三阶建模已全部达标 ✓'};
     }
     if (stage === 'clay_assembly') {
@@ -2624,10 +2678,6 @@ export function nodeStatus(graph, nodeId) {
       return {state: 'ready', label: '白模拼接已确认 · 可进入分件上色'};
     }
     if (!hasMesh) return {state: 'dirty', label: `${stageName} · 待 BlenderMCP 建模`};
-    const scorer = resolveDownstreamScorerNode(graph, nodeId);
-    if (scorer && scorer.data?.currentScore != null && !scorer.data?.passed && scorer.data?.evaluatedStage === stage) {
-      return {state: 'dirty', label: `${stageName} ${scorer.data.currentScore}% · 待继续迭代`};
-    }
     if (!completed[stage]) {
       return {state: 'dirty', label: `${stageName} · 待打分达标`};
     }
@@ -2643,7 +2693,7 @@ export function nodeStatus(graph, nodeId) {
     const viewsReady = pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256);
     const pvAuditBlocked = Boolean(
       pv && pv.type === 'part_views' && pv.params?.enableViewsAudit && !pv.data?.confirmed &&
-      !(pv.data?.viewsAudit?.passed && pv.data.viewsAudit.viewsSignature === computeViewsSignature(pv))
+      !viewsAuditPassed(pv)
     );
     const upHasMesh = Array.isArray(upMesh?.data?.candidates) && upMesh.data.candidates.length > 0;
     const curStage = upMesh?.params?.stage || 'clay';
@@ -2658,22 +2708,25 @@ export function nodeStatus(graph, nodeId) {
     if (!viewsReady && !upHasMesh) return {state: 'waiting', label: '等待上游建模与视图'};
     if (pvAuditBlocked && !upHasMesh) return {state: 'waiting', label: '等待上游单件多视图结构评分通过'};
     if (!upHasMesh) return {state: 'waiting', label: `等待${stageName}模型产出 (阈值≥${threshold}%)`};
+    if (node.data?.currentScore != null && !scorerPassed(node, graph)) {
+      const stage = node.data.evaluatedStage || curStage;
+      const reason = node.data.auditRequired && !node.data.aiAudit ? '等待视觉审核' :
+        node.data.aiAudit?.passedVerdict === false ? '视觉审核未通过' : `目标 ≥ ${effectiveThresholdForStage(node, stage)}% · 待复核`;
+      return {state: 'dirty', label: `${stage} ${node.data.currentScore}% · ${reason}`};
+    }
     if (curStage === 'clay_assembly') {
       const doneFit = Boolean(upMesh?.data?.completedStages?.clay_assembly);
       return doneFit
         ? {state: 'ready', label: '白模拼接已确认 · 保持分件进入上色'}
         : {state: 'waiting', label: '白模已达标 · 等待白模拼接对位确认'};
     }
-    if (node.data?.allStagesPassed) {
+    if (scorerAllStagesPassed(node, graph)) {
       const sc = node.data?.currentScore != null ? `${node.data.currentScore}%` : `≥${threshold}%`;
       const lbl = shouldUseClayAssemblyStage(graph, upMesh) ? '四阶已达标封板' : '三阶已达标封板';
       return {state: 'ready', label: `${lbl} (${sc}) ✓`};
     }
     if (node.data?.currentScore == null) {
       return {state: 'dirty', label: `待打分检视 (目标≥${threshold}%)`};
-    }
-    if (node.data.evaluatedStage === curStage && !node.data.passed) {
-      return {state: 'dirty', label: `${stageName} ${node.data.currentScore}% < ${threshold}% · 待修补`};
     }
     if (node.data.evaluatedStage !== curStage) {
       return {state: 'dirty', label: `已解锁${stageName}阶段 · 待评分 (≥${threshold}%)`};
@@ -3136,7 +3189,7 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
     if (!idFilter && dirtyScorers.length === 0) {
       const auditDesigns = designNodes.filter(pd => {
         const st = nodeStatus(graph, pd.id);
-        return Boolean(pd.data?.image?.sha256) && !pd.data?.confirmed && (st.needsSplitAudit || (pd.params?.enableSplitAudit && !pd.data?.splitAudit?.passed));
+        return Boolean(pd.data?.image?.sha256) && !pd.data?.confirmed && (st.needsSplitAudit || (pd.params?.enableSplitAudit && !splitAuditPassed(pd)));
       });
       if (auditDesigns.length > 0) {
         return {stage: 'scoring', subStage: 'split_audit', targets: auditDesigns, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
@@ -3490,9 +3543,9 @@ export function connectedAssemblyMeshes(graph, assemblyNodeId = null) {
           ? {
               stage: scorerNode.data?.evaluatedStage || mn.params?.stage || 'clay',
               score: scorerNode.data?.currentScore ?? null,
-              targetScore: effectiveThresholdForStage(scorerNode, mn.params?.stage || 'clay'),
-              passed: Boolean(scorerNode.data?.passed),
-              allStagesPassed: Boolean(scorerNode.data?.allStagesPassed),
+              targetScore: effectiveThresholdForStage(scorerNode, scorerNode.data?.evaluatedStage || mn.params?.stage || 'clay'),
+              passed: scorerPassed(scorerNode, graph),
+              allStagesPassed: scorerAllStagesPassed(scorerNode, graph),
             }
           : null,
         index: idx++,

@@ -18,6 +18,7 @@ import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {unpackProject, packProject} from '../public/mgem-project.mjs';
 import {
+  BLENDER_MODEL_STAGES,
   GRAPH_VIEWS_4,
   ensureNodeGraph,
   getNode,
@@ -29,7 +30,7 @@ import {
   pruneUnusedGraphDocuments,
 } from '../public/node-graph.mjs';
 import {findBlender, atomicWrite} from '../server-blender.mjs';
-import {applyBlenderStageRegistration} from './node-graph-cli.mjs';
+import {advanceApprovedStage, applyBlenderStageRegistration, invalidateStageCompletion} from './node-graph-cli.mjs';
 
 const CLI_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LIVE_BRIDGE_PORT = Number(process.env.ATOMIC_BLENDER_MCP_PORT || 9879);
@@ -508,19 +509,46 @@ export async function runWriteScoringAudit(projectPath, scorerOrModelNodeId, aud
     ? JSON.parse(await fs.readFile(path.resolve(auditJsonOrObj), 'utf8'))
     : (auditJsonOrObj || {});
 
+  if (typeof rawAudit?.passedVerdict !== 'boolean') {
+    throw Error('passedVerdict must be a boolean');
+  }
+  const modelNode = resolveUpstreamMeshNode(g, scorerNode.id);
+  if (modelNode?.type !== 'blender_model') throw Error('Missing upstream blender_model');
+  // Auto-advance changes the model stage before the visual audit arrives.
+  const evaluatedStage = scorerNode.data?.evaluatedStage || modelNode.params.stage;
+  if (!BLENDER_MODEL_STAGES.includes(evaluatedStage) ||
+      [rawAudit.evaluatedStage, rawAudit.stage].some(s => s !== undefined && s !== evaluatedStage)) {
+    throw Error(`Scoring audit stage mismatch: expected evaluatedStage ${evaluatedStage}`);
+  }
+
+  if (rawAudit.iteration !== undefined && rawAudit.iteration !== scorerNode.data?.iteration) {
+    throw Error('Stale scoring audit / 评分轮次已更改');
+  }
   const auditRecord = {
+    iteration: scorerNode.data?.iteration,
     summary: String(rawAudit.auditSummary || rawAudit.summary || '').trim().slice(0, 1200),
-    passedVerdict: rawAudit.passedVerdict !== undefined ? Boolean(rawAudit.passedVerdict) : Boolean(scorerNode.data?.passed),
+    passedVerdict: rawAudit.passedVerdict,
     repairActions: Array.isArray(rawAudit.repairActions)
       ? rawAudit.repairActions.map(s => String(s || '').trim().slice(0, 400)).filter(Boolean).slice(0, 12)
       : [],
     recommendedFixPrompt: String(rawAudit.recommendedFixPrompt || '').trim().slice(0, 1500),
-    evaluatedStage: String(rawAudit.evaluatedStage || scorerNode.data?.evaluatedStage || 'clay'),
+    evaluatedStage,
     updatedAt: new Date().toISOString(),
   };
 
   scorerNode.data ??= {};
   scorerNode.data.aiAudit = auditRecord;
+  if (auditRecord.passedVerdict && scorerNode.data.auditRequired) {
+    advanceApprovedStage(g, modelNode, scorerNode, evaluatedStage);
+  } else if (!auditRecord.passedVerdict) {
+    // Preserve the quantitative score and history. Only a fresh score can advance again.
+    scorerNode.data.passed = false;
+    scorerNode.data.allStagesPassed = false;
+    invalidateStageCompletion(modelNode, evaluatedStage);
+    if (BLENDER_MODEL_STAGES.indexOf(modelNode.params.stage) > BLENDER_MODEL_STAGES.indexOf(evaluatedStage)) {
+      modelNode.params.stage = evaluatedStage;
+    }
+  }
 
   pruneUnusedGraphDocuments(p, files);
   const packed = await packProject(p, files);

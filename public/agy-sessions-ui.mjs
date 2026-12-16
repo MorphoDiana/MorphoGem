@@ -71,8 +71,8 @@ export function initAgySessionsUI(hooks = {}) {
     <div class="agy-meta-bar">
       <div class="agy-meta-badges">
         <span id="agyConvBadge" class="agy-conv-badge" title="">新主会话</span>
-        <span id="agyTurnsBadge" class="agy-stat-badge">0 轮</span>
-        <span id="agyTokensBadge" class="agy-stat-badge">0 tok</span>
+        <span id="agyTurnsBadge" class="agy-stat-badge" hidden></span>
+        <span id="agyTokensBadge" class="agy-stat-badge" hidden></span>
       </div>
       <div class="agy-meta-actions">
         <button type="button" id="agyDrawerRunStageBtn" class="ng-btn primary">✨ 智能推进</button>
@@ -167,26 +167,22 @@ export function initAgySessionsUI(hooks = {}) {
     return getLocale() === 'en' ? def.en : def.zh;
   }
 
-  function inspectedDispatchObj() {
-    if (!inspectedDispatchId || activeTab === 'master') return null;
-    const found = (sessionsState.dispatches || []).find(d => d?.id === inspectedDispatchId);
-    return found && Array.isArray(found.logs) && found.logs.length ? found : null;
+  function inspectingHistory() {
+    return activeTab !== 'master' && inspectedDispatchId != null;
   }
 
   function currentSessionObj() {
     if (activeTab === 'master') return sessionsState.master || emptySess('master');
-    const snap = inspectedDispatchObj();
-    if (snap) {
+    if (inspectingHistory()) {
+      // Missing, pending or pruned logs must never fall back to the live worker.
+      const snap = sessionsState.dispatches.find(d => d?.id === inspectedDispatchId && d.stage === activeTab);
       return {
-        stage: snap.stage,
-        conversationId: snap.conversationId || '',
-        status: snap.status || 'completed',
-        turnCount: 1,
-        usage: {total_tokens: 0},
-        lastPrompt: '',
-        logs: snap.logs,
-        _isDispatchSnapshot: true,
-        _dispatch: snap,
+        stage: activeTab,
+        conversationId: snap?.conversationId || '',
+        turnCount: snap?.turnCount,
+        usage: snap?.usage,
+        lastPrompt: snap?.lastPrompt || '',
+        logs: Array.isArray(snap?.logs) ? snap.logs : [],
       };
     }
     return sessionsState.sessions?.[activeTab] || emptySess(activeTab);
@@ -300,7 +296,7 @@ export function initAgySessionsUI(hooks = {}) {
   function renderModelSelectors(anyBusy) {
     const isMaster = activeTab === 'master';
     masterModelControls.hidden = !isMaster;
-    stageModelControls.hidden = isMaster;
+    stageModelControls.hidden = isMaster || inspectingHistory();
     const globalM = agyStatus.model || tr('CLI默认', 'CLI default');
     const workerDefault = agyStatus.workerModel || agyStatus.model || tr('CLI默认', 'CLI default');
 
@@ -406,9 +402,11 @@ export function initAgySessionsUI(hooks = {}) {
     inspectBtn.className = 'ng-btn';
     inspectBtn.style.cssText = 'padding:2px 7px;font-size:10.5px';
     inspectBtn.textContent = tr('🔍 本轮日志', '🔍 Worker Log');
+    inspectBtn.disabled = !entry.dispatchId || !AGY_STAGE_IDS.includes(entry.stage);
     inspectBtn.onclick = () => {
+      if (inspectBtn.disabled) return;
       activeTab = entry.stage;
-      inspectedDispatchId = entry.dispatchId || null;
+      inspectedDispatchId = entry.dispatchId;
       renderAll();
     };
     head.append(title, inspectBtn);
@@ -478,6 +476,7 @@ export function initAgySessionsUI(hooks = {}) {
   function renderActiveSession() {
     const isMaster = activeTab === 'master';
     const s = currentSessionObj();
+    const readOnly = inspectingHistory();
     const anyRunning = Boolean(sessionsState.masterRunning || sessionsState.workerRunning || sessionsState.running);
     const activeDef = AGY_SESSION_STAGES.find(x => x.id === activeTab);
 
@@ -505,10 +504,10 @@ export function initAgySessionsUI(hooks = {}) {
 
     workerBackBar.hidden = isMaster;
     if (!isMaster && activeDef) {
-      workerBackLabel.textContent = s._isDispatchSnapshot
+      workerBackLabel.textContent = readOnly
         ? tr(
-            `正在查看「${activeDef.zh}」历史派发快照 #${s._dispatch?.id || ''}（纯净新会话）`,
-            `Inspecting [${activeDef.en}] dispatch snapshot #${s._dispatch?.id || ''} (Fresh worker)`
+            `「${activeDef.zh}」历史派发快照 #${inspectedDispatchId}（只读）`,
+            `[${activeDef.en}] dispatch snapshot #${inspectedDispatchId} (Read-only)`
           )
         : tr(
             `正在查看「${activeDef.zh}」独立子会话日志（由主控按需派发）`,
@@ -525,6 +524,7 @@ export function initAgySessionsUI(hooks = {}) {
     followupInput.placeholder = isMaster
       ? tr('直接对主控会话下达制作指令或沟通需求（自动派发子会话）…', 'Tell Master Studio what to build or adjust next...')
       : tr(`单独向「${activeDef ? stageLabel(activeDef) : activeTab}」子会话追问微调…`, `Send direct follow-up to [${activeTab}] worker...`);
+    if (readOnly) followupInput.placeholder = tr('历史派发日志只读', 'Read-only dispatch log');
     followupSendBtn.textContent = tr('发送', 'Send');
 
     if (s.conversationId) {
@@ -532,21 +532,25 @@ export function initAgySessionsUI(hooks = {}) {
       convBadge.title = `conversation_id: ${s.conversationId}`;
       convBadge.className = 'agy-conv-badge ready';
     } else {
-      convBadge.textContent = isMaster ? tr('新主会话', 'New Master') : tr('待派发', 'Idle Worker');
+      convBadge.textContent = readOnly ? tr('历史快照', 'Snapshot') : isMaster ? tr('新主会话', 'New Master') : tr('待派发', 'Idle Worker');
       convBadge.title = '';
       convBadge.className = 'agy-conv-badge';
     }
 
-    turnsBadge.textContent = tr(`${s.turnCount || 0} 轮`, `${s.turnCount || 0} turn(s)`);
-    const totalTok = Number(s.usage?.total_tokens || 0);
-    tokensBadge.textContent = totalTok > 0 ? `${totalTok} tok` : '0 tok';
+    turnsBadge.hidden = !Number.isInteger(s.turnCount) || s.turnCount < 0;
+    turnsBadge.textContent = turnsBadge.hidden ? '' : tr(`${s.turnCount} 轮`, `${s.turnCount} turn(s)`);
+    const totalTok = s.usage?.total_tokens;
+    tokensBadge.hidden = !Number.isInteger(totalTok) || totalTok <= 0;
+    tokensBadge.textContent = tokensBadge.hidden ? '' : `${totalTok} tok`;
 
-    runBtn.disabled = anyRunning;
-    runBtn.hidden = isMaster ? Boolean(sessionsState.masterRunning) : Boolean(sessionsState.workerRunning);
-    stopBtn.hidden = !anyRunning;
-    resetBtn.disabled = anyRunning;
-    followupSendBtn.disabled = isMaster ? Boolean(sessionsState.masterRunning) : anyRunning;
-    renderModelSelectors(anyRunning);
+    runBtn.disabled = readOnly || anyRunning;
+    runBtn.hidden = readOnly || (isMaster ? Boolean(sessionsState.masterRunning) : Boolean(sessionsState.workerRunning));
+    stopBtn.hidden = readOnly || !anyRunning;
+    stopBtn.disabled = readOnly;
+    resetBtn.disabled = readOnly || anyRunning;
+    followupInput.disabled = readOnly;
+    followupSendBtn.disabled = readOnly || (isMaster ? Boolean(sessionsState.masterRunning) : anyRunning);
+    renderModelSelectors(readOnly || anyRunning);
     renderQuickChips(anyRunning);
 
     promptPre.hidden = !showPromptPreview;
@@ -558,7 +562,9 @@ export function initAgySessionsUI(hooks = {}) {
     if (!logs.length) {
       const empty = document.createElement('div');
       empty.className = 'agy-log-empty';
-      empty.textContent = isMaster
+      empty.textContent = readOnly
+        ? tr('该派发快照暂无可用日志。', 'No logs available for this dispatch snapshot.')
+        : isMaster
         ? tr(
             '这里是软件内置唯一 AI 主控会话。你可以直接对话下达整套/局部目标，或在画布节点上点击运行；主控会自动按需派发独立的「拆分图 / 做视图 / 做白模 / 上色展UV / 打分」子会话完成资源制作并汇总结论。',
             'Single Master Studio conversation. Chat naturally or trigger any node action — Master delegates asset tasks into isolated worker sessions (Split / Views / Clay / UV & Color / Scoring) and summarizes results here.'
@@ -865,7 +871,7 @@ export function initAgySessionsUI(hooks = {}) {
     );
   };
   quickStageModelSelect.onchange = () => {
-    if (!AGY_STAGE_IDS.includes(activeTab)) return;
+    if (inspectingHistory() || !AGY_STAGE_IDS.includes(activeTab)) return;
     const val = quickStageModelSelect.value;
     void saveQuickModelPatch(
       {agyStageModels: {[activeTab]: val}},
@@ -874,26 +880,29 @@ export function initAgySessionsUI(hooks = {}) {
   };
   statusPill.onclick = () => hooks.openSettings?.('agy');
   runBtn.onclick = () => {
-    inspectedDispatchId = null;
+    if (inspectingHistory() || runBtn.disabled) return;
     if (activeTab === 'master') void hooks.runAgyMaster?.({...getGoalOptions()});
     else void hooks.runAgyStage?.(activeTab, null, {});
   };
-  stopBtn.onclick = () => void hooks.stopAgyRun?.();
+  stopBtn.onclick = () => {
+    if (!inspectingHistory() && !stopBtn.hidden) void hooks.stopAgyRun?.();
+  };
   resetBtn.onclick = async () => {
-    inspectedDispatchId = null;
+    if (inspectingHistory() || resetBtn.disabled) return;
+    const stage = activeTab;
     try {
       const res = await fetch('/api/agy/reset-session', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({stage: activeTab}),
+        body: JSON.stringify({stage}),
       });
       if (res.ok) {
         applySnapshot(await res.json());
         renderAll();
         hooks.toast?.(
-          activeTab === 'master'
+          stage === 'master'
             ? tr('✓ 已重置主控会话上下文', '✓ Reset Master Studio session')
-            : tr(`✓ 已重置「${activeTab}」子会话`, `✓ Reset [${activeTab}] worker session`)
+            : tr(`✓ 已重置「${stage}」子会话`, `✓ Reset [${stage}] worker session`)
         );
       }
     } catch (err) {
@@ -906,10 +915,10 @@ export function initAgySessionsUI(hooks = {}) {
   };
   followupForm.onsubmit = async ev => {
     ev.preventDefault();
+    if (inspectingHistory() || followupSendBtn.disabled) return;
     const msg = followupInput.value.trim();
     if (!msg) return;
     followupInput.value = '';
-    inspectedDispatchId = null;
     if (activeTab === 'master') {
       await hooks.runAgyMaster?.({userMessage: msg, ...getGoalOptions()});
     } else {

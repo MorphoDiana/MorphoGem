@@ -14,6 +14,7 @@ import {
   resolveUpstreamMeshNode,
   resolveUpstreamViewsNode,
   resolveDownstreamScorerNode,
+  scorerPassed,
   defaultHeightForPartName,
 } from './node-graph.mjs';
 
@@ -34,6 +35,7 @@ const DIRECTIONAL_VIEWS = new Set(['front', 'left', 'right', 'back', 'top', 'bot
 
 const STAGE_LABELS = Object.freeze({
   clay: '白模阶段',
+  clay_assembly: '白模拼接阶段',
   coloring: '上色阶段',
   material: '材质阶段',
 });
@@ -881,8 +883,10 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
 
     if (ctx.scorerNode && ctx.scorerNode.data?.currentScore != null) {
       scoreBadgeEl.hidden = false;
-      scoreBadgeEl.textContent = `评分 ${ctx.scorerNode.data.currentScore}%${ctx.scorerNode.data.passed ? ' ✓' : ''}`;
-      scoreBadgeEl.classList.toggle('is-passed', Boolean(ctx.scorerNode.data.passed));
+      const passed = scorerPassed(ctx.scorerNode, ctx.graph);
+      const evaluated = STAGE_LABELS[ctx.scorerNode.data.evaluatedStage] || '';
+      scoreBadgeEl.textContent = `${evaluated}评分 ${ctx.scorerNode.data.currentScore}%${passed ? ' ✓' : ''}`;
+      scoreBadgeEl.classList.toggle('is-passed', passed);
     } else {
       scoreBadgeEl.hidden = true;
     }
