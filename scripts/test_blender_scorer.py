@@ -24,6 +24,7 @@ from atomic_blender_mcp import (
     evaluate_model_stage,
     extract_part_color_palette,
     find_blender_executable,
+    synthesize_pbr_maps_from_albedo,
 )
 from atomic_blender_mcp.lookdev_pipeline import (
     ORTHO_VIEW_DIRS,
@@ -478,6 +479,103 @@ class TestBlenderScorerPipeline(unittest.TestCase):
             )
             self.assertFalse(flipped_res["passed"])
             self.assertGreater(sc_res["score"], flipped_res["score"] + 25.0)
+
+    def test_unicode_chinese_path_scoring(self):
+        """Verify PIL-backed scorer handles Chinese project paths on Windows cleanly."""
+        with tempfile.TemporaryDirectory(prefix="mgem_cn_") as td:
+            cn_dir = Path(td) / "新角色_中文路径测试" / "输出图"
+            cn_dir.mkdir(parents=True, exist_ok=True)
+            ref_p = str(cn_dir / "参考_front.png")
+            ren_p = str(cn_dir / "渲染_front.png")
+            img = _draw_hard_surface_shield(base_rgb=(85, 130, 185))
+            Image.fromarray(img).save(ref_p)
+            Image.fromarray(img).save(ren_p)
+
+            res = evaluate_model_stage(
+                stage="coloring",
+                ref_view_paths={"front": ref_p},
+                render_view_paths={"front": ren_p},
+                out_dir=str(cn_dir / "打分结果"),
+                part_name="中文路径装甲",
+                target_score=86.0,
+                eval_size=256,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["passed"])
+            self.assertTrue(os.path.isfile(res["board_path"]))
+
+    def test_material_stage_lighting_decoupling_and_chroma_guard(self):
+        """Material stage tolerates Cycles/AgX contrast while still catching genuine chromaticity errors."""
+        with tempfile.TemporaryDirectory(prefix="mgem_mat_luma_") as td:
+            ref_p = os.path.join(td, "ref.png")
+            lit_ok_p = os.path.join(td, "lit_ok.png")
+            wrong_hue_p = os.path.join(td, "wrong_hue.png")
+
+            ref = _draw_hard_surface_shield(base_rgb=(68, 124, 196), accent_rgb=(218, 172, 68))
+            Image.fromarray(ref).save(ref_p)
+
+            # Simulate strong studio contrast shift on matching hue
+            lit = ref.copy()
+            f_rgb = lit[:, :, :3].astype(np.float32)
+            # Darken mid/low tones while keeping chromaticity ratios intact
+            ys = np.linspace(-1.0, 1.0, lit.shape[0], dtype=np.float32)[:, None, None]
+            lit[:, :, :3] = np.clip(f_rgb * (0.68 - 0.14 * ys), 0, 255).astype(np.uint8)
+            Image.fromarray(lit).save(lit_ok_p)
+
+            wrong = _draw_hard_surface_shield(base_rgb=(212, 58, 48), accent_rgb=(50, 210, 90))
+            Image.fromarray(wrong).save(wrong_hue_p)
+
+            res_ok = evaluate_model_stage(
+                stage="material",
+                ref_view_paths={"front": ref_p},
+                render_view_paths={"front": lit_ok_p},
+                out_dir=os.path.join(td, "mat_luma_ok"),
+                part_name="LitMatch",
+                target_score=80.0,
+                eval_size=256,
+            )
+            self.assertTrue(res_ok["ok"])
+            self.assertGreaterEqual(res_ok["metrics"]["col_pct"], 86.0)
+            self.assertTrue(res_ok["passed"])
+
+            res_bad = evaluate_model_stage(
+                stage="material",
+                ref_view_paths={"front": ref_p},
+                render_view_paths={"front": wrong_hue_p},
+                out_dir=os.path.join(td, "mat_luma_bad"),
+                part_name="HueMismatch",
+                target_score=80.0,
+                eval_size=256,
+            )
+            self.assertFalse(res_bad["passed"])
+            self.assertLess(res_bad["metrics"]["col_pct"], 55.0)
+            self.assertTrue(any(d.get("dominant_cause") == "COLOR_DELTA_E" for d in res_bad["defects"]))
+
+    def test_pbr_map_synthesizer_emissive_component_filter(self):
+        """PBR map synthesizer filters oversized false-positive cyan pockets while preserving thin LEDs."""
+        with tempfile.TemporaryDirectory(prefix="mgem_pbr_syn_") as td:
+            alb_p = os.path.join(td, "T_Albedo_test.png")
+            arr = np.full((256, 256, 3), (96, 118, 146), dtype=np.uint8)  # Cold steel base
+            # 1. Oversized 72x72 cyan pocket -> should be dropped by connected-component guard
+            arr[20:92, 20:92] = (40, 205, 255)
+            # 2. Thin 6x44 electric cyan LED strip -> should be kept as emissive
+            arr[140:184, 150:156] = (40, 215, 255)
+            # 3. Ochre yellow enamel paint strip -> lower metallic, higher paint roughness
+            arr[140:160, 40:90] = (230, 178, 56)
+            Image.fromarray(arr, mode="RGB").save(alb_p)
+
+            res = synthesize_pbr_maps_from_albedo(alb_p, os.path.join(td, "pbr_out"), prefix="unit")
+            for k in ("metallic", "roughness", "bump", "emissive"):
+                self.assertTrue(os.path.isfile(res[k]), f"Missing generated PBR map: {k}")
+
+            ems = np.array(Image.open(res["emissive"]).convert("RGB"))
+            met = np.array(Image.open(res["metallic"]).convert("L"))
+            # Center of oversized false-positive cyan block must be suppressed
+            self.assertLess(int(ems[56, 56, 2]), 15)
+            # Thin LED strip must remain bright cyan emissive
+            self.assertGreater(int(ems[162, 153, 2]), 150)
+            # Cold steel has higher metallic than yellow enamel paint
+            self.assertGreater(int(met[200, 200]), int(met[150, 65]) + 35)
 
 
 if __name__ == "__main__":
