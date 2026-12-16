@@ -21,6 +21,8 @@ import {
 if (process.platform === 'win32') {
   app.setAppUserModelId('ai.morphogem.desktop');
 }
+process.env.PYTHONUTF8 = '1';
+process.env.PYTHONIOENCODING = 'utf-8';
 
 function resolvePaths() {
   if (app.isPackaged) {
@@ -2215,6 +2217,7 @@ app.whenReady().then(async () => {
         const goalToggleChecked = document.getElementById('agyGoalModeToggle')?.checked === true;
         const hasMaxRoundsSel = !!document.getElementById('agyGoalMaxRoundsSelect');
         const freshWorkersChecked = document.getElementById('agyFreshWorkersToggle')?.checked === true;
+        const hasQuickModelSelects = !!document.getElementById('agyQuickMasterModelSelect') && !!document.getElementById('agyQuickWorkerModelSelect');
         document.getElementById('agyDrawerCloseBtn')?.click();
         const closed = drawer.hidden === true;
         return {
@@ -2229,9 +2232,10 @@ app.whenReady().then(async () => {
             goalToggleChecked &&
             hasMaxRoundsSel &&
             freshWorkersChecked &&
+            hasQuickModelSelects &&
             closed
           ),
-          opened, stageIds, masterSelectedByDefault, uvSelected, masterRestored, hasFollowupInput, hasResetBtn, goalToggleChecked, hasMaxRoundsSel, freshWorkersChecked, closed,
+          opened, stageIds, masterSelectedByDefault, uvSelected, masterRestored, hasFollowupInput, hasResetBtn, goalToggleChecked, hasMaxRoundsSel, freshWorkersChecked, hasQuickModelSelects, closed,
         };
       })()`);
       const apiHost = new URL(workbenchSrv.url).host;

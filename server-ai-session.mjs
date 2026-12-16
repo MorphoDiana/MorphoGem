@@ -88,6 +88,7 @@ export function createSessionManager(options = {}) {
   let watchedDir = '';
   let dirWatcher = null;
   let watchDebounceTimer = null;
+  let closed = false;
 
   function broadcastSessionEvent(reason = 'update') {
     if (!sseClients.size) return;
@@ -119,7 +120,7 @@ export function createSessionManager(options = {}) {
   }
 
   function ensureActiveDirectoryWatcher() {
-    if (!state.active?.path) {
+    if (closed || !state.active?.path) {
       closeWatcher();
       return;
     }
@@ -811,6 +812,7 @@ export function createSessionManager(options = {}) {
   }
 
   function close() {
+    closed = true;
     closeWatcher();
     for (const client of [...sseClients]) {
       try { client.end(); } catch {}

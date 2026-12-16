@@ -152,7 +152,12 @@ export async function runGraphExportBlender(kitBytes, assemblyNodeId = '') {
         '--', inputKit, tmp,
       ];
       if (assemblyNodeId) args.push('--assembly-node', assemblyNodeId);
-      const child = spawn(blender, args, {windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe']});
+      const child = spawn(blender, args, {
+        windowsHide: true,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
+      });
       let log = '';
       const collect = d => { log = (log + d).slice(-6000); };
       child.stdout.on('data', collect);
@@ -190,7 +195,12 @@ export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
       '--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
       '--python', path.join(root, scriptRel), '--', ...scriptArgs,
     ];
-    const child = spawn(blender, args, {windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe']});
+    const child = spawn(blender, args, {
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
+    });
     let log = '';
     const collect = d => { log = (log + d).slice(-6000); };
     child.stdout.on('data', collect);
@@ -751,7 +761,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
         stdio: 'ignore',
         windowsHide: false,
         shell: false,
-        env: {...process.env, ATOMIC_BLENDER_MCP_PORT: String(BLENDER_MCP_LIVE_PORT)},
+        env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', ATOMIC_BLENDER_MCP_PORT: String(BLENDER_MCP_LIVE_PORT)},
       });
       child.unref();
       sendJson(200, {

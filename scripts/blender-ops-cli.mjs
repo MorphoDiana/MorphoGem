@@ -110,6 +110,7 @@ function runBlenderProcess(blenderExe, args, timeoutMs = 360000) {
       windowsHide: true,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
     });
     let stdout = '';
     let stderr = '';

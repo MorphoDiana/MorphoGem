@@ -20,6 +20,12 @@ from atomic_blender_mcp.vector_defect_scorer import evaluate_model_stage
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", required=True, choices=["clay", "coloring", "material"])
     ap.add_argument("--part-name", default="part")
@@ -42,7 +48,7 @@ def main() -> None:
         eval_size=args.eval_size,
         normalize_bbox=True,
     )
-    print(json.dumps(res, ensure_ascii=False))
+    print(json.dumps(res, ensure_ascii=True))
     if not res.get("ok"):
         sys.exit(1)
 

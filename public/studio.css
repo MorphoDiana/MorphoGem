@@ -1311,3 +1311,55 @@ dialog::backdrop {
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(245, 158, 11, 0.42);
 }
+
+.agy-pill-model {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.36);
+  background: rgba(167, 139, 250, 0.14);
+  color: #e9d5ff;
+  font-family: "JetBrains Mono", Consolas, monospace;
+}
+
+.agy-model-bar {
+  padding: 5px 10px;
+  background: #171a23;
+  border-bottom: 1px solid #2b3140;
+}
+
+.agy-model-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.agy-model-row[hidden] {
+  display: none;
+}
+
+.agy-model-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+  min-width: 0;
+}
+
+.agy-model-select {
+  background: #232834;
+  color: #e2e8f0;
+  border: 1px solid #3c465c;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  max-width: 158px;
+}
+
+.agy-model-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

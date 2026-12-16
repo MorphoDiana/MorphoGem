@@ -181,6 +181,7 @@ function runPythonHelper(args) {
       windowsHide: true,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
     });
     child.on('error', () => resolve(false));
     child.on('close', code => resolve(code === 0));

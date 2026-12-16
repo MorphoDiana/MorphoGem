@@ -250,11 +250,12 @@ function parseAgyModelsOutput(raw) {
   const out = [];
   const seen = new Set();
   for (const line of String(raw || '').split(/\r?\n/)) {
-    const trimmed = line.trim();
+    const trimmed = line.trim().replace(/^[*•-]\s+/, '');
     if (!trimmed || /^[-=]+$/.test(trimmed)) continue;
     const m = trimmed.match(/^([a-zA-Z0-9._:/-]+)\s*(.*)$/);
     if (!m) continue;
     const slug = m[1];
+    if (/^(model|models|id|slug|name|available)$/i.test(slug)) continue;
     if (seen.has(slug)) continue;
     seen.add(slug);
     const label = m[2] ? m[2].trim() : slug;
@@ -263,12 +264,50 @@ function parseAgyModelsOutput(raw) {
   return out;
 }
 
+export function normalizeStageStringMap(raw, maxLen = 120) {
+  const out = {};
+  for (const id of AGY_STAGE_IDS) {
+    const val = raw && typeof raw === 'object' ? String(raw[id] || '').trim().slice(0, maxLen) : '';
+    out[id] = val;
+  }
+  return out;
+}
+
+export function resolveEffectiveAgyModelConfig(sysCfg = {}, roleOrStage = 'master', {model = '', effort = ''} = {}) {
+  const explicitModel = String(model || '').trim();
+  const explicitEffort = String(effort || '').trim();
+  const cfg = sysCfg && typeof sysCfg === 'object' ? sysCfg : {};
+  const globalModel = String(cfg.agyModel || '').trim();
+  const globalEffort = String(cfg.agyEffort || '').trim();
+
+  if (roleOrStage === 'master') {
+    return {
+      model: explicitModel || String(cfg.agyMasterModel || '').trim() || globalModel,
+      effort: explicitEffort || String(cfg.agyMasterEffort || '').trim() || globalEffort,
+    };
+  }
+  const st = AGY_STAGE_IDS.includes(roleOrStage) ? roleOrStage : '';
+  const stageModel = st ? String(cfg.agyStageModels?.[st] || '').trim() : '';
+  const stageEffort = st ? String(cfg.agyStageEfforts?.[st] || '').trim() : '';
+  return {
+    model: explicitModel || stageModel || String(cfg.agyWorkerModel || '').trim() || globalModel,
+    effort: explicitEffort || stageEffort || String(cfg.agyWorkerEffort || '').trim() || globalEffort,
+  };
+}
+
 export async function probeAgyCliStatus() {
   const settings = await readSystemSettings();
   const agyPath = await findAgyCliExecutable();
   const installCommand = process.platform === 'win32'
     ? 'irm https://antigravity.google/cli/install.ps1 | iex'
     : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+
+  const stageModels = normalizeStageStringMap(settings.agyStageModels, 120);
+  const stageEfforts = normalizeStageStringMap(settings.agyStageEfforts, 32);
+  const effectiveModels = {
+    master: resolveEffectiveAgyModelConfig(settings, 'master').model,
+    ...Object.fromEntries(AGY_STAGE_IDS.map(id => [id, resolveEffectiveAgyModelConfig(settings, id).model])),
+  };
 
   const base = {
     ok: true,
@@ -282,6 +321,13 @@ export async function probeAgyCliStatus() {
     models: [],
     model: settings.agyModel || '',
     effort: settings.agyEffort || '',
+    masterModel: settings.agyMasterModel || '',
+    masterEffort: settings.agyMasterEffort || '',
+    workerModel: settings.agyWorkerModel || '',
+    workerEffort: settings.agyWorkerEffort || '',
+    stageModels,
+    stageEfforts,
+    effectiveModels,
     autoApprove: settings.agyAutoApprove !== false,
     timeoutSec: Number.isFinite(Number(settings.agyTimeoutSec)) ? Number(settings.agyTimeoutSec) : 0,
     installCommand,
@@ -490,6 +536,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       freshSession: dispatchRec.freshSession !== false,
       goalRound: dispatchRec.goalRound ?? null,
       durationMs: dispatchRec.durationMs ?? null,
+      model: dispatchRec.model || '',
+      effort: dispatchRec.effort || '',
       conversationId: dispatchRec.conversationId || '',
       summary: dispatchRec.summary || '',
       scoreResults: dispatchRec.scoreResults || null,
@@ -927,8 +975,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     try {
       const sysCfg = await readSystemSettings();
-      const effModel = model || sysCfg.agyModel || '';
-      const effEffort = effort || sysCfg.agyEffort || '';
+      const {model: effModel, effort: effEffort} = resolveEffectiveAgyModelConfig(sysCfg, 'master', {model, effort});
+      masterSession.lastModel = effModel;
+      masterSession.lastEffort = effEffort;
       const autoApprove = sysCfg.agyAutoApprove !== false;
       const timeoutSec = Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0;
 
@@ -1211,6 +1260,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       startedAt: new Date().toISOString(),
       finishedAt: null,
       durationMs: null,
+      model: '',
+      effort: '',
       conversationId: sess.conversationId || '',
       summary: '',
       scoreResults: null,
@@ -1410,8 +1461,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       sess.lastPrompt = trimText(prompt);
 
       const sysCfg = await readSystemSettings();
-      const effModel = model || sysCfg.agyModel || '';
-      const effEffort = effort || sysCfg.agyEffort || '';
+      const {model: effModel, effort: effEffort} = resolveEffectiveAgyModelConfig(sysCfg, activeStage, {model, effort});
+      sess.lastModel = effModel;
+      sess.lastEffort = effEffort;
+      dispatchRec.model = effModel;
+      dispatchRec.effort = effEffort;
       const autoApprove = sysCfg.agyAutoApprove !== false;
       const timeoutSec = Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0;
 
@@ -1452,6 +1506,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         stage: activeStage,
         freshSession: effectiveForceNew,
         durationMs: dispatchRec.durationMs,
+        model: dispatchRec.model || '',
+        effort: dispatchRec.effort || '',
         session: sess,
         summary: sess.lastResponse || '',
         scoreResults,

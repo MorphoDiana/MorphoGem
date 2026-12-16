@@ -100,6 +100,21 @@ export async function startMorphoGemServer({
         });
       }
 
+function sanitizeStageMap(raw, {allowedValues = null, maxLen = 120} = {}) {
+  const out = {};
+  for (const id of AGY_STAGE_IDS) {
+    const val = raw && typeof raw === 'object' ? String(raw[id] || '').trim().slice(0, maxLen) : '';
+    if (allowedValues && val && !allowedValues.has(val)) {
+      out[id] = '';
+    } else {
+      out[id] = val;
+    }
+  }
+  return out;
+}
+
+const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
+
       if (pathname === '/api/system/settings' && req.method === 'GET') {
         if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
         const rawCfg = await readSystemSettings();
@@ -117,6 +132,12 @@ export async function startMorphoGemServer({
           agyValid: Boolean(agyCliPath),
           agyModel: rawCfg.agyModel || '',
           agyEffort: rawCfg.agyEffort || '',
+          agyMasterModel: rawCfg.agyMasterModel || '',
+          agyMasterEffort: rawCfg.agyMasterEffort || '',
+          agyWorkerModel: rawCfg.agyWorkerModel || '',
+          agyWorkerEffort: rawCfg.agyWorkerEffort || '',
+          agyStageModels: sanitizeStageMap(rawCfg.agyStageModels, {maxLen: 120}),
+          agyStageEfforts: sanitizeStageMap(rawCfg.agyStageEfforts, {allowedValues: VALID_EFFORTS, maxLen: 32}),
           agyAutoApprove: rawCfg.agyAutoApprove !== false,
           agyTimeoutSec: Number.isFinite(Number(rawCfg.agyTimeoutSec)) ? Number(rawCfg.agyTimeoutSec) : 0,
         });
@@ -125,6 +146,7 @@ export async function startMorphoGemServer({
       if (pathname === '/api/system/settings' && (req.method === 'PUT' || req.method === 'POST')) {
         if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
         const body = await readJsonBody(req);
+        const rawExisting = await readSystemSettings();
         const patch = {};
 
         if ('blenderPath' in body) {
@@ -165,13 +187,50 @@ export async function startMorphoGemServer({
 
         if ('agyModel' in body) patch.agyModel = String(body.agyModel || '').trim().slice(0, 120);
         if ('agyEffort' in body) patch.agyEffort = String(body.agyEffort || '').trim().slice(0, 32);
+        if ('agyMasterModel' in body) patch.agyMasterModel = String(body.agyMasterModel || '').trim().slice(0, 120);
+        if ('agyMasterEffort' in body) {
+          const v = String(body.agyMasterEffort || '').trim().slice(0, 32);
+          patch.agyMasterEffort = !v || VALID_EFFORTS.has(v) ? v : '';
+        }
+        if ('agyWorkerModel' in body) patch.agyWorkerModel = String(body.agyWorkerModel || '').trim().slice(0, 120);
+        if ('agyWorkerEffort' in body) {
+          const v = String(body.agyWorkerEffort || '').trim().slice(0, 32);
+          patch.agyWorkerEffort = !v || VALID_EFFORTS.has(v) ? v : '';
+        }
+        if ('agyStageModels' in body) {
+          const baseMap = sanitizeStageMap(rawExisting.agyStageModels, {maxLen: 120});
+          if (body.agyStageModels && typeof body.agyStageModels === 'object') {
+            for (const id of AGY_STAGE_IDS) {
+              if (id in body.agyStageModels) {
+                baseMap[id] = String(body.agyStageModels[id] || '').trim().slice(0, 120);
+              }
+            }
+            patch.agyStageModels = baseMap;
+          } else {
+            patch.agyStageModels = sanitizeStageMap({}, {maxLen: 120});
+          }
+        }
+        if ('agyStageEfforts' in body) {
+          const baseMap = sanitizeStageMap(rawExisting.agyStageEfforts, {allowedValues: VALID_EFFORTS, maxLen: 32});
+          if (body.agyStageEfforts && typeof body.agyStageEfforts === 'object') {
+            for (const id of AGY_STAGE_IDS) {
+              if (id in body.agyStageEfforts) {
+                const v = String(body.agyStageEfforts[id] || '').trim().slice(0, 32);
+                baseMap[id] = !v || VALID_EFFORTS.has(v) ? v : '';
+              }
+            }
+            patch.agyStageEfforts = baseMap;
+          } else {
+            patch.agyStageEfforts = sanitizeStageMap({}, {allowedValues: VALID_EFFORTS, maxLen: 32});
+          }
+        }
         if ('agyAutoApprove' in body) patch.agyAutoApprove = Boolean(body.agyAutoApprove);
         if ('agyTimeoutSec' in body) {
           const sec = Number(body.agyTimeoutSec);
           patch.agyTimeoutSec = Number.isFinite(sec) && sec >= 0 ? Math.min(3600, Math.round(sec)) : 0;
         }
 
-        const merged = Object.keys(patch).length ? await writeSystemSettings(patch) : await readSystemSettings();
+        const merged = Object.keys(patch).length ? await writeSystemSettings(patch) : rawExisting;
         const [blenderPath, agyCliPath] = await Promise.all([
           findBlender(),
           findAgyCliExecutable(),
@@ -184,6 +243,12 @@ export async function startMorphoGemServer({
           agyValid: Boolean(agyCliPath),
           agyModel: merged.agyModel || '',
           agyEffort: merged.agyEffort || '',
+          agyMasterModel: merged.agyMasterModel || '',
+          agyMasterEffort: merged.agyMasterEffort || '',
+          agyWorkerModel: merged.agyWorkerModel || '',
+          agyWorkerEffort: merged.agyWorkerEffort || '',
+          agyStageModels: sanitizeStageMap(merged.agyStageModels, {maxLen: 120}),
+          agyStageEfforts: sanitizeStageMap(merged.agyStageEfforts, {allowedValues: VALID_EFFORTS, maxLen: 32}),
           agyAutoApprove: merged.agyAutoApprove !== false,
           agyTimeoutSec: Number.isFinite(Number(merged.agyTimeoutSec)) ? Number(merged.agyTimeoutSec) : 0,
         });

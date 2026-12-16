@@ -44,6 +44,25 @@ export function initAgySessionsUI(hooks = {}) {
 
     <div id="agyGoalBanner" class="agy-goal-banner" hidden></div>
 
+    <div id="agyModelBar" class="agy-model-bar">
+      <div id="agyMasterModelControls" class="agy-model-row">
+        <label class="agy-model-chip" title="设置主控会话（Master）专用模型，不设则跟随全局默认">
+          <span id="agyQuickMasterLbl">🧠 主模型</span>
+          <select id="agyQuickMasterModelSelect" class="agy-model-select"></select>
+        </label>
+        <label class="agy-model-chip" title="设置所有派发子会话（Worker）默认模型，不设则跟随全局默认">
+          <span id="agyQuickWorkerLbl">⚙️ 子模型</span>
+          <select id="agyQuickWorkerModelSelect" class="agy-model-select"></select>
+        </label>
+      </div>
+      <div id="agyStageModelControls" class="agy-model-row" hidden>
+        <label class="agy-model-chip" style="flex:1" title="仅为当前专职子会话单独覆盖模型，留空则跟随子会话默认模型">
+          <span id="agyQuickStageLbl">🤖 本子会话模型</span>
+          <select id="agyQuickStageModelSelect" class="agy-model-select" style="flex:1"></select>
+        </label>
+      </div>
+    </div>
+
     <div id="agyWorkerBackBar" class="agy-worker-back-bar" hidden>
       <span id="agyWorkerBackLabel">正在查看派发子会话执行日志</span>
       <button type="button" id="agyBackToMasterBtn" class="ng-btn">← 返回主控会话</button>
@@ -90,6 +109,14 @@ export function initAgySessionsUI(hooks = {}) {
   const freshWorkersToggle = drawer.querySelector('#agyFreshWorkersToggle');
   const freshWorkersLabel = drawer.querySelector('#agyFreshWorkersLabel');
   const goalBanner = drawer.querySelector('#agyGoalBanner');
+  const masterModelControls = drawer.querySelector('#agyMasterModelControls');
+  const stageModelControls = drawer.querySelector('#agyStageModelControls');
+  const quickMasterLbl = drawer.querySelector('#agyQuickMasterLbl');
+  const quickWorkerLbl = drawer.querySelector('#agyQuickWorkerLbl');
+  const quickStageLbl = drawer.querySelector('#agyQuickStageLbl');
+  const quickMasterModelSelect = drawer.querySelector('#agyQuickMasterModelSelect');
+  const quickWorkerModelSelect = drawer.querySelector('#agyQuickWorkerModelSelect');
+  const quickStageModelSelect = drawer.querySelector('#agyQuickStageModelSelect');
   const statusPill = drawer.querySelector('#agyDrawerStatusPill');
   const workerBackBar = drawer.querySelector('#agyWorkerBackBar');
   const workerBackLabel = drawer.querySelector('#agyWorkerBackLabel');
@@ -238,6 +265,71 @@ export function initAgySessionsUI(hooks = {}) {
     }
   }
 
+  function populateQuickModelSelect(selectEl, defaultText, curValue = '') {
+    if (!selectEl) return;
+    const rawModels = Array.isArray(agyStatus.models) ? agyStatus.models : [];
+    const merged = [];
+    const seen = new Set();
+    const pushSlug = (slug, label = '') => {
+      const s = String(slug || '').trim();
+      if (!s || seen.has(s)) return;
+      seen.add(s);
+      merged.push({slug: s, label: label || s});
+    };
+    for (const m of rawModels) pushSlug(m?.slug, m?.label);
+    pushSlug(agyStatus.model);
+    pushSlug(agyStatus.masterModel);
+    pushSlug(agyStatus.workerModel);
+    for (const v of Object.values(agyStatus.stageModels || {})) pushSlug(v);
+    pushSlug(curValue);
+
+    selectEl.replaceChildren();
+    const defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = defaultText;
+    selectEl.append(defOpt);
+    for (const item of merged) {
+      const opt = document.createElement('option');
+      opt.value = item.slug;
+      opt.textContent = item.label && item.label !== item.slug ? `${item.slug} — ${item.label}` : item.slug;
+      selectEl.append(opt);
+    }
+    selectEl.value = String(curValue || '');
+  }
+
+  function renderModelSelectors(anyBusy) {
+    const isMaster = activeTab === 'master';
+    masterModelControls.hidden = !isMaster;
+    stageModelControls.hidden = isMaster;
+    const globalM = agyStatus.model || tr('CLI默认', 'CLI default');
+    const workerDefault = agyStatus.workerModel || agyStatus.model || tr('CLI默认', 'CLI default');
+
+    if (quickMasterLbl) quickMasterLbl.textContent = tr('🧠 主模型', '🧠 Master');
+    if (quickWorkerLbl) quickWorkerLbl.textContent = tr('⚙️ 子模型', '⚙️ Worker');
+    if (quickStageLbl) quickStageLbl.textContent = tr('🤖 本阶段模型', '🤖 Stage Model');
+
+    populateQuickModelSelect(
+      quickMasterModelSelect,
+      tr(`跟随全局 (${globalM})`, `Global (${globalM})`),
+      agyStatus.masterModel || ''
+    );
+    populateQuickModelSelect(
+      quickWorkerModelSelect,
+      tr(`跟随全局 (${globalM})`, `Global (${globalM})`),
+      agyStatus.workerModel || ''
+    );
+    if (!isMaster) {
+      populateQuickModelSelect(
+        quickStageModelSelect,
+        tr(`跟随子会话默认 (${workerDefault})`, `Worker (${workerDefault})`),
+        agyStatus.stageModels?.[activeTab] || ''
+      );
+    }
+    quickMasterModelSelect.disabled = anyBusy;
+    quickWorkerModelSelect.disabled = anyBusy;
+    quickStageModelSelect.disabled = anyBusy;
+  }
+
   function renderStatusPill() {
     if (!agyStatus.installed) {
       statusPill.className = 'sys-tag warn';
@@ -247,8 +339,18 @@ export function initAgySessionsUI(hooks = {}) {
       statusPill.textContent = tr('🔑 待登录 agy', '🔑 Sign In agy');
     } else {
       statusPill.className = 'sys-tag ok';
-      const mdl = agyStatus.model ? ` · ${agyStatus.model}` : '';
-      statusPill.textContent = `✓ agy${mdl}`;
+      const effMaster = agyStatus.masterModel || agyStatus.model || '';
+      const effWorker = agyStatus.workerModel || agyStatus.model || '';
+      const mdlText = effMaster && effWorker && effMaster !== effWorker
+        ? ` · 主:${effMaster} / 子:${effWorker}`
+        : effMaster
+          ? ` · ${effMaster}`
+          : '';
+      statusPill.textContent = `✓ agy${mdlText}`;
+      statusPill.title = tr(
+        `主控模型: ${effMaster || 'CLI默认'} | 子会话默认: ${effWorker || 'CLI默认'}（点击打开设置可按 5 个阶段分别指定）`,
+        `Master: ${effMaster || 'CLI default'} | Worker: ${effWorker || 'CLI default'} (Click to configure)`
+      );
     }
   }
 
@@ -325,6 +427,12 @@ export function initAgySessionsUI(hooks = {}) {
       fPill.className = 'agy-pill-fresh';
       fPill.textContent = tr('🆕 新会话', '🆕 Fresh');
       badgesRow.append(fPill);
+    }
+    if (entry.model) {
+      const mPill = document.createElement('span');
+      mPill.className = 'agy-pill-model';
+      mPill.textContent = `🤖 ${entry.model}`;
+      badgesRow.append(mPill);
     }
     if (entry.durationMs != null) {
       const dPill = document.createElement('span');
@@ -438,6 +546,7 @@ export function initAgySessionsUI(hooks = {}) {
     stopBtn.hidden = !anyRunning;
     resetBtn.disabled = anyRunning;
     followupSendBtn.disabled = isMaster ? Boolean(sessionsState.masterRunning) : anyRunning;
+    renderModelSelectors(anyRunning);
     renderQuickChips(anyRunning);
 
     promptPre.hidden = !showPromptPreview;
@@ -581,6 +690,8 @@ export function initAgySessionsUI(hooks = {}) {
       freshSession: dispatchRec.freshSession !== false,
       goalRound: dispatchRec.goalRound ?? null,
       durationMs: dispatchRec.durationMs ?? null,
+      model: dispatchRec.model || '',
+      effort: dispatchRec.effort || '',
       scoreResults: dispatchRec.scoreResults || null,
       conversationId: dispatchRec.conversationId || '',
       summary: dispatchRec.summary || '',
@@ -723,6 +834,44 @@ export function initAgySessionsUI(hooks = {}) {
     renderAll();
   };
   goalModeToggle.onchange = () => renderActiveSession();
+  async function saveQuickModelPatch(patch, label) {
+    try {
+      const res = await fetch('/api/system/settings', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) throw Error(`HTTP ${res.status}`);
+      await refreshStatus();
+      renderAll();
+      window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed'));
+      hooks.toast?.(label);
+    } catch (err) {
+      hooks.toast?.(err?.message || String(err));
+    }
+  }
+  quickMasterModelSelect.onchange = () => {
+    const val = quickMasterModelSelect.value;
+    void saveQuickModelPatch(
+      {agyMasterModel: val},
+      val ? tr(`🧠 主控模型已切换为 ${val}`, `🧠 Master model: ${val}`) : tr('🧠 主控模型已设为跟随全局默认', '🧠 Master model: global default')
+    );
+  };
+  quickWorkerModelSelect.onchange = () => {
+    const val = quickWorkerModelSelect.value;
+    void saveQuickModelPatch(
+      {agyWorkerModel: val},
+      val ? tr(`⚙️ 子会话默认模型已设为 ${val}`, `⚙️ Worker model: ${val}`) : tr('⚙️ 子会话默认模型已设为跟随全局默认', '⚙️ Worker model: global default')
+    );
+  };
+  quickStageModelSelect.onchange = () => {
+    if (!AGY_STAGE_IDS.includes(activeTab)) return;
+    const val = quickStageModelSelect.value;
+    void saveQuickModelPatch(
+      {agyStageModels: {[activeTab]: val}},
+      val ? tr(`🤖 「${activeTab}」已指定模型 ${val}`, `🤖 [${activeTab}] model: ${val}`) : tr(`🤖 「${activeTab}」已恢复跟随子会话默认`, `🤖 [${activeTab}] model: worker default`)
+    );
+  };
   statusPill.onclick = () => hooks.openSettings?.('agy');
   runBtn.onclick = () => {
     inspectedDispatchId = null;

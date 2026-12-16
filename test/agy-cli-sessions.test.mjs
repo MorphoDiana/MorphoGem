@@ -32,7 +32,7 @@ import {
   computeLockedNodesForStage,
 } from '../public/node-graph-prompts.mjs';
 import {startMorphoGemServer} from '../server.mjs';
-import {findBlender} from '../server-blender.mjs';
+import {findBlender, findVisionPython} from '../server-blender.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -574,7 +574,9 @@ bpy.context.collection.objects.link(obj)
       await fs.mkdir(loopProjectsDir, {recursive: true});
       const prevAgy = process.env.MORPHOGEM_AGY_CLI;
       const prevNoBl = process.env.MORPHOGEM_NO_BLENDER;
+      const prevSettings = process.env.MORPHOGEM_SETTINGS_FILE;
       process.env.MORPHOGEM_AGY_CLI = mockAgyPath;
+      process.env.MORPHOGEM_SETTINGS_FILE = path.join(tmp, 'loop_settings.json');
       delete process.env.MORPHOGEM_NO_BLENDER;
       const srv = await startMorphoGemServer({
         port: 0,
@@ -616,11 +618,14 @@ bpy.context.collection.objects.link(obj)
           assert.notEqual(loopJson.history[0].workConvId, loopJson.history[0].scoreConvId);
         }
       } finally {
+        srv.server.closeAllConnections?.();
         await new Promise(resolve => srv.server.close(() => resolve()));
         if (prevAgy === undefined) delete process.env.MORPHOGEM_AGY_CLI;
         else process.env.MORPHOGEM_AGY_CLI = prevAgy;
         if (prevNoBl === undefined) delete process.env.MORPHOGEM_NO_BLENDER;
         else process.env.MORPHOGEM_NO_BLENDER = prevNoBl;
+        if (prevSettings === undefined) delete process.env.MORPHOGEM_SETTINGS_FILE;
+        else process.env.MORPHOGEM_SETTINGS_FILE = prevSettings;
       }
     }
   } finally {
@@ -1196,6 +1201,254 @@ process.stdout.write(JSON.stringify({
   }
 });
 
+test('score_stage_cli.py UTF-8 JSON output preserves non-ASCII Chinese project paths without GBK corruption', async () => {
+  const pyBin = await findVisionPython().catch(() => null);
+  if (!pyBin) return;
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-zhpath-'));
+  try {
+    const zhDir = path.join(tmp, '新角色_编码测试_aa302438', 'work', 'score_model_scorer_ff4b3463', 'render_clay');
+    const refDir = path.join(tmp, '新角色_编码测试_aa302438', 'refs');
+    await fs.mkdir(zhDir, {recursive: true});
+    await fs.mkdir(refDir, {recursive: true});
+
+    const views = ['front', 'left', 'right', 'back'];
+    const refMap = {};
+    const renMap = {};
+    for (const v of views) {
+      const rp = path.join(refDir, `ref_${v}.png`);
+      const np = path.join(zhDir, `render_${v}.png`);
+      await fs.writeFile(rp, PNG_BOX_64);
+      await fs.writeFile(np, PNG_BOX_64);
+      refMap[v] = rp;
+      renMap[v] = np;
+    }
+    const refJson = path.join(zhDir, 'refs.json');
+    const renJson = path.join(zhDir, 'renders.json');
+    await fs.writeFile(refJson, JSON.stringify(refMap, null, 2), 'utf8');
+    await fs.writeFile(renJson, JSON.stringify(renMap, null, 2), 'utf8');
+
+    const scoreCli = path.join(REPO_ROOT, 'atomic_blender_mcp', 'score_stage_cli.py');
+    // Explicitly strip PYTHONUTF8 / PYTHONIOENCODING to prove ensure_ascii=True + reconfigure works on default Windows codepages!
+    const cleanEnv = {...process.env};
+    delete cleanEnv.PYTHONUTF8;
+    delete cleanEnv.PYTHONIOENCODING;
+    const {stdout} = await execFileAsync(
+      pyBin,
+      [
+        scoreCli,
+        '--stage', 'clay',
+        '--part-name', '后方通讯铁塔与卫星天线组',
+        '--target-score', '90',
+        '--ref-json', refJson,
+        '--render-json', renJson,
+        '--out-dir', zhDir,
+      ],
+      {env: cleanEnv, windowsHide: true}
+    );
+    const parsed = JSON.parse(stdout.trim().split(/\r?\n/).filter(l => l.trim().startsWith('{')).pop());
+    assert.equal(parsed.ok, true);
+    assert.ok(parsed.board_path.includes('新角色_编码测试_aa302438'), `Expected intact Chinese folder in board_path, got: ${parsed.board_path}`);
+    assert.equal(fsSync.existsSync(parsed.board_path), true, 'Audit board PNG must be readable at returned board_path');
+    const pngBytes = await fs.readFile(parsed.board_path);
+    assert.ok(pngBytes.length > 200);
+  } finally {
+    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
+  }
+});
+
+test('Master vs Worker vs Per-Stage model and effort routing persists cleanly and passes distinct CLI --model / --effort flags', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-agy-models-'));
+  const projectsDir = path.join(tmp, 'projects');
+  const settingsFile = path.join(tmp, 'settings.json');
+  const sessionFile = path.join(tmp, 'session.json');
+  const mockAgyPath = path.join(tmp, 'mock-agy.mjs');
+  const logFile = path.join(tmp, 'model-routing.jsonl');
+  await fs.mkdir(projectsDir, {recursive: true});
+
+  const modelMockSource = `
+import fs from 'node:fs/promises';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const args = process.argv.slice(2);
+const logFile = process.env.MORPHOGEM_AGY_LOG || '';
+
+if (args.includes('--version')) { console.log('agy 2.6.0-mock'); process.exit(0); }
+if (args[0] === 'login' && args.includes('--status')) { console.log('Authenticated as mock@morphogem.local'); process.exit(0); }
+if (args[0] === 'models') {
+  console.log('gemini-2.5-pro\\tGemini 2.5 Pro');
+  console.log('gemini-2.5-flash\\tGemini 2.5 Flash');
+  console.log('claude-sonnet-4\\tClaude Sonnet 4');
+  process.exit(0);
+}
+
+const getOpt = flag => {
+  const i = args.indexOf(flag);
+  return i >= 0 && i + 1 < args.length ? args[i + 1] : '';
+};
+
+let rawIn = '';
+for await (const chunk of process.stdin) rawIn += chunk.toString('utf8');
+let promptText = rawIn;
+try {
+  const parsed = JSON.parse(rawIn.split(/\\r?\\n/).find(l => l.trim()) || '{}');
+  if (parsed?.message?.content) promptText = parsed.message.content;
+} catch {}
+
+const header = promptText.split(/\\r?\\n/).find(l => l.trim().startsWith('#')) || '';
+const role = header.includes('Master Studio') || header.includes('主控会话')
+  ? 'master'
+  : header.includes('Session 1/5') || header.includes('独立会话 [1/5]')
+    ? 'split'
+    : header.includes('Session 3/5') || header.includes('独立会话 [3/5]')
+      ? 'clay'
+      : 'scoring';
+const modelArg = getOpt('--model');
+const effortArg = getOpt('--effort');
+const convId = role + '-m-' + Math.random().toString(36).slice(2, 7);
+
+if (logFile) {
+  await fs.appendFile(logFile, JSON.stringify({role, modelArg, effortArg, convId}) + '\\n', 'utf8');
+}
+process.stdout.write(JSON.stringify({event: 'init', conversation_id: convId}) + '\\n');
+
+if (role === 'master') {
+  const dispatchCli = ${JSON.stringify(DISPATCH_CLI_PATH)};
+  await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'split', '--task', 'Check split']);
+  await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'clay', '--task', 'Patch clay mesh']);
+  await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'scoring', '--task', 'Audit clay score']);
+}
+
+process.stdout.write(JSON.stringify({
+  event: 'result',
+  result: {conversation_id: convId, status: 'SUCCESS', response: role + ' done with ' + modelArg, usage: {total_tokens: 42}},
+}) + '\\n');
+`;
+  await fs.writeFile(mockAgyPath, modelMockSource, 'utf8');
+
+  const prevEnv = {
+    MORPHOGEM_AGY_CLI: process.env.MORPHOGEM_AGY_CLI,
+    MORPHOGEM_AGY_LOG: process.env.MORPHOGEM_AGY_LOG,
+    MORPHOGEM_SETTINGS_FILE: process.env.MORPHOGEM_SETTINGS_FILE,
+    BLENDER: process.env.BLENDER,
+    MORPHOGEM_NO_BLENDER: process.env.MORPHOGEM_NO_BLENDER,
+  };
+  process.env.MORPHOGEM_AGY_CLI = mockAgyPath;
+  process.env.MORPHOGEM_AGY_LOG = logFile;
+  process.env.MORPHOGEM_SETTINGS_FILE = settingsFile;
+  process.env.BLENDER = '';
+  process.env.MORPHOGEM_NO_BLENDER = '1';
+
+  const srv = await startMorphoGemServer({
+    port: 0,
+    host: '127.0.0.1',
+    sessionOptions: {directory: projectsDir, stateFile: sessionFile},
+  });
+  const baseHeaders = {host: new URL(srv.url).host};
+
+  try {
+    // 1. Configure separate Master / Worker / Per-Stage models and verify partial stage merge
+    const s1 = await fetch(`${srv.url}/api/system/settings`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        agyModel: 'global-fallback',
+        agyEffort: 'low',
+        agyMasterModel: 'gemini-2.5-pro',
+        agyMasterEffort: 'high',
+        agyWorkerModel: 'gemini-2.5-flash',
+        agyWorkerEffort: 'medium',
+        agyStageModels: {clay: 'claude-sonnet-4', scoring: 'gemini-2.5-pro-vision'},
+        agyStageEfforts: {clay: 'high'},
+      }),
+    });
+    assert.equal(s1.status, 200);
+
+    // Partial update of a single stage must preserve existing stage overrides
+    const s2 = await fetch(`${srv.url}/api/system/settings`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({agyStageModels: {views: 'gemini-2.5-flash-lite'}}),
+    });
+    const s2Json = await s2.json();
+    assert.equal(s2Json.agyMasterModel, 'gemini-2.5-pro');
+    assert.equal(s2Json.agyWorkerModel, 'gemini-2.5-flash');
+    assert.equal(s2Json.agyStageModels.clay, 'claude-sonnet-4');
+    assert.equal(s2Json.agyStageModels.scoring, 'gemini-2.5-pro-vision');
+    assert.equal(s2Json.agyStageModels.views, 'gemini-2.5-flash-lite');
+
+    const statusJson = await (await fetch(`${srv.url}/api/agy/status`, {headers: baseHeaders})).json();
+    assert.equal(statusJson.effectiveModels.master, 'gemini-2.5-pro');
+    assert.equal(statusJson.effectiveModels.split, 'gemini-2.5-flash');
+    assert.equal(statusJson.effectiveModels.clay, 'claude-sonnet-4');
+    assert.equal(statusJson.effectiveModels.scoring, 'gemini-2.5-pro-vision');
+
+    // 2. Open project with ready mesh candidate and run Master -> dispatches split, clay, scoring
+    const {proj, files, autoSplit, designs, views, models, scorers} = await setupSamplePipelineProject(tmp);
+    const g = ensureNodeGraph(proj);
+    autoSplit.data.bomParts = [{partId: 'head', partName: 'Head', surfaceType: 'organic', symmetryX: true, viewCount: 4}];
+    autoSplit.data.completedStamp = nodeInputStamp(g, autoSplit.id);
+    for (const d of designs) {
+      d.data.image = await registerGraphDocument(proj, files, `${d.id}.png`, PNG_1X1, d.id);
+      d.data.confirmed = true;
+    }
+    for (const pv of views) {
+      for (const k of getViewKeysForNode(pv)) {
+        pv.data.views[k] = await registerGraphDocument(proj, files, `${pv.id}_${k}.png`, PNG_1X1, `${pv.id}-${k}`);
+      }
+    }
+    const fbxDoc = await registerGraphDocument(proj, files, `${models[0].id}.fbx`, Buffer.from('DUMMY_FBX'), models[0].id);
+    models[0].data.candidates = [{...fbxDoc, id: 'c1', stage: 'clay', resources: []}];
+    models[0].data.selectedId = 'c1';
+    scorers[0].data.currentScore = 82;
+
+    const openRes = await fetch(`${srv.url}/api/session/open`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/octet-stream'},
+      body: (await packProject(proj, files)).bytes,
+    });
+    assert.equal(openRes.status, 200);
+
+    const mRes = await fetch(`${srv.url}/api/agy/master/run`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({userMessage: 'Verify Master vs Worker model routing', locale: 'en'}),
+    });
+    assert.equal(mRes.status, 200);
+
+    const calls = (await fs.readFile(logFile, 'utf8')).trim().split(/\r?\n/).map(l => JSON.parse(l));
+    assert.deepEqual(
+      calls.map(c => [c.role, c.modelArg, c.effortArg]),
+      [
+        ['master', 'gemini-2.5-pro', 'high'],
+        ['split', 'gemini-2.5-flash', 'medium'],
+        ['clay', 'claude-sonnet-4', 'high'],
+        ['scoring', 'gemini-2.5-pro-vision', 'medium'],
+      ]
+    );
+
+    const sessSnap = await (await fetch(`${srv.url}/api/agy/sessions`, {headers: baseHeaders})).json();
+    assert.deepEqual(
+      sessSnap.dispatches.map(d => [d.stage, d.model]),
+      [
+        ['split', 'gemini-2.5-flash'],
+        ['clay', 'claude-sonnet-4'],
+        ['scoring', 'gemini-2.5-pro-vision'],
+      ]
+    );
+  } finally {
+    srv.server.closeAllConnections?.();
+    await new Promise(resolve => srv.server.close(() => resolve()));
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
+  }
+});
+
 test('Zero JP/KR chars & zero hardcoded drive paths across all new/modified agy CLI modules', async () => {
   const files = [
     'server.mjs',
@@ -1203,6 +1456,8 @@ test('Zero JP/KR chars & zero hardcoded drive paths across all new/modified agy 
     'server-ai-session.mjs',
     'server-node-graph.mjs',
     'server-agy-cli.mjs',
+    'atomic_blender_mcp/score_stage_cli.py',
+    'scripts/align_views.py',
     'scripts/blender-ops-cli.mjs',
     'scripts/agy-dispatch-cli.mjs',
     'scripts/node-graph-cli.mjs',

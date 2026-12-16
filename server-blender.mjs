@@ -288,7 +288,12 @@ export async function generatePreviewGlbFromBuffer(sha256, fbxBytes, resources =
       const child = spawn(
         blender,
         ['--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1', '--python', pyFile, '--', stagedFbx, tmpOut],
-        {windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe']}
+        {
+          windowsHide: true,
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
+        }
       );
       child.on('error', reject);
       child.on('close', code => (code === 0 ? resolve() : reject(Error(`Preview GLB exit ${code}`))));

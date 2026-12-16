@@ -18,6 +18,8 @@ export function parseDispatchCliArgs(argv = process.argv.slice(2)) {
   const targetsRaw = getFlag(argv, '--targets', '');
   const target = getFlag(argv, '--target', '');
   const task = getFlag(argv, '--task', '') || getFlag(argv, '--message', '');
+  const model = getFlag(argv, '--model', '');
+  const effort = getFlag(argv, '--effort', '');
   const hasNewFlag = argv.includes('--new-session');
   const hasReuseFlag = argv.includes('--reuse-session');
   const envFresh = process.env.MORPHOGEM_FRESH_WORKERS;
@@ -44,6 +46,8 @@ export function parseDispatchCliArgs(argv = process.argv.slice(2)) {
     targetNodeIds,
     targetId: target || (targetNodeIds?.[0] || ''),
     task,
+    model,
+    effort,
     forceNewSession,
     reuseSession,
     maxIterations,
@@ -70,7 +74,7 @@ async function requestJson(url, {method = 'GET', body = null} = {}) {
 }
 
 export async function runDispatchCliCommand(parsed) {
-  const {cmd, origin, locale, stage, targetNodeIds, targetId, task, forceNewSession, reuseSession, maxIterations} = parsed;
+  const {cmd, origin, locale, stage, targetNodeIds, targetId, task, model, effort, forceNewSession, reuseSession, maxIterations} = parsed;
 
   if (cmd === 'status') {
     const summary = await requestJson(`${origin}/api/agy/graph-summary`);
@@ -81,22 +85,26 @@ export async function runDispatchCliCommand(parsed) {
     if (!stage) {
       throw Error('Missing required --stage <split|views|clay|uv_coloring|scoring>');
     }
+    const body = {
+      stage,
+      targetNodeIds,
+      userMessage: task,
+      forceNewSession,
+      reuseSession,
+      locale,
+      dispatchedBy: 'master',
+    };
+    if (model) body.model = model;
+    if (effort) body.effort = effort;
     const out = await requestJson(`${origin}/api/agy/dispatch`, {
       method: 'POST',
-      body: {
-        stage,
-        targetNodeIds,
-        userMessage: task,
-        forceNewSession,
-        reuseSession,
-        locale,
-        dispatchedBy: 'master',
-      },
+      body,
     });
     return {
       ok: Boolean(out.ok),
       dispatchId: out.dispatchId || null,
       stage: out.stage,
+      model: out.model || null,
       freshSession: Boolean(out.freshSession),
       durationMs: out.durationMs ?? null,
       conversationId: out.session?.conversationId || null,

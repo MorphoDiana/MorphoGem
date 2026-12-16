@@ -9,6 +9,7 @@
  *   node scripts/node-graph-cli.mjs register-meshes <config.json> <output.mgem>
  */
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {spawn} from 'node:child_process';
@@ -126,7 +127,12 @@ with open(out_path, 'w', encoding='utf-8') as fh:
           '--python', pyFile,
           '--', path.resolve(fbxPath), String(targetHeight), outJson,
         ],
-        {windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe']}
+        {
+          windowsHide: true,
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
+        }
       );
       let log = '';
       child.stdout.on('data', d => { log = (log + d).slice(-3000); });
@@ -582,7 +588,12 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
         '--resolution', '512',
         '--samples', '20',
       ],
-      {windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe']}
+      {
+        windowsHide: true,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
+      }
     );
     let log = '';
     child.stdout.on('data', d => { log = (log + d).slice(-4000); });
@@ -612,17 +623,33 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
         '--render-json', renJsonPath,
         '--out-dir', renderDir,
       ],
-      {windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe']}
+      {
+        windowsHide: true,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
+      }
     );
-    let out = '';
-    let err = '';
-    child.stdout.on('data', d => { out += d; });
-    child.stderr.on('data', d => { err += d; });
+    const outChunks = [];
+    const errChunks = [];
+    child.stdout.on('data', d => outChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(String(d), 'utf8')));
+    child.stderr.on('data', d => errChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(String(d), 'utf8')));
     child.on('error', reject);
-    child.on('close', code => (code === 0 ? resolve(out) : reject(Error(err || out || `Python scorer failed (${code})`))));
+    child.on('close', code => {
+      const out = Buffer.concat(outChunks).toString('utf8');
+      const err = Buffer.concat(errChunks).toString('utf8');
+      return code === 0 ? resolve(out) : reject(Error(err || out || `Python scorer failed (${code})`));
+    });
   });
 
-  const scoreJson = JSON.parse(scoreStdout.trim().split('\n').pop());
+  const jsonLines = scoreStdout.trim().split(/\r?\n/).map(l => l.trim()).filter(l => l.startsWith('{'));
+  const scoreJson = JSON.parse(jsonLines.pop() || scoreStdout.trim().split(/\r?\n/).pop());
+  if (!scoreJson.board_path || !fsSync.existsSync(scoreJson.board_path)) {
+    const fallbackBoard = path.join(renderDir, `${stage}_audit_board.png`);
+    if (fsSync.existsSync(fallbackBoard)) {
+      scoreJson.board_path = fallbackBoard;
+    }
+  }
   const regSummaries = await applyBlenderStageRegistration(
     p,
     files,

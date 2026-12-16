@@ -1,4 +1,4 @@
-import {serializeGraphAsTemplate, extractBranchPreset, ensureNodeGraph} from './node-graph.mjs';
+import {AGY_SESSION_STAGES, serializeGraphAsTemplate, extractBranchPreset, ensureNodeGraph} from './node-graph.mjs';
 
 const AUTHOR_STORAGE_KEY = 'morphogem.modAuthorName';
 
@@ -229,13 +229,13 @@ export function initModAndSystemUI(hooks) {
       </div>
       <div style="display:grid;grid-template-columns:1fr 130px auto auto;gap:8px;align-items:end;margin-top:10px">
         <label class="ng-field">
-          <span>模型 (--model)</span>
+          <span>全局默认模型 (--model)</span>
           <select id="agyModelSelect" class="ng-select" style="width:100%">
             <option value="">默认模型（跟随 agy CLI 配置）</option>
           </select>
         </label>
         <label class="ng-field">
-          <span>推理深度 (--effort)</span>
+          <span>全局推理深度 (--effort)</span>
           <select id="agyEffortSelect" class="ng-select" style="width:100%">
             <option value="">默认</option>
             <option value="low">low</option>
@@ -248,6 +248,53 @@ export function initModAndSystemUI(hooks) {
           <span>全自动权限 (--yolo)</span>
         </label>
         <button type="button" id="agySavePrefsBtn" class="ng-btn emerald">保存策略</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 115px 1fr 115px;gap:8px;align-items:end;margin-top:9px;padding-top:9px;border-top:1px dashed rgba(148,163,184,.22)">
+        <label class="ng-field">
+          <span>🧠 主控会话模型（调度官）</span>
+          <select id="agyMasterModelSelect" class="ng-select" style="width:100%"></select>
+        </label>
+        <label class="ng-field">
+          <span>主会话推理</span>
+          <select id="agyMasterEffortSelect" class="ng-select" style="width:100%">
+            <option value="">跟随全局</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+          </select>
+        </label>
+        <label class="ng-field">
+          <span>⚙️ 派发子会话默认模型</span>
+          <select id="agyWorkerModelSelect" class="ng-select" style="width:100%"></select>
+        </label>
+        <label class="ng-field">
+          <span>子会话推理</span>
+          <select id="agyWorkerEffortSelect" class="ng-select" style="width:100%">
+            <option value="">跟随全局</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+          </select>
+        </label>
+      </div>
+      <details id="agyStageModelsDetails" style="margin-top:9px;background:rgba(15,23,42,.42);border:1px solid rgba(148,163,184,.18);border-radius:6px;padding:6px 9px">
+        <summary style="cursor:pointer;font-size:12px;color:#93c5fd;font-weight:600">🎛 按 5 个专职子会话分别微调模型与推理深度（可选）</summary>
+        <div id="agyStageModelsGrid" style="display:grid;grid-template-columns:130px 1fr 110px;gap:6px 8px;align-items:center;margin-top:8px">
+          ${AGY_SESSION_STAGES.map(st => `
+            <span style="font-size:11.5px;color:#e2e8f0">${st.icon} ${st.zh} (<code>${st.id}</code>)</span>
+            <select class="ng-select" data-agy-stage-model="${st.id}" style="width:100%"></select>
+            <select class="ng-select" data-agy-stage-effort="${st.id}" style="width:100%">
+              <option value="">跟随子会话</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+            </select>
+          `).join('')}
+        </div>
+      </details>
+      <div style="display:flex;gap:6px;align-items:center;margin-top:8px">
+        <input type="text" id="agyCustomModelInput" class="ng-input" style="flex:1" placeholder="可选：手动补充模型代号（如 gemini-2.5-pro / claude-sonnet-4）" autocomplete="off">
+        <button type="button" id="agyAddCustomModelBtn" class="ng-btn">+ 添加模型选项</button>
       </div>
     `;
     settingsProject.before(agyBox);
@@ -265,16 +312,26 @@ export function initModAndSystemUI(hooks) {
     const agyInstallCmdText = agyBox.querySelector('#agyInstallCmdText');
     const agyModelSelect = agyBox.querySelector('#agyModelSelect');
     const agyEffortSelect = agyBox.querySelector('#agyEffortSelect');
+    const agyMasterModelSelect = agyBox.querySelector('#agyMasterModelSelect');
+    const agyMasterEffortSelect = agyBox.querySelector('#agyMasterEffortSelect');
+    const agyWorkerModelSelect = agyBox.querySelector('#agyWorkerModelSelect');
+    const agyWorkerEffortSelect = agyBox.querySelector('#agyWorkerEffortSelect');
+    const agyStageModelSelects = [...agyBox.querySelectorAll('[data-agy-stage-model]')];
+    const agyStageEffortSelects = [...agyBox.querySelectorAll('[data-agy-stage-effort]')];
+    const agyCustomModelInput = agyBox.querySelector('#agyCustomModelInput');
+    const agyAddCustomModelBtn = agyBox.querySelector('#agyAddCustomModelBtn');
     const agyAutoApproveChk = agyBox.querySelector('#agyAutoApproveChk');
     const agySavePrefsBtn = agyBox.querySelector('#agySavePrefsBtn');
+    let knownAgyModels = [];
 
-    function populateAgyModelOptions(models = [], selectedModel = '') {
+    function populateModelSelectEl(selectEl, models = [], selectedModel = '', defaultLabel = '默认') {
+      if (!selectEl) return;
       const cur = selectedModel || '';
-      agyModelSelect.replaceChildren();
+      selectEl.replaceChildren();
       const defOpt = document.createElement('option');
       defOpt.value = '';
-      defOpt.textContent = '默认模型（跟随 agy CLI 配置）';
-      agyModelSelect.append(defOpt);
+      defOpt.textContent = defaultLabel;
+      selectEl.append(defOpt);
       let matched = cur === '';
       for (const m of models) {
         const opt = document.createElement('option');
@@ -284,16 +341,52 @@ export function initModAndSystemUI(hooks) {
           opt.selected = true;
           matched = true;
         }
-        agyModelSelect.append(opt);
+        selectEl.append(opt);
       }
       if (cur && !matched) {
         const customOpt = document.createElement('option');
         customOpt.value = cur;
         customOpt.textContent = cur;
         customOpt.selected = true;
-        agyModelSelect.append(customOpt);
+        selectEl.append(customOpt);
       }
-      agyModelSelect.value = cur;
+      selectEl.value = cur;
+    }
+
+    function mergeModelList(cliModels = [], extraSlugs = []) {
+      const merged = [];
+      const seen = new Set();
+      for (const item of [...cliModels, ...knownAgyModels]) {
+        const slug = String(item?.slug || item || '').trim();
+        if (!slug || seen.has(slug)) continue;
+        seen.add(slug);
+        merged.push({slug, label: item?.label || slug});
+      }
+      for (const raw of extraSlugs) {
+        const slug = String(raw || '').trim();
+        if (!slug || seen.has(slug)) continue;
+        seen.add(slug);
+        merged.push({slug, label: slug});
+      }
+      knownAgyModels = merged;
+      return merged;
+    }
+
+    function populateAllAgyModelSelects(cliModels = [], cfg = {}) {
+      const stageModels = cfg.stageModels || {};
+      const models = mergeModelList(cliModels, [
+        cfg.model,
+        cfg.masterModel,
+        cfg.workerModel,
+        ...Object.values(stageModels),
+      ]);
+      populateModelSelectEl(agyModelSelect, models, cfg.model || '', '默认模型（跟随 agy CLI 配置）');
+      populateModelSelectEl(agyMasterModelSelect, models, cfg.masterModel || '', '跟随全局默认');
+      populateModelSelectEl(agyWorkerModelSelect, models, cfg.workerModel || '', '跟随全局默认');
+      for (const sel of agyStageModelSelects) {
+        const stId = sel.dataset.agyStageModel;
+        populateModelSelectEl(sel, models, stageModels[stId] || '', '跟随子会话默认');
+      }
     }
 
     async function refreshAgySettingsUI() {
@@ -314,8 +407,14 @@ export function initModAndSystemUI(hooks) {
           agyStatusTag.className = 'sys-tag ok';
           agyStatusTag.textContent = `✓ 已就绪 ${st.version || ''}`.trim();
         }
-        populateAgyModelOptions(st.models || [], st.model || '');
+        populateAllAgyModelSelects(st.models || [], st);
         agyEffortSelect.value = st.effort || '';
+        agyMasterEffortSelect.value = st.masterEffort || '';
+        agyWorkerEffortSelect.value = st.workerEffort || '';
+        for (const sel of agyStageEffortSelects) {
+          const stId = sel.dataset.agyStageEffort;
+          sel.value = st.stageEfforts?.[stId] || '';
+        }
         agyAutoApproveChk.checked = st.autoApprove !== false;
         if (st.authStatusMessage && st.installed && !st.authenticated) {
           agySaveMsg.style.color = '#fbbf24';
@@ -325,6 +424,22 @@ export function initModAndSystemUI(hooks) {
         // ignore
       }
     }
+
+    agyAddCustomModelBtn.onclick = () => {
+      const slug = String(agyCustomModelInput.value || '').trim();
+      if (!slug) return;
+      const curCfg = {
+        model: agyModelSelect.value,
+        masterModel: agyMasterModelSelect.value,
+        workerModel: agyWorkerModelSelect.value,
+        stageModels: Object.fromEntries(agyStageModelSelects.map(s => [s.dataset.agyStageModel, s.value])),
+      };
+      mergeModelList([], [slug]);
+      populateAllAgyModelSelects([], curCfg);
+      agyCustomModelInput.value = '';
+      agySaveMsg.style.color = '#93c5fd';
+      agySaveMsg.textContent = `已添加模型选项「${slug}」，可在上方主/子会话下拉框选用并点击「保存策略」。`;
+    };
 
     async function saveAgyPath(rawVal) {
       agySaveMsg.style.color = '#94a3b8';
@@ -431,14 +546,22 @@ export function initModAndSystemUI(hooks) {
 
     agySavePrefsBtn.onclick = async () => {
       agySaveMsg.style.color = '#94a3b8';
-      agySaveMsg.textContent = '正在保存运行策略…';
+      agySaveMsg.textContent = '正在保存主/子会话模型与推理策略…';
       try {
+        const agyStageModels = Object.fromEntries(agyStageModelSelects.map(s => [s.dataset.agyStageModel, s.value]));
+        const agyStageEfforts = Object.fromEntries(agyStageEffortSelects.map(s => [s.dataset.agyStageEffort, s.value]));
         const res = await fetch('/api/system/settings', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({
             agyModel: agyModelSelect.value,
             agyEffort: agyEffortSelect.value,
+            agyMasterModel: agyMasterModelSelect.value,
+            agyMasterEffort: agyMasterEffortSelect.value,
+            agyWorkerModel: agyWorkerModelSelect.value,
+            agyWorkerEffort: agyWorkerEffortSelect.value,
+            agyStageModels,
+            agyStageEfforts,
             agyAutoApprove: agyAutoApproveChk.checked,
           }),
         });
@@ -449,7 +572,7 @@ export function initModAndSystemUI(hooks) {
           return;
         }
         agySaveMsg.style.color = '#86efac';
-        agySaveMsg.textContent = '✓ 模型与推理策略已保存！';
+        agySaveMsg.textContent = '✓ 主会话 / 子会话模型与推理策略已保存！';
         window.dispatchEvent(new CustomEvent('morphogem-agy-settings-changed'));
       } catch (err) {
         agySaveMsg.style.color = '#fca5a5';

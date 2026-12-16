@@ -18,6 +18,7 @@ Usage:
 """
 import argparse
 import json
+import sys
 from collections import deque
 from pathlib import Path
 from PIL import Image
@@ -228,6 +229,12 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description='MorphoGem Orthographic Multi-View Aligner')
     parser.add_argument('--single', default='', help='Single part-design PNG/JPG (outputs <prefix>-design.png)')
     parser.add_argument('--front', default='', help='Front view PNG/JPG (required unless --single is provided)')
@@ -269,7 +276,7 @@ def main():
         margin=args.margin,
         punch_pockets=not args.keep_pockets,
     )
-    print(json.dumps({'ok': True, 'aligned': summary}, indent=2, ensure_ascii=False))
+    print(json.dumps({'ok': True, 'aligned': summary}, indent=2, ensure_ascii=True))
 
 
 if __name__ == '__main__':
