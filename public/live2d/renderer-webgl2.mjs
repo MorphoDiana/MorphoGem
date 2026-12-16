@@ -58,6 +58,16 @@ void main() {
     oColor = vec4(a, a, a, a);
     return;
   }
+  if (uMode == 4) {
+    // Solid grayscale depth visualization (uTint.r carries the normalized layer depth)
+    float solidMaskA = 1.0;
+    if (uUseMask == 1) {
+      solidMaskA = texture(uMask, vScr).a;
+    }
+    float a = c.a * uAlpha * solidMaskA;
+    oColor = vec4(vec3(uTint.r) * a, a);
+    return;
+  }
   float maskA = 1.0;
   if (uUseMask == 1) {
     maskA = texture(uMask, vScr).a;
@@ -215,6 +225,10 @@ out vec4 oColor;
 uniform sampler2D uSceneTex;
 uniform sampler2D uNormalTex;
 uniform sampler2D uSpecTex;
+uniform sampler2D uDepthTex;
+uniform int uDebugMode;      // 0 = color lighting, 1 = normals, 2 = depth map
+uniform int uHasNormalTex;
+uniform int uHasDepthTex;
 uniform vec4 uView;        // cx, cy, invHalfW, invHalfH
 uniform vec2 uCanvasSize;  // canonical canvas width, height
 uniform vec2 uTexelSize;   // 1/fbW, 1/fbH
@@ -262,6 +276,17 @@ void main() {
     -ndc.y / vw + uView.y
   );
   vec2 uv = clamp(canvasPos / max(uCanvasSize, vec2(1.0)), 0.0, 1.0);
+
+  if (uDebugMode != 0) {
+    if (uDebugMode == 1) {
+      vec3 ncol = uHasNormalTex == 1 ? texture(uNormalTex, uv).rgb : vec3(0.5, 0.5, 1.0);
+      oColor = vec4(ncol * color.a, color.a);
+      return;
+    }
+    float d = uHasDepthTex == 1 ? texture(uDepthTex, uv).r : 0.5;
+    oColor = vec4(vec3(d) * color.a, color.a);
+    return;
+  }
 
   // Dynamic head ellipsoid mask driven by actual head bone core region
   vec2 hRel = (uv - uHeadOffset - uHeadRect.xy) / max(uHeadRect.zw * vec2(1.45, 1.55), vec2(0.02));
@@ -445,6 +470,38 @@ function buildAllPointIndices(cols, rows) {
   const pts = new Uint32Array(count);
   for (let i = 0; i < count; i++) pts[i] = i;
   return pts;
+}
+
+// See-through front-hair overlay pass classification patterns
+const FRONT_HAIR_RE = /^(hair_front|hair_bangs|front_hair|hair_side_[lr]|side_hair_[lr]|bangs)/i;
+const EYE_LASH_RE = /^(eye_[lr]_lash|eye_[lr]_lashes|eyelash|lash)/i;
+const BROW_RE = /^(brow_[lr]|eyebrow)/i;
+
+/**
+ * Build a compact CPU alpha-only cache for one layer image (gracefully returns null if unavailable).
+ */
+function buildLayerAlphaCache(img) {
+  if (typeof document === 'undefined' || !img) return null;
+  const w = img.naturalWidth || img.videoWidth || img.width || 0;
+  const h = img.naturalHeight || img.videoHeight || img.height || 0;
+  if (w < 1 || h < 1) return null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+    const data = new Uint8Array(w * h);
+    for (let i = 0, j = 3; i < data.length; i++, j += 4) {
+      data[i] = rgba[j];
+    }
+    return { width: w, height: h, data };
+  } catch {
+    return null;
+  }
 }
 
 let _alphaSamplerCanvas = null;
@@ -722,6 +779,10 @@ export class WebGL2Live2DRenderer {
       uSceneTex: gl.getUniformLocation(this.lightProg, 'uSceneTex'),
       uNormalTex: gl.getUniformLocation(this.lightProg, 'uNormalTex'),
       uSpecTex: gl.getUniformLocation(this.lightProg, 'uSpecTex'),
+      uDepthTex: gl.getUniformLocation(this.lightProg, 'uDepthTex'),
+      uDebugMode: gl.getUniformLocation(this.lightProg, 'uDebugMode'),
+      uHasNormalTex: gl.getUniformLocation(this.lightProg, 'uHasNormalTex'),
+      uHasDepthTex: gl.getUniformLocation(this.lightProg, 'uHasDepthTex'),
       uView: gl.getUniformLocation(this.lightProg, 'uView'),
       uCanvasSize: gl.getUniformLocation(this.lightProg, 'uCanvasSize'),
       uTexelSize: gl.getUniformLocation(this.lightProg, 'uTexelSize'),
@@ -805,6 +866,20 @@ export class WebGL2Live2DRenderer {
     this.layerById = new Map();
     this.hiddenLayers = new Set();
     this.castShadows = [];
+
+    // Preview-only overrides (Solo layer & temporary opacity multipliers; never mutate rig.layers)
+    this.soloLayerId = null;
+    this.tempLayerOpacities = new Map();
+
+    // Toggleable see-through front-hair translucent overlay pass
+    this.seeThroughEnabled = true;
+
+    // Diagnostic channel ('color' | 'normals' | 'depth')
+    this.debugChannel = 'color';
+    this.depthTex = null;
+
+    // Last-frame view info & per-layer alpha for pixel-level picking / diagnostics
+    this.lastView = null;
 
     // Multi-view head morph GPU resources
     this.headMorph = null;
@@ -901,6 +976,8 @@ export class WebGL2Live2DRenderer {
       posBuf,
       uvBuf,
       indexBuf,
+      uvs,
+      indices,
       indexCount: indices.length,
       wireVao,
       wireIndexBuf,
@@ -959,7 +1036,12 @@ export class WebGL2Live2DRenderer {
       gl.deleteTexture(this.specTex);
       this.specTex = null;
     }
+    if (this.depthTex) {
+      gl.deleteTexture(this.depthTex);
+      this.depthTex = null;
+    }
     this.rig = null;
+    this.lastView = null;
     this.defaults = {};
     this.regions.clear();
   }
@@ -977,8 +1059,10 @@ export class WebGL2Live2DRenderer {
    */
   loadRig(bundle) {
     this.clearRig();
+    this.soloLayerId = null;
+    this.tempLayerOpacities.clear();
     const gl = this.gl;
-    const { rig, layerImages, headMorph, headMorphImages, normalMapImage, specularMaskImage } = bundle;
+    const { rig, layerImages, headMorph, headMorphImages, normalMapImage, specularMaskImage, depthMapImage } = bundle;
     this.rig = rig;
     this.defaults = defaultValues(rig);
     this.regions = boneRegions(rig.layers || [], rig.bones || []);
@@ -1008,6 +1092,10 @@ export class WebGL2Live2DRenderer {
         visible: layer.defaultVisible !== false,
         lastAlpha: 1,
         drawn: false,
+        restPositions: grid.rest.slice(),
+        cpuAlpha: buildLayerAlphaCache(img),
+        lastVisible: false,
+        lastClipAlpha: 1,
       };
       this.layerEntries.push(entry);
       this.layerById.set(layer.id, entry);
@@ -1044,7 +1132,78 @@ export class WebGL2Live2DRenderer {
     }
     this.lighting.enabled = Boolean(this.normalTex) && this.lighting.enabled;
 
+    // Optional pre-rendered depth map
+    if (depthMapImage) {
+      this.depthTex = createTextureFromImage(gl, depthMapImage, { mipmap: true, premultiply: false });
+    }
+
     this.resetCamera();
+  }
+
+  /**
+   * Backwards-compatible alias for loadRig().
+   */
+  loadBundle(bundle) {
+    this.loadRig(bundle);
+  }
+
+  setLayerPreviewOverrides({ soloLayerId, opacityMultipliers } = {}) {
+    if (soloLayerId !== undefined) {
+      this.soloLayerId = typeof soloLayerId === 'string' && soloLayerId.length > 0 ? soloLayerId : null;
+    }
+    if (opacityMultipliers !== undefined) {
+      this.tempLayerOpacities.clear();
+      if (opacityMultipliers && typeof opacityMultipliers === 'object') {
+        const entries = opacityMultipliers instanceof Map
+          ? opacityMultipliers.entries()
+          : Object.entries(opacityMultipliers);
+        for (const [layerId, value] of entries) {
+          const v = Number(value);
+          if (!layerId || !Number.isFinite(v)) continue;
+          this.tempLayerOpacities.set(String(layerId), clamp(v, 0, 1));
+        }
+      }
+    }
+  }
+
+  getLayerPreviewOverrides() {
+    return {
+      soloLayerId: this.soloLayerId,
+      opacityMultipliers: Object.fromEntries(this.tempLayerOpacities),
+    };
+  }
+
+  setSeeThrough(enabled) {
+    this.seeThroughEnabled = Boolean(enabled);
+  }
+
+  getSeeThrough() {
+    return this.seeThroughEnabled;
+  }
+
+  setDebugChannel(ch) {
+    this.debugChannel = (ch === 'normals' || ch === 'depth') ? ch : 'color';
+  }
+
+  getDebugChannel() {
+    return this.debugChannel;
+  }
+
+  hasDepthMap() {
+    return Boolean(this.depthTex);
+  }
+
+  /**
+   * Resolve a layer's preview override multiplier & whether it is excluded by solo preview.
+   */
+  _isEntrySoloExcluded(entry) {
+    return Boolean(this.soloLayerId) && entry.layer.id !== this.soloLayerId;
+  }
+
+  _layerPreviewMultiplier(layerId) {
+    if (!this.tempLayerOpacities.has(layerId)) return 1;
+    const m = this.tempLayerOpacities.get(layerId);
+    return Number.isFinite(m) ? clamp(m, 0, 1) : 1;
   }
 
   _initHeadMorphGpu(headMorph, images) {
@@ -1192,6 +1351,8 @@ export class WebGL2Live2DRenderer {
 
   _unbindTextures() {
     const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE1);
@@ -1323,8 +1484,8 @@ export class WebGL2Live2DRenderer {
     const hmActive = Boolean(this.headMorph && this.headMorphTarget && morphAlpha > 0.004);
     const castHasBaked = hmActive && sh.castIds.some(id => this.headMorph.isBakedLayer(id));
     const recvHasBaked = hmActive && sh.recvIds.some(id => this.headMorph.isBakedLayer(id));
-    const casters = sh.castIds.map(id => this.layerById.get(id)).filter(e => e && e.drawn && e.lastAlpha > 0.004);
-    const receivers = sh.recvIds.map(id => this.layerById.get(id)).filter(e => e && e.drawn && e.lastAlpha > 0.004);
+    const casters = sh.castIds.map(id => this.layerById.get(id)).filter(e => e && e.drawn && !this._isEntrySoloExcluded(e) && e.lastAlpha > 0.004);
+    const receivers = sh.recvIds.map(id => this.layerById.get(id)).filter(e => e && e.drawn && !this._isEntrySoloExcluded(e) && e.lastAlpha > 0.004);
     if ((!casters.length && !castHasBaked) || (!receivers.length && !recvHasBaked)) return;
 
     const flipSign = this.flipX ? -1 : 1;
@@ -1459,6 +1620,14 @@ export class WebGL2Live2DRenderer {
       ignoreCamera,
       paddingScale: isExploded ? 1.52 : paddingScale,
     });
+    this.lastView = {
+      cx: viewVec[0],
+      cy: viewVec[1],
+      invHalfW: viewVec[2],
+      invHalfH: viewVec[3],
+      fbWidth,
+      fbHeight,
+    };
 
     // 1. Evaluate bone hierarchy
     const bones = evaluateBones(this.rig.bones || [], paramValues, this.defaults);
@@ -1505,8 +1674,11 @@ export class WebGL2Live2DRenderer {
       const entry = this.layerEntries[idx];
       const layer = entry.layer;
       entry.drawn = false;
+      entry.visible = !this.hiddenLayers.has(layer.id);
+      entry.lastVisible = false;
+      entry.lastClipAlpha = 1;
 
-      if (this.hiddenLayers.has(layer.id)) {
+      if (!entry.visible) {
         entry.lastAlpha = 0;
         continue;
       }
@@ -1528,6 +1700,10 @@ export class WebGL2Live2DRenderer {
       if (morphAlpha > 0.001 && this.headMorph?.isBakedLayer(layer.id)) {
         alpha *= (1 - morphAlpha);
       }
+
+      // Preview-only temporary opacity multiplier (never mutates rig.layers; solo exclusion handled at draw time so clipTo masks remain usable)
+      const previewMult = this._layerPreviewMultiplier(layer.id);
+      alpha *= previewMult;
 
       entry.lastAlpha = clamp(alpha, 0, 1);
       if (entry.lastAlpha <= 0.001) continue;
@@ -1559,9 +1735,34 @@ export class WebGL2Live2DRenderer {
       return;
     }
 
-    // 4. Choose whether to render into sceneTarget (when 2.5D lighting is enabled) or directly into targetFbo
-    const useLighting = Boolean(this.lighting.enabled && this.normalTex && !isExploded);
+    // 4. Choose whether to render into sceneTarget (when 2.5D lighting is enabled, or normals/depth-map diagnostics need the offscreen silhouette) or directly into targetFbo
+    const debugChannel = isExploded ? 'color' : this.debugChannel;
+    const layerDepthMode = debugChannel === 'depth' && !isExploded && !this.depthTex;
+    const useLighting = Boolean(!isExploded && !layerDepthMode && (
+      (this.lighting.enabled && this.normalTex) || debugChannel === 'normals' || debugChannel === 'depth'
+    ));
     const drawTargetFbo = useLighting ? this.sceneTarget.fbo : targetFbo;
+    const layerDepthNormalized = (() => {
+      if (!layerDepthMode) return null;
+      const entries = this.layerEntries.filter(e => e.visible && !this._isEntrySoloExcluded(e));
+      let minD = Infinity;
+      let maxD = -Infinity;
+      for (const e of entries) {
+        const d = Number(e.layer.depth) || 0;
+        if (d < minD) minD = d;
+        if (d > maxD) maxD = d;
+      }
+      if (!Number.isFinite(minD) || !Number.isFinite(maxD)) return { minD: 0, span: 1 };
+      return { minD, span: maxD - minD };
+    })();
+    const normalizedLayerDepth = (layer) => {
+      const d = Number(layer.depth) || 0;
+      if (!layerDepthNormalized || layerDepthNormalized.span < 1e-6) return 0.55;
+      const t = clamp((d - layerDepthNormalized.minD) / layerDepthNormalized.span, 0, 1);
+      return 0.15 + t * 0.8;
+    };
+    // Per-frame cache of clipTo mask FBO content id (so see-through overlay pass can reuse generated mask)
+    let clipMaskLayerId = null;
 
     if (useLighting) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneTarget.fbo);
@@ -1574,7 +1775,7 @@ export class WebGL2Live2DRenderer {
 
     // Build shadow trigger map: afterLayerId -> list of shadows
     const shadowsAfter = new Map();
-    if (this.enableCastShadows && !isExploded && this.castShadows.length) {
+    if (this.enableCastShadows && !isExploded && !layerDepthMode && this.castShadows.length) {
       for (const sh of this.castShadows) {
         if (!sh.afterId) continue;
         if (!shadowsAfter.has(sh.afterId)) shadowsAfter.set(sh.afterId, []);
@@ -1583,13 +1784,12 @@ export class WebGL2Live2DRenderer {
     }
 
     // 5. Render sorted layers with on-demand clipTo FBO masks
-    let activeClipId = null;
-
     for (let idx = 0; idx < this.layerEntries.length; idx++) {
       const entry = this.layerEntries[idx];
       const layer = entry.layer;
 
-      if (entry.drawn) {
+      const soloExcluded = this._isEntrySoloExcluded(entry);
+      if (entry.drawn && !soloExcluded) {
         let useMask = 0;
         let skipClipped = false;
 
@@ -1599,7 +1799,13 @@ export class WebGL2Live2DRenderer {
             skipClipped = true;
           } else {
             useMask = 1;
-            if (activeClipId !== layer.clipTo) {
+            entry.lastClipAlpha = maskEntry.lastAlpha;
+            // A soloed clipped layer still needs its clipTo mask FBO generated even though the mask target layer itself is solo-excluded
+            const maskIsSoloLayer = this.soloLayerId !== null && layer.id === this.soloLayerId;
+            const maskEligible = maskIsSoloLayer || (!this._isEntrySoloExcluded(maskEntry) && this._layerPreviewMultiplier(maskEntry.layer.id) > 0);
+            if (!maskEligible) {
+              skipClipped = true;
+            } else if (clipMaskLayerId !== layer.clipTo) {
               // Unbind all texture units before attaching clipMaskTarget.fbo to avoid WebGL2 feedback loop!
               this._unbindTextures();
               gl.bindFramebuffer(gl.FRAMEBUFFER, this.clipMaskTarget.fbo);
@@ -1625,7 +1831,7 @@ export class WebGL2Live2DRenderer {
 
               gl.bindFramebuffer(gl.FRAMEBUFFER, drawTargetFbo);
               gl.viewport(0, 0, fbWidth, fbHeight);
-              activeClipId = layer.clipTo;
+              clipMaskLayerId = layer.clipTo;
             }
           }
         }
@@ -1635,9 +1841,115 @@ export class WebGL2Live2DRenderer {
           gl.uniform4fv(this.uLayer.uView, viewVec);
           gl.uniform1i(this.uLayer.uTex, 0);
           gl.uniform1i(this.uLayer.uMask, 1);
+          if (layerDepthMode) {
+            gl.uniform1i(this.uLayer.uMode, 4);
+            gl.uniform3f(this.uLayer.uTint, normalizedLayerDepth(layer), 0, 0);
+            gl.uniform1f(this.uLayer.uAlpha, entry.lastAlpha);
+          } else {
+            gl.uniform1i(this.uLayer.uMode, 0);
+            gl.uniform1f(this.uLayer.uAlpha, isMesh ? entry.lastAlpha * 0.78 : entry.lastAlpha);
+            gl.uniform3f(this.uLayer.uTint, 1, 1, 1);
+          }
+          gl.uniform1i(this.uLayer.uUseMask, useMask);
+
+          this._setBlendMode(layerDepthMode ? 'normal' : (layer.blendMode || 'normal'));
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, entry.tex);
+          if (useMask) {
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, this.clipMaskTarget.tex);
+          }
+          gl.bindVertexArray(entry.mesh.vao);
+          gl.drawElements(gl.TRIANGLES, entry.mesh.indexCount, gl.UNSIGNED_INT, 0);
+          gl.bindVertexArray(null);
+          if (useMask) {
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, null);
+          }
+          entry.lastVisible = true;
+        }
+      }
+
+      // Insert multi-view head morph quad right after baked head layers (hidden during solo preview)
+      if (morphRes.visible && idx === headMorphInsertAfterIdx && !this.soloLayerId) {
+        this._drawHeadMorphQuad(viewVec, morphAlpha);
+      }
+
+      // Apply cast shadows scheduled right after this layer
+      const triggeredShadows = shadowsAfter.get(layer.id);
+      if (triggeredShadows) {
+        for (const sh of triggeredShadows) {
+          this._drawCastShadow(sh, viewVec, drawTargetFbo, fbWidth, fbHeight, angleX, angleY, morphAlpha);
+        }
+      }
+    }
+
+    // 5b. Optional see-through front-hair translucent overlay pass (eyelashes & eyebrows ghosted over bangs)
+    if (!isExploded && this.seeThroughEnabled && debugChannel === 'color') {
+      let topFrontHairZ = null;
+      for (const entry of this.layerEntries) {
+        if (!entry.lastVisible || entry.lastAlpha <= 0.004) continue;
+        if (FRONT_HAIR_RE.test(String(entry.layer.id || ''))) {
+          const z = Number(entry.layer.zIndex) || 0;
+          if (topFrontHairZ === null || z > topFrontHairZ) topFrontHairZ = z;
+        }
+      }
+      if (topFrontHairZ !== null) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, drawTargetFbo);
+        gl.viewport(0, 0, fbWidth, fbHeight);
+        for (const entry of this.layerEntries) {
+          const layer = entry.layer;
+          if (!entry.lastVisible || entry.lastAlpha <= 0.004) continue;
+          const z = Number(layer.zIndex) || 0;
+          if (z >= topFrontHairZ) continue;
+          const id = String(layer.id || '');
+          let overlayMult = 0;
+          if (EYE_LASH_RE.test(id) && !/lower/i.test(id)) overlayMult = 0.28;
+          else if (BROW_RE.test(id)) overlayMult = 0.68;
+          if (overlayMult <= 0) continue;
+
+          let useMask = 0;
+          if (layer.clipTo) {
+            const maskEntry = this.layerById.get(layer.clipTo);
+            if (!maskEntry || !maskEntry.drawn || maskEntry.lastAlpha <= 0.001) continue;
+            if (this._isEntrySoloExcluded(maskEntry) || this._layerPreviewMultiplier(maskEntry.layer.id) <= 0) continue;
+            useMask = 1;
+            if (clipMaskLayerId !== layer.clipTo) {
+              this._unbindTextures();
+              gl.bindFramebuffer(gl.FRAMEBUFFER, this.clipMaskTarget.fbo);
+              gl.viewport(0, 0, fbWidth, fbHeight);
+              gl.clearColor(0, 0, 0, 0);
+              gl.clear(gl.COLOR_BUFFER_BIT);
+
+              gl.useProgram(this.layerProg);
+              gl.uniform4fv(this.uLayer.uView, viewVec);
+              gl.uniform1i(this.uLayer.uTex, 0);
+              gl.uniform1i(this.uLayer.uMode, 2);
+              gl.uniform1i(this.uLayer.uUseMask, 0);
+              gl.uniform1f(this.uLayer.uAlpha, maskEntry.lastAlpha);
+              gl.uniform3f(this.uLayer.uTint, 1, 1, 1);
+              gl.disable(gl.BLEND);
+
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D, maskEntry.tex);
+              gl.bindVertexArray(maskEntry.mesh.vao);
+              gl.drawElements(gl.TRIANGLES, maskEntry.mesh.indexCount, gl.UNSIGNED_INT, 0);
+              gl.bindVertexArray(null);
+              this._unbindTextures();
+
+              gl.bindFramebuffer(gl.FRAMEBUFFER, drawTargetFbo);
+              gl.viewport(0, 0, fbWidth, fbHeight);
+              clipMaskLayerId = layer.clipTo;
+            }
+          }
+
+          gl.useProgram(this.layerProg);
+          gl.uniform4fv(this.uLayer.uView, viewVec);
+          gl.uniform1i(this.uLayer.uTex, 0);
+          gl.uniform1i(this.uLayer.uMask, 1);
           gl.uniform1i(this.uLayer.uMode, 0);
           gl.uniform1i(this.uLayer.uUseMask, useMask);
-          gl.uniform1f(this.uLayer.uAlpha, isMesh ? entry.lastAlpha * 0.78 : entry.lastAlpha);
+          gl.uniform1f(this.uLayer.uAlpha, entry.lastAlpha * overlayMult);
           gl.uniform3f(this.uLayer.uTint, 1, 1, 1);
 
           this._setBlendMode(layer.blendMode || 'normal');
@@ -1655,25 +1967,20 @@ export class WebGL2Live2DRenderer {
             gl.bindTexture(gl.TEXTURE_2D, null);
           }
         }
-      }
-
-      // Insert multi-view head morph quad right after baked head layers
-      if (morphRes.visible && idx === headMorphInsertAfterIdx) {
-        this._drawHeadMorphQuad(viewVec, morphAlpha);
-      }
-
-      // Apply cast shadows scheduled right after this layer
-      const triggeredShadows = shadowsAfter.get(layer.id);
-      if (triggeredShadows) {
-        for (const sh of triggeredShadows) {
-          this._drawCastShadow(sh, viewVec, drawTargetFbo, fbWidth, fbHeight, angleX, angleY, morphAlpha);
-        }
+        this._unbindTextures();
       }
     }
 
-    // 6. Optional 2.5D normal lighting post-pass
+    // 6. Optional 2.5D normal lighting post-pass (also serves normals/depth diagnostic output)
     if (useLighting) {
-      clearTarget();
+      if (debugChannel !== 'color') {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+        gl.viewport(0, 0, fbWidth, fbHeight);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      } else {
+        clearTarget();
+      }
       gl.useProgram(this.lightProg);
       const az = this.lighting.azimuth * DEG;
       const el = clamp(this.lighting.elevation, 5, 85) * DEG;
@@ -1684,6 +1991,10 @@ export class WebGL2Live2DRenderer {
       gl.uniform1i(this.uLight.uSceneTex, 0);
       gl.uniform1i(this.uLight.uNormalTex, 1);
       gl.uniform1i(this.uLight.uSpecTex, 2);
+      gl.uniform1i(this.uLight.uDepthTex, 3);
+      gl.uniform1i(this.uLight.uDebugMode, debugChannel === 'normals' ? 1 : (debugChannel === 'depth' ? 2 : 0));
+      gl.uniform1i(this.uLight.uHasNormalTex, this.normalTex ? 1 : 0);
+      gl.uniform1i(this.uLight.uHasDepthTex, this.depthTex ? 1 : 0);
       gl.uniform4fv(this.uLight.uView, viewVec);
       gl.uniform2f(this.uLight.uCanvasSize, cw, ch);
       gl.uniform2f(this.uLight.uTexelSize, 1 / fbWidth, 1 / fbHeight);
@@ -1743,6 +2054,8 @@ export class WebGL2Live2DRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.normalTex || this.flatNormalTex);
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.specTex || this.defaultSpecTex);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.depthTex || this.whiteTex);
 
       gl.bindVertexArray(this.fsQuadVao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -1756,6 +2069,133 @@ export class WebGL2Live2DRenderer {
     }
   }
 
+  /**
+   * Convert browser client coordinates to canonical canvas coordinates using canvas CSS rect + last rendered view.
+   */
+  screenToCanvasPoint(clientX, clientY) {
+    if (!this.canvas || !this.lastView) return { x: 0, y: 0 };
+    const rect = this.canvas.getBoundingClientRect();
+    if (!rect || rect.width < 1 || rect.height < 1) return { x: 0, y: 0 };
+    const view = this.lastView;
+    const sx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const sy = 1 - ((clientY - rect.top) / rect.height) * 2;
+    const x = sx / view.invHalfW + view.cx;
+    const y = -sy / view.invHalfH + view.cy;
+    return { x, y };
+  }
+
+  /**
+   * Pixel-accurate layer pick at a canonical canvas point (top-most hits included, sorted by zIndex ascending).
+   */
+  pickLayersAtCanvasPoint(canvasX, canvasY) {
+    const hits = [];
+    if (!Number.isFinite(canvasX) || !Number.isFinite(canvasY)) return hits;
+    for (const entry of this.layerEntries) {
+      if (!entry.lastVisible || entry.lastAlpha <= 0.004) continue;
+      const positions = entry.positions;
+      const uvs = entry.mesh.uvs;
+      const indices = entry.mesh.indices;
+      const cpuAlpha = entry.cpuAlpha;
+      let bestAlpha = 0;
+      let bestU = 0;
+      let bestV = 0;
+      let found = false;
+
+      for (let i = 0; i < indices.length; i += 3) {
+        const i0 = indices[i] * 2;
+        const i1 = indices[i + 1] * 2;
+        const i2 = indices[i + 2] * 2;
+        const ax = positions[i0], ay = positions[i0 + 1];
+        const bx = positions[i1], by = positions[i1 + 1];
+        const cx = positions[i2], cy = positions[i2 + 1];
+        const denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+        if (Math.abs(denom) < 1e-12) continue;
+        const w0 = ((by - cy) * (canvasX - cx) + (cx - bx) * (canvasY - cy)) / denom;
+        const w1 = ((cy - ay) * (canvasX - cx) + (ax - cx) * (canvasY - cy)) / denom;
+        const w2 = 1 - w0 - w1;
+        if (w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5) continue;
+
+        if (!cpuAlpha) {
+          // Fallback: triangle hit counts as fully opaque
+          if (1 > bestAlpha) {
+            bestAlpha = 1;
+            const u = w0 * uvs[i0] + w1 * uvs[i1] + w2 * uvs[i2];
+            const v = w0 * uvs[i0 + 1] + w1 * uvs[i1 + 1] + w2 * uvs[i2 + 1];
+            bestU = clamp(u, 0, 1);
+            bestV = clamp(v, 0, 1);
+            found = true;
+          }
+          continue;
+        }
+        const u = clamp(w0 * uvs[i0] + w1 * uvs[i1] + w2 * uvs[i2], 0, 1);
+        const v = clamp(w0 * uvs[i0 + 1] + w1 * uvs[i1 + 1] + w2 * uvs[i2 + 1], 0, 1);
+        const px = Math.min(cpuAlpha.width - 1, Math.max(0, Math.floor(u * (cpuAlpha.width - 1))));
+        const py = Math.min(cpuAlpha.height - 1, Math.max(0, Math.floor(v * (cpuAlpha.height - 1))));
+        const a = cpuAlpha.data[py * cpuAlpha.width + px] / 255;
+        if (a > bestAlpha) {
+          bestAlpha = a;
+          bestU = u;
+          bestV = v;
+          found = true;
+        }
+      }
+
+      if (!found) continue;
+      const effAlpha = bestAlpha * entry.lastAlpha;
+      if (effAlpha < 0.01) continue;
+      hits.push({
+        layerId: entry.layer.id,
+        name: entry.layer.name || entry.layer.id,
+        zIndex: Number(entry.layer.zIndex) || 0,
+        alpha: Number(effAlpha.toFixed(3)),
+        uv: [Number(bestU.toFixed(4)), Number(bestV.toFixed(4))],
+      });
+    }
+    hits.sort((a, b) => a.zIndex - b.zIndex);
+    return hits;
+  }
+
+  /**
+   * Diagnose triangles whose 2D winding flipped between rest pose and current deformed pose.
+   */
+  getVisibleTriangleInversions() {
+    let totalTriangles = 0;
+    let invertedCount = 0;
+    const perLayer = [];
+    for (const entry of this.layerEntries) {
+      if (!entry.lastVisible || entry.lastAlpha <= 0.004) continue;
+      const rest = entry.restPositions || entry.rest;
+      const pos = entry.positions;
+      const indices = entry.mesh.indices;
+      let total = 0;
+      let inverted = 0;
+      for (let i = 0; i < indices.length; i += 3) {
+        const i0 = indices[i] * 2;
+        const i1 = indices[i + 1] * 2;
+        const i2 = indices[i + 2] * 2;
+        let ax = rest[i0], ay = rest[i0 + 1];
+        let bx = rest[i1], by = rest[i1 + 1];
+        let cx = rest[i2], cy = rest[i2 + 1];
+        const restArea = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if (Math.abs(restArea) < 1e-4) continue;
+        total++;
+        ax = pos[i0]; ay = pos[i0 + 1];
+        bx = pos[i1]; by = pos[i1 + 1];
+        cx = pos[i2]; cy = pos[i2 + 1];
+        const curArea = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if ((restArea > 0 && curArea < 0) || (restArea < 0 && curArea > 0)) inverted++;
+      }
+      totalTriangles += total;
+      invertedCount += inverted;
+      perLayer.push({
+        layerId: entry.layer.id,
+        total,
+        inverted,
+      });
+    }
+    return { totalTriangles, invertedCount, perLayer };
+  }
+
   _renderExploded3D(viewVec, targetFbo, fbWidth, fbHeight, clearTarget, cw, ch) {
     const gl = this.gl;
     clearTarget();
@@ -1765,7 +2205,7 @@ export class WebGL2Live2DRenderer {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 
     for (const entry of this.layerEntries) {
-      if (!entry.drawn) continue;
+      if (!entry.drawn || this._isEntrySoloExcluded(entry)) continue;
       const sheetIdx = clamp(entry.sheetIndex ?? classifyExplodedSheet(entry.layer), 0, 5);
       buckets[sheetIdx].push(entry);
       const p = entry.positions;

@@ -68,6 +68,17 @@ function bytesToImage(bytes, mime = 'image/png') {
   });
 }
 
+function isSafeRelativeAssetPath(p) {
+  if (typeof p !== 'string') return false;
+  const raw = p.trim();
+  if (!raw || raw.length > 512) return false;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) return false;
+  if (raw.includes('\\')) return false;
+  if (raw.startsWith('/')) return false;
+  return !raw.split('/').some(seg => seg === '..');
+}
+
 function normalizeRelPath(p) {
   return String(p || '')
     .replace(/\\/g, '/')
@@ -93,6 +104,8 @@ function joinRelPath(dir, rel) {
  */
 function lookupFileBytes(fileStore, relPath, baseDir = '') {
   if (!fileStore || !relPath) return null;
+  if (!isSafeRelativeAssetPath(relPath)) return null;
+  if (baseDir && !isSafeRelativeAssetPath(baseDir)) return null;
   const isMap = fileStore instanceof Map;
   const get = k => (isMap ? fileStore.get(k) : fileStore[k]);
   const keys = () => (isMap ? [...fileStore.keys()] : Object.keys(fileStore));
@@ -239,27 +252,52 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
   // Optional 2.5D normalMap + specularMask (from rig.lighting or upstream live2d_layers.data.lighting)
   let normalMapImage = null;
   let specularMaskImage = null;
+  let depthMapImage = null;
   const normPath = meta.normalMapPath || rig?.lighting?.normalMap || '';
   const specPath = meta.specularMaskPath || rig?.lighting?.specularMask || '';
+  const rawDepthPath = meta.depthMapPath || rig?.lighting?.depthMapBase || rig?.lighting?.depthMap || rig?.lighting?.depthMapDoc?.path || rig?.lighting?.depthBaseDoc?.path || '';
+  const depthPath = typeof rawDepthPath === 'string' ? rawDepthPath : (rawDepthPath?.path || '');
   if (normPath) {
-    const nHit = lookupFileBytes(files, normPath, baseDir);
-    if (nHit) {
-      try {
-        normalMapImage = await bytesToImage(nHit.bytes, guessMime(nHit.key));
-      } catch {
-        // ignore
+    if (!isSafeRelativeAssetPath(normPath)) {
+      console.warn(`[viewport-2d] Ignored unsafe normalMap path: ${normPath}`);
+    } else {
+      const nHit = lookupFileBytes(files, normPath, baseDir);
+      if (nHit) {
+        try {
+          normalMapImage = await bytesToImage(nHit.bytes, guessMime(nHit.key));
+        } catch {
+          // ignore
+        }
       }
     }
   }
   if (specPath) {
-    const sHit = lookupFileBytes(files, specPath, baseDir);
-    if (sHit) {
+    if (!isSafeRelativeAssetPath(specPath)) {
+      console.warn(`[viewport-2d] Ignored unsafe specularMask path: ${specPath}`);
+    } else {
+      const sHit = lookupFileBytes(files, specPath, baseDir);
+      if (sHit) {
+        try {
+          specularMaskImage = await bytesToImage(sHit.bytes, guessMime(sHit.key));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  if (depthPath && isSafeRelativeAssetPath(depthPath)) {
+    const dHit = lookupFileBytes(files, depthPath, baseDir)
+      || lookupFileBytes(files, 'lighting/depth_base.png', baseDir)
+      || lookupFileBytes(files, 'depth_base.png', baseDir);
+    if (dHit) {
       try {
-        specularMaskImage = await bytesToImage(sHit.bytes, guessMime(sHit.key));
+        depthMapImage = await bytesToImage(dHit.bytes, guessMime(dHit.key));
       } catch {
         // ignore
       }
     }
+  } else if (depthPath) {
+    console.warn(`[viewport-2d] Ignored unsafe depthMap path: ${depthPath}`);
   }
 
   return {
@@ -269,6 +307,7 @@ async function decodeRigFromFilesMap(rig, files, baseDir = '', meta = {}) {
     headMorphImages,
     normalMapImage,
     specularMaskImage,
+    depthMapImage,
     audit: meta.audit || auditRigDocument(rig),
     isDemo: false,
     sourceLabel: meta.sourceLabel || rig.name || '2.5D Rig',
@@ -289,6 +328,7 @@ function findProjectLive2DSource(project, files) {
     const viewPathByKey = {};
     let normalMapPath = '';
     let specularMaskPath = '';
+    let depthMapPath = '';
     let headMorphFallbackPath = '';
     const inEdges = edges.filter(e => (e.toNode || e.to) === rigNode.id);
     const upstreamNodes = inEdges
@@ -323,8 +363,16 @@ function findProjectLive2DSource(project, files) {
       if (!specularMaskPath && specRef) {
         specularMaskPath = typeof specRef === 'string' ? specRef : (specRef.path || '');
       }
+      const depthRef = ld.lighting?.depthMapBase || ld.lighting?.depthMap || ld.lighting?.depthMapDoc || ld.lighting?.depthBaseDoc;
+      if (!depthMapPath && depthRef) {
+        depthMapPath = typeof depthRef === 'string' ? depthRef : (depthRef.path || '');
+      }
     }
-    return { layerPathById, viewPathByKey, normalMapPath, specularMaskPath, headMorphFallbackPath };
+    if (!depthMapPath) {
+      const depthFallback = ['lighting/depth_base.png', 'depth_base.png'].find(p => Boolean(lookupFileBytes(files, p, '')));
+      if (depthFallback) depthMapPath = depthFallback;
+    }
+    return { layerPathById, viewPathByKey, normalMapPath, specularMaskPath, depthMapPath, headMorphFallbackPath };
   };
 
   // 1. Prefer activeLive2DRigNodeId (or first live2d_rig node) with registered rigDoc / rig / rigFile
@@ -335,6 +383,9 @@ function findProjectLive2DSource(project, files) {
   for (const node of rigNodes) {
     const d = node.data || {};
     const hints = collectUpstreamLayerHints(node);
+    const dLighting = d.lighting || {};
+    const nodeDepthRef = dLighting.depthMapBase || dLighting.depthMap || dLighting.depthMapDoc || dLighting.depthBaseDoc;
+    const depthMapPath = hints.depthMapPath || (typeof nodeDepthRef === 'string' ? nodeDepthRef : (nodeDepthRef?.path || ''));
     let audit = d.cubismAudit || d.audit || null;
     if (!audit && d.manifestDoc?.path) {
       const mBytes = files?.get?.(d.manifestDoc.path);
@@ -356,7 +407,7 @@ function findProjectLive2DSource(project, files) {
         return {
           kind: 'rig_file',
           nodeId: node.id,
-          stamp: `${node.id}:${rigRef.sha256 || rigRef.path}:${d.headMorphDoc?.sha256 || headMorphPath}:${hints.normalMapPath}:${d.completedStamp || ''}`,
+          stamp: `${node.id}:${rigRef.sha256 || rigRef.path}:${d.headMorphDoc?.sha256 || headMorphPath}:${hints.normalMapPath}:${depthMapPath}:${d.completedStamp || ''}`,
           rigPath: rigRef.path,
           rigBytes: bytes,
           headMorphPath,
@@ -364,6 +415,7 @@ function findProjectLive2DSource(project, files) {
           viewPathByKey: hints.viewPathByKey,
           normalMapPath: hints.normalMapPath,
           specularMaskPath: hints.specularMaskPath,
+          depthMapPath,
           audit,
           label: node.params?.title || project?.name || 'Project 2.5D Rig',
         };
@@ -373,7 +425,7 @@ function findProjectLive2DSource(project, files) {
       return {
         kind: 'rig_inline',
         nodeId: node.id,
-        stamp: `${node.id}:inline:${d.completedStamp || d.rigDoc.layers.length}`,
+        stamp: `${node.id}:inline:${d.completedStamp || d.rigDoc.layers.length}:${depthMapPath}`,
         rig: d.rigDoc,
         baseDir: d.baseDir || '',
         headMorphPath,
@@ -381,6 +433,7 @@ function findProjectLive2DSource(project, files) {
         viewPathByKey: hints.viewPathByKey,
         normalMapPath: hints.normalMapPath,
         specularMaskPath: hints.specularMaskPath,
+        depthMapPath,
         audit,
         label: node.params?.title || d.rigDoc.name || project?.name || 'Project 2.5D Rig',
       };
@@ -389,7 +442,7 @@ function findProjectLive2DSource(project, files) {
       return {
         kind: 'rig_inline',
         nodeId: node.id,
-        stamp: `${node.id}:rig:${d.completedStamp || d.rig.layers.length}`,
+        stamp: `${node.id}:rig:${d.completedStamp || d.rig.layers.length}:${depthMapPath}`,
         rig: d.rig,
         baseDir: d.baseDir || '',
         headMorphPath,
@@ -397,6 +450,7 @@ function findProjectLive2DSource(project, files) {
         viewPathByKey: hints.viewPathByKey,
         normalMapPath: hints.normalMapPath,
         specularMaskPath: hints.specularMaskPath,
+        depthMapPath,
         audit,
         label: node.params?.title || d.rig.name || project?.name || 'Project 2.5D Rig',
       };
@@ -529,6 +583,7 @@ export function initViewport2D(hooks = {}) {
           <!-- OBS Flip X & Clean Mode -->
           <div class="vp2d-pill-group" role="group" aria-label="Stage Quick Tools">
             <button type="button" class="vp2d-tool-btn" id="vp2dFlipXBtn" data-i18n-2d="flipXShort" title="OBS Flip X"></button>
+            <button type="button" class="vp2d-tool-btn active" id="vp2dSeeThroughBtn" data-i18n-2d="seeThrough"></button>
             <button type="button" class="vp2d-tool-btn" id="vp2dObsCleanBtn" data-i18n-2d="obsClean"></button>
             <button type="button" class="vp2d-tool-btn accent-cyan" id="vp2dLoadDemoBtn" data-i18n-2d="srcDemo"></button>
             <label class="vp2d-tool-btn" style="cursor:pointer">
@@ -559,6 +614,14 @@ export function initViewport2D(hooks = {}) {
             <button type="button" class="vp2d-tool-btn" data-bg-mode="transparent" data-i18n-2d="bgTrans"></button>
           </div>
         </div>
+        <div class="vp2d-more-section">
+          <div class="vp2d-more-label" data-i18n-2d="secRenderDebug"></div>
+          <div class="vp2d-more-row vp2d-debug-group" role="group" aria-label="Render Debug Channel">
+            <button type="button" class="vp2d-tool-btn active-debug" data-debug-channel="color" data-i18n-2d="debugColor"></button>
+            <button type="button" class="vp2d-tool-btn" data-debug-channel="normals" data-i18n-2d="debugNormals"></button>
+            <button type="button" class="vp2d-tool-btn" data-debug-channel="depth" data-i18n-2d="debugDepth"></button>
+          </div>
+        </div>
         <div class="vp2d-more-section" id="vp2dCapture3DSection" hidden>
           <div class="vp2d-more-row">
             <button type="button" class="vp2d-tool-btn accent-cyan" id="vp2dCapture3DBtn" data-i18n-2d="srcCapture3D"></button>
@@ -586,6 +649,16 @@ export function initViewport2D(hooks = {}) {
         <div class="vp2d-lip-meter" id="vp2dLipMeter" hidden>
           <div class="vp2d-lip-meter-fill" id="vp2dLipMeterFill"></div>
         </div>
+      </div>
+
+      <!-- Pixel Contribution Picker Overlay (Alt + Left Click) -->
+      <div class="vp2d-pick-overlay" id="vp2dPickOverlay" hidden>
+        <div class="vp2d-pick-head">
+          <span id="vp2dPickTitle" class="vp2d-pick-title"></span>
+          <button type="button" class="vp2d-pick-close" id="vp2dPickCloseBtn"></button>
+        </div>
+        <div class="vp2d-pick-coord" id="vp2dPickCoord"></div>
+        <div class="vp2d-pick-list" id="vp2dPickList"></div>
       </div>
 
       <!-- OBS Clean Mode Exit Pill -->
@@ -818,6 +891,12 @@ export function initViewport2D(hooks = {}) {
   const morePopover = root.querySelector('#vp2dMorePopover');
   const moreToolsBtn = root.querySelector('#vp2dMoreToolsBtn');
   const flipXBtn = root.querySelector('#vp2dFlipXBtn');
+  const seeThroughBtn = root.querySelector('#vp2dSeeThroughBtn');
+  const pickOverlay = root.querySelector('#vp2dPickOverlay');
+  const pickTitle = root.querySelector('#vp2dPickTitle');
+  const pickCloseBtn = root.querySelector('#vp2dPickCloseBtn');
+  const pickCoord = root.querySelector('#vp2dPickCoord');
+  const pickList = root.querySelector('#vp2dPickList');
   const orbitHint = root.querySelector('#vp2dOrbitHint');
   const camPreview = root.querySelector('#vp2dCamPreview');
   const camVideo = root.querySelector('#vp2dCamVideo');
@@ -975,6 +1054,8 @@ export function initViewport2D(hooks = {}) {
   let selectedLayerId = null;
   let rigTweaksDirty = false;
   let layerOrigSnapshot = new Map(); // layerId -> { depth, pivot: {x,y}, zIndex }
+  let soloLayerId = null;
+  const tempLayerOpacities = new Map();
 
   // Parameter maps
   let paramDefs = [];
@@ -1062,6 +1143,17 @@ export function initViewport2D(hooks = {}) {
     btnStop: ['停止', 'Stop'],
     btnResetParams: ['重置全部参数', 'Reset All'],
     btnShowAllLayers: ['全部显示', 'Show All'],
+    seeThrough: [LIVE2D_STUDIO_I18N.seeThrough.zh, LIVE2D_STUDIO_I18N.seeThrough.en],
+    debugColor: [LIVE2D_STUDIO_I18N.debugColor.zh, LIVE2D_STUDIO_I18N.debugColor.en],
+    debugNormals: [LIVE2D_STUDIO_I18N.debugNormals.zh, LIVE2D_STUDIO_I18N.debugNormals.en],
+    debugDepth: [LIVE2D_STUDIO_I18N.debugDepth.zh, LIVE2D_STUDIO_I18N.debugDepth.en],
+    secRenderDebug: [LIVE2D_STUDIO_I18N.secRenderDebug.zh, LIVE2D_STUDIO_I18N.secRenderDebug.en],
+    pickTitle: [LIVE2D_STUDIO_I18N.pickTitle.zh, LIVE2D_STUDIO_I18N.pickTitle.en],
+    pickEmpty: [LIVE2D_STUDIO_I18N.pickEmpty.zh, LIVE2D_STUDIO_I18N.pickEmpty.en],
+    pickClose: [LIVE2D_STUDIO_I18N.pickClose.zh, LIVE2D_STUDIO_I18N.pickClose.en],
+    layerSolo: [LIVE2D_STUDIO_I18N.layerSolo.zh, LIVE2D_STUDIO_I18N.layerSolo.en],
+    layerOpacityTitle: [LIVE2D_STUDIO_I18N.layerOpacityTitle.zh, LIVE2D_STUDIO_I18N.layerOpacityTitle.en],
+    sliderResetHint: [LIVE2D_STUDIO_I18N.sliderResetHint.zh, LIVE2D_STUDIO_I18N.sliderResetHint.en],
   };
 
   function refreshLabels() {
@@ -1070,6 +1162,20 @@ export function initViewport2D(hooks = {}) {
       for (const el of root.querySelectorAll(`[data-i18n-2d="${key}"]`)) {
         el.textContent = text;
       }
+    }
+    // Title-only hints (elements whose visible label comes from another key)
+    seeThroughBtn.title = tr(LIVE2D_STUDIO_I18N.seeThroughTitle.zh, LIVE2D_STUDIO_I18N.seeThroughTitle.en);
+    pickTitle.textContent = tr(LIVE2D_STUDIO_I18N.pickTitle.zh, LIVE2D_STUDIO_I18N.pickTitle.en);
+    pickCloseBtn.title = tr(LIVE2D_STUDIO_I18N.pickClose.zh, LIVE2D_STUDIO_I18N.pickClose.en);
+    pickCloseBtn.setAttribute('aria-label', tr(LIVE2D_STUDIO_I18N.pickClose.zh, LIVE2D_STUDIO_I18N.pickClose.en));
+    for (const row of layersContainer.querySelectorAll('.vp2d-layer-row')) {
+      const soloBtn = row.querySelector('.vp2d-solo-btn');
+      if (soloBtn) soloBtn.title = tr(LIVE2D_STUDIO_I18N.layerSolo.zh, LIVE2D_STUDIO_I18N.layerSolo.en);
+      const opacityRange = row.querySelector('.vp2d-layer-opacity-range');
+      if (opacityRange) opacityRange.title = tr(LIVE2D_STUDIO_I18N.layerOpacityTitle.zh, LIVE2D_STUDIO_I18N.layerOpacityTitle.en);
+    }
+    for (const range of paramsContainer.querySelectorAll('input[type="range"]')) {
+      range.title = tr(LIVE2D_STUDIO_I18N.sliderResetHint.zh, LIVE2D_STUDIO_I18N.sliderResetHint.en);
     }
     updateLightingUI();
     updateCharacterSummaryUI();
@@ -1181,7 +1287,8 @@ export function initViewport2D(hooks = {}) {
       const row = document.createElement('div');
       const isVis = renderer ? renderer.isLayerVisible(layer.id) : true;
       const isSel = layer.id === selectedLayerId;
-      row.className = `vp2d-layer-row${isVis ? '' : ' hidden-layer'}${isSel ? ' selected' : ''}`;
+      const isSolo = soloLayerId === layer.id;
+      row.className = `vp2d-layer-row${isVis ? '' : ' hidden-layer'}${isSel ? ' selected' : ''}${isSolo ? ' solo-active' : ''}`;
       row.dataset.layerId = layer.id;
 
       const meta = document.createElement('div');
@@ -1204,6 +1311,64 @@ export function initViewport2D(hooks = {}) {
         meta.appendChild(tag);
       }
 
+      const actions = document.createElement('div');
+      actions.className = 'vp2d-layer-actions';
+
+      const soloBtn = document.createElement('button');
+      soloBtn.type = 'button';
+      soloBtn.className = `vp2d-solo-btn${isSolo ? ' active' : ''}`;
+      soloBtn.textContent = 'S';
+      soloBtn.title = tr(LIVE2D_STUDIO_I18N.layerSolo.zh, LIVE2D_STUDIO_I18N.layerSolo.en);
+      soloBtn.setAttribute('aria-pressed', String(isSolo));
+      soloBtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        soloLayerId = soloLayerId === layer.id ? null : layer.id;
+        syncLayerPreviewOverrides();
+        for (const r of layersContainer.querySelectorAll('.vp2d-layer-row')) {
+          const active = soloLayerId === r.dataset.layerId;
+          r.classList.toggle('solo-active', active);
+          const sb = r.querySelector('.vp2d-solo-btn');
+          if (sb) {
+            sb.classList.toggle('active', active);
+            sb.setAttribute('aria-pressed', String(active));
+          }
+        }
+      });
+
+      const opacityWrap = document.createElement('div');
+      opacityWrap.className = 'vp2d-layer-opacity-wrap';
+      const opacityRange = document.createElement('input');
+      opacityRange.type = 'range';
+      opacityRange.className = 'vp2d-layer-opacity-range';
+      opacityRange.min = '0';
+      opacityRange.max = '1';
+      opacityRange.step = '0.05';
+      opacityRange.value = String(tempLayerOpacities.has(layer.id) ? tempLayerOpacities.get(layer.id) : 1);
+      opacityRange.title = tr(LIVE2D_STUDIO_I18N.layerOpacityTitle.zh, LIVE2D_STUDIO_I18N.layerOpacityTitle.en);
+      const opacityVal = document.createElement('span');
+      opacityVal.className = 'vp2d-layer-opacity-val';
+      opacityVal.textContent = `${Math.round(Number(opacityRange.value) * 100)}%`;
+      opacityRange.addEventListener('pointerdown', ev => ev.stopPropagation());
+      opacityRange.addEventListener('click', ev => ev.stopPropagation());
+      opacityRange.addEventListener('input', ev => {
+        ev.stopPropagation();
+        const v = clamp(Number(opacityRange.value), 0, 1);
+        if (!Number.isFinite(v)) return;
+        if (v >= 0.999) tempLayerOpacities.delete(layer.id);
+        else tempLayerOpacities.set(layer.id, v);
+        opacityVal.textContent = `${Math.round(v * 100)}%`;
+        syncLayerPreviewOverrides();
+      });
+      opacityRange.addEventListener('dblclick', ev => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        tempLayerOpacities.delete(layer.id);
+        opacityRange.value = '1';
+        opacityVal.textContent = '100%';
+        syncLayerPreviewOverrides();
+      });
+      opacityWrap.append(opacityRange, opacityVal);
+
       const eyeBtn = document.createElement('button');
       eyeBtn.type = 'button';
       eyeBtn.className = 'vp2d-eye-btn';
@@ -1217,18 +1382,43 @@ export function initViewport2D(hooks = {}) {
         eyeBtn.textContent = nextVis ? '👁' : '🚫';
       };
 
-      row.onclick = () => {
+      actions.append(soloBtn, opacityWrap, eyeBtn);
+      row.addEventListener('click', ev => {
+        if (ev.target && ev.target.closest && ev.target.closest('.vp2d-layer-actions')) return;
         selectedLayerId = layer.id;
         for (const r of layersContainer.querySelectorAll('.vp2d-layer-row')) {
           r.classList.toggle('selected', r.dataset.layerId === selectedLayerId);
         }
         refreshLayerEditorUI();
-      };
-
-      row.append(meta, eyeBtn);
+      });
+      row.append(meta, actions);
       layersContainer.appendChild(row);
     }
     refreshLayerEditorUI();
+  }
+
+  function syncLayerPreviewOverrides() {
+    renderer?.setLayerPreviewOverrides({ soloLayerId, opacityMultipliers: tempLayerOpacities });
+    if (paused || deterministicMode) renderer?.render(currentParams);
+  }
+
+  function setSeeThroughUI(enabled) {
+    if (!renderer) return;
+    const next = Boolean(enabled);
+    renderer.setSeeThrough(next);
+    seeThroughBtn.classList.toggle('active', next);
+    seeThroughBtn.setAttribute('aria-pressed', String(next));
+    if (paused || deterministicMode) renderer.render(currentParams);
+  }
+
+  function setDebugChannelUI(ch) {
+    if (!renderer) return;
+    const norm = (ch === 'normals' || ch === 'depth') ? ch : 'color';
+    renderer.setDebugChannel(norm);
+    for (const btn of root.querySelectorAll('[data-debug-channel]')) {
+      btn.classList.toggle('active-debug', btn.dataset.debugChannel === norm);
+    }
+    if (paused || deterministicMode) renderer.render(currentParams);
   }
 
   function rebuildInspectorLists() {
@@ -1360,6 +1550,30 @@ export function initViewport2D(hooks = {}) {
           }
         });
 
+        const resetToDefault = () => {
+          const defVal = p.default ?? 0;
+          range.value = String(defVal);
+          manualParams[p.id] = defVal;
+          // Only pin the variant-toggle parameter; clearing other overrides prevents
+          // a double-click reset from freezing expressions / face tracking on that param.
+          if (rig?.variantToggle?.param === p.id) {
+            variantOverrides[p.id] = defVal;
+            for (const sib of variantBtns.children) sib.classList.remove('active');
+          }
+          else delete variantOverrides[p.id];
+          valEl.textContent = Number(defVal).toFixed(Math.abs(p.max - p.min) > 10 ? 1 : 2);
+          if (controlMode !== 'manual') {
+            setControlMode('manual');
+          }
+          if (paused || deterministicMode) renderer?.render(currentParams);
+        };
+        range.title = tr(LIVE2D_STUDIO_I18N.sliderResetHint.zh, LIVE2D_STUDIO_I18N.sliderResetHint.en);
+        range.addEventListener('dblclick', ev => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          resetToDefault();
+        });
+
         row.append(lbl, range, valEl);
         paramsContainer.appendChild(row);
         sliderInputsById.set(p.id, { range, valEl, decimals: Math.abs(p.max - p.min) > 10 ? 1 : 2 });
@@ -1419,7 +1633,20 @@ export function initViewport2D(hooks = {}) {
         zIndex: Number.isFinite(l.zIndex) ? l.zIndex : 0,
       });
     }
+    soloLayerId = null;
+    tempLayerOpacities.clear();
+    hidePickOverlay();
     renderer.loadRig(bundle);
+    renderer.setLayerPreviewOverrides({ soloLayerId: null, opacityMultipliers: tempLayerOpacities });
+    if (renderer.getSeeThrough() !== true) {
+      renderer.setSeeThrough(true);
+    }
+    renderer.setDebugChannel('color');
+    seeThroughBtn.classList.toggle('active', renderer.getSeeThrough());
+    seeThroughBtn.setAttribute('aria-pressed', String(renderer.getSeeThrough()));
+    for (const btn of root.querySelectorAll('[data-debug-channel]')) {
+      btn.classList.toggle('active-debug', btn.dataset.debugChannel === 'color');
+    }
     physics.setRules(bundle.rig.physics || []);
     physics.reset();
 
@@ -2069,6 +2296,22 @@ export function initViewport2D(hooks = {}) {
     );
   };
 
+  // See-Through bangs toggle + Render Debug channel switcher
+  seeThroughBtn.onclick = () => {
+    if (!renderer) return;
+    setSeeThroughUI(!renderer.getSeeThrough());
+  };
+  for (const btn of root.querySelectorAll('[data-debug-channel]')) {
+    btn.onclick = ev => {
+      ev.stopPropagation();
+      setDebugChannelUI(btn.dataset.debugChannel);
+    };
+  }
+  pickCloseBtn.onclick = ev => {
+    ev.stopPropagation();
+    hidePickOverlay();
+  };
+
   // Collapsible secondary toolbar popover
   moreToolsBtn.onclick = ev => {
     ev.stopPropagation();
@@ -2597,6 +2840,11 @@ export function initViewport2D(hooks = {}) {
     for (const l of activeBundle.rig.layers || []) {
       renderer.setLayerVisible(l.id, true);
     }
+    // If the soloed layer had been hidden, leaving solo on would render an all-hidden canvas; clear it.
+    if (soloLayerId) {
+      soloLayerId = null;
+      syncLayerPreviewOverrides();
+    }
     rebuildLayerListOnly();
   };
 
@@ -2677,6 +2925,13 @@ export function initViewport2D(hooks = {}) {
   let lastPanY = 0;
 
   canvas.addEventListener('pointerdown', ev => {
+    if (ev.altKey && ev.button === 0) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      dragAction = null;
+      performPixelPickAtClient(ev.clientX, ev.clientY);
+      return;
+    }
     if (ev.button === 0 || ev.button === 1 || ev.button === 2) {
       const wantOrbit = renderer?.viewMode === 'exploded' && ((ev.button === 0 && !ev.shiftKey) || ev.altKey);
       dragAction = wantOrbit ? 'orbit' : 'pan';
@@ -2685,6 +2940,73 @@ export function initViewport2D(hooks = {}) {
       canvas.setPointerCapture(ev.pointerId);
     }
   });
+
+  function hidePickOverlay() {
+    if (!pickOverlay) return;
+    pickOverlay.hidden = true;
+    if (pickList) pickList.innerHTML = '';
+    if (pickCoord) pickCoord.textContent = '';
+  }
+
+  function selectLayerFromPick(layerId) {
+    if (!layerId || !activeBundle?.rig) return;
+    selectedLayerId = layerId;
+    for (const r of layersContainer.querySelectorAll('.vp2d-layer-row')) {
+      r.classList.toggle('selected', r.dataset.layerId === layerId);
+    }
+    refreshLayerEditorUI();
+    const rowEl = [...layersContainer.querySelectorAll('.vp2d-layer-row')].find(r => r.dataset.layerId === layerId);
+    if (rowEl && typeof rowEl.scrollIntoView === 'function') {
+      rowEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }
+
+  function renderPickOverlay(hits, canvasPt) {
+    if (!pickOverlay || !pickList) return;
+    pickTitle.textContent = tr(LIVE2D_STUDIO_I18N.pickTitle.zh, LIVE2D_STUDIO_I18N.pickTitle.en);
+    pickCloseBtn.textContent = tr('✕', '✕');
+    pickCloseBtn.title = tr(LIVE2D_STUDIO_I18N.pickClose.zh, LIVE2D_STUDIO_I18N.pickClose.en);
+    pickCoord.textContent = `canvas (${Math.round(canvasPt.x)}, ${Math.round(canvasPt.y)}) · ${hits.length} hit${hits.length === 1 ? '' : 's'}`;
+    pickList.innerHTML = '';
+    if (!hits.length) {
+      const empty = document.createElement('div');
+      empty.className = 'vp2d-pick-empty';
+      empty.textContent = tr(LIVE2D_STUDIO_I18N.pickEmpty.zh, LIVE2D_STUDIO_I18N.pickEmpty.en);
+      pickList.appendChild(empty);
+    } else {
+      // Show top-most (highest zIndex) first for intuitive art-layer inspection
+      const ordered = [...hits].sort((a, b) => (b.zIndex ?? 0) - (a.zIndex ?? 0));
+      for (const hit of ordered) {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'vp2d-pick-item';
+        item.dataset.layerId = hit.layerId;
+        const nameEl = document.createElement('span');
+        nameEl.className = 'vp2d-pick-item-name';
+        nameEl.textContent = `${hit.name || hit.layerId} (${hit.layerId})`;
+        const subEl = document.createElement('span');
+        subEl.className = 'vp2d-pick-item-sub';
+        const alphaPct = Math.round((Number(hit.alpha) || 0) * 100);
+        const uv = Array.isArray(hit.uv) ? hit.uv : [0, 0];
+        subEl.textContent = `z=${hit.zIndex ?? 0} · alpha ${alphaPct}% · uv (${Number(uv[0] ?? 0).toFixed(3)}, ${Number(uv[1] ?? 0).toFixed(3)})`;
+        item.append(nameEl, subEl);
+        item.addEventListener('click', ev => {
+          ev.stopPropagation();
+          selectLayerFromPick(hit.layerId);
+        });
+        pickList.appendChild(item);
+      }
+    }
+    pickOverlay.hidden = false;
+  }
+
+  function performPixelPickAtClient(clientX, clientY) {
+    if (!renderer || !activeBundle?.rig) return [];
+    const pt = renderer.screenToCanvasPoint(clientX, clientY);
+    const hits = renderer.pickLayersAtCanvasPoint(pt.x, pt.y) || [];
+    renderPickOverlay(hits, pt);
+    return hits;
+  }
   canvas.addEventListener('pointermove', ev => {
     const rect = stageWrap.getBoundingClientRect();
     if (rect.width > 1 && rect.height > 1) {
@@ -2739,6 +3061,10 @@ export function initViewport2D(hooks = {}) {
       setObsCleanMode(false);
       return;
     }
+    if (ev.key === 'Escape' && !pickOverlay.hidden) {
+      hidePickOverlay();
+      return;
+    }
     if (paused || !activeBundle) return;
     const tag = (ev.target?.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
@@ -2755,6 +3081,16 @@ export function initViewport2D(hooks = {}) {
   window.addEventListener('keydown', onWindowKeyDown);
 
   const unsubLocale = onLocaleChange(() => refreshLabels());
+
+  // Seed initial UI state for new toolbar controls once SDK renderer is ready
+  if (renderer) {
+    seeThroughBtn.classList.toggle('active', Boolean(renderer.getSeeThrough?.()));
+    seeThroughBtn.setAttribute('aria-pressed', String(Boolean(renderer.getSeeThrough?.())));
+    for (const btn of root.querySelectorAll('[data-debug-channel]')) {
+      btn.classList.toggle('active-debug', btn.dataset.debugChannel === (renderer.getDebugChannel?.() || 'color'));
+    }
+  }
+  pickCloseBtn.textContent = '✕';
 
   // --- Sync from MorphoGem .mgem Project ---
   async function syncFromProject() {
@@ -2795,6 +3131,7 @@ export function initViewport2D(hooks = {}) {
         viewPathByKey: found.viewPathByKey,
         normalMapPath: found.normalMapPath,
         specularMaskPath: found.specularMaskPath,
+        depthMapPath: found.depthMapPath,
         audit: found.audit,
         sourceLabel: found.label,
       });
@@ -2840,10 +3177,77 @@ export function initViewport2D(hooks = {}) {
         boneCount: rig?.bones?.length || 0,
         hasLighting: Boolean(renderer?.hasNormalMap()),
         hasHeadMorph: Boolean(renderer?.hasHeadMorph()),
+        hasDepthMap: Boolean(renderer?.hasDepthMap?.()),
+        seeThrough: Boolean(renderer?.getSeeThrough?.()),
+        debugChannel: renderer?.getDebugChannel?.() || 'color',
         viewMode: renderer?.viewMode || 'stage',
         flipX: Boolean(renderer?.getFlipX?.()),
         expressions: (rig?.expressions || []).map(e => ({ id: e.id, name: e.name || e.id })),
       };
+    },
+    setSeeThrough(enabled) {
+      setSeeThroughUI(Boolean(enabled));
+      return Boolean(renderer?.getSeeThrough?.());
+    },
+    getSeeThrough() {
+      return Boolean(renderer?.getSeeThrough?.());
+    },
+    setDebugChannel(ch) {
+      setDebugChannelUI(ch);
+      return renderer?.getDebugChannel?.() || 'color';
+    },
+    getDebugChannel() {
+      return renderer?.getDebugChannel?.() || 'color';
+    },
+    pickLayersAtPoint(canvasX, canvasY) {
+      if (!renderer) return [];
+      return renderer.pickLayersAtCanvasPoint(Number(canvasX), Number(canvasY)) || [];
+    },
+    getMeshInversions() {
+      if (!renderer) return { totalTriangles: 0, invertedCount: 0, perLayer: [] };
+      return renderer.getVisibleTriangleInversions();
+    },
+    setLayerPreviewOverrides(opts = {}) {
+      if (!renderer) return { soloLayerId: null, opacityMultipliers: {} };
+      if (opts && typeof opts === 'object') {
+        if (opts.soloLayerId !== undefined) {
+          soloLayerId = typeof opts.soloLayerId === 'string' && opts.soloLayerId.length > 0 ? opts.soloLayerId : null;
+        }
+        if (opts.opacityMultipliers !== undefined) {
+          tempLayerOpacities.clear();
+          const src = opts.opacityMultipliers;
+          const entries = src instanceof Map ? src.entries() : Object.entries(src || {});
+          for (const [layerId, value] of entries) {
+            const v = Number(value);
+            if (!layerId || !Number.isFinite(v)) continue;
+            const clamped = clamp(v, 0, 1);
+            if (clamped < 0.999) tempLayerOpacities.set(String(layerId), clamped);
+          }
+        }
+        renderer.setLayerPreviewOverrides({ soloLayerId, opacityMultipliers: tempLayerOpacities });
+        for (const r of layersContainer.querySelectorAll('.vp2d-layer-row')) {
+          const isSolo = soloLayerId === r.dataset.layerId;
+          r.classList.toggle('solo-active', isSolo);
+          const sb = r.querySelector('.vp2d-solo-btn');
+          if (sb) {
+            sb.classList.toggle('active', isSolo);
+            sb.setAttribute('aria-pressed', String(isSolo));
+          }
+          const rangeEl = r.querySelector('.vp2d-layer-opacity-range');
+          const valEl = r.querySelector('.vp2d-layer-opacity-val');
+          if (rangeEl) {
+            const cur = tempLayerOpacities.has(r.dataset.layerId) ? tempLayerOpacities.get(r.dataset.layerId) : 1;
+            rangeEl.value = String(cur);
+            if (valEl) valEl.textContent = `${Math.round(cur * 100)}%`;
+          }
+        }
+        if (paused || deterministicMode) renderer.render(currentParams);
+      }
+      return renderer.getLayerPreviewOverrides();
+    },
+    getLayerPreviewOverrides() {
+      if (!renderer) return { soloLayerId: null, opacityMultipliers: {} };
+      return renderer.getLayerPreviewOverrides();
     },
     async loadDemo() {
       const bundle = buildDemoCharacterBundle();
@@ -2889,6 +3293,8 @@ export function initViewport2D(hooks = {}) {
       panY,
       explodedOrbit,
       stepSeconds,
+      seeThrough,
+      debugChannel,
     } = {}) {
       if (!renderer) return;
       if (controlMode !== 'manual') {
@@ -2898,6 +3304,8 @@ export function initViewport2D(hooks = {}) {
       if (viewMode !== undefined) setViewModeUI(viewMode);
       if (bgMode !== undefined) setBgModeUI(bgMode);
       if (flipX !== undefined) setFlipXUI(Boolean(flipX));
+      if (seeThrough !== undefined) setSeeThroughUI(Boolean(seeThrough));
+      if (debugChannel !== undefined) setDebugChannelUI(debugChannel);
       if (lighting !== undefined) {
         if (typeof lighting === 'boolean') {
           renderer.setLightingConfig({ enabled: lighting });
