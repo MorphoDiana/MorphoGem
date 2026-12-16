@@ -783,10 +783,128 @@ export function initViewport3D(hooks) {
     }
   });
 
-  // Render loop (only renders when viewport is visible to save GPU while on Node Canvas)
+  // Capture zero-drift orthographic multi-view PNGs + normal/depth maps from the assembled 3D model
+  // for cross-dimensional 3D -> 2.5D head-morph & dynamic-lighting generation.
+  async function captureOrthographic25DBundle({size = 768, yawDeg = 22, pitchDeg = 16} = {}) {
+    await syncSceneFromProject();
+    assemblyRoot.updateMatrixWorld(true);
+    const box = new THREE.Box3();
+    for (const info of partGroups.values()) {
+      if (!info.hidden) box.expandByObject(info.outerGroup);
+    }
+    if (box.isEmpty()) {
+      throw Error(
+        tr(
+          '当前 3D 视口尚未接入任何可见 3D 部件网格！请先在画布跑通 3D 建模节点，或手动在 2.5D 视口导入分层包。',
+          'No visible 3D part meshes in the 3D viewport yet. Run 3D mesh nodes first or import a 2.5D bundle directly.'
+        )
+      );
+    }
+
+    const center = box.getCenter(new THREE.Vector3());
+    const dim = box.getSize(new THREE.Vector3());
+    const maxSpan = Math.max(dim.x, dim.y, dim.z, 0.2);
+    const half = maxSpan * 0.58;
+    const dist = Math.max(3.5, maxSpan * 3.0);
+
+    const capCam = new THREE.OrthographicCamera(-half, half, half, -half, 0.05, dist * 3);
+    const prevGridVis = grid.visible;
+    const prevGuideVis = guideGroup.visible;
+    const prevSelVis = selectionBox.visible;
+    const prevOverride = scene.overrideMaterial;
+    const prevBg = scene.background;
+    const prevClearColor = new THREE.Color();
+    renderer.getClearColor(prevClearColor);
+    const prevClearAlpha = renderer.getClearAlpha();
+    const prevPixelRatio = renderer.getPixelRatio();
+    const prevSize = renderer.getSize(new THREE.Vector2());
+
+    const capCanvas = document.createElement('canvas');
+    capCanvas.width = size;
+    capCanvas.height = size;
+    const capCtx = capCanvas.getContext('2d');
+
+    const renderViewDataUrl = (yawRad, pitchRad, overrideMat = null, clearHex = 0x000000, clearAlpha = 0) => {
+      scene.overrideMaterial = overrideMat;
+      scene.background = null;
+      renderer.setClearColor(clearHex, clearAlpha);
+      const cp = Math.cos(pitchRad);
+      const sp = Math.sin(pitchRad);
+      const sy = Math.sin(yawRad);
+      const cy = Math.cos(yawRad);
+      capCam.position.set(
+        center.x + dist * cp * sy,
+        center.y + dist * sp,
+        center.z + dist * cp * cy
+      );
+      capCam.lookAt(center);
+      capCam.updateProjectionMatrix();
+      capCam.updateMatrixWorld(true);
+      renderer.render(scene, capCam);
+      capCtx.clearRect(0, 0, size, size);
+      capCtx.drawImage(renderer.domElement, 0, 0, size, size);
+      return capCanvas.toDataURL('image/png');
+    };
+
+    try {
+      grid.visible = false;
+      guideGroup.visible = false;
+      selectionBox.visible = false;
+      renderer.setPixelRatio(1);
+      renderer.setSize(size, size, false);
+
+      const yawR = THREE.MathUtils.degToRad(yawDeg);
+      const pitchR = THREE.MathUtils.degToRad(pitchDeg);
+
+      const views = {
+        front: renderViewDataUrl(0, 0, null, 0x000000, 0),
+        left: renderViewDataUrl(-yawR, 0, null, 0x000000, 0),
+        right: renderViewDataUrl(yawR, 0, null, 0x000000, 0),
+        up: renderViewDataUrl(0, pitchR, null, 0x000000, 0),
+        down: renderViewDataUrl(0, -pitchR, null, 0x000000, 0),
+      };
+
+      const normalMat = new THREE.MeshNormalMaterial({side: THREE.DoubleSide});
+      const normalMap = renderViewDataUrl(0, 0, normalMat, 0x8080ff, 1);
+      normalMat.dispose();
+
+      // Tight near/far depth range around the character bounding sphere so depth maps have rich dynamic contrast
+      const radius = Math.max(0.1, dim.length() * 0.55);
+      capCam.near = Math.max(0.05, dist - radius);
+      capCam.far = dist + radius;
+      const depthMat = new THREE.MeshDepthMaterial({side: THREE.DoubleSide});
+      const depthMap = renderViewDataUrl(0, 0, depthMat, 0x000000, 1);
+      depthMat.dispose();
+
+      return {
+        views,
+        normalMap,
+        depthMap,
+        width: size,
+        height: size,
+      };
+    } finally {
+      scene.overrideMaterial = prevOverride;
+      scene.background = prevBg;
+      grid.visible = prevGridVis;
+      guideGroup.visible = prevGuideVis;
+      selectionBox.visible = prevSelVis;
+      renderer.setClearColor(prevClearColor, prevClearAlpha);
+      renderer.setPixelRatio(prevPixelRatio);
+      renderer.setSize(Math.max(120, prevSize.x), Math.max(120, prevSize.y), false);
+      resizeViewport();
+    }
+  }
+
+  // Render loop (only renders when 3D viewport is visible to save GPU while on Node Canvas or 2.5D Viewport)
   function animate() {
     requestAnimationFrame(animate);
-    if (document.body.classList.contains('node-graph-active')) return;
+    if (
+      document.body.classList.contains('node-graph-active') ||
+      document.body.classList.contains('viewport-2d-active')
+    ) {
+      return;
+    }
     controls.update();
     renderer.render(scene, activeCam);
   }
@@ -797,6 +915,7 @@ export function initViewport3D(hooks) {
     sync: syncSceneFromProject,
     resize: resizeViewport,
     getOrthoCameraPosition: () => ({x: orthoCam.position.x, y: orthoCam.position.y, z: orthoCam.position.z, mode: activeCamMode}),
+    captureOrthographic25DBundle,
     refreshLabels: () => {
       renderPartsListUI();
       syncTransformInputsFromSelected();
