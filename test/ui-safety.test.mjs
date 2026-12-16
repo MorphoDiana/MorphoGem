@@ -72,6 +72,32 @@ test('drawer ignores an old missing result after settings and distinguishes prob
   assert.match(pill.textContent, /Check failed/);
 });
 
+test('blueprint badges distinguish BOM inheritance, direct guides, incomplete and disconnected branches', () => {
+  const ctx = browser();
+  const src = source('node-canvas');
+  const badge = vm.runInNewContext(src.slice(src.indexOf('function blueprintBadge('), src.indexOf('function buildNodeBody(')) + 'blueprintBadge', ctx);
+  const g = createNewProject({preset: 'blender_mcp_auto_pipeline'}).nodeGraph;
+  const first = type => g.nodes.find(n => n.type === type);
+  const whole = first('balance_views'), pd = first('part_design'), pv = first('part_views');
+  assert.match(badge(g, pd).children[0].textContent, /Incomplete.*0\/6/);
+  for (const k of graph.getViewKeysForNode(whole)) whole.data.views[k] = {path: k, sha256: k};
+  assert.match(badge(g, pv).children[0].textContent, /Awaiting approval/);
+  whole.data.confirmed = true;
+  pd.params.mountBase = 'roof';
+  pd.params.guideBboxes = {front: [0, 0, 1, 1], top: [0, 0, 1, 1]};
+  for (const n of [pd, pv]) {
+    const card = badge(g, n);
+    assert.equal(card.dataset.compactKeep, '1');
+    assert.equal(card.dataset.ready, '1');
+    assert.match(card.children[0].textContent, /Inherited.*6\/6.*BOM/);
+    assert.match(card.children[1].textContent, /Confirmed.*2 regions.*roof/);
+  }
+  g.edges = g.edges.filter(e => e.fromNode !== whole.id);
+  assert.equal(badge(g, pv), null);
+  graph.connectPorts(g, whole.id, 'guide', pd.id, 'guide');
+  assert.match(badge(g, pd).children[0].textContent, /Direct/);
+});
+
 test('whole-model score action stays in compact mode and routes only complete blueprints to views_audit', () => {
   const g = createNewProject({preset: 'blender_mcp_auto_pipeline'}).nodeGraph;
   const node = g.nodes.find(n => n.type === 'balance_views');

@@ -32,6 +32,7 @@ import {
   isUpstreamWholeViewsNode,
   resolveUpstreamViewsNode,
   resolveUpstreamBalanceViewsNode,
+  normalizeGuideBboxes,
   resolveUpstreamMeshNode,
   resolveDownstreamScorerNode,
   syncAutoSplitDownstreamBranches,
@@ -4830,9 +4831,42 @@ export function initNodeCanvas(hooks) {
     return maskBox;
   }
 
+  function blueprintBadge(g, node) {
+    const sourceOf = n => getNode(g, incomingEdges(g, n.id, 'source')[0]?.fromNode);
+    const design = node.type === 'part_design' ? node : sourceOf(node);
+    if (design?.type !== 'part_design') return null;
+    const whole = resolveUpstreamBalanceViewsNode(g, design.id);
+    if (!whole) return null;
+    const keys = getViewKeysForNode(whole);
+    const loaded = keys.filter(k => whole.data?.views?.[k]?.path && whole.data.views[k].sha256);
+    const ready = loaded.length === keys.length && whole.data.confirmed;
+    const direct = incomingEdges(g, design.id, 'guide').some(e => e.fromNode === whole.id);
+    const origin = direct ? tr('直连', 'Direct') : sourceOf(design)?.type === 'auto_split' ? 'BOM' : tr('上游拆件', 'Upstream part');
+    const label = !ready
+      ? (loaded.length < keys.length ? tr('整机视图待补齐', 'Incomplete views') : tr('整机视图待定稿', 'Awaiting approval'))
+      : direct && node === design ? tr('已直连整机视图', 'Direct whole views') : tr('已自动继承整机视图', 'Inherited whole views');
+    const boxes = normalizeGuideBboxes(design.params?.guideBboxes);
+    const located = loaded.filter(k => boxes?.[k]);
+    const badge = document.createElement('div');
+    badge.className = 'ng-whole-views-banner ng-blueprint-status';
+    badge.dataset.compactKeep = '1';
+    badge.dataset.ready = ready ? '1' : '0';
+    const title = document.createElement('strong');
+    title.textContent = `${ready ? '✓' : '◷'} ${label} (${loaded.length}/${keys.length}) · ${origin}`;
+    const meta = document.createElement('span');
+    const mount = design.params?.mountBase;
+    meta.textContent = [ready && tr('已定稿', 'Confirmed'), tr(`局部定位 ${located.length} 个视角`, `${located.length} regions`),
+      mount && `${tr('安装底座', 'Mount')}: ${mount}`].filter(Boolean).join(' · ');
+    badge.title = [whole.params?.partName || whole.id, title.textContent, meta.textContent, located.join(', ')].filter(Boolean).join('\n');
+    badge.append(title, meta);
+    return badge;
+  }
+
   function buildNodeBody(g, node) {
     const body = document.createElement('div');
     body.className = 'ng-body';
+    const guideBadge = (node.type === 'part_design' || node.type === 'part_views') && blueprintBadge(g, node);
+    if (guideBadge) body.append(guideBadge);
 
     if (node.type === 'source_image' || node.type === 'mask_ref' || node.type === 'style_ref' || node.type === 'ratio_ref') {
       const drop = document.createElement('div');
@@ -5325,7 +5359,7 @@ export function initNodeCanvas(hooks) {
       splitField.append(splitInp);
       body.append(splitField);
 
-      if (node.params?.mountBase) {
+      if (node.params?.mountBase && !guideBadge) {
         const mb = document.createElement('div');
         mb.className = 'ng-mount-badge';
         mb.textContent = `🔩 ${tr('安装底座', 'Mount')}: ${node.params.mountBase}`;
