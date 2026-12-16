@@ -4,11 +4,13 @@
 Workflow:
   1. Calls `pack_cubism_psd.py --preset psd2live` to build `<out_dir>/<characterId>-psd2live.psd`
      with flat top-level canonical English layer names recognized by PSD2Live.
-  2. Auto-detects an installed `psd2live` CLI binary via:
+  2. Locates a trusted `psd2live` CLI binary via (default strict policy):
        - `--psd2live-bin <path>`
        - `PSD2LIVE_BIN` environment variable
-       - `PATH` (`shutil.which("psd2live")`)
-       - Common local directories (e.g. `%LOCALAPPDATA%\\Programs\\psd2live\\psd2live.exe`)
+       - MorphoGem managed directory (`%LOCALAPPDATA%\\MorphoGem\\tools\\psd2live`) ONLY when
+         `install-meta.json` records `"sha256Verified": true` and `binPath` stays inside it.
+     (Pass `--allow-system-discovery` to explicitly opt into scanning `PATH` / standard
+     system installation directories.)
   3. If `psd2live` is found and `--psd-only` is NOT set, executes:
        `psd2live --input <psd> --output <out_dir>/vts`
      and parses any generated `*.psd2live.json` report + summarizes `.moc3`, `.cmo3`,
@@ -69,19 +71,47 @@ def get_managed_psd2live_dir() -> Path:
     return Path.home() / ".local" / "share" / "MorphoGem" / "tools" / "psd2live"
 
 
+def _is_path_inside_dir(base_dir: Path, target_path: Path) -> bool:
+    try:
+        base_res = base_dir.resolve()
+        target_res = target_path.resolve()
+        target_res.relative_to(base_res)
+        return target_res != base_res
+    except Exception:
+        return False
+
+
+def _load_verified_managed_bin(base_dir: Path) -> Path | None:
+    """Return the managed PSD2Live binary ONLY when install-meta.json proves sha256Verified=True."""
+    if not base_dir.is_dir():
+        return None
+    meta_file = base_dir / "install-meta.json"
+    if not meta_file.is_file():
+        return None
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(meta, dict) or meta.get("sha256Verified") is not True:
+        return None
+    recorded = str(meta.get("binPath") or "").strip()
+    if not recorded:
+        return None
+    candidate = Path(recorded)
+    if not _is_path_inside_dir(base_dir, candidate):
+        return None
+    if not candidate.is_file() or candidate.is_symlink():
+        return None
+    return candidate.resolve()
+
+
 def _scan_dir_for_psd2live(base_dir: Path) -> Path | None:
     """Search an extracted PSD2Live headless/portable directory for its CLI executable."""
     if not base_dir.is_dir():
         return None
-    meta_file = base_dir / "install-meta.json"
-    if meta_file.is_file():
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            recorded = str(meta.get("binPath") or "").strip()
-            if recorded and Path(recorded).is_file():
-                return Path(recorded)
-        except Exception:
-            pass
+    verified_hit = _load_verified_managed_bin(base_dir)
+    if verified_hit is not None:
+        return verified_hit
 
     if os.name == "nt":
         preferred_names = [
@@ -108,7 +138,7 @@ def _scan_dir_for_psd2live(base_dir: Path) -> Path | None:
             low = fname.lower()
             if low in lower_priority:
                 p = Path(root) / fname
-                if os.name == "nt" or os.access(p, os.X_OK):
+                if not p.is_symlink() and (os.name == "nt" or os.access(p, os.X_OK)):
                     found.append((lower_priority[low], rel_depth, p))
     if found:
         found.sort(key=lambda item: (item[0], item[1], str(item[2])))
@@ -116,13 +146,25 @@ def _scan_dir_for_psd2live(base_dir: Path) -> Path | None:
 
     # Fallback: bundled headless JAR inside the managed directory
     for jar in sorted(base_dir.rglob("*psd2live*headless*.jar")):
-        if jar.is_file():
+        if jar.is_file() and not jar.is_symlink():
             return jar
     return None
 
 
-def find_psd2live_binary(explicit_bin: str | Path | None = None) -> Path | None:
-    """Locate an installed `psd2live` executable across CLI arg, env, managed dir, PATH, and standard folders."""
+def find_psd2live_binary(
+    explicit_bin: str | Path | None = None,
+    *,
+    allow_system_discovery: bool = False,
+) -> Path | None:
+    """Locate a trusted `psd2live` executable.
+
+    By default only allows:
+      1. Explicit `--psd2live-bin` path
+      2. Explicit `PSD2LIVE_BIN` environment variable
+      3. Managed directory binary recorded in `install-meta.json` with `sha256Verified: true`
+
+    Pass `allow_system_discovery=True` to opt into scanning PATH / standard install directories.
+    """
     candidates: list[Path] = []
 
     if explicit_bin:
@@ -132,44 +174,45 @@ def find_psd2live_binary(explicit_bin: str | Path | None = None) -> Path | None:
     if env_bin:
         candidates.append(Path(env_bin).expanduser())
 
-    managed_hit = _scan_dir_for_psd2live(get_managed_psd2live_dir())
-    if managed_hit is not None:
-        candidates.append(managed_hit)
+    managed_dir = get_managed_psd2live_dir()
+    verified_managed = _load_verified_managed_bin(managed_dir)
+    if verified_managed is not None:
+        candidates.append(verified_managed)
 
-    for name in ("psd2live", "psd2live.exe", "psd2live.bat", "psd2live.cmd"):
-        found = shutil.which(name)
-        if found:
-            candidates.append(Path(found))
+    if allow_system_discovery:
+        scanned_managed = _scan_dir_for_psd2live(managed_dir)
+        if scanned_managed is not None:
+            candidates.append(scanned_managed)
 
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        prog_files = os.environ.get("PROGRAMFILES", "")
-        prog_x86 = os.environ.get("PROGRAMFILES(X86)", "")
-        user_prof = os.environ.get("USERPROFILE", "")
-        win_rel = [
-            (local_app, "Programs", "psd2live", "psd2live.exe"),
-            (local_app, "Programs", "PSD2Live", "PSD2Live.exe"),
-            (local_app, "psd2live", "psd2live.exe"),
-            (prog_files, "psd2live", "psd2live.exe"),
-            (prog_files, "PSD2Live", "PSD2Live.exe"),
-            (prog_x86, "psd2live", "psd2live.exe"),
-            (user_prof, ".cargo", "bin", "psd2live.exe"),
-            (user_prof, "bin", "psd2live.exe"),
-            (user_prof, "Downloads", "psd2live", "psd2live.exe"),
-        ]
-        for parts in win_rel:
-            if parts[0]:
-                candidates.append(Path(*parts))
-    else:
-        home = Path.home()
-        candidates.extend(
-            [
-                Path("/usr/local/bin/psd2live"),
-                Path("/opt/homebrew/bin/psd2live"),
-                home / ".local" / "bin" / "psd2live",
-                home / ".cargo" / "bin" / "psd2live",
+        for name in ("psd2live", "psd2live.exe", "psd2live.bat", "psd2live.cmd"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(Path(found))
+
+        if os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA", "")
+            prog_files = os.environ.get("PROGRAMFILES", "")
+            prog_x86 = os.environ.get("PROGRAMFILES(X86)", "")
+            win_rel = [
+                (local_app, "Programs", "psd2live", "psd2live.exe"),
+                (local_app, "Programs", "PSD2Live", "PSD2Live.exe"),
+                (local_app, "psd2live", "psd2live.exe"),
+                (prog_files, "psd2live", "psd2live.exe"),
+                (prog_files, "PSD2Live", "PSD2Live.exe"),
+                (prog_x86, "psd2live", "psd2live.exe"),
             ]
-        )
+            for parts in win_rel:
+                if parts[0]:
+                    candidates.append(Path(*parts))
+        else:
+            home = Path.home()
+            candidates.extend(
+                [
+                    Path("/usr/local/bin/psd2live"),
+                    Path("/opt/homebrew/bin/psd2live"),
+                    home / ".local" / "bin" / "psd2live",
+                ]
+            )
 
     seen: set[str] = set()
     for cand in candidates:
@@ -181,8 +224,20 @@ def find_psd2live_binary(explicit_bin: str | Path | None = None) -> Path | None:
             continue
         seen.add(key)
         if cand.is_file():
-            return cand
+            return cand.resolve()
     return None
+
+
+# Strict allowlist for Windows batch (`cmd.exe /d /s /c call`) arguments:
+# allows Unicode word chars, single spaces, drive colon, path separators, dots, dashes, +, @, #, brackets;
+# rejects cmd.exe metacharacters including (), &, |, <, >, ^, %, !, ", ', ;, ,, =, `, ~, and control chars.
+_CMD_BATCH_SAFE_RE = re.compile(r"^[\w :\\/.\-+@#\[\]]+$")
+
+
+def _assert_safe_cmd_batch_arg(value: str, label: str) -> str:
+    if not value or any(ch in value for ch in ("\x00", "\r", "\n", "\t")) or not _CMD_BATCH_SAFE_RE.fullmatch(value):
+        raise ValueError(f"Unsafe character for Windows batch execution in {label}: {value!r}")
+    return value
 
 
 def build_psd2live_command(bin_path: Path, psd_path: Path, vts_dir: Path) -> list[str]:
@@ -202,7 +257,11 @@ def build_psd2live_command(bin_path: Path, psd_path: Path, vts_dir: Path) -> lis
         java_exe = bundled_java or shutil.which("java") or "java"
         return [java_exe, "-jar", str(bin_path), "--input", str(psd_path), "--output", str(vts_dir)]
     if os.name == "nt" and (low.endswith(".bat") or low.endswith(".cmd")):
-        return ["cmd.exe", "/c", str(bin_path), "--input", str(psd_path), "--output", str(vts_dir)]
+        safe_bin = _assert_safe_cmd_batch_arg(str(bin_path), "bin_path")
+        safe_psd = _assert_safe_cmd_batch_arg(str(psd_path), "psd_path")
+        safe_vts = _assert_safe_cmd_batch_arg(str(vts_dir), "vts_dir")
+        # `/d` disables AutoRun registry hooks; `/s` + `call` preserves separate quoted paths containing spaces.
+        return ["cmd.exe", "/d", "/s", "/c", "call", safe_bin, "--input", safe_psd, "--output", safe_vts]
     return [str(bin_path), "--input", str(psd_path), "--output", str(vts_dir)]
 
 
@@ -296,6 +355,7 @@ def export_psd2live(
     psd2live_bin: str | Path | None = None,
     psd_only: bool = False,
     all_visible: bool = False,
+    allow_system_discovery: bool = False,
 ) -> dict:
     rig_path = character_dir / "rig.json"
     if not rig_path.exists():
@@ -324,7 +384,11 @@ def export_psd2live(
     if pack_info.get("resizedLayers"):
         warnings.append(f"Resized mismatched layer PNGs: {', '.join(pack_info['resizedLayers'])}")
 
-    detected_bin = None if psd_only else find_psd2live_binary(psd2live_bin)
+    detected_bin = (
+        None
+        if psd_only
+        else find_psd2live_binary(psd2live_bin, allow_system_discovery=allow_system_discovery)
+    )
     compiled_moc3 = False
     artifacts: dict[str, list[str]] = {
         "moc3": [],
@@ -438,11 +502,18 @@ def main() -> int:
         action="store_true",
         help="Force all PSD layers visible so PSD2Live does not skip hidden differential layers",
     )
+    ap.add_argument(
+        "--allow-system-discovery",
+        action="store_true",
+        help="Opt into discovering psd2live from PATH / standard system directories (disabled by default)",
+    )
     args = ap.parse_args()
 
     if args.check_status:
         managed_dir = get_managed_psd2live_dir()
-        detected = find_psd2live_binary(args.psd2live_bin)
+        detected = find_psd2live_binary(
+            args.psd2live_bin, allow_system_discovery=args.allow_system_discovery
+        )
         meta = None
         meta_path = managed_dir / "install-meta.json"
         if meta_path.is_file():
@@ -475,6 +546,7 @@ def main() -> int:
             psd2live_bin=args.psd2live_bin,
             psd_only=args.psd_only,
             all_visible=args.all_visible,
+            allow_system_discovery=args.allow_system_discovery,
         )
     except pack_cubism_psd.MissingDependencyError as exc:
         print(

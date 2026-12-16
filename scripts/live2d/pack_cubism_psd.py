@@ -189,6 +189,28 @@ class MissingDependencyError(RuntimeError):
     """Raised when psd-tools is not installed in the active Python environment."""
 
 
+def _resolve_layer_src(character_dir: Path, raw_src: object, layer_id: str = "") -> Path:
+    """Resolve a layer `src` from rig.json and ensure it stays strictly inside `character_dir`."""
+    if not isinstance(raw_src, str) or not raw_src.strip():
+        raise ValueError(f"Layer {layer_id!r} has an empty or invalid 'src' path")
+    if "\x00" in raw_src:
+        raise ValueError(f"Layer {layer_id!r} 'src' contains a NUL byte")
+    src_path = Path(raw_src)
+    if src_path.is_absolute() or src_path.drive:
+        raise ValueError(f"Layer {layer_id!r} 'src' must be a relative path inside character_dir: {raw_src!r}")
+    base_dir = character_dir.resolve()
+    resolved = (base_dir / src_path).resolve()
+    try:
+        resolved.relative_to(base_dir)
+    except ValueError as exc:
+        raise ValueError(
+            f"Layer {layer_id!r} 'src' escapes character_dir ({base_dir}): {raw_src!r}"
+        ) from exc
+    if resolved == base_dir:
+        raise ValueError(f"Layer {layer_id!r} 'src' points to character_dir itself: {raw_src!r}")
+    return resolved
+
+
 def pack(
     character_dir: Path,
     out_path: Path | None = None,
@@ -218,11 +240,19 @@ def pack(
     if not layers:
         raise ValueError("rig.json contains no layers to pack")
 
-    missing = [l["src"] for l in layers if not (character_dir / l["src"]).exists()]
+    resolved_srcs: list[tuple[dict, Path]] = []
+    missing: list[str] = []
+    for ldef in layers:
+        lid = str(ldef.get("id") or "")
+        rpath = _resolve_layer_src(character_dir, ldef.get("src"), lid)
+        resolved_srcs.append((ldef, rpath))
+        if not rpath.is_file():
+            missing.append(str(ldef.get("src")))
     if missing:
         raise FileNotFoundError(
             f"Missing layer PNGs: {', '.join(missing[:8])}{' ...' if len(missing) > 8 else ''}"
         )
+    resolved_by_obj = {id(ldef): rpath for ldef, rpath in resolved_srcs}
 
     psd = PSDImage.new(mode="RGBA", size=(width, height), color=(0, 0, 0, 0), depth=8)
     total = 0
@@ -233,7 +263,10 @@ def pack(
 
     def _add_pixel_layer(parent, ldef: dict, layer_name: str) -> None:
         nonlocal total
-        img = Image.open(character_dir / ldef["src"]).convert("RGBA")
+        layer_path = resolved_by_obj.get(id(ldef)) or _resolve_layer_src(
+            character_dir, ldef.get("src"), str(ldef.get("id") or "")
+        )
+        img = Image.open(layer_path).convert("RGBA")
         bbox = ldef["bbox"]
         bw, bh = int(round(bbox["width"])), int(round(bbox["height"]))
         if img.size != (bw, bh):

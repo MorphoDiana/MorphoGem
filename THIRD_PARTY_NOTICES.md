@@ -21,7 +21,7 @@ MorphoGem bundles or depends on the following open-source libraries under permis
 - **Homepage**: https://modelcontextprotocol.io/ | https://playwright.dev/
 
 ## 5. MediaPipe Tasks Vision & Face Landmarker (`public/vendor/mediapipe/`)
-- **License**: Apache License 2.0
+- **License**: Apache License 2.0 (`public/vendor/mediapipe/LICENSE-APACHE-2.0.txt`)
 - **Copyright**: Copyright © Google LLC
 - **Homepage**: https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker
 - **Offline Bundle Reference**: Packaged offline assets matching `rotejin/Keshin2D` (`vendor/mediapipe/`, verified via `SHASUMS256.txt`).
@@ -32,8 +32,11 @@ MorphoGem bundles or depends on the following open-source libraries under permis
 - **Whitebox Live2D (`whiteboxlab/whitebox-live2d`)** — MIT License: Dual-mode native-RGBA / pure-white layer protocol, fake checkerboard background interception, sclera purification, 17-to-36 symmetric left/right connected-component splitting, `eyelid_skin` curtain layering, exterior-locked ECC expression diff extraction, PSD2Live canonical flat naming & VTS workflow, zero-dependency headless CDP 9-grid QA methodology, and Live2D 16-term troubleshooting lexicon.
 
 ## 7. Optional External CLI Integrations (Not Bundled)
-- **PSD2Live (`tsunehimatoi/psd2live`)** — Homepage: https://github.com/tsunehimatoi/psd2live/releases
-  - MorphoGem does **not** bundle or redistribute `psd2live`. When a user separately installs `psd2live` on their machine (discoverable via `--psd2live-bin`, `PSD2LIVE_BIN`, `PATH`, or standard user install folders), `scripts/live2d/export_psd2live.py` and `POST /api/node-graph/live2d/export-vts` can optionally invoke it to compile a PSD2Live-formatted PSD into VTube Studio runtime files (`.moc3` / `.cmo3` / `.model3.json` / `.physics3.json`). Otherwise MorphoGem gracefully outputs the formatted PSD and plain-text usage instructions.
+- **PSD2Live (`tsunehimatoi/psd2live`)**
+  - **License**: **GPL-3.0** (external third-party tool; separate from MorphoGem's MIT License)
+  - **Official Download URL**: https://github.com/tsunehimatoi/psd2live/releases
+  - **Zero GPL Code/Binaries in Repository & Installers**: MorphoGem's Git repository and distributed installers (`MorphoGem-Setup-*.exe`, etc.) contain **zero GPL-3.0 source code or binaries** and do **not** bundle or redistribute `psd2live`.
+  - **User-Initiated Local On-Demand Installation & Process Isolation**: Only when a user explicitly clicks install in Studio, MorphoGem downloads the official release archive directly on the user's machine from `https://github.com/tsunehimatoi/psd2live/releases/download/...`, enforces mandatory `SHA256SUMS.txt` verification, and extracts it solely into the user-local directory (`%LOCALAPPDATA%\MorphoGem\tools\psd2live\` on Windows; `~/.local/share/MorphoGem/tools/psd2live/` on Linux/macOS). At export time, `scripts/live2d/export_psd2live.py` and `POST /api/node-graph/live2d/export-vts` invoke only an explicitly configured path (`--psd2live-bin` / `PSD2LIVE_BIN`) or a SHA-256-verified managed binary as an isolated external subprocess to compile a PSD2Live-formatted PSD into VTube Studio runtime files (`.moc3` / `.cmo3` / `.model3.json` / `.physics3.json`). Otherwise MorphoGem gracefully outputs the formatted PSD and plain-text usage instructions.
 
 ---
 

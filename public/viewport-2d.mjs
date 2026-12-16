@@ -1242,7 +1242,15 @@ export function initViewport2D(hooks = {}) {
       btn.type = 'button';
       btn.className = `vp2d-chip${activeExpressionId === ex.id ? ' active' : ''}`;
       btn.dataset.exprId = ex.id;
-      btn.innerHTML = `<span>${ex.name || ex.id}</span>${ex.hotkey ? `<span class="vp2d-kbd">${ex.hotkey}</span>` : ''}`;
+      const exprLabel = document.createElement('span');
+      exprLabel.textContent = String(ex.name || ex.id || '');
+      btn.appendChild(exprLabel);
+      if (ex.hotkey) {
+        const hotkeySpan = document.createElement('span');
+        hotkeySpan.className = 'vp2d-kbd';
+        hotkeySpan.textContent = String(ex.hotkey);
+        btn.appendChild(hotkeySpan);
+      }
       btn.onclick = () => {
         activeExpressionId = activeExpressionId === ex.id ? null : ex.id;
         syncExpressionChips();
@@ -1258,7 +1266,14 @@ export function initViewport2D(hooks = {}) {
       btn.type = 'button';
       btn.className = `vp2d-chip${activeMotionId === m.id ? ' active' : ''}`;
       btn.dataset.motionId = m.id;
-      btn.innerHTML = `<span>▶ ${m.name || m.id}</span><span class="vp2d-kbd">${(m.duration || 2).toFixed(1)}s</span>`;
+      const motionLabel = document.createElement('span');
+      motionLabel.textContent = `▶ ${String(m.name || m.id || '')}`;
+      const rawDur = Number(m.duration);
+      const safeDur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 2;
+      const motionDur = document.createElement('span');
+      motionDur.className = 'vp2d-kbd';
+      motionDur.textContent = `${safeDur.toFixed(1)}s`;
+      btn.append(motionLabel, motionDur);
       btn.onclick = () => {
         if (activeMotionId === m.id) {
           activeMotionId = null;

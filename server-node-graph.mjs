@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import os from 'node:os';
+import zlib from 'node:zlib';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {findBlender, findBundledPython, sameOrigin, atomicWrite} from './server-blender.mjs';
@@ -28,8 +29,21 @@ const DAEMON_STATE_FILE = process.env.TRIPO_DAEMON_STATE_FILE
   ? path.resolve(process.env.TRIPO_DAEMON_STATE_FILE)
   : path.join(root, 'tripo_mcp', '.daemon-state.json');
 
-const PSD2LIVE_RELEASES_API = 'https://api.github.com/repos/tsunehimatoi/psd2live/releases/latest';
-const PSD2LIVE_RELEASES_PAGE = 'https://github.com/tsunehimatoi/psd2live/releases';
+const PSD2LIVE_REPO_OWNER = 'tsunehimatoi';
+const PSD2LIVE_REPO_NAME = 'psd2live';
+const PSD2LIVE_RELEASES_API = `https://api.github.com/repos/${PSD2LIVE_REPO_OWNER}/${PSD2LIVE_REPO_NAME}/releases/latest`;
+const PSD2LIVE_RELEASES_PAGE = `https://github.com/${PSD2LIVE_REPO_OWNER}/${PSD2LIVE_REPO_NAME}/releases`;
+const PSD2LIVE_OFFICIAL_DOWNLOAD_PREFIX = `https://github.com/${PSD2LIVE_REPO_OWNER}/${PSD2LIVE_REPO_NAME}/releases/download/`;
+const PSD2LIVE_ALLOWED_REDIRECT_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+const PSD2LIVE_MAX_REDIRECTS = 5;
+const PSD2LIVE_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024; // 512 MiB compressed archive cap
+const PSD2LIVE_ARCHIVE_MAX_ENTRIES = 20000;
+const PSD2LIVE_ARCHIVE_MAX_TOTAL_BYTES = 1024 * 1024 * 1024; // 1 GiB
+const PSD2LIVE_ARCHIVE_MAX_FILE_BYTES = 512 * 1024 * 1024; // 512 MiB
 
 let psd2liveInstallState = {
   state: 'idle', // idle | fetching_meta | downloading | verifying | extracting | done | error
@@ -94,7 +108,205 @@ function parseSha256Sums(text, targetAssetName) {
   return null;
 }
 
-async function scanDirForPsd2LiveBin(baseDir) {
+function isPathInsideDir(baseDir, targetPath, {allowSame = false} = {}) {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedBase, resolvedTarget);
+  if (rel === '') return Boolean(allowSame);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  return true;
+}
+
+function assertSafeSingleSegment(value, label) {
+  const s = String(value || '').trim();
+  if (!s || s === '.' || s === '..' || /[/\\\x00-\x1f]/.test(s) || s.includes('..') || path.basename(s) !== s) {
+    throw Error(`非法的 ${label}：${value}`);
+  }
+  return s;
+}
+
+export function validatePsd2LiveReleaseMeta(release) {
+  if (!release || typeof release !== 'object') {
+    throw Error('GitHub Release 元数据格式无效');
+  }
+  const tag = assertSafeSingleSegment(release.tag_name, 'Release tag');
+  if (!release.html_url && !release.url) {
+    throw Error(`Release 元数据缺少官方仓库标识（${PSD2LIVE_REPO_OWNER}/${PSD2LIVE_REPO_NAME}）`);
+  }
+  if (release.html_url) {
+    const hu = new URL(String(release.html_url));
+    const prefix = `/${PSD2LIVE_REPO_OWNER}/${PSD2LIVE_REPO_NAME}/releases/tag/`;
+    if (hu.protocol !== 'https:' || hu.hostname.toLowerCase() !== 'github.com' || !hu.pathname.toLowerCase().startsWith(prefix)) {
+      throw Error(`Release 来源不属于官方仓库 ${PSD2LIVE_REPO_OWNER}/${PSD2LIVE_REPO_NAME}`);
+    }
+  }
+  if (release.url) {
+    const au = new URL(String(release.url));
+    const apiPrefix = `/repos/${PSD2LIVE_REPO_OWNER}/${PSD2LIVE_REPO_NAME}/releases/`;
+    if (au.protocol !== 'https:' || au.hostname.toLowerCase() !== 'api.github.com' || !au.pathname.toLowerCase().startsWith(apiPrefix)) {
+      throw Error(`Release API URL 不属于官方仓库 ${PSD2LIVE_REPO_OWNER}/${PSD2LIVE_REPO_NAME}`);
+    }
+  }
+  return tag;
+}
+
+export function validateOfficialPsd2LiveDownloadUrl(rawUrl, expectedTag, expectedAssetName) {
+  const tag = assertSafeSingleSegment(expectedTag, 'Release tag');
+  const assetName = assertSafeSingleSegment(expectedAssetName, 'Asset name');
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || ''));
+  } catch {
+    throw Error(`无效的官方下载地址：${rawUrl}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw Error(`拒绝非 HTTPS 下载协议：${parsed.protocol}`);
+  }
+  if (parsed.hostname.toLowerCase() !== 'github.com' || parsed.port !== '' || parsed.username || parsed.password) {
+    throw Error(`拒绝非官方下载主机：${parsed.host}`);
+  }
+  if (!parsed.href.startsWith(PSD2LIVE_OFFICIAL_DOWNLOAD_PREFIX)) {
+    throw Error(`下载地址未匹配官方前缀 ${PSD2LIVE_OFFICIAL_DOWNLOAD_PREFIX}`);
+  }
+  const rawSegments = parsed.pathname.split('/').filter(Boolean);
+  if (rawSegments.length !== 6) {
+    throw Error(`官方 Release 下载路径格式异常：${parsed.pathname}`);
+  }
+  const [owner, repo, relKw, dlKw, rawTagSeg, rawAssetSeg] = rawSegments;
+  if (
+    owner.toLowerCase() !== PSD2LIVE_REPO_OWNER ||
+    repo.toLowerCase() !== PSD2LIVE_REPO_NAME ||
+    relKw !== 'releases' ||
+    dlKw !== 'download'
+  ) {
+    throw Error(`下载地址不属于官方仓库 ${PSD2LIVE_REPO_OWNER}/${PSD2LIVE_REPO_NAME}`);
+  }
+  for (const seg of [rawTagSeg, rawAssetSeg]) {
+    if (/%2f|%5c|\.\./i.test(seg)) {
+      throw Error(`下载地址包含非法编码或路径穿越段：${seg}`);
+    }
+  }
+  let decodedTag;
+  let decodedAsset;
+  try {
+    decodedTag = decodeURIComponent(rawTagSeg);
+    decodedAsset = decodeURIComponent(rawAssetSeg);
+  } catch {
+    throw Error('下载地址 URL 编码无效');
+  }
+  if (decodedTag !== tag || decodedAsset !== assetName) {
+    throw Error(`下载地址与目标 Release/Asset 不匹配（期望 ${tag}/${assetName}，实际 ${decodedTag}/${decodedAsset}）`);
+  }
+  return parsed.toString();
+}
+
+export function validatePsd2LiveRedirectUrl(locationHeader, currentUrl) {
+  if (!locationHeader || typeof locationHeader !== 'string') {
+    throw Error('下载重定向缺少 Location 响应头');
+  }
+  let nextUrl;
+  try {
+    nextUrl = new URL(locationHeader, currentUrl);
+  } catch {
+    throw Error(`无效的重定向地址：${locationHeader}`);
+  }
+  if (nextUrl.protocol !== 'https:') {
+    throw Error(`拒绝重定向到非 HTTPS 协议：${nextUrl.protocol}`);
+  }
+  if (nextUrl.port !== '' || nextUrl.username || nextUrl.password) {
+    throw Error(`拒绝带非标准端口或凭据的重定向地址：${nextUrl.host}`);
+  }
+  const host = nextUrl.hostname.toLowerCase();
+  if (!PSD2LIVE_ALLOWED_REDIRECT_HOSTS.has(host)) {
+    throw Error(`拒绝重定向到非官方下载域名：${host}`);
+  }
+  if (host === 'github.com') {
+    const lowPath = nextUrl.pathname.toLowerCase();
+    const expectedPathPrefix = `/${PSD2LIVE_REPO_OWNER}/${PSD2LIVE_REPO_NAME}/releases/download/`;
+    if (!lowPath.startsWith(expectedPathPrefix) || /%2f|%5c|\.\./i.test(nextUrl.pathname)) {
+      throw Error(`拒绝重定向到非官方 Release 下载路径：${nextUrl.pathname}`);
+    }
+  }
+  return nextUrl.toString();
+}
+
+export async function fetchOfficialPsd2LiveAsset(
+  initialUrl,
+  {expectedTag, expectedAssetName, headers = {}, timeoutMs = 30000, maxRedirects = PSD2LIVE_MAX_REDIRECTS, fetchImpl = fetch} = {}
+) {
+  let currentUrl = validateOfficialPsd2LiveDownloadUrl(initialUrl, expectedTag, expectedAssetName);
+  const deadline = Date.now() + timeoutMs;
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const remainingMs = Math.max(1000, deadline - Date.now());
+    const resp = await fetchImpl(currentUrl, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(remainingMs),
+    });
+
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers?.get?.('location');
+      try {
+        await resp.body?.cancel?.();
+      } catch {}
+      if (hop >= maxRedirects) {
+        throw Error(`下载重定向次数超过上限（${maxRedirects}）`);
+      }
+      currentUrl = validatePsd2LiveRedirectUrl(location, currentUrl);
+      continue;
+    }
+
+    return {response: resp, finalUrl: currentUrl};
+  }
+
+  throw Error(`下载重定向次数超过上限（${maxRedirects}）`);
+}
+
+export function validateArchiveEntryPath(
+  rawEntryName,
+  {allowDirectory = true, stripLeadingDotSlash = false} = {}
+) {
+  if (typeof rawEntryName !== 'string' || !rawEntryName.length) {
+    throw Error('压缩包包含空路径条目');
+  }
+  if (/[\x00-\x1f]/.test(rawEntryName)) {
+    throw Error(`压缩包条目路径包含非法控制字符：${JSON.stringify(rawEntryName)}`);
+  }
+  if (rawEntryName.includes('\\')) {
+    throw Error(`拒绝包含反斜杠的压缩包条目：${rawEntryName}`);
+  }
+  let normalized = rawEntryName;
+  if (stripLeadingDotSlash) {
+    while (normalized.startsWith('./')) {
+      normalized = normalized.slice(2);
+    }
+  }
+  if (!normalized) {
+    throw Error(`压缩包条目路径无效：${rawEntryName}`);
+  }
+  if (normalized.startsWith('/') || normalized.startsWith('~') || /^[a-zA-Z]:/.test(normalized)) {
+    throw Error(`拒绝绝对路径或带盘符的压缩包条目：${rawEntryName}`);
+  }
+  const isDir = normalized.endsWith('/');
+  if (isDir && !allowDirectory) {
+    throw Error(`拒绝非预期的目录条目：${rawEntryName}`);
+  }
+  const trimmed = isDir ? normalized.slice(0, -1) : normalized;
+  if (!trimmed) {
+    throw Error(`压缩包条目路径无效：${rawEntryName}`);
+  }
+  const segments = trimmed.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes(':')) {
+      throw Error(`拒绝包含越界或非法路径段的压缩包条目：${rawEntryName}`);
+    }
+  }
+  return {cleanRelPath: segments.join('/'), segments, isDir};
+}
+
+async function scanDirForPsd2LiveBin(baseDir, {ignoreMeta = false, requireVerifiedMeta = false} = {}) {
   try {
     const st = await fs.stat(baseDir);
     if (!st.isDirectory()) return null;
@@ -102,15 +314,23 @@ async function scanDirForPsd2LiveBin(baseDir) {
     return null;
   }
 
-  try {
-    const metaRaw = await fs.readFile(path.join(baseDir, 'install-meta.json'), 'utf8');
-    const meta = JSON.parse(metaRaw);
-    if (meta?.binPath) {
-      await fs.access(meta.binPath);
-      return meta.binPath;
+  if (!ignoreMeta) {
+    try {
+      const metaRaw = await fs.readFile(path.join(baseDir, 'install-meta.json'), 'utf8');
+      const meta = JSON.parse(metaRaw);
+      if (meta?.binPath && meta?.sha256Verified === true) {
+        const resolvedBin = path.resolve(String(meta.binPath));
+        if (isPathInsideDir(baseDir, resolvedBin)) {
+          const st = await fs.stat(resolvedBin);
+          if (st.isFile()) return resolvedBin;
+        }
+      }
+    } catch {
+      // fall through
     }
-  } catch {
-    // scan directory below
+    if (requireVerifiedMeta) {
+      return null;
+    }
   }
 
   const preferred = process.platform === 'win32'
@@ -138,6 +358,7 @@ async function scanDirForPsd2LiveBin(baseDir) {
       return;
     }
     for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         await walk(full, depth + 1);
@@ -170,7 +391,7 @@ async function probeLocalPsd2LiveStatus() {
     installMeta = null;
   }
 
-  // Fast direct check first (env / managed dir / Python script check fallback)
+  // Only trust explicit PSD2LIVE_BIN or managedDir with verified install-meta.json
   let binPath = null;
   const envBin = String(process.env.PSD2LIVE_BIN || '').trim();
   if (envBin) {
@@ -180,7 +401,7 @@ async function probeLocalPsd2LiveStatus() {
     } catch {}
   }
   if (!binPath) {
-    binPath = await scanDirForPsd2LiveBin(managedDir);
+    binPath = await scanDirForPsd2LiveBin(managedDir, {requireVerifiedMeta: true});
   }
   if (!binPath) {
     try {
@@ -211,43 +432,546 @@ async function probeLocalPsd2LiveStatus() {
   };
 }
 
-function runSystemArchiveExtract(archivePath, destDir) {
-  return new Promise((resolve, reject) => {
-    const isZip = /\.zip$/i.test(archivePath);
-    let exe;
-    let args;
-    if (process.platform === 'win32' && isZip) {
-      exe = 'powershell.exe';
-      args = [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
-      ];
-    } else if (isZip) {
-      exe = 'unzip';
-      args = ['-q', '-o', archivePath, '-d', destDir];
-    } else {
-      exe = 'tar';
-      args = ['-xzf', archivePath, '-C', destDir];
+function findZipEocdOffset(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) return -1;
+  const minOffset = Math.max(0, buf.length - 65557);
+  for (let off = buf.length - 22; off >= minOffset; off -= 1) {
+    if (buf.readUInt32LE(off) === 0x06054b50) {
+      const commentLen = buf.readUInt16LE(off + 20);
+      if (off + 22 + commentLen === buf.length) return off;
+    }
+  }
+  return -1;
+}
+
+function readUInt64AsSafeNumber(buf, offset, label) {
+  const val = buf.readBigUInt64LE(offset);
+  if (val > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw Error(`ZIP64 字段超出安全整数范围：${label}`);
+  }
+  return Number(val);
+}
+
+function parseZipEntries(buf, {maxEntries, maxTotalBytes, maxFileBytes}) {
+  const eocdOff = findZipEocdOffset(buf);
+  if (eocdOff < 0) {
+    throw Error('无效的 ZIP 压缩包：未找到 EOCD 目录尾');
+  }
+  let totalEntries = buf.readUInt16LE(eocdOff + 10);
+  let cdSize = buf.readUInt32LE(eocdOff + 12);
+  let cdOffset = buf.readUInt32LE(eocdOff + 16);
+
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    const locOff = eocdOff - 20;
+    if (locOff < 0 || buf.readUInt32LE(locOff) !== 0x07064b50) {
+      throw Error('无效的 ZIP64 压缩包：缺少 ZIP64 定位器');
+    }
+    const z64Off = readUInt64AsSafeNumber(buf, locOff + 8, 'zip64EocdOffset');
+    if (z64Off + 56 > buf.length || buf.readUInt32LE(z64Off) !== 0x06064b50) {
+      throw Error('无效的 ZIP64 压缩包：ZIP64 EOCD 损坏');
+    }
+    totalEntries = readUInt64AsSafeNumber(buf, z64Off + 32, 'zip64TotalEntries');
+    cdSize = readUInt64AsSafeNumber(buf, z64Off + 40, 'zip64CdSize');
+    cdOffset = readUInt64AsSafeNumber(buf, z64Off + 48, 'zip64CdOffset');
+  }
+
+  if (totalEntries > maxEntries) {
+    throw Error(`ZIP 条目数超出安全上限（${totalEntries} > ${maxEntries}）`);
+  }
+  if (cdOffset + cdSize > buf.length) {
+    throw Error('ZIP 中央目录越界损坏');
+  }
+
+  const entries = [];
+  let cursor = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  let declaredTotalBytes = 0;
+
+  while (cursor < cdEnd) {
+    if (cursor + 46 > cdEnd || buf.readUInt32LE(cursor) !== 0x02014b50) {
+      throw Error('ZIP 中央目录记录头无效');
+    }
+    if (entries.length >= maxEntries) {
+      throw Error(`ZIP 条目数超出安全上限（> ${maxEntries}）`);
+    }
+    const versionMadeBy = buf.readUInt16LE(cursor + 4);
+    const gpbf = buf.readUInt16LE(cursor + 8);
+    const method = buf.readUInt16LE(cursor + 10);
+    const crc32 = buf.readUInt32LE(cursor + 16);
+    let compSize = buf.readUInt32LE(cursor + 20);
+    let uncompSize = buf.readUInt32LE(cursor + 24);
+    const nameLen = buf.readUInt16LE(cursor + 28);
+    const extraLen = buf.readUInt16LE(cursor + 30);
+    const commentLen = buf.readUInt16LE(cursor + 32);
+    const externalAttrs = buf.readUInt32LE(cursor + 38);
+    let localHeaderOffset = buf.readUInt32LE(cursor + 42);
+
+    const recordEnd = cursor + 46 + nameLen + extraLen + commentLen;
+    if (recordEnd > cdEnd) {
+      throw Error('ZIP 中央目录条目长度越界');
+    }
+    if ((gpbf & 0x01) !== 0) {
+      throw Error('拒绝加密的 ZIP 条目');
     }
 
-    const child = spawn(exe, args, {windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe']});
-    let stderr = '';
-    child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch {}
-      reject(Error('解压 PSD2Live 安装包超时'));
-    }, 180000);
-    child.on('error', err => { clearTimeout(timer); reject(err); });
-    child.on('close', code => {
-      clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(Error(`解压失败 (exit ${code})${stderr ? `: ${stderr.trim()}` : ''}`));
+    const rawName = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
+    const extraBuf = buf.subarray(cursor + 46 + nameLen, cursor + 46 + nameLen + extraLen);
+
+    // Parse ZIP64 extra field (header ID 0x0001) when 32-bit fields overflow
+    if (uncompSize === 0xffffffff || compSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
+      let exPos = 0;
+      while (exPos + 4 <= extraBuf.length) {
+        const hdrId = extraBuf.readUInt16LE(exPos);
+        const dataLen = extraBuf.readUInt16LE(exPos + 2);
+        const dataStart = exPos + 4;
+        if (dataStart + dataLen > extraBuf.length) break;
+        if (hdrId === 0x0001) {
+          let p = dataStart;
+          if (uncompSize === 0xffffffff && p + 8 <= dataStart + dataLen) {
+            uncompSize = readUInt64AsSafeNumber(extraBuf, p, 'uncompSize');
+            p += 8;
+          }
+          if (compSize === 0xffffffff && p + 8 <= dataStart + dataLen) {
+            compSize = readUInt64AsSafeNumber(extraBuf, p, 'compSize');
+            p += 8;
+          }
+          if (localHeaderOffset === 0xffffffff && p + 8 <= dataStart + dataLen) {
+            localHeaderOffset = readUInt64AsSafeNumber(extraBuf, p, 'localHeaderOffset');
+          }
+          break;
+        }
+        exPos = dataStart + dataLen;
+      }
+    }
+
+    // Reject symlinks, hardlinks, FIFOs, device nodes, and NTFS reparse points
+    const hostOs = versionMadeBy >> 8;
+    const unixMode = (externalAttrs >>> 16) & 0xffff;
+    const unixType = unixMode & 0o170000;
+    if (unixType === 0o120000) {
+      throw Error(`拒绝压缩包中的符号链接条目：${rawName}`);
+    }
+    if (unixType !== 0 && unixType !== 0o100000 && unixType !== 0o040000) {
+      throw Error(`拒绝压缩包中的特殊文件类型条目（mode 0${unixType.toString(8)}）：${rawName}`);
+    }
+    if ((hostOs === 0 || hostOs === 10 || hostOs === 11 || hostOs === 14) && (externalAttrs & 0x0400) !== 0) {
+      throw Error(`拒绝压缩包中的 NTFS 重解析点/链接条目：${rawName}`);
+    }
+
+    const validated = validateArchiveEntryPath(rawName);
+    if (!validated.isDir) {
+      if (uncompSize > maxFileBytes) {
+        throw Error(`ZIP 单文件体积超出安全上限（${rawName}: ${uncompSize} bytes）`);
+      }
+      declaredTotalBytes += uncompSize;
+      if (declaredTotalBytes > maxTotalBytes) {
+        throw Error(`ZIP 解压总大小超出安全上限（> ${maxTotalBytes} bytes）`);
+      }
+    }
+
+    entries.push({
+      rawName,
+      segments: validated.segments,
+      isDir: validated.isDir,
+      method,
+      crc32,
+      compSize,
+      uncompSize,
+      localHeaderOffset,
+      unixMode: hostOs === 3 ? unixMode : 0,
     });
-  });
+    cursor = recordEnd;
+  }
+
+  return entries;
+}
+
+async function extractZipSafely(archivePath, stageDir, limits) {
+  const buf = await fs.readFile(archivePath);
+  const entries = parseZipEntries(buf, limits);
+  const realStageDir = await fs.realpath(stageDir);
+  let actualTotalBytes = 0;
+
+  for (const entry of entries) {
+    const destPath = path.resolve(realStageDir, ...entry.segments);
+    if (!isPathInsideDir(realStageDir, destPath)) {
+      throw Error(`检测到路径穿越，已拒绝写入：${entry.rawName}`);
+    }
+
+    if (entry.isDir) {
+      await fs.mkdir(destPath, {recursive: true});
+      const st = await fs.lstat(destPath);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw Error(`解压目标目录异常（非普通目录）：${entry.rawName}`);
+      }
+      const realDest = await fs.realpath(destPath);
+      if (!isPathInsideDir(realStageDir, realDest)) {
+        throw Error(`解压后目录真实路径越界：${entry.rawName}`);
+      }
+      continue;
+    }
+
+    if (entry.localHeaderOffset + 30 > buf.length || buf.readUInt32LE(entry.localHeaderOffset) !== 0x04034b50) {
+      throw Error(`ZIP 本地文件头无效：${entry.rawName}`);
+    }
+    const localNameLen = buf.readUInt16LE(entry.localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(entry.localHeaderOffset + 28);
+    const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + entry.compSize;
+    if (dataEnd > buf.length) {
+      throw Error(`ZIP 条目数据越界损坏：${entry.rawName}`);
+    }
+
+    const remainingBudget = limits.maxTotalBytes - actualTotalBytes;
+    const allowedMax = Math.min(limits.maxFileBytes, remainingBudget);
+    if (allowedMax < 0) {
+      throw Error(`ZIP 解压总大小超出安全上限（> ${limits.maxTotalBytes} bytes）`);
+    }
+
+    const compSlice = buf.subarray(dataStart, dataEnd);
+    let fileData;
+    if (entry.method === 0) {
+      if (compSlice.length > allowedMax) {
+        throw Error(`ZIP 解压体积超出安全上限（疑似压缩炸弹）：${entry.rawName}`);
+      }
+      fileData = compSlice;
+    } else if (entry.method === 8) {
+      if (allowedMax === 0) {
+        let probe;
+        try {
+          probe = zlib.inflateRawSync(compSlice, {maxOutputLength: 1});
+        } catch (err) {
+          if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
+            throw Error(`ZIP 解压实际体积超出安全上限（疑似压缩炸弹）：${entry.rawName}`);
+          }
+          throw Error(`ZIP 解压失败（${entry.rawName}）：${err?.message || err}`);
+        }
+        if (probe.length > 0) {
+          throw Error(`ZIP 解压实际体积超出安全上限（疑似压缩炸弹）：${entry.rawName}`);
+        }
+        fileData = probe;
+      } else {
+        try {
+          fileData = zlib.inflateRawSync(compSlice, {maxOutputLength: allowedMax});
+        } catch (err) {
+          if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
+            throw Error(`ZIP 解压实际体积超出安全上限（疑似压缩炸弹）：${entry.rawName}`);
+          }
+          throw Error(`ZIP 解压失败（${entry.rawName}）：${err?.message || err}`);
+        }
+      }
+    } else {
+      throw Error(`不支持的 ZIP 压缩算法（method=${entry.method}）：${entry.rawName}`);
+    }
+
+    if (typeof zlib.crc32 === 'function') {
+      const actualCrc = zlib.crc32(fileData) >>> 0;
+      if (actualCrc !== (entry.crc32 >>> 0)) {
+        throw Error(`ZIP 条目 CRC-32 校验失败：${entry.rawName}`);
+      }
+    }
+
+    actualTotalBytes += fileData.length;
+    if (actualTotalBytes > limits.maxTotalBytes) {
+      throw Error(`ZIP 解压总大小超出安全上限（> ${limits.maxTotalBytes} bytes）`);
+    }
+
+    const parentDir = path.dirname(destPath);
+    await fs.mkdir(parentDir, {recursive: true});
+    const realParent = await fs.realpath(parentDir);
+    if (!isPathInsideDir(realStageDir, realParent, {allowSame: true})) {
+      throw Error(`解压父目录真实路径越界：${entry.rawName}`);
+    }
+
+    try {
+      const existing = await fs.lstat(destPath);
+      if (existing.isSymbolicLink() || existing.isDirectory()) {
+        throw Error(`解压目标路径存在非法占位对象：${entry.rawName}`);
+      }
+    } catch (e) {
+      if (e?.code !== 'ENOENT') throw e;
+    }
+
+    await fs.writeFile(destPath, fileData);
+    const writtenStat = await fs.lstat(destPath);
+    if (writtenStat.isSymbolicLink() || !writtenStat.isFile()) {
+      throw Error(`解压后文件类型异常：${entry.rawName}`);
+    }
+    const realWritten = await fs.realpath(destPath);
+    if (!isPathInsideDir(realStageDir, realWritten)) {
+      throw Error(`解压后文件真实路径越界：${entry.rawName}`);
+    }
+    if (process.platform !== 'win32' && entry.unixMode && (entry.unixMode & 0o111) !== 0) {
+      await fs.chmod(destPath, 0o755);
+    }
+  }
+}
+
+function parseTarOctal(buf, start, length) {
+  const raw = buf.subarray(start, start + length).toString('ascii').replace(/\0.*$/, '').trim();
+  if (!raw) return 0;
+  const val = parseInt(raw, 8);
+  if (!Number.isFinite(val) || val < 0) {
+    throw Error(`TAR 头数值字段无效：${raw}`);
+  }
+  return val;
+}
+
+function parsePaxRecords(buf) {
+  const out = {};
+  const text = buf.toString('utf8');
+  let pos = 0;
+  while (pos < text.length) {
+    const sp = text.indexOf(' ', pos);
+    if (sp < 0) break;
+    const len = parseInt(text.slice(pos, sp), 10);
+    if (!Number.isFinite(len) || len <= 0) break;
+    const rec = text.slice(sp + 1, pos + len).replace(/\n$/, '');
+    const eq = rec.indexOf('=');
+    if (eq > 0) {
+      out[rec.slice(0, eq)] = rec.slice(eq + 1);
+    }
+    pos += len;
+  }
+  return out;
+}
+
+async function extractTarGzSafely(archivePath, stageDir, limits) {
+  const gzBuf = await fs.readFile(archivePath);
+  let tarBuf;
+  try {
+    // Allow modest tar header overhead over payload byte budget
+    tarBuf = zlib.gunzipSync(gzBuf, {maxOutputLength: limits.maxTotalBytes + 64 * 1024 * 1024});
+  } catch (err) {
+    if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
+      throw Error(`TAR.GZ 解压体积超出安全上限（> ${limits.maxTotalBytes} bytes）`);
+    }
+    throw Error(`TAR.GZ 解压失败：${err?.message || err}`);
+  }
+
+  const realStageDir = await fs.realpath(stageDir);
+  let offset = 0;
+  let entryCount = 0;
+  let totalBytes = 0;
+  let nextPax = null;
+  let nextGnuLongName = null;
+
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    offset += 512;
+    if (header.every(b => b === 0)) break;
+
+    const rawNameField = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const prefixField = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    const mode = parseTarOctal(header, 100, 8);
+    let size = parseTarOctal(header, 124, 12);
+    const typeFlag = String.fromCharCode(header[156] || 0);
+
+    if (typeFlag !== 'x' && typeFlag !== 'g' && typeFlag !== 'L' && nextPax?.size !== undefined) {
+      const paxSize = Number(nextPax.size);
+      if (!Number.isFinite(paxSize) || paxSize < 0) {
+        throw Error(`TAR PAX size 字段无效：${nextPax.size}`);
+      }
+      size = paxSize;
+    }
+
+    const dataStart = offset;
+    const padded = Math.ceil(size / 512) * 512;
+    if (dataStart + size > tarBuf.length) {
+      throw Error('TAR 归档条目数据截断损坏');
+    }
+    const payload = tarBuf.subarray(dataStart, dataStart + size);
+    offset += padded;
+
+    if (typeFlag === 'x' || typeFlag === 'g') {
+      if (typeFlag === 'x') nextPax = parsePaxRecords(payload);
+      continue;
+    }
+    if (typeFlag === 'L') {
+      nextGnuLongName = payload.toString('utf8').replace(/\0+$/, '');
+      continue;
+    }
+
+    const entryName = nextPax?.path || nextGnuLongName || (prefixField ? `${prefixField}/${rawNameField}` : rawNameField);
+    nextPax = null;
+    nextGnuLongName = null;
+
+    if (typeFlag === '1' || typeFlag === '2') {
+      throw Error(`拒绝 TAR 归档中的硬链接/符号链接条目：${entryName}`);
+    }
+    if (typeFlag !== '0' && typeFlag !== '\0' && typeFlag !== '5') {
+      throw Error(`拒绝 TAR 归档中的特殊文件条目（type=${typeFlag}）：${entryName}`);
+    }
+
+    entryCount += 1;
+    if (entryCount > limits.maxEntries) {
+      throw Error(`TAR 条目数超出安全上限（> ${limits.maxEntries}）`);
+    }
+
+    const isDir = typeFlag === '5' || entryName.endsWith('/');
+    if (isDir && /^\.?\/?$/.test(entryName)) {
+      continue;
+    }
+    const validated = validateArchiveEntryPath(
+      isDir && !entryName.endsWith('/') ? `${entryName}/` : entryName,
+      {stripLeadingDotSlash: true}
+    );
+    const destPath = path.resolve(realStageDir, ...validated.segments);
+    if (!isPathInsideDir(realStageDir, destPath)) {
+      throw Error(`检测到路径穿越，已拒绝写入：${entryName}`);
+    }
+
+    if (isDir) {
+      await fs.mkdir(destPath, {recursive: true});
+      const dirStat = await fs.lstat(destPath);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw Error(`解压目标目录异常（非普通目录）：${entryName}`);
+      }
+      const realDest = await fs.realpath(destPath);
+      if (!isPathInsideDir(realStageDir, realDest)) {
+        throw Error(`解压后目录真实路径越界：${entryName}`);
+      }
+      continue;
+    }
+
+    if (payload.length > limits.maxFileBytes) {
+      throw Error(`TAR 单文件体积超出安全上限：${entryName}`);
+    }
+    totalBytes += payload.length;
+    if (totalBytes > limits.maxTotalBytes) {
+      throw Error(`TAR 解压总大小超出安全上限（> ${limits.maxTotalBytes} bytes）`);
+    }
+
+    const parentDir = path.dirname(destPath);
+    await fs.mkdir(parentDir, {recursive: true});
+    const realParent = await fs.realpath(parentDir);
+    if (!isPathInsideDir(realStageDir, realParent, {allowSame: true})) {
+      throw Error(`解压父目录真实路径越界：${entryName}`);
+    }
+
+    await fs.writeFile(destPath, payload);
+    const st = await fs.lstat(destPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw Error(`解压后文件类型异常：${entryName}`);
+    }
+    const realWritten = await fs.realpath(destPath);
+    if (!isPathInsideDir(realStageDir, realWritten)) {
+      throw Error(`解压后文件真实路径越界：${entryName}`);
+    }
+    if (process.platform !== 'win32' && (mode & 0o111) !== 0) {
+      await fs.chmod(destPath, 0o755);
+    }
+  }
+}
+
+export async function extractArchiveSafely(
+  archivePath,
+  destDir,
+  {
+    maxEntries = PSD2LIVE_ARCHIVE_MAX_ENTRIES,
+    maxTotalBytes = PSD2LIVE_ARCHIVE_MAX_TOTAL_BYTES,
+    maxFileBytes = PSD2LIVE_ARCHIVE_MAX_FILE_BYTES,
+  } = {}
+) {
+  await fs.mkdir(destDir, {recursive: true});
+  const limits = {maxEntries, maxTotalBytes, maxFileBytes};
+  if (/\.zip$/i.test(archivePath)) {
+    await extractZipSafely(archivePath, destDir, limits);
+    return;
+  }
+  if (/\.(tar\.gz|tgz)$/i.test(archivePath)) {
+    await extractTarGzSafely(archivePath, destDir, limits);
+    return;
+  }
+  throw Error(`不支持的归档格式：${path.basename(archivePath)}`);
+}
+
+export async function promoteStagedPsd2LiveInstall({
+  stageDir,
+  managedDir,
+  metaBuilder,
+  chmodHook = null,
+  backupRenameHook = null,
+  rollbackRenameHook = null,
+}) {
+  await fs.mkdir(path.dirname(managedDir), {recursive: true});
+  const backupDir = `${managedDir}.bak-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  let hadPrev = false;
+  try {
+    await fs.access(managedDir);
+    hadPrev = true;
+  } catch (accErr) {
+    if (accErr?.code === 'ENOENT') {
+      hadPrev = false;
+    } else {
+      throw Error(`无法访问受管目录 ${managedDir}，已中止替换（原有安装未改动）：${accErr?.message || accErr}`);
+    }
+  }
+  if (hadPrev) {
+    try {
+      if (typeof backupRenameHook === 'function') {
+        await backupRenameHook(managedDir, backupDir);
+      } else {
+        await fs.rename(managedDir, backupDir);
+      }
+    } catch (renErr) {
+      throw Error(
+        `备份旧版受管目录失败（可能正被进程占用），已中止安装且未改动原有目录：${renErr?.message || renErr}`
+      );
+    }
+  }
+
+  let binPath = null;
+  let installMeta = null;
+  try {
+    await fs.cp(stageDir, managedDir, {recursive: true, force: true});
+
+    binPath = await scanDirForPsd2LiveBin(managedDir, {ignoreMeta: true});
+    if (!binPath || !isPathInsideDir(managedDir, binPath)) {
+      throw Error(`已解压至 ${managedDir}，但未找到受管目录内可执行的 psd2live 启动程序`);
+    }
+
+    if (typeof chmodHook === 'function') {
+      await chmodHook(binPath);
+    } else if (process.platform !== 'win32' && !/\.jar$/i.test(binPath)) {
+      await fs.chmod(binPath, 0o755);
+    }
+
+    installMeta = await metaBuilder(binPath);
+    if (!installMeta?.sha256Verified) {
+      throw Error('拒绝写入未通过 SHA-256 校验的 install-meta.json');
+    }
+    await atomicWrite(
+      path.join(managedDir, 'install-meta.json'),
+      Buffer.from(JSON.stringify(installMeta, null, 2) + '\n', 'utf8')
+    );
+
+    const verifiedBin = await scanDirForPsd2LiveBin(managedDir, {requireVerifiedMeta: true});
+    if (!verifiedBin) {
+      throw Error('install-meta.json 写入后自检失败，已回滚');
+    }
+  } catch (installErr) {
+    await fs.rm(managedDir, {recursive: true, force: true}).catch(() => {});
+    if (hadPrev) {
+      try {
+        if (typeof rollbackRenameHook === 'function') {
+          await rollbackRenameHook(backupDir, managedDir);
+        } else {
+          await fs.rename(backupDir, managedDir);
+        }
+      } catch (rbErr) {
+        throw Error(
+          `安装失败（${installErr?.message || installErr}），且恢复旧版备份失败（${rbErr?.message || rbErr}）；旧版备份已保留于 ${backupDir}`
+        );
+      }
+    }
+    throw installErr;
+  }
+
+  if (hadPrev) {
+    await fs.rm(backupDir, {recursive: true, force: true}).catch(() => {});
+  }
+  return {binPath, installMeta};
 }
 
 async function installPsd2LiveHeadless() {
@@ -284,26 +1008,45 @@ async function installPsd2LiveHeadless() {
         throw Error(`无法访问 GitHub Releases（HTTP ${metaResp.status}），请检查网络或代理设置`);
       }
       const release = await metaResp.json();
-      const version = String(release?.tag_name || 'latest');
+      const version = validatePsd2LiveReleaseMeta(release);
       const assets = Array.isArray(release?.assets) ? release.assets : [];
 
       const targetAsset = assets.find(a =>
         String(a?.name || '').toLowerCase().endsWith(expectedSuffix.toLowerCase())
       );
-      if (!targetAsset?.browser_download_url) {
+      if (!targetAsset?.browser_download_url || !targetAsset?.name) {
         throw Error(`在 PSD2Live ${version} 中未找到适配当前平台的无头包（${expectedSuffix}）`);
       }
+      const safeAssetName = assertSafeSingleSegment(targetAsset.name, 'Asset name');
+      const officialTargetUrl = validateOfficialPsd2LiveDownloadUrl(
+        targetAsset.browser_download_url,
+        version,
+        safeAssetName
+      );
 
+      // Mandatory SHA256SUMS.txt fetch & parse — abort if missing, unreachable, or entry absent
       const sumsAsset = assets.find(a => /^sha256sums\.txt$/i.test(String(a?.name || '')));
-      let expectedSha256 = null;
-      if (sumsAsset?.browser_download_url) {
-        const sumsResp = await fetch(sumsAsset.browser_download_url, {
-          headers: {'User-Agent': 'MorphoGem-Studio-Updater'},
-          signal: AbortSignal.timeout(30000),
-        });
-        if (sumsResp.ok) {
-          expectedSha256 = parseSha256Sums(await sumsResp.text(), targetAsset.name);
-        }
+      if (!sumsAsset?.browser_download_url || !sumsAsset?.name) {
+        throw Error(`PSD2Live ${version} 缺少官方 SHA256SUMS.txt 校验文件，已拒绝安装`);
+      }
+      const safeSumsName = assertSafeSingleSegment(sumsAsset.name, 'SHA256SUMS name');
+      const officialSumsUrl = validateOfficialPsd2LiveDownloadUrl(
+        sumsAsset.browser_download_url,
+        version,
+        safeSumsName
+      );
+      const {response: sumsResp} = await fetchOfficialPsd2LiveAsset(officialSumsUrl, {
+        expectedTag: version,
+        expectedAssetName: safeSumsName,
+        headers: {'User-Agent': 'MorphoGem-Studio-Updater'},
+        timeoutMs: 30000,
+      });
+      if (!sumsResp.ok) {
+        throw Error(`下载官方 SHA256SUMS.txt 失败（HTTP ${sumsResp.status}），已拒绝安装`);
+      }
+      const expectedSha256 = parseSha256Sums(await sumsResp.text(), safeAssetName);
+      if (!expectedSha256 || !/^[a-f0-9]{64}$/.test(expectedSha256)) {
+        throw Error(`SHA256SUMS.txt 中未找到 ${safeAssetName} 的有效 SHA-256 摘要，已拒绝安装`);
       }
 
       const totalBytes = Number(targetAsset.size) || 0;
@@ -313,19 +1056,21 @@ async function installPsd2LiveHeadless() {
         downloadedBytes: 0,
         totalBytes,
         version,
-        assetName: targetAsset.name,
+        assetName: safeAssetName,
       });
 
-      const dlResp = await fetch(targetAsset.browser_download_url, {
+      const {response: dlResp} = await fetchOfficialPsd2LiveAsset(officialTargetUrl, {
+        expectedTag: version,
+        expectedAssetName: safeAssetName,
         headers: {'User-Agent': 'MorphoGem-Studio-Updater'},
-        signal: AbortSignal.timeout(600000),
+        timeoutMs: 600000,
       });
       if (!dlResp.ok || !dlResp.body) {
-        throw Error(`下载 ${targetAsset.name} 失败（HTTP ${dlResp.status}）`);
+        throw Error(`下载 ${safeAssetName} 失败（HTTP ${dlResp.status}）`);
       }
 
       const contentLen = Number(dlResp.headers.get('content-length')) || totalBytes;
-      const archivePath = path.join(tmpDir, path.basename(targetAsset.name));
+      const archivePath = path.join(tmpDir, safeAssetName);
       const hash = crypto.createHash('sha256');
       const writer = createWriteStream(archivePath);
       let downloaded = 0;
@@ -338,6 +1083,9 @@ async function installPsd2LiveHeadless() {
           const chunk = Buffer.from(value);
           hash.update(chunk);
           downloaded += chunk.length;
+          if (downloaded > PSD2LIVE_MAX_DOWNLOAD_BYTES) {
+            throw Error(`安装包体积超出安全下载上限（> ${PSD2LIVE_MAX_DOWNLOAD_BYTES} bytes），已中止下载`);
+          }
           if (!writer.write(chunk)) {
             await new Promise(res => writer.once('drain', res));
           }
@@ -359,72 +1107,34 @@ async function installPsd2LiveHeadless() {
 
       updatePsd2LiveInstallState({state: 'verifying', percent: 86});
       const actualSha256 = hash.digest('hex').toLowerCase();
-      let sha256Verified = false;
-      if (expectedSha256) {
-        if (actualSha256 !== expectedSha256) {
-          throw Error(
-            `SHA-256 校验失败！预期 ${expectedSha256.slice(0, 16)}…，实际 ${actualSha256.slice(0, 16)}…，已中止安装。`
-          );
-        }
-        sha256Verified = true;
+      if (actualSha256 !== expectedSha256) {
+        throw Error(
+          `SHA-256 校验失败！预期 ${expectedSha256.slice(0, 16)}…，实际 ${actualSha256.slice(0, 16)}…，已中止安装。`
+        );
       }
+      const sha256Verified = true;
 
       updatePsd2LiveInstallState({state: 'extracting', percent: 90, sha256Verified});
       const stageDir = path.join(tmpDir, 'extracted');
       await fs.mkdir(stageDir, {recursive: true});
-      await runSystemArchiveExtract(archivePath, stageDir);
+      await extractArchiveSafely(archivePath, stageDir);
 
-      // Move atomically into managedDir
-      await fs.mkdir(path.dirname(managedDir), {recursive: true});
-      const backupDir = `${managedDir}.bak-${Date.now()}`;
-      let hadPrev = false;
-      try {
-        await fs.access(managedDir);
-        await fs.rename(managedDir, backupDir);
-        hadPrev = true;
-      } catch {
-        hadPrev = false;
-      }
-
-      try {
-        await fs.cp(stageDir, managedDir, {recursive: true, force: true});
-        if (hadPrev) {
-          await fs.rm(backupDir, {recursive: true, force: true}).catch(() => {});
-        }
-      } catch (copyErr) {
-        if (hadPrev) {
-          await fs.rm(managedDir, {recursive: true, force: true}).catch(() => {});
-          await fs.rename(backupDir, managedDir).catch(() => {});
-        }
-        throw copyErr;
-      }
-
-      const binPath = await scanDirForPsd2LiveBin(managedDir);
-      if (!binPath) {
-        throw Error(`已解压至 ${managedDir}，但未找到可执行的 psd2live 启动程序`);
-      }
-
-      // Ensure executable bit on Unix
-      if (process.platform !== 'win32' && !/\.jar$/i.test(binPath)) {
-        await fs.chmod(binPath, 0o755).catch(() => {});
-      }
-
-      const installMeta = {
-        version,
-        assetName: targetAsset.name,
-        sizeBytes: downloaded,
-        sha256: actualSha256,
-        sha256Verified,
-        binPath,
+      const {binPath, installMeta} = await promoteStagedPsd2LiveInstall({
+        stageDir,
         managedDir,
-        sourceUrl: targetAsset.browser_download_url,
-        license: 'GPL-3.0 (external on-demand user tool, not bundled in MorphoGem)',
-        installedAt: new Date().toISOString(),
-      };
-      await atomicWrite(
-        path.join(managedDir, 'install-meta.json'),
-        Buffer.from(JSON.stringify(installMeta, null, 2) + '\n', 'utf8')
-      );
+        metaBuilder: resolvedBinPath => ({
+          version,
+          assetName: safeAssetName,
+          sizeBytes: downloaded,
+          sha256: actualSha256,
+          sha256Verified: true,
+          binPath: resolvedBinPath,
+          managedDir,
+          sourceUrl: officialTargetUrl,
+          license: 'GPL-3.0 (external on-demand user tool, not bundled in MorphoGem)',
+          installedAt: new Date().toISOString(),
+        }),
+      });
 
       updatePsd2LiveInstallState({
         state: 'done',
@@ -432,8 +1142,8 @@ async function installPsd2LiveHeadless() {
         downloadedBytes: downloaded,
         totalBytes: contentLen || downloaded,
         version,
-        assetName: targetAsset.name,
-        sha256Verified,
+        assetName: safeAssetName,
+        sha256Verified: true,
         binPath,
         error: null,
       });

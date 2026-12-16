@@ -25,6 +25,7 @@ Run:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -981,10 +982,68 @@ def test_whitebox_imaging_and_psd2live() -> dict:
         readme_txt = (vts_out_dir / "README_VTS_PSD2LIVE.txt").read_text(encoding="utf-8")
         assert "https://github.com/tsunehimatoi/psd2live/releases" in readme_txt
 
+        # ---- 6. Security regressions (P0-4 traversal & P1-6 trusted-only discovery / safe .bat argv) ----
+        import pack_cubism_psd  # noqa: E402
+        import export_psd2live  # noqa: E402
+
+        outside_png = Path(td) / "secret_outside.png"
+        Image.fromarray(base_e, "RGB").save(str(outside_png), format="PNG")
+        bad_cdir = Path(td) / "bad-traversal-char"
+        bad_cdir.mkdir(parents=True, exist_ok=True)
+        bad_rig = json.loads((cdir / "rig.json").read_text(encoding="utf-8"))
+        bad_rig["layers"][0]["src"] = "../secret_outside.png"
+        (bad_cdir / "rig.json").write_text(json.dumps(bad_rig), encoding="utf-8")
+        try:
+            pack_cubism_psd.pack(bad_cdir, preset="psd2live", composite=False)
+            raise AssertionError("Expected pack_cubism_psd to reject ../ path traversal")
+        except ValueError as exc:
+            assert "escapes character_dir" in str(exc) or "relative path" in str(exc)
+
+        # Managed dir without sha256Verified install-meta.json must be rejected by default
+        unverified_dir = Path(td) / "managed_unverified"
+        (unverified_dir / "bin").mkdir(parents=True, exist_ok=True)
+        fake_bin = unverified_dir / "bin" / ("psd2live-headless.bat" if os.name == "nt" else "psd2live-headless")
+        fake_bin.write_text("@echo off\n", encoding="utf-8")
+        old_managed_env = os.environ.get("MORPHOGEM_PSD2LIVE_DIR")
+        old_bin_env = os.environ.get("PSD2LIVE_BIN")
+        try:
+            os.environ["MORPHOGEM_PSD2LIVE_DIR"] = str(unverified_dir)
+            os.environ.pop("PSD2LIVE_BIN", None)
+            assert export_psd2live.find_psd2live_binary() is None, "Unverified managed bin should be rejected"
+            # Tampered install-meta pointing outside managed dir must also be rejected
+            (unverified_dir / "install-meta.json").write_text(
+                json.dumps({"sha256Verified": True, "binPath": str(outside_png)}), encoding="utf-8"
+            )
+            assert export_psd2live.find_psd2live_binary() is None, "Out-of-dir install-meta binPath should be rejected"
+            # Verified install-meta pointing inside managed dir must be accepted
+            (unverified_dir / "install-meta.json").write_text(
+                json.dumps({"sha256Verified": True, "binPath": str(fake_bin)}), encoding="utf-8"
+            )
+            assert export_psd2live.find_psd2live_binary() == fake_bin.resolve()
+        finally:
+            if old_managed_env is None:
+                os.environ.pop("MORPHOGEM_PSD2LIVE_DIR", None)
+            else:
+                os.environ["MORPHOGEM_PSD2LIVE_DIR"] = old_managed_env
+            if old_bin_env is None:
+                os.environ.pop("PSD2LIVE_BIN", None)
+            else:
+                os.environ["PSD2LIVE_BIN"] = old_bin_env
+
+        if os.name == "nt":
+            bat_cmd = export_psd2live.build_psd2live_command(fake_bin, Path(td) / "模型 in.psd", Path(td) / "vts")
+            assert bat_cmd[:5] == ["cmd.exe", "/d", "/s", "/c", "call"], f"Unexpected .bat cmd: {bat_cmd}"
+            for bad_name in ("bad&calc.psd", "bad(group).psd", "bad;cmd.psd", "bad%PATH%.psd"):
+                try:
+                    export_psd2live.build_psd2live_command(fake_bin, Path(td) / bad_name, Path(td) / "vts")
+                    raise AssertionError(f"Expected build_psd2live_command to reject {bad_name}")
+                except ValueError:
+                    pass
+
         print(
             f"  PASS whitebox imaging & PSD2Live: checker(detect=True/False), sclera(purified), "
             f"split(R/L + 2px seam), ECC diff(centroid=({dxs.mean():.1f},{dys.mean():.1f})), "
-            f"psd2live({len(actual_names)} flat layers, --psd-only ok)"
+            f"psd2live({len(actual_names)} flat layers, --psd-only + security hardening ok)"
         )
         return {
             "checkerConfidence": res_fake_rgb["confidence"],
