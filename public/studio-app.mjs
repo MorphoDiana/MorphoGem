@@ -691,8 +691,12 @@ const hooks = {
     }
   },
   onEnterViewport: () => {
+    viewportCtrl?.setActive?.(true);
     viewportCtrl?.resize?.();
     void viewportCtrl?.sync?.();
+  },
+  onLeaveViewport: () => {
+    viewportCtrl?.setActive?.(false);
   },
   session: () => ({
     getNodeLockState: () => state.lockState,
@@ -1251,6 +1255,7 @@ if (window.morphogemDesktop) {
   function renderDesktopTopbarState(st) {
     if (!st) return;
     lastDesktopState = st;
+    viewportCtrl?.setDesktopHidden?.(st.activeTab === 'tripo');
     if (blenderTopBtn) {
       blenderTopBtn.hidden = false;
       if (st.blenderFound) {

@@ -11,6 +11,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isSmokeTest = process.argv.includes('--smoke-test');
 
 import { loginTripoViaExternalBrowser } from './tripo-external-login.mjs';
+import {
+  computeViewLayout,
+  boundsEqual,
+  shouldSuspendTripo,
+  buildSetTripoRafPausedScript,
+} from './view-lifecycle.mjs';
 
 if (process.platform === 'win32') {
   app.setAppUserModelId('ai.morphogem.desktop');
@@ -155,8 +161,6 @@ app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
 app.commandLine.appendSwitch('remote-debugging-port', process.env.MORPHOGEM_INTERNAL_CDP_PORT || '0');
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 app.commandLine.appendSwitch('disable-features', 'FedCm,FedCmAutoSignin,FedCmIdpSigninStatus');
-app.commandLine.appendSwitch('disable-renderer-backgrounding');
-app.commandLine.appendSwitch('disable-background-timer-throttling');
 
 if (!isSmokeTest) {
   const gotLock = app.requestSingleInstanceLock();
@@ -221,11 +225,35 @@ const uiState = {
   update: { status: 'idle', version: null, percent: 0, message: '' },
 };
 
-function pushUiState() {
+let lastPushedUiStateJson = '';
+
+function pushUiState({ force = false } = {}) {
+  const serialized = JSON.stringify(uiState);
+  if (!force && serialized === lastPushedUiStateJson) return;
+  lastPushedUiStateJson = serialized;
   for (const v of [toolbarView, workbenchView]) {
     if (v && !v.webContents.isDestroyed()) {
       v.webContents.send('desktop:state', uiState);
     }
+  }
+}
+
+const lastViewBounds = new WeakMap();
+const lastViewVisible = new WeakMap();
+const relayoutTimers = new Set();
+let tabFocusImmediate = null;
+
+function applyViewLayout(view, cfg) {
+  if (!view || !cfg) return;
+  const prevVisible = lastViewVisible.get(view);
+  if (typeof view.setVisible === 'function' && prevVisible !== cfg.visible) {
+    view.setVisible(cfg.visible);
+    lastViewVisible.set(view, cfg.visible);
+  }
+  const prevBounds = lastViewBounds.get(view);
+  if (!boundsEqual(prevBounds, cfg.bounds)) {
+    view.setBounds(cfg.bounds);
+    lastViewBounds.set(view, { ...cfg.bounds });
   }
 }
 
@@ -241,55 +269,138 @@ function layoutViews() {
   // Ignore transient 0x0 or tiny bounds emitted during Windows taskbar minimize/restore DWM animations
   if (w < 400 || h < 300) return;
 
-  const bodyH = Math.max(120, h - TOOLBAR_HEIGHT);
-  const onTripo = uiState.activeTab === 'tripo';
-  if (onTripo) {
-    toolbarView?.setBounds({ x: 0, y: 0, width: w, height: TOOLBAR_HEIGHT });
-    // Park the inactive WebContentsView off-screen while preserving identical width/height so
-    // Tripo's WebGL2 DirectComposition surface can NEVER visually cover workbenchView, while
-    // background viewport dimensions (`window.innerWidth` / `getBoundingClientRect()`) stay 100% intact.
-    workbenchView?.setBounds({ x: -30000, y: 0, width: w, height: h });
-    tripoView?.setBounds({ x: 0, y: TOOLBAR_HEIGHT, width: w, height: bodyH });
-  } else {
-    // Workbench owns the full window height (Row 2 is its unified Blender-style topbar with dropdowns).
-    // Park toolbarView off-screen so HTML menus in workbenchView never get clipped by a split view seam.
-    toolbarView?.setBounds({ x: -30000, y: 0, width: w, height: TOOLBAR_HEIGHT });
-    workbenchView?.setBounds({ x: 0, y: 0, width: w, height: h });
-    tripoView?.setBounds({ x: -30000, y: TOOLBAR_HEIGHT, width: w, height: bodyH });
-  }
+  const layout = computeViewLayout({
+    width: w,
+    height: h,
+    toolbarHeight: TOOLBAR_HEIGHT,
+    activeTab: uiState.activeTab,
+  });
+  applyViewLayout(toolbarView, layout.toolbar);
+  applyViewLayout(workbenchView, layout.workbench);
+  applyViewLayout(tripoView, layout.tripo);
+}
+
+function clearRelayoutTimers() {
+  for (const t of relayoutTimers) clearTimeout(t);
+  relayoutTimers.clear();
 }
 
 function scheduleRelayout() {
+  clearRelayoutTimers();
   layoutViews();
-  setTimeout(layoutViews, 60);
-  setTimeout(layoutViews, 220);
+  for (const delay of [60, 220]) {
+    const t = setTimeout(() => {
+      relayoutTimers.delete(t);
+      layoutViews();
+    }, delay);
+    relayoutTimers.add(t);
+  }
+}
+
+let tripoRpcBusy = false;
+let tripoSuspendTimer = null;
+let lastTripoThrottled = null;
+let lastTripoRafPaused = null;
+
+function syncTripoSuspensionState({ immediate = false } = {}) {
+  if (!tripoView || tripoView.webContents.isDestroyed()) return;
+  const wc = tripoView.webContents;
+  const wantSuspend = shouldSuspendTripo({
+    activeTab: uiState.activeTab,
+    tripoRpcBusy,
+    tripoActivityActive: Boolean(uiState.tripoActivity?.active),
+    tripoLoading: wc.isLoading(),
+  });
+
+  if (!wantSuspend) {
+    if (tripoSuspendTimer) {
+      clearTimeout(tripoSuspendTimer);
+      tripoSuspendTimer = null;
+    }
+    if (lastTripoThrottled !== false) {
+      wc.setBackgroundThrottling?.(false);
+      lastTripoThrottled = false;
+    }
+    if (lastTripoRafPaused !== false) {
+      lastTripoRafPaused = false;
+      void wc.executeJavaScript(buildSetTripoRafPausedScript(false), false).catch(() => {
+        lastTripoRafPaused = null;
+      });
+    }
+    return;
+  }
+
+  const applySuspendNow = () => {
+    if (!tripoView || tripoView.webContents.isDestroyed()) return;
+    if (
+      !shouldSuspendTripo({
+        activeTab: uiState.activeTab,
+        tripoRpcBusy,
+        tripoActivityActive: Boolean(uiState.tripoActivity?.active),
+        tripoLoading: wc.isLoading(),
+      })
+    ) {
+      return;
+    }
+    if (lastTripoThrottled !== true) {
+      wc.setBackgroundThrottling?.(true);
+      lastTripoThrottled = true;
+    }
+    if (lastTripoRafPaused !== true) {
+      lastTripoRafPaused = true;
+      void wc.executeJavaScript(buildSetTripoRafPausedScript(true), false).catch(() => {
+        lastTripoRafPaused = null;
+      });
+    }
+  };
+
+  if (immediate) {
+    if (tripoSuspendTimer) {
+      clearTimeout(tripoSuspendTimer);
+      tripoSuspendTimer = null;
+    }
+    applySuspendNow();
+  } else if (!tripoSuspendTimer) {
+    tripoSuspendTimer = setTimeout(() => {
+      tripoSuspendTimer = null;
+      applySuspendNow();
+    }, 1500);
+  }
 }
 
 function setActiveTab(tab) {
   if (tab !== 'workbench' && tab !== 'tripo') return;
   uiState.activeTab = tab;
   if (win && !win.isDestroyed() && workbenchView && tripoView && toolbarView) {
-    try {
-      win.contentView.removeChildView(workbenchView);
-      win.contentView.removeChildView(tripoView);
-      win.contentView.removeChildView(toolbarView);
-    } catch {
-      // ignore if not attached yet
-    }
     if (tab === 'workbench') {
-      win.contentView.addChildView(tripoView);
-      win.contentView.addChildView(toolbarView);
-      win.contentView.addChildView(workbenchView);
+      syncTripoSuspensionState({ immediate: true });
+      if (!workbenchView.webContents.isDestroyed()) {
+        workbenchView.webContents.setBackgroundThrottling?.(false);
+      }
     } else {
-      win.contentView.addChildView(workbenchView);
-      win.contentView.addChildView(tripoView);
-      win.contentView.addChildView(toolbarView);
+      syncTripoSuspensionState({ immediate: true });
+      if (!workbenchView.webContents.isDestroyed()) {
+        workbenchView.webContents.setBackgroundThrottling?.(true);
+      }
     }
+
+    // Keep child views permanently attached and toggle visibility/bounds without
+    // tearing down DirectComposition child surfaces on Windows.
     layoutViews();
-    const activeView = tab === 'tripo' ? tripoView : workbenchView;
-    if (!activeView.webContents.isDestroyed()) {
-      activeView.webContents.focus();
+
+    if (tabFocusImmediate) {
+      clearImmediate(tabFocusImmediate);
+      tabFocusImmediate = null;
     }
+    const targetTab = tab;
+    tabFocusImmediate = setImmediate(() => {
+      tabFocusImmediate = null;
+      if (!win || win.isDestroyed() || uiState.activeTab !== targetTab) return;
+      const activeView = targetTab === 'tripo' ? tripoView : workbenchView;
+      if (activeView && !activeView.webContents.isDestroyed()) {
+        activeView.webContents.focus();
+      }
+    });
   }
   pushUiState();
 }
@@ -717,52 +828,65 @@ async function probeTripoSession() {
   }
 }
 
-async function refreshTripoQuickState() {
+let refreshTripoInFlight = false;
+let bgPollTick = 0;
+
+async function refreshTripoQuickState({ background = false } = {}) {
   if (!tripoView || tripoView.webContents.isDestroyed()) return;
+  if (refreshTripoInFlight) return;
+  if (
+    background &&
+    uiState.activeTab !== 'tripo' &&
+    uiState.tripoReady &&
+    !uiState.tripoBlocked &&
+    !uiState.tripoActivity?.active &&
+    !tripoRpcBusy
+  ) {
+    bgPollTick = (bgPollTick + 1) % 3;
+    if (bgPollTick !== 0) return;
+  }
+  refreshTripoInFlight = true;
   try {
-    const info = await tripoView.webContents.executeJavaScript(`(() => {
-      const url = location.href || '';
-      const title = document.title || '';
-      const bodyText = (document.body?.innerText || '').slice(0, 2500);
-      const hasTurnstile = !!document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, #challenge-running')
-        || /verify you are human|just a moment|請稍候|请稍候|checking your browser/i.test(title);
-      if (hasTurnstile && bodyText.length < 800) return { blocked: 'CAPTCHA_OR_CHALLENGE', credits: null, ready: false };
-      // Visibility must not depend on layout geometry. When the Tripo view is
-      // not the active tab its layout box is 0x0, so a getBoundingClientRect()
-      // test reports every element as hidden. The signed-out check then never
-      // fires and the toolbar shows a green "ready" dot for a signed-out
-      // session.
-      const isVisible = el => {
-        if (!el) return false;
-        const cs = getComputedStyle(el);
-        return cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity || 1) > 0.05;
-      };
-      // Tripo renders <main> and Generate buttons even when signed out, so any visible Sign in / 登录 button means signed out.
-      const hasVisibleLogin = [...document.querySelectorAll('button, a')].some(
-        el => /^(sign in|log in|登录|登入)$/i.test((el.innerText || '').trim()) && isVisible(el)
-      );
-      if (hasVisibleLogin || url.startsWith('https://accounts.tripo3d.ai')) {
-        return { blocked: 'AUTH_REQUIRED', credits: null, ready: false };
-      }
-      const buttons = [...document.querySelectorAll('button, a')].map(el => (el.innerText || '').trim());
-      const hasWorkspace = !!document.querySelector('main') && buttons.some(t => /generate|hd model|export/i.test(t));
-      // Geometry-based filtering has the same problem: window.innerWidth is 0
-      // in a background tab, so the x > innerWidth * 0.6 test matches nothing.
-      // Scope the search to the header and rely on DOM shape instead (leaf
-      // node, bare digits, not inside a button or link).
-      const headerEl = document.querySelector('header');
-      const creditsEl = headerEl ? [...headerEl.querySelectorAll('*')].find(el => {
-        if (el.children.length > 0 || el.closest('button, a')) return false;
-        const txt = (el.textContent || '').trim();
-        if (!/^\\d{1,7}$/.test(txt)) return false;
-        return isVisible(el);
-      }) : null;
-      return {
-        blocked: null,
-        ready: hasWorkspace || url.includes('/workspace/'),
-        credits: creditsEl ? Number.parseInt(creditsEl.textContent.trim(), 10) : null,
-      };
-    })()`, true);
+    const info = await Promise.race([
+      tripoView.webContents.executeJavaScript(`(() => {
+        const url = location.href || '';
+        const title = document.title || '';
+        const bodyText = (document.body?.textContent || '').slice(0, 2500);
+        const hasTurnstile = !!document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, #challenge-running')
+          || /verify you are human|just a moment|請稍候|请稍候|checking your browser/i.test(title);
+        if (hasTurnstile && bodyText.length < 800) return { blocked: 'CAPTCHA_OR_CHALLENGE', credits: null, ready: false };
+        // Visibility must not depend on layout geometry or forced reflow (innerText).
+        // Pre-filter via cheap textContent checks before calling getComputedStyle().
+        const isVisible = el => {
+          if (!el) return false;
+          const cs = getComputedStyle(el);
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity || 1) > 0.05;
+        };
+        const controls = [...document.querySelectorAll('button, a')];
+        // Tripo renders <main> and Generate buttons even when signed out, so any visible Sign in / 登录 button means signed out.
+        const hasVisibleLogin = controls.some(el => {
+          const txt = (el.textContent || '').trim();
+          return /^(sign in|log in|登录|登入)$/i.test(txt) && isVisible(el);
+        });
+        if (hasVisibleLogin || url.startsWith('https://accounts.tripo3d.ai')) {
+          return { blocked: 'AUTH_REQUIRED', credits: null, ready: false };
+        }
+        const hasWorkspace = !!document.querySelector('main') && controls.some(el => /generate|hd model|export/i.test((el.textContent || '').trim()));
+        const headerEl = document.querySelector('header');
+        const creditsEl = headerEl ? [...headerEl.querySelectorAll('*')].find(el => {
+          if (el.children.length > 0 || el.closest('button, a')) return false;
+          const txt = (el.textContent || '').trim();
+          if (!/^\\d{1,7}$/.test(txt)) return false;
+          return isVisible(el);
+        }) : null;
+        return {
+          blocked: null,
+          ready: hasWorkspace || url.includes('/workspace/'),
+          credits: creditsEl ? Number.parseInt(creditsEl.textContent.trim(), 10) : null,
+        };
+      })()`, false),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('tripo_state_probe_timeout')), 4000)),
+    ]);
 
     uiState.tripoBlocked = info.blocked;
     uiState.tripoReady = Boolean(info.ready && !info.blocked);
@@ -796,7 +920,9 @@ async function refreshTripoQuickState() {
     }
     pushUiState();
   } catch {
-    // page still loading
+    // page still loading or probe timed out
+  } finally {
+    refreshTripoInFlight = false;
   }
 }
 
@@ -1270,7 +1396,7 @@ app.whenReady().then(async () => {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
-        backgroundThrottling: false,
+        backgroundThrottling: true,
       },
     });
     tripoView.webContents.setUserAgent(CLEAN_CHROME_UA);
@@ -1322,8 +1448,40 @@ app.whenReady().then(async () => {
       await tripoView.webContents.loadURL('data:text/html;charset=utf-8,<html><title>Tripo Smoke Stub</title><body><main><button>HD Model</button><button>Generate</button></main></body></html>');
     }
 
-    tripoView.webContents.on('did-finish-load', () => { void refreshTripoQuickState(); });
+    tripoView.webContents.on('did-start-loading', () => {
+      lastTripoRafPaused = null;
+      syncTripoSuspensionState({ immediate: true });
+    });
+    tripoView.webContents.on('dom-ready', () => {
+      lastTripoRafPaused = null;
+      syncTripoSuspensionState({ immediate: true });
+    });
+    tripoView.webContents.on('did-finish-load', () => {
+      lastTripoRafPaused = null;
+      void refreshTripoQuickState();
+      syncTripoSuspensionState({ immediate: false });
+    });
     tripoView.webContents.on('did-navigate-in-page', () => { void refreshTripoQuickState(); });
+    tripoView.webContents.on('render-process-gone', () => {
+      lastTripoRafPaused = null;
+      lastTripoThrottled = null;
+      if (uiState.activeTab === 'tripo') setActiveTab('workbench');
+    });
+    workbenchView.webContents.on('unresponsive', () => {
+      syncTripoSuspensionState({ immediate: true });
+    });
+
+    app.on('child-process-gone', (_ev, details) => {
+      if (details?.type === 'GPU') {
+        lastViewBounds.delete(workbenchView);
+        lastViewBounds.delete(tripoView);
+        lastViewBounds.delete(toolbarView);
+        lastViewVisible.delete(workbenchView);
+        lastViewVisible.delete(tripoView);
+        lastViewVisible.delete(toolbarView);
+        scheduleRelayout();
+      }
+    });
 
     const cdp = await readInternalCdpWsEndpoint();
     const daemonMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'tripo_mcp', 'daemon.mjs')).href);
@@ -1341,7 +1499,12 @@ app.whenReady().then(async () => {
       extraStateFiles: extraStates,
       onActivity: (act) => {
         uiState.tripoActivity = act || { active: false, label: '' };
+        syncTripoSuspensionState({ immediate: true });
         pushUiState();
+      },
+      onRpcBusy: (busy) => {
+        tripoRpcBusy = Boolean(busy);
+        syncTripoSuspensionState({ immediate: true });
       },
       onBlocked: (check) => {
         uiState.tripoBlocked = check?.blocked || 'AUTH_REQUIRED';
@@ -1356,7 +1519,8 @@ app.whenReady().then(async () => {
     });
 
     pushUiState();
-    statusPollTimer = setInterval(() => { void refreshTripoQuickState(); }, 8000);
+    syncTripoSuspensionState({ immediate: false });
+    statusPollTimer = setInterval(() => { void refreshTripoQuickState({ background: true }); }, 8000);
 
     // Non-blocking silent update check 4 seconds after launch + periodic 30-min refresh so open clients
     // always reflect the latest published release during rapid release cycles
@@ -1781,39 +1945,106 @@ app.whenReady().then(async () => {
         blenderUiCheck.saveDlgOpen
       );
 
-      // Verify v2.3.1 WebGL2 Tripo <-> Workbench tab switching & off-screen parking without viewport shrinkage
+      // Verify v2.3.1+ WebGL2 Tripo <-> Workbench tab switching, DirectComposition visibility,
+      // Tripo background rAF suspension, & zero redundant canvas DOM rebuilds
       await tripoView.webContents.executeJavaScript(`(() => {
         const cv = document.createElement('canvas');
         cv.width = 640; cv.height = 480;
         cv.style.cssText = 'position:fixed;inset:0;width:100%;height:100%';
         document.body.appendChild(cv);
         const gl = cv.getContext('webgl2') || cv.getContext('webgl');
+        window.__smokeGl = gl || null;
         if (gl) { gl.clearColor(0.1, 0.2, 0.3, 1.0); gl.clear(gl.COLOR_BUFFER_BIT); }
+        window.__smokeRafCount = 0;
+        const tick = () => {
+          window.__smokeRafCount++;
+          // Commit an initial WebGL2 frame without saturating the 4-frame backpressure limit on a hidden (--smoke-test) HWND
+          if (gl && window.__smokeRafCount <= 1) gl.clear(gl.COLOR_BUFFER_BIT);
+          window.__smokeRafId = requestAnimationFrame(tick);
+        };
+        window.__smokeRafId = requestAnimationFrame(tick);
+      })()`);
+      await workbenchView.webContents.executeJavaScript(`(() => {
+        window.__smokeCardRef = document.querySelector('#ngNodesLayer .ng-node');
       })()`);
       await toolbarView.webContents.executeJavaScript(`document.getElementById('tabTripo')?.click()`);
-      await new Promise(r => setTimeout(r, 90));
+      await new Promise(r => setTimeout(r, 140));
+      const tripoActiveRafCount = await tripoView.webContents.executeJavaScript(`({
+        count: window.__smokeRafCount || 0,
+        paused: Boolean(window.__morphogemRafGate?.isPaused?.()),
+      })`);
       const onTripoBounds = {
         activeTab: uiState.activeTab,
         tripoX: tripoView.getBounds().x,
         wbX: workbenchView.getBounds().x,
+        tripoVis: tripoView.getVisible(),
+        wbVis: workbenchView.getVisible(),
+        tbVis: toolbarView.getVisible(),
       };
       await toolbarView.webContents.executeJavaScript(`document.getElementById('tabWorkbench')?.click()`);
       await new Promise(r => setTimeout(r, 90));
+      const rafAfterSwitchBack1 = await tripoView.webContents.executeJavaScript(`window.__smokeRafCount || 0`);
+      await new Promise(r => setTimeout(r, 240));
+      const rafAfterSwitchBack2 = await tripoView.webContents.executeJavaScript(`({
+        count: window.__smokeRafCount || 0,
+        paused: Boolean(window.__morphogemRafGate?.isPaused?.()),
+      })`);
+      const workbenchPreservedAndResponsive = await workbenchView.webContents.executeJavaScript(`(() => {
+        const curCard = document.querySelector('#ngNodesLayer .ng-node');
+        return Boolean(window.__smokeCardRef && curCard === window.__smokeCardRef);
+      })()`);
       const offscreenTripoMetrics = await tripoView.webContents.executeJavaScript(`(() => {
         const btn = document.querySelector('button');
         const r = btn ? btn.getBoundingClientRect() : { width: 0 };
         return { innerW: window.innerWidth, btnW: r.width, vis: document.visibilityState };
       })()`);
+      await toolbarView.webContents.executeJavaScript(`document.getElementById('tabTripo')?.click()`);
+      await new Promise(r => setTimeout(r, 140));
+      const tripoResumedRafCount = await tripoView.webContents.executeJavaScript(`({
+        count: window.__smokeRafCount || 0,
+        paused: Boolean(window.__morphogemRafGate?.isPaused?.()),
+        glHealthy: !window.__smokeGl || !window.__smokeGl.isContextLost(),
+      })`);
+      await toolbarView.webContents.executeJavaScript(`document.getElementById('tabWorkbench')?.click()`);
+      await new Promise(r => setTimeout(r, 90));
+      await tripoView.webContents.executeJavaScript(`(() => {
+        if (window.__smokeRafId) cancelAnimationFrame(window.__smokeRafId);
+      })()`);
       wbCheck.tabSwitchRoundtripOk = (
         onTripoBounds.activeTab === 'tripo' &&
         onTripoBounds.tripoX === 0 &&
         onTripoBounds.wbX <= -10000 &&
+        onTripoBounds.tripoVis === true &&
+        onTripoBounds.wbVis === false &&
+        onTripoBounds.tbVis === true &&
         uiState.activeTab === 'workbench' &&
         workbenchView.getBounds().x === 0 &&
         tripoView.getBounds().x <= -10000 &&
+        workbenchView.getVisible() === true &&
+        tripoView.getVisible() === false &&
+        toolbarView.getVisible() === false &&
         offscreenTripoMetrics.innerW >= 800 &&
         offscreenTripoMetrics.btnW > 0
       );
+      wbCheck.tripoSuspendAndCanvasResponsiveOk = Boolean(
+        tripoActiveRafCount.count > 0 &&
+        tripoActiveRafCount.paused === false &&
+        rafAfterSwitchBack2.paused === true &&
+        rafAfterSwitchBack2.count === rafAfterSwitchBack1 &&
+        workbenchPreservedAndResponsive &&
+        tripoResumedRafCount.paused === false &&
+        tripoResumedRafCount.glHealthy === true &&
+        tripoResumedRafCount.count > rafAfterSwitchBack2.count
+      );
+      if (!wbCheck.tripoSuspendAndCanvasResponsiveOk) {
+        wbCheck.tripoSuspendDebug = {
+          tripoActiveRafCount,
+          rafAfterSwitchBack1,
+          rafAfterSwitchBack2,
+          workbenchPreservedAndResponsive,
+          tripoResumedRafCount,
+        };
+      }
 
       // Verify v2.3.3 signed-out detection (even with <main> + Generate present) & numeric credit parsing
       await tripoView.webContents.executeJavaScript(`(() => {
@@ -1942,6 +2173,7 @@ app.whenReady().then(async () => {
         wbCheck.multiViewSlotCount !== 4 ||
         wbCheck.matrixRowCount < 2 ||
         !wbCheck.tabSwitchRoundtripOk ||
+        !wbCheck.tripoSuspendAndCanvasResponsiveOk ||
         !wbCheck.tripoAuthAndCreditsOk ||
         !wbCheck.nativeAppMenuRemoved ||
         !wbCheck.singleTopbarNoSeam ||
@@ -1967,6 +2199,9 @@ let cleanupStarted = false;
 let cleanupFinished = false;
 
 async function shutdownServicesFast(timeoutMs = 1200) {
+  clearRelayoutTimers();
+  if (tabFocusImmediate) { clearImmediate(tabFocusImmediate); tabFocusImmediate = null; }
+  if (tripoSuspendTimer) { clearTimeout(tripoSuspendTimer); tripoSuspendTimer = null; }
   if (statusPollTimer) { clearInterval(statusPollTimer); statusPollTimer = null; }
   if (updateRecheckTimer) { clearInterval(updateRecheckTimer); updateRecheckTimer = null; }
   if (savedNoticeTimer) { clearTimeout(savedNoticeTimer); savedNoticeTimer = null; }

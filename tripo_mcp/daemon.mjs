@@ -107,6 +107,7 @@ export async function startTripoRpcDaemon({
   stateFile = DAEMON_STATE_FILE,
   extraStateFiles = [],
   onActivity,
+  onRpcBusy,
   onBlocked,
   onUnblocked,
   onSelfStop,
@@ -144,6 +145,17 @@ export async function startTripoRpcDaemon({
     onStop: embedded ? null : () => close(),
   });
 
+  let activeRpcCount = 0;
+  const setRpcBusyDelta = (delta) => {
+    const prev = activeRpcCount;
+    activeRpcCount = Math.max(0, activeRpcCount + delta);
+    if (prev === 0 && activeRpcCount > 0) {
+      try { onRpcBusy?.(true); } catch { /* ignore */ }
+    } else if (prev > 0 && activeRpcCount === 0) {
+      try { onRpcBusy?.(false); } catch { /* ignore */ }
+    }
+  };
+
   const srv = http.createServer(async (req, res) => {
     resetIdle();
     const send = (code, obj) => {
@@ -152,14 +164,19 @@ export async function startTripoRpcDaemon({
     };
     if (req.headers['x-tripo-token'] !== token) return send(403, { error: 'Forbidden' });
     if (req.method !== 'POST' || req.url !== '/rpc') return send(404, { error: 'Not found' });
+    let trackBusy = false;
     try {
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const { action, params } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      trackBusy = action !== 'ping' && action !== 'stop';
+      if (trackBusy) setRpcBusyDelta(1);
       const result = await dispatch(action, params);
       send(200, { ok: true, result });
     } catch (err) {
       send(500, { ok: false, error: err?.message || String(err) });
+    } finally {
+      if (trackBusy) setRpcBusyDelta(-1);
     }
   });
 
