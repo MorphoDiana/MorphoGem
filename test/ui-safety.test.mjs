@@ -98,22 +98,28 @@ test('blueprint badges distinguish BOM inheritance, direct guides, incomplete an
   assert.match(badge(g, pd).children[0].textContent, /Direct/);
 });
 
-test('whole-model score action stays in compact mode and routes only complete blueprints to views_audit', () => {
+test('compact score action accepts a single front, then waits for the remaining approved batch', () => {
   const g = createNewProject({preset: 'blender_mcp_auto_pipeline'}).nodeGraph;
   const node = g.nodes.find(n => n.type === 'balance_views');
   assert.equal(node.params.viewsThreshold, 85);
   assert.equal(node.params.enableViewsAudit, true);
   const src = source('node-canvas');
   const start = src.indexOf('const allViewsLoaded = loadedViewCount');
-  for (const loadedViewCount of [4, 6]) {
+  for (const [loadedViewCount, locked, enabled] of [[0,false,false],[1,false,true],[4,true,false],[6,true,true]]) {
     const ctx = browser();
+    const keys = graph.getViewKeysForNode(node);
+    node.data.views = Object.fromEntries(keys.slice(0,loadedViewCount).map(k=>[k,{path:`${k}.png`,sha256:k}]));
+    node.data.frontAudit = locked ? {signature:graph.frontSignature(g,node), passed:true,
+      style:{passed:true,structure:95,color:95,style:95,angles:{front:{passed:true,style:95,color:95,scores:{structure:95}}}}} : null;
     let request;
-    Object.assign(ctx, {node, g, keys: graph.getViewKeysForNode(node), loadedViewCount, body: ctx.document.createElement(),
+    Object.assign(ctx, {node, g, keys, loadedViewCount, body: ctx.document.createElement(), singleReqBtn:ctx.document.createElement(),
       isWholeBlueprint: graph.isUpstreamWholeViewsNode(g, node.id), hooks: {runAgyMaster: args => {request = args;}}});
     vm.runInNewContext(src.slice(start, src.indexOf("if (node.type === 'balance_views' && (isUpstreamWholeViewsNode", start)), ctx);
-    const btn = ctx.body.children[0];
+    const btn = ctx.body.children.find(c => c.className === 'ng-btn cyan');
     assert.equal(btn.dataset.compactKeep, '1');
-    assert.equal(btn.disabled, loadedViewCount < 6);
+    assert.equal(btn.disabled, !enabled);
+    if (locked) assert.match(ctx.body.children[0].textContent, /Front locked.*Color 95/);
+    if (loadedViewCount === 1) assert.match(btn.textContent, /Review front/);
     if (btn.disabled) continue;
     btn.onclick();
     const selection = graph.selectAgyStageExecution(g, Array.from(request.targetNodeIds), request.intentStage);

@@ -1,6 +1,7 @@
 // Composable DAG Node-Graph workflow for arbitrary part extraction & per-part 3D generation.
 import {safePath, sha256} from './mgem-project.mjs';
 import {meetsVisualFloors} from './audit-policy.mjs';
+import {stylePassed} from './style-policy.mjs';
 import {auditBomParts} from './bom-audit.mjs';
 import {
   PROPORTION_ARCHETYPES,
@@ -87,7 +88,29 @@ export function auditReferenceSignature(graph, node) {
   const guide = node.type === 'part_design' && resolveUpstreamBalanceViewsNode(graph, node.id);
   return JSON.stringify([node.id, ref?.id, ref?.data?.image?.sha256, ref?.params?.projection, node.params?.partId,
     node.params?.mountBase, node.params?.sourceBbox, node.params?.guideBboxes,
-    guide ? [guide.id, computeViewsSignature(guide)] : null]);
+    guide ? [guide.id, computeViewsSignature(guide), guide.data?.frontAudit?.signature] : null]);
+}
+
+export function frontSignature(graph, node) {
+  const style = incomingEdges(graph, node.id, 'style')[0];
+  const ref = style && getNode(graph, style.fromNode);
+  return JSON.stringify([auditReferenceSignature(graph, node), node.data?.views?.front?.sha256,
+    ref?.data?.image?.sha256, node.params?.pose, node.params?.promptHint, node.params?.resolution]);
+}
+
+// The approved front is immutable for a batch. A changed source or style invalidates it.
+export function frontPhase(graph, node) {
+  if (node?.type !== 'balance_views' || !node.params?.enableViewsAudit) return 'off';
+  if (!node.data?.views?.front?.sha256) return 'generate';
+  const audit = node.data.frontAudit;
+  if (!audit || audit.signature !== frontSignature(graph, node)) return 'audit';
+  return audit.passed && stylePassed(audit.style, ['front']) ? 'locked' : 'repair';
+}
+
+export function hasStyleLock(graph, node) {
+  if (!graph || !node) return false;
+  const whole = resolveUpstreamBalanceViewsNode(graph, node.id);
+  return frontPhase(graph, whole) === 'locked';
 }
 
 export function splitAuditFresh(node, graph) {
@@ -99,6 +122,7 @@ export function splitAuditFresh(node, graph) {
 export function splitAuditPassed(node, graph) {
   const audit = node?.data?.splitAudit;
   return Boolean(splitAuditFresh(node, graph) && meetsVisualFloors('split', audit.dimensionScores) &&
+    (!hasStyleLock(graph, node) || stylePassed(audit.style, ['candidate'])) &&
     !audit.hasFatalDefect && !audit.hasHallucinatedBase && !audit.bomOverGrouped &&
     Number.isFinite(audit.score) && audit.score >= auditThreshold(node.params?.splitThreshold));
 }
@@ -121,13 +145,20 @@ export function resolvePartBlueprint(graph, views) {
   const boxes = normalizeGuideBboxes(design.params?.guideBboxes);
   const signature = JSON.stringify([whole.id, computeViewsSignature(whole), design.id,
     design.data?.image?.sha256, design.params?.partId, design.params?.mountBase, boxes,
-    design.params?.sourceBbox, sourceImage?.data?.image?.sha256]);
+    design.params?.sourceBbox, sourceImage?.data?.image?.sha256, whole.data.frontAudit?.signature]);
   return {whole, design, sourceImage, boxes, signature};
 }
 
 export function viewsAuditFresh(node, graph) {
   const audit = node?.data?.viewsAudit;
   if (!audit?.viewsSignature || audit.viewsSignature !== computeViewsSignature(node)) return false;
+  if (graph && node.type === 'part_views') {
+    const whole = resolveUpstreamBalanceViewsNode(graph, node.id);
+    if (whole?.data?.frontAudit && whole.params?.enableViewsAudit &&
+        (!whole.data.confirmed || !viewsAuditPassed(whole, graph))) return false;
+  }
+  if (graph && node.type === 'balance_views' && node.params?.enableViewsAudit &&
+      (frontPhase(graph, node) !== 'locked' || audit.frontSignature !== node.data.frontAudit.signature)) return false;
   const blueprint = resolvePartBlueprint(graph, node);
   if (graph && !blueprint && audit.referenceSignature !== auditReferenceSignature(graph, node)) return false;
   if (!blueprint) return !audit.blueprintSignature;
@@ -138,6 +169,8 @@ export function viewsAuditPassed(node, graph) {
   const audit = node?.data?.viewsAudit;
   return Boolean(viewsAuditFresh(node, graph) &&
     meetsVisualFloors(audit.blueprintSignature ? 'blueprint' : 'views', audit.dimensionScores) &&
+    (!hasStyleLock(graph, node) || (stylePassed(audit.style, getViewKeysForNode(node)) &&
+      audit.quantScore >= 85 && audit.dimensionScores.design_fidelity >= 90)) &&
     getViewKeysForNode(node).every(key => node.data.views?.[key]?.sha256 &&
       (node.type !== 'balance_views' || (typeof audit.viewEvidence?.[key] === 'string' && audit.viewEvidence[key].trim()))) && !audit.hasFatalMisalignment &&
     Number.isFinite(audit.score) && audit.score >= auditThreshold(node.params?.viewsThreshold));
@@ -1143,7 +1176,7 @@ export function createTemplateGraph(preset = 'standard_split') {
     ];
     const bal = createNode('balance_views', 360, 120, {
       partName: '整机正交六视图（前置蓝图）',
-      promptHint: '先生成整机正/左/右/背/顶/底正交六视图，锁死全局空间布局、背面结构、顶部/安装位坐标与真实底座，再供下游自动拆件与白模总装对位',
+      promptHint: '正面先审，锁定原画配色与画风后再补齐其余正交视角。固定空间布局、背面结构、顶部安装位与真实底座，供拆件与总装对位。',
       pose: 'natural',
       viewCount: 6,
       resolution: 1024,
@@ -2542,7 +2575,7 @@ export function nodeStatus(graph, nodeId) {
       if (!balHasAll) {
         return {state: 'waiting', label: '等待整机正交多视图生成'};
       }
-      if (!guideBal.data?.confirmed && guideBal.params?.enableViewsAudit) {
+      if (guideBal.params?.enableViewsAudit && (!guideBal.data?.confirmed || guideBal.data?.frontAudit)) {
         if (!viewsAuditPassed(guideBal, graph)) {
           return {state: 'waiting', label: '等待整机多视图结构评分通过'};
         }
@@ -2648,7 +2681,15 @@ export function nodeStatus(graph, nodeId) {
         return {state: 'waiting', label: '等待上游拆分件结构审计通过'};
       }
     }
+    const phase = frontPhase(graph, node);
+    if (!node.data?.confirmed || node.data?.frontAudit || !hasAll) {
+      if (phase === 'generate') return {state: 'dirty', frontPhase: phase, label: '先生成正面 · 待原画比对'};
+      if (phase === 'audit') return {state: 'ready', frontPhase: phase, needsFrontAudit: true, needsViewsAudit: true,
+        needsConfirm: Boolean(hasAll && node.params?.requireConfirm), label: '正面待审 · 结构、配色与画风'};
+      if (phase === 'repair') return {state: 'dirty', frontPhase: phase, viewsAuditFailed: true, label: '正面未达标 · 仅返修正面'};
+    }
     if (!hasAll) {
+      if (phase === 'locked') return {state:'dirty', frontPhase:phase, label:`正面已锁定 · 待补齐视图 (${loadedCount}/${keys.length})`};
       if (keys.length === 6 && loadedCount >= 4) {
         return {state: 'dirty', label: isWhole ? `待补齐整机六视图 (${loadedCount}/6)` : `待补齐六视图 (${loadedCount}/6)`};
       }
@@ -2660,7 +2701,7 @@ export function nodeStatus(graph, nodeId) {
     }
     const va = node.data?.viewsAudit;
     const vaFresh = viewsAuditFresh(node, graph);
-    if (node.data?.confirmed) {
+    if (node.data?.confirmed && (phase !== 'locked' || viewsAuditPassed(node, graph))) {
       return {
         state: 'ready',
         confirmed: true,
@@ -2687,7 +2728,7 @@ export function nodeStatus(graph, nodeId) {
           state: 'dirty',
           viewsAuditFailed: true,
           hasFatalMisalignment: Boolean(va.hasFatalMisalignment),
-          label: `多视对齐 ${scLbl} < ${thr}%${repList} · 待重修`,
+          label: phase === 'locked' && !repList ? '正面已锁定 · 无明确返修角度，请复核' : `多视对齐 ${scLbl} · 目标 ${thr}%${repList} · 待重修`,
         };
       }
       const passLbl = `${readyLabel} · 对齐 ${va.score ?? thr}% ✓`;
@@ -3235,14 +3276,13 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
     if (idFilter && chosenViews.length > 0 && chosenSc.length === 0 && chosenBm.length === 0 && chosenPd.length === 0) {
       return {stage: 'scoring', subStage: 'views_audit', targets: chosenViews, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
     }
-    const poolSc = chosenSc.length ? chosenSc : scorerNodes;
     const mappedFromModels = idFilter
       ? blenderNodes
           .filter(bm => idFilter.has(bm.id))
           .map(bm => resolveDownstreamScorerNode(graph, bm.id))
           .filter(Boolean)
       : [];
-    const combined = poolSc.length ? poolSc : mappedFromModels;
+    const combined = idFilter ? [...new Set([...chosenSc, ...mappedFromModels])] : scorerNodes;
     const readyToScore = combined.filter(sc => {
       const up = resolveUpstreamMeshNode(graph, sc.id);
       return Array.isArray(up?.data?.candidates) && up.data.candidates.length > 0;
@@ -3259,7 +3299,7 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
       const auditViews = viewNodes.filter(vn => {
         const st = nodeStatus(graph, vn.id);
         const filledAll = getViewKeysForNode(vn).every(k => vn.data?.views?.[k]?.sha256);
-        return filledAll && !vn.data?.confirmed && (st.needsViewsAudit || (vn.params?.enableViewsAudit && !st.viewsAuditPassed));
+        return st.needsFrontAudit || (filledAll && !vn.data?.confirmed && (st.needsViewsAudit || (vn.params?.enableViewsAudit && !st.viewsAuditPassed)));
       });
       if (auditViews.length > 0) {
         return {stage: 'scoring', subStage: 'views_audit', targets: auditViews, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
@@ -3673,8 +3713,11 @@ export function collectReferencedGraphPaths(graph) {
         if (rev?.path) used.add(rev.path);
       }
     }
-    if (n.data?.views) {
-      for (const v of Object.values(n.data.views)) {
+    for (const ref of [n.data?.frontBaseline?.audit?.boardImage, n.data?.repairBaseline?.audit?.boardImage, n.data?.repairBaseline?.image]) {
+      if (ref?.path) used.add(ref.path);
+    }
+    for (const set of [n.data?.views, n.data?.previousViewSet, n.data?.frontBaseline?.views]) {
+      for (const v of Object.values(set || {})) {
         if (v?.path) used.add(v.path);
       }
     }
@@ -3751,8 +3794,11 @@ export function validateNodeGraph(p) {
         if (!rev?.path || !validPath(rev.path)) throw Error('Referenced part design revision image is missing.');
       }
     }
-    if (n.data?.views) {
-      for (const v of Object.values(n.data.views)) {
+    for (const ref of [n.data?.frontBaseline?.audit?.boardImage, n.data?.repairBaseline?.audit?.boardImage, n.data?.repairBaseline?.image]) {
+      if (ref && !validPath(ref.path)) throw Error('Missing repair baseline document.');
+    }
+    for (const set of [n.data?.views, n.data?.previousViewSet, n.data?.frontBaseline?.views]) {
+      for (const v of Object.values(set || {})) {
         if (v && !validPath(v.path)) throw Error('Referenced node view PNG is missing.');
       }
     }

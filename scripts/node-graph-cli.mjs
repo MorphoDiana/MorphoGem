@@ -29,6 +29,9 @@ import {
   resolvePartBlueprint,
   auditReferenceNode,
   auditReferenceSignature,
+  frontPhase,
+  frontSignature,
+  hasStyleLock,
   viewsAuditPassed,
   getViewKeysForNode,
   computeViewsSignature,
@@ -67,7 +70,11 @@ import {
   generateRatioRulerGuide,
   generateMaskOverlayGuide,
 } from './mask-and-ratio-guides.mjs';
-import {generateBboxLocatorAndCrop, generateSplitAuditBoard, cachedViews, commitProject} from './audit-artifacts.mjs';
+import {generateBboxLocatorAndCrop, generateSplitAuditBoard, cachedViews, commitProject, measureStyle} from './audit-artifacts.mjs';
+import {prepareFront, writeFront, guardViewWrite} from './front-audit.mjs';
+import {finishRepair} from './repair-history.mjs';
+import {evaluateStyle} from '../public/style-policy.mjs';
+import {hasCountConflict} from '../public/front-policy.mjs';
 import {auditBomParts} from '../public/bom-audit.mjs';
 import {visualEvidence, angleEvidence} from '../public/audit-policy.mjs';
 
@@ -732,7 +739,7 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
   };
 }
 
-export async function exportInputsForProject(projectPath, outDirArg, {snapshot} = {}) {
+export async function exportInputsForProject(projectPath, outDirArg, {snapshot, styleTargets = []} = {}) {
   const {project: p, files} = snapshot ?? await unpackProject(await fs.readFile(path.resolve(projectPath)));
   const g = ensureNodeGraph(p);
   const outDir = path.resolve(outDirArg);
@@ -1009,7 +1016,15 @@ export async function exportInputsForProject(projectPath, outDirArg, {snapshot} 
     }
   }
 
+  const styleProfiles = {};
+  for (const id of styleTargets) {
+    const n = getNode(g, id);
+    if (frontPhase(g, n) === 'off') continue;
+    const refPath = savedByNodeId.get(auditReferenceNode(g, n)?.id);
+    if (refPath) styleProfiles[id] = (await measureStyle(refPath, {}, path.join(outDir, `${id}_style_profile.json`))).profile;
+  }
   return {
+    styleProfiles,
     projectId: p.id,
     projectName: p.name,
     headBodyRatio: globalRatio,
@@ -1119,6 +1134,7 @@ export async function prepareSplitAuditForNode(projectPath, partDesignId, workDi
     ok: true,
     referenceSignature,
     partDesignId: pd.id,
+    styleRequired: hasStyleLock(g, pd),
     partId: pd.params?.partId || '',
     partName: pd.params?.partName || pd.id,
     mountBase: pd.params?.mountBase || '',
@@ -1155,6 +1171,8 @@ export async function writeSplitAuditToProject(projectPath, partDesignId, auditJ
   }
 
   const {dimensionScores, score, failures} = visualEvidence('split', payload.dimensionScores);
+  const style = hasStyleLock(g, pd) ? evaluateStyle(['candidate'], payload.styleScores) : undefined;
+  if (style) failures.push(...style.failures);
   let finalScore = Number(score.toFixed(1));
   const referenceSignature = auditReferenceSignature(g, pd);
   const evidence = boardPath ? JSON.parse(await fs.readFile(`${path.resolve(boardPath)}.inputs.json`, 'utf8')) : payload;
@@ -1213,6 +1231,7 @@ export async function writeSplitAuditToProject(projectPath, partDesignId, auditJ
     threshold,
     passed,
     imageSha256: pd.data?.image?.sha256 || '',
+    style,
     revisionId: pd.data?.selectedRevisionId || '',
     bomOverGrouped,
     hasHallucinatedBase,
@@ -1266,7 +1285,9 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
     throw Error(`part_views/balance_views node not found: ${viewsNodeId}`);
   }
 
-  const vKeys = getViewKeysForNode(vn);
+  const phase = frontPhase(g, vn);
+  const frontOnly = phase !== 'off' && phase !== 'locked';
+  const vKeys = frontOnly ? ['front'] : getViewKeysForNode(vn);
   const viewPaths = {};
   const missingViews = [];
   for (const vk of vKeys) {
@@ -1294,6 +1315,9 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
     await fs.writeFile(designPath, files.get(refDoc.path));
   }
 
+  if (frontOnly) return prepareFront(g, vn, designPath, viewPaths, wDir);
+  const appearance = hasStyleLock(g, vn) && designPath
+    ? await measureStyle(designPath, viewPaths, path.join(wDir, `${vn.id}_views_style.json`)) : undefined;
   const threshold = Number.isFinite(Number(vn.params?.viewsThreshold))
     ? Math.max(60, Math.min(98, Number(vn.params.viewsThreshold)))
     : 85;
@@ -1318,7 +1342,8 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
   // Tie the generated metrics to the images actually inspected, not the ones present on write-back.
   const viewsSignature = computeViewsSignature(vn);
   const blueprint = resolvePartBlueprint(g, vn);
-  const metrics = {...gen.metrics, viewsSignature, referenceSignature, metrics_path: outMetricsPath};
+  const metrics = {...gen.metrics, viewsSignature, referenceSignature, appearance, metrics_path: outMetricsPath};
+  if (phase === 'locked') metrics.frontSignature = frontSignature(g, vn);
   if (blueprint) metrics.blueprintSignature = blueprint.signature;
   await atomicWrite(outMetricsPath, Buffer.from(JSON.stringify(metrics, null, 2)));
   return {
@@ -1369,6 +1394,7 @@ export async function writeViewsAuditToProject(
       (quantMetrics.part_id !== undefined && quantMetrics.part_id !== viewsNodeId)) {
     throw Error(`Missing or invalid quantitative metrics for ${viewsNodeId}`);
   }
+  if (quantMetrics.frontOnly === true) return writeFront(srcKit, outKit, viewsNodeId, payload, quantMetrics);
   for (const key of ['quant_score_pct', 'mirror_pair_score_pct', 'visual_hull_consistency_pct', 'xyz_box_closure_pct']) {
     const value = quantMetrics[key];
     if (!Number.isFinite(value) || value < 0 || value > 100) {
@@ -1396,8 +1422,24 @@ export async function writeViewsAuditToProject(
     throw Error('Views changed since quantitative audit / 视图已更改，请重新生成定量审核报告');
   }
 
+  const phase = frontPhase(g, vn);
+  if (phase !== 'off' && (phase !== 'locked' || quantMetrics.frontSignature !== frontSignature(g, vn))) {
+    throw Error('Front approval required / 先审核当前正面，再做整组视图评分');
+  }
   const {dimensionScores, score: vlmScore, failures} = visualEvidence(blueprint ? 'blueprint' : 'views', payload.dimensionScores);
+  const styleRequired = hasStyleLock(g, vn);
+  if (styleRequired && !quantMetrics.appearance?.profile) throw Error('Missing style comparison / 缺少画风对照报告');
+  const style = styleRequired ? evaluateStyle(vKeys, payload.styleScores, quantMetrics.appearance) : undefined;
+  if (style) {
+    failures.push(...style.failures);
+    if (dimensionScores.design_fidelity < 90) failures.push({code:'LOW_DESIGN_FIDELITY', severity:1, cause:'design_fidelity < 90'});
+  }
   const viewEvidence = vn.type === 'balance_views' ? angleEvidence(vKeys, payload.viewEvidence) : undefined;
+  // A group reviewer may diagnose an anchor conflict, but must never redraw the locked front.
+  if (viewEvidence && hasCountConflict(viewEvidence.front)) {
+    failures.push({code:'FRONT_COUNT_MISMATCH',view:'front',severity:1,cause:'Conflicting visible counts / 正面记录与原画可见数量矛盾',
+      fixAction:'Review the evidence; preserve the locked front / 保留已锁定正面，人工复核数量'});
+  }
   if (!files.has(auditReferenceNode(g, vn)?.data?.image?.path)) {
     failures.push({code: 'MISSING_REFERENCE', severity: 1, cause: 'No connected original/design / 缺少接线原画或设计图'});
   }
@@ -1432,13 +1474,13 @@ export async function writeViewsAuditToProject(
     if (mergedDefects.length >= 16) break;
   }
 
-  const quantHardFail = quantMetrics.mirror_pair_score_pct < 72 ||
+  const quantHardFail = (styleRequired && qScoreRaw < 85) || quantMetrics.mirror_pair_score_pct < 72 ||
     quantMetrics.visual_hull_consistency_pct < 74 ||
     quantMetrics.xyz_box_closure_pct < 72 || qScoreRaw < 72;
   const fatalDefect = failures.length || mismatch || quantMetrics.reference_comparison?.status === 'mismatch' ||
     (Array.isArray(quantMetrics.auto_defects) && quantMetrics.auto_defects.some(d => d?.blocking === true)) || allDefects.some(d =>
     /SIDE_MIRROR_NOT_FLIPPED|BACK_NOT_MIRRORED|BACK_JANUS_MIRROR_CLONE|TOP_BOTTOM_AXIS_FLIPPED|TOP_ORIENTATION_WRONG|MIRROR_NOT_FLIPPED|CROSS_VIEW_CONTRADICTION/i.test(d.code) ||
-    (/NON_ORTHO_PERSPECTIVE|Z_LEVEL_MISALIGNED|DESIGN_DRIFT|MISSING_PART|EXTRA_PART|REFERENCE_APPEARANCE_MISMATCH|XYZ_ASPECT_MISMATCH|EMPTY_OR_BLANK_VIEW/i.test(d.code) && d.severity >= 0.7)
+    (/NON_ORTHO_PERSPECTIVE|Z_LEVEL_MISALIGNED|DESIGN_DRIFT|STYLE_DRIFT|COLOR_DRIFT|COUNT_MISMATCH|MISSING_PART|EXTRA_PART|REFERENCE_APPEARANCE_MISMATCH|XYZ_ASPECT_MISMATCH|EMPTY_OR_BLANK_VIEW/i.test(d.code) && d.severity >= 0.7)
   );
   const hasFatalMisalignment = Boolean(payload.hasFatalMisalignment || fatalDefect || quantHardFail);
   if (hasFatalMisalignment) {
@@ -1458,14 +1500,17 @@ export async function writeViewsAuditToProject(
   }
   for (const d of allDefects) {
     const k = String(d.view || '').trim().toLowerCase();
-    if (validViewSet.has(k) && (d.severity >= 0.55 || hasFatalMisalignment)) repairViewSet.add(k);
+    // A fatal defect on a different angle must not promote every minor note.
+    if (validViewSet.has(k) && d.severity >= 0.7) repairViewSet.add(k);
   }
   for (const sv of Array.isArray(quantMetrics?.suspect_views) ? quantMetrics.suspect_views : []) {
     const k = String(sv || '').trim().toLowerCase();
     if (validViewSet.has(k)) repairViewSet.add(k);
   }
   if (!repairViewSet.size && failures.some(d => d.code === 'LOW_DESIGN_FIDELITY')) repairViewSet.add('front');
-  const repairViews = [...repairViewSet];
+  // Even an explicit group-level suggestion cannot unlock an approved front.
+  if (phase === 'locked') repairViewSet.delete('front');
+  const repairViews = passed ? [] : [...repairViewSet];
 
   let boardDoc = null;
   const cliBoard = String(boardPath || '').trim();
@@ -1508,6 +1553,8 @@ export async function writeViewsAuditToProject(
     passed,
     viewsSignature: computeViewsSignature(vn),
     referenceSignature,
+    frontSignature: quantMetrics.frontSignature,
+    style,
     viewEvidence,
     ...(blueprint && {blueprintSignature: blueprint.signature}),
     quantScore: Number(qScoreRaw.toFixed(1)),
@@ -1525,19 +1572,9 @@ export async function writeViewsAuditToProject(
   };
 
   vn.data.viewsAudit = auditEntry;
+  const restored = finishRepair(g, vn, auditEntry);
   vn.data.viewsAuditHistory = Array.isArray(vn.data.viewsAuditHistory) ? vn.data.viewsAuditHistory : [];
-  vn.data.viewsAuditHistory.push({
-    score: auditEntry.score,
-    ...(blueprint && {blueprintSignature: blueprint.signature}),
-    quantScore: auditEntry.quantScore,
-    threshold: auditEntry.threshold,
-    passed: auditEntry.passed,
-    hasFatalMisalignment: auditEntry.hasFatalMisalignment,
-    repairViews: auditEntry.repairViews,
-    summary: auditEntry.summary,
-    boardImage: auditEntry.boardImage,
-    evaluatedAt: auditEntry.evaluatedAt,
-  });
+  vn.data.viewsAuditHistory.push(auditEntry);
   if (vn.data.viewsAuditHistory.length > 8) {
     vn.data.viewsAuditHistory = vn.data.viewsAuditHistory.slice(-8);
   }
@@ -1549,31 +1586,18 @@ export async function writeViewsAuditToProject(
     ok: true,
     output: outKit,
     viewsNodeId: vn.id,
-    viewsAudit: auditEntry,
+    restored,
+    viewsAudit: vn.data.viewsAudit,
   };
 }
 
-async function main() {
-  const [cmd, arg1, arg2] = process.argv.slice(2);
-  if (cmd === 'export-inputs') {
-    if (!arg1 || !arg2) throw Error('Usage: node scripts/node-graph-cli.mjs export-inputs <project.mgem> <outDir>');
-    const summary = await exportInputsForProject(arg1, arg2);
-    console.log(JSON.stringify(summary, null, 2));
-    return;
-  }
-
-  if (cmd === 'register-views' || cmd === 'register-designs') {
-    if (!arg1 || !arg2) throw Error(`Usage: node scripts/node-graph-cli.mjs ${cmd} <config.json> <output.mgem>`);
-    const cfgPath = path.resolve(arg1);
-    const baseDir = path.dirname(cfgPath);
-    const cfg = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
-    const srcKit = path.resolve(baseDir, cfg.input);
-    const outKit = path.resolve(arg2);
-    const origBytes = await fs.readFile(srcKit);
+// Both the external CLI and built-in image providers must pass the same front lock,
+// revision tracking and compare-before-commit checks.
+export async function register2DOutputs(srcKit, outKit, origBytes, items, baseDir, assertCurrent = () => {}) {
     const {project: p, files} = await unpackProject(origBytes);
     const g = ensureNodeGraph(p);
 
-    for (const item of cfg.nodes || []) {
+    for (const item of items) {
       const node = getNode(g, item.nodeId);
       if (!node || !['part_design', 'part_views', 'balance_views'].includes(node.type)) {
         throw Error(`2D AI node not found: ${item.nodeId}`);
@@ -1634,6 +1658,7 @@ async function main() {
       const requiredKeys = getViewKeysForNode(node);
       const allowedKeys = node.type === 'balance_views' ? [...new Set([...GRAPH_VIEWS_6, ...GRAPH_VIEWS_3])] : GRAPH_VIEWS_6;
       node.data.views ??= {};
+      guardViewWrite(g, node, item);
       let updatedAnyView = false;
       for (const k of allowedKeys) {
         if (!item.views?.[k]) continue;
@@ -1649,7 +1674,9 @@ async function main() {
         node.data.confirmed = false;
         if (node.data.viewsAudit) {
           node.data.viewsAuditHistory = Array.isArray(node.data.viewsAuditHistory) ? node.data.viewsAuditHistory : [];
-          node.data.viewsAuditHistory.push(node.data.viewsAudit);
+          if (!node.data.viewsAuditHistory.some(h => h.evaluatedAt === node.data.viewsAudit.evaluatedAt && h.viewsSignature === node.data.viewsAudit.viewsSignature)) {
+            node.data.viewsAuditHistory.push(node.data.viewsAudit);
+          }
           if (node.data.viewsAuditHistory.length > 8) {
             node.data.viewsAuditHistory = node.data.viewsAuditHistory.slice(-8);
           }
@@ -1666,7 +1693,27 @@ async function main() {
 
     pruneUnusedGraphDocuments(p, files);
     const packed = await packProject(p, files);
+    assertCurrent();
     await commitProject(srcKit, outKit, origBytes, Buffer.from(packed.bytes));
+}
+
+async function main() {
+  const [cmd, arg1, arg2] = process.argv.slice(2);
+  if (cmd === 'export-inputs') {
+    if (!arg1 || !arg2) throw Error('Usage: node scripts/node-graph-cli.mjs export-inputs <project.mgem> <outDir>');
+    const summary = await exportInputsForProject(arg1, arg2);
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+
+  if (cmd === 'register-views' || cmd === 'register-designs') {
+    if (!arg1 || !arg2) throw Error(`Usage: node scripts/node-graph-cli.mjs ${cmd} <config.json> <output.mgem>`);
+    const cfgPath = path.resolve(arg1);
+    const baseDir = path.dirname(cfgPath);
+    const cfg = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
+    const srcKit = path.resolve(baseDir, cfg.input);
+    const outKit = path.resolve(arg2);
+    await register2DOutputs(srcKit, outKit, await fs.readFile(srcKit), cfg.nodes || [], baseDir);
     console.log(outKit);
     return;
   }

@@ -2,6 +2,8 @@
 // MorphoGem In-App Specialist Worker Dispatcher CLI (called by Master Studio session)
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
+import http from 'node:http';
+import https from 'node:https';
 
 function getFlag(args, name, fallback = '') {
   const idx = args.indexOf(name);
@@ -55,22 +57,50 @@ export function parseDispatchCliArgs(argv = process.argv.slice(2)) {
 }
 
 async function requestJson(url, {method = 'GET', body = null} = {}) {
-  const targetUrl = new URL(url);
-  const headers = {host: targetUrl.host};
-  const init = {method, headers};
-  if (body !== null) {
-    headers['Content-Type'] = 'application/json; charset=utf-8';
-    init.body = JSON.stringify(body);
+  const target = new URL(url);
+  if (method === 'GET') {
+    const res = await fetch(target, {signal: AbortSignal.timeout(15000)});
+    if (!res.ok) throw Error(`HTTP ${res.status} from ${target.pathname}`);
+    return res.json();
   }
-  const res = await fetch(targetUrl, init);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = Error(data?.error || `HTTP ${res.status} from ${targetUrl.pathname}`);
-    err.statusCode = res.status;
-    err.payload = data;
-    throw err;
-  }
-  return data;
+  // fetch/Undici stops waiting for the first response headers after ~300 s.
+  // A worker can legitimately stay silent for much longer. Bound connection setup
+  // only; the server owns task timeout/cancellation. Never replay a POST on EOF.
+  const transport = target.protocol === 'https:' ? https : http;
+  const payload = Buffer.from(JSON.stringify(body));
+  return new Promise((resolve, reject) => {
+    const req = transport.request(target, {
+      method, agent: false, timeout: 0,
+      headers: {'Content-Type': 'application/json; charset=utf-8', 'Content-Length': payload.length},
+    });
+    const connectTimer = setTimeout(() => req.destroy(Error('Connection timed out')), 15000);
+    const connected = () => clearTimeout(connectTimer);
+    const interrupted = err => {
+      connected();
+      reject(Error(`${err.message}. Check agy-dispatch-cli.mjs status before retrying; the worker may still be running. / 请先查 status，后台任务可能仍在运行，勿重复派发。`));
+    };
+    req.once('socket', socket => {
+      if (socket.connecting) socket.once(transport === https ? 'secureConnect' : 'connect', connected);
+      else connected();
+      socket.setKeepAlive(true, 30000);
+    });
+    req.once('error', interrupted);
+    req.once('response', async res => {
+      connected();
+      try {
+        const chunks = [];
+        for await (const chunk of res) chunks.push(chunk);
+        const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          const err = Error(data?.error || `HTTP ${res.statusCode} from ${target.pathname}`);
+          err.statusCode = res.statusCode;
+          err.payload = data;
+          reject(err);
+        } else resolve(data);
+      } catch (err) { interrupted(err); }
+    });
+    req.end(payload);
+  });
 }
 
 export async function runDispatchCliCommand(parsed) {
@@ -103,6 +133,7 @@ export async function runDispatchCliCommand(parsed) {
     return {
       ok: Boolean(out.ok),
       dispatchId: out.dispatchId || null,
+      autoReviewId: out.autoReviewId || null,
       stage: out.stage,
       model: out.model || null,
       freshSession: Boolean(out.freshSession),

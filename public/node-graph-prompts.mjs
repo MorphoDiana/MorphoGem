@@ -8,6 +8,8 @@ import {
   scorerPassed,
   scorerAllStagesPassed,
   auditReferenceNode,
+  frontPhase,
+  hasStyleLock,
   splitAuditFresh,
   splitAuditPassed,
   viewsAuditPassed,
@@ -32,6 +34,8 @@ import {
   AGY_SESSION_STAGES,
 } from './node-graph.mjs';
 import {normalizeLocale} from './i18n.mjs';
+import {styleTemplate} from './style-policy.mjs';
+import {viewBatch, frontReviewLines, styleInstructions} from './style-prompts.mjs';
 
 export const GOAL_COMPLETE_MARKER = '<!-- MORPHOGEM_GOAL_COMPLETE -->';
 export const GOAL_WAITING_USER_MARKER = '<!-- MORPHOGEM_WAITING_USER -->';
@@ -525,6 +529,13 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
     return buildBlenderMcpPrompt(request, normRoot, origin, g, selection.targets, isEn);
   }
   const targets = selection.targets;
+  if (targets.some(n => frontPhase(g,n) !== 'off') && targets.every(n => ['balance_views','part_views'].includes(n.type))) {
+    const task = buildStageSessionPrompt({stage:'views', appRoot:normRoot, project:p, projectPath:'<path>', projectDir:'<directory>',
+      targetNodeIds:targets.map(n => n.id), locale, freshSession:true});
+    return [`node "${sessionScript}" begin ${origin} ${request.id}`,
+      `node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`, task,
+      `node "${sessionScript}" complete ${origin} ${request.id}`].join('\n');
+  }
   const hasDesignTargets = targets.some(n => n.type === 'part_design');
   const hasViewTargets = targets.some(n => n.type === 'part_views' || n.type === 'balance_views');
   const hasSixViewTargets = targets.some(n => (n.type === 'part_views' || n.type === 'balance_views') && getViewKeysForNode(n).length === 6);
@@ -566,7 +577,7 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
     if (hasDesignTargets && !hasViewTargets) {
       lines.push('### Step 3: Stage 1 — Isolate Single-Part Master Design & Apply Iterative Refinement');
       lines.push('- **Single-Part Master Design Focus**: Output ONE clean, upright, zero-perspective front master design per `part_design` node (`1024×1024` or `2048×2048` RGBA). Do NOT generate 4-view sheets in this stage.');
-      lines.push('- **Pure Albedo & Crisp Structure**: Uniform ambient flat lighting (no harsh cast shadows or overexposed specular), closed dark outer contour on light materials, crisp geometry ready for subsequent orthographic multi-view projection.');
+      lines.push('- **Visual master**: Match the original paint, saturation and edge treatment. Avoid background shadows without forcing dark outlines.');
       if (selection.deferredViewCount > 0) {
         lines.push(`- **Staged Gate**: ${selection.deferredViewCount} downstream multi-view node(s) are intentionally deferred to Stage 2 so the user can review and iteratively refine these split parts first.`);
       }
@@ -613,7 +624,7 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
     if (hasDesignTargets && !hasViewTargets) {
       lines.push('### 第 3 步：阶段一 · 独立拆分件与设计细化迭代（确认母版后再生成多视图）');
       lines.push('- **单件正面母版定位**：每个 `part_design` 节点只需产出 **1 张**端正居中、零透视的正面独立部件母版设计图（透明底 RGBA PNG），本阶段**不要**直接画四视图。');
-      lines.push('- **纯净光影与高清晰结构**：360° 均匀平光固有色（无方向性硬投影或过曝白斑），浅色区域保持闭合深色外轮廓线，结构清晰利落，便于用户继续细化或直接进入下游正交四视图。');
+      lines.push('- **视觉母版**：保留原画配色、明暗和原有边缘处理，去除背景投影，不强制添加深色描边。');
       if (selection.deferredViewCount > 0) {
         lines.push(`- **分阶段把关**：下游 ${selection.deferredViewCount} 个多视图节点已自动暂缓至阶段二；本轮写回后请展示拆件/细化效果供用户审阅，待用户满意后再一键生成正交四视图。`);
       }
@@ -1121,6 +1132,7 @@ export function buildStageSessionPrompt({
     const ref = resolvePartBlueprint(g, pv);
     if (!ref) return;
     const {whole, design, boxes, sourceImage} = ref;
+    if (frontPhase(g, whole) === 'locked') lines.push(`   - ${isEn ? 'Original style anchor (match corresponding materials only)' : '原画风格基准（只比对应部位材质，不能整件套用全局色）'}: ${JSON.stringify(whole.data.frontAudit.profile)}`);
     const guide = exportedInputs?.splitGuides?.find(item => item.nodeId === design.id);
     const files = exportedInputs?.inputs?.find(item => item.nodeId === whole.id)?.views;
     const pathText = path => '`' + String(path).replace(/\\/g, '/') + '`';
@@ -1258,6 +1270,9 @@ export function buildStageSessionPrompt({
         const craftRules = craftRulesForPart(node, isEn);
         const sa = splitAuditFresh(node, g) ? node.data.splitAudit : null;
         const splitBoard = existingWorkFiles?.[node.id]?.latestSplitAuditBoardPath;
+        if (hasStyleLock(g, node)) lines.push(isEn
+          ? 'Preserve the original crop and approved front palette, saturation, edge treatment, material contrast and micro-detail; never wash out the master to prepare UVs.'
+          : '拆件必须对照原画局部与已审正面保留主色、饱和度、线条、材质反差和细节密度，不得为了 UV 提亮洗灰母版。');
 
         if (isEn) {
           lines.push(`${idx + 1}. **Node ID**: \`${node.id}\` | **Part**: **"${node.params?.partName || 'Part'}"** | Resolution: \`${res}×${res}\` | Surface: \`${surfaceType}\`${node.params?.mountBase ? ` | **Mount Base**: ${node.params.mountBase}` : ''}`);
@@ -1341,7 +1356,8 @@ export function buildStageSessionPrompt({
     }
   } else if (activeStage === 'views') {
     const viewTargets = targets.filter(n => n.type === 'part_views' || n.type === 'balance_views');
-    const hasSix = viewTargets.some(n => (n.type === 'part_views' || n.type === 'balance_views') && getViewKeysForNode(n).length === 6);
+    const batches = new Map(viewTargets.map(n => [n.id, viewBatch(g, n)]));
+    const hasSix = viewTargets.some(n => batches.get(n.id).generate.includes('top'));
     const isWholeViewsMode = activeSubStage === 'whole_views' || (viewTargets.length > 0 && viewTargets.every(n => isUpstreamWholeViewsNode(g, n.id)));
     if (isEn) {
       lines.push(isWholeViewsMode
@@ -1356,7 +1372,7 @@ export function buildStageSessionPrompt({
       lines.push(`- Active \`.mgem\` Project: \`${normPath}\``);
       lines.push(`- Pre-Exported Reference Inputs Directory: \`${inputsDir}\``);
       lines.push(`- Required Skills: \`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\`, \`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\`, \`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
-      lines.push('- **Orthographic Laws**: `front` 0° anchor first; `left` subject-left `<--`; `right` subject-right `-->`; `back` 180° horizontally mirrored vs `front`. Pure flat albedo, closed outer contours on light materials, punch enclosed white pockets.');
+      lines.push('- **Orthographic Laws**: `front` 0° anchor first; `left` subject-left `<--`; `right` subject-right `-->`; `back` 180° horizontally mirrored vs `front`. Preserve original palette, value range, line weight, edge softness, material cues and texture density. Use transparency for cutouts; do not impose outlines, flatten colors or brighten the master for UV projection.');
       if (hasSix) {
         lines.push('- **6-View Blender NumPad 7 Law**: Both `top` (front faces `↓`) and `bottom` (front faces `↑`) keep X-axis identical to `front` without horizontal flip. Make `top` clearly show spatial footprint separation between turrets/towers/sub-assemblies.');
       }
@@ -1373,13 +1389,16 @@ export function buildStageSessionPrompt({
       lines.push(`- 当前活跃工程文件（\`.mgem\`）：\`${normPath}\``);
       lines.push(`- 预导出参考输入目录：\`${inputsDir}\``);
       lines.push(`- 必读技能规范：\`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\`、\`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\`、\`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
-      lines.push('- **正交投影铁律**：先生成 `front` 0° 基准；`left` 自身左侧面（朝左 `<--`）；`right` 自身右侧面（朝右 `-->`）；`back` 180°（不对称结构必须与正面水平镜像）。均匀平光固有色，闭合深色外轮廓，清理闭合白斑孤岛。');
+      lines.push('- **正交投影铁律**：先生成 `front` 0° 基准；`left` 自身左侧面（朝左 `<--`）；`right` 自身右侧面（朝右 `-->`）；`back` 180°（不对称结构必须与正面水平镜像）。锁定原画的主辅色、明暗范围、描线粗细、边缘软硬、材质反差与纹理密度。镂空使用透明通道，不得强加深色描边、压平明暗或为 UV 提亮洗灰。');
       if (hasSix) {
         lines.push('- **六视图 Blender `NumPad 7` 铁律**：`top`（正面朝下 `↓`）与 `bottom`（正面朝上 `↑`）的左右 X 轴均与 `front` 严格同向、绝不左右翻转！请把顶视 `top` 中各子建筑/炮塔/天线的独立占地边界交代清晰，避免后续拆件误把隔离件焊在同一底座。');
       }
     }
     lines.push('');
     lines.push(...formatModRulesBlock(g, viewTargets, isEn));
+    lines.push(isEn
+      ? 'These are visual masters, not flattened UV inputs. Avoid imposed outlines, global exposure changes and muted paint. UV-only colors are derived later; use the exact generation list below. If --lock-front reports clipping, stop and request front reframing rather than resizing approved artwork.'
+      : '本轮出视觉母版，不是平光 UV 技术图。禁止强加描边、统一曝光或洗灰，UV 投影时另派生技术颜色。严格按下方视角清单出图。若 --lock-front 提示裁切，报告需要重设正面边距，不得私自缩放定稿。');
     lines.push(...formatProportionLines(g, isEn, normDir));
 
     lines.push(isEn ? '### Target Multi-View Node(s)' : '### 待生成正交视图的节点契约');
@@ -1390,11 +1409,30 @@ export function buildStageSessionPrompt({
       const srcNode = srcEdge ? getNode(g, srcEdge.fromNode) : null;
       const maskNode = maskEdge ? getNode(g, maskEdge.fromNode) : null;
       const styleNode = styleEdge ? getNode(g, styleEdge.fromNode) : null;
-      const viewKeys = getViewKeysForNode(node);
+      const batch = batches.get(node.id);
+      const viewKeys = batch.generate;
       const res = node.params?.resolution || 1024;
       const srcExt = fileExtOrPng(srcNode?.data?.image?.path);
       const fromDesign = srcNode?.type === 'part_design';
-      const craftRules = craftRulesForPart(node, isEn);
+      const craftRules = batch.phase === 'off' ? craftRulesForPart(node, isEn) : [];
+      if (batch.phase === 'audit') {
+        lines.push(`${node.id}: ${isEn ? 'STOP. Existing front needs independent scoring; do not redraw.' : '已有正面，等待独立 scoring 审核。不要再生成。'}`);
+        return;
+      }
+      if (batch.frontOnly) {
+        lines.push(isEn ? 'FRONT ONLY. Generate one 0° front candidate, register it and stop. No other angles or self-review.' : '本轮只能生成一张 0° 正视图。注册后立刻结束，禁止生成其他角度或自行评分。');
+        if (batch.phase === 'repair') {
+          const a = node.data.frontAudit;
+          lines.push(`Previous front: ${inputsDir}/${node.id}_front${fileExtOrPng(node.data.views.front.path)} | ${JSON.stringify({reasons:a.measured?.reasons, deltas:a.measured?.deltas, evidence:a.evidence, repairs:a.repairActions})}`);
+          if (a.measured?.reasons?.includes('global_washout')) lines.push(isEn
+            ? 'Global washout: recover the source dark values and saturated midtones on the same materials. Preserve the current silhouette. Do not recolor the background.'
+            : '检测到整体提亮褪色：按原画同材质恢复暗部深度和中间调饱和度，保留已正确的轮廓，不能用背景色补偿。');
+        }
+      } else if (batch.phase === 'locked') {
+        lines.push(`${isEn ? 'Read the original AND this approved front. Never redraw or overwrite front. Generate only' : '同时读原画和此已审正面，禁止重画或覆盖 front。只生成'} ${viewKeys.join(', ')}: ${inputsDir}/${node.id}_front${fileExtOrPng(node.data.views.front.path)}`);
+      }
+      const profile = exportedInputs?.styleProfiles?.[node.id] || (batch.phase === 'locked' ? node.data.frontAudit?.profile : null);
+      if (profile) lines.push(`Original palette (foreground only): ${JSON.stringify(profile)}`);
 
       if (isEn) {
         lines.push(`${idx + 1}. **Node ID**: \`${node.id}\` | **Part**: **"${node.params?.partName || 'Views'}"** | Views: ${viewKeys.join(', ')} (${res}×${res})`);
@@ -1425,22 +1463,26 @@ export function buildStageSessionPrompt({
       }
 
       appendBlueprint(node);
-      if (node.type === 'balance_views') lines.push(isEn
+      if (node.type === 'balance_views' && !batch.frontOnly) lines.push(isEn
         ? '   - First inventory visible parts, counts, asymmetric landmarks, palette and normalized heights on the original. Lock these to front, then derive side and back at the same scale and baseline. side is a right profile (front faces right); never copy the front onto it. Mark hidden details as inference, not observation.'
         : '   - 先按原画列出可见部件、数量、非对称标记、配色和归一化高度；锁定正面后再以同一尺度和基线推导侧背。side 为右侧视图（正面朝右），不得照搬正面。遮挡补全须标明推断，不得冒充原画事实。');
       const va = node.data?.viewsAudit || null;
       const vaFresh = viewsAuditFresh(node, g);
       const workInfo = existingWorkFiles?.[node.id] || {};
       const vaBoardPath = workInfo.latestViewsAuditBoardPath || '';
-      if (vaFresh && !viewsAuditPassed(node, g)) {
-        const repViews = Array.isArray(va.repairViews) && va.repairViews.length ? va.repairViews : [];
+      if (vaFresh && !viewsAuditPassed(node, g) && batch.frontOnly) lines.push(JSON.stringify({defects:va.defects, repairActions:va.repairActions}));
+      if (vaFresh && !viewsAuditPassed(node, g) && !batch.frontOnly) {
+        const repViews = batch.repairing ? batch.generate : (va.repairViews || []);
+        if (batch.repairing) lines.push(isEn
+          ? `Repair only ${repViews.join(', ') || 'NONE (request review)'}. Other audit issues are context, not generation requests. Never replace an approved front.`
+          : `只返修 ${repViews.join(', ') || '无（请求复核）'}。其他角度的审核意见只作背景，不是本轮出图任务。已审正面禁止重画。`);
         const qm = va.quantMetrics || {};
         if (isEn) {
           lines.push(`   - **LATEST MULTI-VIEW ALIGNMENT AUDIT (${vaFresh ? 'FRESH' : 'PRIOR'})**: **${va.score ?? '--'}%** vs Threshold **>= ${node.params?.viewsThreshold ?? 85}%** | Quant Math: **${va.quantScore ?? '--'}%**${va.hasFatalMisalignment ? ' **[FATAL_MISALIGNMENT_CAP <= 69]**' : ''}`);
           lines.push(`     * Metrics: F<->B=${qm.front_back_mirror_pct ?? '--'}% | L<->R=${qm.left_right_mirror_pct ?? '--'}% | T<->B=${qm.top_bottom_mirror_pct ?? '--'}% | 3D Hull=${qm.visual_hull_consistency_pct ?? '--'}% | XYZ Box=${qm.xyz_box_closure_pct ?? '--'}%`);
           if (vaBoardPath) lines.push(`     * **Diagnostic Audit Board PNG (READ THIS IMAGE FIRST!)**: \`${vaBoardPath}\``);
           if (repViews.length) {
-            lines.push(`     * **SURGICAL REWORK TARGET VIEWS (\`repairViews\`)**: \`${JSON.stringify(repViews)}\` — Lock \`front\` (${repViews.includes('front') ? 'or fix front first as anchor' : `already aligned at \`${inputsDir}/${node.id}_front.png\``}) and reuse already-aligned existing views from \`${inputsDir}/${node.id}_<view>.png\`; regenerate ONLY misaligned view(s), then pass ALL ${viewKeys.length} views together into \`align_views.py\` and run \`register-views\`!`);
+            lines.push(`     * **SURGICAL REWORK TARGET VIEWS (\`repairViews\`)**: \`${JSON.stringify(repViews)}\` — Lock \`front\` (${repViews.includes('front') ? 'or fix front first as anchor' : `already aligned at \`${inputsDir}/${node.id}_front.png\``}) and reuse already-aligned existing views from \`${inputsDir}/${node.id}_<view>.png\`; regenerate ONLY misaligned view(s), then pass ALL ${batch.keys.length} views together into \`align_views.py\` and run \`register-views\`!`);
           }
           if (va.summary) lines.push(`     * Audit Summary: ${va.summary}`);
           for (const d of (va.defects || []).slice(0, 5)) {
@@ -1453,7 +1495,7 @@ export function buildStageSessionPrompt({
           lines.push(`     * 量化指标: F<->B对称=${qm.front_back_mirror_pct ?? '--'}% | L<->R镜像=${qm.left_right_mirror_pct ?? '--'}% | T<->B投影=${qm.top_bottom_mirror_pct ?? '--'}% | 3D视觉壳=${qm.visual_hull_consistency_pct ?? '--'}% | XYZ包围盒=${qm.xyz_box_closure_pct ?? '--'}%`);
           if (vaBoardPath) lines.push(`     * **多视对齐诊断看板图（请先读图查看红斑错位位置！）**: \`${vaBoardPath}\``);
           if (repViews.length) {
-            lines.push(`     * **定点返工视角 (\`repairViews\`)**: \`${JSON.stringify(repViews)}\` — 请以${repViews.includes('front') ? '设计母版为基准先重修 front' : `现有 \`${inputsDir}/${node.id}_front.png\` 为唯一尺寸与 Z 高度锚点`}，仅重画错位视角（已对齐的视角可直接复用 \`${inputsDir}/${node.id}_<view>.png\`），最后把全部 ${viewKeys.length} 张图一起传入 \`align_views.py\` 对齐并调用 \`register-views\`！`);
+            lines.push(`     * **定点返工视角 (\`repairViews\`)**: \`${JSON.stringify(repViews)}\` — 请以${repViews.includes('front') ? '设计母版为基准先重修 front' : `现有 \`${inputsDir}/${node.id}_front.png\` 为唯一尺寸与 Z 高度锚点`}，仅重画错位视角（已对齐的视角可直接复用 \`${inputsDir}/${node.id}_<view>.png\`），最后把全部 ${batch.keys.length} 张图一起传入 \`align_views.py\` 对齐并调用 \`register-views\`！`);
           }
           if (va.summary) lines.push(`     * 审计结论: ${va.summary}`);
           for (const d of (va.defects || []).slice(0, 5)) {
@@ -1465,18 +1507,23 @@ export function buildStageSessionPrompt({
       }
     });
     lines.push('');
+    if (viewTargets.length && viewTargets.every(n => !batches.get(n.id).generate.length)) return lines.join('\n');
     lines.push(isEn ? '### Align & Register Views via Local CLI' : '### 对齐基准线并注册写回 `.mgem`');
     lines.push('```bash');
     for (const n of viewTargets) {
       const res = n.params?.resolution || 1024;
-      const vKeys = getViewKeysForNode(n);
-      const repair = viewsAuditFresh(n, g) && !viewsAuditPassed(n, g) ? n.data.viewsAudit.repairViews : null;
-      if (repair?.length) {
+      const batch = batches.get(n.id);
+      if (!batch.register.length) continue;
+      const vKeys = batch.keys;
+      const repair = batch.phase === 'locked' ? batch.generate : batch.repairs;
+      if (batch.frontOnly) {
+        lines.push(`python "${alignScript}" --front-only --front "${normDir}/work/${n.id}_raw_front.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
+      } else if (repair?.length) {
         const args = vKeys.map(k => {
           const image = repair.includes(k) ? `${normDir}/work/${n.id}_raw_${k}.png` : `${inputsDir}/${n.id}_${k}${fileExtOrPng(n.data.views[k].path)}`;
           return `--${k} "${image}"`;
         });
-        lines.push(`python "${alignScript}" ${args.join(' ')} --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
+        lines.push(`python "${alignScript}" ${batch.phase === 'locked' ? '--lock-front ' : ''}${args.join(' ')} --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
       } else if (n.type === 'balance_views' && vKeys.length === 3) {
         lines.push(`python "${alignScript}" --front "${normDir}/work/${n.id}_raw_front.png" --side "${normDir}/work/${n.id}_raw_side.png" --back "${normDir}/work/${n.id}_raw_back.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
       } else if (vKeys.length === 6) {
@@ -1489,9 +1536,10 @@ export function buildStageSessionPrompt({
     lines.push('```json');
     lines.push(JSON.stringify({
       input: normPath,
-      nodes: viewTargets.map(n => ({
+      nodes: viewTargets.filter(n => batches.get(n.id).register.length).map(n => ({
         nodeId: n.id,
-        views: Object.fromEntries(getViewKeysForNode(n).map(k => [k, `${normDir}/images/${n.id}-${k}.png`])),
+        ...(batches.get(n.id).phase === 'locked' && !batches.get(n.id).frontOnly ? {frontSha256:n.data.views.front.sha256} : {}),
+        views: Object.fromEntries(batches.get(n.id).register.map(k => [k, `${normDir}/images/${n.id}-${k}.png`])),
       })),
     }, null, 2));
     lines.push('```');
@@ -1755,7 +1803,7 @@ export function buildStageSessionPrompt({
         lines.push('2. `topology_layout` (**25%**): Subcomponent count, left/right order, elevation hierarchy, and relative spacing vs Whole-Model Ortho Views (`front` & `top`).');
         lines.push('3. `proportion_silhouette` (**20%**): Aspect ratio, dish/dish-to-tower width ratio, tower tiers vs high-res source crop.');
         lines.push('4. `assembly_isolation` (**15%**): Bottom interface cleanly matches `mountBase`, zero neighbor bleed (`NEIGHBOR_BLEED`).');
-        lines.push('5. `style_albedo` (**10%**): Flat uniform albedo lighting, crisp hard-surface edges/chamfers.');
+        lines.push('5. `style_albedo` (**10%**): Preserve the original local palette, edge treatment and material contrast. Do not grade by flatness.');
       } else {
         lines.push('# MorphoGem 软件内独立会话 [5/5]：拆分结构审计与打分（`scoring · split_audit`）');
         pushFreshBanner();
@@ -1767,7 +1815,7 @@ export function buildStageSessionPrompt({
         lines.push('2. `topology_layout`（**拓扑层级与布局 · 25%**）：对照整机 `front`/`top` 视图，子件数量、左右前后次序、高低落差是否正确。');
         lines.push('3. `proportion_silhouette`（**比例与轮廓保真 · 20%**）：对照原画高清裁剪图，细长比、卫星锅/炮管口径、台阶层数是否明显跑偏（`PROPORTION_DRIFT` / `MISSING_SUBPART`）。');
         lines.push('4. `assembly_isolation`（**装配接口与洁净度 · 15%**）：底部接口是否严丝合缝对应 `mountBase`，有无粘连邻近建筑/手臂杂物（`NEIGHBOR_BLEED`）。');
-        lines.push('5. `style_albedo`（**固有色与倒角精度 · 10%**）：均匀平光、清晰材质分色与锐利硬表面倒角。');
+        lines.push('5. `style_albedo`（**固有色与材质 · 10%**）：保留原画局部配色、边缘笔触及材质反差，不以平光程度评分。');
       }
       lines.push('');
       lines.push(isEn ? '### Target Part Design(s) to Audit' : '### 本轮待审计的拆分件节点与诊断板路径');
@@ -1786,6 +1834,7 @@ export function buildStageSessionPrompt({
       });
       lines.push('');
       lines.push(isEn ? 'Write ALL five numeric dimensions for each candidate. Run the following commands sequentially. Report missing/extra parts as MISSING_PART / EXTRA_PART.' : '每个候选必须填写全部五项数值。按顺序逐一写回，严禁并发改包。漏件和多件用 MISSING_PART、EXTRA_PART 标记。');
+      if (auditItems.some(it => it.styleRequired)) lines.push(styleInstructions(isEn));
       for (const primaryAudit of auditItems) {
       const primaryPdId = primaryAudit.partDesignId || 'part_design_1';
       const auditJsonOut = `${normDir}/work/split_audit_${primaryPdId}.json`;
@@ -1795,6 +1844,7 @@ export function buildStageSessionPrompt({
       lines.push(JSON.stringify({
         imageSha256: primaryAudit.imageSha256,
         referenceSignature: primaryAudit.referenceSignature,
+        ...(primaryAudit.styleRequired ? {styleScores:styleTemplate(['candidate'])} : {}),
         score: 88,
         bomOverGrouped: false,
         hasHallucinatedBase: false,
@@ -1827,8 +1877,14 @@ export function buildStageSessionPrompt({
       lines.push('```');
       }
     } else if (isViewsAudit) {
+      const frontItems = viewsAuditList.filter(it => it.frontOnly);
+      if (frontItems.length) {
+        pushFreshBanner();
+        for (const item of frontItems) lines.push(...frontReviewLines(item, isEn, {cliScript, normDir, normPath, graph:g, exportedInputs}));
+        if (frontItems.length === viewsAuditList.length) return lines.join('\n');
+      }
       const auditItems = viewsAuditList.length > 0
-        ? viewsAuditList
+        ? viewsAuditList.filter(it => !it.frontOnly)
         : viewAuditTargets.map(vn => {
             const vk = getViewKeysForNode(vn);
             return {
@@ -1891,6 +1947,11 @@ export function buildStageSessionPrompt({
         if (it.view_paths && Object.keys(it.view_paths).length) {
           lines.push(`   - Individual View PNGs: ${Object.entries(it.view_paths).map(([k, v]) => `${k}=\`${String(v).replace(/\\/g, '/')}\``).join(', ')}`);
         }
+        if (qm.appearance) {
+          lines.push(styleInstructions(isEn));
+          lines.push(isEn ? 'Report any visible repeated-feature count mismatch as COUNT_MISMATCH with severity >= 0.7, even if silhouettes align. Do not regenerate the locked front.' : '必须逐个清点可见重复构件。数量不同必须记录 COUNT_MISMATCH，严重度至少 0.7；轮廓吻合不能抵消，禁止重画已锁定正面。');
+          lines.push(isEn ? 'Compare each angle with the original and approved front. Read per-view appearance in the metrics file. design_fidelity >= 90; geometry >= 85.' : '用原画和已审正面逐一比对每个视角，读取指标文件中的 appearance。design_fidelity 至少 90，几何定量至少 85。');
+        }
         if (qm.reference_comparison) lines.push(`   - Reference: ${JSON.stringify(qm.reference_comparison)}`);
         if (qm.three_view_geometry) lines.push(`   - Side: ${JSON.stringify(qm.three_view_geometry)}`);
         if (qm && typeof qm === 'object') {
@@ -1913,12 +1974,13 @@ export function buildStageSessionPrompt({
         score: 88,
         hasFatalMisalignment: false,
         ...(item.nodeType === 'balance_views' ? {viewEvidence: Object.fromEntries(item.viewKeys.map(k => [k, '']))} : {}),
+        ...(item.quantMetrics?.appearance ? {styleScores:styleTemplate(item.viewKeys)} : {}),
         dimensionScores: {
           ...(resolvePartBlueprint(g, getNode(g, primaryVnId)) ? {whole_model_consistency: 90} : {}),
           cross_view_alignment: 89,
           mirror_orientation: 90,
           ortho_purity: 88,
-          design_fidelity: 87,
+          design_fidelity: item.quantMetrics?.appearance ? null : 87,
           detail_albedo_consistency: 86,
         },
         auditSummary: isEn ? 'Concise verdict comparing visual hull, mirror orientation, and ref design' : '简明对比 3D 视觉壳投影、镜像朝向与拆分设计图的一致性审计结论',
@@ -2017,6 +2079,13 @@ export function buildStageSessionPrompt({
     lines.push('');
     lines.push(isEn ? '### User Follow-Up Instruction for This Session' : '### 用户在本会话中的追加指令');
     lines.push(trimmedMsg);
+  }
+  if (activeStage === 'views') {
+    for (const node of targets) {
+      if (frontPhase(g,node) === 'off') continue;
+      const batch = viewBatch(g,node);
+      lines.push(`${node.id}: ${isEn ? 'This turn ONLY; no other views regardless of the eventual target' : '本轮唯一允许生成的视角，整机总目标不代表本轮任务'}: ${batch.generate.join(', ') || (isEn ? 'NONE; await independent audit' : '无，等待独立审核')}`);
+    }
   }
 
   return lines.join('\n');
@@ -2121,6 +2190,10 @@ export function buildGraphStatusSummary(project = {}) {
         filledViews: filled,
         expectedViews: expected.length,
         isUpstreamWholeViews: isWhole,
+        frontPhase: frontPhase(g, n),
+        frontScores: ['locked','repair'].includes(frontPhase(g, n)) ? n.data.frontAudit.style : null,
+        styleScore: hasFreshViewsAudit ? va.style?.style ?? null : null,
+        colorScore: hasFreshViewsAudit ? va.style?.color ?? null : null,
         requireConfirm: Boolean(n.params?.requireConfirm),
         confirmed: Boolean(n.data?.confirmed),
         enableViewsAudit: Boolean(n.params?.enableViewsAudit),
@@ -2133,7 +2206,8 @@ export function buildGraphStatusSummary(project = {}) {
         viewsAuditPassed: viewsPassed,
         needsViewsAudit: Boolean(st.needsViewsAudit),
         hasFatalMisalignment: hasFreshViewsAudit ? Boolean(va.hasFatalMisalignment) : false,
-        viewsRepairViews: hasFreshViewsAudit && Array.isArray(va.repairViews) ? va.repairViews.slice(0, 6) : [],
+        viewsRepairViews: hasFreshViewsAudit && !viewsPassed ? viewBatch(g,n).generate : [],
+        lastRejectedView: n.data?.lastRejected?.key || null,
         viewsAuditSummary: hasFreshViewsAudit ? (va.summary || null) : null,
         viewsRepairActions: hasFreshViewsAudit && Array.isArray(va.repairActions) ? va.repairActions.slice(0, 6) : [],
         viewsRecommendedFixPrompt: hasFreshViewsAudit ? (va.recommendedFixPrompt || null) : null,
@@ -2201,7 +2275,7 @@ export function buildGraphStatusSummary(project = {}) {
   const unpassedViewsAudits = nodes.filter(
     n => (n.type === 'part_views' || n.type === 'balance_views')
       && n.enableViewsAudit
-      && n.filledViews >= n.expectedViews
+      && (n.filledViews >= n.expectedViews || (n.frontPhase !== 'off' && n.filledViews > 0))
       && !n.confirmed
       && !n.viewsAuditPassed
   );
@@ -2239,6 +2313,8 @@ export function buildMasterSessionPrompt({
   maxGoalRounds = 8,
   freshWorkers = true,
   previousRoundFeedback = '',
+  imageProvider = 'agy',
+  scheduled = false,
 } = {}) {
   const isEn = normalizeLocale(locale) === 'en';
   const normRoot = String(appRoot || '').replace(/\\/g, '/');
@@ -2279,6 +2355,27 @@ export function buildMasterSessionPrompt({
 
   lines.push('');
   lines.push(isEn ? '### Built-In Specialist Worker Dispatch Commands' : '### 软件内置专职子会话派发命令（直接调用 `agy-dispatch-cli.mjs`）');
+  lines.push(isEn
+    ? 'When a full set fails review, request only the single viewsRepairViews angle, then score immediately. Never replace a locked front based on a group review. If no angle is eligible, ask the user to review instead of generating the whole set.'
+    : '整组审核失败时每次只派发 viewsRepairViews 指定的单个角度，写回后立即复评。不得根据整组备注重画已锁定的正面。没有可返修角度时请求用户复核，不得整组重画。');
+  lines.push(isEn
+    ? 'Never use the api-image-gen plugin, manual Flow queue, clipboard or Downloads watcher. Only dispatch through MorphoGem. Image errors, partial output and manual queue IDs are NOT success. On an image error, stop, report the reason and signal MORPHOGEM_WAITING_USER. Do not re-dispatch or score an old image.'
+    : '禁止使用 api-image-gen 插件、人工 Flow 队列、剪贴板或下载监听。只通过 MorphoGem 派发。生图异常、部分产物和人工排队 ID 均不代表完成。收到生图错误立即停下，说明原因并输出 MORPHOGEM_WAITING_USER，不得重复派发或用旧图评分。');
+  if (scheduled) lines.push(isEn
+    ? 'Built-in scheduler enabled. Submit independent READY sibling nodes of one stage in ONE dispatch with comma-separated --targets. Never run multiple dispatch commands concurrently. For an approved front, MorphoGem handles left + top, preflight, then right + back + bottom; do not dispatch angles separately. Goal runs automatically trigger fresh scoring for committed outputs. If autoReviewId is returned, inspect the updated graphSummary rather than scoring twice. Do not mix dependent stages or skip confirmation.'
+    : '内置调度已开启：把同阶段已就绪且互不依赖的多个分件 ID 放在一次 --targets 中（逗号分隔），禁止并发调用多条 dispatch 命令。已审正面由程序安排左侧＋顶视、预检、右侧＋背面＋底面，不要按角度重复派发。Goal 模式写回新产物后软件会自动触发独立评分；返回 autoReviewId 时请直接核对 graphSummary，不再重复评分。保留定稿与阶段依赖。');
+  if (imageProvider === 'agy-flow') lines.push(isEn
+    ? 'MorphoGem handles agy → BananaWebMCP on explicit 503. Use exact --targets and only visual notes in --task, as those notes may be sent to Google. Never switch providers yourself.'
+    : '由软件处理 agy 503 转 BananaWebMCP。务必指定 --targets，--task 只写视觉要求，可能发送至 Google。不要自行切换来源。');
+  if (imageProvider === 'banana') lines.push(isEn
+    ? 'IMAGE PROVIDER: BananaWebMCP / Google Flow. Dispatch split (part_design) or views via the built-in CLI with exact --targets. The app generates and registers images directly, not agy. --task is sent to Flow: include only visual requirements, no paths or private data. BOM planning is a separate split dispatch. Never invoke native image generation or another provider. On error or unknown submission status stop and ask the user to check Flow; do not retry.'
+    : '生图来源：BananaWebMCP / Google Flow。使用内置 CLI 派发 split（part_design）或 views，明确指定 --targets。软件直接生图并注册，无需 agy 生图。--task 会发送至 Flow，只写视觉要求，不含路径、隐私数据。BOM 单独派发 split。禁止调用原生生图或换用其他来源。发生错误或不确定是否已提交时停止并请用户核查 Flow，不得重试。');
+  lines.push(isEn
+    ? 'Whole-view frontPhase takes priority: generate/repair → views for FRONT ONLY; audit → scoring immediately, even with only one view; locked → views for remaining angles then scoring for all angles. Refresh status after every worker. If all angles already exist, audit them instead of regenerating. Front approval alone is not completion. Respect score-only requests.'
+    : '整机优先看 frontPhase：generate/repair → views 仅生成或返修正面；audit → 哪怕只有一张也立即派发 scoring；locked → views 补齐其余角度再派发 scoring 验整组。每次派发后查 status，已有完整视图先审不重画。正面合格不等于整组完成。用户仅要求评分时不自行重画。');
+  lines.push(isEn
+    ? 'Dispatch can take more than five minutes. If the command disconnects, use status to check workerRunning and activeDispatchId. While running, wait; never dispatch again. Once idle, verify the node outputs. Do not guess filenames or read work/agy-sessions.json for live state; it may not exist until completion.'
+    : '派发可能超过五分钟。命令断开后先用 status 查看 workerRunning 和 activeDispatchId；仍运行时等待，严禁重复派发。空闲后核实节点产物。不要猜文件名或读取 work/agy-sessions.json 判断实时进度，该文件可能在任务结束后才写入。');
   lines.push('```bash');
   lines.push(`# 0. ${isEn ? 'Refresh live node-graph status JSON' : '查询当前画布节点状态与推荐下一步'}`);
   lines.push(`node "${dispatchCli}" status${originFlag}`);

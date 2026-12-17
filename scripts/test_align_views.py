@@ -18,6 +18,21 @@ class AlignViewsTests(unittest.TestCase):
         image.save(path)
         return path
 
+    def test_locked_front_is_never_resampled_or_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            front = self.make_rgba_view(root / 'sample-front.png', size=(96, 96), box=(23, 14, 73, 82))
+            side = self.make_rgba_view(root / 'side.png', box=(7, 2, 13, 18))
+            original = front.read_bytes()
+            result = align_orthographic_views({'front': front, 'side': side, 'back': front}, root,
+                                              size=96, prefix='sample', lock_front=True)
+            self.assertNotIn('front', result)
+            self.assertEqual(front.read_bytes(), original)
+            self.assertEqual((result['side']['topY'], result['side']['bottomY']), (14, 82))
+            wide = self.make_rgba_view(root / 'wide.png', box=(1, 7, 19, 13))
+            with self.assertRaisesRegex(ValueError, 'clip'):
+                align_orthographic_views({'front': front, 'side': wide}, root, size=96, lock_front=True)
+
     def test_small_canvas_and_large_margin_do_not_overflow(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

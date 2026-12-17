@@ -28,6 +28,7 @@ from atomic_blender_mcp import (
 from atomic_blender_mcp.lookdev_pipeline import (
     ORTHO_VIEW_DIRS,
     project_norm_coords_to_view_uv,
+    technical_albedo_rgb,
 )
 from atomic_blender_mcp.part_solver import OrthoZBufferRasterizer, _euler_xyz_matrix
 
@@ -94,6 +95,21 @@ def _draw_hard_surface_shield(
 
 
 class TestBlenderScorerPipeline(unittest.TestCase):
+    def test_uv_derivation_preserves_original_and_palette_boundaries(self):
+        rgba = np.full((96, 96, 4), 255, dtype=np.uint8)
+        rgba[:, :48, :3] = [29, 65, 139]
+        rgba[:, 48:, :3] = [160, 80, 25]
+        np.testing.assert_allclose(technical_albedo_rgb(rgba), rgba[:, :, :3] / 255, atol=1e-6)
+        rgba[:, :, :3] = np.arange(96, dtype=np.uint8)[None, :, None] + 70
+        rgba[:4, :, 3] = 0
+        before = rgba.copy()
+        derived = technical_albedo_rgb(rgba)
+        np.testing.assert_array_equal(before, rgba)
+        np.testing.assert_allclose(derived[:4], rgba[:4, :, :3] / 255, atol=1e-6)
+        self.assertGreater(derived[40, 0, 0], 70 / 255)
+        self.assertLess(derived[40, -1, 0], 165 / 255)
+        self.assertLessEqual(np.abs(derived - rgba[:, :, :3] / 255).max(), .04)
+
     def test_required_views_missing_corrupt_or_empty_fail_closed(self):
         with tempfile.TemporaryDirectory(prefix="mgem_required_views_") as td:
             good = os.path.join(td, "good.png")

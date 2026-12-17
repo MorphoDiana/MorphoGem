@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
-import {auditReferenceSignature, getViewKeysForNode, registerGraphDocument, splitAuditPassed, viewsAuditPassed, nodeStatus} from '../public/node-graph.mjs';
+import {evaluateStyle, styleFields} from '../public/style-policy.mjs';
+import {frontSignature, auditReferenceSignature, getViewKeysForNode, registerGraphDocument, splitAuditPassed, viewsAuditPassed, nodeStatus} from '../public/node-graph.mjs';
 import {buildStageSessionPrompt} from '../public/node-graph-prompts.mjs';
 import {applyAutoSplitRegistration, prepareViewsAuditForNode, writeViewsAuditToProject, writeSplitAuditToProject, runScoreBlenderNode} from '../scripts/node-graph-cli.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
@@ -42,10 +43,14 @@ async function sample(t) {
 
 const visual = {cross_view_alignment:100, mirror_orientation:100, design_fidelity:100, ortho_purity:100, detail_albedo_consistency:100};
 const observations = {front:'one green panel', side:'same height, inferred depth', back:'anchor height matched, rear details unknown'};
+const styleScores = Object.fromEntries(Object.keys(observations).map(k => [k, Object.fromEntries(styleFields.map(f => [f,100]))]));
 
 test('whole-view audit: branch-local reference, content cache, strong geometric veto and evidence contract', async t => {
   const {file, dir, save, graph, source, whole, red, project} = await sample(t);
   const json = path.join(dir,'audit.json');
+  const lock = () => { whole.data.frontAudit = {signature:frontSignature(graph,whole), passed:true, style:evaluateStyle(['front'],styleScores)}; };
+  lock();
+  await save();
   const prepare = snapshot => prepareViewsAuditForNode(file, whole.id, dir, {snapshot});
   const snapshot = await unpackProject(await fs.readFile(file));
   const begin = performance.now();
@@ -59,14 +64,15 @@ test('whole-view audit: branch-local reference, content cache, strong geometric 
   assert.equal(initial.quantMetrics.reference_comparison.status, 'compared');
   assert.equal(second.quantScore, initial.quantScore);
   const write = async (metrics, dimensions = visual, viewEvidence = observations) => {
-    await fs.writeFile(json, JSON.stringify({score:100, dimensionScores:dimensions, viewEvidence, quantMetrics:metrics}));
+    await fs.writeFile(json, JSON.stringify({score:100, dimensionScores:dimensions, viewEvidence, quantMetrics:metrics, styleScores}));
     return (await writeViewsAuditToProject(file,whole.id,json)).viewsAudit;
   };
   await assert.rejects(write(initial.quantMetrics, {...visual, design_fidelity:'99'}), /design_fidelity/);
   await assert.rejects(write(initial.quantMetrics, visual, {front:'ok'}), /viewEvidence.side/);
   const drift = await write(initial.quantMetrics, {...visual, design_fidelity:0});
   assert.equal(drift.passed,false);
-  assert.ok(drift.repairViews.includes('front'));
+  assert.ok(drift.defects.some(d => d.code === 'LOW_DESIGN_FIDELITY'));
+  assert.ok(!drift.repairViews.includes('front'), 'a global failure must not silently unlock an approved front');
   const ok = await write(second.quantMetrics);
   whole.data.viewsAudit = ok;
   assert.equal(viewsAuditPassed(whole,graph), true);
@@ -75,6 +81,9 @@ test('whole-view audit: branch-local reference, content cache, strong geometric 
   whole.data.viewsAudit = null; // The board doc lives only in the written archive, not in the original fixture map.
   await save();
   await assert.rejects(write(initial.quantMetrics), /referenceSignature/);
+  assert.equal((await prepare()).frontOnly, true, 'source change first requires a fresh front review');
+  lock(); // Simulate an optimistic front review to isolate the full-set reference check.
+  await save();
   const wrong = await prepare();
   assert.equal(wrong.cacheHit, false);
   assert.equal(wrong.quantMetrics.reference_comparison.status, 'mismatch');

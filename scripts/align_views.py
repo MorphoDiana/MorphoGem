@@ -196,7 +196,7 @@ def alpha_bbox(rgba: Image.Image, alpha_threshold: int = 16):
     return box  # (x0, y0, x1, y1)
 
 
-def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, prefix: str = 'part', margin: float = 0.06, punch_pockets: bool = True):
+def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, prefix: str = 'part', margin: float = 0.06, punch_pockets: bool = True, lock_front: bool = False):
     if size <= 0:
         raise ValueError('Canvas size must be a positive integer.')
     if not 0.0 <= margin < 0.5:
@@ -204,11 +204,19 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
     out_dir.mkdir(parents=True, exist_ok=True)
     crops = {}
     raw_sizes = {}
+    front_box = None
 
     for key, p in view_paths.items():
         if not p:
             continue
-        cleaned = remove_white_background_and_pockets(Image.open(p), punch_pockets=punch_pockets)
+        with Image.open(p) as source:
+            if lock_front and key == 'front':
+                if source.size != (size, size) or 'A' not in source.getbands():
+                    raise ValueError('Approved front must be an aligned RGBA image at the requested size.')
+                cleaned = source.convert('RGBA')
+                front_box = alpha_bbox(cleaned)
+            else:
+                cleaned = remove_white_background_and_pockets(source, punch_pockets=punch_pockets)
         x0, y0, x1, y1 = alpha_bbox(cleaned)
         cropped = cleaned.crop((x0, y0, x1, y1))
         crops[key] = cropped
@@ -259,8 +267,19 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
     locked_elev_h = max(1, min(size, int(round(anchor_h * global_fit))))
     locked_top_y = (size - locked_elev_h) // 2
 
+    if lock_front:
+        if front_box is None:
+            raise ValueError('--lock-front requires a front view')
+        if max_extent > size:
+            raise ValueError('Locked scale would clip a view. Reframe front with a larger margin and re-audit.')
+        global_fit = 1.0
+        locked_elev_h = anchor_h
+        locked_top_y = front_box[1]
+
     results = {}
     for key, cropped in crops.items():
+        if lock_front and key == 'front':
+            continue  # Never resample or overwrite the approved anchor.
         nw, nh = norm_dims[key]
         target_w = max(1, min(size, int(round(nw * global_fit))))
         if key in ('top', 'bottom') and anchor_key not in ('top', 'bottom'):
@@ -303,6 +322,8 @@ def main():
                 pass
     parser = argparse.ArgumentParser(description='MorphoGem Orthographic Multi-View Aligner')
     parser.add_argument('--single', default='', help='Single part-design PNG/JPG (outputs <prefix>-design.png)')
+    parser.add_argument('--front-only', action='store_true', help='Prepare the front anchor before other views')
+    parser.add_argument('--lock-front', action='store_true', help='Keep approved RGBA front unchanged and align the other views to it')
     parser.add_argument('--front', default='', help='Front view PNG/JPG (required unless --single is provided)')
     parser.add_argument('--left', default='', help='Character-left view PNG/JPG')
     parser.add_argument('--right', default='', help='Character-right / side view PNG/JPG')
@@ -317,7 +338,11 @@ def main():
     parser.add_argument('--keep-pockets', action='store_true', help='Disable automatic interior white-pocket punching')
     args = parser.parse_args()
 
-    if args.single:
+    if args.front_only:
+        if not args.front or any([args.lock_front, args.single, args.side, args.back, args.left, args.right, args.top, args.bottom]):
+            parser.error('--front-only accepts only --front')
+        view_map = {'front': args.front}
+    elif args.single:
         view_map = {'design': args.single}
     else:
         if not args.front or not args.back:
@@ -341,6 +366,7 @@ def main():
         prefix=args.prefix,
         margin=args.margin,
         punch_pockets=not args.keep_pockets,
+        lock_front=args.lock_front,
     )
     print(json.dumps({'ok': True, 'aligned': summary}, indent=2, ensure_ascii=True))
 

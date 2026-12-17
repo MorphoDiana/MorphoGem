@@ -538,11 +538,61 @@ def _save_rgb_u8(u8_rgb: np.ndarray, out_png_path: str) -> None:
             pass
 
 
+def technical_albedo_rgb(rgba: np.ndarray) -> np.ndarray:
+    """Derive UV-only colors. Leave the approved RGBA reference untouched.
+
+    Attenuate broad, smooth illumination gradients conservatively, not pigment
+    boundaries. All channels use one gain; near-black linework and specular
+    peaks are protected. This is not an inverse lighting reconstruction.
+    """
+    rgb = rgba[:, :, :3].astype(np.float32) / 255.0
+    mask = rgba[:, :, 3] >= 192
+    if mask.sum() < 256:
+        return rgb
+    y = rgb @ np.array([.2126, .7152, .0722], dtype=np.float32)
+    # A block grid bounds memory and ignores the transparent matte.
+    h, w = y.shape
+    step = max(4, max(h, w) // 24)
+    rows, cols = np.arange(0, h, step), np.arange(0, w, step)
+
+    def pool(a):
+        return np.add.reduceat(np.add.reduceat(a, rows, axis=0), cols, axis=1)
+
+    counts = pool(mask.astype(np.float32))
+    luminance = pool(y * mask) / np.maximum(counts, 1)
+    valid = counts > step * step * .4
+    if valid.sum() < 6:
+        return rgb
+    # Fit a continuous illumination plane only if a majority of neighbouring
+    # cells share the same slope. A palette boundary is not a light gradient.
+    def slope(axis):
+        diff = np.diff(luminance, axis=axis)
+        pairs = np.diff(valid.astype(np.int8), axis=axis) == 0
+        pairs &= np.take(valid, np.arange(diff.shape[axis]), axis=axis)
+        values = diff[pairs & (np.abs(diff) < .07)]
+        if len(values) < 8:
+            return 0.0
+        median = float(np.median(values))
+        if np.mean(values * np.sign(median) > .001) < .65:
+            return 0.0
+        return median / step
+
+    dy, dx = slope(0), slope(1)
+    if not (dy or dx):
+        return rgb
+    plane = dy * np.arange(h, dtype=np.float32)[:, None] + dx * np.arange(w, dtype=np.float32)
+    gain = np.clip((np.mean(plane[mask]) - plane) * .7, -.04, .04)
+    eligible = mask & (y > .09) & (y < .89)
+    rgb *= (1 + gain * eligible)[:, :, None]
+    return np.clip(rgb, 0, 1)
+
+
 def project_multiview_albedo_texture(
     mesh_objs: Sequence[bpy.types.Object],
     ref_view_paths: Dict[str, str],
     out_png_path: str,
     tex_size: int = 1024,
+    derive_albedo: bool = False,
 ) -> Optional[str]:
     """Stage 2 Coloring: Project upstream multi-view RGBA blueprints onto `UV_LookDev` via 3D Z-buffer
     visibility raycasting (`BVHTree`) + directional normal weighting to synthesize `T_Albedo_<part>.png`.
@@ -557,7 +607,7 @@ def project_multiview_albedo_texture(
         if len(xs) < 16:
             continue
         loaded_views[vname] = {
-            "rgb": arr[:, :, :3].astype(np.float32) / 255.0,
+            "rgb": technical_albedo_rgb(arr) if derive_albedo else arr[:, :, :3].astype(np.float32) / 255.0,
             "alpha": alpha,
             "bbox": (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())),
             "h": arr.shape[0],
@@ -878,6 +928,7 @@ def _cli_main() -> None:
     ap.add_argument("--resolution", type=int, default=512)
     ap.add_argument("--samples", type=int, default=24)
     ap.add_argument("--skip-preview", action="store_true", help="Apply/export only; score the re-imported FBX separately")
+    ap.add_argument("--derive-albedo", action="store_true", help="Derive a separate technical projection from locked visual references")
     ap.add_argument("--tex_size", type=int, default=1024)
     args = ap.parse_args(argv)
 
@@ -900,7 +951,7 @@ def _cli_main() -> None:
     if args.mode == "apply_coloring":
         ref_map = json.loads(Path(args.ref_views_json).read_text(encoding="utf-8")) if args.ref_views_json else {}
         tex_out = os.path.join(args.out_dir, "T_Albedo_projected.png")
-        result["albedo_texture"] = project_multiview_albedo_texture(meshes, ref_map, tex_out, tex_size=args.tex_size)
+        result["albedo_texture"] = project_multiview_albedo_texture(meshes, ref_map, tex_out, tex_size=args.tex_size, derive_albedo=args.derive_albedo)
         if args.out_fbx:
             bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
             result["out_fbx"] = os.path.abspath(args.out_fbx)

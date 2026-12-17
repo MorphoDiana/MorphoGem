@@ -9,8 +9,12 @@ description: MorphoGem 节点式 2D 转 3D 正交多视图拆解核心法则（�
 
 ## 0. 复杂模型「先整机视图 → 再拆件」前置定位规则
 
+**启用整机审核时，当前派发的角度白名单优先于整组规格。** 先用接线原画和 `styleProfiles` 识别主辅色、暗部深度、高亮面积、线稿与材质对比。只画 `front`，以 `align_views.py --front-only --front ...` 对齐，单独注册后停止。不得把真实画风换成制图蓝图、平涂、白模或统一描边。`frontPhase=audit` 时由全新 `scoring` 比对原画，不生成新图；`repair` 时按诊断只返修正面；`locked` 后才补其他角度。复用已审正面执行 `--lock-front`，注册其余图时带 `frontSha256`，禁止把 front 一起写回。若锁定尺度下发生裁切，重新构图留出足够边距并单独重审正面。
+
+正面审核使用 `prepare-views-audit` 本次返回的 `signature`，提交 `viewEvidence.front`、`styleScores.front` 和 `frontChecks`。分别记录上、中、下三个区域原画与成图的可见标志、还原分、可比的重复部件数量；单独评估正交性。有透明孔洞坐标时放大确认是设计镂空还是误抠，无法确认不得自动通过。正面结构分取上述最差项，最低为节点阈值和 90 的较大值。数量冲突不得以“细微差异”略过。观察记录必须有具体部位，不得仅复述分数。结构、配色、画风各自至少 90；整组逐角比对同一部位而不是要求背面和正面色块面积相同。几何定量至少 85，另须满足画布阈值。
+
 - **三视图契约**：以实际 `viewKeys` 为准；3 视仅生成 `front / side / back`，其中 `side` 是 `right` 的别名，正面朝画面右方。不要增加左视或把正面压扁当作侧视。先按原画记录独立部件数量、左右标记、锚点高度与色块，再从正面推侧厚和背面。不得把隐藏区域的猜测当作原画证据。
-- **独立验收**：先比对接线原画，再核对三图。`write-views-audit` 使用本轮 `prepare-views-audit` 输出的 `--metrics`，整机必须提交 `viewEvidence`，每个视角各写可见证据、矛盾与推断。`reference_comparison` 的 `inconclusive` 表示没有可靠像素依据，需要目视复核；`compared` 也不代表已还原。五项数值都必填，`design_fidelity` 不低于 80，其他结构项各不低于 75；漏件、多件、设计漂移注明 `MISSING_PART`、`EXTRA_PART`、`DESIGN_DRIFT` 和出错视角。只返修 `repairViews`，再与保留视图联合对齐。
+- **独立验收**：先比对接线原画，再核对三图。`write-views-audit` 使用本轮 `prepare-views-audit` 输出的 `--metrics`，整机必须提交 `viewEvidence`，每个视角各写可见证据、矛盾与推断。`reference_comparison` 的 `inconclusive` 表示没有可靠像素依据，需要目视复核；`compared` 也不代表已还原。五项数值都必填，开启画风锁时 `design_fidelity` 不低于 90，其他基础结构项各不低于 75；漏件、多件、设计漂移注明 `MISSING_PART`、`EXTRA_PART`、`DESIGN_DRIFT` 和出错视角。只返修 `repairViews`，再与保留视图联合对齐。
 - 当画布启用前置整机视图（`balance_views` 连到 `auto_split`）时，**先完整画好整机正/左/右/背（+ 顶 `top` / 底 `bottom`）正交视图**，锁死全机空间高度、背面遮挡与各附属组件在屋顶/甲板上的真实独立坐标。
 - 尤其在 `top` 顶视图（Blender `NumPad 7` 俯视，正面朝下 `↓`、X 轴与 `front` 严格对齐）中，**务必把彼此分离的子建筑、炮塔、天线底座之间的空隙交代明确**，作为下游 `auto_split` 与拆分结构审计的最高空间真值。
 
@@ -59,6 +63,8 @@ description: MorphoGem 节点式 2D 转 3D 正交多视图拆解核心法则（�
 - **手持武器/独立道具 (`Weapons / Props`)**：
   - 100% 移除握持的手指与人物肢体，补全握柄防滑纹与护手结构；长杆/刀剑主轴必须在画面中心严格 90° 垂直竖立（严禁 45° 斜放），侧面交代剑脊、护手与宝石凸起厚度。
 
+并行生图时每个子会话只画本次分配的单个角度，输出在当前私有目录的 `candidate.png`，禁止读写工程或抢先评分。左侧和顶面预检后，右侧、背面、底面同时参考原画、已审正面、左侧与顶面。对齐、合并与评分由软件调度。
+
 ## 4. 3D 视觉壳（Visual Hull）投影闭合与多视对齐返工规范
 
 1. **三组正交对偶镜像闭环自检（含双面正脸 `BACK_JANUS_MIRROR_CLONE` 与白洞校验）**：
@@ -67,4 +73,4 @@ description: MorphoGem 节点式 2D 转 3D 正交多视图拆解核心法则（�
    - **顶 vs 底 (`top <-> bottom`, `NumPad 7`)**：`top` 的左右 X 轴严格与 `front` 同向、正面朝向画面下方 `↓`；`bottom` 的左右 X 轴同样与 `front` 同向、正面朝向画面上方 `↑`（即 `flip_y(top)` 对应 `bottom`）。同时 `top` 宽高比 `X / Y` 必须与 `front` 宽和 `left` 宽比值闭合（防旋转 90° 导致 `TOP_ORIENTATION_WRONG`）。
    - **镂空内孔白斑检查 (`UNPUNCHED_WHITE_POCKETS`)**：`front / back / left / right / top / bottom` 的机械桁架、支架、护环内孔必须用 `align_views.py` 彻底抠成透明（`alpha = 0`），不允许把 `#FFFFFF` 纸底遗留在闭合孔洞内。
 2. **定点修补原则 (`repairViews`)**：
-   - 当下游结构打分 `views_audit` 给出 `views_audit_board.png` 与 `repairViews` 列表时，**锁定已对齐的 `front` 锚点及合格视角不动**（从 `graph_inputs` 复用），只针对性重绘 `repairViews` 错位视角，并将全部视角一同重新运行 `align_views.py` 对齐写回 `.mgem`。
+   - 当下游结构打分 `views_audit` 给出 `views_audit_board.png` 与 `repairViews` 列表时，**锁定已对齐的 `front` 锚点及合格视角不动**（从 `graph_inputs` 复用），只针对性重绘 `repairViews` 错位视角。以完整视角集对齐，但锁定模式只注册本次返修角度。正面本身错时必须退回正面单图审核。

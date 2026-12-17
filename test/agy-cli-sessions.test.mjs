@@ -10,6 +10,7 @@ import {fileURLToPath} from 'node:url';
 import zlib from 'node:zlib';
 
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
+import {evaluateStyle, styleFields} from '../public/style-policy.mjs';
 import {
   AGY_MASTER_SESSION_META,
   AGY_SESSION_STAGES,
@@ -21,6 +22,7 @@ import {
   resolveAgySessionStage,
   getViewKeysForNode,
   computeViewsSignature,
+  frontSignature,
   auditReferenceSignature,
   resolvePartBlueprint,
   nodeInputStamp,
@@ -241,7 +243,10 @@ test('5-stage agy CLI routing & isolated prompts contain zero cross-app MCP / JP
     assert.equal(selWholeAudit.subStage, 'views_audit');
 
     const visual = {cross_view_alignment: 91, mirror_orientation: 91, design_fidelity: 91, ortho_purity: 91, detail_albedo_consistency: 91};
+    const style = keys => evaluateStyle(keys, Object.fromEntries(keys.map(k => [k, Object.fromEntries(styleFields.map(f => [f,94]))])));
+    bal.data.frontAudit = {signature:frontSignature(g,bal), passed:true, style:style(['front'])};
     bal.data.viewsAudit = {score: 91, passed: true, viewsSignature: computeViewsSignature(bal), defects: [],
+      frontSignature:bal.data.frontAudit.signature, quantScore:91, style:style(getViewKeysForNode(bal)),
       referenceSignature: auditReferenceSignature(g, bal), dimensionScores: visual,
       viewEvidence: Object.fromEntries(getViewKeysForNode(bal).map(k => [k, `${k} contour matched`]))};
     const selWholeConfirm = selectAgyStageExecution(g, null);
@@ -265,7 +270,7 @@ test('5-stage agy CLI routing & isolated prompts contain zero cross-app MCP / JP
 
     for (const d of designs) {
       d.data.splitAudit = {score: 90, threshold: 85, passed: true, imageSha256: d.data.image.sha256, defects: [],
-        referenceSignature: auditReferenceSignature(g, d),
+        referenceSignature: auditReferenceSignature(g, d), style:style(['candidate']),
         dimensionScores: {anti_hallucination: 90, topology_layout: 90, proportion_silhouette: 90, assembly_isolation: 90, style_albedo: 90}};
       d.data.confirmed = true;
     }
@@ -302,7 +307,7 @@ test('5-stage agy CLI routing & isolated prompts contain zero cross-app MCP / JP
       pv.data.viewsAudit = {
         score: 92, threshold: 85, passed: true, viewsSignature: computeViewsSignature(pv), defects: [],
         blueprintSignature: resolvePartBlueprint(g, pv)?.signature,
-        dimensionScores: {...visual, whole_model_consistency: 92},
+        dimensionScores: {...visual, whole_model_consistency: 92}, quantScore:92, style:style(getViewKeysForNode(pv)),
       };
     }
     const selClay = selectAgyStageExecution(g, null);
@@ -443,9 +448,11 @@ test('5 isolated agy CLI sessions persist distinct conversationIds, reuse --conv
       d.data.confirmed = true;
     }
     for (const pv of views) {
-      for (const k of ['front', 'left', 'right', 'back']) {
+      // This test exercises conversation routing, not a missing-image production job.
+      for (const k of getViewKeysForNode(pv)) {
         pv.data.views[k] = await registerGraphDocument(proj, files, `${pv.id}_${k}.png`, PNG_1X1, `${pv.id}-${k}`);
       }
+      pv.data.confirmed = true;
     }
     const mesh = await registerGraphDocument(proj, files, 'mock.fbx', Buffer.from('DUMMY_FBX'), models[0].id);
     models[0].data.candidates = [{...mesh, id: 'c1', resources: []}];
@@ -1710,7 +1717,7 @@ if (isMaster) {
 
 if (role === 'split') {
   const tmpPng = path.join(path.dirname(mgemPath), 'work', pdId + '_v2.png');
-  await fs.writeFile(tmpPng, ${JSON.stringify(png64B.toString('base64'))}, 'base64');
+  await fs.writeFile(tmpPng, ${JSON.stringify(png64A.toString('base64'))}, 'base64');
   const regJson = path.join(path.dirname(mgemPath), 'work', 'reg_v2.json');
   await fs.writeFile(regJson, JSON.stringify({input: mgemPath, nodes: [{nodeId: pdId, designImage: tmpPng, revisionLabel: 'v2'}]}));
   await execFileAsync(process.execPath, [cliPath, 'register-designs', regJson, mgemPath]);

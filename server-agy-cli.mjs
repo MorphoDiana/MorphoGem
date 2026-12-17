@@ -8,6 +8,14 @@ import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
+import {runBananaGeneration} from './scripts/banana-generation.mjs';
+import {imageSettings} from './server-banana.mjs';
+import {imageRouteError, imageToolPolicy, nativeImageTask, verifyImageTurn} from './scripts/image-route.mjs';
+import {watchImageOutput} from './scripts/image-watch.mjs';
+import {schedulerSettings} from './public/scheduler-settings.mjs';
+import {capacityController, resourceGate} from './scripts/task-pool.mjs';
+import {canScheduleImages, runViewWaves} from './scripts/view-waves.mjs';
+import {runBranchWorkspaces} from './scripts/branch-workspaces.mjs';
 import {
   AGY_MASTER_SESSION_META,
   AGY_STAGE_IDS,
@@ -15,6 +23,7 @@ import {
   BLENDER_MODEL_STAGES,
   nodeInputStamp,
   viewsAuditFresh,
+  frontPhase,
   splitAuditFresh,
   viewsAuditPassed,
   resolveUpstreamViewsNode,
@@ -414,7 +423,7 @@ const MAX_DISPATCH_HISTORY = 50;
 
 // Only independent, read-only audits may share this pool. Each has a private work directory.
 // Drain in-flight helpers before releasing the project slot, including on cancellation/error.
-export async function prepareAuditBatch(nodes, prepare, assertCurrent) {
+export async function prepareAuditBatch(nodes, prepare, assertCurrent, limit = 2) {
   const queue = [...new Set(nodes.map(n => n.id))];
   const results = new Array(queue.length);
   let cursor = 0;
@@ -430,7 +439,7 @@ export async function prepareAuditBatch(nodes, prepare, assertCurrent) {
       failure ??= err || Error('Audit preparation failed');
     }
   }
-  await Promise.all(Array.from({length: Math.min(2, queue.length)}, consume));
+  await Promise.all(Array.from({length: Math.min(limit, queue.length)}, consume));
   assertCurrent();
   if (failure) throw failure;
   return results;
@@ -472,7 +481,18 @@ async function findScoreBoard(dir, stage, doc) {
   return '';
 }
 
-export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, getServerOrigin = null} = {}) {
+export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, getServerOrigin = null, bananaConnect, imageIdleMs = 12 * 60 * 1000, isolatedBranch = false, slots = null} = {}) {
+  const capacity = capacityController();
+  function useSlot(resource, task) {
+    if (!slots) return task();
+    const run = workerRun;
+    return slots[resource](() => {assertRunCurrent(run); return task();});
+  }
+  function stopChildren(run) {
+    run?.controller?.abort();
+    for (const child of run?.children || []) child.kill('SIGTERM');
+    for (const manager of run?.managers || []) manager.close();
+  }
   const sseClients = new Set();
   let loadedProjectId = '';
   let loadedProjectDir = '';
@@ -593,7 +613,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       throw conflict('Another agy session is already running. / 已有会话正在运行。');
     }
     const active = sessionMgr?.getState?.()?.active;
-    const run = {key: projectKey(active), child: null, aborted: false, stage: params.stage || kind, loopMode: kind === 'loop'};
+    const run = {key: projectKey(active), child: null, aborted: false, stage: params.stage || kind, loopMode: kind === 'loop',
+      children:new Set(), managers:new Set(), controller:new AbortController()};
     if (master) masterRun = run;
     else workerRun = run;
     try {
@@ -607,7 +628,29 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   }
 
   const runMasterSession = (params = {}) => withRunSlot('master', params, executeMaster);
-  const runStageSession = (params = {}) => withRunSlot('worker', params, executeStage);
+  const runStageSession = (params = {}) => withRunSlot('worker', params, executeWithReview);
+
+  // Goal dispatches from the master can immediately score a committed batch. A
+  // redundant explicit scoring request in the same turn reuses only that exact result.
+  async function executeWithReview(params, active) {
+    const master = masterRun;
+    if (isolatedBranch || !master?.goalMode || params.dispatchedBy !== 'master' || !master.limits?.enabled) {
+      return executeStage(params,active);
+    }
+    const key = ids => JSON.stringify([...(ids || [])].sort());
+    const digest = async () => crypto.createHash('sha256').update(await fs.readFile(active.path)).digest('hex');
+    const previous = master.autoReview;
+    master.autoReview = null;
+    if (params.stage === 'scoring' && previous && previous.round === master.goalRound && previous.ids === key(params.targetNodeIds) && previous.hash === await digest()) return previous.result;
+    const result = await executeStage(params,active);
+    if (!workerRun.reviewIds?.length) return result;
+    const ids = workerRun.reviewIds;
+    workerRun.reviewIds = null;
+    assertRunCurrent(workerRun);
+    const review = await executeStage({stage:'scoring',targetNodeIds:ids,forceNewSession:true,dispatchedBy:'master',locale:params.locale},active);
+    master.autoReview = {round:master.goalRound,ids:key(ids),hash:await digest(),result:review};
+    return {...result,graphSummary:review.graphSummary,autoReviewId:review.dispatchId,summary:`${result.summary}\n[Auto review ${review.dispatchId}] ${review.summary}`};
+  }
   const runClosedLoop = (params = {}) => withRunSlot('loop', params, executeLoop);
 
   async function ensureProjectSessionsLoaded() {
@@ -768,6 +811,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     timeoutSec = 0,
     dispatchId = null,
     extraEnv = null,
+    isolated = null,
     _retriedWithoutEffort = false,
   }) {
     const agyBin = await findAgyCliExecutable();
@@ -783,13 +827,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     }
 
     const {model: cliModel, effort: cliEffort} = sanitizeAgyModelEffortPair(model, effort);
-    const cliArgs = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
+    const cliArgs = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--settings', imageToolPolicy];
     if (convId) cliArgs.push('--conversation', convId);
     if (autoApprove) cliArgs.push('--dangerously-skip-permissions');
     if (cliModel) cliArgs.push('--model', cliModel);
     if (cliEffort) cliArgs.push('--effort', cliEffort);
     if (timeoutSec > 0) cliArgs.push('--print-timeout', `${timeoutSec}s`);
-    cliArgs.push('--add-dir', appRoot);
+    if (!isolated) cliArgs.push('--add-dir', appRoot);
     if (path.resolve(projectDir) !== path.resolve(appRoot)) {
       cliArgs.push('--add-dir', projectDir);
     }
@@ -797,6 +841,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const originUrl = typeof getServerOrigin === 'function' ? String(getServerOrigin() || '').trim() : '';
     const childEnv = {...process.env};
     if (originUrl) childEnv.MORPHOGEM_ORIGIN = originUrl;
+    if (isolated || isolatedBranch) {
+      delete childEnv.MORPHOGEM_ORIGIN;
+      delete childEnv.MORPHOGEM_SESSION_FILE;
+      delete childEnv.MORPHOGEM_PROJECTS_ROOT;
+    }
     if (extraEnv && typeof extraEnv === 'object') {
       for (const [k, v] of Object.entries(extraEnv)) {
         if (v !== undefined && v !== null) childEnv[k] = String(v);
@@ -814,9 +863,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     assertRunCurrent(run);
     const child = spawn(spec.command, spec.args, spec.options);
     if (isMaster && masterRun) masterRun.child = child;
-    if (!isMaster && workerRun) workerRun.child = child;
+    if (isolated) {
+      run.children.add(child);
+      child.once('close',()=>run.children.delete(child));
+      isolated.child = child;
+    } else if (!isMaster && workerRun) workerRun.child = child;
 
-    const sess = getSessionObj(stageId);
+    const sess = isolated ? defaultEmptyStageSession(stageId) : getSessionObj(stageId);
     let stdoutBuf = '';
     let stderrText = '';
     let accumulatedResp = '';
@@ -829,11 +882,16 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       try {
         evt = JSON.parse(trimmed);
       } catch {
+        if (isolated) return;
         appendSessionLog(stageId, {kind: 'system', text: trimmed});
         broadcastEvent('text-delta', {stage: stageId, dispatchId, text: `${trimmed}\n`});
         return;
       }
 
+      if (isolated && evt?.event !== 'result') {
+        if (evt?.event === 'init') sess.conversationId = evt.conversation_id || evt.init?.conversation_id || '';
+        return;
+      }
       if (evt?.event === 'init') {
         const cid = evt.conversation_id || evt.init?.conversation_id || '';
         if (cid) {
@@ -981,7 +1039,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           autoApprove,
           timeoutSec,
           dispatchId,
-          extraEnv,
+          extraEnv, isolated,
           _retriedWithoutEffort: true,
         });
       }
@@ -1040,6 +1098,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         const actions = (vn.viewsRepairActions || []).slice(0, 3).join(' | ');
         lines.push(
           `  * ${vn.id} (${vn.partName}, threshold>=${vn.viewsThreshold}%): score=${vn.viewsAuditScore ?? 'unaudited'}%, quant=${vn.viewsAuditQuantScore ?? '--'}%` +
+          ` | frontPhase=${vn.frontPhase}, ${vn.filledViews}/${vn.expectedViews}` +
           (repV ? ` | repairViews=[${repV}]` : '') +
           (actions ? ` | repair: ${actions}` : '')
         );
@@ -1155,6 +1214,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             okToComplete: false,
             reason: 'A views worker ran without a subsequent fresh views_audit scoring verification. Dispatch a fresh `scoring` worker targeting the views node(s) first.',
           };
+        }
+        const incomplete = relevantViews.find(vn => vn.frontPhase !== 'off' && vn.filledViews < vn.expectedViews &&
+          (touchedIds.has(vn.id) || vn.filledViews > 0));
+        if (incomplete && intentStage !== 'scoring') {
+          const next = incomplete.frontPhase === 'audit' ? 'scoring' : 'views';
+          return {okToComplete:false, reason:`${incomplete.id}: frontPhase=${incomplete.frontPhase}, ${incomplete.filledViews}/${incomplete.expectedViews}. Dispatch ${next} for this node; the whole set is not complete.`};
         }
         const unpassedViews = relevantViews.filter(vn => vn.filledViews >= vn.expectedViews && !vn.viewsAuditPassed);
         if (unpassedViews.length > 0) {
@@ -1308,6 +1373,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     try {
       const sysCfg = await readSystemSettings();
+      masterRun.imageSettings = imageSettings(sysCfg);
+      masterRun.limits = schedulerSettings(sysCfg);
       const {model: effModel, effort: effEffort} = resolveEffectiveAgyModelConfig(sysCfg, 'master', {model, effort});
       masterSession.lastModel = effModel;
       masterSession.lastEffort = effEffort;
@@ -1356,6 +1423,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           maxGoalRounds: clampedMaxRounds,
           freshWorkers: isFreshWorkers,
           previousRoundFeedback,
+          imageProvider: masterRun.imageSettings.imageProvider,
+          scheduled: masterRun.limits.enabled,
         });
         masterSession.lastPrompt = trimText(prompt);
 
@@ -1375,6 +1444,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         masterSession.turnCount += 1;
         await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
 
+        if (masterRun.imageError) {
+          goalStatus = 'waiting_user';
+          masterSession.lastResponse = masterRun.imageError;
+          appendSessionLog('master', {kind:'error', text:masterRun.imageError});
+          break;
+        }
         if (!isGoal) {
           goalStatus = 'single_turn';
           break;
@@ -1535,7 +1610,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       throw err;
     }
 
-    const snapshot = await unpackProject(await fs.readFile(active.path));
+    const original = await fs.readFile(active.path);
+    const snapshot = await unpackProject(original);
     const project = structuredClone(snapshot.project);
     const g = ensureNodeGraph(project);
     const explicitStage = AGY_STAGE_IDS.includes(stage) ? stage : null;
@@ -1545,8 +1621,32 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const lockInfo = computeLockedNodesForStage(g, activeStage, chosenTargetIds.length ? chosenTargetIds : targetNodeIds);
     const projectDir = active.directory || path.dirname(active.path);
 
+    const sysCfg = await readSystemSettings();
+    const provider = masterRun?.imageSettings ?? imageSettings(sysCfg);
+    const limits = masterRun?.limits ?? schedulerSettings(sysCfg);
+    const scheduled = limits.enabled && !isolatedBranch && !withinLoop;
+    const batchIds = [...new Set(chosenTargetIds)];
+    const targets = batchIds.map(id=>getNode(g,id));
+    const allModels = targets.every(n=>n?.type==='blender_model' && n.params.stage!=='clay_assembly');
+    const allScorers = targets.every(n=>n?.type==='model_scorer');
+    const reviewBatch = activeStage==='scoring' && !skipAgyAuditForLocalScore && (allScorers ||
+      targets.every(n=>n?.type==='part_design') || targets.every(n=>['balance_views','part_views'].includes(n?.type)));
+    // A conversational follow-up without explicit targets is not permission to
+    // rebuild every mesh. Batch production is scoped by the request or Goal.
+    const batchProduction = masterRun?.goalMode || targetNodeIds?.length > 1 || !userMessage.trim();
+    const branchBatch = scheduled && batchIds.length > 1 && (reviewBatch ||
+      (batchProduction && ['clay','uv_coloring'].includes(activeStage) && allModels && selection.subStage !== 'clay_assembly'));
+    const imageJob = activeStage === 'views' || (activeStage === 'split' && selection.subStage === 'part_design');
+    let banana = imageJob && provider.imageProvider === 'banana';
+    const hybrid = imageJob && provider.imageProvider === 'agy-flow';
+    const waves = scheduled && imageJob && !banana && canScheduleImages(g,batchIds);
+    if (imageJob && !banana && !hybrid && provider.imageProvider !== 'agy') throw Error('Unknown image provider / 生图来源无效');
+    if (masterRun?.imageError) throw conflict(masterRun.imageError);
+    if ((banana || hybrid) && targetNodeIds?.length && chosenTargetIds.some(id => !targetNodeIds.includes(id))) {
+      throw Error('Invalid Banana targets / 无效生图目标，已阻止扩大生成范围');
+    }
     // Never let the generator's explanation or a previous review bias a formal audit.
-    const effectiveForceNew = activeStage === 'scoring' || (reuseSession !== true && Boolean(
+    const effectiveForceNew = waves || branchBatch || banana || activeStage === 'scoring' || (reuseSession !== true && Boolean(
           forceNewSession === true ||
           freshSession === true ||
           withinLoop === true ||
@@ -1609,7 +1709,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     sess.lastRunAt = dispatchRec.startedAt;
     appendSessionLog(activeStage, {
       kind: 'system',
-      text: locale === 'en'
+      text: banana ? `BananaWebMCP / Flow · ${provider.bananaResolution} · ${locale === 'en' ? 'max credits per image' : '每张报价上限'}: ${provider.bananaMaxCredits}` : locale === 'en'
         ? `Dispatched [${activeStage}]${effectiveForceNew ? ' [FRESH SESSION]' : ''} worker (${lockInfo.targetNodeIds.length} target node(s))...`
         : `已派发「${AGY_SESSION_STAGES.find(s => s.id === activeStage)?.zh || activeStage}」${effectiveForceNew ? '【纯净新会话】' : ''}子会话（目标 ${lockInfo.targetNodeIds.length} 个节点）…`,
     });
@@ -1622,7 +1722,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         targetNodeIds: lockInfo.targetNodeIds,
         lockedNodeIds: lockInfo.lockedNodeIds,
         locale,
-        progress: locale === 'en'
+        progress: banana ? 'BananaWebMCP · Flow' : locale === 'en'
           ? `[${activeStage}] Worker exporting inputs & running agy CLI...`
           : `[${activeStage}] 子会话正在导出工程输入并连接 agy CLI…`,
       });
@@ -1631,7 +1731,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       broadcastEvent('session-state', {stage: activeStage, dispatchId, session: sess});
       const inputsDir = path.join(projectDir, 'work', 'graph_inputs');
       const exportStart = performance.now();
-      const exportedInputs = await exportInputsForProject(active.path, inputsDir, {snapshot: {project, files: snapshot.files}});
+      const exportedInputs = branchBatch ? null : await useSlot('local', () => exportInputsForProject(active.path, inputsDir, {
+        snapshot: {project, files: snapshot.files}, styleTargets: activeStage === 'views' ? lockInfo.targetNodeIds : [],
+      }));
       const timings = dispatchRec.timings = {exportMs: Math.round(performance.now() - exportStart)};
       assertRunCurrent(workerRun);
 
@@ -1642,13 +1744,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             const nodeStart = performance.now();
             sessionMgr?.updateInternalProgress?.(locale === 'en' ? `Preparing ${kind} audit board for ${id}...` : `正在生成${kind === 'split' ? '拆分件结构' : '多视图对齐'}诊断板 (${id})…`);
             const dir = path.join(projectDir, 'work', `${kind}_audit_${id}`);
-            const result = await prepare(active.path, id, dir, {snapshot});
+            const result = await useSlot('local', () => prepare(active.path, id, dir, {snapshot}));
             assertRunCurrent(workerRun);
             if (result.cacheHit) timings.auditCacheHits = (timings.auditCacheHits || 0) + 1;
             const quant = result.quantScore == null ? '' : `Quant=${result.quantScore}% `;
             appendSessionLog(activeStage, {kind: 'system', text: `Prepared ${kind} audit [${id}]: ${quant}(threshold >= ${result.threshold}%) · ${Math.round(performance.now() - nodeStart)} ms`});
             return result;
-          }, () => assertRunCurrent(workerRun));
+          }, () => assertRunCurrent(workerRun), limits.enabled ? limits.local : 1);
         } finally {
           timings.auditPrepMs = Math.round(performance.now() - start);
         }
@@ -1657,7 +1759,39 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       let scoreResults = null;
       let splitAuditInputs = null;
       let viewsAuditInputs = null;
-      if (activeStage === 'scoring' && isSplitAuditScoring) {
+      const batchRun = workerRun;
+      const check = () => assertRunCurrent(batchRun);
+      const progress = text => {
+        check();
+        appendSessionLog(activeStage,{kind:'system',text});
+        sessionMgr?.updateInternalProgress?.(text);
+        broadcastEvent('session-state',{stage:activeStage,dispatchId,session:sess});
+      };
+      if (branchBatch) {
+        const resources = {local:resourceGate(limits.local),blender:resourceGate(limits.blender),audit:resourceGate(limits.audit)};
+        const limit = reviewBatch ? Math.max(limits.audit, allScorers ? limits.blender : limits.local) : limits.blender;
+        const start = performance.now();
+        sess.lastModel = dispatchRec.model = resolveEffectiveAgyModelConfig(sysCfg, activeStage, {model,effort}).model;
+        const out = await runBranchWorkspaces({original,projectPath:active.path,projectDir,dispatchId,stage:activeStage,
+          ids:batchIds,limit,resume:limits.resume,assertCurrent:check,progress,
+          cacheContext:JSON.stringify([userMessage,dispatchRec.model,effort,locale]),
+          runChild:async ({id,directory,path:branchPath}) => {
+            check();
+            const branch = {id:project.id,directory,path:branchPath};
+            const manager = createAgySessionManager({appRoot, isolatedBranch:true, slots:resources, imageIdleMs,
+              sessionMgr:{getState:()=>({active:branch}),updateInternalProgress:text=>{if(!batchRun.aborted) sessionMgr?.updateInternalProgress?.(`${id}: ${text}`);}}});
+            batchRun.managers.add(manager);
+            try {
+              progress(`${activeStage} · ${id} · ${locale==='en'?'isolated branch':'独立分支'}`);
+              return await manager.runStageSession({stage:activeStage,targetNodeIds:[id],forceNewSession:true,locale,model,effort,
+                userMessage:`Only modify the target in this private branch.mgem. Do not access other project files. ${userMessage}`});
+            } finally {manager.close();batchRun.managers.delete(manager);}
+          }});
+        timings.branchMs = Math.round(performance.now()-start);
+        dispatchRec.batch = {limit,completed:out.completedIds};
+        sess.lastResponse = trimText(out.summary);
+        scoreResults = out.scoreResults;
+      } else if (activeStage === 'scoring' && isSplitAuditScoring) {
         const pdNodes = lockInfo.targetNodeIds
           .map(tid => getNode(g, tid))
           .filter(n => n?.type === 'part_design');
@@ -1675,10 +1809,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         const vnNodes = lockInfo.targetNodeIds
           .map(tid => getNode(g, tid))
           .filter(n => n?.type === 'part_views' || n?.type === 'balance_views');
-        const poolVns = vnNodes.length
-          ? vnNodes
-          : g.nodes.filter(n => (n.type === 'part_views' || n.type === 'balance_views') && getViewKeysForNode(n).every(k => n.data?.views?.[k]?.sha256));
-        const readyVns = poolVns.filter(n => getViewKeysForNode(n).every(k => n.data?.views?.[k]?.sha256));
+        const poolVns = vnNodes.length ? vnNodes : g.nodes.filter(n => ['part_views','balance_views'].includes(n.type));
+        const readyVns = poolVns.filter(n => ['audit','repair'].includes(frontPhase(g,n)) ||
+          getViewKeysForNode(n).every(k => n.data?.views?.[k]?.sha256));
         if (!readyVns.length) {
           throw Error(
             locale === 'en'
@@ -1788,7 +1921,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
                 : `正在调用本机 Blender 渲染并定量打分 (${sc.id})…`
             );
             const workScoreDir = path.join(projectDir, 'work', `score_${sc.id}`);
-            const resObj = await runScoreBlenderNode(active.path, sc.id, workScoreDir, active.path, {requireVisualAudit: !skipAgyAuditForLocalScore});
+            const resObj = await useSlot('blender', () => runScoreBlenderNode(active.path, sc.id, workScoreDir, active.path, {requireVisualAudit: !skipAgyAuditForLocalScore}));
             assertRunCurrent(workerRun);
             scoreResults.push({
               scorerNodeId: sc.id,
@@ -1837,51 +1970,153 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         }
       }
 
-      const latestProj = scoreResults ? (await unpackProject(await fs.readFile(active.path))).project : project;
-      const latestG = ensureNodeGraph(latestProj);
-      const existingWorkFiles = await discoverExistingWorkFiles(projectDir, latestG, lockInfo.targetNodeIds, activeStage, exportedInputs);
-      assertRunCurrent(workerRun);
-      const prompt = buildStageSessionPrompt({
-        stage: activeStage,
-        subStage: isSplitAuditScoring ? 'split_audit' : isViewsAuditScoring ? 'views_audit' : selection.subStage,
-        appRoot,
-        project: latestProj,
-        projectPath: active.path,
-        projectDir,
-        targetNodeIds: lockInfo.targetNodeIds,
-        locale,
-        userMessage,
-        scoreResults,
-        splitAuditInputs,
-        viewsAuditInputs,
-        exportedInputs,
-        existingWorkFiles,
-        freshSession: effectiveForceNew,
-      });
-      sess.lastPrompt = trimText(prompt);
+      const runFlow = async () => {
+        // A Flow failure always stops this master run. No replay of a possibly billed request.
+        const run = workerRun;
+        const controller = run.bananaController = new AbortController();
+        sess.lastModel = dispatchRec.model = 'BananaWebMCP / Flow';
+        sess.lastPrompt = trimText(userMessage);
+        const start = performance.now();
+        const output = await runBananaGeneration({settings:{...provider,imageProvider:'banana'}, resume:limits.resume, projectPath:active.path, original, graph:g,
+          manifest:exportedInputs, stage:activeStage, ids:chosenTargetIds, task:userMessage, dispatchId,
+          signal:controller.signal, assertCurrent:() => assertRunCurrent(run), connect:bananaConnect,
+          progress: text => {
+            assertRunCurrent(run);
+            const message = `BananaWebMCP · ${text}`;
+            appendSessionLog(activeStage,{kind:'system',text:message});
+            sessionMgr?.updateInternalProgress?.(message);
+            broadcastEvent('session-state',{stage:activeStage,dispatchId,session:sess});
+          },
+        });
+        timings.bananaMs = Math.round(performance.now() - start);
+        sess.lastResponse = locale === 'en'
+          ? `BananaWebMCP registered ${output.count} image(s): ${output.nodes.join(', ')}. Dispatch independent scoring next.`
+          : `BananaWebMCP 已生成并写回 ${output.count} 张图：${output.nodes.join('、')}。请继续独立评分。`;
+        appendSessionLog(activeStage,{kind:'system',text:sess.lastResponse});
+      };
+      const reduceCapacity = () => {
+        const limit = capacity.reduce(limits);
+        if (limits.enabled && limits.adaptive) progress(`503 · ${locale==='en'?'Image limit for 15 minutes':'未来 15 分钟生图并发上限'}: ${limit}`);
+      };
+      if (waves) {
+        const {model:effModel,effort:effEffort}=resolveEffectiveAgyModelConfig(sysCfg,activeStage,{model,effort});
+        sess.lastModel=dispatchRec.model=effModel;
+        sess.lastEffort=dispatchRec.effort=effEffort;
+        const imageLimit=capacity.limit(limits);
+        const started=performance.now();
+        try {
+          const out=await runViewWaves({graph:g, ids:batchIds, stage:activeStage, projectDir, projectPath:active.path,
+            original, dispatchId, task:userMessage, manifest:exportedInputs, limits, imageLimit, model:effModel,
+            signal:batchRun.controller.signal,assertCurrent:check,progress,en:locale==='en',
+            render:async ({dir,angle,id,prompt})=>{
+              const isolated={};
+              let stalled=false;
+              const stop=watchImageOutput({dir,timeoutMs:imageIdleMs,onTimeout:()=>{
+                if (batchRun.aborted) return;
+                stalled=true; isolated.child?.kill('SIGTERM');
+              }});
+              try {
+                return await runSingleAgyTurn({stageId:activeStage,projectDir:dir,prompt,isolated,locale,dispatchId,
+                  model:effModel,effort:effEffort,autoApprove:sysCfg.agyAutoApprove!==false,timeoutSec:Number(sysCfg.agyTimeoutSec)||0,
+                  extraEnv:{MORPHOGEM_IMAGE_DISPATCH:dispatchId,MORPHOGEM_IMAGE_ANGLE:angle,MORPHOGEM_NODE_ID:id}});
+              } catch (err) {if(stalled) throw imageRouteError('IMAGE_STALLED',locale==='en');throw err;}
+              finally {stop();}
+            }});
+          timings.wavesMs=Math.round(performance.now()-started);
+          dispatchRec.batch={...out,limit:imageLimit};
+          sess.lastResponse = `${locale==='en'?'Registered images':'已对齐并登记图片'}: ${out.count} · ${locale==='en'?'resumed':'复用'} ${out.reused} · ${locale==='en'?'peak':'并发峰值'} ${out.peak}`;
+          progress(sess.lastResponse);
+        } catch(err) {
+          check();
+          if (err.code!=='IMAGE_CAPACITY') throw err;
+          reduceCapacity();
+          if (!hybrid || !err.explicit503 || err.hadOutput || !(await fs.readFile(active.path)).equals(original)) throw err;
+          banana = true;
+          dispatchRec.fallbackReason='AGY_IMAGE_HTTP_503';
+          progress('agy HTTP 503 → BananaWebMCP / Flow');
+          await runFlow();
+        }
+      } else if (banana) {
+        await runFlow();
+      } else if (!branchBatch) {
+        const latestProj = scoreResults ? (await unpackProject(await fs.readFile(active.path))).project : project;
+        const latestG = ensureNodeGraph(latestProj);
+        const existingWorkFiles = await discoverExistingWorkFiles(projectDir, latestG, lockInfo.targetNodeIds, activeStage, exportedInputs);
+        assertRunCurrent(workerRun);
+        const prompt = buildStageSessionPrompt({
+          stage: activeStage,
+          subStage: isSplitAuditScoring ? 'split_audit' : isViewsAuditScoring ? 'views_audit' : selection.subStage,
+          appRoot, project:latestProj, projectPath:active.path, projectDir, targetNodeIds:lockInfo.targetNodeIds,
+          locale, userMessage, scoreResults, splitAuditInputs, viewsAuditInputs, exportedInputs, existingWorkFiles,
+          freshSession:effectiveForceNew,
+        });
+        const imageTask = imageJob ? await nativeImageTask(g,chosenTargetIds,projectDir,dispatchId,prompt,locale === 'en') : null;
+        sess.lastPrompt = trimText(imageTask?.prompt || prompt);
+        const {model: effModel, effort: effEffort} = resolveEffectiveAgyModelConfig(sysCfg, activeStage, {model, effort});
+        sess.lastModel = dispatchRec.model = effModel;
+        sess.lastEffort = dispatchRec.effort = effEffort;
+        const run = workerRun;
+        let stalled = false;
+        const stopWatching = imageTask?.expected.length ? watchImageOutput({
+          dir:imageTask.work, timeoutMs:imageIdleMs,
+          onProgress:name => {
+            const text = `${locale === 'en' ? 'Image saved' : '生图文件已落盘'}: ${name}`;
+            appendSessionLog(activeStage,{kind:'system',text});
+            sessionMgr?.updateInternalProgress?.(text);
+          },
+          onTimeout:() => {
+            if (run !== workerRun || run.aborted) return;
+            stalled = true;
+            run.child?.kill('SIGTERM');
+          },
+        }) : null;
+        const turn = await useSlot(activeStage === 'scoring' ? 'audit' : 'blender', () => runSingleAgyTurn({
+          stageId:activeStage, projectDir, prompt:imageTask?.prompt || prompt, convId:sess.conversationId, locale, model:effModel, effort:effEffort,
+          autoApprove:sysCfg.agyAutoApprove !== false,
+          extraEnv:imageTask ? {MORPHOGEM_IMAGE_DISPATCH:dispatchId} : null,
+          timeoutSec:Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0, dispatchId,
+        })).catch(error => {
+          if (!imageTask || error.code === 'AGY_ABORTED') throw error;
+          return {error};
+        }).finally(() => stopWatching?.());
+        assertRunCurrent(run);
+        if (imageTask) {
+          if (stalled) turn.error = imageRouteError('IMAGE_STALLED',locale === 'en');
+          const route = await verifyImageTurn({task:imageTask, ...turn, original, file:active.path, fallback:hybrid,
+            manifest:exportedInputs, assertCurrent:()=>assertRunCurrent(run), en:locale === 'en'}).catch(err=>{
+              if (err.code==='IMAGE_CAPACITY') reduceCapacity();
+              throw err;
+            });
+          if (route === 'banana') reduceCapacity();
+          if (route === 'recovered') {
+            sess.lastResponse = locale === 'en' ? 'Verified the new output on disk. No retry; dispatch independent scoring.' : '已核验本轮新图写回成功，不再重复生图，请派发独立打分。';
+            appendSessionLog(activeStage,{kind:'system',text:sess.lastResponse});
+          } else if (route === 'banana') {
+            assertRunCurrent(workerRun);
+            banana = true;
+            dispatchRec.fallbackReason = 'AGY_IMAGE_HTTP_503';
+            appendSessionLog(activeStage,{kind:'system',text:'agy HTTP 503 → BananaWebMCP / Flow'});
+            await runFlow();
+          }
+        }
+      }
 
-      const sysCfg = await readSystemSettings();
-      const {model: effModel, effort: effEffort} = resolveEffectiveAgyModelConfig(sysCfg, activeStage, {model, effort});
-      sess.lastModel = effModel;
-      sess.lastEffort = effEffort;
-      dispatchRec.model = effModel;
-      dispatchRec.effort = effEffort;
-      const autoApprove = sysCfg.agyAutoApprove !== false;
-      const timeoutSec = Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0;
-
-      await runSingleAgyTurn({
-        stageId: activeStage,
-        projectDir,
-        prompt,
-        convId: sess.conversationId,
-        locale,
-        model: effModel,
-        effort: effEffort,
-        autoApprove,
-        timeoutSec,
-        dispatchId,
-      });
-
+      if (scheduled && masterRun?.goalMode && (imageJob || (allModels && ['clay','uv_coloring'].includes(activeStage) && selection.subStage !== 'clay_assembly'))) {
+        const after = await fs.readFile(active.path);
+        if (!after.equals(original)) {
+          const updated = (await unpackProject(after)).project.nodeGraph;
+          workerRun.reviewIds = targets.flatMap(n=>{
+            const next=getNode(updated,n.id);
+            if (!next) return [];
+            if (next.type==='blender_model') {
+              const sc=resolveDownstreamScorerNode(updated,n.id);
+              return sc && next.data.selectedId !== n.data.selectedId ? [sc.id] : [];
+            }
+            if (next.type==='part_design') return next.params.enableSplitAudit && next.data.image?.sha256 !== n.data.image?.sha256 ? [n.id] : [];
+            return next.params.enableViewsAudit && getViewKeysForNode(next).some(k=>next.data.views[k]?.sha256 !== n.data.views[k]?.sha256) ? [n.id] : [];
+          });
+        }
+      }
       sess.turnCount += 1;
       sess.status = 'completed';
       await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
@@ -1916,7 +2151,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         graphSummary,
       };
     } catch (err) {
+      if (banana && workerRun.aborted) err = Object.assign(Error('Banana stopped / 已停止，已提交的 Flow 任务请在网页核查'), {code:'AGY_ABORTED'});
+      else if (banana) err = Error(`BananaWebMCP: ${err.message.replace(/^BananaWebMCP: /,'')}. Check Flow before retrying / 未回落 agy，请先核查 Flow 再手动重试`);
       const isAbort = err?.code === 'AGY_ABORTED';
+      if (imageJob && !isAbort) {
+        if (masterRun) masterRun.imageError = err.message;
+        sess.lastResponse = '';
+      }
       sess.status = isAbort ? 'aborted' : 'error';
       sess.lastError = String(err?.message || err);
       appendSessionLog(activeStage, {kind: 'error', text: sess.lastError});
@@ -2060,6 +2301,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const stoppedMaster = Boolean(masterRun);
     if (workerRun) {
       workerRun.aborted = true;
+      workerRun.bananaController?.abort();
+      stopChildren(workerRun);
       const wc = workerRun.child;
       if (wc && !wc.killed) {
         try { wc.kill('SIGTERM'); } catch {}
@@ -2112,7 +2355,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           return true;
         }
         const summary = await readGraphSummaryForPath(active.path);
-        sendJson(200, {ok: true, hasActiveProject: true, projectPath: active.path, summary});
+        const current = workerRun?.dispatchId && dispatches.find(d => d.id === workerRun.dispatchId);
+        sendJson(200, {ok: true, hasActiveProject: true, projectPath: active.path, summary,
+          workerRunning: Boolean(workerRun), loopRunning: Boolean(workerRun?.loopMode),
+          activeDispatchId: workerRun?.dispatchId || null, activeStage: workerRun?.stage || null,
+          activeTargets: current?.targetNodeIds || [], startedAt: current?.startedAt || null,
+        });
         return true;
       }
 
@@ -2319,6 +2567,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   function close() {
     for (const runObj of [workerRun, masterRun]) {
       if (runObj) runObj.aborted = true;
+      runObj?.bananaController?.abort();
+      stopChildren(runObj);
       if (runObj?.child && !runObj.child.killed) {
         try { runObj.child.kill('SIGTERM'); } catch {}
       }

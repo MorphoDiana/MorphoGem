@@ -24,6 +24,7 @@ import {
   getNode,
   getViewKeysForNode,
   viewsAuditPassed,
+  hasStyleLock,
   resolveUpstreamMeshNode,
   resolveUpstreamViewsNode,
   resolveDownstreamScorerNode,
@@ -359,6 +360,7 @@ async function runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMg
   ];
   // The scoring worker renders the exported FBX. Avoid a second full set of pre-export renders.
   if (!preview) blenderArgs.push('--skip-preview');
+  if (mode === 'apply_coloring' && hasStyleLock(g, pvNode)) blenderArgs.push('--derive-albedo');
   if (availViews.length > 0) {
     blenderArgs.push('--ref_views_json', refJsonPath);
   }

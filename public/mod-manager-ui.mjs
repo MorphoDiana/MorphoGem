@@ -1,6 +1,206 @@
 import {AGY_SESSION_STAGES, serializeGraphAsTemplate, extractBranchPreset, ensureNodeGraph} from './node-graph.mjs';
 
+import {onLocaleChange, tr} from './i18n.mjs';
+import {schedulerSettings, schedulerLimits} from './scheduler-settings.mjs';
+
 const AUTHOR_STORAGE_KEY = 'morphogem.modAuthorName';
+
+function mountSchedulerSettings(settingsProject) {
+  const box = document.createElement('div');
+  box.className = 'settings-engine-box';
+  const flags = ['enabled', 'adaptive', 'resume'];
+  const limits = Object.keys(schedulerLimits).filter(key => key !== 'flow');
+  const keys = [...flags, ...limits];
+  box.innerHTML = `
+    <div class="settings-sec-head"><h3 id="schedulerTitle"></h3></div>
+    <div style="display:flex;flex-wrap:wrap;gap:10px">
+      ${flags.map(key => `<label><input id="scheduler-${key}" type="checkbox"> <span id="scheduler-${key}-label"></span></label>`).join('')}
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:8px">
+      ${limits.map(key => `<label class="ng-field"><span id="scheduler-${key}-label"></span>
+        <select class="ng-select" id="scheduler-${key}">${Array.from({length:schedulerLimits[key]}, (_, i) => `<option>${i + 1}</option>`).join('')}</select>
+      </label>`).join('')}
+    </div>
+    <p id="schedulerHint" class="small-note"></p>
+    <button id="saveSchedulerBtn" type="button" class="ng-btn primary"></button>
+    <span id="schedulerMsg" class="small-note" role="status"></span>`;
+  settingsProject.before(box);
+  const get = id => box.querySelector(`#${id}`);
+  const field = key => get(`scheduler-${key}`);
+  const save = get('saveSchedulerBtn');
+  const msg = get('schedulerMsg');
+  function translate() {
+    get('schedulerTitle').textContent = tr('任务调度', 'Task scheduling');
+    const labels = {
+      enabled: tr('启用并发', 'Enable parallel tasks'),
+      adaptive: tr('遇到 503 时自动降低并发', 'Reduce concurrency on HTTP 503'),
+      resume: tr('恢复中断的任务', 'Resume interrupted tasks'),
+      image: tr('生图', 'Image generation'), audit: tr('审核', 'Audit'),
+      blender: 'Blender', local: tr('本地任务', 'Local tasks'),
+    };
+    for (const key of keys) get(`scheduler-${key}-label`).textContent = labels[key];
+    get('schedulerHint').textContent = tr('Flow 并发固定为 1。已通过审核的正面图强制锁定，无法关闭。', 'Flow runs one task at a time. Approved front views are always locked.');
+    save.textContent = tr('保存调度设置', 'Save scheduling settings');
+    msg.textContent = '';
+  }
+  translate();
+  onLocaleChange(translate);
+  let revision = 0;
+  function apply(data) {
+    const cfg = schedulerSettings(data);
+    for (const key of flags) field(key).checked = cfg[key];
+    for (const key of limits) field(key).value = String(cfg[key]);
+    msg.textContent = '';
+  }
+  apply({});
+  box.onchange = () => { revision++; msg.textContent = ''; };
+  save.onclick = async () => {
+    const scheduler = {};
+    for (const key of flags) scheduler[key] = field(key).checked;
+    for (const key of limits) scheduler[key] = Number(field(key).value);
+    revision++;
+    save.disabled = true;
+    for (const key of keys) field(key).disabled = true;
+    msg.textContent = tr('正在保存…', 'Saving…');
+    try {
+      const res = await fetch('/api/system/settings', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({scheduler}),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      apply(data);
+      msg.textContent = tr('调度设置已保存。', 'Scheduling settings saved.');
+    } catch (err) {
+      msg.textContent = tr('保存失败：', 'Save failed: ') + err.message;
+    } finally {
+      revision++;
+      save.disabled = false;
+      for (const key of keys) field(key).disabled = false;
+    }
+  };
+  return function beginRefresh() {
+    const request = ++revision;
+    return data => { if (request === revision && !save.disabled) apply(data); };
+  };
+}
+
+function mountImageSettings(settingsProject) {
+  const box = document.createElement('div');
+  box.className = 'settings-engine-box';
+  box.innerHTML = `
+    <div class="settings-sec-head">
+      <h3><label id="imageProviderLabel" for="imageProviderSelect"></label></h3>
+      <select id="imageProviderSelect" class="ng-select">
+        <option value="agy">Antigravity (agy)</option>
+        <option value="banana">Banana (Google Flow)</option>
+        <option id="agyFlowOption" value="agy-flow">agy → Flow (503)</option>
+      </select>
+    </div>
+    <div id="bananaOptions" hidden>
+      <p id="bananaHint" class="small-note" style="line-height:1.5"></p>
+      <label class="ng-field"><span id="bananaPathLabel"></span>
+        <input id="bananaPathInput" class="ng-input" type="text" autocomplete="off">
+      </label>
+      <div style="display:flex;align-items:end;gap:8px;flex-wrap:wrap;margin-top:8px">
+        <label class="ng-field"><span id="bananaResolutionLabel"></span>
+          <select id="bananaResolutionSelect" class="ng-select"><option>1K</option><option>2K</option></select>
+        </label>
+        <label class="ng-field"><span id="bananaCreditsLabel"></span>
+          <input id="bananaMaxCreditsInput" class="ng-input" type="number" min="0" max="100" step="1" value="0">
+        </label>
+        <button type="button" id="checkBananaBtn" class="ng-btn"></button>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap">
+      <button type="button" id="saveImageProviderBtn" class="ng-btn primary"></button>
+      <span id="imageProviderMsg" class="small-note" role="status"></span>
+    </div>`;
+  settingsProject.before(box);
+  const get = id => box.querySelector(`#${id}`);
+  const provider = get('imageProviderSelect');
+  const options = get('bananaOptions');
+  const path = get('bananaPathInput');
+  const resolution = get('bananaResolutionSelect');
+  const credits = get('bananaMaxCreditsInput');
+  const check = get('checkBananaBtn');
+  const save = get('saveImageProviderBtn');
+  const msg = get('imageProviderMsg');
+  function translate() {
+    get('imageProviderLabel').textContent = tr('生图来源', 'Image provider');
+    get('bananaPathLabel').textContent = tr('Banana 目录或 EXE 路径（留空自动探测）', 'Banana folder or EXE path (leave blank to auto-detect)');
+    get('bananaResolutionLabel').textContent = tr('分辨率', 'Resolution');
+    get('bananaCreditsLabel').textContent = tr('Flow 每张报价上限（积分，0–100）', 'Max Flow quote per image (credits, 0–100)');
+    get('agyFlowOption').textContent = tr('agy 优先 · 仅 503 时转 Flow', 'agy first · Flow on 503 only');
+    get('bananaHint').textContent = tr(
+      'Banana 直连 Google Flow。选 agy 优先时，仅在收到明确的生图 503 且本轮无产物时自动切换一次。启用任一 Flow 模式表示允许上传本次参考图和提示词，可能逐张计费。失败时不会回落到 agy。双击 EXE 登录后关闭专用浏览器。检测不生图，也不能确认登录是否有效。',
+      'Banana connects to Google Flow. In agy-first mode, switch once only on explicit image HTTP 503 without output. Both Flow modes authorize sending references and prompts to Google and may incur per-image costs. There is no fallback to agy. Double-click the EXE to sign in, then close its browser. Checking does not generate images or verify sign-in.');
+    check.textContent = tr('检测 Banana', 'Check Banana');
+    save.textContent = tr('保存生图设置', 'Save image settings');
+    msg.textContent = '';
+  }
+  translate();
+  onLocaleChange(translate);
+
+  let revision = 0;
+  let busy = false;
+  function updateOptions() {
+    options.hidden = provider.value === 'agy';
+    msg.textContent = '';
+    revision++;
+  }
+  provider.onchange = updateOptions;
+  path.oninput = credits.oninput = resolution.onchange = updateOptions;
+  function apply(data) {
+    provider.value = ['banana','agy-flow'].includes(data.imageProvider) ? data.imageProvider : 'agy';
+    path.value = data.bananaPath || '';
+    resolution.value = data.bananaResolution === '2K' ? '2K' : '1K';
+    credits.value = String(data.bananaMaxCredits ?? 0);
+    updateOptions();
+  }
+  apply({});
+
+  async function submit(probe) {
+    const bananaMaxCredits = Number(credits.value);
+    if (!probe && (!credits.value.trim() || !Number.isInteger(bananaMaxCredits) || bananaMaxCredits < 0 || bananaMaxCredits > 100)) {
+      msg.textContent = tr('每张报价上限必须是 0 到 100 的整数。', 'Enter a whole number from 0 to 100 for the per-image limit.');
+      return;
+    }
+    const body = {bananaPath: path.value.trim()};
+    if (!probe) Object.assign(body, {imageProvider: provider.value, bananaResolution: resolution.value, bananaMaxCredits});
+    busy = true;
+    revision++;
+    const controls = [provider, path, resolution, credits, check, save];
+    for (const control of controls) control.disabled = true;
+    msg.textContent = probe ? tr('正在检测…', 'Checking…') : tr('正在保存…', 'Saving…');
+    try {
+      const res = await fetch(probe ? '/api/system/banana-status' : '/api/system/settings', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error || (probe && !data.ok)) throw new Error(data.error || `HTTP ${res.status}`);
+      if (probe) {
+        path.value = data.bananaPath || body.bananaPath;
+        msg.textContent = data.profileExists
+          ? tr('已找到专用浏览器配置，登录状态未验证。', 'Browser profile found. Sign-in not verified.')
+          : tr('未找到专用浏览器配置，请先双击 EXE 登录。', 'No browser profile found. Double-click the EXE to sign in first.');
+      } else {
+        apply({...body, ...data});
+        msg.textContent = tr('生图设置已保存。', 'Image settings saved.');
+      }
+    } catch (err) {
+      msg.textContent = (probe ? tr('检测失败：', 'Check failed: ') : tr('保存失败：', 'Save failed: ')) + err.message;
+    } finally {
+      busy = false;
+      for (const control of controls) control.disabled = false;
+    }
+  }
+  check.onclick = () => submit(true);
+  save.onclick = () => submit(false);
+  return function beginRefresh() {
+    const request = ++revision;
+    return data => { if (request === revision && !busy) apply(data); };
+  };
+}
 
 export function initModAndSystemUI(hooks) {
   let modsState = {modsDir: '', mods: []};
@@ -67,11 +267,15 @@ export function initModAndSystemUI(hooks) {
       };
     }
 
-    async function refreshBlenderSettingsUI() {
+    async function refreshSystemSettingsUI() {
+      const applyImageSettings = beginImageRefresh();
+      const applySchedulerSettings = beginSchedulerRefresh();
       try {
         const res = await fetch('/api/system/settings');
         if (!res.ok) return;
         const data = await res.json();
+        applyImageSettings(data);
+        applySchedulerSettings(data);
         pathInput.value = data.blenderPath || data.configuredRaw || '';
         if (data.blenderValid) {
           statusTag.className = 'sys-tag ok';
@@ -648,16 +852,15 @@ export function initModAndSystemUI(hooks) {
       }
     };
 
-    window.addEventListener('morphogem-refresh-settings', () => {
-      void refreshBlenderSettingsUI();
+    const beginImageRefresh = mountImageSettings(settingsProject);
+    const beginSchedulerRefresh = mountSchedulerSettings(settingsProject);
+    function refreshSettings() {
+      void refreshSystemSettingsUI();
       void refreshAgySettingsUI();
-    });
-    document.querySelector('#previewSettings')?.addEventListener('click', () => {
-      void refreshBlenderSettingsUI();
-      void refreshAgySettingsUI();
-    });
-    void refreshBlenderSettingsUI();
-    void refreshAgySettingsUI();
+    }
+    window.addEventListener('morphogem-refresh-settings', refreshSettings);
+    document.querySelector('#previewSettings')?.addEventListener('click', refreshSettings);
+    refreshSettings();
   }
 
   // --- 2. Build Full Mod Manager & Mod Packager Dialog ---

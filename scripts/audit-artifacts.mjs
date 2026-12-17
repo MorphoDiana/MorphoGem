@@ -1,6 +1,9 @@
 import fs from 'node:fs/promises';
 import {createHash} from 'node:crypto';
-import {atomicWrite} from '../server-blender.mjs';
+import {atomicWrite, findVisionPython} from '../server-blender.mjs';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {fileURLToPath} from 'node:url';
 import {generateBboxLocatorAndCrop as crop, generateSplitAuditBoard as split, generateViewsAuditBoardAndMetrics as views} from './mask-and-ratio-guides.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -23,6 +26,23 @@ async function artifact(options, inputs, outputs, generate, restore) {
     await atomicWrite(sidecar, JSON.stringify({key, hashes: await fingerprints(outputs)}));
   }
   return result;
+}
+
+const styleScript = fileURLToPath(new URL('style_reference.py', import.meta.url));
+export function measureStyle(reference, views, out) {
+  const read = async () => {
+    const data = JSON.parse(await fs.readFile(out, 'utf8'));
+    if (!data.ok || !data.profile || !Object.keys(views).every(k => data.views?.[k])) {
+      throw Error('Incomplete style comparison / 画风对照数据不完整');
+    }
+    return data;
+  };
+  return artifact({reference, views}, [styleScript, reference, ...Object.values(views)], [out], async () => {
+    const python = await findVisionPython();
+    await promisify(execFile)(python, [styleScript, '--reference', reference, '--views-json', JSON.stringify(views), '--out', out],
+      {windowsHide:true, timeout:90000, env:{...process.env, PYTHONUTF8:'1'}});
+    return read();
+  }, read);
 }
 
 export function generateBboxLocatorAndCrop(o) {

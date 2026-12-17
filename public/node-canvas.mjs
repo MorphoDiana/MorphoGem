@@ -14,6 +14,7 @@ import {
   splitAuditPassed,
   splitAuditFresh,
   viewsAuditPassed,
+  frontPhase,
   getViewKeysForNode,
   viewsAuditFresh,
   HEAD_BODY_RATIO_PRESETS,
@@ -633,6 +634,12 @@ export function initNodeCanvas(hooks) {
       imgEl.hidden = true;
     }
     defEl.replaceChildren();
+    for (const [view, angle] of Object.entries(va.style?.angles || {})) {
+      const row = document.createElement('div');
+      row.className = `ng-defect-item${angle.passed ? '' : ' red'}`;
+      row.textContent = `${view} · ${tr('结构','Structure')} ${angle.scores.structure} · ${tr('画风','Style')} ${angle.style} · ${tr('配色','Color')} ${angle.color}`;
+      defEl.append(row);
+    }
     for (const [view, note] of Object.entries(va.viewEvidence || {})) {
       const row = document.createElement('div');
       row.className = 'ng-defect-item';
@@ -6087,7 +6094,66 @@ export function initNodeCanvas(hooks) {
       body.append(expandAllBtn, actRow);
 
       const allViewsLoaded = loadedViewCount >= keys.length;
-      if ((allViewsLoaded || isWholeBlueprint) && (node.params?.enableViewsAudit || node.data?.viewsAudit)) {
+      const phase = frontPhase(g, node);
+      const frontReady = phase === 'audit' || phase === 'repair';
+      if (phase !== 'off') {
+        const front = node.data?.frontAudit;
+        const badge = document.createElement('div');
+        badge.className = `ng-scorer-gauge ${phase === 'locked' ? 'pass' : phase === 'repair' ? 'fail' : ''}`;
+        badge.dataset.compactKeep = '1';
+        const name = {generate:tr('先生成正面','Generate front first'), audit:tr('正面待独立审核','Front needs review'),
+          repair:tr('仅返修正面','Repair front only'), locked:tr('正面已锁定','Front locked')}[phase];
+        badge.textContent = name;
+        if (front && ['locked','repair'].includes(phase)) {
+          const s = front.style;
+          badge.textContent += ` · ${tr('结构','Structure')} ${s.structure} · ${tr('配色','Color')} ${s.color} · ${tr('画风','Style')} ${s.style}`;
+          const regions = Object.entries(front.checks?.regions || {}).map(([k,v]) => `${k}: ${v.fidelity} · ${v.candidate}`);
+          if (!front.version) badge.textContent += tr(' · 历史评分', ' · Legacy audit');
+          if (front.rawStructure > s.structure) badge.textContent += tr(' · 局部扣分', ' · Region cap');
+          if (front.measured?.geometry?.upperHoles?.count) badge.textContent += tr(' · 已核查上部镂空',' · Upper cutouts checked');
+          badge.title = [front.evidence, ...regions, ...(front.defects || []).map(d => d?.cause), ...(front.repairActions || [])].filter(Boolean).join('\n');
+          if (front.measured?.reasons?.includes('global_washout')) {
+            badge.textContent += tr(' · 整体偏亮、褪色', ' · Washed out');
+          }
+        }
+        if (node.data.lastRejected?.key) {
+          badge.textContent += ` · ${node.data.lastRejected.key} ${tr('新图退步，已恢复较优版本','Restored better version')}`;
+        }
+        body.append(badge);
+        if (node.data.previousViewSet?.front) {
+          const restore = document.createElement('button');
+          restore.type = 'button';
+          restore.className = 'ng-btn subtle';
+          restore.textContent = tr('切换回上组视图并重新审核', 'Restore previous set for review');
+          restore.disabled = isNodeLocked(node.id);
+          restore.onclick = () => {
+            if (isNodeLocked(node.id)) return;
+            pushUndo();
+            [node.data.views, node.data.previousViewSet] = [node.data.previousViewSet, node.data.views];
+            node.data.confirmed = false;
+            node.data.completedStamp = '';
+            node.data.frontAudit = node.data.viewsAudit = null;
+            delete node.data.frontBaseline;
+            delete node.data.repairBaseline;
+            delete node.data.lastRejected;
+            delete node.data.lastRepairKey;
+            hooks.changed();
+            render();
+          };
+          body.append(restore);
+        }
+        if (phase === 'generate' || phase === 'repair') singleReqBtn.textContent = name;
+        if (node.data.repairBaseline) {
+          singleReqBtn.textContent = tr('复评本轮返修视角','Review repaired view');
+          singleReqBtn.onclick = () => hooks.runAgyMaster?.({intentStage:'scoring', targetNodeIds:[node.id]});
+        }
+        if (phase === 'audit') {
+          singleReqBtn.textContent = tr('先审正面并继续做视图', 'Review front and continue');
+          singleReqBtn.onclick = () => hooks.runAgyMaster?.({intentStage:'views', targetNodeIds:[node.id],
+            userMessage:tr('先独立审核现有正面，未达标仅返修正面，锁定后再补齐并审核整组视图。', 'Review the front independently first. Repair only the front until locked, then complete and review the set.')});
+        }
+      }
+      if ((allViewsLoaded || isWholeBlueprint || frontReady) && (node.params?.enableViewsAudit || node.data?.viewsAudit)) {
         const va = node.data?.viewsAudit;
         const vaFresh = viewsAuditFresh(node, g);
         if (va && vaFresh) {
@@ -6115,6 +6181,11 @@ export function initNodeCanvas(hooks) {
           `;
           const mPills = document.createElement('div');
           mPills.className = 'ng-scorer-metrics';
+          if (va.style) {
+            const style = document.createElement('span');
+            style.textContent = `${tr('画风','Style')} ${va.style.style} · ${tr('配色','Color')} ${va.style.color}`;
+            mPills.append(style);
+          }
           if (va.dimensionScores?.design_fidelity != null) {
             const fidelity = document.createElement('span');
             fidelity.textContent = `${tr('原图还原', 'Fidelity')}: ${va.dimensionScores.design_fidelity}%`;
@@ -6172,8 +6243,8 @@ export function initNodeCanvas(hooks) {
         scoreViewsBtn.dataset.allowWhenLocked = '1';
         scoreViewsBtn.dataset.compactKeep = '1';
         scoreViewsBtn.style.justifyContent = 'center';
-        scoreViewsBtn.disabled = !allViewsLoaded || Boolean(hooks.session?.()?.isRequestingViews?.());
-        scoreViewsBtn.textContent = !allViewsLoaded
+        scoreViewsBtn.disabled = (!allViewsLoaded && !frontReady) || Boolean(hooks.session?.()?.isRequestingViews?.());
+        scoreViewsBtn.textContent = frontReady ? tr('正面审核 · 结构 / 配色 / 画风', 'Review front · Structure / Color / Style') : !allViewsLoaded
           ? tr(`整机评分 · 等待视图 (${loadedViewCount}/${keys.length})`, `Whole-model audit · Waiting (${loadedViewCount}/${keys.length})`)
           : isWholeBlueprint
             ? (vaFresh ? tr('🎯 重新评分：整机正交多视图', '🎯 Re-score whole-model views') : tr('🎯 整机正交多视图评分', '🎯 Score whole-model views'))
@@ -6209,12 +6280,12 @@ export function initNodeCanvas(hooks) {
         confirmBalBtn.className = 'ng-btn ng-confirm-design-btn ' + (isConfirmed ? 'emerald' : 'amber');
         confirmBalBtn.dataset.compactKeep = '1';
         confirmBalBtn.style.justifyContent = 'center';
-        confirmBalBtn.disabled = !loadedAll;
+        confirmBalBtn.disabled = !loadedAll || (!isConfirmed && phase !== 'off' && !viewsAuditPassed(node, g));
         confirmBalBtn.textContent = isConfirmed
           ? tr('✅ 整机视图已确认定稿 · 下游自动拆件已解锁（点击撤回）', '✅ Confirmed Whole-Views · Auto-Split Unlocked (Revoke)')
           : loadedAll
             ? node.params?.enableViewsAudit && !viewsAuditPassed(node, g)
-              ? tr('手动定稿（跳过未通过的整机评分）', 'Approve manually without a passing audit')
+              ? tr('整机视图审核通过后可定稿', 'Pass the full review before approval')
               : tr('✓ 确认整机多视图定稿（解锁下游自动拆件）', '✓ Confirm Whole-Model Views (Unlock Auto-Split)')
             : tr('⏳ 待生成全部整机视图后确认定稿', '⏳ Generate All Whole Views Before Confirm');
         confirmBalBtn.onclick = () => {

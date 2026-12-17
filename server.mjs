@@ -15,6 +15,8 @@ import {
   getPreviewGlbPath,
 } from './server-blender.mjs';
 import {createSessionManager} from './server-ai-session.mjs';
+import {imageSettings, imageSettingsPatch, probeBanana} from './server-banana.mjs';
+import {schedulerSettings, schedulerSettingsPatch} from './public/scheduler-settings.mjs';
 import {
   createAgySessionManager,
   findAgyCliExecutable,
@@ -115,6 +117,14 @@ function sanitizeStageMap(raw, {allowedValues = null, maxLen = 120} = {}) {
 
 const VALID_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 
+      if (pathname === '/api/system/banana-status' && req.method === 'POST') {
+        if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
+        const body = await readJsonBody(req);
+        try {
+          return sendJson(200, await probeBanana(body.bananaPath));
+        } catch (err) { return sendJson(400, {ok:false, error:err.message}); }
+      }
+
       if (pathname === '/api/system/settings' && req.method === 'GET') {
         if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
         const rawCfg = await readSystemSettings();
@@ -124,6 +134,8 @@ const VALID_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
         ]);
         return sendJson(200, {
           ok: true,
+          ...imageSettings(rawCfg),
+          scheduler: schedulerSettings(rawCfg),
           configuredRaw: rawCfg.blenderPath || '',
           blenderPath: blenderPath || '',
           blenderValid: Boolean(blenderPath),
@@ -147,7 +159,13 @@ const VALID_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
         if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
         const body = await readJsonBody(req);
         const rawExisting = await readSystemSettings();
-        const patch = {};
+        let patch;
+        try {
+          patch = {
+            ...schedulerSettingsPatch(body, rawExisting),
+            ...await imageSettingsPatch(body, rawExisting),
+          };
+        } catch (err) { return sendJson(400, {ok:false, error:err.message}); }
 
         if ('blenderPath' in body) {
           const rawInput = String(body.blenderPath || '').trim();
@@ -243,6 +261,8 @@ const VALID_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
         ]);
         return sendJson(200, {
           ok: true,
+          ...imageSettings(merged),
+          scheduler: schedulerSettings(merged),
           agyConfiguredRaw: merged.agyCliPath || '',
           blenderPath: blenderPath || '',
           blenderValid: Boolean(blenderPath),
