@@ -742,6 +742,106 @@ def _erode_2px(mask: np.ndarray) -> np.ndarray:
     return cur
 
 
+def _reference_comparison(path, projection, loaded, stats):
+    """Screen for contradictions, not identity. Alpha says nothing about camera pose."""
+    result = {'status': 'unavailable', 'reason': 'no_reference', 'projection': projection,
+              'background': None, 'crop_risk': None, 'per_view': {}}
+    if path is None:
+        return result
+    with Image.open(path) as image:
+        rgba, mask = _extract_fg_mask(image)
+    h, w = mask.shape
+    x0, y0, x1, y1 = _tight_bbox(mask)
+    transparent = float((rgba[:, :, 3] < 24).mean()) >= 0.03
+    result.update(status='inconclusive', background='transparent' if transparent else 'opaque_or_uncertain',
+                  crop_risk=min(x0, y0, w - x1, h - y1) <= 1 if transparent and mask.any() else None)
+    if not transparent:
+        return dict(result, reason='no_reliable_alpha')
+    if min(x1 - x0, y1 - y0) < 12 or int(mask.sum()) < 100:
+        return dict(result, reason='insufficient_foreground')
+    if result['crop_risk']:
+        return dict(result, reason='possible_crop')
+    if projection == 'perspective':
+        return dict(result, reason='perspective_not_comparable')
+
+    def palette(arr, bbox):
+        # Bounded sampling; ignore transparent RGB and antialiased borders.
+        patch = _tight_crop_rgba(arr, bbox, 96)
+        colors = patch[:, :, :3][patch[:, :, 3] >= 192].astype(np.float32)
+        if len(colors) < 100:
+            return None
+        center = np.median(colors, axis=0)
+        coverage = float((np.linalg.norm(colors - center, axis=1) <= 48).mean())
+        return center, coverage
+
+    ref_palette = palette(rgba, [x0, y0, x1, y1])
+    if ref_palette is None:
+        return dict(result, reason='insufficient_opaque_pixels')
+    ref_color, ref_share = ref_palette
+    result.update(bbox=[x0, y0, x1, y1], median_rgb=ref_color.tolist(), dominant_share=round(ref_share, 3))
+    for key in ('front', 'back', 'side', 'left', 'right'):
+        if key not in loaded:
+            continue
+        arr, fg = loaded[key]
+        st = stats[key]
+        a, b, c, d = st['bbox']
+        if not st['alpha_mask'] or min(a, b, st['w'] - c, st['h'] - d) <= 1 or min(c - a, d - b) < 12:
+            return dict(result, reason=f'unreliable_{key}_mask')
+        colors = palette(arr, st['bbox'])
+        if colors is None:
+            return dict(result, reason=f'insufficient_{key}_pixels')
+        color, share = colors
+        ga, gb = _fit_pair_crops(mask[y0:y1, x0:x1], fg[b:d, a:c])
+        iou = max(_mask_iou_pct(ga, gb), _mask_iou_pct(ga, np.fliplr(gb)))
+        distance = float(np.linalg.norm(ref_color - color))
+        # Different lighting, pose, or a different visible face alone is not a contradiction.
+        conflict = (iou < 84 and distance > 150 and min(ref_share, share) >= 0.75
+                    and min(float(np.ptp(ref_color)), float(np.ptp(color))) >= 65
+                    and float(np.linalg.norm((ref_color - ref_color.mean()) - (color - color.mean()))) > 140)
+        result['per_view'][key] = {'silhouette_iou_pct': round(iou, 1), 'color_distance_rgb': round(distance, 1),
+                                   'median_rgb': color.tolist(), 'dominant_share': round(share, 3), 'conflict': conflict}
+    # Unknown projection: require independent color AND silhouette disagreement in every elevation.
+    mismatch = all(v['conflict'] for v in result['per_view'].values())
+    return dict(result, status='mismatch' if mismatch else 'compared',
+                reason='joint_color_and_shape_conflict' if mismatch else 'no_conclusive_conflict')
+
+
+def _three_view_geometry(loaded, stats, row_w, pair, defects):
+    """Depth is independent of front width. Only occupied Z levels must agree."""
+    side = next(k for k in ('side', 'left', 'right') if k in stats)
+    fs, ss = stats['front'], stats[side]
+    result = {'side_key': side, 'side_bbox': ss['bbox'], 'front_back_iou_pct': pair['mirror_iou_pct']}
+
+    def report(code, view, cause, fix, blocking=True):
+        defects.append({'code': code, 'view': view, 'bbox': stats[view]['bbox'], 'blocking': blocking,
+                        'severity': 0.9 if blocking else 0.55, 'cause': cause, 'fixAction': fix})
+
+    if pair['mirror_iou_pct'] < 72 and not pair['wrong_orientation']:
+        report('FRONT_BACK_GEOMETRY_MISMATCH', 'back', f'Mirrored back vs front IoU={pair["mirror_iou_pct"]}%.',
+               'Match the front silhouette and width at the same elevation scale.')
+    if ss['bw'] < 4 or ss['bh'] < 8 or ss['fg_ratio'] > 0.99:
+        report('SIDE_DEGENERATE', side, f'Unresolved side silhouette: {ss["bw"]}x{ss["bh"]} px, fill={ss["fg_ratio"]:.3f}.',
+               'Supply a higher resolution side with a visible transparent margin.')
+    pf, pb, ps = (row_w[k] > 0.02 for k in ('front', 'back', side))
+    bad = np.flatnonzero((pf == pb) & (pf != ps)).tolist()
+    result['inconsistent_z_bins_32_top_down'] = bad
+    if len(bad) >= 4:
+        report('SIDE_Z_GAP', side, f'Side occupancy differs from both front and back in 32 top-down Z bins: {bad}.',
+               'Check missing or extra side bands at the listed heights; preserve real gaps.')
+    # A plain sphere or box may legitimately have identical projections. Flag only detailed copies for review.
+    if abs(fs['aspect'] / ss['aspect'] - 1) < 0.02 and fs['alpha_mask'] and ss['alpha_mask']:
+        front = _tight_crop_rgba(loaded['front'][0], fs['bbox'])
+        profile = _tight_crop_rgba(loaded[side][0], ss['bbox'])
+        inner = _erode_2px(front[:, :, 3] >= 192)
+        if inner.sum() >= 100 and front[inner, :3].std(axis=0).max() > 20:
+            diff = min(float(np.abs(front.astype(float) - candidate).mean()) for candidate in (profile, np.fliplr(profile)))
+            result['front_side_rgba_mae'] = round(diff, 2)
+            if diff < 1:
+                report('SIDE_FRONT_CLONE', side, f'Near-identical detailed front and side crops (RGBA MAE={diff:.2f}).',
+                       'Verify side-specific features against the reference; symmetry may be legitimate.', False)
+    return result
+
+
 def build_views_audit_board(
     views_json: Path,
     out_board: Path,
@@ -751,19 +851,27 @@ def build_views_audit_board(
     part_name: str = '',
     threshold: float = 85.0,
     symmetry_x: bool = False,
+    reference_projection: str = 'unknown',
 ) -> dict:
-    raw_map = json.loads(views_json.read_text(encoding='utf-8')) if views_json.is_file() else {}
-    views_order = [k for k in ('front', 'back', 'left', 'right', 'side', 'top', 'bottom') if isinstance(raw_map.get(k), str) and Path(raw_map[k]).is_file()]
-    if not views_order:
-        raise ValueError('No valid view image files supplied for views-audit-board.')
+    if np is None:
+        raise RuntimeError('NumPy is required for views-audit-board.')
+    raw_map = json.loads(views_json.read_text(encoding='utf-8'))
+    views_order = [k for k in ('front', 'back', 'left', 'right', 'side', 'top', 'bottom') if k in raw_map]
+    keys = set(views_order)
+    elevations = {'front', 'back', 'left', 'right'}
+    if not (keys in (elevations, elevations | {'top', 'bottom'}) or
+            (len(keys) == 3 and {'front', 'back'} <= keys and keys & {'left', 'right', 'side'})):
+        raise ValueError('Incomplete views: expected front, back and one side, or a complete 4/6-view set.')
 
     loaded = {}
     crops = {}
     stats = {}
     fg_masks = {}
     for vk in views_order:
-        im = Image.open(raw_map[vk])
-        rgba_arr, mask = _extract_fg_mask(im)
+        with Image.open(raw_map[vk]) as im:
+            if min(im.size) < 8:
+                raise ValueError(f'{vk}: insufficient resolution for views audit ({im.size}).')
+            rgba_arr, mask = _extract_fg_mask(im)
         h, w = mask.shape
         x0, y0, x1, y1 = _tight_bbox(mask)
         bw, bh = max(1, x1 - x0), max(1, y1 - y0)
@@ -782,6 +890,7 @@ def build_views_audit_board(
             'bw': bw, 'bh': bh,
             'aspect': bw / float(bh),
             'fg_ratio': float(mask.mean()),
+            'alpha_mask': float((rgba_arr[:, :, 3] < 24).mean()) >= 0.03,
         }
 
     auto_defects = []
@@ -790,7 +899,7 @@ def build_views_audit_board(
     for vk, st in stats.items():
         if st['w'] > 4 and st['h'] > 4 and st['fg_ratio'] < 0.002:
             auto_defects.append({
-                'code': 'EMPTY_OR_BLANK_VIEW',
+                'code': 'EMPTY_OR_BLANK_VIEW', 'blocking': True,
                 'severity': 0.95,
                 'view': vk,
                 'cause': f'View {vk} foreground ratio is near zero ({st["fg_ratio"]:.4f}).',
@@ -974,7 +1083,8 @@ def build_views_audit_board(
         if canvas_z_align_pct < 82.0:
             worst_z = max(elev_keys, key=lambda k: abs(stats[k]['ny0'] - stats[elev_keys[0]]['ny0']) + abs(stats[k]['ny1'] - stats[elev_keys[0]]['ny1']))
             auto_defects.append({
-                'code': 'Z_LEVEL_MISALIGNED',
+                'code': 'Z_LEVEL_MISALIGNED', 'blocking': canvas_z_align_pct < 60.0,
+                'bbox': stats[worst_z]['bbox'],
                 'severity': 0.80,
                 'view': worst_z,
                 'cause': f'Elevation baseline spread too large (canvas_z_align={canvas_z_align_pct:.1f}%, outlier={worst_z}).',
@@ -1122,6 +1232,22 @@ def build_views_audit_board(
     )
     if janus_back_clone:
         quant_score_pct = min(quant_score_pct, 69.0)
+    three_geometry = None
+    if len(views_order) == 3:
+        three_geometry = _three_view_geometry(loaded, stats, row_w, pair_details['front_back'], auto_defects)
+    comparison = _reference_comparison(design_path, reference_projection, loaded, stats)
+    if comparison['status'] == 'mismatch':
+        front = comparison['per_view']['front']
+        auto_defects.append({
+            'code': 'REFERENCE_APPEARANCE_MISMATCH', 'severity': 0.95, 'blocking': True,
+            'view': 'front', 'bbox': stats['front']['bbox'], 'affected_views': elev_keys,
+            'cause': f'All elevations contradict reference color and shape (front RGB distance={front["color_distance_rgb"]}, silhouette IoU={front["silhouette_iou_pct"]}%).',
+            'fixAction': 'Verify the reference and camera pose, then restore the source palette and silhouette across elevations.',
+        })
+        suspect_set.update(elev_keys)
+    if any(d.get('blocking') for d in auto_defects):
+        quant_score_pct = min(quant_score_pct, 59.0)
+    suspect_set.update(d['view'] for d in auto_defects)
     suspect_views = sorted(suspect_set)
 
     # Render 1536x1040 2-Row Diagnostic Board PNG
@@ -1145,7 +1271,7 @@ def build_views_audit_board(
     # Row 1: Optional Ref Design + up to 4 Elevation Views with continuous horizontal Z projection rails
     row1_items = []
     if design_path and design_path.is_file():
-        row1_items.append(('REF DESIGN', Image.open(design_path), None, None))
+        row1_items.append((f'REF: {comparison["status"]}', Image.open(design_path), None, None))
     for vk in ('front', 'back', 'left', rk_hull):
         if vk and vk in loaded:
             rgba_arr, mask = loaded[vk]
@@ -1298,6 +1424,9 @@ def build_views_audit_board(
         'part_id': part_id,
         'part_name': part_name,
         'quant_score_pct': quant_score_pct,
+        'reference_comparison': comparison,
+        'three_view_geometry': three_geometry,
+        'view_stats': stats,
         'threshold': float(threshold),
         'symmetry_x': bool(symmetry_x),
         'mirror_pair_score_pct': round(mirror_pair_score_pct, 1),
@@ -1374,6 +1503,7 @@ def main() -> None:
     p_va.add_argument('--out-board', required=True)
     p_va.add_argument('--out-metrics', default='')
     p_va.add_argument('--design', default='')
+    p_va.add_argument('--reference-projection', choices=('unknown', 'perspective', 'orthographic'), default='unknown')
     p_va.add_argument('--part-id', default='part')
     p_va.add_argument('--part-name', default='')
     p_va.add_argument('--threshold', type=float, default=85.0)
@@ -1420,6 +1550,7 @@ def main() -> None:
             part_name=args.part_name,
             threshold=args.threshold,
             symmetry_x=bool(args.symmetry_x),
+            reference_projection=args.reference_projection,
         )
         print(json.dumps(out, ensure_ascii=True))
 

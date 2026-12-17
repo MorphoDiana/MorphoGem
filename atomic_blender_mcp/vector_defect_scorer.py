@@ -6,21 +6,23 @@ Evaluates 3D modeling candidates against upstream 4/6 orthographic reference blu
   - Stage 3 `material` : Full Stylized PBR + Dual-Scale Colored AO 5D Scorer (Sil/Edge/Col/Spec/Bump)
 
 Outputs a high-contrast visual diagnostic audit board PNG + ranked machine-readable JSON defects
-so the BlenderMCP Agent can iterate in a closed loop until `score >= target_score`.
+so the BlenderMCP Agent can iterate until `passed` (not merely a high mean score).
 """
 
 from __future__ import annotations
 
 import json
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
 from .strict_structure_scorer import (
+    _compare_framing,
     _extract_raw_rgba,
+    _foreground,
     _normalize_to_canvas,
     build_strict_structure_board,
 )
@@ -41,22 +43,27 @@ def _prepare_pair_rgb_mask(
     eval_size: int = 512,
     normalize_bbox: bool = True,
     bg_rgb: Tuple[int, int, int] = (241, 243, 255),
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Load `(ref_rgb, ref_mask, ren_rgba)` optionally bbox-normalized for standalone MorphoGem parts."""
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Load foregrounds and retain framing diagnostics before independent normalization."""
     ref_comp, ref_mask = _extract_raw_rgba(ref_path)
     ren_comp, ren_mask = _extract_raw_rgba(ren_path)
+    ref_mask, ref_box = _foreground(ref_mask)
+    ren_mask, ren_box = _foreground(ren_mask)
+    geometry = _compare_framing(ref_box, ren_box)
 
     if normalize_bbox:
-        ref_rgb, ref_mask = _normalize_to_canvas(ref_comp, ref_mask, eval_size=eval_size, margin=0.08)
-        ren_rgb, ren_mask = _normalize_to_canvas(ren_comp, ren_mask, eval_size=eval_size, margin=0.08)
+        ref_rgb, ref_mask = _normalize_to_canvas(ref_comp, ref_mask, ref_box["bbox_xywh"], eval_size=eval_size)
+        ren_rgb, ren_mask = _normalize_to_canvas(ren_comp, ren_mask, ren_box["bbox_xywh"], eval_size=eval_size)
         # Re-composite cleanly onto requested bg_rgb and construct synthetic RGBA for score_view_vector_5d
         bg = np.array(bg_rgb, dtype=np.uint8)[None, None, :]
         ref_rgb = np.where(ref_mask[:, :, None], ref_rgb, bg)
         ren_rgba = np.zeros((eval_size, eval_size, 4), dtype=np.uint8)
         ren_rgba[:, :, :3] = ren_rgb
         ren_rgba[:, :, 3] = np.where(ren_mask, 255, 0).astype(np.uint8)
-        return ref_rgb, ref_mask, ren_rgba
+        return ref_rgb, ref_mask, ren_rgba, geometry
 
+    if ref_mask.shape != ren_mask.shape:
+        raise ValueError("raw reference and render dimensions differ; enable normalize_bbox")
     ref_raw = np.array(Image.open(ref_path).convert("RGBA"), dtype=np.uint8)
     if (ref_raw[:, :, 3] < 20).mean() > 0.05:
         ref_rgb, ref_mask = _to_composite_rgb(ref_raw, bg_rgb=bg_rgb)
@@ -68,7 +75,7 @@ def _prepare_pair_rgb_mask(
         )
         ref_mask = np.linalg.norm(ref_rgb.astype(np.float32) - bg_c[None, None, :], axis=2) > 22.0
     ren_rgba = np.array(Image.open(ren_path).convert("RGBA"), dtype=np.uint8)
-    return ref_rgb, ref_mask, ren_rgba
+    return ref_rgb, ref_mask, ren_rgba, geometry
 
 
 def score_view_vector_5d(
@@ -337,7 +344,7 @@ def score_view_vector_5d(
 def build_vector_defect_report_board(
     view_pairs: Dict[str, Tuple[str, str]],
     out_board_path: str,
-    out_json_path: str,
+    out_json_path: Optional[str],
     cam: Optional[OrthoCameraSpec] = None,
     tile_size: int = 512,
     bg_rgb: Tuple[int, int, int] = (241, 243, 255),
@@ -350,16 +357,17 @@ def build_vector_defect_report_board(
     all_defects = []
 
     for vname, (ref_p, ren_p) in view_pairs.items():
-        if not (os.path.isfile(ref_p) and os.path.isfile(ren_p)):
-            continue
-        ref_rgb, ref_mask, ren_rgba = _prepare_pair_rgb_mask(
-            ref_p, ren_p, eval_size=tile_size, normalize_bbox=normalize_bbox, bg_rgb=bg_rgb
-        )
+        try:
+            ref_rgb, ref_mask, ren_rgba, geometry = _prepare_pair_rgb_mask(
+                ref_p, ren_p, eval_size=tile_size, normalize_bbox=normalize_bbox, bg_rgb=bg_rgb
+            )
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "passed": False, "failed_views": [vname], "error": f"{vname}: {exc}"}
         res = score_view_vector_5d(
             vname, ref_rgb, ref_mask, ren_rgba, cam=cam, bg_rgb=bg_rgb, stage_mode=stage_mode
         )
         rows.append(res)
-        report_views[vname] = {"scores": res["scores"], "defects": res["defects"]}
+        report_views[vname] = {"scores": res["scores"], "defects": res["defects"], "geometry": geometry}
         all_defects.extend(res["defects"])
 
     if not rows:
@@ -386,9 +394,10 @@ def build_vector_defect_report_board(
         "views": report_views,
         "ranked_defect_checklist": all_defects,
     }
-    os.makedirs(os.path.dirname(os.path.abspath(out_json_path)), exist_ok=True)
-    with open(out_json_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
+    if out_json_path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json_path)), exist_ok=True)
+        with open(out_json_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, ensure_ascii=False)
     return summary
 
 
@@ -401,8 +410,13 @@ def evaluate_model_stage(
     target_score: float = 88.0,
     eval_size: int = 512,
     normalize_bbox: bool = True,
+    expected_views: Optional[Sequence[str]] = None,
 ) -> dict:
     """Unified 3-stage quantitative scorer for MorphoGem (`clay` -> `coloring` -> `material`).
+
+    By default require the union of both maps. Pass the upstream specification
+    explicitly to detect a view omitted from both maps. Inputs must be aligned
+    orthographic canvases; normalization affects appearance scores, not framing.
 
     - `clay`: Pure-structure & surface-curvature V2 scorer (`strict_structure_scorer.py`), zero color bias.
     - `coloring`: Albedo & semantic residual scorer (`0.48*Col + 0.28*Sil + 0.24*Edge`, CIELAB ΔE).
@@ -411,79 +425,89 @@ def evaluate_model_stage(
     norm_stage = stage if stage in ("clay", "coloring", "material") else "clay"
     os.makedirs(out_dir, exist_ok=True)
     view_order = ("front", "left", "right", "back", "top", "bottom", "side")
-    view_pairs: Dict[str, Tuple[str, str]] = {}
-    for v in view_order:
-        rp = ref_view_paths.get(v)
-        mp = render_view_paths.get(v)
-        if rp and mp and os.path.isfile(rp) and os.path.isfile(mp):
-            view_pairs[v] = (rp, mp)
-    for v, rp in ref_view_paths.items():
-        if v not in view_pairs and v in render_view_paths:
-            mp = render_view_paths[v]
-            if os.path.isfile(rp) and os.path.isfile(mp):
-                view_pairs[v] = (rp, mp)
+    if expected_views is None:
+        keys = dict.fromkeys([*ref_view_paths, *render_view_paths])
+        expected = [v for v in view_order if v in keys] + [v for v in keys if v not in view_order]
+    else:
+        expected = list(dict.fromkeys(expected_views))
 
-    if not view_pairs:
-        return {"ok": False, "error": "No matching reference & render view pairs provided."}
+    def incomplete(reasons: List[str], failed: List[str]) -> dict:
+        return {
+            "ok": False, "passed": False, "stage": norm_stage,
+            "expected_views": expected, "views_evaluated": [], "failed_views": failed,
+            "failure_reasons": reasons, "error": "; ".join(reasons),
+        }
+
+    if not expected:
+        return incomplete(["No expected views provided"], [])
+    if not 0 <= target_score <= 100:
+        return incomplete(["target_score must be in [0, 100]"], [])
+    missing = {}
+    for v in expected:
+        for label, paths in (("reference", ref_view_paths), ("render", render_view_paths)):
+            path = paths.get(v)
+            if not isinstance(path, (str, os.PathLike)) or not os.path.isfile(path):
+                missing.setdefault(v, []).append(label)
+    if missing:
+        return incomplete([f"{v}: missing {' and '.join(labels)}" for v, labels in missing.items()], list(missing))
+    view_pairs = {v: (ref_view_paths[v], render_view_paths[v]) for v in expected}
 
     board_path = os.path.abspath(os.path.join(out_dir, f"{norm_stage}_audit_board.png"))
     json_path = os.path.abspath(os.path.join(out_dir, f"{norm_stage}_audit_report.json"))
 
+    board_args = dict(view_pairs=view_pairs, out_board_path=board_path, out_json_path=None,
+                      normalize_bbox=normalize_bbox)
     if norm_stage == "clay":
-        raw = build_strict_structure_board(
-            part_id=part_name,
-            view_pairs=view_pairs,
-            out_board_path=board_path,
-            out_json_path=json_path,
-            eval_size=eval_size,
-            normalize_bbox=normalize_bbox,
-        )
-        mean_sc = raw.get("mean_scores", {})
-        score = round(float(mean_sc.get("strict_overall_pct", 0.0)), 1)
-        defects: List[dict] = []
-        surface_defects: List[dict] = []
-        for vdata in (raw.get("views") or {}).values():
-            defects.extend(vdata.get("defects") or [])
-            surface_defects.extend(vdata.get("surface_defects") or [])
-        defects.sort(key=lambda d: float(d.get("severity", 0.0)), reverse=True)
-        surface_defects.sort(key=lambda d: float(d.get("severity", 0.0)), reverse=True)
-        return {
-            "ok": True,
-            "stage": "clay",
-            "part_name": part_name,
-            "views_evaluated": list(view_pairs.keys()),
-            "score": score,
-            "target_score": round(float(target_score), 1),
-            "passed": bool(score >= float(target_score)),
-            "metrics": mean_sc,
-            "defects": defects[:8],
-            "surface_defects": surface_defects[:8],
-            "board_path": board_path,
-            "json_path": json_path,
-        }
+        raw = build_strict_structure_board(part_id=part_name, eval_size=eval_size, **board_args)
+        score_key = "strict_overall_pct"
+    else:
+        raw = build_vector_defect_report_board(tile_size=eval_size, stage_mode=norm_stage, **board_args)
+        score_key = "overall_pct"
+    if not raw.get("ok"):
+        return incomplete([raw["error"]], raw.get("failed_views", expected))
+    views = raw["views"]
+    omitted = [v for v in expected if v not in views]
+    if omitted:
+        return incomplete([f"{v}: not evaluated" for v in omitted], omitted)
 
-    raw = build_vector_defect_report_board(
-        view_pairs=view_pairs,
-        out_board_path=board_path,
-        out_json_path=json_path,
-        tile_size=eval_size,
-        normalize_bbox=normalize_bbox,
-        stage_mode=norm_stage,
-    )
-    mean_sc = raw.get("mean_scores", {})
-    score = round(float(mean_sc.get("overall_pct", 0.0)), 1)
-    defects = list(raw.get("ranked_defect_checklist") or [])[:8]
+    # A mean remains useful for ranking iterations, but cannot certify any one view.
+    view_scores = {v: data["scores"][score_key] for v, data in views.items()}
+    geometry_limits = {"aspect_error_pct": 10, "extent_error_pct": 12, "center_error_pct": 8}
+    failures = []
+    failed_views = []
+    for v, data in views.items():
+        reasons = []
+        if not view_scores[v] >= target_score:
+            reasons.append(f"{score_key}={view_scores[v]} < {target_score}")
+        if norm_stage == "clay" and data.get("passed_strict") is not True:
+            reasons.extend(data.get("strict_failures") or ["passed_strict=false"])
+        for key, limit in geometry_limits.items():
+            error = data["geometry"][key]
+            if error > limit + 1e-9:
+                reasons.append(f"{key}={error:.2f} > {limit}")
+        data["passed"] = not reasons
+        data["failure_reasons"] = reasons
+        if reasons:
+            failed_views.append(v)
+            failures.extend(f"{v}: {reason}" for reason in reasons)
+
+    acceptance = {
+        "stage": norm_stage, "expected_views": expected, "views_evaluated": list(views),
+        "score": round(float(raw["mean_scores"][score_key]), 1), "target_score": float(target_score),
+        "passed": not failures, "failed_views": failed_views, "failure_reasons": failures,
+        "view_scores": view_scores, "min_view_score": min(view_scores.values()),
+        "normalize_bbox": normalize_bbox, "geometry_limits": geometry_limits,
+    }
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump({**raw, **acceptance}, f, indent=2, ensure_ascii=False)
+
+    def ranked(key: str) -> List[dict]:
+        items = [item for data in views.values() for item in data.get(key, [])]
+        return sorted(items, key=lambda d: float(d.get("severity", 0.0)), reverse=True)[:8]
+
     return {
-        "ok": True,
-        "stage": norm_stage,
-        "part_name": part_name,
-        "views_evaluated": list(view_pairs.keys()),
-        "score": score,
-        "target_score": round(float(target_score), 1),
-        "passed": bool(score >= float(target_score)),
-        "metrics": mean_sc,
-        "defects": defects,
-        "surface_defects": [],
-        "board_path": board_path,
-        "json_path": json_path,
+        **acceptance, "ok": True, "part_name": part_name, "metrics": raw["mean_scores"],
+        "view_geometry": {v: data["geometry"] for v, data in views.items()},
+        "defects": ranked("defects"), "surface_defects": ranked("surface_defects"),
+        "board_path": board_path, "json_path": json_path,
     }

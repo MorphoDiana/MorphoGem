@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
-import {ensureNodeGraph, getNode, resolveDownstreamScorerNode} from '../public/node-graph.mjs';
+import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {auditReferenceNode, auditReferenceSignature, computeViewsSignature, getViewKeysForNode, registerGraphDocument, ensureNodeGraph, getNode, resolveDownstreamScorerNode} from '../public/node-graph.mjs';
 import {applyBlenderStageRegistration, writeViewsAuditToProject} from '../scripts/node-graph-cli.mjs';
 import {buildGraphStatusSummary} from '../public/node-graph-prompts.mjs';
 import {runWriteScoringAudit} from '../scripts/blender-ops-cli.mjs';
@@ -26,7 +27,7 @@ async function fixture(t) {
     return result;
   };
   const save = async () => fs.writeFile(file, (await packProject(project, files)).bytes);
-  return {dir, file, views, model, scorer, score, save};
+  return {dir, file, views, model, scorer, score, save, graph, project, files};
 }
 
 test('material cannot seal missing prerequisites; earlier re-evaluation invalidates dependent approvals', async t => {
@@ -101,14 +102,18 @@ test('audit validates the scored stage and boolean, rolls back auto-advance with
 });
 
 test('views require complete quantitative gates and never fall back from a broken metrics file', async t => {
-  const {file, dir, views, save} = await fixture(t);
+  const {file, dir, views, save, graph, project, files} = await fixture(t);
+  const doc = await registerGraphDocument(project, files, 'test.png', encodeRgbaPng(48, 48, new Uint8Array(48*48*4).fill(180)));
+  auditReferenceNode(graph, views).data.image = doc;
+  views.data.views = Object.fromEntries(getViewKeysForNode(views).map(k => [k, doc]));
   await save();
   const original = await fs.readFile(file);
   const json = path.join(dir, 'audit.json');
   const metricsPath = path.join(dir, 'metrics.json');
-  const valid = {quant_score_pct: 95, mirror_pair_score_pct: 95, visual_hull_consistency_pct: 95, xyz_box_closure_pct: 95};
+  const dimensionScores = {cross_view_alignment: 99, mirror_orientation: 99, design_fidelity: 99, ortho_purity: 99, detail_albedo_consistency: 99};
+  const valid = {viewsSignature: computeViewsSignature(views), referenceSignature: auditReferenceSignature(graph, views), quant_score_pct: 95, mirror_pair_score_pct: 95, visual_hull_consistency_pct: 95, xyz_box_closure_pct: 95};
   const write = async (quantMetrics, options) => {
-    await fs.writeFile(json, JSON.stringify({score: 99, quantMetrics}));
+    await fs.writeFile(json, JSON.stringify({score: 99, dimensionScores, quantMetrics}));
     return writeViewsAuditToProject(file, views.id, json, options);
   };
   for (const invalid of [undefined, {}, {...valid, quant_score_pct: '95'}, {...valid, mirror_pair_score_pct: null}, {...valid, xyz_box_closure_pct: 120}]) {

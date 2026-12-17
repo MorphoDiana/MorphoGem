@@ -8,6 +8,10 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
 本技能凝练 `Auto_AI_Model`（`atomic_blender_mcp`）核心工程范式，取代不可控的黑盒网格生成，使用 **Blender 4.2+/5.2+ 原子建模 + 定量图像打分闭环** 按 **「先白模 → 后上色 → 再材质，严格达到目标分数阈值再晋级」** 的三阶段完成高质量三维部件制作。
 
 ## 0. 铁律：阶段顺序门控与阈值闭环
+
+**验收以实际 `passed` 为准，不得用均分推断通过。** `register-blender-stage` 只交付模型，不填自评分。`score-blender-node` 的 `quantPassed` 只是定量结果：全部预期视角须参与并逐张达标，白模还必须通过 `passed_strict` 与归一化前构图检查。检查 `failed_views`、`failure_reasons`，由新的独立打分会话审阅看板并按本轮 `iteration` 执行 `write-scoring-audit`。`apply-uv-coloring` 和 `apply-pbr-material` 默认省略导出前预览，确有需要才加 `--preview`。
+
+**整机成品复核**：接到整机还原验收请求时，在装配完成后运行 `node scripts/assembly-review.mjs <project.mgem> <workDir>`；已有装配文件可加 `--mesh <file.glb>`，已有渲染可重复 `--candidate <image.png>`。核对输出 `sourceImage`、`alignedRender`、`board`、`report` 和 `warnings`，先排除相机和遮罩误差，再分开报告可见轮廓、装配、颜色、材质和明暗偏差。`fitRank` 仅用于选机位，不是质量分数。遮挡面未知，不自动放行。
 1. **绝对禁止跳过白模直接上色**：必须在第一阶段 `clay`（中性粘土白模，零色彩干扰）下把外轮廓、卡尺宽度、倒角棱线和曲面法线做到 `score >= targetScore`，系统自动解锁后才允许进入 `coloring`（上色阶段）与 `material`（材质阶段）。
 2. **禁止低分强行过关**：每一轮建模或材质修改后，必须在隔离的 `scoring` 会话（或直接调用 `score-blender-node`）获取真实分数与 4 列诊断看板图。只要 `score < targetScore` 且未达最大迭代轮数 `maxIterations`，必须在 `clay` / `uv_coloring` 会话读取红框/橙框缺陷报告定点修补后重跑 `scoring` 打分，**直到 `score >= targetScore` 为止**！
 3. **全流程软件内 CLI 执行（无外部 MCP 跨软件依赖）**：所有 BMesh 建模、`UV_LookDev` projection 上色、Dual-Scale AO PBR 材质升级与渲染打分均直接通过 `scripts/blender-ops-cli.mjs` 与 `scripts/node-graph-cli.mjs` 调用本机 `blender.exe --background` 在软件内完成；若用户已开启实时视口桥接（`127.0.0.1:9879`），亦可同步预览。

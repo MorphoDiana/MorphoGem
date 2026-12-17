@@ -33,6 +33,7 @@ def main() -> None:
     ap.add_argument("--eval-size", type=int, default=512)
     ap.add_argument("--ref-json", required=True)
     ap.add_argument("--render-json", required=True)
+    ap.add_argument("--expected-views", help="Comma-separated upstream view keys, e.g. front,left,right,back")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args()
 
@@ -47,6 +48,8 @@ def main() -> None:
         target_score=args.target_score,
         eval_size=args.eval_size,
         normalize_bbox=True,
+        expected_views=(None if args.expected_views is None else
+                        [v.strip() for v in args.expected_views.split(",") if v.strip()]),
     )
     print(json.dumps(res, ensure_ascii=True))
     if not res.get("ok"):

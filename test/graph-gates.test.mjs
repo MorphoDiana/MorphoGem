@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {createNewProject, packProject} from '../public/mgem-project.mjs';
-import {computeViewsSignature, getViewKeysForNode, nodeInputStamp, nodeStatus, resolveUpstreamMeshNode, scorerPassed, splitAuditPassed, viewsAuditPassed} from '../public/node-graph.mjs';
+import {auditReferenceSignature, computeViewsSignature, getViewKeysForNode, nodeInputStamp, nodeStatus, resolveUpstreamMeshNode, scorerPassed, splitAuditPassed, viewsAuditPassed} from '../public/node-graph.mjs';
 import {buildGraphStatusSummary} from '../public/node-graph-prompts.mjs';
 import {createSessionManager} from '../server-ai-session.mjs';
 
@@ -13,6 +13,9 @@ function fixture() {
   const g = p.nodeGraph;
   const sc = g.nodes.find(n => n.type === 'model_scorer');
   const model = resolveUpstreamMeshNode(g, sc.id);
+  const views = g.nodes.find(n => n.type === 'part_views');
+  views.data.views = Object.fromEntries(getViewKeysForNode(views).map(k => [k, {path: `${k}.png`, sha256: k}]));
+  views.data.confirmed = true;
   model.data.candidates = [{id: 'mesh', sha256: 'mesh-1'}];
   Object.assign(sc.params, {targetScore: 88, usePerStageThresholds: false});
   Object.assign(sc.data, {currentScore: 90, targetUsed: 88, evaluatedStage: 'clay', passed: true, completedStamp: nodeInputStamp(g, sc.id)});
@@ -58,10 +61,12 @@ test('split and views gates recheck thresholds, signatures and non-numeric vetoe
   const pd = g.nodes.find(n => n.type === 'part_design');
   const vn = g.nodes.find(n => n.type === 'part_views');
   pd.data.image = {path: 'design.png', sha256: 'a'};
-  pd.data.splitAudit = {imageSha256: 'a', passed: true, score: 90};
+  pd.data.splitAudit = {imageSha256: 'a', passed: true, score: 90, referenceSignature: auditReferenceSignature(g, pd),
+    dimensionScores: {anti_hallucination: 90, topology_layout: 90, proportion_silhouette: 90, assembly_isolation: 90, style_albedo: 90}};
   vn.data.views = Object.fromEntries(getViewKeysForNode(vn).map(k => [k, {path: `${k}.png`, sha256: k}]));
-  vn.data.viewsAudit = {viewsSignature: computeViewsSignature(vn), passed: true, score: 90};
-  assert.ok(splitAuditPassed(pd) && viewsAuditPassed(vn));
+  vn.data.viewsAudit = {viewsSignature: computeViewsSignature(vn), passed: true, score: 90, referenceSignature: auditReferenceSignature(g, vn),
+    dimensionScores: {cross_view_alignment: 90, mirror_orientation: 90, design_fidelity: 90, ortho_purity: 90, detail_albedo_consistency: 90}};
+  assert.ok(splitAuditPassed(pd, g) && viewsAuditPassed(vn, g));
   pd.params.splitThreshold = vn.params.viewsThreshold = 95;
   const nodes = buildGraphStatusSummary(p).nodes;
   assert.equal(nodes.find(n => n.id === pd.id).splitAuditPassed, false);

@@ -21,6 +21,7 @@ import {
   resolveAgySessionStage,
   getViewKeysForNode,
   computeViewsSignature,
+  auditReferenceSignature,
   resolvePartBlueprint,
   nodeInputStamp,
   confirmClayAssemblyAndAdvanceToColoring,
@@ -239,7 +240,10 @@ test('5-stage agy CLI routing & isolated prompts contain zero cross-app MCP / JP
     assert.equal(selWholeAudit.stage, 'scoring');
     assert.equal(selWholeAudit.subStage, 'views_audit');
 
-    bal.data.viewsAudit = {score: 91, passed: true, viewsSignature: computeViewsSignature(bal), defects: []};
+    const visual = {cross_view_alignment: 91, mirror_orientation: 91, design_fidelity: 91, ortho_purity: 91, detail_albedo_consistency: 91};
+    bal.data.viewsAudit = {score: 91, passed: true, viewsSignature: computeViewsSignature(bal), defects: [],
+      referenceSignature: auditReferenceSignature(g, bal), dimensionScores: visual,
+      viewEvidence: Object.fromEntries(getViewKeysForNode(bal).map(k => [k, `${k} contour matched`]))};
     const selWholeConfirm = selectAgyStageExecution(g, null);
     assert.equal(selWholeConfirm.stage, 'views');
     assert.equal(selWholeConfirm.subStage, 'await_confirm');
@@ -260,7 +264,9 @@ test('5-stage agy CLI routing & isolated prompts contain zero cross-app MCP / JP
     assert.equal(selSplitAudit.subStage, 'split_audit');
 
     for (const d of designs) {
-      d.data.splitAudit = {score: 90, threshold: 85, passed: true, imageSha256: d.data.image.sha256, defects: []};
+      d.data.splitAudit = {score: 90, threshold: 85, passed: true, imageSha256: d.data.image.sha256, defects: [],
+        referenceSignature: auditReferenceSignature(g, d),
+        dimensionScores: {anti_hallucination: 90, topology_layout: 90, proportion_silhouette: 90, assembly_isolation: 90, style_albedo: 90}};
       d.data.confirmed = true;
     }
     const selViews = selectAgyStageExecution(g, null);
@@ -296,7 +302,7 @@ test('5-stage agy CLI routing & isolated prompts contain zero cross-app MCP / JP
       pv.data.viewsAudit = {
         score: 92, threshold: 85, passed: true, viewsSignature: computeViewsSignature(pv), defects: [],
         blueprintSignature: resolvePartBlueprint(g, pv)?.signature,
-        dimensionScores: {whole_model_consistency: 92},
+        dimensionScores: {...visual, whole_model_consistency: 92},
       };
     }
     const selClay = selectAgyStageExecution(g, null);
@@ -441,6 +447,9 @@ test('5 isolated agy CLI sessions persist distinct conversationIds, reuse --conv
         pv.data.views[k] = await registerGraphDocument(proj, files, `${pv.id}_${k}.png`, PNG_1X1, `${pv.id}-${k}`);
       }
     }
+    const mesh = await registerGraphDocument(proj, files, 'mock.fbx', Buffer.from('DUMMY_FBX'), models[0].id);
+    models[0].data.candidates = [{...mesh, id: 'c1', resources: []}];
+    models[0].data.selectedId = 'c1';
     scorers[0].data.currentScore = 85.5;
     scorers[0].data.evaluatedStage = 'clay';
     scorers[0].data.passed = false;
@@ -471,7 +480,7 @@ test('5 isolated agy CLI sessions persist distinct conversationIds, reuse --conv
       }
     })().catch(() => {});
 
-    // 4. Run all 5 stages into separate sessions (use userMessage on scoring to skip local Blender render on dummy FBX)
+    // 4. Run all 5 stages into separate sessions (MORPHOGEM_NO_BLENDER mocks local rendering).
     const runStage = async (stage, extra = {}) => {
       const r = await fetch(`${srv.url}/api/agy/run-stage`, {
         method: 'POST',
@@ -610,6 +619,7 @@ bpy.context.collection.objects.link(obj)
         pv.data.views[k].width = 64;
         pv.data.views[k].height = 64;
       }
+      pv.data.confirmed = true; // synthetic projection fixture, intentionally manually approved
       await fs.writeFile(mgemPath, (await packProject(p2, f2)).bytes);
 
       const stageCfg = path.join(tmp, 'stage_cfg.json');
@@ -1493,6 +1503,7 @@ process.stdout.write(JSON.stringify({
     models[0].data.candidates = [{...fbxDoc, id: 'c1', stage: 'clay', resources: []}];
     models[0].data.selectedId = 'c1';
     scorers[0].data.currentScore = 82;
+    for (const pv of views) pv.data.confirmed = true; // routing fixture targets the mesh, not the 1px images
 
     const openRes = await fetch(`${srv.url}/api/session/open`, {
       method: 'POST',
@@ -2284,6 +2295,7 @@ process.stdout.write(JSON.stringify({
     models[0].data.candidates = [{...fbxDoc, id: 'c1', stage: 'clay', resources: []}];
     models[0].data.selectedId = 'c1';
     scorers[0].data.currentScore = 85;
+    for (const pv of views) pv.data.confirmed = true; // routing fixture targets the mesh, not the 1px images
 
     const openRes = await fetch(`${srv.url}/api/session/open`, {
       method: 'POST',

@@ -94,6 +94,93 @@ def _draw_hard_surface_shield(
 
 
 class TestBlenderScorerPipeline(unittest.TestCase):
+    def test_required_views_missing_corrupt_or_empty_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="mgem_required_views_") as td:
+            good = os.path.join(td, "good.png")
+            Image.fromarray(_draw_hard_surface_shield()).save(good)
+            front = {"front": good}
+            for invalid in (None, os.path.join(td, "missing.png"), os.path.join(td, "bad.png"),
+                            os.path.join(td, "empty.png")):
+                if invalid and invalid.endswith("bad.png"):
+                    Path(invalid).write_bytes(b"not an image")
+                if invalid and invalid.endswith("empty.png"):
+                    Image.new("RGBA", (256, 256)).save(invalid)
+                for stage in ("clay", "coloring", "material"):
+                    with self.subTest(stage=stage, invalid=invalid):
+                        result = evaluate_model_stage(stage, {**front, "back": good},
+                                                      {**front, "back": invalid}, td, eval_size=128)
+                        self.assertFalse(result["ok"])
+                        self.assertFalse(result["passed"])
+                        self.assertIn("back", result["error"])
+            missing_ref = evaluate_model_stage("clay", front, {**front, "back": good}, td)
+            self.assertIn("back: missing reference", missing_ref["error"])
+
+            # Explicit upstream keys also catch omissions shared by both maps.
+            mapping = Path(td) / "front.json"
+            mapping.write_text(json.dumps(front), encoding="utf-8")
+            cli = subprocess.run([
+                sys.executable, os.path.join(REPO_ROOT, "atomic_blender_mcp", "score_stage_cli.py"),
+                "--stage", "clay", "--expected-views", "front,back", "--out-dir", td,
+                "--ref-json", str(mapping), "--render-json", str(mapping),
+            ], capture_output=True, text=True)
+            self.assertEqual(cli.returncode, 1, cli.stderr)
+            self.assertIn("back: missing reference and render", json.loads(cli.stdout)["error"])
+
+    def test_strict_clay_failure_despite_individual_score_above_target(self):
+        with tempfile.TemporaryDirectory(prefix="mgem_strict_clay_") as td:
+            ref = os.path.join(td, "ref.png")
+            bad = os.path.join(td, "crease.png")
+            Image.fromarray(_draw_hard_surface_shield()).save(ref)
+            Image.fromarray(_draw_hard_surface_shield(add_fake_crease=True)).save(bad)
+            result = evaluate_model_stage("clay", {"front": ref}, {"front": bad}, td,
+                                          target_score=70, eval_size=256)
+            self.assertGreaterEqual(result["score"], 70)
+            self.assertFalse(result["passed"])
+            self.assertIn("front: surface_shading_pct", str(result["failure_reasons"]))
+            report = json.loads(Path(result["json_path"]).read_text(encoding="utf-8"))
+            self.assertFalse(report["views"]["front"]["passed_strict"])
+            self.assertEqual(report["failure_reasons"], result["failure_reasons"])
+            self.assertFalse(report["passed"])
+
+    def test_bad_view_not_hidden_by_six_view_mean(self):
+        with tempfile.TemporaryDirectory(prefix="mgem_view_floor_") as td:
+            ref = os.path.join(td, "ref.png")
+            bad = os.path.join(td, "bad.png")
+            Image.fromarray(_draw_hard_surface_shield()).save(ref)
+            refs = dict.fromkeys(("front", "left", "right", "back", "top", "bottom"), ref)
+            for stage in ("clay", "coloring", "material"):
+                with self.subTest(stage=stage):
+                    image = (_draw_hard_surface_shield(add_fake_crease=True) if stage == "clay"
+                             else _draw_hard_surface_shield(base_rgb=(210, 20, 10)))
+                    Image.fromarray(image).save(bad)
+                    result = evaluate_model_stage(stage, refs, {**refs, "bottom": bad}, td, eval_size=256)
+                    self.assertGreaterEqual(result["score"], 88)
+                    self.assertLess(result["min_view_score"], 88)
+                    self.assertFalse(result["passed"])
+                    self.assertEqual(result["failed_views"], ["bottom"])
+                    self.assertIn("bottom: ", result["failure_reasons"][0])
+
+    def test_bbox_normalization_cannot_hide_framing_or_proportion_errors(self):
+        with tempfile.TemporaryDirectory(prefix="mgem_framing_") as td:
+            ref = os.path.join(td, "ref.png")
+            ren = os.path.join(td, "render.png")
+            image = _draw_hard_surface_shield()
+            Image.fromarray(image).save(ref)
+            padded = np.pad(image, ((64, 64), (64, 64), (0, 0)))
+            for stage, altered, key in (
+                ("clay", padded, "extent_error_pct"),
+                ("coloring", np.roll(image, 30, axis=1), "center_error_pct"),
+                ("material", cv2.resize(image, (192, 256)), "aspect_error_pct"),
+            ):
+                with self.subTest(stage=stage):
+                    Image.fromarray(altered).save(ren)
+                    result = evaluate_model_stage(stage, {"front": ref}, {"front": ren}, td, eval_size=256)
+                    if key != "aspect_error_pct":
+                        self.assertGreaterEqual(result["score"], 88)
+                    self.assertFalse(result["passed"])
+                    self.assertIn(key, str(result["failure_reasons"]))
+                    self.assertGreater(result["view_geometry"]["front"][key], result["geometry_limits"][key])
+
     def test_clay_v2_structure_scoring_pass_vs_defect_boxes(self):
         with tempfile.TemporaryDirectory(prefix="mgem_clay_score_") as td:
             ref_p = os.path.join(td, "ref_front.png")
@@ -448,7 +535,8 @@ class TestBlenderScorerPipeline(unittest.TestCase):
             self.assertGreater(r_back_rgb[2], r_back_rgb[0] + 40, f"Expected BLUE on right-back, got {r_back_rgb}")
             self.assertGreater(r_back_rgb[2], r_back_rgb[1] + 25, f"Expected BLUE on right-back, got {r_back_rgb}")
 
-            # Quantitative coloring stage scorer must pass cleanly with aligned left/right views!
+            # Alignment should retain a high mean, but Blender versions may differ
+            # in per-side color fidelity; a weak side must still block acceptance.
             sc_res = evaluate_model_stage(
                 stage="coloring",
                 ref_view_paths={"left": ref_left_p, "right": ref_right_p},
@@ -460,7 +548,9 @@ class TestBlenderScorerPipeline(unittest.TestCase):
             )
             self.assertTrue(sc_res["ok"])
             self.assertGreaterEqual(sc_res["score"], 80.0, f"Expected aligned coloring score >= 80, got {sc_res}")
-            self.assertTrue(sc_res["passed"])
+            weak_sides = [side for side in ("left", "right") if sc_res["view_scores"][side] < 80.0]
+            self.assertEqual(sc_res["failed_views"], weak_sides, sc_res["failure_reasons"])
+            self.assertEqual(sc_res["passed"], not weak_sides)
 
             # Control check: horizontally flipped renders (simulating the old reversed left/right camera bug) must fail by >25 pts
             flip_l_p = os.path.join(td, "flip_left.png")

@@ -12,6 +12,12 @@ import {
   AGY_MASTER_SESSION_META,
   AGY_STAGE_IDS,
   AGY_SESSION_STAGES,
+  BLENDER_MODEL_STAGES,
+  nodeInputStamp,
+  viewsAuditFresh,
+  splitAuditFresh,
+  viewsAuditPassed,
+  resolveUpstreamViewsNode,
   scorerPassed,
   getViewKeysForNode,
   ensureNodeGraph,
@@ -406,6 +412,66 @@ async function readBodyBuffer(req, maxBytes = 1536 * 1024 * 1024) {
 
 const MAX_DISPATCH_HISTORY = 50;
 
+// Only independent, read-only audits may share this pool. Each has a private work directory.
+// Drain in-flight helpers before releasing the project slot, including on cancellation/error.
+export async function prepareAuditBatch(nodes, prepare, assertCurrent) {
+  const queue = [...new Set(nodes.map(n => n.id))];
+  const results = new Array(queue.length);
+  let cursor = 0;
+  let failure;
+  async function consume() {
+    try {
+      while (!failure && cursor < queue.length) {
+        assertCurrent();
+        const index = cursor++;
+        results[index] = await prepare(queue[index]);
+      }
+    } catch (err) {
+      failure ??= err || Error('Audit preparation failed');
+    }
+  }
+  await Promise.all(Array.from({length: Math.min(2, queue.length)}, consume));
+  assertCurrent();
+  if (failure) throw failure;
+  return results;
+}
+
+function scoreMatchesInputs(graph, model, scorer, stage) {
+  const data = scorer?.data;
+  if (!BLENDER_MODEL_STAGES.includes(stage) || !Number.isFinite(data?.currentScore) || data.evaluatedStage !== stage) return false;
+  if (!data.completedStamp) return true; // legacy projects
+  try {
+    const prev = JSON.parse(data.completedStamp);
+    const now = JSON.parse(nodeInputStamp(graph, scorer.id));
+    // A threshold edit alone does not invalidate the rendered image.
+    return prev[0] === 'model_scorer' && prev[1] === now[1] && prev[2] === stage &&
+      resolveUpstreamMeshNode(graph, scorer.id)?.id === model.id &&
+      JSON.stringify(prev[4]) === JSON.stringify(now[4]) && JSON.stringify(prev[5] ?? []) === JSON.stringify(now[5]);
+  } catch {
+    return false;
+  }
+}
+
+async function findScoreBoard(dir, stage, doc) {
+  const name = `${stage === 'clay_assembly' ? 'clay' : stage}_audit_board.png`;
+  const candidates = [path.join(dir, `render_${stage}`, name), path.join(dir, name)];
+  // Older workers stored numbered boards directly in score_<id>. Never pick a random render.
+  if (!doc?.sha256 && stage === 'clay') {
+    const legacy = (await fs.readdir(dir).catch(() => [])).filter(f => /^board_round\d+\.png$/i.test(f));
+    candidates.push(...legacy.sort((a, b) => b.localeCompare(a, 'en', {numeric: true})).map(f => path.join(dir, f)));
+  }
+  for (const file of candidates) {
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat?.isFile() || !stat.size) continue;
+    if (doc?.sha256) {
+      const bytes = await fs.readFile(file).catch(() => null);
+      if (!bytes || crypto.createHash('sha256').update(bytes).digest('hex') !== doc.sha256) continue;
+    }
+    return file.replace(/\\/g, '/');
+  }
+  return '';
+}
+
 export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, getServerOrigin = null} = {}) {
   const sseClients = new Set();
   let loadedProjectId = '';
@@ -416,7 +482,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   let masterRun = null; // { child, aborted, goalMode, goalRound, maxGoalRounds, freshWorkers }
   let workerRun = null; // { stage, dispatchId, child, aborted, loopMode }
 
-  async function discoverExistingWorkFiles(projectDir, graph, targetNodeIds = []) {
+  // graph is the disposable prompt copy, never the shared preparation snapshot.
+  async function discoverExistingWorkFiles(projectDir, graph, targetNodeIds, activeStage, exportedInputs) {
     const out = {};
     if (!projectDir || !graph) return out;
     const workDir = path.join(projectDir, 'work');
@@ -433,29 +500,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         latestBoardPath: '',
       };
       const sc = resolveDownstreamScorerNode(graph, mn.id);
-      if (sc) {
-        const scDir = path.join(workDir, `score_${sc.id}`);
-        if (fsSync.existsSync(scDir)) {
-          try {
-            const entries = await fs.readdir(scDir);
-            const pngs = entries.filter(f => /\.png$/i.test(f));
-            const boards = pngs.filter(f => /board/i.test(f));
-            const pool = boards.length ? boards : pngs;
-            let bestFile = '';
-            let bestMtime = -1;
-            for (const fname of pool) {
-              const full = path.join(scDir, fname);
-              const st = await fs.stat(full).catch(() => null);
-              if (st?.isFile() && st.mtimeMs >= bestMtime) {
-                bestMtime = st.mtimeMs;
-                bestFile = full;
-              }
-            }
-            if (bestFile) entry.latestBoardPath = bestFile.replace(/\\/g, '/');
-          } catch {
-            // ignore missing score folder
-          }
-        }
+      const stage = mn.params?.stage || 'clay';
+      const relevant = activeStage === 'clay' ? ['clay', 'clay_assembly'].includes(stage) :
+        activeStage === 'uv_coloring' && ['coloring', 'material'].includes(stage);
+      if (relevant && scoreMatchesInputs(graph, mn, sc, stage)) {
+        entry.latestBoardPath = await findScoreBoard(path.join(workDir, `score_${sc.id}`), stage, sc.data.boardImage);
+      } else if (sc?.data && ['clay', 'uv_coloring'].includes(activeStage)) {
+        sc.data = {...sc.data, currentScore: null, aiAudit: null, defects: [], surfaceDefects: []};
       }
       out[mn.id] = entry;
     }
@@ -463,11 +514,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       n => n.type === 'part_design' && (!idSet || idSet.has(n.id))
     );
     for (const pd of designNodes) {
-      const candidates = [
-        path.join(workDir, 'graph_inputs', `${pd.id}_latest_split_audit_board.png`),
-        path.join(workDir, `split_audit_${pd.id}`, `${pd.id}_split_audit_board.png`),
-      ];
-      const existingBoard = candidates.find(fp => fsSync.existsSync(fp)) || '';
+      if (!splitAuditFresh(pd, graph)) {
+        if (pd.data) pd.data.splitAudit = null;
+        continue;
+      }
+      const existingBoard = exportedInputs.inputs.find(n => n.nodeId === pd.id && n.type === pd.type)?.latestSplitAuditBoardPath;
       if (existingBoard) {
         out[pd.id] = {
           latestSplitAuditBoardPath: existingBoard.replace(/\\/g, '/'),
@@ -478,11 +529,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       n => (n.type === 'part_views' || n.type === 'balance_views') && (!idSet || idSet.has(n.id))
     );
     for (const vn of viewNodes) {
-      const candidates = [
-        path.join(workDir, 'graph_inputs', `${vn.id}_latest_views_audit_board.png`),
-        path.join(workDir, `views_audit_${vn.id}`, `${vn.id}_views_audit_board.png`),
-      ];
-      const existingBoard = candidates.find(fp => fsSync.existsSync(fp)) || '';
+      if (!viewsAuditFresh(vn, graph)) continue;
+      const existingBoard = exportedInputs.inputs.find(n => n.nodeId === vn.id && n.type === vn.type)?.viewsAudit?.latestBoardPath;
       if (existingBoard) {
         out[vn.id] = {
           latestViewsAuditBoardPath: existingBoard.replace(/\\/g, '/'),
@@ -1487,8 +1535,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       throw err;
     }
 
-    const diskBytes = await fs.readFile(active.path);
-    const {project} = await unpackProject(diskBytes);
+    const snapshot = await unpackProject(await fs.readFile(active.path));
+    const project = structuredClone(snapshot.project);
     const g = ensureNodeGraph(project);
     const explicitStage = AGY_STAGE_IDS.includes(stage) ? stage : null;
     const selection = selectAgyStageExecution(g, targetNodeIds, explicitStage);
@@ -1497,14 +1545,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const lockInfo = computeLockedNodesForStage(g, activeStage, chosenTargetIds.length ? chosenTargetIds : targetNodeIds);
     const projectDir = active.directory || path.dirname(active.path);
 
-    const effectiveForceNew = reuseSession === true
-      ? false
-      : Boolean(
+    // Never let the generator's explanation or a previous review bias a formal audit.
+    const effectiveForceNew = activeStage === 'scoring' || (reuseSession !== true && Boolean(
           forceNewSession === true ||
           freshSession === true ||
           withinLoop === true ||
           (dispatchedBy === 'master' && freshSession !== false)
-        );
+        ));
 
     if (effectiveForceNew) {
       const prevTurnCount = (dispatchedBy === 'master' || withinLoop)
@@ -1583,7 +1630,29 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       broadcastEvent('dispatch-start', {stage: activeStage, dispatchId, dispatch: dispatchRec});
       broadcastEvent('session-state', {stage: activeStage, dispatchId, session: sess});
       const inputsDir = path.join(projectDir, 'work', 'graph_inputs');
-      const exportedInputs = await exportInputsForProject(active.path, inputsDir);
+      const exportStart = performance.now();
+      const exportedInputs = await exportInputsForProject(active.path, inputsDir, {snapshot: {project, files: snapshot.files}});
+      const timings = dispatchRec.timings = {exportMs: Math.round(performance.now() - exportStart)};
+      assertRunCurrent(workerRun);
+
+      async function prepareBoards(nodes, kind, prepare) {
+        const start = performance.now();
+        try {
+          return await prepareAuditBatch(nodes, async id => {
+            const nodeStart = performance.now();
+            sessionMgr?.updateInternalProgress?.(locale === 'en' ? `Preparing ${kind} audit board for ${id}...` : `正在生成${kind === 'split' ? '拆分件结构' : '多视图对齐'}诊断板 (${id})…`);
+            const dir = path.join(projectDir, 'work', `${kind}_audit_${id}`);
+            const result = await prepare(active.path, id, dir, {snapshot});
+            assertRunCurrent(workerRun);
+            if (result.cacheHit) timings.auditCacheHits = (timings.auditCacheHits || 0) + 1;
+            const quant = result.quantScore == null ? '' : `Quant=${result.quantScore}% `;
+            appendSessionLog(activeStage, {kind: 'system', text: `Prepared ${kind} audit [${id}]: ${quant}(threshold >= ${result.threshold}%) · ${Math.round(performance.now() - nodeStart)} ms`});
+            return result;
+          }, () => assertRunCurrent(workerRun));
+        } finally {
+          timings.auditPrepMs = Math.round(performance.now() - start);
+        }
+      }
 
       let scoreResults = null;
       let splitAuditInputs = null;
@@ -1601,21 +1670,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
               : '目标拆分件节点尚未生成候选设计图，请先派发「拆分图」生成 v1 后再做拆分结构打分。'
           );
         }
-        splitAuditInputs = [];
-        for (const pd of readyPds) {
-          sessionMgr?.updateInternalProgress?.(
-            locale === 'en'
-              ? `Preparing 3-column split audit board for ${pd.id}...`
-              : `正在生成拆分件结构诊断板 (${pd.id})…`
-          );
-          const workSplitDir = path.join(projectDir, 'work', `split_audit_${pd.id}`);
-          const prepared = await prepareSplitAuditForNode(active.path, pd.id, workSplitDir);
-          splitAuditInputs.push(prepared);
-          appendSessionLog(activeStage, {
-            kind: 'system',
-            text: `Prepared Split Audit [${pd.id} · ${pd.params?.partName || ''}] (threshold >= ${prepared.threshold}%)`,
-          });
-        }
+        splitAuditInputs = await prepareBoards(readyPds, 'split', prepareSplitAuditForNode);
       } else if (activeStage === 'scoring' && isViewsAuditScoring) {
         const vnNodes = lockInfo.targetNodeIds
           .map(tid => getNode(g, tid))
@@ -1631,21 +1686,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
               : '目标多视图节点尚未完整生成全部正交视角，请先派发「做视图」生成完整视图后再做结构对齐打分。'
           );
         }
-        viewsAuditInputs = [];
-        for (const vn of readyVns) {
-          sessionMgr?.updateInternalProgress?.(
-            locale === 'en'
-              ? `Computing 3D visual hull & multi-view alignment board for ${vn.id}...`
-              : `正在计算多视图 3D 视觉壳投影与对齐诊断板 (${vn.id})…`
-          );
-          const workViewsDir = path.join(projectDir, 'work', `views_audit_${vn.id}`);
-          const prepared = await prepareViewsAuditForNode(active.path, vn.id, workViewsDir);
-          viewsAuditInputs.push(prepared);
-          appendSessionLog(activeStage, {
-            kind: 'system',
-            text: `Prepared Views Audit [${vn.id} · ${vn.params?.partName || ''}]: Quant=${prepared.quantScore}% (threshold >= ${prepared.threshold}%)`,
-          });
-        }
+        viewsAuditInputs = await prepareBoards(readyVns, 'views', prepareViewsAuditForNode);
       } else if (activeStage === 'scoring') {
         const scorerNodes = [];
         const seenSc = new Set();
@@ -1670,25 +1711,34 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           }
         }
 
+        // A manual quantitative run can hand its packed board to a fresh reviewer.
+        // Never reuse a completed verdict or a score for another input/threshold.
         const isFollowupWithExistingScores = Boolean(
-          dispatchedBy === 'direct' &&
-          !effectiveForceNew &&
-          String(userMessage || '').trim() &&
+          !skipAgyAuditForLocalScore &&
           scorerNodes.length > 0 &&
-          scorerNodes.every(sc => sc.data?.currentScore != null)
+          scorerNodes.every(sc => {
+            const up = resolveUpstreamMeshNode(g, sc.id);
+            const pv = resolveUpstreamViewsNode(g, sc.id);
+            const d = sc.data;
+            return up && d?.auditRequired && !d.aiAudit && d.completedStamp === nodeInputStamp(g, sc.id) &&
+              d.metrics?.view_scores && snapshot.files.has(d.boardImage?.path) && pv &&
+              (!pv.params?.enableViewsAudit || pv.data.confirmed || viewsAuditPassed(pv, g)) &&
+              scoreMatchesInputs(g, up, sc, up.params?.stage || 'clay');
+          })
         );
 
         if (isFollowupWithExistingScores) {
-          scoreResults = scorerNodes.map(sc => ({
-            scorerNodeId: sc.id,
-            stage: sc.data?.evaluatedStage || resolveUpstreamMeshNode(g, sc.id)?.params?.stage || 'clay',
-            score: sc.data?.currentScore,
-            passed: scorerPassed(sc, g),
-            metrics: sc.data?.metrics || null,
-            defects: sc.data?.defects || [],
-            surface_defects: sc.data?.surfaceDefects || [],
-            board_path: '',
-          }));
+          scoreResults = [];
+          for (const sc of scorerNodes) {
+            const d = sc.data;
+            const dir = path.join(projectDir, 'work', `score_${sc.id}`, `render_${d.evaluatedStage}`);
+            const board = path.join(dir, `${d.evaluatedStage}_audit_board.png`);
+            await atomicWrite(board, snapshot.files.get(d.boardImage.path));
+            scoreResults.push({scorerNodeId: sc.id, stage: d.evaluatedStage, score: d.currentScore,
+              passed: d.passed === true && !d.quantRejected, metrics: d.metrics, defects: d.defects || [],
+              surface_defects: d.surfaceDefects || [], board_path: board});
+          }
+          timings.pendingBoardsReused = scoreResults.length;
         } else {
           const readyScorers = scorerNodes.filter(sc => {
             const up = resolveUpstreamMeshNode(g, sc.id);
@@ -1705,7 +1755,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
           scoreResults = [];
           const noBlenderMock = process.env.MORPHOGEM_NO_BLENDER === '1';
+          // Each Blender score reads and rewrites the same .mgem; never parallelize these.
+          const scoreStart = performance.now();
           for (const sc of readyScorers) {
+            assertRunCurrent(workerRun);
             if (noBlenderMock) {
               const up = resolveUpstreamMeshNode(g, sc.id);
               const activeStageName = sc.data?.evaluatedStage || up?.params?.stage || 'clay';
@@ -1736,12 +1789,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             );
             const workScoreDir = path.join(projectDir, 'work', `score_${sc.id}`);
             const resObj = await runScoreBlenderNode(active.path, sc.id, workScoreDir, active.path, {requireVisualAudit: !skipAgyAuditForLocalScore});
+            assertRunCurrent(workerRun);
             scoreResults.push({
               scorerNodeId: sc.id,
               stage: resObj.stage,
               score: resObj.score,
               target_score: resObj.target_score,
-              passed: resObj.passed,
+              passed: resObj.quantPassed,
               metrics: resObj.metrics,
               defects: resObj.defects || [],
               surface_defects: resObj.surface_defects || [],
@@ -1750,14 +1804,16 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             });
             appendSessionLog(activeStage, {
               kind: 'system',
-              text: `Local Scorer [${sc.id} · ${resObj.stage}]: ${resObj.score}% (target >= ${resObj.target_score}%) -> ${resObj.passed ? 'PASS' : 'NEEDS FIX'}`,
+              text: `Local Scorer [${sc.id} · ${resObj.stage}]: ${resObj.score}% (target >= ${resObj.target_score}%) -> ${resObj.quantPassed ? 'QUANT PASS' : 'NEEDS FIX'}`,
             });
           }
+          timings.localScoreMs = Math.round(performance.now() - scoreStart);
           await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
         }
 
         assertRunCurrent(workerRun);
         const scoreSummary = await readGraphSummaryForPath(active.path);
+        assertRunCurrent(workerRun);
         // The reviewer must see the raw quantitative outcome, not a failure caused by its own pending verdict.
         refreshScoreResults(scoreResults, scoreSummary, {beforeAudit: !skipAgyAuditForLocalScore});
         if (skipAgyAuditForLocalScore) {
@@ -1781,9 +1837,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         }
       }
 
-      const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
+      const latestProj = scoreResults ? (await unpackProject(await fs.readFile(active.path))).project : project;
       const latestG = ensureNodeGraph(latestProj);
-      const existingWorkFiles = await discoverExistingWorkFiles(projectDir, latestG, lockInfo.targetNodeIds);
+      const existingWorkFiles = await discoverExistingWorkFiles(projectDir, latestG, lockInfo.targetNodeIds, activeStage, exportedInputs);
+      assertRunCurrent(workerRun);
       const prompt = buildStageSessionPrompt({
         stage: activeStage,
         subStage: isSplitAuditScoring ? 'split_audit' : isViewsAuditScoring ? 'views_audit' : selection.subStage,

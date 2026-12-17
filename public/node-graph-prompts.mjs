@@ -7,6 +7,8 @@ import {
   effectiveThresholdForStage,
   scorerPassed,
   scorerAllStagesPassed,
+  auditReferenceNode,
+  splitAuditFresh,
   splitAuditPassed,
   viewsAuditPassed,
   getViewKeysForNode,
@@ -1125,7 +1127,7 @@ export function buildStageSessionPrompt({
     const imagePath = n => exportedInputs?.inputs?.find(item => item.nodeId === n.id)?.savedPath || `${inputsDir}/${n.id}${fileExtOrPng(n.data?.image?.path)}`;
     lines.push(`   - **${isEn ? 'Confirmed whole-model blueprint' : '已定稿整机空间基准'}**: ${whole.id} → ${design.id} → ${pv.id} | partId=${design.params?.partId || design.id} | mountBase=${design.params?.mountBase || '--'}`);
     if (design.data?.image?.path) lines.push(`     * ${isEn ? 'Part master' : '分件母版'}: ${pathText(imagePath(design))}`);
-    if (sourceImage?.data?.image?.path) lines.push(`     * ${isEn ? 'Original (appearance only)' : '原画（仅外观参考）'}: ${pathText(imagePath(sourceImage))}`);
+    if (sourceImage?.data?.image?.path) lines.push(`     * ${isEn ? 'Original (visible structure and appearance)' : '原画（可见结构与外观）'}: ${pathText(imagePath(sourceImage))}`);
     if (guide?.sourceCropPath) lines.push(`     * ${isEn ? 'Source detail' : '原画局部'}: ${pathText(guide.sourceCropPath)}`);
     for (const key of getViewKeysForNode(whole)) {
       const url = files?.[key] || `${inputsDir}/${whole.id}_${key}${fileExtOrPng(whole.data.views[key].path)}`;
@@ -1135,8 +1137,8 @@ export function buildStageSessionPrompt({
       lines.push(`     * ${key}: ${pathText(url)}${box ? ` | bbox=${JSON.stringify(box)}` : ''}${crop ? ` | crop=${pathText(crop)}` : ''}${locator ? ` | locator=${pathText(locator)}` : ''}`);
     }
     lines.push(isEn
-      ? '     * Inspect each matching angle and available crop. Lock orientation, thickness, visible contours, proportions and mounting interfaces to the whole. Keep identity and details from the part master. Infer hidden areas only from other views; never copy neighbors or invent bases. Report conflicts for upstream correction; do not redesign.'
-      : '     * 逐角度读对应整机图及可用裁剪，无裁剪时在整图定位。朝向、厚度、可见轮廓、比例与安装接口以整机为准，身份和细节以分件母版为准。遮挡区仅据其他视角补全，严禁复制邻件或添加底座；冲突时报告并退回上游，不得擅自重设计。');
+      ? '     * Inspect every matching angle and available crop. Check the original first for visible landmarks, part counts and identity. Use the whole for scale, mounting and axes. Label inferred hidden surfaces. If evidence conflicts, request upstream correction instead of redesigning.'
+      : '     * 先核对原画可见标记、数量与身份，逐角度看整机图及可用裁剪，用整机约束朝向、比例和接口。遮挡补全标明推断，严禁复制邻件或添加底座；冲突时报告并退回上游，不得擅自重设计。');
   };
   const pushFreshBanner = () => {
     if (!freshSession) return;
@@ -1201,6 +1203,9 @@ export function buildStageSessionPrompt({
       lines.push('');
       lines.push(isEn ? '### Register BOM via Local CLI' : '### 通过软件本地 CLI 写回 BOM');
       lines.push(isEn
+        ? 'Before drawing boxes, mark one normalized visible point per distinct visible component on the source and each available guide. Supply coverageEvidence.source.visiblePoints and coverageEvidence.guide.<view>.visiblePoints. Resolve uncovered points by checking for omitted parts, never by inflating boxes. Check all warnings before continuing.'
+        : '画框前先在原画和各整机视图标出每个可见独立结构的归一化前景锚点。填写 coverageEvidence.source.visiblePoints 和 coverageEvidence.guide.<视角>.visiblePoints。未覆盖先查漏件，不得靠扩大框通过；继续前逐项复核警告。');
+      lines.push(isEn
         ? `Write \`${normDir}/work/register-auto-split.json\` (with \`"input": "${normPath}"\`) and run:`
         : `写出 \`${normDir}/work/register-auto-split.json\`（其中 \`"input": "${normPath}"\`）并执行：`);
       lines.push('```json');
@@ -1210,6 +1215,7 @@ export function buildStageSessionPrompt({
           nodeId: n.id,
           summaryNote: isEn ? 'Concise BOM summary & mounting base mapping' : '简述拆件清单、独立物理底座与装配关系',
           autoSpawn: n.params?.autoSpawnNodes !== false,
+          coverageEvidence: {source: {visiblePoints: [[0.50, 0.24]]}, guide: {front: {visiblePoints: [[0.50, 0.24]]}}},
           bomParts: [{
             partId: 'part_main_01',
             partName: isEn ? 'Main Hard-Surface Part' : '主部件',
@@ -1244,15 +1250,14 @@ export function buildStageSessionPrompt({
         const res = node.params?.resolution || 1024;
         const curExt = fileExtOrPng(node.data?.image?.path);
         const srcExt = fileExtOrPng(srcNode?.data?.image?.path);
-        const realSrcNode = (srcNode?.type === 'part_design' || srcNode?.type === 'source_image')
-          ? srcNode
-          : g.nodes.find(x => x.type === 'source_image') || null;
+        const realSrcNode = auditReferenceNode(g, node);
         const realSrcExt = fileExtOrPng(realSrcNode?.data?.image?.path);
         const guideCropKeys = node.params?.guideBboxes && balNode
           ? Object.keys(node.params.guideBboxes).filter(k => balNode.data?.views?.[k]?.path)
           : [];
         const craftRules = craftRulesForPart(node, isEn);
-        const sa = node.data?.splitAudit || null;
+        const sa = splitAuditFresh(node, g) ? node.data.splitAudit : null;
+        const splitBoard = existingWorkFiles?.[node.id]?.latestSplitAuditBoardPath;
 
         if (isEn) {
           lines.push(`${idx + 1}. **Node ID**: \`${node.id}\` | **Part**: **"${node.params?.partName || 'Part'}"** | Resolution: \`${res}×${res}\` | Surface: \`${surfaceType}\`${node.params?.mountBase ? ` | **Mount Base**: ${node.params.mountBase}` : ''}`);
@@ -1271,9 +1276,9 @@ export function buildStageSessionPrompt({
           if (node.params?.splitHint) lines.push(`   - Split Note: ${node.params.splitHint}`);
           if (maskNode?.data?.image || node.data?.maskImage) lines.push(`   - **Mask Overlay**: \`${inputsDir}/${node.id}_mask_overlay.png\``);
           if (styleNode?.data?.image) lines.push(`   - Style Ref: \`${inputsDir}/${styleNode.id}${fileExtOrPng(styleNode.data.image.path)}\``);
-          if (sa && !splitAuditPassed(node)) {
+          if (sa && !splitAuditPassed(node, g)) {
             lines.push(`   - **LATEST SPLIT AUDIT FAILED**: Score **${sa.score}%** vs Threshold **${node.params?.splitThreshold ?? 85}%**${sa.bomOverGrouped ? ' (**BOM OVER-GROUPED — consider reporting to Master to split BOM finer!**)' : ''}`);
-            lines.push(`   - **Split Audit Board PNG (READ FIRST!)**: \`${inputsDir}/${node.id}_latest_split_audit_board.png\``);
+            if (splitBoard) lines.push(`   - **Split Audit Board PNG (READ FIRST!)**: \`${splitBoard}\``);
             for (const d of (sa.defects || []).slice(0, 4)) lines.push(`     * [${d.code}] ${d.cause} -> ${d.fixAction}`);
             for (const act of (sa.repairActions || []).slice(0, 4)) lines.push(`     * [FIX] ${act}`);
             if (sa.recommendedFixPrompt) lines.push(`     * [NEXT FIX PROMPT] ${sa.recommendedFixPrompt}`);
@@ -1296,9 +1301,9 @@ export function buildStageSessionPrompt({
           if (node.params?.splitHint) lines.push(`   - 拆件说明: ${node.params.splitHint}`);
           if (maskNode?.data?.image || node.data?.maskImage) lines.push(`   - **Mask 高亮引导图**: \`${inputsDir}/${node.id}_mask_overlay.png\``);
           if (styleNode?.data?.image) lines.push(`   - 画风参考图: \`${inputsDir}/${styleNode.id}${fileExtOrPng(styleNode.data.image.path)}\``);
-          if (sa && !splitAuditPassed(node)) {
+          if (sa && !splitAuditPassed(node, g)) {
             lines.push(`   - **上轮拆分结构打分未通过**: **${sa.score}%** / 阈值 **${node.params?.splitThreshold ?? 85}%**${sa.bomOverGrouped ? '（⚠️ **BOM 疑似过粗跨底座打包**：若发现确为多分离件无法共存，请说明需重拆 BOM！）' : ''}`);
-            lines.push(`   - **最新拆件三联诊断看板图（请先看图核对问题！）**: \`${inputsDir}/${node.id}_latest_split_audit_board.png\``);
+            if (splitBoard) lines.push(`   - **最新拆件三联诊断看板图（请先看图核对问题！）**: \`${splitBoard}\``);
             for (const d of (sa.defects || []).slice(0, 4)) lines.push(`     * [${d.code}] ${d.cause}${d.fixAction ? ` -> ${d.fixAction}` : ''}`);
             for (const act of (sa.repairActions || []).slice(0, 4)) lines.push(`     * [FIX] ${act}`);
             if (sa.recommendedFixPrompt) lines.push(`     * [返工指令] ${sa.recommendedFixPrompt}`);
@@ -1420,11 +1425,14 @@ export function buildStageSessionPrompt({
       }
 
       appendBlueprint(node);
+      if (node.type === 'balance_views') lines.push(isEn
+        ? '   - First inventory visible parts, counts, asymmetric landmarks, palette and normalized heights on the original. Lock these to front, then derive side and back at the same scale and baseline. side is a right profile (front faces right); never copy the front onto it. Mark hidden details as inference, not observation.'
+        : '   - 先按原画列出可见部件、数量、非对称标记、配色和归一化高度；锁定正面后再以同一尺度和基线推导侧背。side 为右侧视图（正面朝右），不得照搬正面。遮挡补全须标明推断，不得冒充原画事实。');
       const va = node.data?.viewsAudit || null;
       const vaFresh = viewsAuditFresh(node, g);
       const workInfo = existingWorkFiles?.[node.id] || {};
       const vaBoardPath = workInfo.latestViewsAuditBoardPath || '';
-      if (va && !viewsAuditPassed(node, g)) {
+      if (vaFresh && !viewsAuditPassed(node, g)) {
         const repViews = Array.isArray(va.repairViews) && va.repairViews.length ? va.repairViews : [];
         const qm = va.quantMetrics || {};
         if (isEn) {
@@ -1462,7 +1470,14 @@ export function buildStageSessionPrompt({
     for (const n of viewTargets) {
       const res = n.params?.resolution || 1024;
       const vKeys = getViewKeysForNode(n);
-      if (n.type === 'balance_views' && vKeys.length === 3) {
+      const repair = viewsAuditFresh(n, g) && !viewsAuditPassed(n, g) ? n.data.viewsAudit.repairViews : null;
+      if (repair?.length) {
+        const args = vKeys.map(k => {
+          const image = repair.includes(k) ? `${normDir}/work/${n.id}_raw_${k}.png` : `${inputsDir}/${n.id}_${k}${fileExtOrPng(n.data.views[k].path)}`;
+          return `--${k} "${image}"`;
+        });
+        lines.push(`python "${alignScript}" ${args.join(' ')} --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
+      } else if (n.type === 'balance_views' && vKeys.length === 3) {
         lines.push(`python "${alignScript}" --front "${normDir}/work/${n.id}_raw_front.png" --side "${normDir}/work/${n.id}_raw_side.png" --back "${normDir}/work/${n.id}_raw_back.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
       } else if (vKeys.length === 6) {
         lines.push(`python "${alignScript}" --front "${normDir}/work/${n.id}_raw_front.png" --left "${normDir}/work/${n.id}_raw_left.png" --right "${normDir}/work/${n.id}_raw_right.png" --back "${normDir}/work/${n.id}_raw_back.png" --top "${normDir}/work/${n.id}_raw_top.png" --bottom "${normDir}/work/${n.id}_raw_bottom.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
@@ -1770,7 +1785,8 @@ export function buildStageSessionPrompt({
         }
       });
       lines.push('');
-      const primaryAudit = auditItems[0] || {};
+      lines.push(isEn ? 'Write ALL five numeric dimensions for each candidate. Run the following commands sequentially. Report missing/extra parts as MISSING_PART / EXTRA_PART.' : '每个候选必须填写全部五项数值。按顺序逐一写回，严禁并发改包。漏件和多件用 MISSING_PART、EXTRA_PART 标记。');
+      for (const primaryAudit of auditItems) {
       const primaryPdId = primaryAudit.partDesignId || 'part_design_1';
       const auditJsonOut = `${normDir}/work/split_audit_${primaryPdId}.json`;
       const boardArg = primaryAudit.board_path ? ` --board "${String(primaryAudit.board_path).replace(/\\/g, '/')}"` : '';
@@ -1778,6 +1794,7 @@ export function buildStageSessionPrompt({
       lines.push('```json');
       lines.push(JSON.stringify({
         imageSha256: primaryAudit.imageSha256,
+        referenceSignature: primaryAudit.referenceSignature,
         score: 88,
         bomOverGrouped: false,
         hasHallucinatedBase: false,
@@ -1808,6 +1825,7 @@ export function buildStageSessionPrompt({
       lines.push('```bash');
       lines.push(`node "${cliScript}" write-split-audit "${normPath}" "${primaryPdId}" "${auditJsonOut}"${boardArg} --output "${normPath}"`);
       lines.push('```');
+      }
     } else if (isViewsAudit) {
       const auditItems = viewsAuditList.length > 0
         ? viewsAuditList
@@ -1852,6 +1870,9 @@ export function buildStageSessionPrompt({
       }
       lines.push('');
       lines.push(isEn ? '### Target Multi-View Node(s) & Quantitative Pre-Check' : '### 本轮待审计的多视图节点与本地几何预检指标');
+      lines.push(isEn
+        ? 'Inspect the wired original FIRST. Numeric dimensions are mandatory. For whole views write viewEvidence for EVERY angle: identify visible landmarks, counts, heights, colors, contradictions and inferred occlusions. Inconclusive local evidence is not a pass. Report DESIGN_DRIFT, MISSING_PART or EXTRA_PART with view and severity. Design fidelity and whole-model match each require 80. Local geometry cannot override them. Write nodes sequentially.'
+        : '先看接线原图。所有维度必须填数值。整机每个方向必须写 viewEvidence：逐一说明可见标记、数量、高度、色彩、矛盾与遮挡推断。定量无法判定不等于通过。原画偏移、漏件、多件分别报 DESIGN_DRIFT、MISSING_PART、EXTRA_PART，注明视角和严重度。原图还原和整机一致性各自至少 80，不能靠几何分抵消。按节点依次写回。');
       auditItems.forEach((it, idx) => {
         const vnId = it.viewsNodeId;
         const qm = it.quantMetrics || {};
@@ -1870,6 +1891,8 @@ export function buildStageSessionPrompt({
         if (it.view_paths && Object.keys(it.view_paths).length) {
           lines.push(`   - Individual View PNGs: ${Object.entries(it.view_paths).map(([k, v]) => `${k}=\`${String(v).replace(/\\/g, '/')}\``).join(', ')}`);
         }
+        if (qm.reference_comparison) lines.push(`   - Reference: ${JSON.stringify(qm.reference_comparison)}`);
+        if (qm.three_view_geometry) lines.push(`   - Side: ${JSON.stringify(qm.three_view_geometry)}`);
         if (qm && typeof qm === 'object') {
           lines.push(`   - Math Readouts: mirror_pair=${qm.mirror_pair_score_pct ?? '--'}%, 3d_hull=${qm.visual_hull_consistency_pct ?? '--'}%, xyz_closure=${qm.xyz_box_closure_pct ?? '--'}%, z_profile=${qm.z_profile_consistency_pct ?? '--'}%, fb_interior_rgb_diff=${qm.fb_interior_rgb_diff ?? '--'}, fb_interior_corr=${qm.fb_interior_corr ?? '--'}, unpunched_white_px=${qm.unpunched_white_px ?? 0}, suspect_views=\`${JSON.stringify(it.suspectViews || qm.suspect_views || [])}\``);
         }
@@ -1889,6 +1912,7 @@ export function buildStageSessionPrompt({
       lines.push(JSON.stringify({
         score: 88,
         hasFatalMisalignment: false,
+        ...(item.nodeType === 'balance_views' ? {viewEvidence: Object.fromEntries(item.viewKeys.map(k => [k, '']))} : {}),
         dimensionScores: {
           ...(resolvePartBlueprint(g, getNode(g, primaryVnId)) ? {whole_model_consistency: 90} : {}),
           cross_view_alignment: 89,
@@ -1965,14 +1989,16 @@ export function buildStageSessionPrompt({
       }
       lines.push('');
       lines.push(isEn ? '### Persist Structured Audit Report for Modeling / UV Sessions' : '### 写回结构化审阅建议供「做白模 / 上色展UV」会话消费');
-      const primaryScorerId = reports[0]?.scorerNodeId || scorerTargets[0]?.id || 'scorer';
+      lines.push(isEn ? 'Review every listed node independently. Write one file per node, then run the commands sequentially.' : '逐一复核每个打分节点。每个节点独立保存报告，按顺序写回，禁止并发改包。');
+      for (const report of reports.length ? reports : scorerTargets.map(sc => ({scorerNodeId: sc.id, stage: sc.data?.evaluatedStage}))) {
+      const primaryScorerId = report.scorerNodeId;
       const auditOutJson = `${normDir}/work/audit_${primaryScorerId}.json`;
       lines.push('```json');
       lines.push(JSON.stringify({
         auditSummary: isEn ? 'Concise verdict summarizing silhouette, surface curvature, color delta-E, or pass confirmation' : '简明总结本轮轮廓/曲面/色彩打分结论与核心问题',
-        evaluatedStage: reports[0]?.stage,
+        evaluatedStage: report.stage,
         iteration: getNode(g, primaryScorerId)?.data?.iteration,
-        passedVerdict: Boolean(reports[0]?.passed),
+        passedVerdict: Boolean(report.passed),
         repairActions: [
           isEn ? 'Specific coordinate/axis action item for clay or uv_coloring session' : '给出可直接执行的具体坐标/部位修补动作',
         ],
@@ -1982,6 +2008,7 @@ export function buildStageSessionPrompt({
       lines.push('```bash');
       lines.push(`node "${blenderOpsScript}" write-scoring-audit "${normPath}" "${primaryScorerId}" "${auditOutJson}" --output "${normPath}"`);
       lines.push('```');
+      }
     }
   }
 
@@ -2034,6 +2061,7 @@ export function buildGraphStatusSummary(project = {}) {
         type: n.type,
         state: st.state,
         bomCount: Array.isArray(n.data?.bomParts) ? n.data.bomParts.length : 0,
+        bomWarnings: n.data?.bomAudit?.warnings?.slice(0, 10) || [],
         enableSplitAudit: n.params?.enableSplitAudit !== false,
         splitAuditThreshold: Number(n.params?.splitAuditThreshold) || 85,
       });
@@ -2042,10 +2070,9 @@ export function buildGraphStatusSummary(project = {}) {
       if (n.data?.image?.path) counts.partDesignReady++;
       if (n.data?.confirmed) counts.partDesignConfirmed++;
       const sa = n.data?.splitAudit || null;
-      const curSha = n.data?.image?.sha256 || '';
-      const hasFreshAudit = Boolean(sa && curSha && sa.imageSha256 === curSha);
+      const hasFreshAudit = splitAuditFresh(n, g);
       if (hasFreshAudit) counts.partDesignAudited++;
-      const splitPassed = splitAuditPassed(n);
+      const splitPassed = splitAuditPassed(n, g);
       if (splitPassed) counts.partDesignAuditPassed++;
       const thr = Number.isFinite(Number(n.params?.splitThreshold)) ? Number(n.params.splitThreshold) : 85;
       nodes.push({
@@ -2101,6 +2128,8 @@ export function buildGraphStatusSummary(project = {}) {
         viewsAuditScore: hasFreshViewsAudit ? (va.score ?? null) : null,
         viewsAuditQuantScore: hasFreshViewsAudit ? (va.quantScore ?? null) : null,
         wholeModelConsistency: hasFreshViewsAudit ? va.dimensionScores?.whole_model_consistency ?? null : null,
+        designFidelity: hasFreshViewsAudit ? va.dimensionScores?.design_fidelity ?? null : null,
+        referenceCheck: hasFreshViewsAudit ? va.quantMetrics?.reference_comparison?.status ?? null : null,
         viewsAuditPassed: viewsPassed,
         needsViewsAudit: Boolean(st.needsViewsAudit),
         hasFatalMisalignment: hasFreshViewsAudit ? Boolean(va.hasFatalMisalignment) : false,
@@ -2276,6 +2305,10 @@ export function buildMasterSessionPrompt({
     ? `*Tip*: Every \`dispatch\` starts a **brand-new clean worker session by default** (${freshWorkers ? 'FRESH ISOLATED SESSIONS ENABLED' : 'reusing existing worker session unless --new-session passed'}) so iterative modeling & scoring never suffer from stale context bias. Add \`--targets <id1,id2>\` to lock specific nodes; pass \`--reuse-session\` only when explicitly continuing a conversational tweak.`
     : `*提示*：每次执行 \`dispatch\` 默认都会**新建纯净独立的子会话**（当前设置：${freshWorkers ? '✅ 每次派发均开启全新净会话（建模/打分互不污染）' : '复用已有子会话（可用 --new-session 强制重建）'}），彻底消除多轮迭代历史上下文偏见！可用 \`--targets <id1,id2>\` 锁定目标节点；仅在确需连续微调同一上下文时追加 \`--reuse-session\`。`);
 
+  const review = `node "${normRoot}/scripts/assembly-review.mjs" "${normPath}" "${normDir}/work/assembly-review"`;
+  lines.push(isEn
+    ? `For final assembly/render requests only, dispatch a fresh scoring worker after assembly. Include this command in its task: ${review} (or --mesh <assembled.glb>, --candidate <existing.png>). Have it read board and report, compare the wired original with visible geometry, joins, palette, material details and lighting. fitRank only selects a camera. Never claim final fidelity from part averages or unobserved surfaces.`
+    : `仅在用户要求整机成品或最终渲染时，装配完成后派发独立 scoring 会话，任务中附命令：${review}（也可加 --mesh <装配.glb> 或 --candidate <已有渲染.png>）。要求读取 board 和 report，逐项核对接线原画可见轮廓、装配、配色、材质细节与灯光。fitRank 只选相机，不得凭分件均分或不可见面宣称还原。`);
   if (goalMode) {
     lines.push('');
     if (isEn) {

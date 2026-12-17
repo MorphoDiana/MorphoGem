@@ -190,8 +190,9 @@ function runPythonHelper(args) {
 
 async function runPythonHelperJson(args) {
   const pyCmd = await findVisionPython();
-  if (!pyCmd) return null;
-  return new Promise(resolve => {
+  const failure = detail => new Error(`Views audit requires Python, Pillow and NumPy; no fallback score is available. ${detail}`);
+  if (!pyCmd) throw failure('Python not found.');
+  return new Promise((resolve, reject) => {
     const child = spawn(pyCmd, [PREPARE_GUIDES_PY, ...args], {
       windowsHide: true,
       shell: false,
@@ -200,21 +201,17 @@ async function runPythonHelperJson(args) {
     });
     let out = '';
     child.stdout?.on('data', chunk => { out += chunk.toString('utf8'); });
-    child.on('error', () => resolve(null));
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
+    child.on('error', err => reject(failure(err.message)));
     child.on('close', code => {
-      if (code !== 0) {
-        resolve(null);
-        return;
-      }
+      if (code !== 0) return reject(failure(stderr.trim() || `Python exited with code ${code}.`));
       const line = out.trim().split(/\r?\n/).reverse().find(l => l.trim().startsWith('{'));
-      if (!line) {
-        resolve(null);
-        return;
-      }
+      if (!line) return reject(failure('Missing JSON result.'));
       try {
         resolve(JSON.parse(line));
       } catch {
-        resolve(null);
+        reject(failure('Invalid JSON result.'));
       }
     });
   });
@@ -562,6 +559,7 @@ export async function generateSplitAuditBoard({
 export async function generateViewsAuditBoardAndMetrics({
   viewsMap = {},
   designPath = '',
+  referenceProjection = 'unknown',
   outBoardPath,
   outMetricsPath = '',
   partId = 'part',
@@ -585,154 +583,22 @@ export async function generateViewsAuditBoardAndMetrics({
     '--part-name', String(partName || ''),
     '--threshold', String(threshold || 85),
   ];
-  if (designPath) args.push('--design', designPath);
+  if (designPath) args.push('--design', designPath, '--reference-projection', referenceProjection);
   if (symmetryX) args.push('--symmetry-x');
 
   const pyRes = await runPythonHelperJson(args);
-  if (pyRes?.ok) {
-    return {
-      ok: true,
-      boardPath: pyRes.board_path || outBoardPath,
-      metricsPath: pyRes.metrics_path || metricsOut,
-      quantScore: Number(pyRes.quant_score_pct ?? 0),
-      metrics: pyRes,
-      autoDefects: Array.isArray(pyRes.auto_defects) ? pyRes.auto_defects : [],
-      suspectViews: Array.isArray(pyRes.suspect_views) ? pyRes.suspect_views : [],
-    };
+  const required = ['quant_score_pct', 'mirror_pair_score_pct', 'visual_hull_consistency_pct', 'xyz_box_closure_pct', 'z_profile_consistency_pct'];
+  if (!pyRes?.ok || !required.every(k => Number.isFinite(pyRes[k]) && pyRes[k] >= 0 && pyRes[k] <= 100)
+      || !pyRes.reference_comparison?.status || !Array.isArray(pyRes.auto_defects) || !Array.isArray(pyRes.suspect_views)) {
+    throw Error('Incomplete Python views audit; refusing to synthesize scores.');
   }
-
-  // Pure-JS PNG fallback (if Python / PIL unavailable)
-  const decoded = {};
-  const bboxes = {};
-  for (const [vk, fp] of Object.entries(viewsMap || {})) {
-    if (!fp) continue;
-    try {
-      const dec = decodePngToRgba(await fs.readFile(fp));
-      decoded[vk] = dec;
-      let minX = dec.width, minY = dec.height, maxX = -1, maxY = -1;
-      for (let y = 0; y < dec.height; y++) {
-        for (let x = 0; x < dec.width; x++) {
-          const i = (y * dec.width + x) * 4;
-          if (dec.rgba[i + 3] >= 32) {
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
-          }
-        }
-      }
-      if (maxX < minX) {
-        minX = 0; minY = 0; maxX = Math.max(0, dec.width - 1); maxY = Math.max(0, dec.height - 1);
-      }
-      bboxes[vk] = {
-        x0: minX, y0: minY, x1: maxX + 1, y1: maxY + 1,
-        aspect: (maxX - minX + 1) / Math.max(1, maxY - minY + 1),
-      };
-    } catch {
-      // skip unreadable view
-    }
-  }
-
-  const autoDefects = [];
-  const suspectSet = new Set();
-  const pairIou = (ka, kb, flipY = false) => {
-    const da = decoded[ka], db = decoded[kb], ba = bboxes[ka], bb = bboxes[kb];
-    if (!da || !db || !ba || !bb) return null;
-    const S = 48;
-    let mInter = 0, mUnion = 0, uInter = 0, uUnion = 0;
-    const sampleFg = (d, b, ux, uy) => {
-      const x = Math.min(d.width - 1, Math.max(0, b.x0 + Math.floor(ux * (b.x1 - b.x0))));
-      const y = Math.min(d.height - 1, Math.max(0, b.y0 + Math.floor(uy * (b.y1 - b.y0))));
-      return d.rgba[(y * d.width + x) * 4 + 3] >= 32;
-    };
-    for (let gy = 0; gy < S; gy++) {
-      for (let gx = 0; gx < S; gx++) {
-        const ux = (gx + 0.5) / S;
-        const uy = (gy + 0.5) / S;
-        const fa = sampleFg(da, ba, ux, uy);
-        const fbU = sampleFg(db, bb, ux, uy);
-        const fbM = sampleFg(db, bb, flipY ? ux : 1 - ux, flipY ? 1 - uy : uy);
-        if (fa && fbM) mInter++;
-        if (fa || fbM) mUnion++;
-        if (fa && fbU) uInter++;
-        if (fa || fbU) uUnion++;
-      }
-    }
-    return {
-      mirrorIou: mUnion ? (100 * mInter) / mUnion : 100,
-      unflippedIou: uUnion ? (100 * uInter) / uUnion : 100,
-    };
-  };
-
-  const pairs = [];
-  const lr = pairIou('left', decoded.right ? 'right' : 'side', false);
-  if (lr) {
-    let sc = lr.mirrorIou;
-    if (lr.unflippedIou > lr.mirrorIou + 8 && lr.mirrorIou < 84) {
-      const rk = decoded.right ? 'right' : 'side';
-      sc = Math.max(0, sc - 25);
-      autoDefects.push({code: 'SIDE_MIRROR_NOT_FLIPPED', severity: 0.95, view: rk, cause: `left vs ${rk} mirror=${lr.mirrorIou.toFixed(1)}% < unflipped=${lr.unflippedIou.toFixed(1)}%`, fixAction: `Flip ${rk} horizontally.`});
-      suspectSet.add(rk);
-    }
-    pairs.push(sc);
-  }
-  const fb = pairIou('front', 'back', false);
-  if (fb) {
-    let sc = fb.mirrorIou;
-    if (fb.unflippedIou > fb.mirrorIou + 8 && fb.mirrorIou < 84) {
-      sc = Math.max(0, sc - 25);
-      autoDefects.push({code: 'BACK_NOT_MIRRORED', severity: 0.95, view: 'back', cause: `front vs back mirror=${fb.mirrorIou.toFixed(1)}%`, fixAction: 'Flip back horizontally.'});
-      suspectSet.add('back');
-    }
-    pairs.push(sc);
-  }
-  const mirrorScore = pairs.length ? pairs.reduce((a, b) => a + b, 0) / pairs.length : 100;
-  const quantScore = Number(mirrorScore.toFixed(1));
-  const suspectViews = [...suspectSet].sort();
-
-  try {
-    const keys = ['front', 'back', 'left', decoded.right ? 'right' : 'side', 'top', 'bottom'].filter(k => decoded[k]);
-    const cols = Math.max(1, Math.min(4, keys.length));
-    const colW = 192, rowH = 192, headH = 24;
-    const bw = cols * colW, bh = headH + rowH * (keys.length > 4 ? 2 : 1);
-    const out = new Uint8Array(bw * bh * 4);
-    for (let i = 0; i < bw * bh; i++) {
-      out[i * 4] = 15; out[i * 4 + 1] = 23; out[i * 4 + 2] = 42; out[i * 4 + 3] = 255;
-    }
-    keys.slice(0, 8).forEach((vk, i) => {
-      const dec = decoded[vk];
-      const cx = (i % 4) * colW;
-      const cy = headH + Math.floor(i / 4) * rowH;
-      scaleBlitRgba(dec.rgba, dec.width, dec.height, 0, 0, dec.width, dec.height, out, bw, bh, cx, cy, colW, rowH, {checker: true});
-    });
-    await fs.mkdir(path.dirname(outBoardPath), {recursive: true});
-    await fs.writeFile(outBoardPath, encodeRgbaPng(bw, bh, out));
-  } catch {
-    // ignore board write error
-  }
-
-  const metricsObj = {
-    ok: true,
-    part_id: partId,
-    part_name: partName,
-    quant_score_pct: quantScore,
-    mirror_pair_score_pct: quantScore,
-    visual_hull_consistency_pct: quantScore,
-    xyz_box_closure_pct: 100,
-    z_profile_consistency_pct: 100,
-    auto_defects: autoDefects,
-    suspect_views: suspectViews,
-    board_path: outBoardPath,
-  };
-  await fs.mkdir(path.dirname(metricsOut), {recursive: true});
-  await fs.writeFile(metricsOut, JSON.stringify(metricsObj, null, 2), 'utf8');
   return {
     ok: true,
-    boardPath: outBoardPath,
-    metricsPath: metricsOut,
-    quantScore,
-    metrics: metricsObj,
-    autoDefects,
-    suspectViews,
+    boardPath: pyRes.board_path,
+    metricsPath: pyRes.metrics_path,
+    quantScore: pyRes.quant_score_pct,
+    metrics: pyRes,
+    autoDefects: pyRes.auto_defects,
+    suspectViews: pyRes.suspect_views,
   };
 }

@@ -1244,9 +1244,11 @@ const hooks = {
       await flushSaveNow();
       if (summary) {
         showToast(
-          summary.passed
-            ? tr(`🎯 本机打分达标：${summary.stage} ${summary.score}% ≥ ${summary.targetScore}% ✓（下一阶段：${summary.nextStage}）`, `🎯 Score Passed: ${summary.stage} ${summary.score}% >= ${summary.targetScore}%`)
-            : tr(`⚠ 本机打分未达标：${summary.stage} ${summary.score}% < ${summary.targetScore}%（可启动独立打分/跨会话闭环优化）`, `⚠ Below threshold: ${summary.stage} ${summary.score}% < ${summary.targetScore}% (launch agy scoring or closed-loop)`),
+          summary.pendingReview
+            ? tr(`定量检查通过：${summary.stage} ${summary.score}%。请派发独立打分会话做视觉复核。`, `Quantitative check passed: ${summary.stage} ${summary.score}%. Dispatch scoring for visual review.`)
+            : summary.passed
+              ? tr(`本机打分通过：${summary.stage} ${summary.score}%`, `Score passed: ${summary.stage} ${summary.score}%`)
+              : tr(`未通过：${summary.stage} 均分 ${summary.score}%，请复查 ${(summary.failedViews || []).join(', ') || '诊断板'}`, `Not passed: ${summary.stage} mean ${summary.score}%. Check ${(summary.failedViews || []).join(', ') || 'audit board'}.`),
           5200
         );
       }

@@ -19,8 +19,13 @@ description: MorphoGem Stage 0 Auto Part-Split BOM Planning Skill — analyzes c
    - `general`：软硬混合部件（如武装服饰躯干）。
 4. **合理控制拆件粒度 (`1 ~ maxParts`)**：复杂建筑/机甲通常 6~12 个物理独立单元即可，宁可把不同底座的小炮台/天线拆开，也不要跨越不共面主体强行并件。
 
-## 2. 注册 BOM 并自动派生下游节点链
-生成 BOM 后，写出 `auto_split_config.json`：
+## 2. 建分支前核对完整性
+- 逐视图从原画与已确认的整机蓝图独立盘点主体、两端外轮廓、背面、悬挂件和连接件，再逐项对照 BOM。`partId` 仅用英文字母、数字、`_`、`-`，规范化后仍须唯一；`partName` 不得为空。相同名称、同一安装位、所有共有投影几乎重合的条目按重复件处理。
+- 前后遮挡、分层护甲和左右对称件可投影重叠。用真实的 `mountBase` 与能区分装配深度的另一视图说明区别。若提示投影断层，检查是否漏掉轴、支架或主体；确有空隙时不要补造零件。旧项目缺定位框只表示空间覆盖未知，不代表已验证完整。
+- 可在每个节点的 `bomParts` 同级提供 `coverageEvidence`。**先看图取点，再核框**：在可见实体内部选取归一化 `[x,y]`（左上为原点），尤其覆盖细小附件和疑似漏拆区；禁止取背景、从 BOM 框反推点或放大框骗过检查。原画用 `source`，整机蓝图按 `guide` 下各视图分别取点；无证据的视图省略，不传空列表。每个点必须落入对应图至少一个部件框内，否则回查漏件或错误坐标，修正后再注册。抽样覆盖不能证明精确轮廓或三维无碰撞。
+
+## 3. 注册 BOM 并自动派生下游节点链
+生成 BOM 后，写出 `auto_split_config.json`（下例仅节选一件及相关锚点，实际须填入全量清单）：
 
 ```json
 {
@@ -30,6 +35,13 @@ description: MorphoGem Stage 0 Auto Part-Split BOM Planning Skill — analyzes c
       "nodeId": "<auto_split_node_id>",
       "summaryNote": "对照整机六视图共拆分为 6 个独立物理组件（严格按真实底座切分，不跨平台并件）",
       "autoSpawn": true,
+      "coverageEvidence": {
+        "source": {"visiblePoints": [[0.65, 0.11]]},
+        "guide": {
+          "front": {"visiblePoints": [[0.48, 0.13]]},
+          "top": {"visiblePoints": [[0.49, 0.20]]}
+        }
+      },
       "bomParts": [
         {
           "partId": "comm_truss_tower",

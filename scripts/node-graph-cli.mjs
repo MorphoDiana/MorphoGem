@@ -27,6 +27,8 @@ import {
   scorerAllStagesPassed,
   scorerPassed,
   resolvePartBlueprint,
+  auditReferenceNode,
+  auditReferenceSignature,
   viewsAuditPassed,
   getViewKeysForNode,
   computeViewsSignature,
@@ -47,6 +49,7 @@ import {
   syncAutoSplitDownstreamBranches,
   incomingEdges,
   nodeInputStamp,
+  nodeStatus,
   defaultPlacementForPartName,
   defaultHeightForPartName,
   registerGraphDocument,
@@ -63,10 +66,10 @@ import {
 import {
   generateRatioRulerGuide,
   generateMaskOverlayGuide,
-  generateBboxLocatorAndCrop,
-  generateSplitAuditBoard,
-  generateViewsAuditBoardAndMetrics,
 } from './mask-and-ratio-guides.mjs';
+import {generateBboxLocatorAndCrop, generateSplitAuditBoard, cachedViews, commitProject} from './audit-artifacts.mjs';
+import {auditBomParts} from '../public/bom-audit.mjs';
+import {visualEvidence, angleEvidence} from '../public/audit-policy.mjs';
 
 async function measureFbxNormalization(fbxPath, targetHeight) {
   if (process.env.MORPHOGEM_NO_BLENDER === '1') {
@@ -245,6 +248,8 @@ export async function applyAutoSplitRegistration(p, files, items = [], baseDir =
       throw Error(`auto_split node not found: ${item.nodeId}`);
     }
     const rawParts = Array.isArray(item.bomParts) ? item.bomParts : [];
+    const rawAudit = auditBomParts(rawParts);
+    if (!rawAudit.passed) throw Error(`BOM: ${rawAudit.errors.join('; ')}`);
     const normalized = [];
     for (let i = 0; i < rawParts.length; i++) {
       const bp = rawParts[i] || {};
@@ -269,7 +274,15 @@ export async function applyAutoSplitRegistration(p, files, items = [], baseDir =
       }
       normalized.push(entry);
     }
+    const bomAudit = auditBomParts(normalized, item.coverageEvidence ?? {});
+    if (!bomAudit.passed) throw Error(`BOM: ${bomAudit.errors.join('; ')}`);
+    const guide = resolveUpstreamBalanceViewsNode(g, node.id);
+    if (guide && (nodeStatus(g, node.id).state === 'waiting' ||
+        (guide.data.completedStamp && guide.data.completedStamp !== nodeInputStamp(g, guide.id)))) {
+      throw Error('BOM: complete and approve the current whole views first / 整机图缺失、过期或尚未确认');
+    }
     node.data.bomParts = normalized;
+    node.data.bomAudit = {...bomAudit, coverageEvidence: item.coverageEvidence ?? null};
     node.data.summaryNote = String(item.summaryNote || '').trim().slice(0, 400);
     node.data.completedStamp = nodeInputStamp(g, node.id);
 
@@ -281,6 +294,7 @@ export async function applyAutoSplitRegistration(p, files, items = [], baseDir =
     results.push({
       nodeId: node.id,
       bomCount: normalized.length,
+      bomAudit,
       createdNodeCount: spawnInfo.created.length,
       updatedBranchCount: spawnInfo.updated.length,
       branches: spawnInfo.branches,
@@ -405,7 +419,7 @@ export async function applyBlenderStageRegistration(p, files, items = [], baseDi
         scorerNode.data.currentScore = scoreValue;
         scorerNode.data.targetUsed = thresholdUsed;
         scorerNode.data.passed = stagePassed;
-        scorerNode.data.quantRejected = meetsThreshold && sr.passed === false;
+        scorerNode.data.quantRejected = sr.passed === false && (meetsThreshold || Boolean(sr.metrics?.failed_views?.length));
         scorerNode.data.aiAudit = null;
         scorerNode.data.auditRequired = sr.requireVisualAudit === true;
         scorerNode.data.allStagesPassed = false;
@@ -417,6 +431,7 @@ export async function applyBlenderStageRegistration(p, files, items = [], baseDi
 
         modelNode.data.stageHistory[stage] = {
           score: scoreValue,
+          minViewScore: sr.metrics?.min_view_score ?? null,
           threshold: thresholdUsed,
           passed: stagePassed,
           updatedAt: histEntry.createdAt,
@@ -525,7 +540,7 @@ export async function applyClayAssemblyRegistration(p, files, cfg = {}, baseDir 
   };
 }
 
-export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, outputMgemPath = '', {requireVisualAudit = false} = {}) {
+export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, outputMgemPath = '', {requireVisualAudit = true} = {}) {
   const srcKit = path.resolve(projectPath);
   const wDir = path.resolve(workDir);
   await fs.mkdir(wDir, {recursive: true});
@@ -566,6 +581,11 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
 
   const refMap = {};
   const viewKeys = getViewKeysForNode(pvNode);
+  const missing = viewKeys.filter(k => !files.has(pvNode.data.views[k]?.path));
+  if (missing.length) throw Error(`Missing required views / 缺少必要视图: ${missing.join(', ')}`);
+  if (pvNode.params?.enableViewsAudit && !pvNode.data.confirmed && !viewsAuditPassed(pvNode, g)) {
+    throw Error('Views need a current passing audit / 建模参考视图尚未审核通过');
+  }
   for (const vk of viewKeys) {
     const doc = pvNode.data.views[vk];
     if (!doc?.path || !files.has(doc.path)) continue;
@@ -637,6 +657,7 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
         '--stage', stage,
         '--part-name', partName,
         '--target-score', String(threshold),
+        '--expected-views', viewKeys.join(','),
         '--ref-json', refJsonPath,
         '--render-json', renJsonPath,
         '--out-dir', renderDir,
@@ -662,6 +683,9 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
 
   const jsonLines = scoreStdout.trim().split(/\r?\n/).map(l => l.trim()).filter(l => l.startsWith('{'));
   const scoreJson = JSON.parse(jsonLines.pop() || scoreStdout.trim().split(/\r?\n/).pop());
+  if (!scoreJson.ok || typeof scoreJson.passed !== 'boolean' || !viewKeys.every(k => Number.isFinite(scoreJson.view_scores?.[k]))) {
+    throw Error('Incomplete rendered view scores / 渲染视角评分不完整');
+  }
   if (!scoreJson.board_path || !fsSync.existsSync(scoreJson.board_path)) {
     const fallbackBoard = path.join(renderDir, `${stage}_audit_board.png`);
     if (fsSync.existsSync(fallbackBoard)) {
@@ -679,7 +703,8 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
         requireVisualAudit,
         score: scoreJson.score,
         passed: scoreJson.passed,
-        metrics: scoreJson.metrics,
+        metrics: {...scoreJson.metrics, view_scores: scoreJson.view_scores, failed_views: scoreJson.failed_views,
+          failure_reasons: scoreJson.failure_reasons, min_view_score: scoreJson.min_view_score},
         defects: scoreJson.defects || [],
         surfaceDefects: scoreJson.surface_defects || [],
         boardPng: scoreJson.board_path || '',
@@ -692,24 +717,23 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
   pruneUnusedGraphDocuments(p, files);
   const packed = await packProject(p, files);
   if (outputMgemPath) {
-    if (path.resolve(outputMgemPath) === srcKit && !(await fs.readFile(srcKit)).equals(origBytes)) {
-      throw Error('Project changed during rendering; retry scoring / 渲染期间工程已更改，请重新打分');
-    }
-    await atomicWrite(path.resolve(outputMgemPath), Buffer.from(packed.bytes));
+    await commitProject(srcKit, path.resolve(outputMgemPath), origBytes, Buffer.from(packed.bytes));
   }
 
   return {
     ok: true,
     ...scoreJson,
-    passed: regSummaries[0].passed,
+    quantPassed: regSummaries[0].passed,
+    passed: !requireVisualAudit && regSummaries[0].passed,
+    auditRequired: requireVisualAudit,
+    metrics: scorerNode?.data?.metrics || scoreJson.metrics,
     registration: regSummaries[0] || null,
     packedBytes: packed.bytes,
   };
 }
 
-export async function exportInputsForProject(projectPath, outDirArg) {
-  const kitBytes = await fs.readFile(path.resolve(projectPath));
-  const {project: p, files} = await unpackProject(kitBytes);
+export async function exportInputsForProject(projectPath, outDirArg, {snapshot} = {}) {
+  const {project: p, files} = snapshot ?? await unpackProject(await fs.readFile(path.resolve(projectPath)));
   const g = ensureNodeGraph(p);
   const outDir = path.resolve(outDirArg);
   await fs.mkdir(outDir, {recursive: true});
@@ -932,15 +956,9 @@ export async function exportInputsForProject(projectPath, outDirArg) {
 
   // Generate BBox Locator & High-Res Crop guides (`<pdId>_source_locator.png`, `<pdId>_source_crop.png`, `<pdId>_guide_<v>_crop.png`)
   const splitGuides = [];
-  const primarySourceNode = g.nodes.find(x => x.type === 'source_image' && savedByNodeId.has(x.id)) || null;
   for (const n of g.nodes) {
     if (n.type !== 'part_design') continue;
-    const srcEdge = incomingEdges(g, n.id, 'source')[0];
-    const directSrc = srcEdge ? getNode(g, srcEdge.fromNode) : null;
-    const srcPath = (directSrc?.type === 'part_design' && savedByNodeId.get(directSrc.id))
-      || (directSrc?.type === 'source_image' && savedByNodeId.get(directSrc.id))
-      || (primarySourceNode ? savedByNodeId.get(primarySourceNode.id) : null)
-      || null;
+    const srcPath = savedByNodeId.get(auditReferenceNode(g, n)?.id);
     const balNode = resolveUpstreamBalanceViewsNode(g, n.id);
     const balPaths = balNode ? balViewsByNodeId.get(balNode.id) : null;
 
@@ -1003,13 +1021,11 @@ export async function exportInputsForProject(projectPath, outDirArg) {
   };
 }
 
-export async function prepareSplitAuditForNode(projectPath, partDesignId, workDirArg) {
-  const srcKit = path.resolve(projectPath);
+export async function prepareSplitAuditForNode(projectPath, partDesignId, workDirArg, {snapshot} = {}) {
   const wDir = path.resolve(workDirArg);
   await fs.mkdir(wDir, {recursive: true});
-
-  const {project: p, files} = await unpackProject(await fs.readFile(srcKit));
-  const g = ensureNodeGraph(p);
+  const {project: p, files} = snapshot ?? await unpackProject(await fs.readFile(projectPath));
+  const g = p.nodeGraph ?? ensureNodeGraph(p);
   const pd = getNode(g, partDesignId);
   if (!pd || pd.type !== 'part_design') {
     throw Error(`part_design node not found: ${partDesignId}`);
@@ -1022,7 +1038,8 @@ export async function prepareSplitAuditForNode(projectPath, partDesignId, workDi
   const designPath = path.join(wDir, `${pd.id}_candidate${desExt}`);
   await fs.writeFile(designPath, files.get(pd.data.image.path));
 
-  const srcNode = g.nodes.find(x => x.type === 'source_image' && x.data?.image?.path && files.has(x.data.image.path)) || null;
+  const srcNode = auditReferenceNode(g, pd);
+  if (!files.has(srcNode?.data?.image?.path)) throw Error('Missing connected split reference / 请连接拆分原图');
   let sourcePath = '';
   if (srcNode) {
     const sExt = path.extname(srcNode.data.image.path) || '.png';
@@ -1095,8 +1112,12 @@ export async function prepareSplitAuditForNode(projectPath, partDesignId, workDi
     workDir: wDir,
   });
 
+  if (!boardPath) throw Error('Split audit board unavailable / 拆件对照看板生成失败');
+  const referenceSignature = auditReferenceSignature(g, pd);
+  await atomicWrite(`${boardPath}.inputs.json`, JSON.stringify({referenceSignature, imageSha256: pd.data.image.sha256}));
   return {
     ok: true,
+    referenceSignature,
     partDesignId: pd.id,
     partId: pd.params?.partId || '',
     partName: pd.params?.partName || pd.id,
@@ -1125,49 +1146,26 @@ export async function writeSplitAuditToProject(projectPath, partDesignId, auditJ
   const auditDir = path.dirname(auditAbs);
   const payload = JSON.parse(await fs.readFile(auditAbs, 'utf8'));
 
-  const {project: p, files} = await unpackProject(await fs.readFile(srcKit));
+  const origBytes = await fs.readFile(srcKit);
+  const {project: p, files} = await unpackProject(origBytes);
   const g = ensureNodeGraph(p);
   const pd = getNode(g, partDesignId);
   if (!pd || pd.type !== 'part_design') {
     throw Error(`part_design node not found: ${partDesignId}`);
   }
 
-  if (!pd.data?.image?.sha256 || (payload.imageSha256 !== undefined && payload.imageSha256 !== pd.data.image.sha256)) {
-    throw Error('Missing or changed split image / 拆分图缺失或已更改，请重新审核');
+  const {dimensionScores, score, failures} = visualEvidence('split', payload.dimensionScores);
+  let finalScore = Number(score.toFixed(1));
+  const referenceSignature = auditReferenceSignature(g, pd);
+  const evidence = boardPath ? JSON.parse(await fs.readFile(`${path.resolve(boardPath)}.inputs.json`, 'utf8')) : payload;
+  if (!files.has(auditReferenceNode(g, pd)?.data?.image?.path) || !pd.data?.image?.sha256 ||
+      evidence.imageSha256 !== pd.data.image.sha256 || evidence.referenceSignature !== referenceSignature ||
+      (payload.imageSha256 !== undefined && payload.imageSha256 !== pd.data.image.sha256) ||
+      (payload.referenceSignature !== undefined && payload.referenceSignature !== referenceSignature)) {
+    throw Error('Missing or changed split inputs / 拆分图或上游参考缺失或已更改，请重新审核');
   }
-  const rawDims = payload.dimensionScores && typeof payload.dimensionScores === 'object' ? payload.dimensionScores : {};
-  const dimWeights = [
-    ['anti_hallucination', 0.30],
-    ['topology_layout', 0.25],
-    ['proportion_silhouette', 0.20],
-    ['assembly_isolation', 0.15],
-    ['style_albedo', 0.10],
-  ];
-  const dimensionScores = {};
-  let wSum = 0;
-  let wTotal = 0;
-  for (const [key, w] of dimWeights) {
-    const val = Number(rawDims[key]);
-    if (Number.isFinite(val)) {
-      const clamped = Math.max(0, Math.min(100, val));
-      dimensionScores[key] = Number(clamped.toFixed(1));
-      wSum += clamped * w;
-      wTotal += w;
-    }
-  }
-
-  let finalScore = Number.isFinite(Number(payload.score)) ? Math.max(0, Math.min(100, Number(payload.score))) : 0;
-  if (wTotal >= 0.99) {
-    const weighted = wSum / wTotal;
-    finalScore = Number.isFinite(Number(payload.score))
-      ? Number(((finalScore + weighted) / 2).toFixed(1))
-      : Number(weighted.toFixed(1));
-  } else {
-    finalScore = Number(finalScore.toFixed(1));
-  }
-
   const defects = Array.isArray(payload.defects)
-    ? payload.defects.slice(0, 12).map(d => ({
+    ? payload.defects.map(d => ({
         id: String(d?.id || ''),
         code: String(d?.code || d?.type || 'SPLIT_DEFECT').trim(),
         severity: Number.isFinite(Number(d?.severity)) ? Math.max(0, Math.min(1, Number(d.severity))) : 0.7,
@@ -1183,14 +1181,16 @@ export async function writeSplitAuditToProject(projectPath, partDesignId, auditJ
   const bomOverGrouped = Boolean(payload.bomOverGrouped) || defects.some(
     d => /OVER_GROUPED_BOM/i.test(d.code)
   );
-  if (hasHallucinatedBase || bomOverGrouped) {
+  const hasFatalDefect = failures.length > 0 || defects.some(d =>
+    /MISSING_PART|EXTRA_PART|DESIGN_DRIFT|WRONG_PART|MOUNT_MISMATCH/i.test(d.code) && d.severity >= 0.7);
+  if (hasFatalDefect || hasHallucinatedBase || bomOverGrouped) {
     finalScore = Math.min(finalScore, 69);
   }
 
   const threshold = Number.isFinite(Number(pd.params?.splitThreshold))
     ? Math.max(60, Math.min(98, Number(pd.params.splitThreshold)))
     : 85;
-  const passed = finalScore >= threshold && !hasHallucinatedBase && !bomOverGrouped;
+  const passed = finalScore >= threshold && !hasFatalDefect && !hasHallucinatedBase && !bomOverGrouped;
 
   let boardDoc = null;
   const cliBoard = String(boardPath || '').trim();
@@ -1218,7 +1218,9 @@ export async function writeSplitAuditToProject(projectPath, partDesignId, auditJ
     hasHallucinatedBase,
     summary: String(payload.auditSummary || payload.summary || '').trim().slice(0, 1200),
     dimensionScores,
-    defects,
+    referenceSignature,
+    hasFatalDefect,
+    defects: [...failures, ...defects.sort((a, b) => b.severity - a.severity)].slice(0, 12),
     repairActions: Array.isArray(payload.repairActions) ? payload.repairActions.map(x => String(x)).slice(0, 8) : [],
     recommendedFixPrompt: String(payload.recommendedFixPrompt || '').trim().slice(0, 800),
     suggestedSubParts: Array.isArray(payload.suggestedSubParts) ? payload.suggestedSubParts.map(x => String(x)).slice(0, 8) : [],
@@ -1245,7 +1247,7 @@ export async function writeSplitAuditToProject(projectPath, partDesignId, auditJ
 
   pruneUnusedGraphDocuments(p, files);
   const packed = await packProject(p, files);
-  await atomicWrite(outKit, Buffer.from(packed.bytes));
+  await commitProject(srcKit, outKit, origBytes, Buffer.from(packed.bytes));
   return {
     ok: true,
     output: outKit,
@@ -1254,13 +1256,11 @@ export async function writeSplitAuditToProject(projectPath, partDesignId, auditJ
   };
 }
 
-export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDirArg) {
-  const srcKit = path.resolve(projectPath);
+export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDirArg, {snapshot} = {}) {
   const wDir = path.resolve(workDirArg);
   await fs.mkdir(wDir, {recursive: true});
-
-  const {project: p, files} = await unpackProject(await fs.readFile(srcKit));
-  const g = ensureNodeGraph(p);
+  const {project: p, files} = snapshot ?? await unpackProject(await fs.readFile(projectPath));
+  const g = p.nodeGraph ?? ensureNodeGraph(p);
   const vn = getNode(g, viewsNodeId);
   if (!vn || !['part_views', 'balance_views'].includes(vn.type)) {
     throw Error(`part_views/balance_views node not found: ${viewsNodeId}`);
@@ -1271,7 +1271,7 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
   const missingViews = [];
   for (const vk of vKeys) {
     const vdoc = vn.data?.views?.[vk];
-    if (!vdoc?.path || !files.has(vdoc.path)) {
+    if (!vdoc?.path || !vdoc.sha256 || !files.has(vdoc.path)) {
       missingViews.push(vk);
       continue;
     }
@@ -1284,12 +1284,9 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
     throw Error(`多视图节点 ${vn.id} 尚未生成完整 ${vKeys.length} 视图（缺少: ${missingViews.join(', ')}），请先完成「做视图」。`);
   }
 
-  const srcEdge = incomingEdges(g, vn.id, 'source')[0];
-  const srcNode = srcEdge ? getNode(g, srcEdge.fromNode) : null;
-  const fallbackSrc = g.nodes.find(x => x.type === 'source_image' && x.data?.image?.path && files.has(x.data.image.path)) || null;
-  const refDoc = (srcNode?.data?.image?.path && files.has(srcNode.data.image.path))
-    ? srcNode.data.image
-    : (fallbackSrc?.data?.image || null);
+  const srcNode = auditReferenceNode(g, vn);
+  const refDoc = srcNode?.data?.image;
+  if (vn.type === 'balance_views' && !files.has(refDoc?.path)) throw Error('Missing wired original / 整机视图缺少接线原画');
   let designPath = '';
   if (refDoc?.path && files.has(refDoc.path)) {
     const dExt = path.extname(refDoc.path) || '.png';
@@ -1304,9 +1301,11 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
   const outBoardPath = path.join(wDir, `${vn.id}_views_audit_board.png`);
   const outMetricsPath = path.join(wDir, `${vn.id}_views_audit_metrics.json`);
 
-  const gen = await generateViewsAuditBoardAndMetrics({
+  const referenceSignature = auditReferenceSignature(g, vn);
+  const gen = await cachedViews({
     viewsMap: viewPaths,
     designPath,
+    referenceProjection: srcNode?.params?.projection === 'perspective' ? 'perspective' : 'unknown',
     outBoardPath,
     outMetricsPath,
     partId: vn.id,
@@ -1314,16 +1313,17 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
     threshold,
     symmetryX,
     workDir: wDir,
-  });
+  }, referenceSignature);
 
   // Tie the generated metrics to the images actually inspected, not the ones present on write-back.
   const viewsSignature = computeViewsSignature(vn);
   const blueprint = resolvePartBlueprint(g, vn);
-  const metrics = {...gen.metrics, viewsSignature};
+  const metrics = {...gen.metrics, viewsSignature, referenceSignature, metrics_path: outMetricsPath};
   if (blueprint) metrics.blueprintSignature = blueprint.signature;
-  await atomicWrite(gen.metricsPath || outMetricsPath, Buffer.from(JSON.stringify(metrics, null, 2)));
+  await atomicWrite(outMetricsPath, Buffer.from(JSON.stringify(metrics, null, 2)));
   return {
     ok: true,
+    cacheHit: gen.cacheHit,
     viewsNodeId: vn.id,
     nodeType: vn.type,
     partName: vn.params?.partName || vn.id,
@@ -1336,7 +1336,7 @@ export async function prepareViewsAuditForNode(projectPath, viewsNodeId, workDir
     autoDefects: gen.autoDefects,
     suspectViews: gen.suspectViews,
     board_path: gen.boardPath || outBoardPath,
-    metrics_path: gen.metricsPath || outMetricsPath,
+    metrics_path: outMetricsPath,
     view_paths: viewPaths,
     design_image_path: designPath,
   };
@@ -1376,7 +1376,8 @@ export async function writeViewsAuditToProject(
     }
   }
 
-  const {project: p, files} = await unpackProject(await fs.readFile(srcKit));
+  const origBytes = await fs.readFile(srcKit);
+  const {project: p, files} = await unpackProject(origBytes);
   const g = ensureNodeGraph(p);
   const vn = getNode(g, viewsNodeId);
   if (!vn || !['part_views', 'balance_views'].includes(vn.type)) {
@@ -1387,49 +1388,18 @@ export async function writeViewsAuditToProject(
   if (quantMetrics.blueprintSignature !== blueprint?.signature) {
     throw Error('Missing or stale blueprintSignature / 整机参考签名缺失或已更改，请重新生成定量审核报告');
   }
-  if ((blueprint || quantMetrics.viewsSignature !== undefined) && quantMetrics.viewsSignature !== computeViewsSignature(vn)) {
+  const referenceSignature = auditReferenceSignature(g, vn);
+  if (!blueprint && quantMetrics.referenceSignature !== referenceSignature) {
+    throw Error('Missing or stale referenceSignature / 原画或设计图已更改，请重新审核');
+  }
+  if (!vKeys.every(k => vn.data?.views?.[k]?.sha256) || quantMetrics.viewsSignature !== computeViewsSignature(vn)) {
     throw Error('Views changed since quantitative audit / 视图已更改，请重新生成定量审核报告');
   }
 
-  const rawDims = payload.dimensionScores && typeof payload.dimensionScores === 'object' ? payload.dimensionScores : {};
-  const dimWeights = blueprint ? [
-    ['whole_model_consistency', 0.30],
-    ['cross_view_alignment', 0.25],
-    ['mirror_orientation', 0.15],
-    ['design_fidelity', 0.15],
-    ['ortho_purity', 0.10],
-    ['detail_albedo_consistency', 0.05],
-  ] : [
-    ['cross_view_alignment', 0.30],
-    ['mirror_orientation', 0.25],
-    ['ortho_purity', 0.20],
-    ['design_fidelity', 0.15],
-    ['detail_albedo_consistency', 0.10],
-  ];
-  const dimensionScores = {};
-  let wSum = 0;
-  let wTotal = 0;
-  for (const [key, w] of dimWeights) {
-    if (blueprint && (!Number.isFinite(rawDims[key]) || rawDims[key] < 0 || rawDims[key] > 100)) {
-      throw Error(`Missing or invalid dimensionScores.${key} / 分件视图必须提供完整六维评分`);
-    }
-    const val = Number(rawDims[key]);
-    if (Number.isFinite(val)) {
-      const clamped = Math.max(0, Math.min(100, val));
-      dimensionScores[key] = Number(clamped.toFixed(1));
-      wSum += clamped * w;
-      wTotal += w;
-    }
-  }
-
-  let vlmScore = wSum;
-  if (!blueprint) {
-    const score = Number(payload.score);
-    vlmScore = Number.isFinite(score) ? Math.max(0, Math.min(100, score)) : 0;
-    if (wTotal >= 0.99) {
-      const weighted = wSum / wTotal;
-      vlmScore = Number.isFinite(score) ? (vlmScore + weighted) / 2 : weighted;
-    }
+  const {dimensionScores, score: vlmScore, failures} = visualEvidence(blueprint ? 'blueprint' : 'views', payload.dimensionScores);
+  const viewEvidence = vn.type === 'balance_views' ? angleEvidence(vKeys, payload.viewEvidence) : undefined;
+  if (!files.has(auditReferenceNode(g, vn)?.data?.image?.path)) {
+    failures.push({code: 'MISSING_REFERENCE', severity: 1, cause: 'No connected original/design / 缺少接线原画或设计图'});
   }
 
   const qScoreRaw = quantMetrics.quant_score_pct;
@@ -1445,6 +1415,7 @@ export async function writeViewsAuditToProject(
     fixAction: String(d?.fixAction || d?.fix_action || '').trim().slice(0, 300),
   });
   const allDefects = [
+    ...failures,
     ...(Array.isArray(quantMetrics.auto_defects) ? quantMetrics.auto_defects : []),
     ...(Array.isArray(payload.defects) ? payload.defects : []),
   ].map(mapDefect);
@@ -1464,9 +1435,10 @@ export async function writeViewsAuditToProject(
   const quantHardFail = quantMetrics.mirror_pair_score_pct < 72 ||
     quantMetrics.visual_hull_consistency_pct < 74 ||
     quantMetrics.xyz_box_closure_pct < 72 || qScoreRaw < 72;
-  const fatalDefect = mismatch || allDefects.some(d =>
+  const fatalDefect = failures.length || mismatch || quantMetrics.reference_comparison?.status === 'mismatch' ||
+    (Array.isArray(quantMetrics.auto_defects) && quantMetrics.auto_defects.some(d => d?.blocking === true)) || allDefects.some(d =>
     /SIDE_MIRROR_NOT_FLIPPED|BACK_NOT_MIRRORED|BACK_JANUS_MIRROR_CLONE|TOP_BOTTOM_AXIS_FLIPPED|TOP_ORIENTATION_WRONG|MIRROR_NOT_FLIPPED|CROSS_VIEW_CONTRADICTION/i.test(d.code) ||
-    (/NON_ORTHO_PERSPECTIVE|Z_LEVEL_MISALIGNED|DESIGN_DRIFT|XYZ_ASPECT_MISMATCH|EMPTY_OR_BLANK_VIEW/i.test(d.code) && d.severity >= 0.7)
+    (/NON_ORTHO_PERSPECTIVE|Z_LEVEL_MISALIGNED|DESIGN_DRIFT|MISSING_PART|EXTRA_PART|REFERENCE_APPEARANCE_MISMATCH|XYZ_ASPECT_MISMATCH|EMPTY_OR_BLANK_VIEW/i.test(d.code) && d.severity >= 0.7)
   );
   const hasFatalMisalignment = Boolean(payload.hasFatalMisalignment || fatalDefect || quantHardFail);
   if (hasFatalMisalignment) {
@@ -1484,7 +1456,7 @@ export async function writeViewsAuditToProject(
     const k = String(rv || '').trim().toLowerCase();
     if (validViewSet.has(k)) repairViewSet.add(k);
   }
-  for (const d of mergedDefects) {
+  for (const d of allDefects) {
     const k = String(d.view || '').trim().toLowerCase();
     if (validViewSet.has(k) && (d.severity >= 0.55 || hasFatalMisalignment)) repairViewSet.add(k);
   }
@@ -1492,6 +1464,7 @@ export async function writeViewsAuditToProject(
     const k = String(sv || '').trim().toLowerCase();
     if (validViewSet.has(k)) repairViewSet.add(k);
   }
+  if (!repairViewSet.size && failures.some(d => d.code === 'LOW_DESIGN_FIDELITY')) repairViewSet.add('front');
   const repairViews = [...repairViewSet];
 
   let boardDoc = null;
@@ -1512,6 +1485,8 @@ export async function writeViewsAuditToProject(
 
   const compactMetrics = quantMetrics
     ? {
+        reference_comparison: quantMetrics.reference_comparison ?? null,
+        three_view_geometry: quantMetrics.three_view_geometry ?? null,
         mirror_pair_score_pct: quantMetrics.mirror_pair_score_pct ?? null,
         visual_hull_consistency_pct: quantMetrics.visual_hull_consistency_pct ?? null,
         xyz_box_closure_pct: quantMetrics.xyz_box_closure_pct ?? null,
@@ -1532,6 +1507,8 @@ export async function writeViewsAuditToProject(
     threshold,
     passed,
     viewsSignature: computeViewsSignature(vn),
+    referenceSignature,
+    viewEvidence,
     ...(blueprint && {blueprintSignature: blueprint.signature}),
     quantScore: Number(qScoreRaw.toFixed(1)),
     quantMetrics: compactMetrics,
@@ -1567,7 +1544,7 @@ export async function writeViewsAuditToProject(
 
   pruneUnusedGraphDocuments(p, files);
   const packed = await packProject(p, files);
-  await atomicWrite(outKit, Buffer.from(packed.bytes));
+  await commitProject(srcKit, outKit, origBytes, Buffer.from(packed.bytes));
   return {
     ok: true,
     output: outKit,
@@ -1689,7 +1666,7 @@ async function main() {
 
     pruneUnusedGraphDocuments(p, files);
     const packed = await packProject(p, files);
-    await atomicWrite(outKit, Buffer.from(packed.bytes));
+    await commitProject(srcKit, outKit, origBytes, Buffer.from(packed.bytes));
     console.log(outKit);
     return;
   }
@@ -1706,7 +1683,7 @@ async function main() {
     const summary = await applyAutoSplitRegistration(p, files, cfg.nodes || [], baseDir);
     pruneUnusedGraphDocuments(p, files);
     const packed = await packProject(p, files);
-    await atomicWrite(outKit, Buffer.from(packed.bytes));
+    await commitProject(srcKit, outKit, origBytes, Buffer.from(packed.bytes));
     console.log(JSON.stringify({ok: true, output: outKit, results: summary}, null, 2));
     return;
   }
@@ -1720,10 +1697,21 @@ async function main() {
     const outKit = path.resolve(arg2);
     const origBytes = await fs.readFile(srcKit);
     const {project: p, files} = await unpackProject(origBytes);
+    for (const item of cfg.nodes || []) {
+      const target = getNode(p.nodeGraph, item.nodeId);
+      const model = target?.type === 'model_scorer' ? resolveUpstreamMeshNode(p.nodeGraph, target.id) : target;
+      if (!model || nodeStatus(p.nodeGraph, model.id).state === 'waiting') {
+        throw Error(`Model requires approved upstream views / 建模需先完成并审核多视图: ${item.nodeId}`);
+      }
+      // The generating worker cannot grade its own FBX. Only synthetic offline fixtures inject reports.
+      if (item.scoreReport && process.env.MORPHOGEM_NO_BLENDER !== '1') {
+        throw Error('Use score-blender-node and write-scoring-audit / 模型注册不接受自评分，请独立渲染打分');
+      }
+    }
     const summary = await applyBlenderStageRegistration(p, files, cfg.nodes || [], baseDir, {waitPreviewGlb: false});
     pruneUnusedGraphDocuments(p, files);
     const packed = await packProject(p, files);
-    await atomicWrite(outKit, Buffer.from(packed.bytes));
+    await commitProject(srcKit, outKit, origBytes, Buffer.from(packed.bytes));
     console.log(JSON.stringify({ok: true, output: outKit, results: summary}, null, 2));
     return;
   }
@@ -1740,7 +1728,7 @@ async function main() {
     const summary = await applyClayAssemblyRegistration(p, files, cfg, baseDir, {waitPreviewGlb: false});
     pruneUnusedGraphDocuments(p, files);
     const packed = await packProject(p, files);
-    await atomicWrite(outKit, Buffer.from(packed.bytes));
+    await commitProject(srcKit, outKit, origBytes, Buffer.from(packed.bytes));
     console.log(JSON.stringify({ok: true, output: outKit, result: summary}, null, 2));
     return;
   }
@@ -1830,7 +1818,7 @@ async function main() {
 
     pruneUnusedGraphDocuments(p, files);
     const packed = await packProject(p, files);
-    await atomicWrite(outKit, Buffer.from(packed.bytes));
+    await commitProject(srcKit, outKit, origBytes, Buffer.from(packed.bytes));
     console.log(outKit);
     return;
   }

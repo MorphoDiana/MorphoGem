@@ -793,6 +793,8 @@ export async function handleNodeGraphRequest(req, res, pathname) {
             score: resObj.score,
             targetScore: resObj.target_score,
             passed: resObj.passed,
+            pendingReview: resObj.auditRequired && resObj.quantPassed,
+            failedViews: resObj.failed_views ?? [],
             nextStage: resObj.registration?.nextStage || resObj.stage,
             allStagesPassed: Boolean(resObj.registration?.allStagesPassed),
           })),

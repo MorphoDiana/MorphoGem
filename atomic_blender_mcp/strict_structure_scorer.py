@@ -115,11 +115,8 @@ def _extract_raw_rgba(path: str) -> Tuple[np.ndarray, np.ndarray]:
     return comp, mask
 
 
-def _normalize_to_canvas(comp: np.ndarray, mask: np.ndarray, eval_size: int = 512, margin: float = 0.08) -> Tuple[np.ndarray, np.ndarray]:
-    """Uniformly scale (aspect-ratio preserving!) & center the main foreground object onto `eval_size x eval_size`.
-    Used for standalone isolated-part auditing so arbitrary reference canvas whitespace never skews evaluation,
-    while preserving 100% of true aspect ratio, silhouette, internal edges, and surface curvature details!
-    """
+def _foreground(mask: np.ndarray) -> Tuple[np.ndarray, dict]:
+    """Measure framing before independent crops erase scale and translation."""
     # Filter tiny stray dust specks (<0.05% of image) before computing tight bbox
     num, lbl, st, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
     min_a = max(16, int(mask.size * 0.0004))
@@ -130,15 +127,32 @@ def _normalize_to_canvas(comp: np.ndarray, mask: np.ndarray, eval_size: int = 51
     if clean_m.sum() < 20:
         clean_m = mask
 
-    ys, xs = np.where(clean_m)
-    if len(xs) < 10:
-        im_c = Image.fromarray(comp).resize((eval_size, eval_size), Image.Resampling.LANCZOS)
-        im_m = Image.fromarray((clean_m.astype(np.uint8) * 255)).resize((eval_size, eval_size), Image.Resampling.NEAREST)
-        return np.array(im_c, dtype=np.uint8), (np.array(im_m) > 127)
+    if clean_m.sum() < 10:
+        raise ValueError("empty or insufficient foreground")
+    x, y, w, h = cv2.boundingRect(clean_m.astype(np.uint8))
+    ch, cw = mask.shape
+    return clean_m, {
+        "bbox_xywh": [x, y, w, h], "aspect": w / h,
+        "extent": max(w, h) / max(cw, ch),
+        "cx": (x + w / 2) / cw, "cy": (y + h / 2) / ch,
+    }
 
-    x0, x1 = int(xs.min()), int(xs.max()) + 1
-    y0, y1 = int(ys.min()), int(ys.max()) + 1
-    bw, bh = x1 - x0, y1 - y0
+
+def _compare_framing(ref: dict, ren: dict) -> dict:
+    # Aligned blueprints and orthographic renders share a centered canvas,
+    # but use slightly different margins (88% vs ~85% longest extent).
+    return {
+        "reference": ref, "render": ren,
+        "aspect_error_pct": abs(ren["aspect"] / ref["aspect"] - 1) * 100,
+        "extent_error_pct": abs(ren["extent"] / ref["extent"] - 1) * 100,
+        "center_error_pct": float(np.hypot(ren["cx"] - ref["cx"], ren["cy"] - ref["cy"])) * 100,
+    }
+
+
+def _normalize_to_canvas(comp: np.ndarray, clean_m: np.ndarray, bbox: list, eval_size: int = 512, margin: float = 0.08) -> Tuple[np.ndarray, np.ndarray]:
+    """Uniformly scale and center the cleaned foreground for shape comparison only."""
+    x0, y0, bw, bh = bbox
+    x1, y1 = x0 + bw, y0 + bh
     target = max(32, int(round(eval_size * (1.0 - 2.0 * margin))))
     scale = target / float(max(bw, bh))
     nw = max(1, int(round(bw * scale)))
@@ -164,17 +178,18 @@ def _load_rgba_and_gray(
     size: Optional[Tuple[int, int]] = None,
     normalize_bbox: bool = False,
     margin: float = 0.08,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return `(gray_u8, mask_bool, comp_rgb_u8)` composited onto neutral studio gray (236, 238, 244)."""
+) -> Tuple[np.ndarray, np.ndarray, dict]:
+    """Return grayscale, mask and original foreground geometry."""
     comp, mask = _extract_raw_rgba(path)
+    clean_m, geometry = _foreground(mask)
     eval_size = size[0] if size is not None else comp.shape[0]
     if normalize_bbox:
-        comp, mask = _normalize_to_canvas(comp, mask, eval_size=eval_size, margin=margin)
+        comp, mask = _normalize_to_canvas(comp, clean_m, geometry["bbox_xywh"], eval_size=eval_size, margin=margin)
     elif size is not None and (comp.shape[1], comp.shape[0]) != size:
         comp = np.array(Image.fromarray(comp).resize(size, Image.Resampling.LANCZOS), dtype=np.uint8)
         mask = np.array(Image.fromarray((mask.astype(np.uint8) * 255)).resize(size, Image.Resampling.BILINEAR)) > 127
     gray = cv2.cvtColor(comp, cv2.COLOR_RGB2GRAY)
-    return gray, mask, comp
+    return gray, mask, geometry
 
 
 def _compute_caliper_profile_audit(
@@ -354,8 +369,8 @@ def score_strict_structure_view(
     """Compute brutally strict pure-geometry + structure-tensor + regional surface structural metrics (V3)."""
     raw_ref_rgba = np.array(Image.open(ref_path).convert("RGBA"), dtype=np.uint8)
     unpunched_white_cnt, unpunched_white_px = _detect_unpunched_white_pockets(raw_ref_rgba)
-    ref_gray, ref_mask, _ = _load_rgba_and_gray(ref_path, size=(eval_size, eval_size), normalize_bbox=normalize_bbox)
-    ren_gray, ren_mask, _ = _load_rgba_and_gray(ren_path, size=(eval_size, eval_size), normalize_bbox=normalize_bbox)
+    ref_gray, ref_mask, ref_geometry = _load_rgba_and_gray(ref_path, size=(eval_size, eval_size), normalize_bbox=normalize_bbox)
+    ren_gray, ren_mask, ren_geometry = _load_rgba_and_gray(ren_path, size=(eval_size, eval_size), normalize_bbox=normalize_bbox)
     h, w = ref_mask.shape
 
     # 1. Strict Outer Silhouette IoU
@@ -482,13 +497,17 @@ def score_strict_structure_view(
         + 0.10 * region_struct_min_pct,
         1,
     )
-    passed_strict = (
-        sil_pct >= 92.0
-        and hd95 <= 6.5
-        and caliper_pct >= 90.0
-        and surface_shading_pct >= 70.0
-        and region_struct_min_pct >= 62.0
-    )
+    strict_failures = [
+        f"{metric}={value:.2f} < {minimum}"
+        for metric, value, minimum in (
+            ("sil_pct", sil_pct, 92.0), ("caliper_16_pct", caliper_pct, 90.0),
+            ("surface_shading_pct", surface_shading_pct, 70.0),
+            ("region_struct_min_pct", region_struct_min_pct, 62.0),
+        ) if value < minimum
+    ]
+    if hd95 > 6.5:
+        strict_failures.append(f"hd95_px={hd95:.3f} > 6.5")
+    passed_strict = not strict_failures
 
     # 6. Diff Map (Col 2): Red=MissSil | Cyan=ExtraSil | Green=MissDetail | Orange=ExtraHardCrease | White=ExactHit<=2px
     smap = np.full((h, w, 3), (14, 15, 19), dtype=np.uint8)
@@ -652,6 +671,8 @@ def score_strict_structure_view(
     return {
         "view": view_name,
         "passed_strict": passed_strict,
+        "strict_failures": strict_failures,
+        "geometry": _compare_framing(ref_geometry, ren_geometry),
         "scores": {
             "sil_pct": sil_pct,
             "bnd_f1_2px_pct": bnd_2px_pct,
@@ -681,27 +702,32 @@ def build_strict_structure_board(
     part_id: str,
     view_pairs: Dict[str, Tuple[str, str]],
     out_board_path: str,
-    out_json_path: str,
+    out_json_path: Optional[str],
     eval_size: int = 512,
     normalize_bbox: bool = False,
 ) -> dict:
     rows = []
     views_out = {}
     for vname, (rp, mp) in view_pairs.items():
-        if not (os.path.isfile(rp) and os.path.isfile(mp)):
-            continue
-        r = score_strict_structure_view(
-            vname, rp, mp, eval_size=eval_size, normalize_bbox=normalize_bbox
-        )
+        try:
+            r = score_strict_structure_view(
+                vname, rp, mp, eval_size=eval_size, normalize_bbox=normalize_bbox
+            )
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "passed": False, "failed_views": [vname], "error": f"{vname}: {exc}"}
         rows.append(r)
         views_out[vname] = {
             "passed_strict": r["passed_strict"],
+            "strict_failures": r["strict_failures"],
+            "geometry": r["geometry"],
             "scores": r["scores"],
             "worst_caliper_slices": r["worst_caliper_slices"],
             "defects": r["defects"],
             "surface_defects": r["surface_defects"],
         }
 
+    if not rows:
+        return {"ok": False, "passed": False, "error": "No view pairs provided"}
     board = Image.new("RGB", (eval_size * 4, eval_size * len(rows)), (18, 20, 26))
     for i, r in enumerate(rows):
         board.paste(r["ref_vis"],   (0,             i * eval_size))
@@ -734,6 +760,7 @@ def build_strict_structure_board(
         "mean_scores": mean_sc,
         "views": views_out,
     }
-    with open(out_json_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
+    if out_json_path is not None:
+        with open(out_json_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, ensure_ascii=False)
     return summary

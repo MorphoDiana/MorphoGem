@@ -8,6 +8,9 @@ description: MorphoGem 节点式 2D 转 3D 正交多视图拆解核心法则（�
 本规范定义了将 2D 角色/机械/建筑立绘（或上游 `part_design` 细化母版）拆解为**整机前置正交蓝图（`balance_views` 支持 3 / 4 / 6 视）**、单件正交四视图（`front` / `left` / `right` / `back`）与六视图（`front` / `left` / `right` / `back` / `top` / `bottom`）的几何与结构标准。
 
 ## 0. 复杂模型「先整机视图 → 再拆件」前置定位规则
+
+- **三视图契约**：以实际 `viewKeys` 为准；3 视仅生成 `front / side / back`，其中 `side` 是 `right` 的别名，正面朝画面右方。不要增加左视或把正面压扁当作侧视。先按原画记录独立部件数量、左右标记、锚点高度与色块，再从正面推侧厚和背面。不得把隐藏区域的猜测当作原画证据。
+- **独立验收**：先比对接线原画，再核对三图。`write-views-audit` 使用本轮 `prepare-views-audit` 输出的 `--metrics`，整机必须提交 `viewEvidence`，每个视角各写可见证据、矛盾与推断。`reference_comparison` 的 `inconclusive` 表示没有可靠像素依据，需要目视复核；`compared` 也不代表已还原。五项数值都必填，`design_fidelity` 不低于 80，其他结构项各不低于 75；漏件、多件、设计漂移注明 `MISSING_PART`、`EXTRA_PART`、`DESIGN_DRIFT` 和出错视角。只返修 `repairViews`，再与保留视图联合对齐。
 - 当画布启用前置整机视图（`balance_views` 连到 `auto_split`）时，**先完整画好整机正/左/右/背（+ 顶 `top` / 底 `bottom`）正交视图**，锁死全机空间高度、背面遮挡与各附属组件在屋顶/甲板上的真实独立坐标。
 - 尤其在 `top` 顶视图（Blender `NumPad 7` 俯视，正面朝下 `↓`、X 轴与 `front` 严格对齐）中，**务必把彼此分离的子建筑、炮塔、天线底座之间的空隙交代明确**，作为下游 `auto_split` 与拆分结构审计的最高空间真值。
 

@@ -877,6 +877,7 @@ def _cli_main() -> None:
     ap.add_argument("--out_fbx", default="")
     ap.add_argument("--resolution", type=int, default=512)
     ap.add_argument("--samples", type=int, default=24)
+    ap.add_argument("--skip-preview", action="store_true", help="Apply/export only; score the re-imported FBX separately")
     ap.add_argument("--tex_size", type=int, default=1024)
     args = ap.parse_args(argv)
 
@@ -903,7 +904,7 @@ def _cli_main() -> None:
         if args.out_fbx:
             bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
             result["out_fbx"] = os.path.abspath(args.out_fbx)
-        result["rendered_views"] = render_orthographic_stage_views(
+        result["rendered_views"] = {} if args.skip_preview else render_orthographic_stage_views(
             meshes, args.out_dir, stage="coloring", views=view_list, resolution=args.resolution, samples=args.samples
         )
     elif args.mode == "apply_material":
@@ -911,7 +912,7 @@ def _cli_main() -> None:
         if args.out_fbx:
             bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
             result["out_fbx"] = os.path.abspath(args.out_fbx)
-        result["rendered_views"] = render_orthographic_stage_views(
+        result["rendered_views"] = {} if args.skip_preview else render_orthographic_stage_views(
             meshes, args.out_dir, stage="material", views=view_list, resolution=args.resolution, samples=args.samples
         )
     else:

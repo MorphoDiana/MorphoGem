@@ -12,6 +12,7 @@ import {
   scorerPassed,
   scorerAllStagesPassed,
   splitAuditPassed,
+  splitAuditFresh,
   viewsAuditPassed,
   getViewKeysForNode,
   viewsAuditFresh,
@@ -534,7 +535,7 @@ export function initNodeCanvas(hooks) {
     titleEl.textContent = `✂️ ${pd.params?.partName || pd.id} — ${tr('拆分结构五维审计诊断', 'Split Structural Audit')}`;
     const scVal = sa.score;
     const thrVal = auditTarget(pd.params?.splitThreshold);
-    const passTag = splitAuditPassed(pd)
+    const passTag = splitAuditPassed(pd, g)
       ? `<span class="ng-pill active" style="border-color:#34d399;color:#6ee7b7">✓ ${tr('通过', 'PASSED')} (${scVal}% ≥ ${thrVal}%)</span>`
       : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${sa.bomOverGrouped ? tr('BOM过粗建议拆细', 'BOM Over-Grouped') : tr('未通过', 'NEEDS FIX')} (${scVal ?? '--'}% · ${tr('目标', 'Target')} ≥ ${thrVal}%)</span>`;
     const dimLabels = {
@@ -593,7 +594,7 @@ export function initNodeCanvas(hooks) {
     const thrVal = auditTarget(vn.params?.viewsThreshold);
     const passTag = viewsAuditPassed(vn, g)
       ? `<span class="ng-pill active" style="border-color:#34d399;color:#6ee7b7">✓ ${tr('通过', 'PASSED')} (${scVal}% ≥ ${thrVal}%)</span>`
-      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${va.hasFatalMisalignment ? tr('朝向/3D错位封顶', 'Fatal Misalignment Cap') : tr('未通过', 'NEEDS FIX')} (${scVal ?? '--'}% · ${tr('目标', 'Target')} ≥ ${thrVal}%)</span>`;
+      : `<span class="ng-pill" style="border-color:#f87171;color:#fca5a5">⚠ ${va.hasFatalMisalignment ? tr('关键检查未通过', 'Critical check failed') : tr('未通过', 'NEEDS FIX')} (${scVal ?? '--'}% · ${tr('目标', 'Target')} ≥ ${thrVal}%)</span>`;
     const quantPill = va.quantScore != null
       ? `<span class="ng-pill" style="border-color:#38bdf8;color:#7dd3fc">${tr('纯数学量化', 'Quant Math')}: ${va.quantScore}%</span>`
       : '';
@@ -632,6 +633,12 @@ export function initNodeCanvas(hooks) {
       imgEl.hidden = true;
     }
     defEl.replaceChildren();
+    for (const [view, note] of Object.entries(va.viewEvidence || {})) {
+      const row = document.createElement('div');
+      row.className = 'ng-defect-item';
+      row.textContent = `${view}: ${note}`;
+      defEl.append(row);
+    }
     if (va.summary) {
       const sCard = document.createElement('div');
       sCard.className = 'ng-defect-item';
@@ -5260,7 +5267,13 @@ export function initNodeCanvas(hooks) {
       spawnBtn.textContent = tr('🌿 按当前 BOM 派生/同步下游节点链', '🌿 Spawn/Sync Downstream Chains from BOM');
       spawnBtn.onclick = () => {
         pushUndo();
-        const res = syncAutoSplitDownstreamBranches(g, node.id);
+        let res;
+        try {
+          res = syncAutoSplitDownstreamBranches(g, node.id);
+        } catch (err) {
+          hooks.toast(`BOM: ${err.message}`, 6000);
+          return;
+        }
         hooks.changed();
         render();
         fitCanvas(false);
@@ -5632,10 +5645,10 @@ export function initNodeCanvas(hooks) {
 
       if (hasDesign && (node.params?.enableSplitAudit || node.data?.splitAudit)) {
         const sa = node.data?.splitAudit;
-        const saStale = sa && node.data?.image?.sha256 && sa.imageSha256 !== node.data.image.sha256;
+        const saStale = !splitAuditFresh(node, g);
         if (sa && !saStale) {
           const auditBox = document.createElement('div');
-          const passed = splitAuditPassed(node);
+          const passed = splitAuditPassed(node, g);
           auditBox.className = `ng-split-audit-box ng-scorer-gauge ${passed ? 'pass' : 'fail'}`;
           auditBox.dataset.compactKeep = '1';
           const thrVal = auditTarget(node.params?.splitThreshold);
@@ -6085,7 +6098,7 @@ export function initNodeCanvas(hooks) {
           const thrVal = auditTarget(node.params?.viewsThreshold);
           const pct = va.score != null ? Math.max(0, Math.min(100, Number(va.score))) : 0;
           const tag = va.hasFatalMisalignment
-            ? tr('镜像/3D错位封顶', 'Fatal Misaligned')
+            ? tr('关键检查未通过', 'Critical check failed')
             : passed
               ? tr('多视对齐通过 ✓', 'Views Aligned ✓')
               : tr('多视待重修', 'Needs View Fix');
@@ -6102,6 +6115,16 @@ export function initNodeCanvas(hooks) {
           `;
           const mPills = document.createElement('div');
           mPills.className = 'ng-scorer-metrics';
+          if (va.dimensionScores?.design_fidelity != null) {
+            const fidelity = document.createElement('span');
+            fidelity.textContent = `${tr('原图还原', 'Fidelity')}: ${va.dimensionScores.design_fidelity}%`;
+            mPills.append(fidelity);
+          }
+          if (va.quantMetrics?.reference_comparison?.status === 'inconclusive') {
+            const warning = document.createElement('span');
+            warning.textContent = tr('原图需目视比对', 'Visual reference check needed');
+            mPills.append(warning);
+          }
           if (va.dimensionScores?.whole_model_consistency != null) {
             const match = document.createElement('span');
             match.textContent = `${tr('整机一致性', 'Whole-model match')}: ${va.dimensionScores.whole_model_consistency}%`;

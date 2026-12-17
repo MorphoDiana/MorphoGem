@@ -23,13 +23,15 @@ import {
   ensureNodeGraph,
   getNode,
   getViewKeysForNode,
+  viewsAuditPassed,
   resolveUpstreamMeshNode,
   resolveUpstreamViewsNode,
   resolveDownstreamScorerNode,
   connectedClayAssemblyParts,
   pruneUnusedGraphDocuments,
 } from '../public/node-graph.mjs';
-import {findBlender, atomicWrite} from '../server-blender.mjs';
+import {findBlender} from '../server-blender.mjs';
+import {commitProject} from './audit-artifacts.mjs';
 import {advanceApprovedStage, applyBlenderStageRegistration, invalidateStageCompletion} from './node-graph-cli.mjs';
 
 const CLI_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -276,7 +278,7 @@ async function collectTextureFilesForFbx(dirCandidates = []) {
   return out;
 }
 
-async function runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMgemPath, mode, texSize = 1024) {
+async function runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMgemPath, mode, texSize, preview) {
   const blender = await findBlender();
   if (!blender) {
     throw Error('未检测到本机 Blender 可执行文件，请在右上角「⚙ 设置」中配置 blender.exe 后再执行 UV/上色/材质管线。');
@@ -331,8 +333,8 @@ async function runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMg
     refMap[vk] = dest;
   }
   const availViews = Object.keys(refMap);
-  if (mode === 'apply_coloring' && availViews.length === 0) {
-    throw Error(`建模节点 ${modelNode.id} 缺少上游多方向视图，请先完成「做视图」会话。`);
+  if (availViews.length !== viewKeys.length || (pvNode?.params?.enableViewsAudit && !pvNode.data?.confirmed && !viewsAuditPassed(pvNode, g))) {
+    throw Error(`建模节点 ${modelNode.id} 缺少完整或审核通过的多方向视图 / Complete and approve the required views first.`);
   }
 
   const refJsonPath = path.join(wDir, 'refs_map.json');
@@ -355,6 +357,8 @@ async function runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMg
     '--resolution', '512',
     '--samples', '20',
   ];
+  // The scoring worker renders the exported FBX. Avoid a second full set of pre-export renders.
+  if (!preview) blenderArgs.push('--skip-preview');
   if (availViews.length > 0) {
     blenderArgs.push('--ref_views_json', refJsonPath);
   }
@@ -390,7 +394,7 @@ async function runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMg
   pruneUnusedGraphDocuments(p, files);
   const packed = await packProject(p, files);
   if (outputMgemPath) {
-    await atomicWrite(path.resolve(outputMgemPath), Buffer.from(packed.bytes));
+    await commitProject(srcKit, path.resolve(outputMgemPath), origBytes, Buffer.from(packed.bytes));
   }
 
   return {
@@ -408,12 +412,12 @@ async function runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMg
   };
 }
 
-export async function runApplyUvColoringNode(projectPath, modelNodeId, workDir, outputMgemPath = '', {texSize = 1024} = {}) {
-  return runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMgemPath, 'apply_coloring', texSize);
+export async function runApplyUvColoringNode(projectPath, modelNodeId, workDir, outputMgemPath = '', {texSize = 1024, preview = false} = {}) {
+  return runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMgemPath, 'apply_coloring', texSize, preview);
 }
 
-export async function runApplyPbrMaterialNode(projectPath, modelNodeId, workDir, outputMgemPath = '') {
-  return runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMgemPath, 'apply_material', 1024);
+export async function runApplyPbrMaterialNode(projectPath, modelNodeId, workDir, outputMgemPath = '', {preview = false} = {}) {
+  return runLookdevStageOnNode(projectPath, modelNodeId, workDir, outputMgemPath, 'apply_material', 1024, preview);
 }
 
 export async function runClayAssemblyCheck(projectPath, workDir, {outPreview = ''} = {}) {
@@ -553,7 +557,7 @@ export async function runWriteScoringAudit(projectPath, scorerOrModelNodeId, aud
   pruneUnusedGraphDocuments(p, files);
   const packed = await packProject(p, files);
   const outPath = outputMgemPath ? path.resolve(outputMgemPath) : srcKit;
-  await atomicWrite(outPath, Buffer.from(packed.bytes));
+  await commitProject(srcKit, outPath, origBytes, Buffer.from(packed.bytes));
 
   return {
     ok: true,
@@ -595,7 +599,7 @@ async function main() {
     }
     const outMgem = getFlagValue(args, '--output', projArg);
     const texSize = Number(getFlagValue(args, '--tex-size', '1024')) === 2048 ? 2048 : 1024;
-    const res = await runApplyUvColoringNode(projArg, nodeArg, workArg, outMgem, {texSize});
+    const res = await runApplyUvColoringNode(projArg, nodeArg, workArg, outMgem, {texSize, preview: args.includes('--preview')});
     const {packedBytes: _ignored, ...printable} = res;
     console.log(JSON.stringify(printable, null, 2));
     return;
@@ -607,7 +611,7 @@ async function main() {
       throw Error('Usage: node scripts/blender-ops-cli.mjs apply-pbr-material <project.mgem> <modelNodeId> <workDir> [--output <out.mgem>]');
     }
     const outMgem = getFlagValue(args, '--output', projArg);
-    const res = await runApplyPbrMaterialNode(projArg, nodeArg, workArg, outMgem);
+    const res = await runApplyPbrMaterialNode(projArg, nodeArg, workArg, outMgem, {preview: args.includes('--preview')});
     const {packedBytes: _ignored, ...printable} = res;
     console.log(JSON.stringify(printable, null, 2));
     return;
