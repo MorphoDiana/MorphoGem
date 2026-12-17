@@ -40,6 +40,7 @@ const PSD2LIVE_ALLOWED_REDIRECT_HOSTS = new Set([
   'release-assets.githubusercontent.com',
 ]);
 const PSD2LIVE_MAX_REDIRECTS = 5;
+const PSD2LIVE_DOWNLOAD_IDLE_TIMEOUT_MS = 60000; // 60s idle heartbeat timeout (no new chunks -> abort)
 const PSD2LIVE_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024; // 512 MiB compressed archive cap
 const PSD2LIVE_ARCHIVE_MAX_ENTRIES = 20000;
 const PSD2LIVE_ARCHIVE_MAX_TOTAL_BYTES = 1024 * 1024 * 1024; // 1 GiB
@@ -230,38 +231,114 @@ export function validatePsd2LiveRedirectUrl(locationHeader, currentUrl) {
   return nextUrl.toString();
 }
 
+export function createIdleTimeoutController(idleMs = PSD2LIVE_DOWNLOAD_IDLE_TIMEOUT_MS, timeoutMessage = null) {
+  const ms = Math.max(50, Number(idleMs) || PSD2LIVE_DOWNLOAD_IDLE_TIMEOUT_MS);
+  const controller = new AbortController();
+  let timer = null;
+  let timedOut = false;
+
+  const makeReason = () => {
+    const secs = Math.max(1, Math.round(ms / 1000));
+    const err = Error(
+      timeoutMessage ||
+        `下载空闲超时（连续 ${secs} 秒未收到新数据，请检查网络或配置 NODE_USE_ENV_PROXY=1 / HTTPS_PROXY 代理）`
+    );
+    err.code = 'ETIMEDOUT';
+    err.name = 'IdleTimeoutError';
+    return err;
+  };
+
+  const reset = () => {
+    if (controller.signal.aborted) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(makeReason());
+    }, ms);
+    timer.unref?.();
+  };
+
+  const clear = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  reset();
+  return {
+    signal: controller.signal,
+    touch: reset,
+    clear,
+    isTimedOut: () => timedOut,
+    getReason: () => controller.signal.reason,
+    abort: reason => {
+      clear();
+      controller.abort(reason);
+    },
+  };
+}
+
 export async function fetchOfficialPsd2LiveAsset(
   initialUrl,
-  {expectedTag, expectedAssetName, headers = {}, timeoutMs = 30000, maxRedirects = PSD2LIVE_MAX_REDIRECTS, fetchImpl = fetch} = {}
+  {
+    expectedTag,
+    expectedAssetName,
+    headers = {},
+    timeoutMs = 30000,
+    idleTimeoutMs = null,
+    maxRedirects = PSD2LIVE_MAX_REDIRECTS,
+    fetchImpl = fetch,
+  } = {}
 ) {
   let currentUrl = validateOfficialPsd2LiveDownloadUrl(initialUrl, expectedTag, expectedAssetName);
-  const deadline = Date.now() + timeoutMs;
+  const useIdleTimeout = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0;
+  const idleTimeout = useIdleTimeout ? createIdleTimeoutController(Number(idleTimeoutMs)) : null;
+  const deadline = useIdleTimeout ? Infinity : Date.now() + timeoutMs;
 
-  for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const remainingMs = Math.max(1000, deadline - Date.now());
-    const resp = await fetchImpl(currentUrl, {
-      method: 'GET',
-      headers,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(remainingMs),
-    });
-
-    if (resp.status >= 300 && resp.status < 400) {
-      const location = resp.headers?.get?.('location');
+  try {
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const signal = idleTimeout
+        ? idleTimeout.signal
+        : AbortSignal.timeout(Math.max(1000, deadline - Date.now()));
+      if (idleTimeout) idleTimeout.touch();
+      let resp;
       try {
-        await resp.body?.cancel?.();
-      } catch {}
-      if (hop >= maxRedirects) {
-        throw Error(`下载重定向次数超过上限（${maxRedirects}）`);
+        resp = await fetchImpl(currentUrl, {
+          method: 'GET',
+          headers,
+          redirect: 'manual',
+          signal,
+        });
+      } catch (fetchErr) {
+        if (idleTimeout?.isTimedOut()) {
+          throw idleTimeout.getReason() || fetchErr;
+        }
+        throw fetchErr;
       }
-      currentUrl = validatePsd2LiveRedirectUrl(location, currentUrl);
-      continue;
+
+      if (idleTimeout) idleTimeout.touch();
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers?.get?.('location');
+        try {
+          await resp.body?.cancel?.();
+        } catch {}
+        if (hop >= maxRedirects) {
+          throw Error(`下载重定向次数超过上限（${maxRedirects}）`);
+        }
+        currentUrl = validatePsd2LiveRedirectUrl(location, currentUrl);
+        continue;
+      }
+
+      return {response: resp, finalUrl: currentUrl, idleTimeout};
     }
 
-    return {response: resp, finalUrl: currentUrl};
+    throw Error(`下载重定向次数超过上限（${maxRedirects}）`);
+  } catch (err) {
+    idleTimeout?.clear();
+    throw err;
   }
-
-  throw Error(`下载重定向次数超过上限（${maxRedirects}）`);
 }
 
 export function validateArchiveEntryPath(
@@ -1059,13 +1136,14 @@ async function installPsd2LiveHeadless() {
         assetName: safeAssetName,
       });
 
-      const {response: dlResp} = await fetchOfficialPsd2LiveAsset(officialTargetUrl, {
+      const {response: dlResp, idleTimeout} = await fetchOfficialPsd2LiveAsset(officialTargetUrl, {
         expectedTag: version,
         expectedAssetName: safeAssetName,
         headers: {'User-Agent': 'MorphoGem-Studio-Updater'},
-        timeoutMs: 600000,
+        idleTimeoutMs: PSD2LIVE_DOWNLOAD_IDLE_TIMEOUT_MS,
       });
       if (!dlResp.ok || !dlResp.body) {
+        idleTimeout?.clear();
         throw Error(`下载 ${safeAssetName} 失败（HTTP ${dlResp.status}）`);
       }
 
@@ -1076,10 +1154,23 @@ async function installPsd2LiveHeadless() {
       let downloaded = 0;
 
       const reader = dlResp.body.getReader();
+      let streamFailed = false;
       try {
         while (true) {
-          const {done, value} = await reader.read();
+          let readRes;
+          try {
+            readRes = await reader.read();
+          } catch (readErr) {
+            if (idleTimeout?.isTimedOut()) {
+              throw idleTimeout.getReason() || readErr;
+            }
+            throw readErr;
+          }
+          const {done, value} = readRes;
           if (done) break;
+          if (value && value.byteLength > 0) {
+            idleTimeout?.touch();
+          }
           const chunk = Buffer.from(value);
           hash.update(chunk);
           downloaded += chunk.length;
@@ -1099,9 +1190,16 @@ async function installPsd2LiveHeadless() {
             totalBytes: contentLen || downloaded,
           });
         }
+      } catch (err) {
+        streamFailed = true;
+        try {
+          await reader.cancel(err);
+        } catch {}
+        throw err;
       } finally {
+        idleTimeout?.clear();
         await new Promise((res, rej) => {
-          writer.end(err => (err ? rej(err) : res()));
+          writer.end(err => (err && !streamFailed ? rej(err) : res()));
         });
       }
 
