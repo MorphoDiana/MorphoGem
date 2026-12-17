@@ -113,7 +113,7 @@ function sanitizeStageMap(raw, {allowedValues = null, maxLen = 120} = {}) {
   return out;
 }
 
-const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
+const VALID_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 
       if (pathname === '/api/system/settings' && req.method === 'GET') {
         if (!sameOrigin(req)) return sendJson(403, {error: 'Local access only'});
@@ -184,7 +184,10 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
         }
 
         if ('agyModel' in body) patch.agyModel = String(body.agyModel || '').trim().slice(0, 120);
-        if ('agyEffort' in body) patch.agyEffort = String(body.agyEffort || '').trim().slice(0, 32);
+        if ('agyEffort' in body) {
+          const v = String(body.agyEffort || '').trim().slice(0, 32);
+          patch.agyEffort = !v || VALID_EFFORTS.has(v) ? v : '';
+        }
         if ('agyMasterModel' in body) patch.agyMasterModel = String(body.agyMasterModel || '').trim().slice(0, 120);
         if ('agyMasterEffort' in body) {
           const v = String(body.agyMasterEffort || '').trim().slice(0, 32);

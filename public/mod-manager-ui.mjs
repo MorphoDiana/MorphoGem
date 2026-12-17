@@ -241,6 +241,7 @@ export function initModAndSystemUI(hooks) {
             <option value="low">low</option>
             <option value="medium">medium</option>
             <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
           </select>
         </label>
         <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#cbd5e1;padding-bottom:6px;cursor:pointer">
@@ -261,6 +262,7 @@ export function initModAndSystemUI(hooks) {
             <option value="low">low</option>
             <option value="medium">medium</option>
             <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
           </select>
         </label>
         <label class="ng-field">
@@ -274,8 +276,12 @@ export function initModAndSystemUI(hooks) {
             <option value="low">low</option>
             <option value="medium">medium</option>
             <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
           </select>
         </label>
+      </div>
+      <div id="agyEffortHint" class="small-note" style="margin-top:6px;color:#93c5fd" hidden>
+        ℹ 所选模型代号已自带推理深度后缀（如 <code>-low</code> / <code>-medium</code> / <code>-high</code> / <code>-xhigh</code>）或为固定推理预算模型，运行时会自动省略 <code>--effort</code> 以避免与 <code>--model</code> 冲突。
       </div>
       <details id="agyStageModelsDetails" style="margin-top:9px;background:rgba(15,23,42,.42);border:1px solid rgba(148,163,184,.18);border-radius:6px;padding:6px 9px">
         <summary style="cursor:pointer;font-size:12px;color:#93c5fd;font-weight:600">🎛 按 5 个专职子会话分别微调模型与推理深度（可选）</summary>
@@ -288,6 +294,7 @@ export function initModAndSystemUI(hooks) {
               <option value="low">low</option>
               <option value="medium">medium</option>
               <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
             </select>
           `).join('')}
         </div>
@@ -318,11 +325,50 @@ export function initModAndSystemUI(hooks) {
     const agyWorkerEffortSelect = agyBox.querySelector('#agyWorkerEffortSelect');
     const agyStageModelSelects = [...agyBox.querySelectorAll('[data-agy-stage-model]')];
     const agyStageEffortSelects = [...agyBox.querySelectorAll('[data-agy-stage-effort]')];
+    const agyEffortHint = agyBox.querySelector('#agyEffortHint');
     const agyCustomModelInput = agyBox.querySelector('#agyCustomModelInput');
     const agyAddCustomModelBtn = agyBox.querySelector('#agyAddCustomModelBtn');
     const agyAutoApproveChk = agyBox.querySelector('#agyAutoApproveChk');
     const agySavePrefsBtn = agyBox.querySelector('#agySavePrefsBtn');
     let knownAgyModels = [];
+
+    function modelDisallowsEffort(modelSlug) {
+      const m = String(modelSlug || '').trim();
+      if (!m) return false;
+      return /(?:^|[-_:/])(none|minimal|low|medium|high|xhigh|max)$/i.test(m) ||
+        /(?:^|[-_:/])orchestrator(?:[-_:/]|$)/i.test(m);
+    }
+
+    function syncAgyEffortLockStates() {
+      const globalModel = String(agyModelSelect.value || '').trim();
+      const masterModel = String(agyMasterModelSelect.value || '').trim() || globalModel;
+      const workerModel = String(agyWorkerModelSelect.value || '').trim() || globalModel;
+      let anyLocked = false;
+      const applyLock = (selectEl, effModel) => {
+        if (!selectEl) return;
+        const locked = modelDisallowsEffort(effModel);
+        selectEl.disabled = locked;
+        selectEl.style.opacity = locked ? '0.55' : '';
+        selectEl.title = locked
+          ? `当前模型「${effModel}」已自带推理深度或固定推理预算，运行时将自动省略 --effort`
+          : '';
+        if (locked) anyLocked = true;
+      };
+      applyLock(agyEffortSelect, globalModel);
+      applyLock(agyMasterEffortSelect, masterModel);
+      applyLock(agyWorkerEffortSelect, workerModel);
+      for (const effSel of agyStageEffortSelects) {
+        const stId = effSel.dataset.agyStageEffort;
+        const modSel = agyStageModelSelects.find(s => s.dataset.agyStageModel === stId);
+        const effModel = String(modSel?.value || '').trim() || workerModel;
+        applyLock(effSel, effModel);
+      }
+      if (agyEffortHint) agyEffortHint.hidden = !anyLocked;
+    }
+
+    for (const sel of [agyModelSelect, agyMasterModelSelect, agyWorkerModelSelect, ...agyStageModelSelects]) {
+      sel?.addEventListener('change', syncAgyEffortLockStates);
+    }
 
     function populateModelSelectEl(selectEl, models = [], selectedModel = '', defaultLabel = '默认') {
       if (!selectEl) return;
@@ -427,6 +473,7 @@ export function initModAndSystemUI(hooks) {
           const stId = sel.dataset.agyStageEffort;
           sel.value = st.stageEfforts?.[stId] || '';
         }
+        syncAgyEffortLockStates();
         agyAutoApproveChk.checked = st.autoApprove !== false;
         if (st.authStatusMessage && st.installed && !st.authenticated) {
           agySaveMsg.style.color = '#fbbf24';

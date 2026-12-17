@@ -36,6 +36,13 @@ import {
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {startMorphoGemServer} from '../server.mjs';
 import {findBlender, findVisionPython} from '../server-blender.mjs';
+import {
+  parseAgyModelsOutput,
+  getModelEmbeddedEffort,
+  modelDisallowsEffortFlag,
+  sanitizeAgyModelEffortPair,
+  resolveEffectiveAgyModelConfig,
+} from '../server-agy-cli.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -2067,6 +2074,244 @@ process.stdout.write(JSON.stringify({event: 'result', result: {conversation_id: 
     assert.ok(auditLogs.every(l => l.hasBoardPath === true), 'views_audit worker prompt must include diagnostic board path');
     assert.ok(viewsFixLogs[0].hasBoardPath && viewsFixLogs[0].hasMirrorDefectHint && viewsFixLogs[0].hasRepairRightHint, 'Round 2 views rework prompt must pass board path, SIDE_MIRROR_NOT_FLIPPED, and repairViews=[right]');
     assert.ok(masterLogs[1]?.hasQuantWarnInMaster, 'Round 2 Master prompt must include Ground-Truth Guard multi-view feedback');
+  } finally {
+    srv.server.closeAllConnections?.();
+    await new Promise(resolve => srv.server.close(() => resolve()));
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
+  }
+});
+
+test('Effort-suffixed and orchestrator model slugs suppress conflicting --effort and runtime retry handles unknown fixed models', async () => {
+  // 1. parseAgyModelsOutput ignores progress banners like "Fetching available models..."
+  const parsedModels = parseAgyModelsOutput([
+    'Fetching available models...',
+    'gemini-4-neon-high\tGemini 4 Neon (High)',
+    'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+    'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+    'claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)',
+  ].join('\n'));
+  assert.deepEqual(
+    parsedModels.map(m => m.slug),
+    ['gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-pro-orchestrator-neon', 'claude-opus-5-5-medium']
+  );
+
+  // 2. Unit checks on embedded effort & pair sanitization
+  assert.equal(getModelEmbeddedEffort('gemini-4-neon-high'), 'high');
+  assert.equal(getModelEmbeddedEffort('gemini-4-neon-xhigh'), 'xhigh');
+  assert.equal(getModelEmbeddedEffort('claude-opus-5-5-medium'), 'medium');
+  assert.equal(getModelEmbeddedEffort('gemini-2.5-pro'), '');
+  assert.equal(getModelEmbeddedEffort('gemini-2.5-flash-lite'), '');
+  assert.equal(modelDisallowsEffortFlag('gemini-4-neon-high'), true);
+  assert.equal(modelDisallowsEffortFlag('gemini-pro-orchestrator-neon'), true);
+  assert.equal(modelDisallowsEffortFlag('gemini-2.5-pro'), false);
+
+  assert.deepEqual(
+    sanitizeAgyModelEffortPair('gemini-4-neon-high', 'medium'),
+    {model: 'gemini-4-neon-high', effort: ''}
+  );
+  assert.deepEqual(
+    sanitizeAgyModelEffortPair('gemini-pro-orchestrator', 'high'),
+    {model: 'gemini-pro-orchestrator', effort: ''}
+  );
+  assert.deepEqual(
+    sanitizeAgyModelEffortPair('gemini-2.5-pro', 'high'),
+    {model: 'gemini-2.5-pro', effort: 'high'}
+  );
+  assert.deepEqual(
+    sanitizeAgyModelEffortPair('', 'medium'),
+    {model: '', effort: 'medium'}
+  );
+
+  // Inherited global effort must also be stripped when Master/Worker picks an effort-suffixed model
+  const userBrokenCfg = {
+    agyModel: 'gemini-4-neon-medium',
+    agyEffort: 'medium',
+    agyMasterModel: 'gemini-4-neon-high',
+    agyMasterEffort: 'medium',
+    agyWorkerModel: 'gemini-4-neon-medium',
+    agyWorkerEffort: '',
+    agyStageModels: {clay: 'gemini-pro-orchestrator-neon', views: 'gemini-2.5-pro'},
+    agyStageEfforts: {views: 'high'},
+  };
+  assert.deepEqual(resolveEffectiveAgyModelConfig(userBrokenCfg, 'master'), {model: 'gemini-4-neon-high', effort: ''});
+  assert.deepEqual(resolveEffectiveAgyModelConfig(userBrokenCfg, 'split'), {model: 'gemini-4-neon-medium', effort: ''});
+  assert.deepEqual(resolveEffectiveAgyModelConfig(userBrokenCfg, 'clay'), {model: 'gemini-pro-orchestrator-neon', effort: ''});
+  assert.deepEqual(resolveEffectiveAgyModelConfig(userBrokenCfg, 'views'), {model: 'gemini-2.5-pro', effort: 'high'});
+
+  // 3. End-to-end mock agy CLI that strictly enforces --model / --effort conflict rejection
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-agy-effort-conflict-'));
+  const projectsDir = path.join(tmp, 'projects');
+  const settingsFile = path.join(tmp, 'settings.json');
+  const sessionFile = path.join(tmp, 'session.json');
+  const mockAgyPath = path.join(tmp, 'mock-agy.mjs');
+  const logFile = path.join(tmp, 'strict-calls.jsonl');
+  await fs.mkdir(projectsDir, {recursive: true});
+
+  const strictMockSource = `
+import fs from 'node:fs/promises';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const args = process.argv.slice(2);
+const logFile = process.env.MORPHOGEM_AGY_LOG || '';
+
+if (args.includes('--version')) { console.log('agy 2.6.0-strict'); process.exit(0); }
+if (args[0] === 'login' && args.includes('--status')) { console.log('Authenticated'); process.exit(0); }
+if (args[0] === 'models') {
+  console.log('Fetching available models...');
+  console.log('gemini-4-neon-high\\tGemini 4 Neon (High)');
+  console.log('gemini-4-neon-medium\\tGemini 4 Neon (Medium)');
+  console.log('gemini-pro-orchestrator-neon\\tOrchestrator (Neon)');
+  process.exit(0);
+}
+
+const getOpt = flag => {
+  const i = args.indexOf(flag);
+  return i >= 0 && i + 1 < args.length ? args[i + 1] : '';
+};
+
+let rawIn = '';
+for await (const chunk of process.stdin) rawIn += chunk.toString('utf8');
+let promptText = rawIn;
+try {
+  const parsed = JSON.parse(rawIn.split(/\\r?\\n/).find(l => l.trim()) || '{}');
+  if (parsed?.message?.content) promptText = parsed.message.content;
+} catch {}
+
+const header = promptText.split(/\\r?\\n/).find(l => l.trim().startsWith('#')) || '';
+const role = header.includes('Master Studio') || header.includes('主控会话')
+  ? 'master'
+  : header.includes('Session 1/5') || header.includes('独立会话 [1/5]')
+    ? 'split'
+    : header.includes('Session 3/5') || header.includes('独立会话 [3/5]')
+      ? 'clay'
+      : 'scoring';
+const modelArg = getOpt('--model');
+const effortArg = getOpt('--effort');
+
+if (logFile) {
+  await fs.appendFile(logFile, JSON.stringify({role, modelArg, effortArg}) + '\\n', 'utf8');
+}
+
+// Simulate real agy CLI conflict rejection on suffixed, orchestrator, and unknown fixed-effort slugs
+if (effortArg && (/(?:-(?:low|medium|high|xhigh|max))$/.test(modelArg) || modelArg.includes('orchestrator') || modelArg === 'custom-fixed-model')) {
+  process.stderr.write(\`✖ invalid model selection (--model "\${modelArg}" --effort "\${effortArg}"): --model \${modelArg} conflicts with --effort=\${effortArg}\\n\`);
+  process.exit(1);
+}
+
+const convId = role + '-ok-' + Math.random().toString(36).slice(2, 6);
+process.stdout.write(JSON.stringify({event: 'init', conversation_id: convId}) + '\\n');
+if (role === 'master') {
+  const dispatchCli = ${JSON.stringify(DISPATCH_CLI_PATH)};
+  await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'split', '--task', 'Check split']);
+  await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'clay', '--task', 'Check clay']);
+  await execFileAsync(process.execPath, [dispatchCli, 'dispatch', '--stage', 'scoring', '--task', 'Check scoring']);
+}
+process.stdout.write(JSON.stringify({
+  event: 'result',
+  result: {conversation_id: convId, status: 'SUCCESS', response: role + ' ok', usage: {total_tokens: 10}},
+}) + '\\n');
+`;
+  await fs.writeFile(mockAgyPath, strictMockSource, 'utf8');
+
+  const prevEnv = {
+    MORPHOGEM_AGY_CLI: process.env.MORPHOGEM_AGY_CLI,
+    MORPHOGEM_AGY_LOG: process.env.MORPHOGEM_AGY_LOG,
+    MORPHOGEM_SETTINGS_FILE: process.env.MORPHOGEM_SETTINGS_FILE,
+    BLENDER: process.env.BLENDER,
+    MORPHOGEM_NO_BLENDER: process.env.MORPHOGEM_NO_BLENDER,
+  };
+  process.env.MORPHOGEM_AGY_CLI = mockAgyPath;
+  process.env.MORPHOGEM_AGY_LOG = logFile;
+  process.env.MORPHOGEM_SETTINGS_FILE = settingsFile;
+  process.env.BLENDER = '';
+  process.env.MORPHOGEM_NO_BLENDER = '1';
+
+  const srv = await startMorphoGemServer({
+    port: 0,
+    host: '127.0.0.1',
+    sessionOptions: {directory: projectsDir, stateFile: sessionFile},
+  });
+  const baseHeaders = {host: new URL(srv.url).host};
+
+  try {
+    const saveRes = await fetch(`${srv.url}/api/system/settings`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        agyModel: 'gemini-4-neon-medium',
+        agyEffort: 'medium',
+        agyMasterModel: 'gemini-4-neon-high',
+        agyMasterEffort: 'medium',
+        agyWorkerModel: 'gemini-4-neon-medium',
+        agyWorkerEffort: 'medium',
+        agyStageModels: {clay: 'gemini-pro-orchestrator-neon', scoring: 'custom-fixed-model'},
+        agyStageEfforts: {scoring: 'high'},
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+
+    const statusJson = await (await fetch(`${srv.url}/api/agy/status`, {headers: baseHeaders})).json();
+    assert.deepEqual(
+      statusJson.models.map(m => m.slug),
+      ['gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-pro-orchestrator-neon']
+    );
+    assert.equal(statusJson.effectiveModels.master, 'gemini-4-neon-high');
+    assert.equal(statusJson.effectiveEfforts.master, '');
+    assert.equal(statusJson.effectiveEfforts.split, '');
+    assert.equal(statusJson.effectiveEfforts.clay, '');
+    assert.equal(statusJson.effectiveEfforts.scoring, 'high');
+
+    const {proj, files, autoSplit, designs, views, models, scorers} = await setupSamplePipelineProject(tmp);
+    const g = ensureNodeGraph(proj);
+    autoSplit.data.bomParts = [{partId: 'head', partName: 'Head', surfaceType: 'organic', symmetryX: true, viewCount: 4}];
+    autoSplit.data.completedStamp = nodeInputStamp(g, autoSplit.id);
+    for (const d of designs) {
+      d.data.image = await registerGraphDocument(proj, files, `${d.id}.png`, PNG_1X1, d.id);
+      d.data.confirmed = true;
+    }
+    for (const pv of views) {
+      for (const k of getViewKeysForNode(pv)) {
+        pv.data.views[k] = await registerGraphDocument(proj, files, `${pv.id}_${k}.png`, PNG_1X1, `${pv.id}-${k}`);
+      }
+    }
+    const fbxDoc = await registerGraphDocument(proj, files, `${models[0].id}.fbx`, Buffer.from('DUMMY_FBX'), models[0].id);
+    models[0].data.candidates = [{...fbxDoc, id: 'c1', stage: 'clay', resources: []}];
+    models[0].data.selectedId = 'c1';
+    scorers[0].data.currentScore = 85;
+
+    const openRes = await fetch(`${srv.url}/api/session/open`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/octet-stream'},
+      body: (await packProject(proj, files)).bytes,
+    });
+    assert.equal(openRes.status, 200);
+
+    const mRes = await fetch(`${srv.url}/api/agy/master/run`, {
+      method: 'POST',
+      headers: {...baseHeaders, 'Content-Type': 'application/json'},
+      body: JSON.stringify({userMessage: 'Run with effort-suffixed models', locale: 'en'}),
+    });
+    const mJson = await mRes.json();
+    assert.equal(mRes.status, 200, `Master run should succeed without effort conflict: ${JSON.stringify(mJson)}`);
+
+    const calls = (await fs.readFile(logFile, 'utf8')).trim().split(/\r?\n/).map(l => JSON.parse(l));
+    assert.deepEqual(
+      calls.map(c => [c.role, c.modelArg, c.effortArg]),
+      [
+        ['master', 'gemini-4-neon-high', ''],
+        ['split', 'gemini-4-neon-medium', ''],
+        ['clay', 'gemini-pro-orchestrator-neon', ''],
+        // Unknown non-suffixed fixed model tries with --effort high, then auto-retries without --effort
+        ['scoring', 'custom-fixed-model', 'high'],
+        ['scoring', 'custom-fixed-model', ''],
+      ]
+    );
   } finally {
     srv.server.closeAllConnections?.();
     await new Promise(resolve => srv.server.close(() => resolve()));

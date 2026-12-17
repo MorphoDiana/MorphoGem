@@ -252,22 +252,55 @@ function runShortAgyCmd(agyBin, args, timeoutMs = 4500) {
   });
 }
 
-function parseAgyModelsOutput(raw) {
+export function parseAgyModelsOutput(raw) {
   const out = [];
   const seen = new Set();
   for (const line of String(raw || '').split(/\r?\n/)) {
     const trimmed = line.trim().replace(/^[*•-]\s+/, '');
-    if (!trimmed || /^[-=]+$/.test(trimmed)) continue;
+    if (!trimmed || /^[-=]+$/.test(trimmed) || /\.\.\.$/.test(trimmed)) continue;
     const m = trimmed.match(/^([a-zA-Z0-9._:/-]+)\s*(.*)$/);
     if (!m) continue;
     const slug = m[1];
-    if (/^(model|models|id|slug|name|available)$/i.test(slug)) continue;
+    if (/^(model|models|id|slug|name|available|fetching|loading|error|warning)$/i.test(slug)) continue;
     if (seen.has(slug)) continue;
     seen.add(slug);
     const label = m[2] ? m[2].trim() : slug;
     out.push({slug, label});
   }
   return out;
+}
+
+const MODEL_EMBEDDED_EFFORT_RE = /(?:^|[-_:/])(none|minimal|low|medium|high|xhigh|max)$/i;
+const MODEL_FIXED_EFFORT_RE = /(?:^|[-_:/])orchestrator(?:[-_:/]|$)/i;
+const AGY_EFFORT_CONFLICT_RE = /invalid model selection|conflicts?\s+with\s+--effort|unsupported[^\r\n]*effort|--effort[^\r\n]*(?:not supported|conflict|invalid)/i;
+
+export function getModelEmbeddedEffort(model = '') {
+  const m = String(model || '').trim();
+  if (!m) return '';
+  const match = m.match(MODEL_EMBEDDED_EFFORT_RE);
+  return match ? match[1].toLowerCase() : '';
+}
+
+export function modelDisallowsEffortFlag(model = '') {
+  const m = String(model || '').trim();
+  if (!m) return false;
+  return Boolean(getModelEmbeddedEffort(m) || MODEL_FIXED_EFFORT_RE.test(m));
+}
+
+export function sanitizeAgyModelEffortPair(model = '', effort = '') {
+  const cleanModel = String(model || '').trim();
+  const cleanEffort = String(effort || '').trim();
+  if (!cleanModel || !cleanEffort) {
+    return {model: cleanModel, effort: cleanEffort};
+  }
+  // agy CLI rejects `--model <effort-suffixed-slug> --effort <level>` when they conflict
+  // (e.g. `--model gemini-4-neon-high --effort medium`) and fixed-budget orchestrator slugs.
+  // When the model slug itself already specifies an effort tier or fixed budget, omit `--effort`
+  // so the explicitly selected model variant always takes effect cleanly.
+  if (modelDisallowsEffortFlag(cleanModel)) {
+    return {model: cleanModel, effort: ''};
+  }
+  return {model: cleanModel, effort: cleanEffort};
 }
 
 export function normalizeStageStringMap(raw, maxLen = 120) {
@@ -287,18 +320,16 @@ export function resolveEffectiveAgyModelConfig(sysCfg = {}, roleOrStage = 'maste
   const globalEffort = String(cfg.agyEffort || '').trim();
 
   if (roleOrStage === 'master') {
-    return {
-      model: explicitModel || String(cfg.agyMasterModel || '').trim() || globalModel,
-      effort: explicitEffort || String(cfg.agyMasterEffort || '').trim() || globalEffort,
-    };
+    const resolvedModel = explicitModel || String(cfg.agyMasterModel || '').trim() || globalModel;
+    const resolvedEffort = explicitEffort || String(cfg.agyMasterEffort || '').trim() || globalEffort;
+    return sanitizeAgyModelEffortPair(resolvedModel, resolvedEffort);
   }
   const st = AGY_STAGE_IDS.includes(roleOrStage) ? roleOrStage : '';
   const stageModel = st ? String(cfg.agyStageModels?.[st] || '').trim() : '';
   const stageEffort = st ? String(cfg.agyStageEfforts?.[st] || '').trim() : '';
-  return {
-    model: explicitModel || stageModel || String(cfg.agyWorkerModel || '').trim() || globalModel,
-    effort: explicitEffort || stageEffort || String(cfg.agyWorkerEffort || '').trim() || globalEffort,
-  };
+  const resolvedModel = explicitModel || stageModel || String(cfg.agyWorkerModel || '').trim() || globalModel;
+  const resolvedEffort = explicitEffort || stageEffort || String(cfg.agyWorkerEffort || '').trim() || globalEffort;
+  return sanitizeAgyModelEffortPair(resolvedModel, resolvedEffort);
 }
 
 export async function probeAgyCliStatus() {
@@ -313,6 +344,10 @@ export async function probeAgyCliStatus() {
   const effectiveModels = {
     master: resolveEffectiveAgyModelConfig(settings, 'master').model,
     ...Object.fromEntries(AGY_STAGE_IDS.map(id => [id, resolveEffectiveAgyModelConfig(settings, id).model])),
+  };
+  const effectiveEfforts = {
+    master: resolveEffectiveAgyModelConfig(settings, 'master').effort,
+    ...Object.fromEntries(AGY_STAGE_IDS.map(id => [id, resolveEffectiveAgyModelConfig(settings, id).effort])),
   };
 
   const base = {
@@ -334,6 +369,7 @@ export async function probeAgyCliStatus() {
     stageModels,
     stageEfforts,
     effectiveModels,
+    effectiveEfforts,
     autoApprove: settings.agyAutoApprove !== false,
     timeoutSec: Number.isFinite(Number(settings.agyTimeoutSec)) ? Number(settings.agyTimeoutSec) : 0,
     installCommand,
@@ -684,6 +720,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     timeoutSec = 0,
     dispatchId = null,
     extraEnv = null,
+    _retriedWithoutEffort = false,
   }) {
     const agyBin = await findAgyCliExecutable();
     if (!agyBin) {
@@ -697,11 +734,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       throw err;
     }
 
+    const {model: cliModel, effort: cliEffort} = sanitizeAgyModelEffortPair(model, effort);
     const cliArgs = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
     if (convId) cliArgs.push('--conversation', convId);
     if (autoApprove) cliArgs.push('--dangerously-skip-permissions');
-    if (model) cliArgs.push('--model', model);
-    if (effort) cliArgs.push('--effort', effort);
+    if (cliModel) cliArgs.push('--model', cliModel);
+    if (cliEffort) cliArgs.push('--effort', cliEffort);
     if (timeoutSec > 0) cliArgs.push('--print-timeout', `${timeoutSec}s`);
     cliArgs.push('--add-dir', appRoot);
     if (path.resolve(projectDir) !== path.resolve(appRoot)) {
@@ -869,7 +907,37 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     assertRunCurrent(run);
     if (exitCode !== 0 || inputError) {
-      throw Error(finalResult?.error || stderrText.trim() || inputError?.message || `agy CLI exited with code ${exitCode}`);
+      const errDetail = finalResult?.error || stderrText.trim() || inputError?.message || `agy CLI exited with code ${exitCode}`;
+      if (
+        !_retriedWithoutEffort &&
+        cliModel &&
+        cliEffort &&
+        !accumulatedResp &&
+        AGY_EFFORT_CONFLICT_RE.test(errDetail)
+      ) {
+        sess.lastEffort = '';
+        appendSessionLog(stageId, {
+          kind: 'system',
+          text: locale === 'en'
+            ? `Model "${cliModel}" conflicts with --effort "${cliEffort}"; retrying without --effort.`
+            : `模型 "${cliModel}" 与 --effort "${cliEffort}" 冲突，已自动省略 --effort 重试。`,
+        });
+        return runSingleAgyTurn({
+          stageId,
+          projectDir,
+          prompt,
+          convId,
+          locale,
+          model: cliModel,
+          effort: '',
+          autoApprove,
+          timeoutSec,
+          dispatchId,
+          extraEnv,
+          _retriedWithoutEffort: true,
+        });
+      }
+      throw Error(errDetail);
     }
     if (finalResult?.status !== 'SUCCESS' || finalResult.error ||
         typeof finalResult.response !== 'string' || !finalResult.response.trim()) {

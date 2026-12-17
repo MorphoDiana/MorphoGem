@@ -423,7 +423,7 @@ export function initNodeCanvas(hooks) {
       const summaryLines = [
         `In-App Execution Mode: Master Coordinator + Dispatched Worker Sessions`,
         `agy Path: ${agy?.agyPath || '(not configured)'}`,
-        `Model / Effort: ${agy?.model || '(CLI default)'} / ${agy?.effort || 'default'}`,
+        `Model / Effort: ${agy?.effectiveModels?.master || agy?.model || '(CLI default)'} / ${agy?.effectiveEfforts?.master || 'model-default'}`,
         '',
         'Master Orchestrator: [master] Main Studio Chat (auto-dispatches workers below)',
         'Dispatched Worker Sub-Sessions:',
