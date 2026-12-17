@@ -168,7 +168,24 @@ test('verifyPsd2LiveInstallIntegrity accepts healthy single-JAR, multi-JAR, and 
     assert.equal(diskRes.ok, true);
     assert.equal(diskRes.runtimeJarCount, 1);
 
-    // 3) Minimal native/mock binary install with no JARs -> no false positive
+    // 3) Modular jpackage portable layout (app/algorithm-worker-*.jar + psd2live-*.jar with plugin.json, no nested runtime.jar)
+    const jpkgDir = path.join(tmp, 'jpackage-portable');
+    await fs.mkdir(path.join(jpkgDir, 'app'), {recursive: true});
+    await fs.writeFile(path.join(jpkgDir, 'PSD2Live.exe'), 'MZ-mock');
+    await fs.writeFile(
+      path.join(jpkgDir, 'app', 'psd2live-3.15.0-deadbeef.jar'),
+      buildMinimalZip([{name: 'algorithm-plugins/body-arms/plugin.json', data: '{"id":"body-arms"}'}])
+    );
+    await fs.writeFile(
+      path.join(jpkgDir, 'app', 'algorithm-worker-1.2.0-cafebabe.jar'),
+      buildMinimalZip([{name: 'META-INF/MANIFEST.MF', data: 'Manifest-Version: 1.0\n'}])
+    );
+    const jpkgRes = await verifyPsd2LiveInstallIntegrity(jpkgDir);
+    assert.equal(jpkgRes.ok, true);
+    assert.equal(jpkgRes.hasStandaloneWorkerJar, true);
+    assert.equal(jpkgRes.pluginManifestCount, 1);
+
+    // 4) Minimal native/mock binary install with no JARs -> no false positive
     const nativeDir = path.join(tmp, 'native');
     await fs.mkdir(nativeDir, {recursive: true});
     await fs.writeFile(path.join(nativeDir, 'PSD2Live.exe'), 'MZ-mock');

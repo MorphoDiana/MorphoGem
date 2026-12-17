@@ -463,6 +463,7 @@ async function scanDirForPsd2LiveBin(baseDir, {ignoreMeta = false, requireVerifi
 const PSD2LIVE_INTEGRITY_SKIP_DIRS = new Set(['runtime', 'jre', 'jmods', 'legal', 'man']);
 const PSD2LIVE_PLUGIN_MANIFEST_RE = /(?:^|\/)algorithm-plugins\/([^/]+)\/plugin\.json$/i;
 const PSD2LIVE_PLUGIN_RUNTIME_JAR_RE = /(?:^|\/)algorithm-plugins\/([^/]+)\/runtime\.jar$/i;
+const PSD2LIVE_STANDALONE_WORKER_JAR_RE = /^algorithm-worker(?:-[^/]+)?\.jar$/i;
 
 async function listZipEntryNamesFromFile(filePath, {maxEntries = 100000} = {}) {
   let fh = null;
@@ -553,6 +554,7 @@ export async function verifyPsd2LiveInstallIntegrity(installDir) {
   const pluginManifests = new Set();
   const pluginRuntimeJars = new Set();
   const jarPaths = [];
+  let hasStandaloneWorkerJar = false;
   const resolvedBase = path.resolve(installDir);
 
   function recordCandidatePath(rawPath) {
@@ -580,6 +582,9 @@ export async function verifyPsd2LiveInstallIntegrity(installDir) {
       } else if (ent.isFile()) {
         const relPosix = path.relative(resolvedBase, full).replace(/\\/g, '/');
         recordCandidatePath(relPosix);
+        if (PSD2LIVE_STANDALONE_WORKER_JAR_RE.test(ent.name)) {
+          hasStandaloneWorkerJar = true;
+        }
         if (ent.name.toLowerCase().endsWith('.jar') && jarPaths.length < 500) {
           jarPaths.push(full);
         }
@@ -599,23 +604,28 @@ export async function verifyPsd2LiveInstallIntegrity(installDir) {
     }
   }
 
-  const missingAllRuntimeJars = pluginManifests.size > 0 && pluginRuntimeJars.size === 0;
-  const missingCoreBodyArms = pluginManifests.has('body-arms') && !pluginRuntimeJars.has('body-arms');
+  // Modular jpackage portable builds ship a standalone `algorithm-worker-*.jar` on the app classpath
+  // and do not require nested `algorithm-plugins/*/runtime.jar` inside a single headless fat-jar.
+  const missingAllRuntimeJars = !hasStandaloneWorkerJar && pluginManifests.size > 0 && pluginRuntimeJars.size === 0;
+  const missingCoreBodyArms =
+    !hasStandaloneWorkerJar && pluginManifests.has('body-arms') && !pluginRuntimeJars.has('body-arms');
   if (missingAllRuntimeJars || missingCoreBodyArms) {
     return {
       ok: false,
       missingBundledRuntimeJars: true,
+      hasStandaloneWorkerJar,
       pluginManifestCount: pluginManifests.size,
       runtimeJarCount: pluginRuntimeJars.size,
       scannedJarCount,
       reason:
-        `检测到已安装的 PSD2Live 缺少内置算法插件 runtime.jar（发现 ${pluginManifests.size} 个 plugin.json，但缺少 algorithm-plugins/body-arms/runtime.jar 等运行库），无法编译 .moc3；请一键升级为官方完整便携版。`,
+        `检测到已安装的 PSD2Live 缺少内置算法插件 runtime.jar（发现 ${pluginManifests.size} 个 plugin.json，且缺少独立 algorithm-worker.jar 或 algorithm-plugins/body-arms/runtime.jar），无法编译 .moc3；请一键升级为官方完整便携版。`,
     };
   }
 
   return {
     ok: true,
     missingBundledRuntimeJars: false,
+    hasStandaloneWorkerJar,
     pluginManifestCount: pluginManifests.size,
     runtimeJarCount: pluginRuntimeJars.size,
     scannedJarCount,
