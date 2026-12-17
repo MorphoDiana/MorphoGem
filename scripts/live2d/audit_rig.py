@@ -391,6 +391,354 @@ def _load_base_for_composite(path: Path) -> tuple[np.ndarray, np.ndarray | None]
         return np.asarray(im.convert("RGB"), dtype=np.float32), None
 
 
+HAIR_OVERLAY_RE = re.compile(
+    r"^(hair_front|hair_back|front_hair|back_hair|bangs|ahoge|hair_side_|side_hair_)", re.IGNORECASE
+)
+ROTATION_UNITS = {"deg", "degree", "degrees", "rad", "radian", "radians"}
+TORSO_BONE_RE = re.compile(r"torso|body|chest", re.IGNORECASE)
+ARM_CHILD_RE = re.compile(r"arm|sleeve|cardigan|coat|jacket|shoulder", re.IGNORECASE)
+DIAGONAL_PAIRS = (("left", "up"), ("left", "down"), ("right", "up"), ("right", "down"))
+
+
+def _valid_region(region: object) -> dict | None:
+    if not isinstance(region, dict):
+        return None
+    vals = {}
+    for key in ("x", "y", "width", "height"):
+        try:
+            v = float(region[key])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not np.isfinite(v):
+            return None
+        vals[key] = v
+    if vals["width"] <= 0 or vals["height"] <= 0:
+        return None
+    return vals
+
+
+def _regions_close(a: dict | None, b: dict | None, tol: float = 2.0) -> bool:
+    if a is None or b is None:
+        return False
+    return all(abs(float(a[k]) - float(b[k])) <= tol for k in ("x", "y", "width", "height"))
+
+
+def _grid_min_jacobian(flow: object, cols: int, rows: int, bw: float, bh: float) -> float | None:
+    """Minimum normalized triangle Jacobian determinant on a `(cols+1)*(rows+1)` sampled flow grid."""
+    try:
+        cols, rows = int(cols), int(rows)
+    except (TypeError, ValueError):
+        return None
+    if cols < 1 or rows < 1 or bw <= 0 or bh <= 0:
+        return None
+    need = (cols + 1) * (rows + 1) * 2
+    if not isinstance(flow, list) or len(flow) != need:
+        return None
+    try:
+        f = np.asarray(flow, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(f).all():
+        return None
+    f = f.reshape(rows + 1, cols + 1, 2)
+    dx = float(bw) / cols
+    dy = float(bh) / rows
+    xs = np.arange(cols + 1, dtype=np.float64)[None, :] * dx + f[:, :, 0]
+    ys = np.arange(rows + 1, dtype=np.float64)[:, None] * dy + f[:, :, 1]
+    x00, x10, x01, x11 = xs[:-1, :-1], xs[:-1, 1:], xs[1:, :-1], xs[1:, 1:]
+    y00, y10, y01, y11 = ys[:-1, :-1], ys[:-1, 1:], ys[1:, :-1], ys[1:, 1:]
+    unit = max(1e-9, dx * dy)
+    d1 = ((x10 - x00) * (y01 - y00) - (y10 - y00) * (x01 - x00)) / unit
+    d2 = ((x11 - x10) * (y01 - y10) - (y11 - y10) * (x01 - x10)) / unit
+    return round(float(min(float(d1.min()), float(d2.min()))), 4)
+
+
+def _layer_union_bbox(bone_layers: list[dict]) -> dict | None:
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for l in bone_layers:
+        b = l.get("bbox")
+        if not isinstance(b, dict):
+            continue
+        try:
+            x, y, w, h = float(b["x"]), float(b["y"]), float(b["width"]), float(b["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(np.isfinite(v) for v in (x, y, w, h)) or w <= 0 or h <= 0:
+            continue
+        xs0.append(x)
+        ys0.append(y)
+        xs1.append(x + w)
+        ys1.append(y + h)
+    if not xs0:
+        return None
+    return {"x": min(xs0), "y": min(ys0), "width": max(xs1) - min(xs0), "height": max(ys1) - min(ys0)}
+
+
+def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
+    """Package-3 stability & anti-footgun diagnostics (does NOT alter the 11-check score).
+
+    Four checks:
+      1. rotationUnitAmbiguity  — rotation bindings without explicit unit whose magnitude <= 1.6
+      2. headMorphOverlayHair   — head_morph.json overlayLayers containing hair-type layers
+      3. headMorphJacobian      — head_morph.json view / 50-50 diagonal mesh min Jacobian det <= 0
+      4. childPerspectiveSync   — arm/sleeve/coat children under torso without perspective sync
+    """
+    char_dir = Path(char_dir)
+    warnings: list[dict] = []
+    all_bones = [b for b in _dict_list(rig.get("bones")) if isinstance(b.get("id"), str) and b["id"]]
+    all_layers = [l for l in _dict_list(rig.get("layers")) if isinstance(l.get("id"), str) and l["id"]]
+
+    # ---- 1. rotationUnitAmbiguity ----
+    rot_hits: list[dict] = []
+    for owner_type, owners in (("bone", all_bones), ("layer", all_layers)):
+        for owner in owners:
+            bindings = owner.get("bindings")
+            if not isinstance(bindings, list):
+                continue
+            for bd in bindings:
+                if not isinstance(bd, dict) or bd.get("property") != "rotation":
+                    continue
+                out = bd.get("outputRange")
+                if not (isinstance(out, list) and len(out) == 2):
+                    continue
+                try:
+                    o0, o1 = float(out[0]), float(out[1])
+                except (TypeError, ValueError):
+                    continue
+                if not (np.isfinite(o0) and np.isfinite(o1)):
+                    continue
+                mag = max(abs(o0), abs(o1))
+                raw_unit = bd.get("unit")
+                unit_norm = raw_unit.strip().lower() if isinstance(raw_unit, str) else ""
+                if unit_norm in ROTATION_UNITS:
+                    continue
+                if mag <= 1.6:
+                    hit = {
+                        "ownerType": owner_type,
+                        "ownerId": owner["id"],
+                        "param": str(bd.get("param", "")),
+                        "outputRange": [o0, o1],
+                        "magnitude": round(mag, 4),
+                    }
+                    rot_hits.append(hit)
+                    warnings.append({
+                        "rule": "rotationUnitAmbiguity",
+                        "severity": "warning",
+                        "subject": f"{owner_type}:{owner['id']}",
+                        "detail": (
+                            f"rotation binding {hit['param']} outputRange={out} has magnitude {mag:.3f} <= 1.6 "
+                            "without an explicit unit; engine will treat it as radians. Add unit: \"deg\"."
+                        ),
+                    })
+
+    # ---- shared head_morph.json load ----
+    hm = None
+    hm_rel = rig.get("multiViewHead")
+    hm_checked = False
+    if isinstance(hm_rel, str) and hm_rel.strip():
+        hm_path = _safe_child(char_dir, hm_rel)
+        if hm_path is not None and hm_path.is_file():
+            try:
+                parsed = json.loads(hm_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    hm = parsed
+                    hm_checked = True
+            except (OSError, json.JSONDecodeError):
+                hm = None
+
+    # ---- 2. headMorphOverlayHair ----
+    hair_overlays: list[str] = []
+    if hm is not None:
+        overlay_list = hm.get("overlayLayers")
+        if isinstance(overlay_list, list):
+            for lid in overlay_list:
+                if isinstance(lid, str) and HAIR_OVERLAY_RE.search(lid):
+                    hair_overlays.append(lid)
+                    warnings.append({
+                        "rule": "headMorphOverlayHair",
+                        "severity": "warning",
+                        "subject": f"head_morph.overlayLayers:{lid}",
+                        "detail": (
+                            f"hair-type layer '{lid}' is in overlayLayers: overrides native 3D spherical "
+                            "hair-crown morph and may shear from bare-head optical-flow extrapolation."
+                        ),
+                    })
+
+    # ---- 3. headMorphJacobian ----
+    per_view: dict[str, float | None] = {}
+    diagonals_out: dict[str, float | None] = {}
+    inverted_views: list[str] = []
+    inverted_diags: list[str] = []
+    jac_checked = False
+    if hm is not None:
+        grid = hm.get("meshGrid")
+        bbox = hm.get("bbox")
+        cols = rows = None
+        if isinstance(grid, list) and len(grid) == 2:
+            try:
+                cols, rows = int(grid[0]), int(grid[1])
+            except (TypeError, ValueError):
+                cols = rows = None
+        bw = bh = None
+        if isinstance(bbox, dict):
+            try:
+                bw, bh = float(bbox.get("width")), float(bbox.get("height"))
+            except (TypeError, ValueError):
+                bw = bh = None
+        views = hm.get("views") if isinstance(hm.get("views"), dict) else {}
+        flows: dict[str, list] = {}
+        if cols and rows and bw and bh and bw > 0 and bh > 0:
+            jac_checked = True
+            for vname, vdata in views.items():
+                if not isinstance(vdata, dict):
+                    continue
+                flow = vdata.get("fwdFlow")
+                det = _grid_min_jacobian(flow, cols, rows, bw, bh)
+                if det is None:
+                    continue
+                per_view[str(vname)] = det
+                flows[str(vname)] = flow
+                if det <= 0:
+                    inverted_views.append(str(vname))
+                    warnings.append({
+                        "rule": "headMorphJacobian",
+                        "severity": "blocking",
+                        "subject": f"head_morph.views.{vname}",
+                        "detail": f"view '{vname}' mesh has inverted/folded quads: minJacobianDet={det} <= 0.",
+                    })
+            for vh, vv in DIAGONAL_PAIRS:
+                if vh in flows and vv in flows and len(flows[vh]) == len(flows[vv]):
+                    blended = [0.5 * float(a) + 0.5 * float(b) for a, b in zip(flows[vh], flows[vv])]
+                    det_d = _grid_min_jacobian(blended, cols, rows, bw, bh)
+                    if det_d is None:
+                        continue
+                    key = f"{vh}+{vv}"
+                    diagonals_out[key] = det_d
+                    if det_d <= 0:
+                        inverted_diags.append(key)
+                        warnings.append({
+                            "rule": "headMorphJacobian",
+                            "severity": "blocking",
+                            "subject": f"head_morph.diagonals.{key}",
+                            "detail": f"50/50 diagonal '{key}' mesh has inverted/folded quads: minJacobianDet={det_d} <= 0.",
+                        })
+
+    # ---- 4. childPerspectiveSync ----
+    cps_issues: list[dict] = []
+    bone_by_id = {b["id"]: b for b in all_bones}
+    layers_by_bone: dict[str, list[dict]] = {}
+    for l in all_layers:
+        bid = l.get("boneId")
+        if isinstance(bid, str) and bid:
+            layers_by_bone.setdefault(bid, []).append(l)
+
+    def _has_prop(owner: dict, props: tuple[str, ...]) -> bool:
+        bindings = owner.get("bindings")
+        if not isinstance(bindings, list):
+            return False
+        return any(isinstance(bd, dict) and bd.get("property") in props for bd in bindings)
+
+    def _bone_effective_region(bone: dict) -> dict | None:
+        reg = _valid_region(bone.get("region"))
+        if reg is not None:
+            return reg
+        return _layer_union_bbox(layers_by_bone.get(bone["id"], []))
+
+    for torso in all_bones:
+        if not TORSO_BONE_RE.search(torso["id"]):
+            continue
+        if not _has_prop(torso, ("perspectiveX", "perspectiveY")):
+            continue
+        torso_layers = layers_by_bone.get(torso["id"], [])
+        torso_depths: list[float] = []
+        for tl in torso_layers:
+            try:
+                torso_depths.append(float(tl.get("depth", 0.0)))
+            except (TypeError, ValueError):
+                torso_depths.append(0.0)
+        parent_region = _bone_effective_region(torso)
+        for child in all_bones:
+            if child.get("parentId") != torso["id"]:
+                continue
+            child_layers = layers_by_bone.get(child["id"], [])
+            is_arm_like = bool(ARM_CHILD_RE.search(child["id"])) or any(
+                ARM_CHILD_RE.search(str(cl.get("id", ""))) for cl in child_layers
+            )
+            if not is_arm_like:
+                continue
+            if _has_prop(child, ("perspectiveX", "perspectiveY")) or child.get("inheritPerspective") is True:
+                continue
+            child_region = _valid_region(child.get("region"))
+            region_ok = False
+            if child_region is not None:
+                if _regions_close(child_region, _valid_region(torso.get("region"))) or _regions_close(
+                    child_region, parent_region
+                ):
+                    region_ok = True
+            child_depths: list[float] = []
+            for cl in child_layers:
+                try:
+                    child_depths.append(float(cl.get("depth", 0.0)))
+                except (TypeError, ValueError):
+                    child_depths.append(0.0)
+            depth_diff = 0.0
+            if child_depths and torso_depths:
+                depth_diff = max(abs(a - b) for a in child_depths for b in torso_depths)
+            depth_ok = depth_diff <= 0.08
+            if region_ok and depth_ok:
+                continue
+            issue = {
+                "torsoBone": torso["id"],
+                "childBone": child["id"],
+                "regionConsistent": bool(region_ok),
+                "depthMaxDiff": round(float(depth_diff), 4),
+                "hasPerspectiveBinding": False,
+                "inheritPerspective": False,
+            }
+            cps_issues.append(issue)
+            warnings.append({
+                "rule": "childPerspectiveSync",
+                "severity": "warning",
+                "subject": f"bone:{child['id']}",
+                "detail": (
+                    f"child bone '{child['id']}' under torso '{torso['id']}' drives arm/sleeve art without "
+                    f"perspectiveX/Y bindings or inheritPerspective:true, and its region/depth is out of sync "
+                    f"(regionConsistent={region_ok}, depthMaxDiff={depth_diff:.3f})."
+                ),
+            })
+
+    has_blocking = bool(inverted_views or inverted_diags)
+    return {
+        "warningCount": len(warnings),
+        "hasBlockingIssue": has_blocking,
+        "warnings": warnings,
+        "rotationUnitAmbiguity": {
+            "ok": not rot_hits,
+            "count": len(rot_hits),
+            "hits": rot_hits,
+        },
+        "headMorphOverlayHair": {
+            "ok": not hair_overlays,
+            "checked": bool(hm_checked),
+            "path": hm_rel if isinstance(hm_rel, str) else None,
+            "hairLayers": hair_overlays,
+        },
+        "headMorphJacobian": {
+            "ok": bool(jac_checked and not inverted_views and not inverted_diags),
+            "checked": bool(jac_checked),
+            "perView": per_view,
+            "diagonals": diagonals_out,
+            "invertedViews": inverted_views,
+            "invertedDiagonals": inverted_diags,
+        },
+        "childPerspectiveSync": {
+            "ok": not cps_issues,
+            "count": len(cps_issues),
+            "issues": cps_issues,
+        },
+    }
+
+
 def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
     char_dir = Path(char_dir)
     rig_path = _safe_child(char_dir, "rig.json")
@@ -1037,6 +1385,7 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
         "checks": checks,
     }
     capability_report = build_capability_report(char_dir, rig, images, params)
+    stability_diagnostics = build_stability_diagnostics(char_dir, rig)
     manifest = {
         "characterId": char_id,
         "name": rig.get("name", char_id),
@@ -1049,6 +1398,7 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
         **({"morphology": morphology} if morphology else {}),
         "psdExport": psd_meta,
         "capabilityReport": capability_report,
+        "stabilityDiagnostics": stability_diagnostics,
         "cubismAudit": audit_summary,
         "audit": audit_summary,
     }
@@ -1067,6 +1417,11 @@ def main() -> int:
     ap.add_argument("--allow-white", default="", help="Comma-separated layer ids that are intentionally white")
     ap.add_argument("--no-write", action="store_true", help="Do not write manifest.json")
     ap.add_argument("--strict", action="store_true", help="Exit 1 unless the audit score is 100")
+    ap.add_argument(
+        "--strict-stability",
+        action="store_true",
+        help="Exit 1 when stabilityDiagnostics reports warningCount > 0 or hasBlockingIssue",
+    )
     ap.add_argument("--json", action="store_true", help="Print only manifest JSON to stdout (suppress stderr summary)")
     ap.add_argument("--json-only", action="store_true", help="Alias for --json")
     args = ap.parse_args()
@@ -1093,11 +1448,23 @@ def main() -> int:
 
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
     a = manifest["cubismAudit"]
+    sd = manifest.get("stabilityDiagnostics") or {}
     if not (args.json or args.json_only):
         print(f"\nCubism audit: {a['score']}/100 ({a['status']})", file=sys.stderr)
         for c in a["checks"]:
             print(f"  [{'PASS' if c['passed'] else 'FAIL'}] {c['id']}: {c['detail']}", file=sys.stderr)
-    return 1 if args.strict and a["score"] < 100 else 0
+        if sd.get("warningCount", 0) or sd.get("hasBlockingIssue"):
+            print(
+                f"\nStability diagnostics: {sd.get('warningCount', 0)} warning(s), "
+                f"blocking={bool(sd.get('hasBlockingIssue'))}",
+                file=sys.stderr,
+            )
+            for w in sd.get("warnings", [])[:10]:
+                print(f"  [{w.get('severity', 'warning')}] {w.get('rule')}: {w.get('detail')}", file=sys.stderr)
+    stability_fail = bool(args.strict_stability) and (
+        int(sd.get("warningCount", 0) or 0) > 0 or bool(sd.get("hasBlockingIssue"))
+    )
+    return 1 if (args.strict and a["score"] < 100) or stability_fail else 0
 
 
 if __name__ == "__main__":

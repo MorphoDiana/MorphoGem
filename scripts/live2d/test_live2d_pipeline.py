@@ -1733,6 +1733,358 @@ def test_package2_overlap_ownership_capability() -> dict:
     return {"overlapPixels": 768, "ownershipCases": 6, "capabilityModes": ["squash_fallback", "affine_25d_only", "4way_optical_flow"]}
 
 
+def test_package3_stability_and_guards() -> dict:
+    print("[P3] Testing package 3 stability & anti-footgun guards ...")
+    import audit_rig  # noqa: E402
+
+    # ================= 1. k2d_imaging: norm_conv_skin_fill =================
+    h, w = 96, 96
+    skin = np.zeros((h, w, 4), dtype=np.uint8)
+    skin[:, :, :3] = (232, 192, 174)
+    skin[:, :, 3] = 255
+    hole = np.zeros((h, w), dtype=bool)
+    hole[24:72, 24:72] = True
+    # Dark outer contour ring surrounding the hole (must NOT be dragged into the fill)
+    ring = np.zeros((h, w), dtype=bool)
+    ring[16:80, 16:80] = True
+    ring[24:72, 24:72] = False
+    skin[ring, :3] = (24, 20, 20)
+    skin[hole, :3] = (0, 0, 0)
+    skin[hole, 3] = 0
+    filled = k2d_imaging.norm_conv_skin_fill(skin, hole.astype(np.float32), border_erode=9)
+    assert filled.shape == (h, w, 4) and filled.dtype == np.uint8
+    center = filled[48, 48]
+    assert int(center[3]) == 255, f"skin fill center must become opaque, got alpha={center[3]}"
+    assert int(center[0]) > 180 and int(center[0]) - int(center[2]) > 15, (
+        f"skin fill center must stay warm skin (not dragged dark), got RGB={center[:3].tolist()}"
+    )
+    assert float(k2d_imaging._rgb_luma(filled[:, :, :3].astype(np.float32))[48, 48]) > 140.0
+    # Protected dark contour pixels outside the hole remain untouched
+    assert tuple(int(v) for v in filled[18, 18, :3]) == (24, 20, 20)
+    # Realistic head oval on transparent background: dark outer outline stays protected AND full interior hole fills cleanly
+    oval = np.zeros((h, w, 4), dtype=np.uint8)
+    cv2.ellipse(oval, (48, 48), (34, 40), 0, 0, 360, (230, 190, 172, 255), -1)
+    cv2.ellipse(oval, (48, 48), (34, 40), 0, 0, 360, (42, 28, 26, 255), 3)
+    eye_hole = np.zeros((h, w), dtype=bool)
+    eye_hole[38:58, 38:58] = True
+    oval[eye_hole, :3] = (30, 20, 20)  # dark eye feature to erase completely
+    oval_filled = k2d_imaging.norm_conv_skin_fill(oval, eye_hole, border_erode=6)
+    # Even near the edge of the 20x20 eye hole (39, 39), dark lash pixels must be cleanly filled with warm skin!
+    assert int(oval_filled[40, 40, 0]) > 195 and int(oval_filled[40, 40, 0]) - int(oval_filled[40, 40, 2]) > 20, (
+        f"eye hole edge was not cleanly filled: got RGB={oval_filled[40, 40, :3].tolist()}"
+    )
+    # Dark head oval silhouette contour remains crisp & untouched
+    assert int(oval_filled[48, 14, 0]) < 80, f"outer dark contour was erased: {oval_filled[48, 14, :3].tolist()}"
+    try:
+        k2d_imaging.norm_conv_skin_fill(np.zeros((4, 4, 3), dtype=np.uint8), np.zeros((4, 4)))
+        raise AssertionError("norm_conv_skin_fill must reject non-RGBA input")
+    except ValueError:
+        pass
+
+    # ================= 2. k2d_imaging: extract_dark_stroke_alpha =================
+    sh, sw = 32, 32
+    rgb = np.zeros((sh, sw, 3), dtype=np.uint8)
+    rgb[:, :16] = (255, 255, 255)  # pure-white sclera rim: must be forced to 0.0
+    rgb[:, 16:] = (46, 30, 24)     # dark brown eyelash stroke: near 1.0
+    ref = np.full((sh, sw, 3), (230, 190, 170), dtype=np.uint8)
+    roi = np.ones((sh, sw), dtype=np.float32)
+    stroke = k2d_imaging.extract_dark_stroke_alpha(rgb, ref, roi, dark_only=True)
+    assert stroke.shape == (sh, sw) and stroke.dtype == np.float32
+    assert float(stroke[:, :16].max()) == 0.0, f"white sclera must output exact 0.0, got {stroke[:, :16].max()}"
+    assert float(stroke[:, 16:].min()) >= 0.95, f"dark brown stroke must be near 1.0, got {stroke[:, 16:].min()}"
+
+    # ================= 3. k2d_imaging: clean_trapped_white_slits =================
+    sh2, sw2 = 96, 96
+    hair = np.zeros((sh2, sw2, 4), dtype=np.uint8)
+    hair[:, :, :3] = (64, 42, 58)
+    hair[16:88, 16:88, 3] = 255
+    # Highlight ABOVE y_min (y=24..34) must be preserved
+    hair[24:34, 40:52] = (250, 250, 250, 255)
+    # Trapped white slit BELOW y_min (y=60..70) must be cleared
+    hair[60:70, 40:47] = (252, 252, 252, 255)
+    cleaned = k2d_imaging.clean_trapped_white_slits(hair, y_min=40, lum_thresh=208.0, max_chroma=20)
+    assert int(cleaned[29, 46, 3]) == 255, "crown highlight above y_min must be preserved"
+    assert int(cleaned[65, 43, 3]) == 0, "trapped white slit below y_min must be cleared"
+    assert int(cleaned[40, 60, 3]) == 255, "opaque hair pixels must remain intact"
+
+    # ================= 4. build_morph.py: --tps-only, metrics, diagonals, hair overlay warning =================
+    def _synthetic_view(shift_x: int, shift_y: int) -> np.ndarray:
+        v = np.zeros((128, 128, 4), dtype=np.uint8)
+        cv2.ellipse(
+            v, (64 + shift_x, 70 + shift_y), (30, 38), 0, 0, 360, (226, 186, 168, 255), -1, lineType=cv2.LINE_AA
+        )
+        cv2.circle(v, (56 + shift_x, 62 + shift_y), 5, (40, 30, 60, 255), -1)
+        cv2.circle(v, (72 + shift_x, 62 + shift_y), 5, (40, 30, 60, 255), -1)
+        return v
+
+    with tempfile.TemporaryDirectory(prefix="mgem_test_pkg3_morph_") as td:
+        td_path = Path(td)
+        char = td_path / "mchar"
+        (char / "generated").mkdir(parents=True)
+        (char / "multiview").mkdir(parents=True)
+        Image.fromarray(_synthetic_view(0, 0), "RGBA").save(str(char / "generated" / "front.png"))
+        Image.fromarray(_synthetic_view(4, -2), "RGBA").save(str(char / "generated" / "left.png"))
+        Image.fromarray(_synthetic_view(-2, 4), "RGBA").save(str(char / "generated" / "up.png"))
+        lms = {
+            "front": [[56, 62], [72, 62], [64, 76], [64, 40], [64, 100]],
+            "left": [[60, 60], [76, 60], [68, 74], [68, 38], [68, 98]],
+            "up": [[54, 66], [70, 66], [62, 80], [62, 44], [62, 104]],
+        }
+        lm_file = char / "multiview" / "landmarks.json"
+        lm_file.write_text(json.dumps(lms), encoding="utf-8")
+        rc_tps, out_tps, err_tps = run_cli(
+            LIVE2D_DIR / "build_morph.py",
+            [
+                "--character-dir", str(char),
+                "--bbox", "16,8,96,112",
+                "--views", "front=generated/front.png,left=generated/left.png,up=generated/up.png",
+                "--landmarks", str(lm_file),
+                "--grid", "8x8",
+                "--tps-only",
+                "--baked", "face_base",
+                "--overlay", "hair_front,eye_l_white",
+                "--no-verify-sheet",
+            ],
+        )
+        rep = json.loads(out_tps)
+        assert rc_tps == 0 and rep["ok"] is True, rep
+        assert rep["views"]["left"]["flowMethod"] == "tps", rep["views"]["left"]
+        assert rep["views"]["up"]["flowMethod"] == "tps", rep["views"]["up"]
+        for vk in ("left", "up"):
+            assert "minJacobianDet" in rep["views"][vk] and "maxLaplacianPx" in rep["views"][vk]
+            assert isinstance(rep["views"][vk]["minJacobianDet"], float)
+            assert rep["views"][vk]["maxLaplacianPx"] >= 0.0
+        assert "left+up" in rep["diagonals"], f"expected left+up diagonal, got {list(rep['diagonals'])}"
+        assert "minJacobianDet" in rep["diagonals"]["left+up"]
+        assert any("hair" in w.lower() and "hair_front" in w for w in rep["warnings"]), rep["warnings"]
+        assert "hair_front" in err_tps and "WARNING" in err_tps, err_tps
+        hm3 = json.loads((char / "multiview" / "head_morph.json").read_text(encoding="utf-8"))
+        assert hm3["overlayLayers"] == ["hair_front", "eye_l_white"] and hm3["bakedLayers"] == ["face_base"]
+
+        # compute_grid_metrics must flag a folded (inverted) grid with minJacobianDet <= 0
+        folded = [0.0] * ((3 + 1) * (3 + 1) * 2)
+        folded[2] = -60.0  # vertex (row=0, col=1) x displaced past col=0 -> folded quad
+        fm = build_morph.compute_grid_metrics(folded, 3, 3, 30.0, 30.0)
+        assert fm["minJacobianDet"] <= 0.0, fm
+
+        # --tps-only without landmarks gracefully warns and falls back to DIS
+        rc_nolm, out_nolm, err_nolm = run_cli(
+            LIVE2D_DIR / "build_morph.py",
+            [
+                "--character-dir", str(char),
+                "--bbox", "auto",
+                "--views", "front=generated/front.png,left=generated/left.png",
+                "--grid", "6x6",
+                "--tps-only",
+                "--prefix", "nolm",
+                "--no-verify-sheet",
+            ],
+        )
+        rep_nolm = json.loads(out_nolm)
+        assert rc_nolm == 0 and rep_nolm["ok"] is True
+        assert rep_nolm["views"]["left"]["flowMethod"] in ("dis", "dis_fallback")
+        assert any("--tps-only" in w for w in rep_nolm["warnings"]), rep_nolm["warnings"]
+        assert "WARNING" in err_nolm
+
+    # ================= 5. audit_rig.py: stabilityDiagnostics (4 rules) + --strict-stability =================
+    with tempfile.TemporaryDirectory(prefix="mgem_test_pkg3_audit_") as td:
+        td_path = Path(td)
+
+        def _write_layer(cdir: Path, lid: str, color: tuple[int, int, int]) -> dict:
+            rgba = np.zeros((24, 24, 4), dtype=np.uint8)
+            rgba[:, :, :3] = color
+            rgba[:, :, 3] = 255
+            Image.fromarray(rgba, "RGBA").save(str(cdir / "layers" / f"{lid}.png"), format="PNG")
+            return {"x": 8, "y": 8, "width": 24, "height": 24}
+
+        def _build_fixture(cdir: Path, *, fixed: bool) -> Path:
+            (cdir / "layers").mkdir(parents=True, exist_ok=True)
+            (cdir / "multiview").mkdir(parents=True, exist_ok=True)
+            b_face = _write_layer(cdir, "face_base", (222, 184, 170))
+            b_torso = _write_layer(cdir, "torso_body", (84, 124, 196))
+            b_hair = _write_layer(cdir, "hair_front", (92, 58, 112))
+            b_arm = _write_layer(cdir, "arm_sleeve", (150, 110, 170))
+            rot_binding = {
+                "param": "ParamAngleZ",
+                "property": "rotation",
+                "inputRange": [-30, 30],
+                "outputRange": [-0.8, 0.8],
+                **({"unit": "deg"} if fixed else {}),
+            }
+            arm_bone = {
+                "id": "arm_l",
+                "name": "Arm L",
+                "parentId": "torso",
+                "pivot": {"x": 12, "y": 22},
+                "bindings": [],
+                **({"inheritPerspective": True} if fixed else {}),
+            }
+            rig_obj = {
+                "version": "1.0",
+                "characterId": "pkg3-char",
+                "name": "Pkg3 Stability Fixture",
+                "canvas": {"width": 64, "height": 64},
+                "bones": [
+                    {"id": "root", "name": "Root", "parentId": None, "pivot": {"x": 32, "y": 60}, "bindings": []},
+                    {
+                        "id": "torso",
+                        "name": "Torso",
+                        "parentId": "root",
+                        "pivot": {"x": 32, "y": 44},
+                        "bindings": [
+                            {
+                                "param": "ParamAngleX",
+                                "property": "perspectiveX",
+                                "inputRange": [-30, 30],
+                                "outputRange": [-0.8, 0.8],
+                                "unit": "rad",
+                            }
+                        ],
+                    },
+                    arm_bone,
+                    {
+                        "id": "head",
+                        "name": "Head",
+                        "parentId": "torso",
+                        "pivot": {"x": 32, "y": 24},
+                        "bindings": [rot_binding],
+                    },
+                ],
+                "layers": [
+                    {
+                        "id": "face_base", "cubismId": "ArtMeshFaceBase", "name": "Face", "group": "Face",
+                        "src": "layers/face_base.png", "zIndex": 10, "depth": 0.2, "bbox": b_face,
+                        "pivot": {"x": 20, "y": 20}, "boneId": "head", "meshGrid": [2, 2], "defaultVisible": True,
+                        "bindings": [],
+                    },
+                    {
+                        "id": "torso_body", "cubismId": "ArtMeshTorsoBody", "name": "Torso", "group": "Body",
+                        "src": "layers/torso_body.png", "zIndex": 5, "depth": 0.0, "bbox": b_torso,
+                        "pivot": {"x": 20, "y": 20}, "boneId": "torso", "meshGrid": [2, 2], "defaultVisible": True,
+                        "bindings": [],
+                    },
+                    {
+                        "id": "hair_front", "cubismId": "ArtMeshHairFront", "name": "Hair Front", "group": "Hair_Front",
+                        "src": "layers/hair_front.png", "zIndex": 20, "depth": 0.4, "bbox": b_hair,
+                        "pivot": {"x": 20, "y": 20}, "boneId": "head", "meshGrid": [2, 2], "defaultVisible": True,
+                        "bindings": [],
+                    },
+                    {
+                        "id": "arm_sleeve", "cubismId": "ArtMeshArmSleeve", "name": "Arm Sleeve", "group": "Body",
+                        "src": "layers/arm_sleeve.png", "zIndex": 6,
+                        "depth": 0.0 if fixed else 0.5, "bbox": b_arm,
+                        "pivot": {"x": 20, "y": 20}, "boneId": "arm_l", "meshGrid": [2, 2], "defaultVisible": True,
+                        "bindings": [],
+                    },
+                ],
+                "parameters": [
+                    {"id": "ParamAngleX", "name": "Head X", "group": "Head", "min": -30, "max": 30, "default": 0},
+                    {"id": "ParamAngleZ", "name": "Head Z", "group": "Head", "min": -30, "max": 30, "default": 0},
+                    {"id": "ParamBodyAngleX", "name": "Body X", "group": "Body", "min": -10, "max": 10, "default": 0},
+                    {"id": "ParamEyeLOpen", "name": "Eye L", "group": "Eyes", "min": 0, "max": 1, "default": 1, "step": 0.01},
+                ],
+                "parameterGroups": ["Head", "Body", "Eyes"],
+                "physics": [],
+                "expressions": [{"id": "neutral", "name": "Neutral", "params": {"ParamEyeLOpen": 1}}],
+                "motions": [
+                    {
+                        "id": "idle_loop", "name": "Idle", "duration": 2.0, "loop": True, "category": "idle",
+                        "keyframes": [
+                            {"time": 0.0, "params": {"ParamAngleZ": 0}},
+                            {"time": 2.0, "params": {"ParamAngleZ": 0}},
+                        ],
+                    }
+                ],
+                "quickActionIds": ["idle_loop", "neutral"],
+                "multiViewHead": "multiview/head_morph.json",
+            }
+            (cdir / "rig.json").write_text(json.dumps(rig_obj, indent=2), encoding="utf-8")
+            view_img = np.zeros((64, 64, 4), dtype=np.uint8)
+            view_img[8:56, 8:56] = (210, 170, 155, 255)
+            Image.fromarray(view_img, "RGBA").save(str(cdir / "multiview" / "front.png"), format="PNG")
+            Image.fromarray(view_img, "RGBA").save(str(cdir / "multiview" / "left.png"), format="PNG")
+            Image.fromarray(view_img, "RGBA").save(str(cdir / "multiview" / "up.png"), format="PNG")
+            # 2x2 grid impossible -> use 1x1 (4 vertices, 8 numbers)
+            zero_flow = [0.0] * 8
+            inverted_flow = [0.0, 0.0, -60.0, 0.0, 0.0, 0.0, 0.0, 0.0] if not fixed else [0.0] * 8
+            hm_obj = {
+                "boneId": "head",
+                "meshGrid": [1, 1],
+                "bbox": {"x": 8, "y": 8, "width": 32, "height": 32},
+                "frontSrc": "multiview/front.png",
+                "views": {
+                    "left": {"src": "multiview/left.png", "fwdFlow": inverted_flow, "revFlow": zero_flow},
+                    "up": {"src": "multiview/up.png", "fwdFlow": zero_flow, "revFlow": zero_flow},
+                },
+                "bakedLayers": [],
+                "overlayLayers": [] if fixed else ["hair_front"],
+            }
+            hm_path = cdir / "multiview" / "head_morph.json"
+            hm_path.write_text(json.dumps(hm_obj), encoding="utf-8")
+            pack_cubism_psd.pack(cdir, composite=False)
+            return cdir
+
+        bad_dir = _build_fixture(td_path / "bad", fixed=False)
+        rc_bad, out_bad, err_bad = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(bad_dir), "--strict", "--strict-stability", "--no-write", "--json"],
+            expect_ok=False,
+        )
+        assert rc_bad == 1, f"bad rig must fail --strict-stability, rc={rc_bad}"
+        assert "Traceback" not in err_bad, err_bad
+        man_bad = json.loads(out_bad)
+        assert man_bad["cubismAudit"]["score"] == 100, man_bad["cubismAudit"]
+        sd_bad = man_bad["stabilityDiagnostics"]
+        assert sd_bad["rotationUnitAmbiguity"]["count"] == 1, sd_bad["rotationUnitAmbiguity"]
+        assert sd_bad["rotationUnitAmbiguity"]["hits"][0]["ownerId"] == "head"
+        assert sd_bad["headMorphOverlayHair"]["hairLayers"] == ["hair_front"], sd_bad["headMorphOverlayHair"]
+        assert sd_bad["headMorphJacobian"]["invertedViews"] == ["left"], sd_bad["headMorphJacobian"]
+        assert sd_bad["headMorphJacobian"]["perView"]["left"] <= 0.0
+        assert "left+up" in sd_bad["headMorphJacobian"]["diagonals"]
+        assert sd_bad["childPerspectiveSync"]["count"] >= 1, sd_bad["childPerspectiveSync"]
+        assert any(i["childBone"] == "arm_l" for i in sd_bad["childPerspectiveSync"]["issues"])
+        assert sd_bad["hasBlockingIssue"] is True
+        assert sd_bad["warningCount"] >= 4, sd_bad["warningCount"]
+        rules_hit = {w["rule"] for w in sd_bad["warnings"]}
+        assert rules_hit == {
+            "rotationUnitAmbiguity", "headMorphOverlayHair", "headMorphJacobian", "childPerspectiveSync"
+        }, rules_hit
+        # Without --strict-stability the 100/100 score alone exits 0
+        rc_loose, _, _ = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(bad_dir), "--strict", "--no-write", "--json"],
+        )
+        assert rc_loose == 0, "legacy --strict score contract must stay 100/100 compatible"
+
+        good_dir = _build_fixture(td_path / "good", fixed=True)
+        rc_good, out_good, err_good = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(good_dir), "--strict", "--strict-stability", "--no-write", "--json"],
+            expect_ok=False,
+        )
+        assert rc_good == 0, f"fixed rig must pass --strict-stability, stderr={err_good}\nout={out_good[-600:]}"
+        assert err_good.strip() == "", err_good
+        man_good = json.loads(out_good)
+        assert man_good["cubismAudit"]["score"] == 100 and len(man_good["cubismAudit"]["checks"]) == 11
+        sd_good = man_good["stabilityDiagnostics"]
+        assert sd_good["warningCount"] == 0, sd_good["warnings"]
+        assert sd_good["hasBlockingIssue"] is False, sd_good
+        assert sd_good["rotationUnitAmbiguity"]["ok"] is True
+        assert sd_good["headMorphOverlayHair"]["ok"] is True and sd_good["headMorphOverlayHair"]["checked"] is True
+        assert sd_good["headMorphJacobian"]["ok"] is True and sd_good["headMorphJacobian"]["checked"] is True
+        assert sd_good["headMorphJacobian"]["diagonals"].get("left+up", 0) > 0
+        assert sd_good["childPerspectiveSync"]["ok"] is True
+
+    print("  PASS package 3: skin fill / dark stroke / white slits / --tps-only metrics / stabilityDiagnostics 4 rules")
+    return {
+        "imagingTools": ["norm_conv_skin_fill", "extract_dark_stroke_alpha", "clean_trapped_white_slits"],
+        "stabilityRules": [
+            "rotationUnitAmbiguity", "headMorphOverlayHair", "headMorphJacobian", "childPerspectiveSync"
+        ],
+        "strictStability": True,
+    }
+
+
 def input_clean_manifest(own_dir: Path) -> Path:
     """Re-write the clean positive ownership manifest inside `own_dir` and return its path."""
     manifest = {
@@ -1762,6 +2114,7 @@ def main() -> int:
         "whiteboxImagingAndPsd2Live": test_whitebox_imaging_and_psd2live(),
         "skillTemplates": test_skill_templates(),
         "package2OverlapOwnershipCapability": test_package2_overlap_ownership_capability(),
+        "package3StabilityAndGuards": test_package3_stability_and_guards(),
     }
     print("\nALL TESTS PASSED:")
     print(json.dumps(results, indent=2, ensure_ascii=False))

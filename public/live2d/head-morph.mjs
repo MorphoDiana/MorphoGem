@@ -211,10 +211,21 @@ export class MultiViewHeadMorph {
   /**
    * Bilinear sample of optical-flow displacement at a rest-pose canvas coordinate.
    * Keeps overlayLayers (eyes/mouth/brows/accessories) locked onto the morphed head surface.
+   * Inside `bbox` the displacement is 100% exact; outside `bbox` it smoothly tapers to zero over
+   * `HEAD_MORPH_PADDING` px (smoothstep) so vertices far outside the head are never clamped/pulled.
    */
   sampleFlowDisplacement(canvasX, canvasY) {
     if (this.alpha <= 0.001) return { dx: 0, dy: 0 };
     const { x, y, width, height } = this.bbox;
+    const dxOut = Math.max(x - canvasX, 0, canvasX - (x + width));
+    const dyOut = Math.max(y - canvasY, 0, canvasY - (y + height));
+    let falloff = 1;
+    if (dxOut > 0 || dyOut > 0) {
+      const outDist = Math.hypot(dxOut, dyOut);
+      if (outDist >= HEAD_MORPH_PADDING) return { dx: 0, dy: 0 };
+      falloff = 1 - smoothstep(0, HEAD_MORPH_PADDING, outDist);
+      if (falloff <= 0) return { dx: 0, dy: 0 };
+    }
     const [cols, rows] = this.meshGrid;
     const gx = clamp(((canvasX - x) / Math.max(1, width)) * cols, 0, cols);
     const gy = clamp(((canvasY - y) / Math.max(1, height)) * rows, 0, rows);
@@ -233,8 +244,8 @@ export class MultiViewHeadMorph {
     const hFlow = this.data.views[this.horizontal]?.fwdFlow || this.zeroFlow;
     const vFlow = this.data.views[this.vertical]?.fwdFlow || this.zeroFlow;
     return {
-      dx: this.wH * sample(hFlow, 0) + this.wV * sample(vFlow, 0),
-      dy: this.wH * sample(hFlow, 1) + this.wV * sample(vFlow, 1),
+      dx: falloff * (this.wH * sample(hFlow, 0) + this.wV * sample(vFlow, 0)),
+      dy: falloff * (this.wH * sample(hFlow, 1) + this.wV * sample(vFlow, 1)),
     };
   }
 }

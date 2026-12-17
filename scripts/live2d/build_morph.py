@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -49,6 +50,10 @@ from k2d_imaging import (  # noqa: E402
 )
 
 VIEW_KEYS = ["left", "right", "up", "down", "up_left", "up_right", "down_left", "down_right"]
+DIAGONAL_PAIRS = [("left", "up"), ("left", "down"), ("right", "up"), ("right", "down")]
+HAIR_OVERLAY_RE = re.compile(
+    r"^(hair_front|hair_back|front_hair|back_hair|bangs|ahoge|hair_side_|side_hair_)", re.IGNORECASE
+)
 
 
 def _resolve_path(char_dir: Path, raw: str) -> Path:
@@ -174,10 +179,13 @@ def compute_flow(
     max_flow: float,
     residual_clamp: float,
     allow_scipy: bool = True,
+    tps_only: bool = False,
 ) -> tuple[np.ndarray, str]:
     """Compute displacement field in `src` coords: pixel p in `src` moves to `p + flow(p)` in `dst`.
 
-    Returns `(flow_hw2, method)` where `method` is `"tps+dis"`, `"dis"`, or `"dis_fallback"`.
+    Returns `(flow_hw2, method)` where `method` is `"tps+dis"`, `"tps"`, `"dis"`, or `"dis_fallback"`.
+    When `tps_only=True` and landmarks + SciPy are available, skips the DIS residual overlay and
+    returns the pure smooth C-infinity thin-plate-spline warp (`"tps"`).
     """
     h, w = src.shape[:2]
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -202,23 +210,27 @@ def compute_flow(
                 )
 
             base_fx, base_fy = tps(ps, disp[:, 0]), tps(ps, disp[:, 1])
-            inv_fx, inv_fy = tps(pd, -disp[:, 0]), tps(pd, -disp[:, 1])
-            warped = cv2.remap(
-                src,
-                xx + inv_fx,
-                yy + inv_fy,
-                cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=(0, 0, 0, 0),
-            )
-            res = np.clip(dis_flow(to_gray(warped), to_gray(dst)), -residual_clamp, residual_clamp)
-            res[:, :, 0] = cv2.GaussianBlur(res[:, :, 0], (9, 9), 2.2)
-            res[:, :, 1] = cv2.GaussianBlur(res[:, :, 1], (9, 9), 2.2)
-            # Residual lives in dst coords; sample back to src coords at p + base(p).
-            rx = cv2.remap(res[:, :, 0], xx + base_fx, yy + base_fy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            ry = cv2.remap(res[:, :, 1], xx + base_fx, yy + base_fy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            flow = np.dstack([base_fx + rx, base_fy + ry])
-            method = "tps+dis"
+            if tps_only:
+                flow = np.dstack([base_fx, base_fy])
+                method = "tps"
+            else:
+                inv_fx, inv_fy = tps(pd, -disp[:, 0]), tps(pd, -disp[:, 1])
+                warped = cv2.remap(
+                    src,
+                    xx + inv_fx,
+                    yy + inv_fy,
+                    cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=(0, 0, 0, 0),
+                )
+                res = np.clip(dis_flow(to_gray(warped), to_gray(dst)), -residual_clamp, residual_clamp)
+                res[:, :, 0] = cv2.GaussianBlur(res[:, :, 0], (9, 9), 2.2)
+                res[:, :, 1] = cv2.GaussianBlur(res[:, :, 1], (9, 9), 2.2)
+                # Residual lives in dst coords; sample back to src coords at p + base(p).
+                rx = cv2.remap(res[:, :, 0], xx + base_fx, yy + base_fy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                ry = cv2.remap(res[:, :, 1], xx + base_fx, yy + base_fy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                flow = np.dstack([base_fx + rx, base_fy + ry])
+                method = "tps+dis"
         except ImportError:
             method = "dis_fallback"
             flow = dis_flow(to_gray(src), to_gray(dst))
@@ -245,6 +257,46 @@ def sample_grid(flow: np.ndarray, cols: int, rows: int) -> list[float]:
             px = min(w - 1, int(round(c / cols * (w - 1))))
             out.extend([round(float(flow[py, px, 0]), 2), round(float(flow[py, px, 1]), 2)])
     return out
+
+
+def compute_grid_metrics(
+    sampled_flow: list[float], cols: int, rows: int, bbox_w: float, bbox_h: float
+) -> dict[str, float]:
+    """Compute normalized triangle Jacobian determinant & internal discrete Laplacian on a sampled grid.
+
+    `sampled_flow` is the flattened `(cols+1)*(rows+1)*2` displacement array (pixels) in bbox space.
+    - `minJacobianDet`: minimum area-weighted determinant of the two triangles per quad relative to
+      the rest grid (values <= 0 indicate local mesh folding/inversion).
+    - `maxLaplacianPx`: maximum magnitude of the discrete Laplacian of the displacement field at
+      interior grid vertices (pixels).
+    """
+    dx = float(bbox_w) / max(1, cols)
+    dy = float(bbox_h) / max(1, rows)
+    f = np.asarray(sampled_flow, dtype=np.float64).reshape(rows + 1, cols + 1, 2)
+    xs = np.arange(cols + 1, dtype=np.float64)[None, :] * dx + f[:, :, 0]
+    ys = np.arange(rows + 1, dtype=np.float64)[:, None] * dy + f[:, :, 1]
+    unit_area = max(1e-9, dx * dy)
+    min_det = float("inf")
+    for r in range(rows):
+        for c in range(cols):
+            x00, y00 = xs[r, c], ys[r, c]
+            x10, y10 = xs[r, c + 1], ys[r, c + 1]
+            x01, y01 = xs[r + 1, c], ys[r + 1, c]
+            x11, y11 = xs[r + 1, c + 1], ys[r + 1, c + 1]
+            d1 = ((x10 - x00) * (y01 - y00) - (y10 - y00) * (x01 - x00)) / unit_area
+            d2 = ((x11 - x10) * (y01 - y10) - (y11 - y10) * (x01 - x10)) / unit_area
+            if d1 < min_det:
+                min_det = d1
+            if d2 < min_det:
+                min_det = d2
+    if not np.isfinite(min_det):
+        min_det = 1.0
+    if rows >= 3 and cols >= 3:
+        lap = 4.0 * f[1:-1, 1:-1] - f[:-2, 1:-1] - f[2:, 1:-1] - f[1:-1, :-2] - f[1:-1, 2:]
+        max_lap = float(np.hypot(lap[:, :, 0], lap[:, :, 1]).max())
+    else:
+        max_lap = 0.0
+    return {"minJacobianDet": round(float(min_det), 4), "maxLaplacianPx": round(max_lap, 4)}
 
 
 def warp_rgba(rgba: np.ndarray, flow: np.ndarray, t: float) -> np.ndarray:
@@ -329,6 +381,11 @@ def main() -> int:
     ap.add_argument("--overlay", default="", help="Comma layer ids kept live on top and shifted with the morph")
     ap.add_argument("--max-flow", type=float, default=52.0, help="Clamp displacement in px (default 52)")
     ap.add_argument("--residual-clamp", type=float, default=7.0, help="Clamp DIS residual in px (default 7)")
+    ap.add_argument(
+        "--tps-only",
+        action="store_true",
+        help="Use pure C-infinity TPS displacement only (skip DIS residual overlay) when landmarks + SciPy exist",
+    )
     ap.add_argument("--bg-threshold", type=int, default=244, help="White background threshold (default 244)")
     ap.add_argument("--prefix", default="head", help="Output file prefix (default head -> head_morph.json)")
     ap.add_argument("--update-rig", action="store_true", help="Write rig.json multiViewHead path")
@@ -375,6 +432,27 @@ def main() -> int:
             warnings.append(msg)
             print(f"WARNING: {msg}", file=sys.stderr)
 
+    tps_only_effective = bool(args.tps_only and landmarks and scipy_available)
+    if args.tps_only:
+        if not landmarks:
+            msg = "--tps-only requested but --landmarks was not supplied; falling back to OpenCV DIS optical flow."
+            warnings.append(msg)
+            print(f"WARNING: {msg}", file=sys.stderr)
+        elif not scipy_available:
+            msg = "--tps-only requested but SciPy is unavailable; falling back to OpenCV DIS optical flow."
+            warnings.append(msg)
+            print(f"WARNING: {msg}", file=sys.stderr)
+
+    for ol in overlay_layers:
+        if HAIR_OVERLAY_RE.search(ol):
+            msg = (
+                f"overlay layer '{ol}' looks like hair: putting hair in --overlay overrides the engine's native "
+                "3D spherical hair-crown morph and may shear/distort from bare-head optical-flow extrapolation. "
+                "Keep hair in --baked and use a dedicated nose overlay instead."
+            )
+            warnings.append(msg)
+            print(f"WARNING: {msg}", file=sys.stderr)
+
     try:
         bbox = args.bbox if args.bbox is not None else compute_auto_bbox(views, args.bg_threshold)
         cut = {name: load_view(path, bbox, masks.get(name), args.bg_threshold) for name, path in views.items()}
@@ -392,31 +470,73 @@ def main() -> int:
     view_data: dict = {}
     verify_rows: list[np.ndarray] = []
     stats: dict = {}
+    sampled_fwd: dict[str, list[float]] = {}
     for name, target in cut.items():
         if name == "front":
             continue
         lf, lt = landmarks.get("front"), landmarks.get(name)
         fwd, method = compute_flow(
-            front, target, lf, lt, args.max_flow, args.residual_clamp, allow_scipy=scipy_available
+            front,
+            target,
+            lf,
+            lt,
+            args.max_flow,
+            args.residual_clamp,
+            allow_scipy=scipy_available,
+            tps_only=tps_only_effective,
         )
         rev, _ = compute_flow(
-            target, front, lt, lf, args.max_flow, args.residual_clamp, allow_scipy=scipy_available
+            target,
+            front,
+            lt,
+            lf,
+            args.max_flow,
+            args.residual_clamp,
+            allow_scipy=scipy_available,
+            tps_only=tps_only_effective,
         )
+        fwd_grid = sample_grid(fwd, cols, rows)
+        sampled_fwd[name] = fwd_grid
         view_data[name] = {
             "src": f"multiview/{args.prefix}_{name}.png",
-            "fwdFlow": sample_grid(fwd, cols, rows),
+            "fwdFlow": fwd_grid,
             "revFlow": sample_grid(rev, cols, rows),
         }
         mid = warp_rgba(front, fwd, 0.5).astype(np.float32) * 0.5 + warp_rgba(target, rev, 0.5).astype(np.float32) * 0.5
         mid_u8 = np.clip(mid, 0, 255).astype(np.uint8)
         err = float(np.abs(to_gray(warp_rgba(front, fwd, 1.0)).astype(np.float32) - to_gray(target)).mean())
+        metrics = compute_grid_metrics(fwd_grid, cols, rows, bbox[2], bbox[3])
+        if metrics["minJacobianDet"] <= 0:
+            msg = (
+                f"view '{name}' mesh has inverted/folded quads: minJacobianDet={metrics['minJacobianDet']} <= 0. "
+                "Increase --grid density, smooth landmarks, or try --tps-only."
+            )
+            warnings.append(msg)
+            print(f"WARNING: {msg}", file=sys.stderr)
         stats[name] = {
             "roundTripGrayMAE": round(err, 2),
             "maxFlowPx": round(float(np.abs(fwd).max()), 1),
             "landmarks": bool(lf and lt and scipy_available),
             "flowMethod": method,
+            "minJacobianDet": metrics["minJacobianDet"],
+            "maxLaplacianPx": metrics["maxLaplacianPx"],
         }
         verify_rows.append(np.hstack([on_background(front), on_background(mid_u8), on_background(target)]))
+
+    diagonals: dict[str, dict[str, float]] = {}
+    for vh, vv in DIAGONAL_PAIRS:
+        if vh in sampled_fwd and vv in sampled_fwd:
+            blended = [0.5 * a + 0.5 * b for a, b in zip(sampled_fwd[vh], sampled_fwd[vv])]
+            dkey = f"{vh}+{vv}"
+            dmetrics = compute_grid_metrics(blended, cols, rows, bbox[2], bbox[3])
+            diagonals[dkey] = dmetrics
+            if dmetrics["minJacobianDet"] <= 0:
+                msg = (
+                    f"diagonal combination '{dkey}' has inverted/folded quads: "
+                    f"minJacobianDet={dmetrics['minJacobianDet']} <= 0. Reduce head-turn flow or smooth landmarks."
+                )
+                warnings.append(msg)
+                print(f"WARNING: {msg}", file=sys.stderr)
 
     sheet_path: str | None = None
     if not args.no_verify_sheet and verify_rows:
@@ -457,6 +577,7 @@ def main() -> int:
                 "scipyAvailable": scipy_available,
                 "warnings": warnings,
                 "views": stats,
+                "diagonals": diagonals,
                 **({"verifySheet": sheet_path} if sheet_path else {}),
             },
             indent=2,

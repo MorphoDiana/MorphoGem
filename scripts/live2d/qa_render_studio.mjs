@@ -1072,6 +1072,83 @@ async function main() {
     });
     await fs.writeFile(exprGridPath, exprGridBuf);
 
+    // 6b. Capture 6-pose interactive stress grid (3x2) -> qa_stress_grid.png
+    // Covers diagonal mid-turn close-ups, eye-gaze extremes, and torso+arm shoulder framing.
+    const bodyCam = await cdp.evalJs(`(() => {
+      const s = window.__morphoLive2D?.getRigSummary?.();
+      const cw = s?.canvas?.width || 1024;
+      const ch = s?.canvas?.height || 1024;
+      const hr = s?.headRegion;
+      if (hr && hr.height > 10) {
+        const targetSpan = Math.max(hr.height * 4.4, hr.width * 4.6);
+        const zoom = Math.min(2.2, Math.max(0.92, (ch * 1.12) / targetSpan));
+        const bodyCx = hr.x + hr.width * 0.5;
+        const bodyCy = Math.min(ch * 0.55, hr.y + hr.height * 1.55);
+        return { zoom, panX: bodyCx - cw * 0.5, panY: bodyCy - ch * 0.5 };
+      }
+      return { zoom: 0.92, panX: 0, panY: 0 };
+    })()`).catch(() => ({zoom: 0.92, panX: 0, panY: 0}));
+    const stressPoses = [
+      {
+        label: 'Diag Mid R-Up',
+        params: {ParamAngleX: 15, ParamAngleY: 10, ParamAngleZ: 3, ParamEyeLOpen: 1, ParamEyeROpen: 1, ParamMouthOpenY: 0},
+        cam: closeupCam,
+      },
+      {
+        label: 'Diag Mid L-Up',
+        params: {ParamAngleX: -15, ParamAngleY: 10, ParamAngleZ: -3, ParamEyeLOpen: 1, ParamEyeROpen: 1, ParamMouthOpenY: 0},
+        cam: closeupCam,
+      },
+      {
+        label: 'Gaze Right',
+        params: {ParamAngleX: 12, ParamAngleY: 0, ParamAngleZ: 2, ParamEyeBallX: 0.9, ParamEyeLOpen: 1, ParamEyeROpen: 1},
+        cam: closeupCam,
+      },
+      {
+        label: 'Gaze Left',
+        params: {ParamAngleX: -12, ParamAngleY: 0, ParamAngleZ: -2, ParamEyeBallX: -0.9, ParamEyeLOpen: 1, ParamEyeROpen: 1},
+        cam: closeupCam,
+      },
+      {
+        label: 'Body L + Arm Out',
+        params: {ParamAngleX: -24, ParamBodyAngleX: -10, ParamBodyAngleY: 4, ParamArmLA: -1, ParamArmRA: -1, ParamEyeLOpen: 1, ParamEyeROpen: 1},
+        cam: bodyCam,
+      },
+      {
+        label: 'Body R + Arm Out',
+        params: {ParamAngleX: 24, ParamBodyAngleX: 10, ParamBodyAngleY: 4, ParamArmLA: -1, ParamArmRA: -1, ParamEyeLOpen: 1, ParamEyeROpen: 1},
+        cam: bodyCam,
+      },
+    ];
+    const stressTiles = [];
+    for (const sp of stressPoses) {
+      await applyLive2DPose(cdp, {
+        params: sp.params,
+        viewMode: 'stage',
+        lighting: true,
+        castShadows: true,
+        zoom: sp.cam.zoom,
+        panX: sp.cam.panX,
+        panY: sp.cam.panY,
+        expressionId: null,
+      });
+      meshInversionPoses.push(
+        await collectMeshInversions(cdp, `stress:${sp.label}:AngleX=${sp.params.ParamAngleX}`)
+      );
+      const frameUrl = await captureStageFrameDataUrl(cdp);
+      stressTiles.push({label: sp.label, dataUrl: frameUrl});
+    }
+    const stressGridPath = path.join(outDir, 'qa_stress_grid.png');
+    const stressGridBuf = await composeGridInBrowser(cdp, {
+      title: `MorphoGem 2.5D QA — 6-Pose Interactive Stress Grid`,
+      cols: 3,
+      rows: 2,
+      cellW: 360,
+      cellH: 400,
+      tiles: stressTiles,
+    });
+    await fs.writeFile(stressGridPath, stressGridBuf);
+
     // 7. Capture viewMode: 'exploded' (3D acrylic cel-film depth peel, full-body framing)
     await applyLive2DPose(cdp, {
       params: {ParamAngleX: 16, ParamAngleY: 6, ParamAngleZ: 3},
@@ -1160,6 +1237,7 @@ async function main() {
       outputs: {
         turn9Grid: turnGridPath,
         expressionsGrid: exprGridPath,
+        stressGrid: stressGridPath,
         explodedCel: explodedPath,
         liveMesh: meshPath,
       },
