@@ -83,16 +83,20 @@ function getManagedPsd2LiveDir() {
     : path.join(os.homedir(), '.local', 'share', 'MorphoGem', 'tools', 'psd2live');
 }
 
-function getExpectedPsd2LiveAssetSuffix() {
-  const plat = process.platform;
-  const arch = process.arch;
+export function getExpectedPsd2LiveAssetSuffix(plat = process.platform, arch = process.arch) {
   if (plat === 'win32') {
-    return arch === 'arm64' ? 'windows-arm64-headless.zip' : 'windows-x64-headless.zip';
+    return arch === 'arm64' ? 'windows-arm64-portable.zip' : 'windows-x64-portable.zip';
   }
   if (plat === 'darwin') {
     return arch === 'arm64' ? 'macos-arm64-headless.tar.gz' : 'macos-x86_64-headless.tar.gz';
   }
-  return arch === 'arm64' ? 'linux-arm64-headless.tar.gz' : 'linux-x64-headless.tar.gz';
+  return arch === 'arm64' ? '-linux-arm64.tar.gz' : '-linux-x64.tar.gz';
+}
+
+export function getExpectedPsd2LiveSizeHintMB(plat = process.platform) {
+  if (plat === 'darwin') return 75;
+  if (plat === 'linux') return 121;
+  return 115;
 }
 
 function parseSha256Sums(text, targetAssetName) {
@@ -412,16 +416,14 @@ async function scanDirForPsd2LiveBin(baseDir, {ignoreMeta = false, requireVerifi
 
   const preferred = process.platform === 'win32'
     ? [
-        'psd2live-headless.exe',
-        'psd2live-headless.bat',
-        'psd2live-headless.cmd',
         'psd2live.exe',
+        'psd2live-headless.exe',
         'psd2live.bat',
         'psd2live.cmd',
-        'PSD2Live-headless.exe',
-        'PSD2Live.exe',
+        'psd2live-headless.bat',
+        'psd2live-headless.cmd',
       ]
-    : ['psd2live-headless', 'psd2live', 'PSD2Live-headless', 'PSD2Live'];
+    : ['psd2live', 'psd2live-headless'];
   const prioMap = new Map(preferred.map((n, i) => [n.toLowerCase(), i]));
   const hits = [];
   let jarFallback = null;
@@ -458,9 +460,174 @@ async function scanDirForPsd2LiveBin(baseDir, {ignoreMeta = false, requireVerifi
   return jarFallback;
 }
 
-async function probeLocalPsd2LiveStatus() {
+const PSD2LIVE_INTEGRITY_SKIP_DIRS = new Set(['runtime', 'jre', 'jmods', 'legal', 'man']);
+const PSD2LIVE_PLUGIN_MANIFEST_RE = /(?:^|\/)algorithm-plugins\/([^/]+)\/plugin\.json$/i;
+const PSD2LIVE_PLUGIN_RUNTIME_JAR_RE = /(?:^|\/)algorithm-plugins\/([^/]+)\/runtime\.jar$/i;
+
+async function listZipEntryNamesFromFile(filePath, {maxEntries = 100000} = {}) {
+  let fh = null;
+  try {
+    fh = await fs.open(filePath, 'r');
+    const st = await fh.stat();
+    const fileSize = Number(st.size || 0);
+    if (fileSize < 22) return null;
+
+    const tailLen = Math.min(fileSize, 65557);
+    const tailStart = fileSize - tailLen;
+    const tailBuf = Buffer.alloc(tailLen);
+    await fh.read(tailBuf, 0, tailLen, tailStart);
+
+    const eocdOff = findZipEocdOffset(tailBuf);
+    if (eocdOff < 0) return null;
+
+    let totalEntries = tailBuf.readUInt16LE(eocdOff + 10);
+    let cdSize = tailBuf.readUInt32LE(eocdOff + 12);
+    let cdOffset = tailBuf.readUInt32LE(eocdOff + 16);
+
+    if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      const locOff = eocdOff - 20;
+      if (locOff < 0 || tailBuf.readUInt32LE(locOff) !== 0x07064b50) return null;
+      const z64Off = readUInt64AsSafeNumber(tailBuf, locOff + 8, 'zip64EocdOffset');
+      if (z64Off + 56 > fileSize) return null;
+      const z64Buf = Buffer.alloc(56);
+      await fh.read(z64Buf, 0, 56, z64Off);
+      if (z64Buf.readUInt32LE(0) !== 0x06064b50) return null;
+      totalEntries = readUInt64AsSafeNumber(z64Buf, 32, 'zip64TotalEntries');
+      cdSize = readUInt64AsSafeNumber(z64Buf, 40, 'zip64CdSize');
+      cdOffset = readUInt64AsSafeNumber(z64Buf, 48, 'zip64CdOffset');
+    }
+
+    if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > fileSize || cdSize > 64 * 1024 * 1024) {
+      return null;
+    }
+
+    const cdBuf = Buffer.alloc(cdSize);
+    await fh.read(cdBuf, 0, cdSize, cdOffset);
+
+    const names = [];
+    let cursor = 0;
+    while (cursor + 46 <= cdBuf.length && names.length < maxEntries) {
+      if (cdBuf.readUInt32LE(cursor) !== 0x02014b50) break;
+      const nameLen = cdBuf.readUInt16LE(cursor + 28);
+      const extraLen = cdBuf.readUInt16LE(cursor + 30);
+      const commentLen = cdBuf.readUInt16LE(cursor + 32);
+      const recordEnd = cursor + 46 + nameLen + extraLen + commentLen;
+      if (recordEnd > cdBuf.length) break;
+      names.push(cdBuf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8'));
+      cursor = recordEnd;
+    }
+    return names;
+  } catch {
+    return null;
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
+  }
+}
+
+export async function verifyPsd2LiveInstallIntegrity(installDir) {
+  try {
+    const st = await fs.stat(installDir);
+    if (!st.isDirectory()) {
+      return {
+        ok: false,
+        missingBundledRuntimeJars: false,
+        pluginManifestCount: 0,
+        runtimeJarCount: 0,
+        scannedJarCount: 0,
+        reason: 'PSD2Live 安装目录无效。',
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      missingBundledRuntimeJars: false,
+      pluginManifestCount: 0,
+      runtimeJarCount: 0,
+      scannedJarCount: 0,
+      reason: 'PSD2Live 安装目录不存在。',
+    };
+  }
+
+  const pluginManifests = new Set();
+  const pluginRuntimeJars = new Set();
+  const jarPaths = [];
+  const resolvedBase = path.resolve(installDir);
+
+  function recordCandidatePath(rawPath) {
+    const norm = String(rawPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    const mManifest = norm.match(PSD2LIVE_PLUGIN_MANIFEST_RE);
+    if (mManifest) pluginManifests.add(mManifest[1].toLowerCase());
+    const mRuntime = norm.match(PSD2LIVE_PLUGIN_RUNTIME_JAR_RE);
+    if (mRuntime) pluginRuntimeJars.add(mRuntime[1].toLowerCase());
+  }
+
+  async function walk(dir, depth) {
+    if (depth > 6) return;
+    let entries = [];
+    try {
+      entries = await fs.readdir(dir, {withFileTypes: true});
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (PSD2LIVE_INTEGRITY_SKIP_DIRS.has(ent.name.toLowerCase())) continue;
+        await walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        const relPosix = path.relative(resolvedBase, full).replace(/\\/g, '/');
+        recordCandidatePath(relPosix);
+        if (ent.name.toLowerCase().endsWith('.jar') && jarPaths.length < 500) {
+          jarPaths.push(full);
+        }
+      }
+    }
+  }
+
+  await walk(resolvedBase, 0);
+
+  let scannedJarCount = 0;
+  for (const jarPath of jarPaths) {
+    const names = await listZipEntryNamesFromFile(jarPath);
+    if (!names) continue;
+    scannedJarCount += 1;
+    for (const name of names) {
+      recordCandidatePath(name);
+    }
+  }
+
+  const missingAllRuntimeJars = pluginManifests.size > 0 && pluginRuntimeJars.size === 0;
+  const missingCoreBodyArms = pluginManifests.has('body-arms') && !pluginRuntimeJars.has('body-arms');
+  if (missingAllRuntimeJars || missingCoreBodyArms) {
+    return {
+      ok: false,
+      missingBundledRuntimeJars: true,
+      pluginManifestCount: pluginManifests.size,
+      runtimeJarCount: pluginRuntimeJars.size,
+      scannedJarCount,
+      reason:
+        `检测到已安装的 PSD2Live 缺少内置算法插件 runtime.jar（发现 ${pluginManifests.size} 个 plugin.json，但缺少 algorithm-plugins/body-arms/runtime.jar 等运行库），无法编译 .moc3；请一键升级为官方完整便携版。`,
+    };
+  }
+
+  return {
+    ok: true,
+    missingBundledRuntimeJars: false,
+    pluginManifestCount: pluginManifests.size,
+    runtimeJarCount: pluginRuntimeJars.size,
+    scannedJarCount,
+    reason: null,
+  };
+}
+
+export async function probeLocalPsd2LiveStatus() {
   const managedDir = getManagedPsd2LiveDir();
   const expectedAssetSuffix = getExpectedPsd2LiveAssetSuffix();
+  const expectedSizeHintMB = getExpectedPsd2LiveSizeHintMB();
+  const packageFlavor = process.platform === 'darwin' ? 'headless' : 'portable';
   let installMeta = null;
   try {
     installMeta = JSON.parse(await fs.readFile(path.join(managedDir, 'install-meta.json'), 'utf8'));
@@ -468,8 +635,10 @@ async function probeLocalPsd2LiveStatus() {
     installMeta = null;
   }
 
-  // Only trust explicit PSD2LIVE_BIN or managedDir with verified install-meta.json
+  // Only trust explicit PSD2LIVE_BIN or managedDir with verified install-meta.json + plugin integrity
   let binPath = null;
+  let needsRepair = false;
+  let brokenReason = null;
   const envBin = String(process.env.PSD2LIVE_BIN || '').trim();
   if (envBin) {
     try {
@@ -478,9 +647,18 @@ async function probeLocalPsd2LiveStatus() {
     } catch {}
   }
   if (!binPath) {
-    binPath = await scanDirForPsd2LiveBin(managedDir, {requireVerifiedMeta: true});
+    const managedBin = await scanDirForPsd2LiveBin(managedDir, {requireVerifiedMeta: true});
+    if (managedBin) {
+      const integrity = await verifyPsd2LiveInstallIntegrity(managedDir);
+      if (integrity.ok) {
+        binPath = managedBin;
+      } else {
+        needsRepair = true;
+        brokenReason = integrity.reason;
+      }
+    }
   }
-  if (!binPath) {
+  if (!binPath && !needsRepair) {
     try {
       const checkRun = await runLive2DPythonScript('export_psd2live.py', ['--check-status'], {timeoutMs: 15000});
       const parsed = parseTrailingJson(checkRun.stdout);
@@ -495,6 +673,8 @@ async function probeLocalPsd2LiveStatus() {
   return {
     ok: true,
     installed: Boolean(binPath),
+    needsRepair,
+    brokenReason,
     binPath: binPath || null,
     managedDir,
     version: installMeta?.version || null,
@@ -504,6 +684,8 @@ async function probeLocalPsd2LiveStatus() {
     platform: process.platform,
     arch: process.arch,
     expectedAssetSuffix,
+    expectedSizeHintMB,
+    packageFlavor,
     releasesUrl: PSD2LIVE_RELEASES_PAGE,
     installState: psd2liveInstallState,
   };
@@ -1092,7 +1274,7 @@ async function installPsd2LiveHeadless() {
         String(a?.name || '').toLowerCase().endsWith(expectedSuffix.toLowerCase())
       );
       if (!targetAsset?.browser_download_url || !targetAsset?.name) {
-        throw Error(`在 PSD2Live ${version} 中未找到适配当前平台的无头包（${expectedSuffix}）`);
+        throw Error(`在 PSD2Live ${version} 中未找到适配当前平台的官方发布包（${expectedSuffix}）`);
       }
       const safeAssetName = assertSafeSingleSegment(targetAsset.name, 'Asset name');
       const officialTargetUrl = validateOfficialPsd2LiveDownloadUrl(
@@ -1216,6 +1398,14 @@ async function installPsd2LiveHeadless() {
       const stageDir = path.join(tmpDir, 'extracted');
       await fs.mkdir(stageDir, {recursive: true});
       await extractArchiveSafely(archivePath, stageDir);
+
+      const stageIntegrity = await verifyPsd2LiveInstallIntegrity(stageDir);
+      if (!stageIntegrity.ok) {
+        throw Error(
+          stageIntegrity.reason ||
+            `下载的 ${safeAssetName} 缺少内置算法插件 runtime.jar，已拒绝安装（原有目录未改动）`
+        );
+      }
 
       const {binPath, installMeta} = await promoteStagedPsd2LiveInstall({
         stageDir,
@@ -2379,18 +2569,20 @@ export async function handleNodeGraphRequest(req, res, pathname) {
           model3Files: Array.isArray(vtsReport?.generatedFiles?.model3)
             ? vtsReport.generatedFiles.model3.slice(0, 4)
             : [],
+          compileError: compiled ? '' : String(vtsReport?.compileError || '').slice(0, 320),
           warnings: Array.isArray(vtsReport?.warnings)
-            ? vtsReport.warnings.slice(0, 4).map(w => String(w).slice(0, 180))
+            ? vtsReport.warnings.slice(0, 6).map(w => String(w).slice(0, 300))
             : [],
           instructions: compiled ? '' : String(vtsReport?.instructions || '').slice(0, 260),
         };
 
         const zipBlob = zipStore(zipEntries);
         const zipBuf = Buffer.from(await zipBlob.arrayBuffer());
+        const zipDownloadName = `${safeCharId}-${compiled ? 'vts-moc3' : 'psd2live-psd-only'}.zip`;
         res.writeHead(200, {
           'Content-Type': 'application/zip',
           'Content-Length': zipBuf.length,
-          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${safeCharId}-vts-psd2live.zip`)}`,
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipDownloadName)}`,
           'X-PSD2Live-Compiled': compiled ? '1' : '0',
           'X-PSD2Live-Summary': encodeURIComponent(JSON.stringify(summary)),
           'Cache-Control': 'no-store',

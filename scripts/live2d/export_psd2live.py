@@ -115,17 +115,17 @@ def _scan_dir_for_psd2live(base_dir: Path) -> Path | None:
 
     if os.name == "nt":
         preferred_names = [
-            "psd2live-headless.exe",
-            "psd2live-headless.bat",
-            "psd2live-headless.cmd",
             "psd2live.exe",
+            "PSD2Live.exe",
+            "psd2live-headless.exe",
+            "PSD2Live-headless.exe",
             "psd2live.bat",
             "psd2live.cmd",
-            "PSD2Live-headless.exe",
-            "PSD2Live.exe",
+            "psd2live-headless.bat",
+            "psd2live-headless.cmd",
         ]
     else:
-        preferred_names = ["psd2live-headless", "psd2live", "PSD2Live-headless", "PSD2Live"]
+        preferred_names = ["psd2live", "PSD2Live", "psd2live-headless", "PSD2Live-headless"]
 
     lower_priority = {name.lower(): idx for idx, name in enumerate(preferred_names)}
     found: list[tuple[int, int, Path]] = []
@@ -348,6 +348,37 @@ def _collect_vts_artifacts(vts_dir: Path) -> tuple[dict, dict | None, list[str]]
     return artifacts, parsed_report, extra_warnings
 
 
+_ERROR_LINE_RE = re.compile(
+    r"(exception|error:|illegalargument|missing\s+bundled|missing\s+file|failed|fatal|caused by:)",
+    re.IGNORECASE,
+)
+
+
+def _summarize_psd2live_failure(returncode: int, stderr: str, stdout: str) -> str:
+    """Extract the most actionable top error/exception line instead of tail stack-frame noise."""
+    raw = (stderr or "").strip() or (stdout or "").strip()
+    if not raw:
+        return f"psd2live exited with code {returncode} without producing a .moc3 file"
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    picked = ""
+    for ln in lines:
+        if ln.startswith("at ") or ln.startswith("... "):
+            continue
+        if _ERROR_LINE_RE.search(ln):
+            picked = ln
+            break
+    if not picked:
+        for ln in lines:
+            if not ln.startswith("at ") and not ln.startswith("... "):
+                picked = ln
+                break
+    if not picked:
+        picked = lines[-1]
+    if len(picked) > 320:
+        picked = picked[:317] + "..."
+    return f"psd2live exited with code {returncode}: {picked}"
+
+
 def export_psd2live(
     character_dir: Path,
     out_dir: Path,
@@ -390,6 +421,7 @@ def export_psd2live(
         else find_psd2live_binary(psd2live_bin, allow_system_discovery=allow_system_discovery)
     )
     compiled_moc3 = False
+    compile_error: str | None = None
     artifacts: dict[str, list[str]] = {
         "moc3": [],
         "cmo3": [],
@@ -431,16 +463,17 @@ def export_psd2live(
             if proc.returncode == 0 and artifacts["moc3"]:
                 compiled_moc3 = True
             else:
-                snippet = (proc.stderr or proc.stdout or "").strip()[-400:]
-                warnings.append(
-                    f"psd2live exited with code {proc.returncode}"
-                    + (f": {snippet}" if snippet else " without producing a .moc3 file")
-                )
+                compile_error = _summarize_psd2live_failure(proc.returncode, proc.stderr or "", proc.stdout or "")
+                warnings.append(compile_error)
         except Exception as exc:
-            warnings.append(f"psd2live execution failed: {exc}")
+            compile_error = f"psd2live execution failed: {exc}"
+            warnings.append(compile_error)
 
     if not compiled_moc3:
         if not psd_only and detected_bin is None:
+            compile_error = compile_error or (
+                "psd2live CLI not found on this machine; exported PSD2Live-ready PSD only."
+            )
             warnings.append(
                 f"psd2live CLI not found on this machine; exported PSD2Live-ready PSD only. "
                 f"Install from {PSD2LIVE_RELEASES_URL} or set PSD2LIVE_BIN for one-click .moc3 compilation."
@@ -461,6 +494,7 @@ def export_psd2live(
         "ok": True,
         "characterId": char_id,
         "compiledMoc3": compiled_moc3,
+        "compileError": compile_error,
         "psdOnly": bool(psd_only),
         "psd2liveBin": str(detected_bin) if detected_bin else None,
         "psdPath": str(psd_path),

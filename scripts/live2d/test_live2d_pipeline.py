@@ -1057,6 +1057,16 @@ def test_whitebox_imaging_and_psd2live() -> dict:
                 except ValueError:
                     pass
 
+        # Verify failure summarizer surfaces the root Java exception rather than tail stack frames
+        fake_stack = (
+            'Exception in thread "main" java.lang.IllegalArgumentException: '
+            'Missing bundled file /algorithm-plugins/body-arms/runtime.jar\n'
+            + "\n".join(f"\tat io.github.psd2live.Worker.step{i}(Worker.kt:{100 + i})" for i in range(40))
+        )
+        summary_err = export_psd2live._summarize_psd2live_failure(1, fake_stack, "")
+        assert "Missing bundled file /algorithm-plugins/body-arms/runtime.jar" in summary_err, summary_err
+        assert "step39" not in summary_err, summary_err
+
         print(
             f"  PASS whitebox imaging & PSD2Live: checker(detect=True/False), sclera(purified), "
             f"split(R/L + 2px seam), ECC diff(centroid=({dxs.mean():.1f},{dys.mean():.1f})), "
