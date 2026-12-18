@@ -228,6 +228,33 @@ def _is_rest_invisible_aux_diff(ldef: dict, default_params: dict[str, float]) ->
     return False
 
 
+def _resolve_psd2live_layer_opacity(ldef: dict) -> int:
+    """Resolve PSD layer opacity (0..255) for `--preset psd2live`.
+
+    MorphoGem's rig.json stores `defaultOpacity: 0.0` on dynamic differential layers
+    (such as `mouth_cavity`, `mouth_tongue`, `eye_r_closed`, `eye_l_closed`, `blush`)
+    whose runtime opacity is animated 0 -> 1 via `bindings`. PSD2Live multiplies every
+    mesh by its PSD layer opacity, so writing `opacity=0` causes `mouth open`, `tongue`,
+    and `eye close` to become permanently invisible when opened/closed in VTube Studio.
+    Promote such binding-driven layers to their peak binding opacity (or 255).
+    """
+    default_op = float(ldef.get("defaultOpacity", 1.0))
+    if default_op > 0.01:
+        return max(1, min(255, int(round(default_op * 255.0))))
+    peak_op = 0.0
+    for b in ldef.get("bindings") or []:
+        if not isinstance(b, dict) or b.get("property") != "opacity":
+            continue
+        out_range = b.get("outputRange") or []
+        for v in out_range:
+            try:
+                peak_op = max(peak_op, float(v))
+            except (TypeError, ValueError):
+                pass
+    resolved = peak_op if peak_op > 0.01 else 1.0
+    return max(1, min(255, int(round(resolved * 255.0))))
+
+
 def map_psd2live_layer_name(
     ldef: dict,
     used_names: set[str],
@@ -389,7 +416,10 @@ def pack(
         if not default_vis:
             hidden_layers.append(ldef["id"])
         pl.visible = True if all_visible else default_vis
-        pl.opacity = max(0, min(255, int(round(float(ldef.get("defaultOpacity", 1.0)) * 255.0))))
+        if preset_norm == "psd2live":
+            pl.opacity = _resolve_psd2live_layer_opacity(ldef)
+        else:
+            pl.opacity = max(0, min(255, int(round(float(ldef.get("defaultOpacity", 1.0)) * 255.0))))
         pl.blend_mode = _BLEND_MODES.get(ldef.get("blendMode", "normal"), BlendMode.NORMAL)
         layer_name_map[ldef["id"]] = layer_name
         total += 1

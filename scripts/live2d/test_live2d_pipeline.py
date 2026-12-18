@@ -988,6 +988,11 @@ def test_whitebox_imaging_and_psd2live() -> dict:
             {"id": "eye_r_smile", "defaultVisible": True, "bindings": [{"param": "ParamEyeRSmile", "property": "opacity", "inputRange": [0, 1], "outputRange": [0, 1]}]},
             {"ParamEyeRSmile": 0.0},
         ) is True
+        # Binding-driven defaultOpacity=0.0 differential layers (mouth_cavity / eye_closed) must export opaque for PSD2Live
+        assert _pcp._resolve_psd2live_layer_opacity(
+            {"id": "mouth_cavity", "defaultOpacity": 0.0, "bindings": [{"param": "ParamMouthOpenY", "property": "opacity", "inputRange": [0.1, 0.3], "outputRange": [0, 1]}]}
+        ) == 255
+        assert _pcp._resolve_psd2live_layer_opacity({"id": "shadow", "defaultOpacity": 0.5, "bindings": []}) == 128
 
         # Test --all-visible clears hiddenLayerWarning and sets all layers visible
         _, p2l_vis_out, _ = run_cli(
