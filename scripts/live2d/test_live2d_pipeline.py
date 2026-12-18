@@ -970,10 +970,24 @@ def test_whitebox_imaging_and_psd2live() -> dict:
         assert p2l_rep["ok"] is True and p2l_rep["preset"] == "psd2live"
         assert p2l_rep["groupCount"] == 0, f"Expected flat PSD2Live PSD (0 groups), got {p2l_rep['groupCount']}"
         assert "hiddenLayerWarning" in p2l_rep and "mouth_a" in p2l_rep.get("hiddenLayers", [])
-        expected_names = {"Arm_R", "Arm_L", "Face", "EyeWhite_R", "EyeWhite_L", "MouthOpen", "Cheek"}
+        expected_names = {"handwear_r", "handwear_l", "face", "eyewhite_r", "eyewhite_l", "mouth open", "facedetail"}
         reopened_p2l = PSDImage.open(str(cdir / p2l_rep["path"]))
         actual_names = {l.name for l in reopened_p2l if not l.is_group()}
         assert expected_names == actual_names, f"PSD2Live mapped names mismatch: {actual_names} != {expected_names}"
+        # Verify official PSD_LAYER_SPEC critical mappings (irides_r/l, spaced hair/eye close, aux diff skip)
+        import pack_cubism_psd as _pcp  # noqa: E402
+        used_tmp: set[str] = set()
+        assert _pcp.map_psd2live_layer_name({"id": "eye_r_iris"}, used_tmp) == "irides_r"
+        assert _pcp.map_psd2live_layer_name({"id": "eye_l_iris"}, used_tmp) == "irides_l"
+        assert _pcp.map_psd2live_layer_name({"id": "hair_front"}, used_tmp) == "front hair"
+        assert _pcp.map_psd2live_layer_name({"id": "hair_back"}, used_tmp) == "back hair"
+        assert _pcp.map_psd2live_layer_name({"id": "eye_r_closed"}, used_tmp) == "eye close_r"
+        assert _pcp.map_psd2live_layer_name({"id": "torso"}, used_tmp) == "topwear"
+        assert _pcp.map_psd2live_layer_name({"id": "mouth_closed"}, used_tmp, has_open_mouth=True) == "mouth close"
+        assert _pcp._is_rest_invisible_aux_diff(
+            {"id": "eye_r_smile", "defaultVisible": True, "bindings": [{"param": "ParamEyeRSmile", "property": "opacity", "inputRange": [0, 1], "outputRange": [0, 1]}]},
+            {"ParamEyeRSmile": 0.0},
+        ) is True
 
         # Test --all-visible clears hiddenLayerWarning and sets all layers visible
         _, p2l_vis_out, _ = run_cli(

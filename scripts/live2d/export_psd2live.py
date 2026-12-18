@@ -240,9 +240,31 @@ def _assert_safe_cmd_batch_arg(value: str, label: str) -> str:
     return value
 
 
-def build_psd2live_command(bin_path: Path, psd_path: Path, vts_dir: Path) -> list[str]:
-    """Build a platform-safe subprocess argv list for `.exe`, `.bat`/`.cmd`, `.jar`, or Unix binaries."""
+def build_psd2live_command(
+    bin_path: Path,
+    psd_path: Path,
+    vts_dir: Path,
+    *,
+    target: str = "vtube-studio",
+    model_name: str | None = None,
+) -> list[str]:
+    """Build a platform-safe subprocess argv list for `.exe`, `.bat`/`.cmd`, `.jar`, or Unix binaries.
+
+    Defaults to PSD2Live's `export <psd> --target vtube-studio` workflow so the resulting folder
+    includes `.vtube.json` (parameter bindings, safe range clamps & hotkeys) and `.icon.png`.
+    Pass `target="legacy"` to invoke the older `--input <psd> --output <dir>` CLI flags.
+    """
     low = bin_path.name.lower()
+    use_vts_target = str(target or "").strip().lower() == "vtube-studio"
+
+    def _cli_args(psd_arg: str, vts_arg: str, name_arg: str | None) -> list[str]:
+        if use_vts_target:
+            args = ["export", psd_arg, "--target", "vtube-studio", "--output", vts_arg]
+            if name_arg:
+                args.extend(["--name", name_arg])
+            return args
+        return ["--input", psd_arg, "--output", vts_arg]
+
     if low.endswith(".jar"):
         # Prefer bundled JRE next to the jar if present, else system java
         bundled_java = None
@@ -255,18 +277,19 @@ def build_psd2live_command(bin_path: Path, psd_path: Path, vts_dir: Path) -> lis
                 bundled_java = str(cand)
                 break
         java_exe = bundled_java or shutil.which("java") or "java"
-        return [java_exe, "-jar", str(bin_path), "--input", str(psd_path), "--output", str(vts_dir)]
+        return [java_exe, "-jar", str(bin_path), *_cli_args(str(psd_path), str(vts_dir), model_name)]
     if os.name == "nt" and (low.endswith(".bat") or low.endswith(".cmd")):
         safe_bin = _assert_safe_cmd_batch_arg(str(bin_path), "bin_path")
         safe_psd = _assert_safe_cmd_batch_arg(str(psd_path), "psd_path")
         safe_vts = _assert_safe_cmd_batch_arg(str(vts_dir), "vts_dir")
+        safe_name = _assert_safe_cmd_batch_arg(str(model_name), "model_name") if model_name else None
         # `/d` disables AutoRun registry hooks; `/s` + `call` preserves separate quoted paths containing spaces.
-        return ["cmd.exe", "/d", "/s", "/c", "call", safe_bin, "--input", safe_psd, "--output", safe_vts]
-    return [str(bin_path), "--input", str(psd_path), "--output", str(vts_dir)]
+        return ["cmd.exe", "/d", "/s", "/c", "call", safe_bin, *_cli_args(safe_psd, safe_vts, safe_name)]
+    return [str(bin_path), *_cli_args(str(psd_path), str(vts_dir), model_name)]
 
 
 def _build_readme_text(psd_filename: str, char_id: str, hidden_warning: str = "") -> str:
-    cli_cmd = f'psd2live --input "{psd_filename}" --output "./vts"'
+    cli_cmd = f'psd2live export "{psd_filename}" --target vtube-studio --output "./vts"'
     lines = [
         f"MorphoGem -> VTube Studio (PSD2Live) 导出说明 / Export Guide ({char_id})",
         "=" * 72,
@@ -310,6 +333,7 @@ def _collect_vts_artifacts(vts_dir: Path) -> tuple[dict, dict | None, list[str]]
         "cmo3": [],
         "model3": [],
         "physics3": [],
+        "vtube": [],
         "reports": [],
         "all": [],
     }
@@ -333,7 +357,9 @@ def _collect_vts_artifacts(vts_dir: Path) -> tuple[dict, dict | None, list[str]]
             artifacts["model3"].append(rel)
         elif low.endswith(".physics3.json"):
             artifacts["physics3"].append(rel)
-        elif low.endswith(".psd2live.json"):
+        elif low.endswith(".vtube.json"):
+            artifacts["vtube"].append(rel)
+        elif low.endswith(".psd2live.json") or low.endswith(".vtube-studio.report.json"):
             artifacts["reports"].append(rel)
             if parsed_report is None:
                 try:
@@ -427,18 +453,25 @@ def export_psd2live(
         "cmo3": [],
         "model3": [],
         "physics3": [],
+        "vtube": [],
         "reports": [],
         "all": [],
     }
     psd2live_report: dict | None = None
     readme_path: Path | None = None
-    cli_cmd = f'psd2live --input "{psd_filename}" --output "./vts"'
+    cli_cmd = f'psd2live export "{psd_filename}" --target vtube-studio --output "./vts" --name "{safe_id}"'
 
     if detected_bin is not None:
         vts_dir.mkdir(parents=True, exist_ok=True)
         try:
             proc = subprocess.run(
-                build_psd2live_command(detected_bin, psd_path, vts_dir),
+                build_psd2live_command(
+                    detected_bin,
+                    psd_path,
+                    vts_dir,
+                    target="vtube-studio",
+                    model_name=safe_id,
+                ),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -447,6 +480,19 @@ def export_psd2live(
             )
             artifacts, psd2live_report, rep_warns = _collect_vts_artifacts(vts_dir)
             warnings.extend(rep_warns)
+
+            # Fallback to legacy `--input <psd> --output <dir>` if an older PSD2Live binary lacks `export --target vtube-studio`
+            if proc.returncode == 2 and not artifacts["moc3"]:
+                proc = subprocess.run(
+                    build_psd2live_command(detected_bin, psd_path, vts_dir, target="legacy"),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=300,
+                )
+                artifacts, psd2live_report, rep_warns = _collect_vts_artifacts(vts_dir)
+                warnings.extend(rep_warns)
 
             # Also check if psd2live emitted *.psd2live.json next to psd_path in out_dir
             if psd2live_report is None:
