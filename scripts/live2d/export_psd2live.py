@@ -327,6 +327,75 @@ def _build_readme_text(psd_filename: str, char_id: str, hidden_warning: str = ""
     return "\n".join(lines)
 
 
+_VTS_OUTPUT_SAFETY_LIMITS: dict[str, tuple[float, float]] = {
+    "ParamAngleX": (-30.0, 30.0),
+    "ParamAngleY": (-20.0, 20.0),
+    "ParamAngleZ": (-25.0, 25.0),
+    "ParamBodyAngleX": (-10.0, 10.0),
+    "ParamBodyAngleY": (-10.0, 10.0),
+    "ParamBodyAngleZ": (-10.0, 10.0),
+    "ParamEyeBallX": (-0.85, 0.85),
+    "ParamEyeBallY": (-0.85, 0.85),
+    "ParamEyeBallLX": (-0.85, 0.85),
+    "ParamEyeBallLY": (-0.85, 0.85),
+    "ParamEyeBallRX": (-0.85, 0.85),
+    "ParamEyeBallRY": (-0.85, 0.85),
+}
+
+
+def _harden_vtube_json_clamps(vts_dir: Path) -> list[str]:
+    """Enforce ClampInput/ClampOutput and safe head/eye output limits in exported *.vtube.json files.
+
+    Prevents live webcam/iPhone face tracking from extrapolating past safe deformation bounds
+    (e.g. ParamAngleX > 30 or noisy gaze > 0.85) when `ClampOutput` defaults to false.
+    """
+    updated: list[str] = []
+    if not vts_dir.exists():
+        return updated
+    for vj_path in sorted(vts_dir.rglob("*.vtube.json")):
+        if not vj_path.is_file() or vj_path.is_symlink():
+            continue
+        try:
+            data = json.loads(vj_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        params = data.get("ParameterSettings")
+        if not isinstance(params, list):
+            continue
+        changed = False
+        for ps in params:
+            if not isinstance(ps, dict):
+                continue
+            out_id = str(ps.get("OutputLive2D") or "")
+            if out_id in _VTS_OUTPUT_SAFETY_LIMITS:
+                lo_lim, hi_lim = _VTS_OUTPUT_SAFETY_LIMITS[out_id]
+                if not ps.get("ClampInput"):
+                    ps["ClampInput"] = True
+                    changed = True
+                if not ps.get("ClampOutput"):
+                    ps["ClampOutput"] = True
+                    changed = True
+                try:
+                    cur_lo = float(ps.get("OutputRangeLower", lo_lim))
+                    cur_hi = float(ps.get("OutputRangeUpper", hi_lim))
+                    if cur_lo <= cur_hi:
+                        new_lo = max(cur_lo, lo_lim)
+                        new_hi = min(cur_hi, hi_lim)
+                    else:
+                        new_lo = min(cur_lo, hi_lim)
+                        new_hi = max(cur_hi, lo_lim)
+                    if new_lo != cur_lo or new_hi != cur_hi:
+                        ps["OutputRangeLower"] = new_lo
+                        ps["OutputRangeUpper"] = new_hi
+                        changed = True
+                except Exception:
+                    pass
+        if changed:
+            vj_path.write_text(json.dumps(data, indent=4, ensure_ascii=False) + "\n", encoding="utf-8")
+            updated.append(vj_path.relative_to(vts_dir).as_posix())
+    return updated
+
+
 def _collect_vts_artifacts(vts_dir: Path) -> tuple[dict, dict | None, list[str]]:
     artifacts: dict[str, list[str]] = {
         "moc3": [],
@@ -507,6 +576,7 @@ def export_psd2live(
                         pass
 
             if proc.returncode == 0 and artifacts["moc3"]:
+                _harden_vtube_json_clamps(vts_dir)
                 compiled_moc3 = True
             else:
                 compile_error = _summarize_psd2live_failure(proc.returncode, proc.stderr or "", proc.stdout or "")

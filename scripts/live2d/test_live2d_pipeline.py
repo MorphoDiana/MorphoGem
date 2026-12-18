@@ -1081,6 +1081,30 @@ def test_whitebox_imaging_and_psd2live() -> dict:
         assert "Missing bundled file /algorithm-plugins/body-arms/runtime.jar" in summary_err, summary_err
         assert "step39" not in summary_err, summary_err
 
+        # Verify VTube Studio .vtube.json live face-tracking clamp hardening
+        vj_dir = Path(td) / "vtube_clamp_test"
+        vj_dir.mkdir(parents=True, exist_ok=True)
+        vj_file = vj_dir / "char.vtube.json"
+        vj_file.write_text(
+            json.dumps(
+                {
+                    "ParameterSettings": [
+                        {"OutputLive2D": "ParamAngleX", "OutputRangeLower": -45.0, "OutputRangeUpper": 45.0, "ClampInput": False, "ClampOutput": False},
+                        {"OutputLive2D": "ParamAngleZ", "OutputRangeLower": -30.0, "OutputRangeUpper": 30.0, "ClampInput": False, "ClampOutput": False},
+                        {"OutputLive2D": "ParamEyeBallLX", "OutputRangeLower": -1.0, "OutputRangeUpper": 1.0, "ClampInput": False, "ClampOutput": True},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        clamped = export_psd2live._harden_vtube_json_clamps(vj_dir)
+        assert clamped == ["char.vtube.json"], clamped
+        vj_after = json.loads(vj_file.read_text(encoding="utf-8"))["ParameterSettings"]
+        assert vj_after[0]["ClampInput"] is True and vj_after[0]["ClampOutput"] is True
+        assert (vj_after[0]["OutputRangeLower"], vj_after[0]["OutputRangeUpper"]) == (-30.0, 30.0)
+        assert (vj_after[1]["OutputRangeLower"], vj_after[1]["OutputRangeUpper"]) == (-25.0, 25.0)
+        assert (vj_after[2]["OutputRangeLower"], vj_after[2]["OutputRangeUpper"]) == (-0.85, 0.85)
+
         print(
             f"  PASS whitebox imaging & PSD2Live: checker(detect=True/False), sclera(purified), "
             f"split(R/L + 2px seam), ECC diff(centroid=({dxs.mean():.1f},{dys.mean():.1f})), "
