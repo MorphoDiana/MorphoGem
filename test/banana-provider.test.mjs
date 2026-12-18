@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {startMorphoGemServer} from '../server.mjs';
+import {generateCodexImage} from '../scripts/codex-image.mjs';
 import {withBanana} from '../server-banana.mjs';
 import {createAgySessionManager, findAgyCliExecutable} from '../server-agy-cli.mjs';
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
@@ -39,6 +40,8 @@ test('system settings: default agy, directory or EXE, per-image cap, invalid pat
     assert.equal((await post({...settings,...override})).status,400);
   }
   assert.equal((await get()).imageProvider,'agy');
+  assert.equal((await post({imageProvider:'codexcli'})).status,200);
+  assert.equal((await get()).imageProvider,'codexcli');
   assert.equal((await post(settings)).status,200);
   assert.equal((await get()).bananaPath,await fs.realpath(bin));
   assert.equal((await post({bananaPath:bin,bananaMaxCredits:5})).status,200);
@@ -70,7 +73,7 @@ for await (const line of createInterface({input:process.stdin})) {
   console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
 }`;
 
-async function fixture(t,connection) {
+async function fixture(t,connection,codexGenerate) {
   const env = await sandbox(t);
   const {dir,settings,settingsFile} = env;
   await fs.writeFile(settingsFile,JSON.stringify(settings));
@@ -93,7 +96,7 @@ async function fixture(t,connection) {
   const active={directory:dir,path:path.join(dir,'test.mgem'),id:project.id};
   const save=async(p,f)=>fs.writeFile(active.path,(await packProject(p,f)).bytes);
   await save(project,files);
-  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},bananaConnect:connection || connect});
+  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},bananaConnect:connection || connect,codexGenerate});
   t.after(()=>mgr.close());
   const run=(id=whole.id,stage='views')=>mgr.runStageSession({stage,targetNodeIds:[id],userMessage:'保留蓝色涂装'});
   const read=async()=>unpackProject(await fs.readFile(active.path));
@@ -222,6 +225,42 @@ test('manual Flow handoff cannot be recorded as a successful dispatch or advance
   assert.equal(result.dispatches.length,1);
   assert.equal(result.dispatches[0].status,'error');
   assert.doesNotMatch(result.session.lastResponse,/GOAL_COMPLETE/);
+});
+
+test('Codex CLI: isolated JSONL thread, reference attachment, missing image stops, real alignment and registration',async t=>{
+  let attempts = 0;
+  const mock = `import fs from 'node:fs/promises';
+    import path from 'node:path';
+    import {randomUUID} from 'node:crypto';
+    const home=process.env.CODEX_HOME, thread=randomUUID();
+    let prompt=''; for await (const chunk of process.stdin) prompt+=chunk;
+    await fs.writeFile(path.join(home,'request.json'),JSON.stringify({prompt,args:process.argv.slice(1)}));
+    console.log(JSON.stringify({type:'thread.started',thread_id:thread}));
+    console.log(JSON.stringify({type:'item.completed',item:{text:path.join(home,'result.png')}}));
+    if (process.env.OUTPUT==='yes') {
+      const dir=path.join(home,'generated_images',thread);
+      await fs.mkdir(dir,{recursive:true});
+      await fs.copyFile(path.join(home,'result.png'),path.join(dir,'image.png'));
+    }
+    console.log(JSON.stringify({type:'turn.completed'}));`;
+  const {run,read,dir,settingsFile,active,whole}=await fixture(t,()=>assert.fail('unexpected Flow'),(input,options)=>
+    generateCodexImage(input,{...options,home:dir,executable:process.execPath,launch:(exe,args,opts)=>{
+      assert.equal(args[0],'exec');
+      opts.env.OUTPUT=++attempts===1?'no':'yes';
+      return spawn(exe,['--input-type=module','-e',mock,'--',...args],opts);
+    }}));
+  await fs.writeFile(settingsFile,JSON.stringify({imageProvider:'codexcli'}));
+  const before=await fs.readFile(active.path);
+  await assert.rejects(run(),/Expected one new Codex PNG/);
+  assert.equal(attempts,1);
+  assert.deepEqual(await fs.readFile(active.path),before);
+  assert.equal((await run()).model,'Codex CLI');
+  const {args,prompt}=JSON.parse(await fs.readFile(path.join(dir,'request.json'),'utf8'));
+  assert.match(prompt,/保留蓝色涂装/);
+  assert.ok(args.includes('--json') && args.includes('read-only'));
+  assert.ok(args.includes('--image'));
+  assert.match(args[args.indexOf('--image')+1],/graph_inputs/);
+  assert.ok(getNode((await read()).project.nodeGraph,whole.id).data.views.front.sha256);
 });
 
 test('Flow error does not retry, fall back, or write the project',async t=>{

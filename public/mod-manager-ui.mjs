@@ -92,10 +92,12 @@ function mountImageSettings(settingsProject) {
       <h3><label id="imageProviderLabel" for="imageProviderSelect"></label></h3>
       <select id="imageProviderSelect" class="ng-select">
         <option value="agy">Antigravity (agy)</option>
+        <option id="codexCliOption" value="codexcli">Codex CLI</option>
         <option value="banana">Banana (Google Flow)</option>
         <option id="agyFlowOption" value="agy-flow">agy → Flow (503)</option>
       </select>
     </div>
+    <p id="codexCliHint" class="small-note" style="line-height:1.5" hidden></p>
     <div id="bananaOptions" hidden>
       <p id="bananaHint" class="small-note" style="line-height:1.5"></p>
       <label class="ng-field"><span id="bananaPathLabel"></span>
@@ -127,6 +129,10 @@ function mountImageSettings(settingsProject) {
   const msg = get('imageProviderMsg');
   function translate() {
     get('imageProviderLabel').textContent = tr('生图来源', 'Image provider');
+    get('codexCliOption').textContent = tr('Codex CLI（本机）', 'Codex CLI (local)');
+    get('codexCliHint').textContent = tr(
+      '使用本机 Codex CLI 的登录状态生图，无需 API Key。尚未登录？请在终端运行 codex login。',
+      'Image generation uses your local Codex CLI sign-in. No API key is required. If you haven’t signed in, run codex login in a terminal.');
     get('bananaPathLabel').textContent = tr('Banana 目录或 EXE 路径（留空自动探测）', 'Banana folder or EXE path (leave blank to auto-detect)');
     get('bananaResolutionLabel').textContent = tr('分辨率', 'Resolution');
     get('bananaCreditsLabel').textContent = tr('Flow 每张报价上限（积分，0–100）', 'Max Flow quote per image (credits, 0–100)');
@@ -144,14 +150,15 @@ function mountImageSettings(settingsProject) {
   let revision = 0;
   let busy = false;
   function updateOptions() {
-    options.hidden = provider.value === 'agy';
+    options.hidden = !['banana', 'agy-flow'].includes(provider.value);
+    get('codexCliHint').hidden = provider.value !== 'codexcli';
     msg.textContent = '';
     revision++;
   }
   provider.onchange = updateOptions;
   path.oninput = credits.oninput = resolution.onchange = updateOptions;
   function apply(data) {
-    provider.value = ['banana','agy-flow'].includes(data.imageProvider) ? data.imageProvider : 'agy';
+    provider.value = ['banana', 'agy-flow', 'codexcli'].includes(data.imageProvider) ? data.imageProvider : 'agy';
     path.value = data.bananaPath || '';
     resolution.value = data.bananaResolution === '2K' ? '2K' : '1K';
     credits.value = String(data.bananaMaxCredits ?? 0);
@@ -161,12 +168,13 @@ function mountImageSettings(settingsProject) {
 
   async function submit(probe) {
     const bananaMaxCredits = Number(credits.value);
-    if (!probe && (!credits.value.trim() || !Number.isInteger(bananaMaxCredits) || bananaMaxCredits < 0 || bananaMaxCredits > 100)) {
+    const codexOnly = !probe && provider.value === 'codexcli';
+    if (!probe && !codexOnly && (!credits.value.trim() || !Number.isInteger(bananaMaxCredits) || bananaMaxCredits < 0 || bananaMaxCredits > 100)) {
       msg.textContent = tr('每张报价上限必须是 0 到 100 的整数。', 'Enter a whole number from 0 to 100 for the per-image limit.');
       return;
     }
-    const body = {bananaPath: path.value.trim()};
-    if (!probe) Object.assign(body, {imageProvider: provider.value, bananaResolution: resolution.value, bananaMaxCredits});
+    const body = codexOnly ? {imageProvider: provider.value} : {bananaPath: path.value.trim()};
+    if (!probe && !codexOnly) Object.assign(body, {imageProvider: provider.value, bananaResolution: resolution.value, bananaMaxCredits});
     busy = true;
     revision++;
     const controls = [provider, path, resolution, credits, check, save];

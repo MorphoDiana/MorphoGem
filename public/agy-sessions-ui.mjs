@@ -76,6 +76,7 @@ export function initAgySessionsUI(hooks = {}) {
       </div>
       <div class="agy-meta-actions">
         <button type="button" id="agyDrawerRunStageBtn" class="ng-btn primary">✨ 智能推进</button>
+        <button type="button" id="agyResumeImagesBtn" class="ng-btn emerald" hidden>按上次任务续跑</button>
         <button type="button" id="agyDrawerStopBtn" class="ng-btn danger" hidden>⏹ 停止</button>
         <button type="button" id="agyDrawerResetBtn" class="ng-btn" title="重置当前选中会话上下文">🔄 重置</button>
         <button type="button" id="agyDrawerPromptToggleBtn" class="ng-btn" title="查看最近一次发送给 agy CLI 的完整指令">📄 提示词</button>
@@ -125,6 +126,13 @@ export function initAgySessionsUI(hooks = {}) {
   const turnsBadge = drawer.querySelector('#agyTurnsBadge');
   const tokensBadge = drawer.querySelector('#agyTokensBadge');
   const runBtn = drawer.querySelector('#agyDrawerRunStageBtn');
+  const resumeImagesBtn = drawer.querySelector('#agyResumeImagesBtn');
+  function interruptedImages() {
+    const d = sessionsState.dispatches?.at(-1);
+    if (!d || !['error','aborted'].includes(d.status) || !d.targetNodeIds?.length) return null;
+    if (d.stage !== 'views' && !(d.stage === 'split' && d.subStage === 'part_design')) return null;
+    return d;
+  }
   const stopBtn = drawer.querySelector('#agyDrawerStopBtn');
   const resetBtn = drawer.querySelector('#agyDrawerResetBtn');
   const promptToggleBtn = drawer.querySelector('#agyDrawerPromptToggleBtn');
@@ -590,6 +598,11 @@ export function initAgySessionsUI(hooks = {}) {
     tokensBadge.hidden = !Number.isInteger(totalTok) || totalTok <= 0;
     tokensBadge.textContent = tokensBadge.hidden ? '' : `${totalTok} tok`;
 
+    const interrupted = interruptedImages();
+    resumeImagesBtn.hidden = readOnly || anyRunning || !interrupted || (!isMaster && activeTab !== interrupted.stage);
+    resumeImagesBtn.disabled = resumeImagesBtn.hidden;
+    resumeImagesBtn.textContent = tr('按上次任务续跑','Resume image batch');
+    resumeImagesBtn.title = tr('复用上次目标和提示词。匹配缓存会跳过，缺图仍会消耗额度。','Reuse the previous targets and prompt. Matching cached outputs are skipped; missing images may cost credits.');
     runBtn.disabled = readOnly || anyRunning;
     runBtn.hidden = readOnly || (isMaster ? Boolean(sessionsState.masterRunning) : Boolean(sessionsState.workerRunning));
     stopBtn.hidden = readOnly || !anyRunning;
@@ -950,6 +963,11 @@ export function initAgySessionsUI(hooks = {}) {
     if (inspectingHistory() || runBtn.disabled) return;
     if (activeTab === 'master') void hooks.runAgyMaster?.({...getGoalOptions()});
     else void hooks.runAgyStage?.(activeTab, null, {});
+  };
+  resumeImagesBtn.onclick = () => {
+    const d = interruptedImages();
+    if (!d || inspectingHistory() || resumeImagesBtn.disabled || resumeImagesBtn.hidden) return;
+    void hooks.runAgyStage?.(d.stage,[...d.targetNodeIds],{userMessage:d.taskBrief || '',forceNewSession:true});
   };
   stopBtn.onclick = () => {
     if (!inspectingHistory() && !stopBtn.hidden) void hooks.stopAgyRun?.();

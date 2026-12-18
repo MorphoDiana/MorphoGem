@@ -7,7 +7,7 @@ import {viewBatch} from '../public/style-prompts.mjs';
 import {inspectImage} from '../public/mgem-project.mjs';
 import {register2DOutputs} from './node-graph-cli.mjs';
 import {alignJob, checkProjection, planBananaJobs} from './banana-generation.mjs';
-import {boundedTasks} from './task-pool.mjs';
+import {boundedTasks,resourceGate} from './task-pool.mjs';
 import {imageRouteError} from './image-route.mjs';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
@@ -51,43 +51,78 @@ export async function runViewWaves({graph, ids, stage, projectPath, projectDir, 
   const total = jobs.reduce((a,j)=>a+j.batch.generate.length,0);
   let done=0, reused=0, peak=0, running=0;
   const receipts = new Map();
+  const cachedNames=limits.resume ? await fs.readdir(cache).catch(()=>[]) : [];
   const sessionIds = [];
   let unsafeToSwitch = false;
   const ctx = {signal,assertCurrent};
   const check = () => {assertCurrent(); signal?.throwIfAborted();};
   await fs.mkdir(root,{recursive:true});
   const inputs = await fs.realpath(path.join(work,'graph_inputs'));
-  async function runAngle({job,angle}) {
+  // Keep separate receipts for genuinely different prompts, without losing old
+  // installations' name-only receipts. Never relax the fingerprint check.
+  async function lookup(name, fingerprint) {
+    const file = path.join(cache,`${name}-${fingerprint}.json`);
+    if (limits.resume) {
+      for (const record of [file,path.join(cache,`${name}.json`)]) {
+        const data = await loadReceipt(record,fingerprint);
+        if (data) return {file:record,data};
+      }
+    }
+    return {file,data:null};
+  }
+  const makeKey = (job,angle,creative,hashes) => hash(JSON.stringify([manifest.projectId,job.node.id,angle,creative,hashes,model,job.node.params.resolution]));
+  async function legacyTop(job) {
+    // Older releases sometimes included the left image in the simultaneously
+    // scheduled top prompt, depending on which worker finished first.
+    const leftRefs=job.refs('left');
+    const leftHashes=await Promise.all([...leftRefs.keys()].map(async f=>hash(await fs.readFile(f))));
+    const leftKey=makeKey(job,'left',job.prompt('left',leftRefs,task),leftHashes);
+    const left=await lookup(`${job.node.id}_left`,leftKey);
+    if (!left.data) return null;
+    const side=Symbol('verified left');
+    const topRefs=job.refs('top',side);
+    const topHashes=await Promise.all([...topRefs.keys()].map(async f=>hash(f===side ? left.data : await fs.readFile(f))));
+    return lookup(`${job.node.id}_top`,makeKey(job,'top',job.prompt('top',topRefs,task),topHashes));
+  }
+  async function runAngle({job,angle}, cacheOnly=false) {
     check();
+    if (job.generated[angle]) return;
     const id = job.node.id;
     const name = `${id}_${angle}`;
     const dir = path.join(root,name);
-    await fs.mkdir(dir);
     const output = path.join(dir,'candidate.png');
-    const refs = job.refs(angle);
+    const parallelTop = angle === 'top' && job.batch.generate.includes('left');
+    const refs = job.refs(angle,parallelTop ? null : undefined);
     const creative = job.prompt(angle,refs,task);
-    const images = [], hashes = [];
+    const images = [], hashes = [], inputsToCopy = [];
     for (const [src,role] of refs) {
       const real = await fs.realpath(src);
       if (path.dirname(real) !== inputs && !Object.values(job.generated).includes(real)) throw Error('Invalid cross-branch reference');
       const data = await fs.readFile(real);
       const file = `input_${images.length+1}${path.extname(real)}`;
-      await fs.writeFile(path.join(dir,file),data);
+      if (!cacheOnly) inputsToCopy.push({file,data});
       images.push(`${file}: ${role}`);
       hashes.push(hash(data));
     }
-    const fingerprint = hash(JSON.stringify([manifest.projectId,id,angle,creative,hashes,model,job.node.params.resolution]));
-    const receipt = path.join(cache,`${name}.json`);
+    const fingerprint = makeKey(job,angle,creative,hashes);
+    let match=await lookup(name,fingerprint);
+    if (parallelTop && limits.resume && !match.data) {
+      const alternate=await legacyTop(job);
+      if (alternate?.data) match=alternate;
+    }
+    const {file:receipt,data:cached}=match;
+    if (cacheOnly && !cached) return;
+    await fs.mkdir(dir);
     receipts.set(name,receipt);
-    const cached = limits.resume && await loadReceipt(receipt,fingerprint);
     if (cached) {
       await atomicWrite(output,cached);
       reused++;
     } else {
+      for (const input of inputsToCopy) await fs.writeFile(path.join(dir,input.file),input.data);
       const instruction = en
         ? 'Generate ONLY one image of the requested angle via the native image-generator. Read the local numbered inputs in order. Copy the image to candidate.png in your current directory. No other angles, second attempts, manual handoffs, external providers, project edits, registration, scoring or dispatch. On explicit HTTP 503 before output return exactly MORPHOGEM_IMAGE_HTTP_503.'
         : '只用内置 image-generator，按编号读本目录参考图，仅生成指定方向的单张图，立刻复制到当前目录 candidate.png。严禁二次精修、生成其他角度、手工转交、外部通道、读写工程、注册、打分或继续派发。未出图前明确发生 HTTP 503 则只返回 MORPHOGEM_IMAGE_HTTP_503。';
-      const prompt = [instruction,...images,creative,`ONLY: ${angle} → candidate.png`].join('\n');
+      const prompt = [instruction,...images,creative,`image-generator filename stem: ${id}_raw_${angle}`,`ONLY: ${angle} → candidate.png`].join('\n');
       progress(`${name} · ${done}/${total} · ${en?'generating':'生成中'}`);
       check();
       let turn;
@@ -119,21 +154,53 @@ export async function runViewWaves({graph, ids, stage, projectPath, projectDir, 
     job.generated[angle]=await fs.realpath(output);
     progress(`${name} · ${++done}/${total} · ${cached ? 'resumed' : '✓'}`);
   }
-  try {
+  // Discover all usable checkpoints before any paid work starts. Fast workers or
+  // a provider outage must not make the displayed cache count order-dependent.
+  if (limits.resume) {
     for (const group of groups) {
-      const wave = jobs.flatMap(job=>group.filter(angle=>job.batch.generate.includes(angle)).map(angle=>({job,angle})));
-      if (!wave.length) continue;
-      await boundedTasks(wave,imageLimit,async subtask => {
-        try { return await runAngle(subtask); }
-        catch (error) {
-          // One sibling's uncertain outcome is enough to forbid a second provider.
-          if (!error.explicit503) unsafeToSwitch = true;
-          throw error;
+      const wave=jobs.flatMap(job=>{
+        const keys=job.batch.generate;
+        if (keys.includes('front') && group!==groups[0] && !job.generated.front) return [];
+        if (group===groups[2] && groups[1].some(k=>keys.includes(k) && !job.generated[k])) return [];
+        return group.filter(angle=>keys.includes(angle) &&
+          (cachedNames.includes(`${job.node.id}_${angle}.json`) ||
+           cachedNames.some(name=>name.startsWith(`${job.node.id}_${angle}-`)))).map(angle=>({job,angle}));
+      });
+      await boundedTasks(wave,limits.local,subtask=>runAngle(subtask,true),check);
+    }
+  }
+  // Dependencies are per part, not global barriers. A stalled left view blocks
+  // that part's dependent angles only. Never repeat an uncertain submission.
+  const imageSlot=resourceGate(imageLimit), localSlot=resourceGate(limits.local);
+  const failed=[];
+  let fatal=null, consecutiveStalls=0;
+  async function processPart(job) {
+    for (const group of groups) {
+      if (fatal) return;
+      check();
+      const wave=group.filter(k=>job.batch.generate.includes(k));
+      let blocked=false;
+      await Promise.all(wave.map(angle=>imageSlot(async()=>{
+        if (fatal) return;
+        try {
+          await runAngle({job,angle});
+          consecutiveStalls=0;
+        } catch (err) {
+          if (!err.explicit503) unsafeToSwitch=true;
+          if (limits.resume && ['IMAGE_STALLED','IMAGE_MISSING'].includes(err.code)) {
+            blocked=true;
+            failed.push({target:`${job.node.id}/${angle}`,error:err});
+            progress(`${job.node.id}/${angle} · ${en?'deferred, never retried':'已暂缓，不重复提交'}`);
+            // Stop feeding a provider-wide outage. Drain work already in flight.
+            if (++consecutiveStalls>=2) fatal ??= err;
+          } else fatal ??= err;
         }
-      },check);
-      if (group.includes('left')) {
-        const ready = jobs.filter(j=>j.batch.generate.some(k=>groups[2].includes(k)) && (j.generated.left || j.generated.side || j.generated.top));
-        await boundedTasks(ready,limits.local,async job=>{
+      })));
+      if (blocked || fatal) return;
+      if (group.includes('left') && job.batch.generate.some(k=>groups[2].includes(k)) && (job.generated.left || job.generated.side || job.generated.top)) {
+        await localSlot(async()=>{
+          if (fatal) return;
+          check();
           const report=await checkProjection(python,job,signal);
           await atomicWrite(path.join(root,`${job.node.id}_preflight.json`),JSON.stringify(report));
           if (!report.ok) {
@@ -144,12 +211,20 @@ export async function runViewWaves({graph, ids, stage, projectPath, projectDir, 
             throw Error(`${job.node.id} · ${en?'geometry preflight failed':'几何预检未通过'}: ${report.invalid.join(', ')}`);
           }
           progress(`${job.node.id} · ${en?'geometry preflight':'几何预检'} ✓`);
-        },check);
+        });
       }
     }
-  } catch (err) {
-    err.hadOutput = done > 0;
-    if (unsafeToSwitch) err.explicit503 = false;
+  }
+  await Promise.allSettled(jobs.map(job=>processPart(job).catch(err=>{fatal ??= err;})));
+  check();
+  const err=fatal || failed[0]?.error;
+  if (err) {
+    err.hadOutput=done>0;
+    if (failed.length) {
+      err.target=failed.map(f=>f.target).join(', ');
+      err.message+=en ? ` ${done}/${total} cached. Use Resume image batch.` : ` 已缓存 ${done}/${total} 张，请用「按上次任务续跑」。`;
+    }
+    if (unsafeToSwitch) err.explicit503=false;
     throw err;
   }
   const items=await boundedTasks(jobs,limits.local,async job=>{

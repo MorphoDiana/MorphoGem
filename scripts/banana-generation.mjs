@@ -10,6 +10,7 @@ import {auditReferenceNode, frontPhase, getNode, incomingEdges, nodeStatus, reso
 import {viewBatch} from '../public/style-prompts.mjs';
 import {atomicWrite, findVisionPython} from '../server-blender.mjs';
 import {imageSettingsPatch, withBanana} from '../server-banana.mjs';
+import {generateCodexImage} from './codex-image.mjs';
 import {register2DOutputs} from './node-graph-cli.mjs';
 
 const aligner = fileURLToPath(new URL('align_views.py', import.meta.url));
@@ -68,7 +69,7 @@ export function planBananaJobs(graph, ids, manifest, stage) {
       frontPhase(graph,node) === 'repair' ? node.data.frontAudit : viewsAuditFresh(node,graph) && node.data.viewsAudit;
     const profile = manifest.styleProfiles?.[id] || whole?.data?.frontAudit?.profile;
     const p = node.params;
-    const refs = key => {
+    const refs = (key, sideReference = generated.left || existing.left || generated.side || existing.side) => {
       const images = new Map();
       const add = (file,role) => { if (file && !images.has(file) && images.size < 8) images.set(file,role); };
       add(primary,source.type === 'part_design' ? '分件母版，锁定身份与配色' : '原始设计，锁定可见结构、主辅色和材质');
@@ -79,7 +80,7 @@ export function planBananaJobs(graph, ids, manifest, stage) {
       add(mask?.overlayPath || mask?.maskPath,'仅用于定位遮罩选区，不继承标记颜色');
       if (style) add(docs.get(style.fromNode)?.savedPath,'仅参考线条与画风，不继承主体和配色');
       if (whole) add(docs.get(whole.id)?.views?.[key === 'design' ? 'front' : key] || docs.get(whole.id)?.views?.front,'仅参考整机安装位置与空间关系');
-      if (['right','top','bottom','back'].includes(key)) add(generated.left || existing.left || generated.side || existing.side,'侧面基准，仅对齐进深、高度和前后朝向');
+      if (['right','top','bottom','back'].includes(key)) add(sideReference,'侧面基准，仅对齐进深、高度和前后朝向');
       if (['right','back','bottom'].includes(key)) add(generated.top || existing.top,
         key === 'bottom' ? '顶面基准，底面前后方向相反，不得照搬顶面细节' : '顶面基准，核对宽深、前后位置和底座间距');
       if (pd && !design) add(docs.get(auditReferenceNode(graph,pd)?.id)?.savedPath,'整机原画，核对对应部位，禁止画出其他部件');
@@ -104,18 +105,18 @@ export function planBananaJobs(graph, ids, manifest, stage) {
     ].filter(Boolean).join('\n');
     jobs.push({node,batch,existing,generated,refs,prompt});
   }
-  if (!jobs.length) throw Error('No Banana image targets / 无生图目标');
+  if (!jobs.length) throw Error('No image targets / 无生图目标');
   return jobs;
 }
 
 async function checkedImage(file, roots) {
   const actual = await fs.realpath(file);
-  if (!roots.includes(path.dirname(actual)) || !/\.(?:png|jpe?g|webp)$/i.test(actual)) throw Error('Unexpected Banana image location / 图片路径不在本次授权目录');
+  if (!roots.includes(path.dirname(actual)) || !/\.(?:png|jpe?g|webp)$/i.test(actual)) throw Error('Unexpected image location / 图片路径不在本次授权目录');
   const stat = await fs.stat(actual);
-  if (!stat.isFile() || stat.size > 20*1024*1024) throw Error('Banana requires still images up to 20 MiB / 图片需小于等于 20 MiB');
+  if (!stat.isFile() || stat.size > 20*1024*1024) throw Error('Expected still images up to 20 MiB / 图片需小于等于 20 MiB');
   const bytes = await fs.readFile(actual);
   const {width,height} = await inspectImage(bytes,path.extname(actual).slice(1));
-  if (width*height > 40000000) throw Error('Banana reference exceeds 40 MP / 参考图超过 4000 万像素');
+  if (width*height > 40000000) throw Error('Image exceeds 40 MP / 参考图超过 4000 万像素');
   return {actual,bytes};
 }
 
@@ -146,36 +147,41 @@ const hash = data => createHash('sha256').update(data).digest('hex');
 async function recoverImage(dir, receipt, job, key, fingerprint) {
   const saved = await fs.readFile(receipt,'utf8').then(JSON.parse).catch(err => {
     if (err.code === 'ENOENT') return null;
-    throw Error(`Unreadable Flow receipt / 请核查缓存后再试: ${receipt}`);
+    throw Error(`Unreadable image receipt / 请核查缓存后再试: ${receipt}`);
   });
   if (!saved || fingerprint !== saved.fingerprint) return false;
   if (!/^[a-f0-9]{64}$/.test(saved.sha256) || !/^\.(?:png|jpe?g|webp)$/i.test(saved.ext) ||
-      !/^banana_dsp_[a-f0-9]{8}$/.test(saved.folder)) throw Error('Invalid Flow receipt');
+      !/^(banana|codexcli)_dsp_[a-f0-9]{8}$/.test(saved.folder) ||
+      saved.folder.split('_')[0] !== path.basename(dir).split('_')[0]) throw Error('Invalid image receipt');
   const folder = path.resolve(path.dirname(receipt),'..',saved.folder);
   const savedImage = path.join(folder,`${job.node.id}_raw_${key}${saved.ext}`);
-  if ((await fs.realpath(savedImage)) !== savedImage) throw Error('Unexpected Flow image location');
+  if ((await fs.realpath(savedImage)) !== savedImage) throw Error('Unexpected image location');
   const bytes = await fs.readFile(savedImage);
-  if (hash(bytes) !== saved.sha256) throw Error(`Flow image changed / 暂存图已改动，已阻止重复生成: ${savedImage}`);
+  if (hash(bytes) !== saved.sha256) throw Error(`Pending image changed / 暂存图已改动，已阻止重复生成: ${savedImage}`);
   const raw = path.join(dir,`${job.node.id}_raw_${key}${saved.ext}`);
   await atomicWrite(raw,bytes);
   job.generated[key] = raw;
   return true;
 }
 
-export async function runBananaGeneration({settings, projectPath, original, graph, manifest, stage, ids, task, dispatchId,
-  signal, assertCurrent, progress, connect = withBanana, resume = true}) {
+export async function runDirectGeneration({settings, projectPath, original, graph, manifest, stage, ids, task, dispatchId,
+  signal, assertCurrent, progress, connect = withBanana, codexGenerate = generateCodexImage, resume = true}) {
   const cfg = await imageSettingsPatch(settings,{});
-  if (cfg.imageProvider !== 'banana') throw Error('Banana not selected');
+  const codex = cfg.imageProvider === 'codexcli';
+  if (!codex && cfg.imageProvider !== 'banana') throw Error('Direct image provider not selected');
+  const source = codex ? 'codexcli' : 'flow';
+  const label = codex ? 'Codex CLI' : 'BananaWebMCP / Flow';
+  const resolution = codex ? '1:1' : cfg.bananaResolution;
   const jobs = planBananaJobs(graph,ids,manifest,stage);
   const total = jobs.reduce((count,j)=>count+j.batch.generate.length,0);
   const work = path.join(path.dirname(projectPath),'work');
-  const dir = path.join(work,`banana_${dispatchId}`);
+  const dir = path.join(work,`${cfg.imageProvider}_${dispatchId}`);
   await fs.mkdir(dir,{recursive:true});
   const roots = await Promise.all([path.join(work,'graph_inputs'),dir].map(p=>fs.realpath(p)));
   const python = await findVisionPython();
   await execute(python,['-c','import PIL'],{signal,windowsHide:true,timeout:15000});
   const items = [];
-  const pending = path.join(work,'flow-pending');
+  const pending = path.join(work,`${source}-pending`);
   await fs.mkdir(pending,{recursive:true});
   const receipts = [];
   let count = 0;
@@ -190,10 +196,7 @@ export async function runBananaGeneration({settings, projectPath, original, grap
     }
   }
   assertCurrent();
-  await connect(cfg.bananaPath,async ({status,generate})=>{
-    if (!status.profile_created) throw Error('请双击 BananaWebMCP.exe 登录 Flow 后关闭专用浏览器 / Sign in to Flow first');
-    if (status.busy) throw Error('BananaWebMCP is busy / 服务忙');
-    if (!path.isAbsolute(status.output || '')) throw Error('Invalid Banana output directory');
+  const render = async (generate,outputDir) => {
     for (const job of jobs) {
       let geometryChecked = false;
       // Keep the single browser sequential while sharing the native dependency order.
@@ -213,44 +216,52 @@ export async function runBananaGeneration({settings, projectPath, original, grap
         for (const file of refs.keys()) {
           const ref = await checkedImage(file,roots);
           const digest = hash(ref.bytes);
-          if (validated.has(file) && digest !== validated.get(file)) throw Error('Flow reference changed / 生图期间参考图已更改');
+          if (validated.has(file) && digest !== validated.get(file)) throw Error('Image reference changed / 生图期间参考图已更改');
           paths.push(ref.actual);
           digests.push(digest);
         }
         const prompt = job.prompt(key,refs,task);
-        const fingerprint = hash(JSON.stringify([manifest.projectId,job.node.id,key,cfg.bananaResolution,prompt,digests]));
+        const fingerprint = hash(JSON.stringify([manifest.projectId,job.node.id,key,resolution,prompt,digests]));
         const receipt = path.join(pending,`${job.node.id}_${key}.json`);
         receipts.push(receipt);
         if (resume && await recoverImage(dir,receipt,job,key,fingerprint)) {
           progress(`${job.node.id} · ${key} ✓ ${++count}/${total} · 复用已下载图片 / resumed`);
           continue;
         }
-        progress(`${job.node.id} · ${key} · ${count+1}/${total} · ${cfg.bananaResolution} · ${paths.length} refs`);
+        progress(`${job.node.id} · ${key} · ${count+1}/${total} · ${resolution} · ${paths.length} refs`);
         assertCurrent();
         let output;
         try {
-          output = await generate({prompt,reference_images:paths,provider:'flow',model:'Banana 3',resolution:cfg.bananaResolution,
-            aspect_ratio:'1:1',max_credits:cfg.bananaMaxCredits,timeout:600});
+          output = await generate({prompt,reference_images:paths});
         } catch (err) {
           const message = String(err.message || err).replace(/^BananaWebMCP: /,'');
-          const phase = /未提交生图|NOT submitted|未提交生成/.test(message) ? '提交前失败 / not submitted' : '提交状态待核查 / check Flow';
+          const phase = codex ? 'Codex CLI' : /未提交生图|NOT submitted|未提交生成/.test(message) ? '提交前失败 / not submitted' : '提交状态待核查 / check Flow';
           throw Error(`${job.node.id} · ${key} · ${count}/${total} · ${phase}: ${message}`);
         }
         assertCurrent();
-        if (output.provider !== 'flow' || output.reference_count !== paths.length || !path.isAbsolute(output.path || '')) {
-          throw Error('Banana reference count or output mismatch / 生图结果或参考图数量不符');
+        if (output.provider !== source || output.reference_count !== paths.length || !path.isAbsolute(output.path || '')) {
+          throw Error('Image reference count or output mismatch / 生图结果或参考图数量不符');
         }
-        const image = await checkedImage(output.path,[await fs.realpath(status.output)]);
+        const image = await checkedImage(output.path,[await fs.realpath(outputDir || path.dirname(output.path))]);
         const raw = path.join(dir,`${job.node.id}_raw_${key}${path.extname(image.actual)}`);
         const sha256 = hash(image.bytes), ext = path.extname(image.actual);
         await atomicWrite(raw,image.bytes);
         if (resume) await atomicWrite(receipt,JSON.stringify({sha256,ext,fingerprint,folder:path.basename(dir)}));
         job.generated[key] = raw;
         count++;
-        progress(`${job.node.id} · ${key} ✓ ${count}/${total} · ${output.price_label || 'Flow'}`);
+        progress(`${job.node.id} · ${key} ✓ ${count}/${total} · ${output.price_label || label}`);
       }
-      items.push(await alignJob(job,dir,python,signal));
+      items.push(await alignJob(job,dir,python,signal,label));
     }
+  };
+  if (codex) {
+    await render(input=>codexGenerate(input,{signal}));
+  } else await connect(cfg.bananaPath,async ({status,generate})=>{
+    if (!status.profile_created) throw Error('请双击 BananaWebMCP.exe 登录 Flow 后关闭专用浏览器 / Sign in to Flow first');
+    if (status.busy) throw Error('BananaWebMCP is busy / 服务忙');
+    if (!path.isAbsolute(status.output || '')) throw Error('Invalid Banana output directory');
+    await render(input=>generate({...input,provider:'flow',model:'Banana 3',resolution:cfg.bananaResolution,
+      aspect_ratio:'1:1',max_credits:cfg.bananaMaxCredits,timeout:600}),status.output);
   },{signal});
   assertCurrent();
   await register2DOutputs(projectPath,projectPath,original,items,dir,assertCurrent);

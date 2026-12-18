@@ -128,6 +128,27 @@ test('compact score action accepts a single front, then waits for the remaining 
   }
 });
 
+test('resume button preserves the failed image dispatch scope and task, not the whole canvas', () => {
+  const ctx=browser();
+  ctx.fetch=()=>new Promise(noop);
+  const src=source('agy-sessions-ui');
+  const init=vm.runInNewContext(src.slice(src.indexOf('const ALL_TAB_IDS')).replace('export function','function')+'\ninitAgySessionsUI',ctx);
+  const calls=[];
+  const ui=init({runAgyStage:(...args)=>calls.push(args)});
+  const state=ui.getSessionsState();
+  state.dispatches.push({id:'failed',stage:'views',status:'error',targetNodeIds:['a','b'],taskBrief:'same prompt'});
+  ui.openDrawer('master');
+  const btn=ctx.select('#agyResumeImagesBtn');
+  assert.equal(btn.hidden,false);
+  btn.onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[['views',['a','b'],{userMessage:'same prompt',forceNewSession:true}]]);
+  state.dispatches.at(-1).status='completed';
+  ui.openDrawer('master');
+  assert.equal(btn.hidden,true);
+  btn.onclick();
+  assert.equal(calls.length,1);
+});
+
 test('historical dispatch stays read-only even when its logs disappear', async () => {
   const ctx = browser();
   const actions = [];

@@ -34,10 +34,10 @@ export async function bananaExecutable(input) {
 export async function imageSettingsPatch(body, current) {
   if (!keys.some(key => Object.hasOwn(body, key))) return {};
   const settings = imageSettings({...current, ...body});
-  if (!['agy','banana','agy-flow'].includes(settings.imageProvider) || !['1K','2K'].includes(settings.bananaResolution) ||
+  if (!['agy','banana','agy-flow','codexcli'].includes(settings.imageProvider) || !['1K','2K'].includes(settings.bananaResolution) ||
       !Number.isInteger(settings.bananaMaxCredits) || settings.bananaMaxCredits < 0 || settings.bananaMaxCredits > 100 ||
       typeof settings.bananaPath !== 'string') throw Error('生图配置无效 / Invalid image generation settings');
-  if (settings.imageProvider !== 'agy') settings.bananaPath = await bananaExecutable(settings.bananaPath);
+  if (['banana','agy-flow'].includes(settings.imageProvider)) settings.bananaPath = await bananaExecutable(settings.bananaPath);
   return settings;
 }
 

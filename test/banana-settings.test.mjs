@@ -113,4 +113,11 @@ test('image settings load, check Banana without saving, and save independently o
   assert.deepEqual(posts.at(-1), ['/api/system/settings', {scheduler}]);
   assert.match(querySelector('#schedulerMsg').textContent, /saved/);
   assert.equal(provider.value, 'agy-flow');
+  provider.value = 'codexcli';
+  provider.onchange();
+  assert.equal(querySelector('#bananaOptions').hidden,true);
+  assert.equal(querySelector('#codexCliHint').hidden,false);
+  assert.match(querySelector('#codexCliHint').textContent,/codex login/);
+  await save.onclick();
+  assert.deepEqual(posts.at(-1), ['/api/system/settings', {imageProvider:'codexcli'}]);
 });

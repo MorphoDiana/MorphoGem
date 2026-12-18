@@ -15,7 +15,7 @@ export const imageToolPolicy = JSON.stringify({permissions:{deny:[
 
 export function imageRouteError(code, en = false) {
   const messages = {
-    IMAGE_STALLED: ['生图长时间没有新产物，已停止本轮。请检查本轮工作目录，确认后再重试。','No new image output before the deadline. Check the dispatch directory before retrying.'],
+    IMAGE_STALLED: ['该视角在等待期内未收到可用图片，已暂停；软件未重新提交。','No usable image was received before the deadline. Paused without resubmitting.'],
     IMAGE_CAPACITY: ['agy 生图服务暂时无容量（503）。可稍后重试，或在生图来源选择 Banana 直连。', 'agy image capacity unavailable (503). Retry later or choose Banana direct.'],
     IMAGE_HANDOFF: ['检测到外部人工生图队列，未将其当作成图。请先核查已有任务，不要重复提交。', 'External manual handoff is not an image. Check the existing task before resubmitting.'],
     IMAGE_MISSING: ['本轮没有写回所需的新图。已暂停，未使用旧图或启动评分。', 'Required new images were not registered. Paused without scoring old images.'],
@@ -47,7 +47,9 @@ export async function nativeImageTask(graph, ids, projectDir, dispatchId, prompt
   const rule = en
     ? 'Generate exactly ONE candidate per assigned angle. Immediately copy it to the specified raw location, align and register; never request a second pass. Independent scoring decides further repairs. Native image-generator ONLY. No api-image-gen, Google Flow handoff, clipboard or Downloads watcher. Never reuse earlier raw files. Use only this run directory for new outputs. On an explicit HTTP 503 before any image is created, stop and return exactly MORPHOGEM_IMAGE_HTTP_503. For any other failure or partial work report the problem without retrying or switching providers.'
     : '每个指定角度只生成一张候选图，首张成功立即复制到指定 raw 路径，对齐后写回，禁止自行精修、生成第二版或反复调用子智能体。由独立评分决定是否返工。只用内置 image-generator。严禁 api-image-gen 人工队列、Flow 转交、复制剪贴板或监听下载。新图仅写本轮目录，不得复用过去的 raw 或已对齐成图。若明确收到 HTTP 503 且本轮没有生成任何图，立即停下，仅返回 MORPHOGEM_IMAGE_HTTP_503。其他故障或部分成功如实报告，不重试不换通道。';
-  return {work,expected,prompt:`${isolated}\n\n${rule}\n${target}`};
+  const filename = expected.length === 1 ? `${expected[0].id}_raw_${expected[0].key}` : '';
+  const naming = !filename ? '' : en ? `\nUse this exact image-generator filename stem: ${filename}` : `\n请给 image-generator 指定文件名前缀：${filename}`;
+  return {work,expected,prompt:`${isolated}\n\n${rule}${naming}\n${target}`};
 }
 
 // Only salvage an unambiguous single output in the unique dispatch directory.
@@ -84,8 +86,9 @@ export async function verifyImageTurn({task, response, error, original, file, fa
   const expected = required.length ? required : task.expected;
   let bytes = await fs.readFile(file);
   const wasUnchanged = bytes.equals(original);
-  if (wasUnchanged && (mentions503 || error?.code === 'IMAGE_STALLED') &&
-      await recoverSingle(task,original,file,manifest,assertCurrent)) bytes = await fs.readFile(file);
+  const salvaged = wasUnchanged && (!error || mentions503 || error.code === 'IMAGE_STALLED') &&
+    await recoverSingle(task,original,file,manifest,assertCurrent);
+  if (salvaged) bytes = await fs.readFile(file);
   if (!bytes.equals(original) && expected.length) {
     const {project,files} = await unpackProject(bytes);
     const complete = expected.every(({id,key,hash}) => {
@@ -94,7 +97,7 @@ export async function verifyImageTurn({task, response, error, original, file, fa
       return doc?.sha256 && doc.sha256 !== hash && files.has(doc.path);
     });
     if (complete && (!error || mentions503 || error.code === 'IMAGE_STALLED')) {
-      return mentions503 || error ? 'recovered' : 'agy';
+      return salvaged || mentions503 || error ? 'recovered' : 'agy';
     }
     if (!complete && mentions503) throw imageRouteError('IMAGE_CHANGED',en);
     if (!complete && required.length) throw imageRouteError('IMAGE_MISSING',en);

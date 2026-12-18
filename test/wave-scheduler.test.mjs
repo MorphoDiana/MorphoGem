@@ -104,6 +104,46 @@ test('503 preserves finished angles, resumes only missing work and never consume
   assert.equal(calls.filter(k=>k==='top').length,2);
 });
 
+test('one stuck left angle does not hold the other part behind the wave barrier; resume requests only the remaining four',async t=>{
+  const {file,graph,p,files,art,whole,opts,dir}=await fixture(t);
+  whole.params.enableViewsAudit=false;
+  whole.data.confirmed=true;
+  for (const k of getViewKeysForNode(whole)) whole.data.views[k]=art;
+  for (const n of graph.nodes.filter(n=>n.type==='part_design')) {
+    n.data.image=art;n.data.confirmed=true;n.params.enableSplitAudit=false;
+  }
+  const nodes=graph.nodes.filter(n=>n.type==='part_views').slice(0,2);
+  for (const n of nodes) {n.params.resolution=96;n.params.viewCount=6;}
+  const ids=nodes.map(n=>n.id);
+  const original=Buffer.from((await packProject(p,files)).bytes);
+  await fs.writeFile(file,original);
+  const manifest=await exportInputsForProject(file,path.join(dir,'work','graph_inputs'));
+  const options={...opts,original,manifest,ids,imageLimit:2};
+  const attempts=[];let release;
+  const barrier=new Promise(resolve=>{release=resolve;});
+  const run=runViewWaves({...options,dispatchId:'delayed',render:async({id,angle,output})=>{
+    attempts.push([id,angle]);
+    if(id===ids[0] && angle==='left') {
+      await barrier;
+      throw Object.assign(Error('timeout'),{code:'IMAGE_STALLED'});
+    }
+    await fs.writeFile(output,png());
+    if(id===ids[1] && angle==='bottom') release();
+  }});
+  const timer=setTimeout(release,5000);
+  try {await assert.rejects(run,err=>err.code==='IMAGE_STALLED' && err.message.includes('8/12') && err.target===`${ids[0]}/left`);}
+  finally {clearTimeout(timer);}
+  assert.ok(attempts.some(([id,angle])=>id===ids[1] && angle==='back'));
+  assert.ok(!attempts.some(([id,angle])=>id===ids[0] && ['back','right','bottom'].includes(angle)));
+  assert.deepEqual(await fs.readFile(file),original);
+  const calls=[];
+  const result=await runViewWaves({...options,dispatchId:'resume',render:async({id,angle,output})=>{
+    assert.equal(id,ids[0]);calls.push(angle);await fs.writeFile(output,png());
+  }});
+  assert.equal(result.reused,8);
+  assert.deepEqual(calls.sort(),['back','bottom','left','right']);
+});
+
 test('adaptive limits expire, disabled scheduling stays serial, cancellation drains all in-flight jobs', async()=>{
   let now=1;
   const cap=capacityController(()=>now), limits=schedulerSettings({scheduler:{image:5}});
@@ -128,11 +168,13 @@ test('real session manager starts five isolated mock CLIs; 503 halves the next l
     }else await fs.copyFile('input_1.png','candidate.png');
     console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'child-'+angle,response}}));`);
   const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})}});t.after(()=>mgr.close());
-  const run=()=>mgr.runStageSession({stage:'views',targetNodeIds:[whole.id]});
-  await assert.rejects(run(),{code:'IMAGE_CAPACITY'});
+  const run=(userMessage='')=>mgr.runStageSession({stage:'views',targetNodeIds:[whole.id],userMessage});
+  await assert.rejects(run('exact original task'),{code:'IMAGE_CAPACITY'});
   assert.deepEqual(await fs.readFile(file),opts.original);
   await run();
   const dispatch=(await mgr.getSessionsSnapshot()).dispatches.at(-1);
+  assert.equal(dispatch.taskBrief,'exact original task');
+  assert.equal(dispatch.resumedFrom,(await mgr.getSessionsSnapshot()).dispatches.at(-2).id);
   assert.equal(dispatch.batch.limit,1);assert.equal(dispatch.batch.peak,1);assert.equal(dispatch.batch.reused,1);
   assert.equal(dispatch.batch.sessionIds.length,4);
 });

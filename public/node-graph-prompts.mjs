@@ -2367,6 +2367,9 @@ export function buildMasterSessionPrompt({
   if (imageProvider === 'agy-flow') lines.push(isEn
     ? 'MorphoGem handles agy → BananaWebMCP on explicit 503. Use exact --targets and only visual notes in --task, as those notes may be sent to Google. Never switch providers yourself.'
     : '由软件处理 agy 503 转 BananaWebMCP。务必指定 --targets，--task 只写视觉要求，可能发送至 Google。不要自行切换来源。');
+  if (imageProvider === 'codexcli') lines.push(isEn
+    ? 'IMAGE PROVIDER: Codex CLI. Dispatch split (part_design) or views with exact --targets. MorphoGem sends references and visual notes to Codex and registers the result. Include only visual instructions in --task, no paths or private data. Dispatch BOM separately. Never run codex yourself, switch providers or retry on error.'
+    : '生图来源：Codex CLI。派发 split（part_design）或 views 时明确指定 --targets。软件将参考图与视觉要求发送至 Codex 并写回结果。--task 只写视觉要求，不含路径或隐私数据。BOM 单独派发。不得自行运行 codex、切换来源或在出错后重试。');
   if (imageProvider === 'banana') lines.push(isEn
     ? 'IMAGE PROVIDER: BananaWebMCP / Google Flow. Dispatch split (part_design) or views via the built-in CLI with exact --targets. The app generates and registers images directly, not agy. --task is sent to Flow: include only visual requirements, no paths or private data. BOM planning is a separate split dispatch. Never invoke native image generation or another provider. On error or unknown submission status stop and ask the user to check Flow; do not retry.'
     : '生图来源：BananaWebMCP / Google Flow。使用内置 CLI 派发 split（part_design）或 views，明确指定 --targets。软件直接生图并注册，无需 agy 生图。--task 会发送至 Flow，只写视觉要求，不含路径、隐私数据。BOM 单独派发 split。禁止调用原生生图或换用其他来源。发生错误或不确定是否已提交时停止并请用户核查 Flow，不得重试。');
