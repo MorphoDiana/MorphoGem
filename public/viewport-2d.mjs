@@ -138,10 +138,40 @@ async function unpackKinetic2DZipBundle(input, label = 'Imported ZIP') {
   else if (input && typeof input.arrayBuffer === 'function') u8 = new Uint8Array(await input.arrayBuffer());
   else throw new Error('Unsupported ZIP input type');
 
-  const rawEntries = unzipSync(u8);
+  const MAX_ZIP_ENTRIES = 2000;
+  const MAX_ZIP_SINGLE_BYTES = 128 * 1024 * 1024;
+  const MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024;
+  let zipEntryCount = 0;
+  let zipDeclaredBytes = 0;
+  const rawEntries = unzipSync(u8, {
+    filter(file) {
+      zipEntryCount += 1;
+      if (zipEntryCount > MAX_ZIP_ENTRIES) {
+        throw new Error(tr(`ZIP 条目数超出上限（> ${MAX_ZIP_ENTRIES}）`, `ZIP entry count exceeds limit (> ${MAX_ZIP_ENTRIES})`));
+      }
+      const fname = String(file?.name || '');
+      if (fname.includes('\0') || fname.startsWith('/') || /^[a-zA-Z]:/.test(fname) || /(^|[\\/])\.\.([\\/]|$)/.test(fname)) {
+        return false;
+      }
+      const origSize = Number(file?.originalSize) || 0;
+      if (origSize > MAX_ZIP_SINGLE_BYTES) {
+        throw new Error(tr(`ZIP 单文件体积超出上限：${fname}`, `ZIP entry exceeds size limit: ${fname}`));
+      }
+      zipDeclaredBytes += origSize;
+      if (zipDeclaredBytes > MAX_ZIP_TOTAL_BYTES) {
+        throw new Error(tr('ZIP 解压总大小超出 512 MB 安全上限', 'ZIP total unpacked size exceeds 512 MB limit'));
+      }
+      return !fname.endsWith('/');
+    },
+  });
   const files = new Map();
+  let actualTotalBytes = 0;
   for (const [k, v] of Object.entries(rawEntries)) {
     if (!k.endsWith('/') && v && v.byteLength > 0) {
+      actualTotalBytes += v.byteLength;
+      if (actualTotalBytes > MAX_ZIP_TOTAL_BYTES) {
+        throw new Error(tr('ZIP 解压总大小超出 512 MB 安全上限', 'ZIP total unpacked size exceeds 512 MB limit'));
+      }
       files.set(normalizeRelPath(k), v);
     }
   }
@@ -793,7 +823,7 @@ export function initViewport2D(hooks = {}) {
     <div class="vp2d-modal-backdrop" id="vp2dVtsModal" hidden>
       <div class="vp2d-modal-card" role="dialog" aria-modal="true" aria-labelledby="vp2dVtsModalTitle">
         <div class="vp2d-modal-head">
-          <strong id="vp2dVtsModalTitle">🎮 安装 PSD2Live 无头编译引擎 (.moc3)</strong>
+          <strong id="vp2dVtsModalTitle">🎮 安装 PSD2Live 编译引擎 (.moc3)</strong>
           <button type="button" class="vp2d-btn sm" id="vp2dVtsCloseX" aria-label="Close">✕</button>
         </div>
         <p class="vp2d-modal-desc" id="vp2dVtsModalDesc"></p>
@@ -2177,23 +2207,49 @@ export function initViewport2D(hooks = {}) {
 
   function openVtsInstallModal(statusInfo, targetNodeId) {
     vtsModalPendingNodeId = targetNodeId;
-    vtsModalTitle.textContent = tr(
-      '🎮 一键安装 PSD2Live 无头编译引擎 (.moc3)',
-      '🎮 Install PSD2Live Headless Engine (.moc3)'
-    );
-    vtsModalDesc.textContent = tr(
-      '本机尚未安装外部开源工具 PSD2Live（GPL-3.0 协议，不随 MorphoGem 安装包捆绑）。点击下方按钮即可直接从官方 GitHub Releases 拉取纯命令行无头版（约 75 MB，内置精简运行库、免装 Java、自动校验 SHA-256），安装完成后将自动编译并下载 Cubism 5 .moc3 模型包。',
-      'External open-source compiler PSD2Live (GPL-3.0, not bundled inside MorphoGem) was not found locally. Click below to fetch the official headless archive (~75 MB, bundled JRE, SHA-256 verified) directly from GitHub Releases and auto-compile your Cubism 5 .moc3 package.'
-    );
+    const needsRepair = Boolean(statusInfo?.needsRepair);
     const dirLabel = statusInfo?.managedDir || '%LOCALAPPDATA%\\MorphoGem\\tools\\psd2live';
-    const pkgLabel = statusInfo?.expectedAssetSuffix || 'windows-x64-headless.zip';
+    const pkgLabel = statusInfo?.expectedAssetSuffix || 'windows-x64-portable.zip';
+    const isHeadlessPkg = pkgLabel.toLowerCase().includes('headless') || statusInfo?.packageFlavor === 'headless';
+    const sizeHintMB = Number(statusInfo?.expectedSizeHintMB) || (isHeadlessPkg ? 75 : 115);
+
+    if (needsRepair) {
+      const reasonText = String(statusInfo?.brokenReason || '').trim();
+      const packageName = isHeadlessPkg ? tr('无头版', 'headless') : tr('便携版', 'portable');
+      vtsModalTitle.textContent = tr(
+        '🔄 升级修复 PSD2Live 编译引擎 (.moc3)',
+        '🔄 Upgrade & Repair PSD2Live Compiler (.moc3)'
+      );
+      vtsModalDesc.textContent = tr(
+        `${reasonText || '本机已安装的 PSD2Live 缺少内置算法插件 runtime.jar，无法编译 .moc3。'} 点击下方按钮将直接从官方 GitHub Releases 拉取${packageName}（约 ${sizeHintMB} MB），校验 SHA-256 和插件布局后替换旧版，并自动编译下载 Cubism 5 .moc3 模型包。`,
+        `${reasonText ? `${reasonText} ` : 'The local PSD2Live installation is missing bundled algorithm plugin runtime.jar files and cannot compile .moc3. '}Click below to fetch the official ${packageName} archive (~${sizeHintMB} MB, SHA-256 and plugin layout checked) from GitHub Releases, replace the broken install, and auto-compile your Cubism 5 .moc3 package.`
+      );
+      vtsInstallBtn.textContent = tr(
+        `🔄 一键升级为${packageName} (~${sizeHintMB} MB) 并编译 .moc3`,
+        `🔄 Upgrade to ${packageName} (~${sizeHintMB} MB) + Compile .moc3`
+      );
+    } else {
+      vtsModalTitle.textContent = tr(
+        '🎮 一键安装 PSD2Live 编译引擎 (.moc3)',
+        '🎮 Install PSD2Live Compiler (.moc3)'
+      );
+      vtsModalDesc.textContent = isHeadlessPkg
+        ? tr(
+            `本机尚未安装外部开源工具 PSD2Live（GPL-3.0 协议，不随 MorphoGem 安装包捆绑）。点击下方按钮即可直接从官方 GitHub Releases 拉取无头版（约 ${sizeHintMB} MB，内置运行库、免装 Java、自动校验 SHA-256 与插件完整度），安装完成后将自动编译并下载 Cubism 5 .moc3 模型包。`,
+            `External open-source compiler PSD2Live (GPL-3.0, not bundled inside MorphoGem) was not found locally. Click below to fetch the official archive (~${sizeHintMB} MB, bundled JRE, SHA-256 & plugin integrity verified) directly from GitHub Releases and auto-compile your Cubism 5 .moc3 package.`
+          )
+        : tr(
+            `本机尚未安装外部开源工具 PSD2Live（GPL-3.0 协议，不随 MorphoGem 安装包捆绑）。点击下方按钮即可直接从官方 GitHub Releases 拉取完整便携版（约 ${sizeHintMB} MB，内置完整算法插件与运行库、免装 Java、自动校验 SHA-256），安装完成后将自动编译并下载 Cubism 5 .moc3 模型包。`,
+            `External open-source compiler PSD2Live (GPL-3.0, not bundled inside MorphoGem) was not found locally. Click below to fetch the official full portable archive (~${sizeHintMB} MB, complete bundled plugins & JRE, SHA-256 verified) directly from GitHub Releases and auto-compile your Cubism 5 .moc3 package.`
+          );
+      vtsInstallBtn.textContent = tr(
+        `⬇️ 一键下载安装 (~${sizeHintMB} MB) 并编译 .moc3`,
+        `⬇️ Download & Install (~${sizeHintMB} MB) + Compile .moc3`
+      );
+    }
     vtsModalMeta.textContent = tr(
       `目标包：${pkgLabel}  ·  安装目录：${dirLabel}`,
       `Package: ${pkgLabel}  ·  Install dir: ${dirLabel}`
-    );
-    vtsInstallBtn.textContent = tr(
-      '⬇️ 一键下载安装 (~75 MB) 并编译 .moc3',
-      '⬇️ Download & Install (~75 MB) + Compile .moc3'
     );
     vtsPsdOnlyBtn.textContent = tr('📦 仅导出 PSD2Live 规范 PSD', '📦 Export PSD2Live PSD Only');
     vtsCancelBtn.textContent = tr('取消', 'Cancel');
@@ -2249,11 +2305,17 @@ export function initViewport2D(hooks = {}) {
       const compiledHdr = String(res.headers.get('X-PSD2Live-Compiled') || '').trim().toLowerCase();
       const isCompiled = compiledHdr === '1' || compiledHdr === 'true' || compiledHdr === 'yes';
       const rawSummary = res.headers.get('X-PSD2Live-Summary') || '';
-      let summary = '';
-      try {
-        summary = rawSummary ? decodeURIComponent(rawSummary) : '';
-      } catch {
-        summary = rawSummary;
+      let summaryObj = null;
+      if (rawSummary) {
+        try {
+          summaryObj = JSON.parse(decodeURIComponent(rawSummary));
+        } catch {
+          try {
+            summaryObj = JSON.parse(rawSummary);
+          } catch {
+            summaryObj = null;
+          }
+        }
       }
 
       const zipBlob = await res.blob();
@@ -2262,7 +2324,7 @@ export function initViewport2D(hooks = {}) {
         .slice(0, 48) || 'character';
       const cd = res.headers.get('Content-Disposition') || '';
       const fnMatch = cd.match(/filename\*?=(?:UTF-8''|")?([^";\n]+)/i);
-      let dlName = `${safeName}-${isCompiled ? 'vts-moc3' : 'psd2live'}.zip`;
+      let dlName = `${safeName}-${isCompiled ? 'vts-moc3' : 'psd2live-psd-only'}.zip`;
       if (fnMatch && fnMatch[1]) {
         try {
           dlName = decodeURIComponent(fnMatch[1].replace(/["']/g, '').trim()) || dlName;
@@ -2273,15 +2335,44 @@ export function initViewport2D(hooks = {}) {
 
       downloadBlob(zipBlob, dlName);
 
-      const msgZh = isCompiled
-        ? `🎉 已直接编译 Cubism 5 .moc3 模型包（${dlName}），解压即可直进 VTube Studio！`
-        : `📦 已导出 PSD2Live 规范命名 PSD + 编译说明（${dlName}）！`;
-      const msgEn = isCompiled
-        ? `🎉 Compiled Cubism 5 .moc3 bundle (${dlName}) ready to drop straight into VTube Studio!`
-        : `📦 Exported PSD2Live-formatted PSD + build guide (${dlName})!`;
-
-      setStatus(isCompiled ? tr('🎮 VTS .moc3 编译包已导出', '🎮 VTS .moc3 exported') : tr('📦 PSD2Live 规范包已导出', '📦 PSD2Live exported'));
-      notify(tr(msgZh, msgEn) + (summary && summary.length < 180 ? '' : ''), 9000);
+      if (isCompiled) {
+        setStatus(tr('🎮 VTS .moc3 编译包已导出', '🎮 VTS .moc3 exported'));
+        notify(
+          tr(
+            `🎉 已直接编译 Cubism 5 .moc3 模型包（${dlName}），解压即可直进 VTube Studio！`,
+            `🎉 Compiled Cubism 5 .moc3 bundle (${dlName}) ready to drop straight into VTube Studio!`
+          ),
+          9000
+        );
+      } else if (mode === 'psd-only') {
+        setStatus(tr('📦 PSD2Live 规范 PSD 已导出（不含 .moc3）', '📦 PSD2Live PSD exported (no .moc3)'));
+        notify(
+          tr(
+            `📦 已导出 PSD2Live 规范命名 PSD + 编译说明（${dlName}，未编译 .moc3）。`,
+            `📦 Exported PSD2Live-formatted PSD + guide (${dlName}, PSD only without .moc3).`
+          ),
+          9000
+        );
+      } else {
+        const warns = Array.isArray(summaryObj?.warnings) ? summaryObj.warnings.map(w => String(w || '').trim()).filter(Boolean) : [];
+        const pickedWarn =
+          String(summaryObj?.compileError || '').trim() ||
+          warns.find(w => /psd2live|exception|error|missing|failed|exit/i.test(w)) ||
+          warns[warns.length - 1] ||
+          '';
+        const cleanReason = pickedWarn.replace(/\s+/g, ' ').slice(0, 220);
+        setStatus(
+          tr('⚠️ 未生成 .moc3（已降级导出规范 PSD）', '⚠️ .moc3 compile failed (fell back to PSD only)'),
+          true
+        );
+        notify(
+          tr(
+            `⚠️ 未生成 .moc3（已降级导出规范 PSD：${dlName}，暂不可直接导入 VTube Studio）。${cleanReason ? `原因：${cleanReason}` : '请查看包内 vts_export_report.json。'}`,
+            `⚠️ Failed to compile .moc3 (fell back to PSD only: ${dlName}; cannot be imported directly into VTube Studio).${cleanReason ? ` Reason: ${cleanReason}` : ' Check vts_export_report.json inside the ZIP.'}`
+          ),
+          12000
+        );
+      }
     } catch (err) {
       setStatus(tr('VTS 导出失败', 'VTS export failed'), true);
       notify(tr(`VTS 导出失败：${err.message || err}`, `VTS export failed: ${err.message || err}`), 5800);
@@ -2312,7 +2403,7 @@ export function initViewport2D(hooks = {}) {
     vtsCloseX.disabled = true;
     vtsProgressWrap.hidden = false;
     vtsProgressFill.style.width = '3%';
-    vtsProgressText.textContent = tr('正在连接 GitHub Releases 获取最新版无头引擎信息…', 'Fetching latest PSD2Live headless release metadata...');
+    vtsProgressText.textContent = tr('正在连接 GitHub Releases 获取最新版 PSD2Live 编译引擎信息…', 'Fetching latest PSD2Live release metadata...');
 
     const pollTimer = setInterval(async () => {
       try {
@@ -2327,13 +2418,13 @@ export function initViewport2D(hooks = {}) {
           vtsProgressText.textContent = tr('正在查询最新发行版与 SHA256SUMS.txt…', 'Querying latest release & SHA256SUMS.txt...');
         } else if (p.state === 'downloading') {
           vtsProgressText.textContent = tr(
-            `正在下载 ${p.assetName || 'headless.zip'}（${dlMB} / ${totMB} MB · ${pct}%）…`,
-            `Downloading ${p.assetName || 'headless.zip'} (${dlMB} / ${totMB} MB · ${pct}%)...`
+            `正在下载 ${p.assetName || 'PSD2Live'}（${dlMB} / ${totMB} MB · ${pct}%）…`,
+            `Downloading ${p.assetName || 'PSD2Live'} (${dlMB} / ${totMB} MB · ${pct}%)...`
           );
         } else if (p.state === 'verifying') {
           vtsProgressText.textContent = tr('🔒 正在校验 SHA-256 完整度…', '🔒 Verifying SHA-256 checksum...');
         } else if (p.state === 'extracting') {
-          vtsProgressText.textContent = tr('📂 SHA-256 校验通过，正在解压安装到本地工具目录…', '📂 SHA-256 verified, extracting to local tools folder...');
+          vtsProgressText.textContent = tr('📂 SHA-256 校验通过，正在解压并校验内置插件完整度…', '📂 SHA-256 verified, extracting & verifying bundled plugins...');
         } else if (p.state === 'done') {
           vtsProgressText.textContent = tr(`✅ 已安装 PSD2Live ${p.version || ''}，正在自动编译 .moc3…`, `✅ Installed PSD2Live ${p.version || ''}, compiling .moc3...`);
         }
@@ -2355,8 +2446,8 @@ export function initViewport2D(hooks = {}) {
       );
       notify(
         tr(
-          `✅ PSD2Live ${data.version || ''} 无头引擎已就绪，开始编译 Cubism 5 .moc3！`,
-          `✅ PSD2Live ${data.version || ''} headless engine installed! Compiling .moc3...`
+          `✅ PSD2Live ${data.version || ''} 编译引擎已就绪，开始编译 Cubism 5 .moc3！`,
+          `✅ PSD2Live ${data.version || ''} compiler installed! Compiling .moc3...`
         ),
         5000
       );
@@ -2407,7 +2498,7 @@ export function initViewport2D(hooks = {}) {
       const stRes = await fetch('/api/node-graph/live2d/psd2live/status');
       const stData = stRes.ok ? await stRes.json().catch(() => null) : null;
       exportVtsBtn.disabled = false;
-      if (stData && stData.ok && !stData.installed) {
+      if (stData && stData.ok && (!stData.installed || stData.needsRepair)) {
         openVtsInstallModal(stData, targetNodeId);
         return;
       }

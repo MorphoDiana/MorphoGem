@@ -234,6 +234,14 @@ def pack(
 
     rig = json.loads(rig_path.read_text(encoding="utf-8"))
     char_id = rig["characterId"]
+    if (
+        not isinstance(char_id, str)
+        or not char_id.strip()
+        or char_id.strip() in (".", "..")
+        or ".." in char_id
+        or re.search(r'[\\/:\x00-\x1f]', char_id)
+    ):
+        raise ValueError(f"Invalid characterId for PSD output: {char_id!r}")
     width, height = int(rig["canvas"]["width"]), int(rig["canvas"]["height"])
 
     layers = sorted(rig.get("layers", []), key=lambda l: l["zIndex"])
@@ -308,10 +316,17 @@ def pack(
                 lname = ldef.get("cubismId") or ldef["id"]
                 _add_pixel_layer(folder, ldef, lname)
 
+    base_dir = character_dir.resolve()
     export_dir = character_dir / "export"
-    export_dir.mkdir(parents=True, exist_ok=True)
+    if export_dir.is_symlink() or export_dir.resolve().parent != base_dir:
+        raise ValueError("PSD export directory escapes character_dir")
+    if out_path is None or composite:
+        export_dir.mkdir(parents=True, exist_ok=True)
     default_filename = f"{char_id}-psd2live.psd" if preset_norm == "psd2live" else f"{char_id}-cubism.psd"
     out = out_path or (export_dir / default_filename)
+    if out_path is None:
+        if out.is_symlink() or out.resolve().parent != export_dir.resolve():
+            raise ValueError(f"Refusing linked or out-of-bounds default PSD output: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
     psd.save(str(out))
 
@@ -326,7 +341,10 @@ def pack(
                 if preset_norm == "psd2live"
                 else f"{char_id}-psd-composite-check.png"
             )
-            comp.save(str(export_dir / comp_name), format="PNG")
+            comp_path = export_dir / comp_name
+            if comp_path.is_symlink() or comp_path.resolve().parent != export_dir.resolve():
+                raise ValueError(f"Refusing linked or out-of-bounds composite output: {comp_path}")
+            comp.save(str(comp_path), format="PNG")
 
     try:
         rel = out.resolve().relative_to(character_dir.resolve()).as_posix()

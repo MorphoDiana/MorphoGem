@@ -75,13 +75,33 @@ def _configure_stdio_utf8() -> None:
                 pass
 
 
+def _safe_child(base_dir: Path, rel: object) -> Path | None:
+    """Resolve `rel` strictly inside `base_dir`; reject absolute paths, drive letters and `..`."""
+    if not isinstance(rel, str) or not rel.strip():
+        return None
+    raw = rel.strip()
+    if "\x00" in raw or raw.startswith(("/", "\\")) or ":" in raw:
+        return None
+    p = Path(raw)
+    if p.is_absolute() or p.drive or any(part == ".." for part in p.parts):
+        return None
+    base = base_dir.resolve()
+    try:
+        target = (base / p).resolve()
+        target.relative_to(base)
+    except (OSError, ValueError):
+        return None
+    return target if target != base else None
+
+
 def make_check(cid: str, label: str, passed: bool, detail: str) -> dict:
     return {"id": cid, "label": label, "passed": bool(passed), "detail": detail}
 
 
 def first_existing(char_dir: Path, candidates: list[str]) -> str | None:
     for c in candidates:
-        if c and (char_dir / c).exists():
+        resolved = _safe_child(char_dir, c)
+        if resolved is not None and resolved.is_file():
             return c
     return None
 
@@ -154,8 +174,11 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
     cavity_min = max(48, int(400 * (cw * ch) / (1536 * 2048)))
 
     for layer in layers:
-        p = char_dir / layer["src"]
-        if not p.exists():
+        p = _safe_child(char_dir, layer.get("src"))
+        if p is None:
+            dim_err.append(f"invalid-path:{layer['id']}")
+            continue
+        if not p.is_file():
             dim_err.append(f"missing:{layer['id']}")
             continue
         with Image.open(p) as im:
@@ -372,8 +395,20 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
             )
         )
     else:
-        base, base_alpha = _load_base_for_composite(char_dir / base_rel)
-        if base.shape[:2] != (ch, cw):
+        base_path = _safe_child(char_dir, base_rel)
+        if base_path is None:
+            checks.append(
+                make_check(
+                    "seamless_composite",
+                    "Seamless Default Re-Composite",
+                    False,
+                    f"Base image path escapes character directory: {base_rel!r}.",
+                )
+            )
+            base = None
+        else:
+            base, base_alpha = _load_base_for_composite(base_path)
+        if base is not None and base.shape[:2] != (ch, cw):
             checks.append(
                 make_check(
                     "seamless_composite",
@@ -382,7 +417,7 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
                     f"Base image {base.shape[1]}x{base.shape[0]} != canvas {cw}x{ch}.",
                 )
             )
-        else:
+        elif base is not None:
             comp_rgb = np.full((ch, cw, 3), 255.0, dtype=np.float32)
             comp_a = np.zeros((ch, cw), dtype=np.float32)
             canvas_alpha: dict[str, np.ndarray] = {}
@@ -449,10 +484,11 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
                 )
             )
             if not ok_comp or holes > 0:
-                preview = np.clip(comp_rgb, 0, 255).astype(np.uint8)
-                exp_dir = char_dir / "export"
-                exp_dir.mkdir(parents=True, exist_ok=True)
-                Image.fromarray(preview).save(str(exp_dir / f"{char_id}-recomposite-check.png"), format="PNG")
+                recomp_path = _safe_child(char_dir, f"export/{char_id}-recomposite-check.png")
+                if recomp_path is not None and not recomp_path.is_symlink():
+                    preview = np.clip(comp_rgb, 0, 255).astype(np.uint8)
+                    recomp_path.parent.mkdir(parents=True, exist_ok=True)
+                    Image.fromarray(preview).save(str(recomp_path), format="PNG")
 
     # ---- 9. Motion coverage ----
     motions = rig.get("motions", [])
@@ -484,22 +520,24 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
     mv = rig.get("multiViewHead")
     if mv:
         opt_found.append("multiViewHead")
-        mp = char_dir / mv
-        if not mp.exists():
-            opt_err.append(f"{mv} missing")
+        mp = _safe_child(char_dir, mv)
+        if mp is None or not mp.is_file():
+            opt_err.append(f"{mv} missing or invalid path")
         else:
             hm = json.loads(mp.read_text(encoding="utf-8"))
             cols, rows = hm.get("meshGrid", [0, 0])
             need = (cols + 1) * (rows + 1) * 2
             if hm.get("boneId") not in bone_map:
                 opt_err.append(f"head_morph boneId {hm.get('boneId')} unknown")
-            if not (char_dir / hm.get("frontSrc", "")).exists():
-                opt_err.append("head_morph frontSrc missing")
+            front_p = _safe_child(char_dir, hm.get("frontSrc", ""))
+            if front_p is None or not front_p.is_file():
+                opt_err.append("head_morph frontSrc missing or invalid path")
             for vk, v in (hm.get("views") or {}).items():
                 if vk not in VIEW_KEYS:
                     opt_err.append(f"unknown view key {vk}")
-                if not (char_dir / v.get("src", "")).exists():
-                    opt_err.append(f"view {vk} src missing")
+                vp = _safe_child(char_dir, v.get("src", ""))
+                if vp is None or not vp.is_file():
+                    opt_err.append(f"view {vk} src missing or invalid path")
                 for fk in ("fwdFlow", "revFlow"):
                     if len(v.get(fk, [])) != need:
                         opt_err.append(f"view {vk} {fk} len {len(v.get(fk, []))} != {need}")
@@ -516,9 +554,9 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
         if not rel:
             continue
         opt_found.append(f"lighting.{key}")
-        lp = char_dir / rel
-        if not lp.exists():
-            opt_err.append(f"{rel} missing")
+        lp = _safe_child(char_dir, rel)
+        if lp is None or not lp.is_file():
+            opt_err.append(f"{rel} missing or invalid path")
         else:
             with Image.open(lp) as li:
                 if li.size != (cw, ch):
@@ -528,8 +566,9 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
 
     if rig.get("backdropImage"):
         opt_found.append("backdropImage")
-        if not (char_dir / rig["backdropImage"]).exists():
-            opt_err.append(f"{rig['backdropImage']} missing")
+        bp = _safe_child(char_dir, rig["backdropImage"])
+        if bp is None or not bp.is_file():
+            opt_err.append(f"{rig['backdropImage']} missing or invalid path")
 
     checks.append(
         make_check(
@@ -543,9 +582,9 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
     )
 
     # ---- 11. PSD integrity ----
-    psd_path = char_dir / "export" / f"{char_id}-cubism.psd"
+    psd_path = _safe_child(char_dir, f"export/{char_id}-cubism.psd")
     psd_meta = None
-    if not psd_path.exists():
+    if psd_path is None or not psd_path.is_file():
         checks.append(
             make_check(
                 "psd_integrity",

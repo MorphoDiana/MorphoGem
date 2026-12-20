@@ -33,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -115,17 +116,17 @@ def _scan_dir_for_psd2live(base_dir: Path) -> Path | None:
 
     if os.name == "nt":
         preferred_names = [
-            "psd2live-headless.exe",
-            "psd2live-headless.bat",
-            "psd2live-headless.cmd",
             "psd2live.exe",
+            "PSD2Live.exe",
+            "psd2live-headless.exe",
+            "PSD2Live-headless.exe",
             "psd2live.bat",
             "psd2live.cmd",
-            "PSD2Live-headless.exe",
-            "PSD2Live.exe",
+            "psd2live-headless.bat",
+            "psd2live-headless.cmd",
         ]
     else:
-        preferred_names = ["psd2live-headless", "psd2live", "PSD2Live-headless", "PSD2Live"]
+        preferred_names = ["psd2live", "PSD2Live", "psd2live-headless", "PSD2Live-headless"]
 
     lower_priority = {name.lower(): idx for idx, name in enumerate(preferred_names)}
     found: list[tuple[int, int, Path]] = []
@@ -320,16 +321,16 @@ def _collect_vts_artifacts(vts_dir: Path) -> tuple[dict, dict | None, list[str]]
         return artifacts, parsed_report, extra_warnings
 
     for p in sorted(vts_dir.rglob("*")):
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file():
             continue
         rel = p.relative_to(vts_dir).as_posix()
         low = p.name.lower()
         artifacts["all"].append(rel)
-        if low.endswith(".moc3"):
+        if low.endswith(".moc3") and p.stat().st_size > 0:
             artifacts["moc3"].append(rel)
-        elif low.endswith(".cmo3"):
+        elif low.endswith(".cmo3") and p.stat().st_size > 0:
             artifacts["cmo3"].append(rel)
-        elif low.endswith(".model3.json"):
+        elif low.endswith(".model3.json") and p.stat().st_size > 0:
             artifacts["model3"].append(rel)
         elif low.endswith(".physics3.json"):
             artifacts["physics3"].append(rel)
@@ -346,6 +347,37 @@ def _collect_vts_artifacts(vts_dir: Path) -> tuple[dict, dict | None, list[str]]
                     extra_warnings.append(f"Failed to parse {rel}: {exc}")
 
     return artifacts, parsed_report, extra_warnings
+
+
+_ERROR_LINE_RE = re.compile(
+    r"(exception|error:|illegalargument|missing\s+bundled|missing\s+file|failed|fatal|caused by:)",
+    re.IGNORECASE,
+)
+
+
+def _summarize_psd2live_failure(returncode: int, stderr: str, stdout: str) -> str:
+    """Extract the most actionable top error/exception line instead of tail stack-frame noise."""
+    raw = (stderr or "").strip() or (stdout or "").strip()
+    if not raw:
+        return f"psd2live exited with code {returncode} without producing a .moc3 file"
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    picked = ""
+    for ln in lines:
+        if ln.startswith("at ") or ln.startswith("... "):
+            continue
+        if _ERROR_LINE_RE.search(ln):
+            picked = ln
+            break
+    if not picked:
+        for ln in lines:
+            if not ln.startswith("at ") and not ln.startswith("... "):
+                picked = ln
+                break
+    if not picked:
+        picked = lines[-1]
+    if len(picked) > 320:
+        picked = picked[:317] + "..."
+    return f"psd2live exited with code {returncode}: {picked}"
 
 
 def export_psd2live(
@@ -390,6 +422,7 @@ def export_psd2live(
         else find_psd2live_binary(psd2live_bin, allow_system_discovery=allow_system_discovery)
     )
     compiled_moc3 = False
+    compile_error: str | None = None
     artifacts: dict[str, list[str]] = {
         "moc3": [],
         "cmo3": [],
@@ -403,8 +436,13 @@ def export_psd2live(
     cli_cmd = f'psd2live --input "{psd_filename}" --output "./vts"'
 
     if detected_bin is not None:
-        vts_dir.mkdir(parents=True, exist_ok=True)
         try:
+            if vts_dir.is_symlink() or (vts_dir.exists() and (not vts_dir.is_dir() or any(vts_dir.iterdir()))):
+                # Repeated CLI exports must not reuse or overwrite an older model directory.
+                vts_dir = Path(tempfile.mkdtemp(prefix="vts-", dir=out_dir))
+                warnings.append(f"Previous VTS files preserved. New output: {vts_dir.name}/")
+            vts_dir.mkdir(parents=True, exist_ok=True)
+
             proc = subprocess.run(
                 build_psd2live_command(detected_bin, psd_path, vts_dir),
                 capture_output=True,
@@ -428,19 +466,34 @@ def export_psd2live(
                     except Exception:
                         pass
 
-            if proc.returncode == 0 and artifacts["moc3"]:
+            if proc.returncode == 0 and artifacts["moc3"] and artifacts["model3"]:
                 compiled_moc3 = True
+            elif proc.returncode == 0:
+                compile_error = "Incomplete PSD2Live output: expected non-empty .moc3 and .model3.json"
+                warnings.append(compile_error)
             else:
-                snippet = (proc.stderr or proc.stdout or "").strip()[-400:]
-                warnings.append(
-                    f"psd2live exited with code {proc.returncode}"
-                    + (f": {snippet}" if snippet else " without producing a .moc3 file")
-                )
+                compile_error = _summarize_psd2live_failure(proc.returncode, proc.stderr or "", proc.stdout or "")
+                warnings.append(compile_error)
+
+            # On failed/incomplete runs, remove any stray .cmo3 created in this run's fresh output dir.
+            if not compiled_moc3:
+                for rel in list(artifacts["all"]):
+                    if rel.lower().endswith(".cmo3"):
+                        try:
+                            (vts_dir / rel).unlink()
+                        except OSError:
+                            pass
+                        artifacts["all"].remove(rel)
+                artifacts["cmo3"].clear()
         except Exception as exc:
-            warnings.append(f"psd2live execution failed: {exc}")
+            compile_error = f"psd2live execution failed: {exc}"
+            warnings.append(compile_error)
 
     if not compiled_moc3:
         if not psd_only and detected_bin is None:
+            compile_error = compile_error or (
+                "psd2live CLI not found on this machine; exported PSD2Live-ready PSD only."
+            )
             warnings.append(
                 f"psd2live CLI not found on this machine; exported PSD2Live-ready PSD only. "
                 f"Install from {PSD2LIVE_RELEASES_URL} or set PSD2LIVE_BIN for one-click .moc3 compilation."
@@ -461,7 +514,9 @@ def export_psd2live(
         "ok": True,
         "characterId": char_id,
         "compiledMoc3": compiled_moc3,
-        "psdOnly": bool(psd_only),
+        "hasEditableCmo3": bool(compiled_moc3 and artifacts["cmo3"]),
+        "compileError": compile_error,
+        "psdOnly": bool(psd_only or not compiled_moc3),
         "psd2liveBin": str(detected_bin) if detected_bin else None,
         "psdPath": str(psd_path),
         "psdFilename": psd_filename,

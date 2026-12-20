@@ -112,7 +112,7 @@
    ```
    - 自动按 `--psd2live-bin` → 环境变量 `PSD2LIVE_BIN` → MorphoGem 托管工具目录（`%LOCALAPPDATA%\MorphoGem\tools\psd2live\` / `~/.local/share/MorphoGem/tools/psd2live/`）→ 系统 `PATH` → Windows 常见目录查找本机编译器。
    - 检测到时直接执行 `psd2live --input <psd> --output <outDir>/vts`，汇总 `.moc3` / `.cmo3` / `.model3.json` / `.physics3.json` 及 `*.psd2live.json` 报告。
-   - **方案 A（推荐 · 零 `.exe` 增重、零 GPL 污染）**：由于 `PSD2Live` 为 GPL-3.0 协议且 Windows 无头包约 `75.4 MB`，MorphoGem 不将其硬打包进 `.exe`，而是提供 `GET /api/node-graph/live2d/psd2live/status`、`GET .../progress`、`POST .../install` 一键按需下载接口——用户首次点击 `🎮 导出 VTS (.moc3 / PSD2Live)` 时弹出进度弹窗，自动从官方 GitHub Releases 拉取当前平台 `headless` 包并严格校验 `SHA256SUMS.txt`，原子解压到本地托管目录后即刻自动编译 `.moc3`；也可选择先仅导出规范 PSD。
+   - **方案 A（推荐 · 零 `.exe` 增重、零 GPL 污染）**：由于 `PSD2Live` 为 GPL-3.0 协议，MorphoGem 不将其硬打包进 `.exe`，而是提供 `GET /api/node-graph/live2d/psd2live/status`、`GET .../progress`、`POST .../install` 一键按需下载接口——用户首次点击 `🎮 导出 VTS (.moc3 / PSD2Live)` 时弹出进度弹窗，自动从官方 GitHub Releases 拉取当前平台官方包（Windows 便携版约 `115 MB`、Linux 完整包约 `121 MB`、macOS 无头版约 `75 MB`）并严格校验 `SHA256SUMS.txt` 与内置算法插件完整度，原子解压到本地托管目录后即刻自动编译 `.moc3`；也可选择先仅导出规范 PSD。
    - Web 工作室可通过 `POST /api/node-graph/live2d/export-vts`（头 `x-node-id`、`x-vts-mode: auto|psd-only`）一键触发并下载 ZIP。
 
 ---

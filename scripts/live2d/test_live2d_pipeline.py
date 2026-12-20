@@ -1040,10 +1040,125 @@ def test_whitebox_imaging_and_psd2live() -> dict:
                 except ValueError:
                     pass
 
+        # ---- 7. PR10 backport regressions: characterId/export bounds, audit_rig src bounds, isolated vts/ dir ----
+        import audit_rig  # noqa: E402
+        from unittest import mock  # noqa: E402
+
+        # 7a. pack_cubism_psd rejects malicious characterId (../evil, sub/evil, bad:id, empty)
+        for bad_cid in ("../evil", "..\\evil", "sub/evil", "bad:id", "", "   ", ".."):
+            evil_dir = Path(td) / "evil-cid-char"
+            evil_dir.mkdir(parents=True, exist_ok=True)
+            evil_rig = json.loads((cdir / "rig.json").read_text(encoding="utf-8"))
+            evil_rig["characterId"] = bad_cid
+            (evil_dir / "rig.json").write_text(json.dumps(evil_rig), encoding="utf-8")
+            try:
+                pack_cubism_psd.pack(evil_dir, preset="standard", composite=False)
+                raise AssertionError(f"Expected pack_cubism_psd to reject characterId={bad_cid!r}")
+            except ValueError as exc:
+                assert "characterId" in str(exc)
+        assert not (Path(td) / "evil-cubism.psd").exists()
+
+        # 7b. pack_cubism_psd preserves explicit external --out CLI path
+        ext_out_psd = Path(td) / "explicit-external-out" / "custom.psd"
+        ext_res = pack_cubism_psd.pack(cdir, out_path=ext_out_psd, composite=False, preset="psd2live")
+        assert ext_res["ok"] is True and ext_out_psd.is_file()
+
+        # 7c. pack_cubism_psd rejects symlinked export dir escaping character_dir (when OS allows symlinks)
+        outside_export = Path(td) / "outside_export_target"
+        outside_export.mkdir(parents=True, exist_ok=True)
+        sym_cdir = Path(td) / "sym-export-char"
+        sym_cdir.mkdir(parents=True, exist_ok=True)
+        (sym_cdir / "rig.json").write_text((cdir / "rig.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (sym_cdir / "layers").mkdir(parents=True, exist_ok=True)
+        for lp in (cdir / "layers").glob("*.png"):
+            (sym_cdir / "layers" / lp.name).write_bytes(lp.read_bytes())
+        symlink_supported = False
+        try:
+            os.symlink(str(outside_export), str(sym_cdir / "export"), target_is_directory=True)
+            symlink_supported = True
+        except OSError:
+            symlink_supported = False
+        if symlink_supported:
+            try:
+                pack_cubism_psd.pack(sym_cdir, preset="standard", composite=False)
+                raise AssertionError("Expected pack_cubism_psd to reject symlinked export directory")
+            except ValueError as exc:
+                assert "escapes character_dir" in str(exc)
+
+        # 7d. audit_rig rejects escaping layer src path instead of reading outside character_dir
+        bad_audit_manifest = audit_rig.audit(bad_cdir, min_groups=1, allow_white=set())
+        bad_ca = next(c for c in bad_audit_manifest["cubismAudit"]["checks"] if c["id"] == "canvas_alignment")
+        assert bad_ca["passed"] is False and "invalid-path:" in bad_ca["detail"], (
+            f"Expected audit_rig invalid-path rejection, got: {bad_ca}"
+        )
+
+        # 7e. export_psd2live isolates non-empty vts/ dir, preserves old files, cleans stray .cmo3 on failure
+        stale_out = Path(td) / "stale_vts_out"
+        old_vts = stale_out / "vts"
+        old_vts.mkdir(parents=True, exist_ok=True)
+        (old_vts / "old.moc3").write_bytes(b"OLD_MOC3_PAYLOAD")
+        (old_vts / "old.model3.json").write_text('{"Version": 3}', encoding="utf-8")
+        (old_vts / "old.cmo3").write_bytes(b"OLD_CMO3_PAYLOAD")
+        fake_exe = Path(td) / ("PSD2Live.exe" if os.name == "nt" else "psd2live")
+        fake_exe.write_bytes(b"MOCK_BIN")
+
+        def _mock_fail_with_stray_cmo3(argv, **kwargs):
+            out_idx = argv.index("--output") + 1
+            run_vts_dir = Path(argv[out_idx])
+            (run_vts_dir / "partial.cmo3").write_bytes(b"STRAY_CMO3")
+            return subprocess.CompletedProcess(
+                argv,
+                1,
+                stdout="",
+                stderr="java.lang.IllegalArgumentException: Missing bundled runtime.jar\n\tat com.example.Main.run(Main.java:42)\n",
+            )
+
+        with mock.patch.object(export_psd2live.subprocess, "run", side_effect=_mock_fail_with_stray_cmo3):
+            fail_rep = export_psd2live.export_psd2live(cdir, stale_out, psd2live_bin=fake_exe)
+        assert fail_rep["compiledMoc3"] is False
+        assert fail_rep["hasEditableCmo3"] is False
+        assert fail_rep["psdOnly"] is True
+        assert Path(fail_rep["vtsDir"]).resolve() != old_vts.resolve()
+        assert Path(fail_rep["vtsDir"]).name.startswith("vts-")
+        assert (old_vts / "old.moc3").read_bytes() == b"OLD_MOC3_PAYLOAD"
+        assert (old_vts / "old.cmo3").read_bytes() == b"OLD_CMO3_PAYLOAD"
+        assert not (Path(fail_rep["vtsDir"]) / "partial.cmo3").exists()
+        assert fail_rep["generatedFiles"]["cmo3"] == []
+        assert "Missing bundled runtime.jar" in (fail_rep.get("compileError") or "")
+        assert any("Previous VTS files preserved" in w for w in fail_rep["warnings"])
+
+        # 7f. export_psd2live rejects incomplete RC=0 output (missing .model3.json or empty .moc3)
+        def _mock_incomplete_ok(argv, **kwargs):
+            out_idx = argv.index("--output") + 1
+            run_vts_dir = Path(argv[out_idx])
+            (run_vts_dir / "only.moc3").write_bytes(b"MOC3_ONLY")
+            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+        with mock.patch.object(export_psd2live.subprocess, "run", side_effect=_mock_incomplete_ok):
+            inc_rep = export_psd2live.export_psd2live(cdir, stale_out, psd2live_bin=fake_exe)
+        assert inc_rep["compiledMoc3"] is False
+        assert "Incomplete PSD2Live output" in (inc_rep.get("compileError") or "")
+
+        # 7g. export_psd2live succeeds in isolated dir when both non-empty .moc3 & .model3.json are produced
+        def _mock_full_ok(argv, **kwargs):
+            out_idx = argv.index("--output") + 1
+            run_vts_dir = Path(argv[out_idx])
+            (run_vts_dir / "fresh.moc3").write_bytes(b"FRESH_MOC3")
+            (run_vts_dir / "fresh.model3.json").write_text('{"Version": 3}', encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+        with mock.patch.object(export_psd2live.subprocess, "run", side_effect=_mock_full_ok):
+            ok_rep = export_psd2live.export_psd2live(cdir, stale_out, psd2live_bin=fake_exe)
+        assert ok_rep["compiledMoc3"] is True
+        assert ok_rep["generatedFiles"]["moc3"] == ["fresh.moc3"]
+        assert ok_rep["generatedFiles"]["model3"] == ["fresh.model3.json"]
+        assert Path(ok_rep["vtsDir"]).resolve() != old_vts.resolve()
+        assert (old_vts / "old.moc3").read_bytes() == b"OLD_MOC3_PAYLOAD"
+
         print(
             f"  PASS whitebox imaging & PSD2Live: checker(detect=True/False), sclera(purified), "
             f"split(R/L + 2px seam), ECC diff(centroid=({dxs.mean():.1f},{dys.mean():.1f})), "
-            f"psd2live({len(actual_names)} flat layers, --psd-only + security hardening ok)"
+            f"psd2live({len(actual_names)} flat layers, --psd-only + security/isolation regressions ok)"
         )
         return {
             "checkerConfidence": res_fake_rgb["confidence"],
