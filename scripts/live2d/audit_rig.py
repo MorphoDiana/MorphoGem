@@ -131,7 +131,7 @@ def _dict_list(value: object) -> list[dict]:
 def _num(value: object, default: float = 0.0) -> float:
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return num if np.isfinite(num) else default
 
@@ -152,7 +152,7 @@ def default_opacity_factor(layer: dict, params: dict[str, dict]) -> float:
         try:
             i0, i1 = float(in_rng[0]), float(in_rng[1])
             o0, o1 = float(out_rng[0]), float(out_rng[1])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         t = 0.0 if i1 == i0 else min(1.0, max(0.0, (val - i0) / (i1 - i0)))
         factor *= min(1.0, max(0.0, o0 + (o1 - o0) * t))
@@ -427,7 +427,7 @@ def _grid_min_jacobian(flow: object, cols: int, rows: int, bw: float, bh: float)
     """Minimum normalized triangle Jacobian determinant on a `(cols+1)*(rows+1)` sampled flow grid."""
     try:
         cols, rows = int(cols), int(rows)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if cols < 1 or rows < 1 or bw <= 0 or bh <= 0:
         return None
@@ -436,9 +436,9 @@ def _grid_min_jacobian(flow: object, cols: int, rows: int, bw: float, bh: float)
         return None
     try:
         f = np.asarray(flow, dtype=np.float64)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if not np.isfinite(f).all():
+    if f.ndim != 1 or not np.isfinite(f).all():
         return None
     f = f.reshape(rows + 1, cols + 1, 2)
     dx = float(bw) / cols
@@ -450,6 +450,8 @@ def _grid_min_jacobian(flow: object, cols: int, rows: int, bw: float, bh: float)
     unit = max(1e-9, dx * dy)
     d1 = ((x10 - x00) * (y01 - y00) - (y10 - y00) * (x01 - x00)) / unit
     d2 = ((x11 - x10) * (y01 - y10) - (y11 - y10) * (x01 - x10)) / unit
+    if not np.isfinite(d1).all() or not np.isfinite(d2).all():
+        return None
     return round(float(min(float(d1.min()), float(d2.min()))), 4)
 
 
@@ -503,7 +505,7 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
                     continue
                 try:
                     o0, o1 = float(out[0]), float(out[1])
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
                 if not (np.isfinite(o0) and np.isfinite(o1)):
                     continue
@@ -570,6 +572,7 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
     inverted_views: list[str] = []
     inverted_diags: list[str] = []
     jac_checked = False
+    invalid_views = []
     if hm is not None:
         grid = hm.get("meshGrid")
         bbox = hm.get("bbox")
@@ -577,24 +580,22 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
         if isinstance(grid, list) and len(grid) == 2:
             try:
                 cols, rows = int(grid[0]), int(grid[1])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 cols = rows = None
         bw = bh = None
         if isinstance(bbox, dict):
             try:
                 bw, bh = float(bbox.get("width")), float(bbox.get("height"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 bw = bh = None
         views = hm.get("views") if isinstance(hm.get("views"), dict) else {}
         flows: dict[str, list] = {}
-        if cols and rows and bw and bh and bw > 0 and bh > 0:
-            jac_checked = True
+        if cols and rows and cols > 0 and rows > 0 and bw and bh and bw > 0 and bh > 0 and np.isfinite([bw, bh]).all():
             for vname, vdata in views.items():
-                if not isinstance(vdata, dict):
-                    continue
-                flow = vdata.get("fwdFlow")
+                flow = vdata.get("fwdFlow") if isinstance(vdata, dict) else None
                 det = _grid_min_jacobian(flow, cols, rows, bw, bh)
                 if det is None:
+                    invalid_views.append(str(vname))
                     continue
                 per_view[str(vname)] = det
                 flows[str(vname)] = flow
@@ -622,6 +623,13 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
                             "subject": f"head_morph.diagonals.{key}",
                             "detail": f"50/50 diagonal '{key}' mesh has inverted/folded quads: minJacobianDet={det_d} <= 0.",
                         })
+
+    jac_checked = bool(per_view)
+    if isinstance(hm_rel, str) and hm_rel.strip() and (not jac_checked or invalid_views):
+        warnings.append({
+            "rule": "headMorphJacobian", "severity": "blocking", "subject": hm_rel,
+            "detail": "Missing or invalid head grid / flow data: " + ", ".join(invalid_views),
+        })
 
     # ---- 4. childPerspectiveSync ----
     cps_issues: list[dict] = []
@@ -654,7 +662,7 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
         for tl in torso_layers:
             try:
                 torso_depths.append(float(tl.get("depth", 0.0)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 torso_depths.append(0.0)
         parent_region = _bone_effective_region(torso)
         for child in all_bones:
@@ -679,7 +687,7 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
             for cl in child_layers:
                 try:
                     child_depths.append(float(cl.get("depth", 0.0)))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     child_depths.append(0.0)
             depth_diff = 0.0
             if child_depths and torso_depths:
@@ -707,7 +715,7 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
                 ),
             })
 
-    has_blocking = bool(inverted_views or inverted_diags)
+    has_blocking = any(w["severity"] == "blocking" for w in warnings)
     return {
         "warningCount": len(warnings),
         "hasBlockingIssue": has_blocking,
@@ -724,7 +732,8 @@ def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
             "hairLayers": hair_overlays,
         },
         "headMorphJacobian": {
-            "ok": bool(jac_checked and not inverted_views and not inverted_diags),
+            "ok": bool(jac_checked and not invalid_views and not inverted_views and not inverted_diags),
+            "invalidViews": invalid_views,
             "checked": bool(jac_checked),
             "perView": per_view,
             "diagonals": diagonals_out,
@@ -756,7 +765,9 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
     if not isinstance(rig.get("canvas"), dict) or "width" not in rig["canvas"] or "height" not in rig["canvas"]:
         raise ValueError("rig.json canvas must contain width and height")
     old_manifest: dict = {}
-    manifest_path = char_dir / "manifest.json"
+    manifest_path = _safe_child(char_dir, "manifest.json")
+    if manifest_path is None or (char_dir / "manifest.json").is_symlink():
+        raise ValueError("Unsafe manifest.json path")
     if manifest_path.is_file():
         try:
             loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -771,7 +782,7 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
         raise ValueError("rig.json characterId must not contain path separators or traversal")
     try:
         cw, ch = int(rig["canvas"]["width"]), int(rig["canvas"]["height"])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("rig.json canvas width/height must be integers") from None
     if cw <= 0 or ch <= 0:
         raise ValueError("rig.json canvas width/height must be positive")
@@ -1167,9 +1178,11 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
                 )
                 if not ok_comp or holes > 0:
                     preview = np.clip(comp_rgb, 0, 255).astype(np.uint8)
-                    exp_dir = char_dir / "export"
-                    exp_dir.mkdir(parents=True, exist_ok=True)
-                    Image.fromarray(preview).save(str(exp_dir / f"{char_id}-recomposite-check.png"), format="PNG")
+                    preview_path = _safe_child(char_dir, f"export/{char_id}-recomposite-check.png")
+                    if preview_path is None:
+                        raise ValueError("Unsafe composite preview path")
+                    preview_path.parent.mkdir(parents=True, exist_ok=True)
+                    Image.fromarray(preview).save(str(preview_path), format="PNG")
 
     # ---- 9. Motion coverage ----
     idle_loops = [m for m in motions if m.get("loop") and m.get("category") == "idle"]

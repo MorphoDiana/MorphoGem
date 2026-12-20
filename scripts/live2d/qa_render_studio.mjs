@@ -41,6 +41,7 @@ Options:
   --demo               Force loading the built-in 2.5D demo avatar via window.__morphoLive2D.loadDemo()
   --regression-cases <dir>  Replay every *.json bad-frame regression case inside <dir>
   --fail-on-inversion  Exit non-zero when extreme-pose mesh triangle inversions are detected
+  MGEM_QA_OFFLINE_DEMO=1  Use local CDP pipes and read-only in-process requests for --demo only
   --browser <path>     Explicit Edge/Chrome executable path (or set env CDP_BROWSER)
   --width <px>         Browser viewport width (default: 1280)
   --height <px>        Browser viewport height (default: 900)
@@ -179,41 +180,96 @@ class CdpClient {
       });
     });
 
-    this.ws.addEventListener('message', ev => {
-      let msg;
-      try {
-        msg = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8'));
-      } catch {
-        return;
-      }
-      if (msg.id && this.pending.has(msg.id)) {
-        const entry = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        if (msg.error) {
-          entry.reject(Error(`CDP ${entry.method} error: ${msg.error.message || JSON.stringify(msg.error)}`));
-        } else {
-          entry.resolve(msg.result || {});
-        }
-        return;
-      }
-      if (msg.method) {
-        const cbs = this.listeners.get(msg.method);
-        if (cbs) {
-          for (const cb of cbs) {
-            try { cb(msg.params || {}); } catch {}
-          }
-        }
-      }
-    });
+    this.ws.addEventListener('message', ev => this.receive(ev.data));
+    this.ws.addEventListener('close', () => this.disconnected());
+  }
 
-    this.ws.addEventListener('close', () => {
-      for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.reject(Error('CDP WebSocket closed unexpectedly'));
+  receive(data) {
+    let msg;
+    try {
+      msg = JSON.parse(typeof data === 'string' ? data : Buffer.from(data).toString('utf8'));
+    } catch {
+      return;
+    }
+    if (msg.id && this.pending.has(msg.id)) {
+      const entry = this.pending.get(msg.id);
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) {
+        entry.reject(Error(`CDP ${entry.method} error: ${msg.error.message || JSON.stringify(msg.error)}`));
+      } else {
+        entry.resolve(msg.result || {});
       }
-      this.pending.clear();
+      return;
+    }
+    if (msg.method) {
+      const cbs = this.listeners.get(msg.method);
+      if (cbs) {
+        for (const cb of cbs) {
+          try { cb(msg.params || {}); } catch {}
+        }
+      }
+    }
+  }
+
+  disconnected() {
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(Error('CDP WebSocket closed unexpectedly'));
+    }
+    this.pending.clear();
+  }
+
+  async connectPipe(browser, server, baseUrl) {
+    const [, , , input, output] = browser.stdio;
+    let pending = '';
+    output.setEncoding('utf8');
+    output.on('data', chunk => {
+      const messages = (pending + chunk).split('\0');
+      pending = messages.pop();
+      for (const msg of messages) this.receive(msg);
     });
+    input.on('error', () => this.disconnected());
+    output.on('error', () => this.disconnected());
+    output.on('close', () => {
+      if (this.ws) this.ws.readyState = WebSocket.CLOSED;
+      this.disconnected();
+    });
+    this.ws = {
+      readyState: WebSocket.OPEN,
+      send: raw => input.write(raw + '\0'),
+      close: () => input.end(),
+    };
+    const {targetInfos} = await this.send('Target.getTargets');
+    const page = targetInfos.find(t => t.type === 'page');
+    if (!page) throw Error('Missing Chromium page target');
+    const {sessionId} = await this.send('Target.attachToTarget', {targetId: page.targetId, flatten: true});
+    this.sessionId = sessionId;
+
+    // Run the real local server handlers in process for the built-in demo.
+    // No external requests or write methods are allowed on this transport.
+    this.on('Fetch.requestPaused', ({requestId, request}) => {
+      const url = new URL(request.url);
+      if (url.origin !== new URL(baseUrl).origin || request.method !== 'GET') {
+        this.send('Fetch.failRequest', {requestId, errorReason: 'BlockedByClient'}).catch(() => {});
+        return;
+      }
+      const req = {url: url.pathname + url.search, method: 'GET', headers: {host: url.host}};
+      let responseCode = 200;
+      let responseHeaders = [];
+      server.emit('request', req, {
+        writeHead(code, headers = {}) {
+          responseCode = code;
+          responseHeaders = Object.entries(headers).map(([name, value]) => ({name, value: String(value)}));
+        },
+        end: bytes => {
+          const body = Buffer.from(bytes || '').toString('base64');
+          return this.send('Fetch.fulfillRequest', {requestId, responseCode, responseHeaders, body})
+            .catch(() => {});
+        },
+      });
+    });
+    await this.send('Fetch.enable', {patterns: [{urlPattern: '*'}]});
   }
 
   on(eventName, handler) {
@@ -233,7 +289,8 @@ class CdpClient {
         reject(Error(`CDP timeout (${timeoutMs}ms) calling ${method}`));
       }, timeoutMs);
       this.pending.set(id, {resolve, reject, timer, method});
-      this.ws.send(JSON.stringify({id, method, params}));
+      const sessionId = method === 'Browser.close' ? undefined : this.sessionId;
+      this.ws.send(JSON.stringify({id, method, params, sessionId}));
     });
   }
 
@@ -536,7 +593,7 @@ async function collectMeshInversions(cdp, poseLabel) {
   };
 }
 
-function summarizeMeshInversions(perPose, failOnInversion) {
+export function summarizeMeshInversions(perPose, failOnInversion) {
   const poses = Array.isArray(perPose) ? perPose : [];
   let totalTrianglesChecked = 0;
   let totalInvertedTriangles = 0;
@@ -550,17 +607,16 @@ function summarizeMeshInversions(perPose, failOnInversion) {
       worstPose = p.pose;
     }
   }
-  const cleanPose = poses.length
-    ? poses.map(({available, ...rest}) => rest)
-    : [];
+  const checked = poses.filter(p => p.available && p.totalTriangles > 0);
   return {
-    totalCheckedPoses: poses.length,
+    totalCheckedPoses: checked.length,
+    failed: Boolean(failOnInversion && (!checked.length || checked.length !== poses.length || totalInvertedTriangles > 0)),
     totalTrianglesChecked,
     totalInvertedTriangles,
     maxInvertedInPose,
     worstPose,
     failOnInversion: Boolean(failOnInversion),
-    perPose: cleanPose,
+    perPose: poses,
   };
 }
 
@@ -633,7 +689,7 @@ async function loadRegressionCases(dir) {
   return out;
 }
 
-async function runRegressionCases(cdp, loadedCases) {
+export async function runRegressionCases(cdp, loadedCases) {
   const results = [];
   for (const c of loadedCases) {
     const name = String(c.name || c.file || 'case');
@@ -684,15 +740,11 @@ async function runRegressionCases(cdp, loadedCases) {
       });
       const hitsRaw = await cdp.evalJs(`(() => {
         const api = window.__morphoLive2D || {};
-        if (typeof api.pickLayersAtPoint !== 'function') return [];
-        try {
-          const list = api.pickLayersAtPoint(${point[0]}, ${point[1]});
-          return Array.isArray(list) ? list : [];
-        } catch (err) {
-          return [];
-        }
+        if (typeof api.pickLayersAtPoint !== 'function') throw Error('Layer picker unavailable');
+        return api.pickLayersAtPoint(${point[0]}, ${point[1]});
       })()`);
-      const hits = (Array.isArray(hitsRaw) ? hitsRaw : [])
+      if (!Array.isArray(hitsRaw)) throw Error('Invalid layer picker result');
+      const hits = hitsRaw
         .map(h => ({
           layerId: String(h?.layerId ?? ''),
           name: String(h?.name ?? h?.layerId ?? ''),
@@ -812,12 +864,16 @@ async function main() {
     }
 
     // 3. Launch headless Edge/Chrome with SwiftShader WebGL2 & remote debugging
-    const cdpPort = await getFreePort();
+    const offlineDemo = opts.demo && !opts.url && !opts.project && process.env.MGEM_QA_OFFLINE_DEMO === '1';
+    const cdpPort = offlineDemo ? null : await getFreePort();
     userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-qa-cdp-'));
     const launchArgs = [
-      `--remote-debugging-port=${cdpPort}`,
+      offlineDemo ? '--remote-debugging-pipe' : `--remote-debugging-port=${cdpPort}`,
       `--user-data-dir=${userDataDir}`,
       '--headless=new',
+      // Some Windows test hosts cannot launch a separate software GPU process.
+      ...(offlineDemo
+        ? ['--in-process-gpu', '--single-process', '--disable-background-networking', '--js-flags=--jitless'] : []),
       '--enable-webgl',
       '--use-gl=angle',
       '--use-angle=swiftshader',
@@ -832,7 +888,7 @@ async function main() {
     ];
     browserProc = spawn(browserExe, launchArgs, {
       windowsHide: true,
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: offlineDemo ? ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'ignore', 'pipe'],
     });
     // Drain stderr so an unread pipe can never block the browser, and keep a spawn 'error'
     // listener attached so ENOENT/EACCES surfaces as a rejected launch instead of crashing Node.
@@ -842,9 +898,14 @@ async function main() {
     });
     spawnFailure.catch(() => {});
 
-    const wsUrl = await Promise.race([waitForCdpTarget(cdpPort, 15000), spawnFailure]);
-    cdp = new CdpClient(wsUrl);
-    await cdp.connect(10000);
+    if (offlineDemo) {
+      cdp = new CdpClient(null);
+      await Promise.race([cdp.connectPipe(browserProc, tempServer, baseUrl), spawnFailure]);
+    } else {
+      const wsUrl = await Promise.race([waitForCdpTarget(cdpPort, 15000), spawnFailure]);
+      cdp = new CdpClient(wsUrl);
+      await cdp.connect(10000);
+    }
 
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
@@ -1193,7 +1254,7 @@ async function main() {
 
     const meshInversions = summarizeMeshInversions(meshInversionPoses, opts.failOnInversion);
     const regressionFailed = Boolean(regressionCases && (regressionCases.failed > 0 || regressionCases.loadErrors.length > 0));
-    const inversionFailed = Boolean(opts.failOnInversion && meshInversions.totalInvertedTriangles > 0);
+    const inversionFailed = meshInversions.failed;
 
     // 10. Collect hook console errors & build final QA report
     const hookConsoleErrors = await cdp.evalJs(`(() => {
@@ -1227,6 +1288,7 @@ async function main() {
 
     const report = {
       ok: reportOk,
+      offlineDemo,
       startedAt,
       finishedAt: new Date().toISOString(),
       url: baseUrl,
@@ -1317,6 +1379,6 @@ async function main() {
   }
 }
 
-main().then(code => {
-  process.exit(code);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().then(code => process.exit(code));
+}

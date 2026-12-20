@@ -992,9 +992,9 @@ def test_whitebox_imaging_and_psd2live() -> dict:
         ) is True
         # Binding-driven defaultOpacity=0.0 differential layers (mouth_cavity / eye_closed) must export opaque for PSD2Live
         assert _pcp._resolve_psd2live_layer_opacity(
-            {"id": "mouth_cavity", "defaultOpacity": 0.0, "bindings": [{"param": "ParamMouthOpenY", "property": "opacity", "inputRange": [0.1, 0.3], "outputRange": [0, 1]}]}
+            {"id": "mouth_cavity", "defaultOpacity": 0.0, "bindings": [{"param": "ParamMouthOpenY", "property": "opacity", "inputRange": [0.1, 0.3], "outputRange": [0, 1]}]}, "mouth open"
         ) == 255
-        assert _pcp._resolve_psd2live_layer_opacity({"id": "shadow", "defaultOpacity": 0.5, "bindings": []}) == 128
+        assert _pcp._resolve_psd2live_layer_opacity({"id": "shadow", "defaultOpacity": 0.5, "bindings": []}, "shadow") == 128
 
         # Test --all-visible clears hiddenLayerWarning and sets all layers visible
         _, p2l_vis_out, _ = run_cli(
@@ -2160,6 +2160,220 @@ def input_clean_manifest(own_dir: Path) -> Path:
     return p
 
 
+def test_export_boundaries() -> dict:
+    from unittest.mock import patch
+    import export_psd2live as exp
+    import pack_cubism_psd as pack
+    import align_check
+    import audit_rig
+
+    binding = {"param": "p", "property": "opacity", "inputRange": [0, 1], "outputRange": [0, 0.8]}
+    layer = {"defaultOpacity": 0, "bindings": [binding]}
+    opacity = pack._resolve_psd2live_layer_opacity
+    for name in ("mouth open", "mouth close", "eye close_r", "eye close_l", "tongue", "tooth-t", "tooth-b"):
+        assert opacity({"defaultOpacity": 0}, name) == 255
+        assert opacity(layer, name) == 204
+        assert opacity(dict(layer, defaultOpacity=0.01), name) == 204
+        assert opacity(dict(layer, defaultOpacity=0.5), name) == 128
+    for name in ("blush", "facedetail", "sweat", "eye close_r glow", "red_eye", "mouth open 2"):
+        assert opacity(dict(layer, id="mouth_a"), name) == 0
+        assert opacity(dict(layer, defaultOpacity=0.01), name) == 3
+    assert opacity(layer, "Tongue") == 204
+    assert opacity(layer, pack.map_psd2live_layer_name({"id": "mouth_closed"}, set())) == 0
+    assert opacity(layer, pack.map_psd2live_layer_name({"id": "mouth_closed"}, set(), has_open_mouth=True)) == 204
+    aux = {"id": "mouth_o", "bindings": [binding]}
+    assert not pack._is_rest_invisible_aux_diff(aux, {})
+    assert not pack._is_rest_invisible_aux_diff(dict(aux, defaultOpacity=0, defaultVisible=False,
+                                                      psd2liveName="sweat"), {})
+    assert not pack._is_rest_invisible_aux_diff(aux, {"p": None})
+    assert not pack._is_rest_invisible_aux_diff(dict(aux, psd2liveName="mouth open"), {"p": 0})
+    assert pack._is_rest_invisible_aux_diff(dict(aux, bindings=[dict(binding, inputRange=[1, 0])]), {"p": 1})
+
+    for ext in (".bat", ".cmd", ".exe", ".jar"):
+        for name in ("--target", "@args", "x/y", ".", "..", "x&y", "x!a!", "%TEMP%", "a b", "a\n", 'a"b', "a^b"):
+            try:
+                exp.build_psd2live_command(Path("cli" + ext), Path("a.psd"), Path("out"), model_name=name)
+            except ValueError:
+                continue
+            raise AssertionError(f"unsafe model name accepted: {name!r}")
+        argv = exp.build_psd2live_command(Path("cli" + ext), Path("测试 a.psd"), Path("out"), model_name="小千_1")
+        assert argv[-2:] == ["--name", "小千_1"]
+    assert exp._safe_stem("$(invalid)&x") == "invalid_x"
+    assert exp._legacy_cli_required(subprocess.CompletedProcess([], 2, "", "CLI syntax error"))
+    assert exp._legacy_cli_required(subprocess.CompletedProcess([], 0, "Usage: old-cli", ""))
+    assert exp._legacy_cli_required(subprocess.CompletedProcess([], 1, "", "UNRECOGNIZED flag"))
+    assert not exp._legacy_cli_required(subprocess.CompletedProcess([], 1, "", "Missing bundled runtime.jar"))
+    assert "--include-cmo3" in exp._build_readme_text("demo.psd", "abc")
+    for ext in (".bat", ".cmd"):
+        binary, psd, dest = Path("cli" + ext), Path("test a.psd"), Path("out")
+        with patch.object(exp.os, "name", "nt"), patch.object(
+                exp, "_assert_safe_cmd_batch_arg", wraps=exp._assert_safe_cmd_batch_arg) as validate:
+            argv = exp.build_psd2live_command(binary, psd, dest, target="cmo3", model_name="小千_1")
+            validate.assert_any_call("小千_1", "model_name")
+            assert argv[-8:] == ["export", str(psd), "--target", "cmo3", "--output", str(dest), "--name", "小千_1"]
+
+    assert not exp._legacy_cli_required(subprocess.CompletedProcess([], 1, "", "Failed to load PSD"))
+    assert exp._legacy_cli_required(subprocess.CompletedProcess([], 1, "", "Unrecognized option --target"))
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        path = root / "demo.vtube.json"
+        settings = [
+            {"OutputLive2D": "ParamAngleX", "OutputRangeLower": 80, "OutputRangeUpper": 60},
+            {"OutputLive2D": "ParamAngleY", "OutputRangeLower": 45, "OutputRangeUpper": -45},
+            {"OutputLive2D": "ParamEyeLOpen", "OutputRangeLower": False, "ClampInput": "false"},
+            {"OutputLive2D": "ParamEyeROpen", "OutputRangeLower": "bad", "OutputRangeUpper": "0.6"},
+            {"OutputLive2D": "ParamMouthOpenY", "OutputRangeLower": -1, "OutputRangeUpper": float("nan")},
+            {"OutputLive2D": "Custom", "ClampInput": False},
+        ]
+        path.write_text(json.dumps({"ParameterSettings": settings}), encoding="utf-8-sig")
+        (root / "other.vtube.json").write_text("[]", encoding="utf-8")
+        assert exp._harden_vtube_json_clamps(root) == [path.name]
+        got = json.loads(path.read_text(encoding="utf-8"))["ParameterSettings"]
+        assert [(p["OutputRangeLower"], p["OutputRangeUpper"]) for p in got[:-1]] == [
+            (30, 30), (20, -20), (0, 1), (0, 0.6), (0, 1)]
+        assert all(p["ClampInput"] is True and p["ClampOutput"] is True for p in got[:-1])
+        assert got[-1] == settings[-1] and not exp._harden_vtube_json_clamps(root)
+
+        all_params = dict(exp._VTS_OUTPUT_SAFETY_LIMITS, ParamEyeBallLeftX=(-0.85, 0.85))
+        path.write_text(json.dumps({"ParameterSettings": [
+            {"OutputLive2D": key, "OutputRangeLower": 100, "OutputRangeUpper": -100, "ClampOutput": "true"}
+            for key in all_params
+        ]}), encoding="utf-8")
+        assert exp._harden_vtube_json_clamps(root) == [path.name]
+        for param in json.loads(path.read_text(encoding="utf-8"))["ParameterSettings"]:
+            lo, hi = all_params[param["OutputLive2D"]]
+            assert (param["OutputRangeLower"], param["OutputRangeUpper"]) == (hi, lo)
+            assert param["ClampInput"] is True and param["ClampOutput"] is True
+
+        tex = root / "layer.png"
+        Image.new("RGBA", (2, 2), (20, 40, 60, 255)).save(tex)
+        rig_path = root / "rig.json"
+        rig = {"characterId": "小千", "canvas": {"width": 8, "height": 8},
+               "parameters": [{"id": "p"}], "layers": [
+                   dict(layer, id=lid, src=tex.name, zIndex=i, bbox={"x": 0, "y": 0, "width": 2, "height": 2})
+                   for i, lid in enumerate(("mouth_cavity", "mouth_tongue", "blush", "eye_l_closed", "eye_r_closed"))]}
+        rig_path.write_text(json.dumps(rig), encoding="utf-8")
+        result = pack.pack(root, preset="psd2live", composite=False)
+        reopened = pack.PSDImage.open(root / result["path"])
+        assert {l.name: l.opacity for l in reopened} == {
+            "mouth open": 204, "tongue": 204, "facedetail": 0, "eye close_l": 204, "eye close_r": 204}
+
+        def fake_cli(argv, **kwargs):
+            if "export" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "Unknown command: export")
+            dest = Path(argv[argv.index("--output") + 1])
+            (dest / "mock.moc3").write_bytes(b"mock")
+            (dest / "mock.model3.json").write_text("{}", encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch.object(exp, "find_psd2live_binary", return_value=Path("mock.exe")), \
+                patch.object(exp.subprocess, "run", side_effect=fake_cli) as run:
+            first = exp.export_psd2live(root, root / "out")
+            assert first["compiledMoc3"] and not first["hasEditableCmo3"] and run.call_count == 2
+            assert run.call_args.args[0][1:] == ["--input", first["psdPath"], "--output", first["vtsDir"]]
+            run.side_effect = None
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            second = exp.export_psd2live(root, root / "out")
+            assert not second["compiledMoc3"] and second["psdOnly"] and run.call_count == 3
+            assert first["vtsDir"] != second["vtsDir"]
+            assert (Path(first["vtsDir"]) / "mock.moc3").read_bytes() == b"mock"
+
+            def incomplete(argv, **kwargs):
+                (Path(argv[argv.index("--output") + 1]) / "mock.moc3").write_bytes(b"x")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            run.side_effect = incomplete
+            assert not exp.export_psd2live(root, root / "incomplete")["compiledMoc3"]
+
+        def modern(argv, **kwargs):
+            target = argv[argv.index("--target") + 1]
+            dest = Path(argv[argv.index("--output") + 1])
+            if target == "vtube-studio":
+                (dest / "mock.moc3").write_bytes(b"ok")
+                (dest / "mock.model3.json").write_text("{}", encoding="utf-8")
+                if dest.parent.name == "light":
+                    (dest / "extra.CMO3").write_bytes(b"unexpected")
+            elif target == "cmo3":
+                (dest / "edit.cmo3").write_bytes(b"editable")
+                if dest.parent.name == "optional-error":
+                    return subprocess.CompletedProcess(argv, 1, "", "unsupported target")
+            return subprocess.CompletedProcess(argv, 0, "Usage: informational", "")
+
+        with patch.object(exp, "find_psd2live_binary", return_value=Path("mock.exe")), \
+                patch.object(exp.subprocess, "run", side_effect=modern) as run:
+            light = exp.export_psd2live(root, root / "light")
+            assert light["compiledMoc3"] and not light["hasEditableCmo3"] and run.call_count == 1
+            assert not (Path(light["vtsDir"]) / "extra.CMO3").exists()
+            assert "extra.CMO3" not in light["generatedFiles"]["all"]
+            both = exp.export_psd2live(root, root / "both", include_cmo3=True)
+            assert both["compiledMoc3"] and both["hasEditableCmo3"] and run.call_count == 3
+            assert both["generatedFiles"]["cmo3"] == ["edit.cmo3"]
+            assert run.call_args.args[0][1:] == [
+                "export", both["psdPath"], "--target", "cmo3", "--output", both["vtsDir"], "--name", "小千"]
+            failed = exp.export_psd2live(root, root / "optional-error", include_cmo3=True)
+            assert failed["compiledMoc3"] and not failed["hasEditableCmo3"] and failed["warnings"]
+            run.side_effect = fake_cli
+            fallback = exp.export_psd2live(root, root / "oldcli", include_cmo3=True)
+            assert fallback["compiledMoc3"] and not fallback["hasEditableCmo3"] and run.call_count == 7
+            assert any("--target cmo3" in msg for msg in fallback["warnings"])
+            run.side_effect = modern
+            cli_out = root / "cli"
+            with patch.object(exp.sys, "argv", ["export_psd2live.py", "--character-dir", str(root),
+                                                 "--out-dir", str(cli_out), "--include-cmo3"]), \
+                    patch("builtins.print"):
+                assert exp.main() == 0
+            assert json.loads((cli_out / "vts_export_report.json").read_text(encoding="utf-8"))["hasEditableCmo3"]
+
+            def incomplete_fallback(argv, **kwargs):
+                dest = Path(argv[argv.index("--output") + 1])
+                if "export" in argv:
+                    (dest / "partial.model3.json").write_text("{}", encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 2, "", "syntax error")
+                (dest / "partial.moc3").write_bytes(b"x")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            run.side_effect = incomplete_fallback
+            assert not exp.export_psd2live(root, root / "partial")["compiledMoc3"]
+
+        with patch.object(Path, "is_symlink", return_value=True):
+            try:
+                audit_rig.audit(root, 1, set())
+                raise AssertionError("Linked manifest should fail the audit")
+            except ValueError as exc:
+                assert "manifest.json" in str(exc)
+        with patch.object(align_check, "_safe_child", side_effect=ValueError("unsafe linked path")):
+            assert not align_check.check_layer_overlaps(root)["ok"]
+
+        for change in ({"characterId": "../escape"}, {"canvas": {"width": 2**30, "height": 8}}):
+            rig_path.write_text(json.dumps(dict(rig, **change)), encoding="utf-8")
+            try:
+                pack.pack(root, preset="psd2live")
+                raise AssertionError("Invalid pack output path or canvas was accepted")
+            except ValueError:
+                pass
+        assert not align_check.check_layer_overlaps(root)["ok"]
+        rig["layers"][0]["bbox"]["width"] = 2**30
+        rig_path.write_text(json.dumps(rig), encoding="utf-8")
+        assert not align_check.check_layer_overlaps(root)["ok"]
+
+        manifest = root / "ownership.json"
+        manifest.write_text(json.dumps({"checks": [{"owner": tex.name, "mask": "mask.png"}]}), encoding="utf-8")
+        for value in (0, 255):
+            Image.new("L", (2, 2), value).save(root / "mask.png")
+            assert not align_check.verify_layer_ownership(manifest)["allPass"]
+        pal = Image.new("P", (2, 2), 1)
+        pal.putpalette([0, 0, 0, 255, 0, 0])
+        pal.save(root / "mask.png")
+        assert align_check.verify_layer_ownership(manifest)["allPass"]
+        for flow in ([1], [[1, 2]] * 8, [float("nan")] * 8):
+            hm = {"meshGrid": [1, 1], "bbox": {"width": 2, "height": 2}, "views": {"left": {"fwdFlow": flow}}}
+            (root / "hm.json").write_text(json.dumps(hm), encoding="utf-8")
+            diag = audit_rig.build_stability_diagnostics(root, {"multiViewHead": "hm.json"})
+            assert diag["hasBlockingIssue"] and not diag["headMorphJacobian"]["ok"]
+    return {"mockCli": True, "psdReadback": True, "invalidMetadata": True}
+
+
 def main() -> int:
     _configure_stdio_utf8()
     results = {
@@ -2167,6 +2381,7 @@ def main() -> int:
         "doctor": {k: v["version"] for k, v in test_doctor().items()},
         "live2dPipeline": test_full_live2d_pipeline(),
         "whiteboxImagingAndPsd2Live": test_whitebox_imaging_and_psd2live(),
+        "exportBoundaries": test_export_boundaries(),
         "skillTemplates": test_skill_templates(),
         "package2OverlapOwnershipCapability": test_package2_overlap_ownership_capability(),
         "package3StabilityAndGuards": test_package3_stability_and_guards(),

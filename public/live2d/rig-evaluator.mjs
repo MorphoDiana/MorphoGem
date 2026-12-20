@@ -352,6 +352,9 @@ export function buildGrid(bbox, cols = 8, rows = 8) {
   const cCount = Math.max(1, Math.round(cols || 1));
   const rCount = Math.max(1, Math.round(rows || 1));
   const count = (cCount + 1) * (rCount + 1);
+  if (!Number.isSafeInteger(count) || count > 1024 * 1024) {
+    throw new RangeError('Invalid or oversized meshGrid');
+  }
   const rest = new Float32Array(count * 2);
   const uvs = new Float32Array(count * 2);
   const indices = new Uint32Array(cCount * rCount * 6);

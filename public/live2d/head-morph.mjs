@@ -23,6 +23,11 @@ export function validateHeadMorphData(data) {
     throw new Error('Invalid head_morph.json: missing bbox or meshGrid');
   }
   const [cols, rows] = data.meshGrid;
+  const { x, y, width, height } = data.bbox;
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0 ||
+      ![cols, rows].every(n => Number.isSafeInteger(n) && n > 0)) {
+    throw new Error('Invalid head_morph.json: invalid bbox or meshGrid');
+  }
   const expectedLen = (cols + 1) * (rows + 1) * 2;
   if (!data.views || typeof data.views !== 'object') {
     throw new Error('Invalid head_morph.json: missing views');
@@ -36,6 +41,9 @@ export function validateHeadMorphData(data) {
     }
     if (view.revFlow && (!Array.isArray(view.revFlow) || view.revFlow.length !== expectedLen)) {
       throw new Error(`Invalid head_morph.json: view "${name}" revFlow does not match ${cols}x${rows} grid`);
+    }
+    if (!view.fwdFlow.every(Number.isFinite) || (view.revFlow && !view.revFlow.every(Number.isFinite))) {
+      throw new Error('Invalid head_morph.json: non-finite flow');
     }
     validViewCount++;
   }

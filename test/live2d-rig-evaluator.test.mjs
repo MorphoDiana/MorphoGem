@@ -5,11 +5,15 @@ import assert from 'node:assert/strict';
 import {
   IDENTITY,
   boneRegions,
+  buildGrid,
   deformLayer,
   evaluateBones,
   evaluateChannels,
 } from '../public/live2d/rig-evaluator.mjs';
 import { HEAD_MORPH_PADDING, MultiViewHeadMorph } from '../public/live2d/head-morph.mjs';
+
+import {WebGL2Live2DRenderer} from '../public/live2d/renderer-webgl2.mjs';
+import {summarizeMeshInversions, runRegressionCases} from '../scripts/live2d/qa_render_studio.mjs';
 
 const DEG = Math.PI / 180;
 
@@ -282,4 +286,160 @@ test('MultiViewHeadMorph.sampleFlowDisplacement: outside bbox smoothly tapers an
   const expectedFalloff = 1 - (3 * 0.25 * 0.25 - 2 * 0.25 * 0.25 * 0.25);
   assert.ok(Math.abs(top.dx - 4 * expectedFalloff) < 1e-6, `top.dx=${top.dx} expected=${4 * expectedFalloff}`);
   assert.ok(Math.abs(top.dy - 2 * expectedFalloff) < 1e-6);
+});
+
+function mockScene() {
+  const draws = [];
+  const textures = new Map();
+  let mode, fbo, unit, vao;
+  const gl = new Proxy({
+    activeTexture(u) { unit = u; },
+    bindTexture(_, tex) { textures.set(unit, tex); },
+    bindVertexArray(v) { vao = v; },
+    bindFramebuffer(_, target) { fbo = target; },
+    uniform1i(key, val) { if (key === 'mode') mode = val; },
+    drawElements() { draws.push({fbo, vao, mode, hairMask: textures.get('TEXTURE2')}); },
+  }, {get: (obj, key) => obj[key] ?? (/^[A-Z]/.test(key) ? key : () => {})});
+  const canvas = {width: 10, height: 10};
+  const target = name => ({...canvas, fbo: name, tex: name + '-texture'});
+  const layerEntries = ['mask', 'eye_r_lash', 'hair_front'].map((id, zIndex) => {
+    const bbox = {x: 0, y: 0, ...canvas};
+    const mesh = buildGrid(bbox, 1, 1);
+    return {
+      layer: {id, bbox, zIndex, clipTo: zIndex === 1 ? 'mask' : null},
+      rest: mesh.rest, positions: mesh.rest.slice(), tex: id,
+      mesh: {...mesh, vao: id, indexCount: 6, wireVao: id + '-wire', wireCount: 6},
+      cpuAlpha: {width: 2, height: 1, data: new Uint8Array(zIndex === 0 ? [0, 255] : [255, 255])},
+    };
+  });
+  const renderer = Object.assign(Object.create(WebGL2Live2DRenderer.prototype), {
+    gl, canvas, layerEntries, rig: {canvas, bones: []}, defaults: {}, zoom: 1, panX: 0, panY: 0,
+    layerById: new Map(layerEntries.map(e => [e.layer.id, e])), hiddenLayers: new Set(), regions: new Map(),
+    debugChannel: 'color', tempLayerOpacities: new Map(), lighting: {}, seeThroughEnabled: true,
+    uLayer: {uMode: 'mode'}, uLight: {}, uLine: {}, clipMaskTarget: target('clip'),
+    shadowCastTarget: target('cast'), shadowRecvTarget: target('recv'), sceneTarget: target('scene'),
+  });
+  return {renderer, draws, textures};
+}
+
+test('Alt picker uses the final texel and the deformed clip mask including Solo opacity', () => {
+  const {renderer} = mockScene();
+  renderer.setLayerPreviewOverrides({soloLayerId: 'eye_r_lash', opacityMultipliers: {mask: 0.5, eye_r_lash: 0.8}});
+  renderer.render();
+  assert.deepEqual(renderer.pickLayersAtCanvasPoint(2, 5), []);
+  const hits = renderer.pickLayersAtCanvasPoint(8, 5);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].alpha, 0.4);
+  assert.equal(hits[0].layerId, 'eye_r_lash');
+  renderer.hiddenLayers.add('mask');
+  renderer.render();
+  assert.deepEqual(renderer.pickLayersAtCanvasPoint(8, 5), []);
+});
+
+test('see-through binds hair coverage separately from eyelash clip, then releases all texture units', () => {
+  const {renderer, draws, textures} = mockScene();
+  renderer.render();
+  assert.ok(draws.some(d => d.fbo === 'recv' && d.vao === 'hair_front'));
+  assert.deepEqual(draws.filter(d => d.mode === 5), [
+    {fbo: null, vao: 'eye_r_lash', mode: 5, hairMask: 'recv-texture'},
+  ]);
+  assert.ok([...textures.values()].every(tex => tex === null));
+  for (const channel of ['depth', 'normals', 'color']) {
+    draws.length = 0;
+    renderer.setDebugChannel(channel);
+    renderer.setSeeThrough(false);
+    renderer.render();
+    assert.equal(draws.some(d => d.mode === 5), false);
+    assert.equal(draws.some(d => d.mode === 4), channel === 'depth');
+    assert.ok([...textures.values()].every(tex => tex === null));
+  }
+});
+
+test('Solo and depth fallback preserve baked layers and exclude other mesh wires', t => {
+  const {renderer, draws} = mockScene();
+  renderer.enableHeadMorph = true;
+  renderer.headMorphGpu = {};
+  renderer.headMorph = {isBakedLayer: () => true, update() { assert.fail('baked quad leaked'); }};
+  renderer.setDebugChannel('depth');
+  renderer.render();
+  renderer.setDebugChannel('color');
+  renderer.setLayerPreviewOverrides({opacityMultipliers: {mask: 0.4}});
+  renderer.render();
+  renderer.setLayerPreviewOverrides({soloLayerId: 'mask', opacityMultipliers: {}});
+  renderer.viewMode = 'mesh';
+  globalThis.window = {devicePixelRatio: 1};
+  t.after(() => { delete globalThis.window; });
+  renderer.render();
+  assert.deepEqual(draws.filter(d => d.vao?.endsWith('-wire')).map(d => d.vao), ['mask-wire']);
+});
+
+test('export ignores preview overrides, restoring them even on renderer failure', () => {
+  const {renderer} = mockScene();
+  renderer.setDebugChannel('depth');
+  renderer.setLayerPreviewOverrides({soloLayerId: 'mask', opacityMultipliers: {mask: 0.2}});
+  const before = renderer.getLayerPreviewOverrides();
+  renderer.render = () => {
+    assert.equal(renderer.debugChannel, 'color');
+    assert.deepEqual(renderer.getLayerPreviewOverrides(), {soloLayerId: null, opacityMultipliers: {}});
+    throw Error('mock failure');
+  };
+  assert.throws(() => renderer._renderExportFrame({}, {}), /mock failure/);
+  assert.equal(renderer.debugChannel, 'depth');
+  assert.deepEqual(renderer.getLayerPreviewOverrides(), before);
+});
+
+test('strict QA cannot pass on absent inversion data or malformed negative-only picker results', async () => {
+  const pose = {available: true, totalTriangles: 2, invertedCount: 0};
+  assert.equal(summarizeMeshInversions([pose], true).failed, false);
+  assert.equal(summarizeMeshInversions([{...pose, available: false}], true).failed, true);
+  assert.equal(summarizeMeshInversions([], true).failed, true);
+  assert.equal(summarizeMeshInversions([{...pose, invertedCount: 1}], true).failed, true);
+  const run = await runRegressionCases({evalJs: async () => null}, [{point: [1, 1], forbidLayers: ['hidden']}]);
+  assert.equal(run.failed, 1);
+  assert.match(run.results[0].error, /Invalid layer picker/);
+});
+
+test('reject oversized mesh allocations and invalid head geometry before sampling', () => {
+  const data = makeHeadMorphData();
+  assert.throws(() => buildGrid(data.bbox, 100000, 100000), /oversized/);
+  assert.throws(() => new MultiViewHeadMorph({...data, meshGrid: [-1, 500]}), /meshGrid/);
+  assert.throws(() => new MultiViewHeadMorph({...data, bbox: {...data.bbox, width: 0}}), /bbox/);
+  data.views.left.fwdFlow[0] = NaN;
+  assert.throws(() => new MultiViewHeadMorph(data), /non-finite/);
+});
+
+test('offscreen frame does not replace live Solo hit data', () => {
+  const {renderer} = mockScene();
+  renderer.setLayerPreviewOverrides({soloLayerId: 'mask'});
+  renderer.render();
+  const before = renderer.pickLayersAtCanvasPoint(8, 5);
+  renderer._renderExportFrame({}, {forceStageMode: true});
+  assert.deepEqual(renderer.pickLayersAtCanvasPoint(8, 5), before);
+});
+
+test('exploded Solo keeps its projected mask without displaying the mask as artwork', () => {
+  const {renderer, draws} = mockScene();
+  Object.assign(renderer, {
+    viewMode: 'exploded', explodedSpread: 1, explodedOrbit: 0, uGlass: {},
+    glassGridCols: 1, glassGridRows: 1, glassMesh: {}, glassPositions: new Float32Array(8),
+  });
+  for (const entry of renderer.layerEntries) entry.explodedPositions = entry.rest.slice();
+  renderer.setLayerPreviewOverrides({soloLayerId: 'eye_r_lash'});
+  renderer.render();
+  assert.equal(renderer.layerById.get('mask').lastVisible, false);
+  assert.equal(renderer.layerById.get('eye_r_lash').lastVisible, true);
+  assert.ok(draws.some(d => d.vao === 'mask' && d.fbo === 'clip'));
+  renderer.hiddenLayers.add('mask');
+  renderer.render();
+  assert.equal(renderer.layerById.get('eye_r_lash').lastVisible, false);
+});
+
+test('viewport HTML writes contain only constant markup or empty strings', async () => {
+  const {readFile} = await import('node:fs/promises');
+  const src = await readFile(new URL('../public/viewport-2d.mjs', import.meta.url), 'utf8');
+  const stripped = src.replace(/root\.innerHTML = `([^`]*)`;/g, (_, markup) => {
+    assert.ok(!markup.includes('${'));
+    return '';
+  }).replace(/\.innerHTML = '';/g, '');
+  assert.doesNotMatch(stripped, /\.(innerHTML|outerHTML|insertAdjacentHTML)\b/);
 });

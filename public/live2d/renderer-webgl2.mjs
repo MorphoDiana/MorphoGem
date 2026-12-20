@@ -45,6 +45,7 @@ out vec4 oColor;
 
 uniform sampler2D uTex;
 uniform sampler2D uMask;
+uniform sampler2D uHairMask;
 uniform float uAlpha;
 uniform int uMode; // 0 = normal/screen/multiply, 2 = alpha-mask write, 3 = cast-shadow tint
 uniform int uUseMask;
@@ -88,6 +89,7 @@ void main() {
     oColor = vec4(uTint * a, a);
     return;
   }
+  if (uMode == 5) maskA *= texture(uHairMask, vScr).a;
   c.rgb *= uTint;
   c *= (uAlpha * maskA);
   oColor = c;
@@ -474,17 +476,17 @@ function buildAllPointIndices(cols, rows) {
 
 // See-through front-hair overlay pass classification patterns
 const FRONT_HAIR_RE = /^(hair_front|hair_bangs|front_hair|hair_side_[lr]|side_hair_[lr]|bangs)/i;
-const EYE_LASH_RE = /^(eye_[lr]_lash|eye_[lr]_lashes|eyelash|lash)/i;
+const EYE_LASH_RE = /^(eye_[lr]_(?:eye)?lash|eye_[lr]_upper_lid|eyelash|lash)/i;
 const BROW_RE = /^(brow_[lr]|eyebrow)/i;
 
 /**
  * Build a compact CPU alpha-only cache for one layer image (gracefully returns null if unavailable).
  */
-function buildLayerAlphaCache(img) {
+function buildLayerAlphaCache(img, budget) {
   if (typeof document === 'undefined' || !img) return null;
   const w = img.naturalWidth || img.videoWidth || img.width || 0;
   const h = img.naturalHeight || img.videoHeight || img.height || 0;
-  if (w < 1 || h < 1) return null;
+  if (w < 1 || h < 1 || w * h > Math.min(budget, 16 * 1024 * 1024)) return null;
   try {
     const canvas = document.createElement('canvas');
     canvas.width = w;
@@ -750,6 +752,7 @@ export class WebGL2Live2DRenderer {
       uView: gl.getUniformLocation(this.layerProg, 'uView'),
       uTex: gl.getUniformLocation(this.layerProg, 'uTex'),
       uMask: gl.getUniformLocation(this.layerProg, 'uMask'),
+      uHairMask: gl.getUniformLocation(this.layerProg, 'uHairMask'),
       uAlpha: gl.getUniformLocation(this.layerProg, 'uAlpha'),
       uMode: gl.getUniformLocation(this.layerProg, 'uMode'),
       uUseMask: gl.getUniformLocation(this.layerProg, 'uUseMask'),
@@ -1068,6 +1071,7 @@ export class WebGL2Live2DRenderer {
     this.regions = boneRegions(rig.layers || [], rig.bones || []);
 
     const sortedLayers = [...(rig.layers || [])].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+    let alphaBudget = 64 * 1024 * 1024;
     for (const layer of sortedLayers) {
       const img = layerImages?.get(layer.id) || layerImages?.get(layer.src);
       if (!img) continue;
@@ -1092,11 +1096,11 @@ export class WebGL2Live2DRenderer {
         visible: layer.defaultVisible !== false,
         lastAlpha: 1,
         drawn: false,
-        restPositions: grid.rest.slice(),
-        cpuAlpha: buildLayerAlphaCache(img),
+        cpuAlpha: buildLayerAlphaCache(img, alphaBudget),
         lastVisible: false,
-        lastClipAlpha: 1,
+        lastMask: null,
       };
+      alphaBudget -= entry.cpuAlpha?.data.byteLength || 0;
       this.layerEntries.push(entry);
       this.layerById.set(layer.id, entry);
       if (!entry.visible) this.hiddenLayers.add(layer.id);
@@ -1621,6 +1625,7 @@ export class WebGL2Live2DRenderer {
       paddingScale: isExploded ? 1.52 : paddingScale,
     });
     this.lastView = {
+      exploded: isExploded,
       cx: viewVec[0],
       cy: viewVec[1],
       invHalfW: viewVec[2],
@@ -1637,7 +1642,11 @@ export class WebGL2Live2DRenderer {
     const angleX = Number(paramValues.ParamAngleX ?? 0);
     const angleY = Number(paramValues.ParamAngleY ?? 0);
     let morphRes = { visible: false, needsComposite: false, passes: [], alpha: 0 };
-    if (this.headMorph && this.headMorphGpu && this.enableHeadMorph && !isExploded) {
+    // A baked quad cannot represent an isolated layer, edited baked opacity or per-layer depth.
+    const needsLayers = this.soloLayerId || (this.debugChannel === 'depth' && !this.depthTex) ||
+      (this.headMorph && this.layerEntries.some(e => this.headMorph.isBakedLayer(e.layer.id) &&
+        (this.hiddenLayers.has(e.layer.id) || this._layerPreviewMultiplier(e.layer.id) !== 1)));
+    if (this.headMorph && this.headMorphGpu && this.enableHeadMorph && !isExploded && !needsLayers) {
       const headBone = bones.get(this.headMorph.boneId)?.world ?? IDENTITY;
       morphRes = this.headMorph.update(angleX, angleY, headBone, true);
       if (morphRes.visible && morphRes.needsComposite) {
@@ -1676,7 +1685,7 @@ export class WebGL2Live2DRenderer {
       entry.drawn = false;
       entry.visible = !this.hiddenLayers.has(layer.id);
       entry.lastVisible = false;
-      entry.lastClipAlpha = 1;
+      entry.lastMask = null;
 
       if (!entry.visible) {
         entry.lastAlpha = 0;
@@ -1775,13 +1784,43 @@ export class WebGL2Live2DRenderer {
 
     // Build shadow trigger map: afterLayerId -> list of shadows
     const shadowsAfter = new Map();
-    if (this.enableCastShadows && !isExploded && !layerDepthMode && this.castShadows.length) {
+    if (this.enableCastShadows && !this.soloLayerId && !isExploded && !layerDepthMode && this.castShadows.length) {
       for (const sh of this.castShadows) {
         if (!sh.afterId) continue;
         if (!shadowsAfter.has(sh.afterId)) shadowsAfter.set(sh.afterId, []);
         shadowsAfter.get(sh.afterId).push(sh);
       }
     }
+
+    const prepareClip = (maskEntry, resumeFbo) => {
+      if (!maskEntry || clipMaskLayerId === maskEntry.layer.id) return;
+      // Unbind all texture units before attaching clipMaskTarget.fbo to avoid WebGL2 feedback loop!
+      this._unbindTextures();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.clipMaskTarget.fbo);
+      gl.viewport(0, 0, fbWidth, fbHeight);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      gl.useProgram(this.layerProg);
+      gl.uniform4fv(this.uLayer.uView, viewVec);
+      gl.uniform1i(this.uLayer.uTex, 0);
+      gl.uniform1i(this.uLayer.uMode, 2);
+      gl.uniform1i(this.uLayer.uUseMask, 0);
+      gl.uniform1f(this.uLayer.uAlpha, maskEntry.lastAlpha);
+      gl.uniform3f(this.uLayer.uTint, 1, 1, 1);
+      gl.disable(gl.BLEND);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, maskEntry.tex);
+      gl.bindVertexArray(maskEntry.mesh.vao);
+      gl.drawElements(gl.TRIANGLES, maskEntry.mesh.indexCount, gl.UNSIGNED_INT, 0);
+      gl.bindVertexArray(null);
+      this._unbindTextures();
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, resumeFbo);
+      gl.viewport(0, 0, fbWidth, fbHeight);
+      clipMaskLayerId = maskEntry.layer.id;
+    };
 
     // 5. Render sorted layers with on-demand clipTo FBO masks
     for (let idx = 0; idx < this.layerEntries.length; idx++) {
@@ -1799,44 +1838,13 @@ export class WebGL2Live2DRenderer {
             skipClipped = true;
           } else {
             useMask = 1;
-            entry.lastClipAlpha = maskEntry.lastAlpha;
-            // A soloed clipped layer still needs its clipTo mask FBO generated even though the mask target layer itself is solo-excluded
-            const maskIsSoloLayer = this.soloLayerId !== null && layer.id === this.soloLayerId;
-            const maskEligible = maskIsSoloLayer || (!this._isEntrySoloExcluded(maskEntry) && this._layerPreviewMultiplier(maskEntry.layer.id) > 0);
-            if (!maskEligible) {
-              skipClipped = true;
-            } else if (clipMaskLayerId !== layer.clipTo) {
-              // Unbind all texture units before attaching clipMaskTarget.fbo to avoid WebGL2 feedback loop!
-              this._unbindTextures();
-              gl.bindFramebuffer(gl.FRAMEBUFFER, this.clipMaskTarget.fbo);
-              gl.viewport(0, 0, fbWidth, fbHeight);
-              gl.clearColor(0, 0, 0, 0);
-              gl.clear(gl.COLOR_BUFFER_BIT);
-
-              gl.useProgram(this.layerProg);
-              gl.uniform4fv(this.uLayer.uView, viewVec);
-              gl.uniform1i(this.uLayer.uTex, 0);
-              gl.uniform1i(this.uLayer.uMode, 2);
-              gl.uniform1i(this.uLayer.uUseMask, 0);
-              gl.uniform1f(this.uLayer.uAlpha, maskEntry.lastAlpha);
-              gl.uniform3f(this.uLayer.uTint, 1, 1, 1);
-              gl.disable(gl.BLEND);
-
-              gl.activeTexture(gl.TEXTURE0);
-              gl.bindTexture(gl.TEXTURE_2D, maskEntry.tex);
-              gl.bindVertexArray(maskEntry.mesh.vao);
-              gl.drawElements(gl.TRIANGLES, maskEntry.mesh.indexCount, gl.UNSIGNED_INT, 0);
-              gl.bindVertexArray(null);
-              this._unbindTextures();
-
-              gl.bindFramebuffer(gl.FRAMEBUFFER, drawTargetFbo);
-              gl.viewport(0, 0, fbWidth, fbHeight);
-              clipMaskLayerId = layer.clipTo;
-            }
+            entry.lastMask = maskEntry;
+            prepareClip(maskEntry, drawTargetFbo);
           }
         }
 
         if (!skipClipped) {
+          entry.lastVisible = true;
           gl.useProgram(this.layerProg);
           gl.uniform4fv(this.uLayer.uView, viewVec);
           gl.uniform1i(this.uLayer.uTex, 0);
@@ -1866,7 +1874,6 @@ export class WebGL2Live2DRenderer {
             gl.activeTexture(gl.TEXTURE1);
             gl.bindTexture(gl.TEXTURE_2D, null);
           }
-          entry.lastVisible = true;
         }
       }
 
@@ -1884,92 +1891,59 @@ export class WebGL2Live2DRenderer {
       }
     }
 
-    // 5b. Optional see-through front-hair translucent overlay pass (eyelashes & eyebrows ghosted over bangs)
-    if (!isExploded && this.seeThroughEnabled && debugChannel === 'color') {
-      let topFrontHairZ = null;
-      for (const entry of this.layerEntries) {
-        if (!entry.lastVisible || entry.lastAlpha <= 0.004) continue;
-        if (FRONT_HAIR_RE.test(String(entry.layer.id || ''))) {
-          const z = Number(entry.layer.zIndex) || 0;
-          if (topFrontHairZ === null || z > topFrontHairZ) topFrontHairZ = z;
-        }
-      }
-      if (topFrontHairZ !== null) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, drawTargetFbo);
-        gl.viewport(0, 0, fbWidth, fbHeight);
-        for (const entry of this.layerEntries) {
-          const layer = entry.layer;
-          if (!entry.lastVisible || entry.lastAlpha <= 0.004) continue;
-          const z = Number(layer.zIndex) || 0;
-          if (z >= topFrontHairZ) continue;
-          const id = String(layer.id || '');
-          let overlayMult = 0;
-          if (EYE_LASH_RE.test(id) && !/lower/i.test(id)) overlayMult = 0.28;
-          else if (BROW_RE.test(id)) overlayMult = 0.68;
-          if (overlayMult <= 0) continue;
-
-          let useMask = 0;
-          if (layer.clipTo) {
-            const maskEntry = this.layerById.get(layer.clipTo);
-            if (!maskEntry || !maskEntry.drawn || maskEntry.lastAlpha <= 0.001) continue;
-            if (this._isEntrySoloExcluded(maskEntry) || this._layerPreviewMultiplier(maskEntry.layer.id) <= 0) continue;
-            useMask = 1;
-            if (clipMaskLayerId !== layer.clipTo) {
-              this._unbindTextures();
-              gl.bindFramebuffer(gl.FRAMEBUFFER, this.clipMaskTarget.fbo);
-              gl.viewport(0, 0, fbWidth, fbHeight);
-              gl.clearColor(0, 0, 0, 0);
-              gl.clear(gl.COLOR_BUFFER_BIT);
-
-              gl.useProgram(this.layerProg);
-              gl.uniform4fv(this.uLayer.uView, viewVec);
-              gl.uniform1i(this.uLayer.uTex, 0);
-              gl.uniform1i(this.uLayer.uMode, 2);
-              gl.uniform1i(this.uLayer.uUseMask, 0);
-              gl.uniform1f(this.uLayer.uAlpha, maskEntry.lastAlpha);
-              gl.uniform3f(this.uLayer.uTint, 1, 1, 1);
-              gl.disable(gl.BLEND);
-
-              gl.activeTexture(gl.TEXTURE0);
-              gl.bindTexture(gl.TEXTURE_2D, maskEntry.tex);
-              gl.bindVertexArray(maskEntry.mesh.vao);
-              gl.drawElements(gl.TRIANGLES, maskEntry.mesh.indexCount, gl.UNSIGNED_INT, 0);
-              gl.bindVertexArray(null);
-              this._unbindTextures();
-
-              gl.bindFramebuffer(gl.FRAMEBUFFER, drawTargetFbo);
-              gl.viewport(0, 0, fbWidth, fbHeight);
-              clipMaskLayerId = layer.clipTo;
-            }
-          }
-
-          gl.useProgram(this.layerProg);
-          gl.uniform4fv(this.uLayer.uView, viewVec);
-          gl.uniform1i(this.uLayer.uTex, 0);
-          gl.uniform1i(this.uLayer.uMask, 1);
-          gl.uniform1i(this.uLayer.uMode, 0);
-          gl.uniform1i(this.uLayer.uUseMask, useMask);
-          gl.uniform1f(this.uLayer.uAlpha, entry.lastAlpha * overlayMult);
-          gl.uniform3f(this.uLayer.uTint, 1, 1, 1);
-
-          this._setBlendMode(layer.blendMode || 'normal');
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, entry.tex);
-          if (useMask) {
-            gl.activeTexture(gl.TEXTURE1);
-            gl.bindTexture(gl.TEXTURE_2D, this.clipMaskTarget.tex);
-          }
-          gl.bindVertexArray(entry.mesh.vao);
-          gl.drawElements(gl.TRIANGLES, entry.mesh.indexCount, gl.UNSIGNED_INT, 0);
-          gl.bindVertexArray(null);
-          if (useMask) {
-            gl.activeTexture(gl.TEXTURE1);
-            gl.bindTexture(gl.TEXTURE_2D, null);
-          }
-        }
+    // Reuse shadow scratch space after all shadows. A global z test alone would
+    // darken exposed brows, even when the bangs are transparent at that pixel.
+    if (this.seeThroughEnabled && debugChannel === 'color' && !this.soloLayerId) {
+      const hair = this.layerEntries.filter(e => e.lastVisible && FRONT_HAIR_RE.test(e.layer.id));
+      const drawOverlay = (entry, dest, strength, mode) => {
         this._unbindTextures();
+        prepareClip(entry.lastMask, dest);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, dest);
+        gl.viewport(0, 0, fbWidth, fbHeight);
+        gl.useProgram(this.layerProg);
+        gl.uniform4fv(this.uLayer.uView, viewVec);
+        gl.uniform1i(this.uLayer.uTex, 0);
+        gl.uniform1i(this.uLayer.uMask, 1);
+        gl.uniform1i(this.uLayer.uHairMask, 2);
+        gl.uniform1i(this.uLayer.uMode, mode);
+        gl.uniform1i(this.uLayer.uUseMask, entry.lastMask ? 1 : 0);
+        gl.uniform1f(this.uLayer.uAlpha, entry.lastAlpha * strength);
+        gl.uniform3f(this.uLayer.uTint, 1, 1, 1);
+        this._setBlendMode(mode === 5 ? entry.layer.blendMode : 'normal');
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, entry.tex);
+        if (entry.lastMask) {
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, this.clipMaskTarget.tex);
+        }
+        if (mode === 5) {
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, this.shadowRecvTarget.tex);
+        }
+        gl.bindVertexArray(entry.mesh.vao);
+        gl.drawElements(gl.TRIANGLES, entry.mesh.indexCount, gl.UNSIGNED_INT, 0);
+        gl.bindVertexArray(null);
+      };
+      let firstHair = -1;
+      for (const entry of this.layerEntries) {
+        if (!entry.lastVisible || !hair.length) continue;
+        const {id, zIndex} = entry.layer;
+        const strength = BROW_RE.test(id) ? 0.68 : EYE_LASH_RE.test(id) && !/lower/i.test(id) ? 0.28 : 0;
+        if (!strength) continue;
+        const first = hair.findIndex(h => (h.layer.zIndex ?? 0) > (zIndex ?? 0));
+        if (first < 0) continue;
+        if (first !== firstHair) {
+          firstHair = first;
+          this._unbindTextures();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowRecvTarget.fbo);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          for (let i = first; i < hair.length; i++) drawOverlay(hair[i], this.shadowRecvTarget.fbo, 1, 0);
+        }
+        drawOverlay(entry, drawTargetFbo, strength, 5);
       }
     }
+    this._unbindTextures();
 
     // 6. Optional 2.5D normal lighting post-pass (also serves normals/depth diagnostic output)
     if (useLighting) {
@@ -2090,9 +2064,8 @@ export class WebGL2Live2DRenderer {
   pickLayersAtCanvasPoint(canvasX, canvasY) {
     const hits = [];
     if (!Number.isFinite(canvasX) || !Number.isFinite(canvasY)) return hits;
-    for (const entry of this.layerEntries) {
-      if (!entry.lastVisible || entry.lastAlpha <= 0.004) continue;
-      const positions = entry.positions;
+    const sample = entry => {
+      const positions = this.lastView?.exploded ? entry.explodedPositions : entry.positions;
       const uvs = entry.mesh.uvs;
       const indices = entry.mesh.indices;
       const cpuAlpha = entry.cpuAlpha;
@@ -2129,8 +2102,8 @@ export class WebGL2Live2DRenderer {
         }
         const u = clamp(w0 * uvs[i0] + w1 * uvs[i1] + w2 * uvs[i2], 0, 1);
         const v = clamp(w0 * uvs[i0 + 1] + w1 * uvs[i1 + 1] + w2 * uvs[i2 + 1], 0, 1);
-        const px = Math.min(cpuAlpha.width - 1, Math.max(0, Math.floor(u * (cpuAlpha.width - 1))));
-        const py = Math.min(cpuAlpha.height - 1, Math.max(0, Math.floor(v * (cpuAlpha.height - 1))));
+        const px = Math.min(cpuAlpha.width - 1, Math.max(0, Math.floor(u * cpuAlpha.width)));
+        const py = Math.min(cpuAlpha.height - 1, Math.max(0, Math.floor(v * cpuAlpha.height)));
         const a = cpuAlpha.data[py * cpuAlpha.width + px] / 255;
         if (a > bestAlpha) {
           bestAlpha = a;
@@ -2140,8 +2113,15 @@ export class WebGL2Live2DRenderer {
         }
       }
 
-      if (!found) continue;
-      const effAlpha = bestAlpha * entry.lastAlpha;
+      return found ? { alpha: bestAlpha * entry.lastAlpha, bestU, bestV } : null;
+    };
+    for (const entry of this.layerEntries) {
+      if (!entry.lastVisible || entry.lastAlpha <= 0.004) continue;
+      const hit = sample(entry);
+      if (!hit) continue;
+      const { bestU, bestV } = hit;
+      // Match the one-level GPU clip pass even when the mask is excluded by Solo.
+      const effAlpha = hit.alpha * (entry.lastMask ? sample(entry.lastMask)?.alpha ?? 0 : 1);
       if (effAlpha < 0.01) continue;
       hits.push({
         layerId: entry.layer.id,
@@ -2164,7 +2144,7 @@ export class WebGL2Live2DRenderer {
     const perLayer = [];
     for (const entry of this.layerEntries) {
       if (!entry.lastVisible || entry.lastAlpha <= 0.004) continue;
-      const rest = entry.restPositions || entry.rest;
+      const rest = entry.rest;
       const pos = entry.positions;
       const indices = entry.mesh.indices;
       let total = 0;
@@ -2204,10 +2184,12 @@ export class WebGL2Live2DRenderer {
     const buckets = [[], [], [], [], [], []];
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 
+    const solo = this.layerById.get(this.soloLayerId);
+    const soloMaskId = solo?.drawn ? solo.layer.clipTo : null;
     for (const entry of this.layerEntries) {
-      if (!entry.drawn || this._isEntrySoloExcluded(entry)) continue;
+      if (!entry.drawn || (this._isEntrySoloExcluded(entry) && entry.layer.id !== soloMaskId)) continue;
       const sheetIdx = clamp(entry.sheetIndex ?? classifyExplodedSheet(entry.layer), 0, 5);
-      buckets[sheetIdx].push(entry);
+      buckets[entry.layer.id === soloMaskId ? (solo.sheetIndex ?? classifyExplodedSheet(solo.layer)) : sheetIdx].push(entry);
       const p = entry.positions;
       for (let i = 0; i < p.length; i += 2) {
         if (p[i] < minX) minX = p[i];
@@ -2326,12 +2308,14 @@ export class WebGL2Live2DRenderer {
         let useMask = 0;
         let skipClipped = false;
 
-        if (layer.clipTo && inSheetIds.has(layer.clipTo)) {
+        if (this._isEntrySoloExcluded(entry)) continue;
+        if (layer.clipTo && (this.soloLayerId || inSheetIds.has(layer.clipTo))) {
           const maskEntry = this.layerById.get(layer.clipTo);
           if (!maskEntry || !maskEntry.drawn || maskEntry.lastAlpha <= 0.001) {
             skipClipped = true;
           } else {
             useMask = 1;
+            entry.lastMask = maskEntry;
             if (activeClipId !== layer.clipTo) {
               this._unbindTextures();
               gl.bindFramebuffer(gl.FRAMEBUFFER, this.clipMaskTarget.fbo);
@@ -2363,6 +2347,7 @@ export class WebGL2Live2DRenderer {
         }
 
         if (!skipClipped) {
+          entry.lastVisible = true;
           gl.useProgram(this.layerProg);
           gl.uniform4fv(this.uLayer.uView, viewVec);
           gl.uniform1i(this.uLayer.uTex, 0);
@@ -2403,7 +2388,7 @@ export class WebGL2Live2DRenderer {
     gl.uniform1f(this.uLine.uPointSize, 1.0);
     for (let i = 0; i < this.layerEntries.length; i++) {
       const entry = this.layerEntries[i];
-      if (!entry.drawn || !entry.mesh.wireVao || !entry.mesh.wireCount) continue;
+      if (!entry.lastVisible || !entry.mesh.wireVao || !entry.mesh.wireCount) continue;
       const t = i / Math.max(1, this.layerEntries.length - 1);
       // Cool luminous cyan-blue gradient tightly hugging silhouette geometry
       gl.uniform4f(
@@ -2423,7 +2408,7 @@ export class WebGL2Live2DRenderer {
     gl.uniform1f(this.uLine.uPointSize, 3.6 * dpr);
     for (let i = 0; i < this.layerEntries.length; i++) {
       const entry = this.layerEntries[i];
-      if (!entry.drawn || !entry.mesh.pointVao || !entry.mesh.pointCount) continue;
+      if (!entry.lastVisible || !entry.mesh.pointVao || !entry.mesh.pointCount) continue;
       const t = i / Math.max(1, this.layerEntries.length - 1);
       gl.uniform4f(
         this.uLine.uColor,
@@ -2442,6 +2427,7 @@ export class WebGL2Live2DRenderer {
     const crossVerts = [];
     const crossSize = Math.max(10, (this.rig?.canvas?.width || 1024) * 0.015);
     for (const bone of this.rig?.bones || []) {
+      if (this.soloLayerId && this.layerById.get(this.soloLayerId)?.layer.boneId !== bone.id) continue;
       const st = this._lastBones.get(bone.id);
       if (!st) continue;
       const p = applyAffine(st.world, bone.pivot || { x: 0, y: 0 });
@@ -2456,6 +2442,26 @@ export class WebGL2Live2DRenderer {
       gl.drawArrays(gl.LINES, 0, crossVerts.length / 2);
     }
     gl.bindVertexArray(null);
+  }
+
+  _renderExportFrame(pose, options) {
+    const { soloLayerId, tempLayerOpacities, debugChannel, lastView, _lastValues, _lastBones,
+      layerEntries, layerById } = this;
+    try {
+      this.soloLayerId = null;
+      this.tempLayerOpacities = new Map();
+      this.debugChannel = 'color';
+      // Keep offscreen poses and clip metadata out of the live Alt picker.
+      this.layerEntries = layerEntries.map(entry => {
+        entry.exportPositions ??= new Float32Array(entry.positions.length);
+        return { ...entry, positions: entry.exportPositions };
+      });
+      this.layerById = new Map(this.layerEntries.map(e => [e.layer.id, e]));
+      this.render(pose, options);
+    } finally {
+      Object.assign(this, { soloLayerId, tempLayerOpacities, debugChannel, lastView, _lastValues, _lastBones,
+        layerEntries, layerById });
+    }
   }
 
   /**
@@ -2481,7 +2487,7 @@ export class WebGL2Live2DRenderer {
     }
 
     const pose = paramValues || this._lastValues || this.defaults;
-    this.render(pose, {
+    this._renderExportFrame(pose, {
       targetFbo: this.exportTarget.fbo,
       fbWidth: width,
       fbHeight: height,
@@ -2592,7 +2598,7 @@ export class WebGL2Live2DRenderer {
       resizeFboTarget(gl, this.exportTarget, width, height);
     }
 
-    this.render(paramValues, {
+    this._renderExportFrame(paramValues, {
       targetFbo: this.exportTarget.fbo,
       fbWidth: width,
       fbHeight: height,

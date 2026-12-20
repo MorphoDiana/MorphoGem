@@ -70,8 +70,13 @@ def _safe_child(base_dir: Path, rel: object) -> Path:
     return target
 
 
+_MAX_PIXELS = 32 * 1024 * 1024
+
+
 def _load_rgba_u8(path: Path) -> np.ndarray:
     with Image.open(path) as im:
+        if im.width * im.height > _MAX_PIXELS:
+            raise ValueError("Image exceeds pixel budget")
         return np.asarray(im.convert("RGBA"), dtype=np.uint8)
 
 
@@ -122,7 +127,7 @@ def check_layer_overlaps(
         return result
     try:
         cw, ch = int(canvas.get("width", 0)), int(canvas.get("height", 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         cw = ch = 0
     if cw <= 0 or ch <= 0:
         result["errors"].append("rig.json canvas width/height must be positive integers")
@@ -135,8 +140,12 @@ def check_layer_overlaps(
         result["errors"].append("rig.json layers must be a list")
         return result
 
-    count = np.zeros((ch, cw), dtype=np.int32)
-    masks: list[tuple[str, np.ndarray]] = []
+    if cw * ch > _MAX_PIXELS or max(cw, ch) > 32768 or len(layers) > 512:
+        result["errors"].append("Overlap check exceeds canvas or layer budget")
+        return result
+    count = np.zeros((ch, cw), dtype=np.uint16)
+    masks = []
+    mask_pixels = 0
     for idx, layer in enumerate(layers):
         if not isinstance(layer, dict):
             result["warnings"].append(f"layers[{idx}] is not an object; skipped")
@@ -161,11 +170,14 @@ def check_layer_overlaps(
             by = int(round(float(bbox.get("y", 0))))
             bw = int(round(float(bbox.get("width", 0))))
             bh = int(round(float(bbox.get("height", 0))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             result["errors"].append(f"layer {lid}: invalid bbox")
             continue
         if bw <= 0 or bh <= 0:
             result["errors"].append(f"layer {lid}: bbox width/height must be positive")
+            continue
+        if bw * bh > _MAX_PIXELS or max(bw, bh) > 32768:
+            result["errors"].append(f"layer {lid}: bbox exceeds pixel budget")
             continue
         try:
             rgba = _load_rgba_u8(tex_path)
@@ -190,10 +202,13 @@ def check_layer_overlaps(
         if x0 < 0 or y0 < 0 or x1 > cw or y1 > ch:
             result["warnings"].append(f"layer {lid}: bbox clipped to canvas")
         sub = alpha[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0]
-        cover = np.zeros((ch, cw), dtype=bool)
-        cover[sy0:sy1, sx0:sx1] = sub >= threshold
-        count += cover.astype(np.int32)
-        masks.append((lid, cover))
+        mask_pixels += sub.size
+        if mask_pixels > 256 * 1024 * 1024:
+            result["errors"].append("Overlap masks exceed pixel budget")
+            return result
+        cover = sub >= threshold
+        count[sy0:sy1, sx0:sx1] += cover
+        masks.append((lid, sx0, sy0, sx1, sy1, cover, int(np.count_nonzero(cover))))
 
     covered = count >= 1
     overlap = count >= 2
@@ -204,13 +219,17 @@ def check_layer_overlaps(
 
     pairs: list[dict] = []
     for i in range(len(masks)):
-        id_a, m_a = masks[i]
-        for j in range(i + 1, len(masks)):
-            id_b, m_b = masks[j]
-            inter = int(np.count_nonzero(m_a & m_b))
+        id_a, ax, ay, ar, ab, m_a, area_a = masks[i]
+        for id_b, bx, by, br, bb, m_b, area_b in masks[i + 1:]:
+            x, y, right, bottom = max(ax, bx), max(ay, by), min(ar, br), min(ab, bb)
+            if right <= x or bottom <= y:
+                continue
+            inter = int(np.count_nonzero(
+                m_a[y-ay:bottom-ay, x-ax:right-ax] & m_b[y-by:bottom-by, x-bx:right-bx]
+            ))
             if inter <= 0:
                 continue
-            union = int(np.count_nonzero(m_a | m_b))
+            union = area_a + area_b - inter
             pairs.append(
                 {
                     "layers": [id_a, id_b],
@@ -228,18 +247,18 @@ def check_layer_overlaps(
     heat[count == 2] = (255, 176, 46)
     heat[count >= 3] = (244, 40, 104)
 
-    out_path = Path(overlap_out) if overlap_out else (char_dir / "export" / "overlap.png")
     try:
+        out_path = Path(overlap_out) if overlap_out else _safe_child(char_dir, "export/overlap.png")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         Image.fromarray(heat).save(str(out_path), format="PNG")
         result["overlapImage"] = str(out_path)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         result["errors"].append(f"failed to write overlap heatmap: {exc}")
 
     result.update(
         ok=not result["errors"],
         layerCount=len(masks),
-        layers=[lid for lid, _ in masks],
+        layers=[item[0] for item in masks],
         coveredPixels=covered_pixels,
         overlapPixels=overlap_pixels,
         overlapRatio=ratio,
@@ -329,7 +348,10 @@ def verify_layer_ownership(manifest_path: Path) -> dict:
             with Image.open(mask_path) as mim:
                 if mim.mode not in ("L", "1", "P"):
                     raise ValueError(f"mask must be an 8-bit grayscale image (got mode {mim.mode})")
-                mask = np.asarray(mim.convert("L"), dtype=np.uint8)
+                if mim.width * mim.height > _MAX_PIXELS:
+                    raise ValueError("Mask exceeds pixel budget")
+                # Preserve palette indices and 1-bit class values, not display luminance.
+                mask = np.asarray(mim, dtype=np.uint8)
             if mask.shape[:2] != owner_rgba.shape[:2]:
                 raise ValueError(
                     f"mask size {mask.shape[1]}x{mask.shape[0]} != owner size "
@@ -362,10 +384,16 @@ def verify_layer_ownership(manifest_path: Path) -> dict:
                     np.count_nonzero(z3 & (owner_alpha >= trace_alpha) & (other_alpha >= trace_alpha))
                 )
             passed = all(counts[k] <= limits[k] for k in ("missing", "stray", "duplicate"))
+            checked = int(np.count_nonzero(z1 | z2 | z3))
+            unexpected = int(np.count_nonzero(mask > 3))
+            if unexpected or not checked:
+                passed = False
+                entry["error"] = "Mask must contain classes 1..3 and only valid indices 0..3"
+                report["errors"].append(f"{name}: {entry['error']}")
             entry.update(
                 counts=counts,
-                checkedPixels=int(np.count_nonzero(z1 | z2 | z3)),
-                unexpectedPixels=int(np.count_nonzero(mask > 3)),
+                checkedPixels=checked,
+                unexpectedPixels=unexpected,
                 passed=bool(passed),
                 owner=str(item.get("owner")),
                 other=str(other_raw) if other_raw not in (None, "") else None,
