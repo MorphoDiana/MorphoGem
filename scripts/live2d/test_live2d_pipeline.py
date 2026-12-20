@@ -979,6 +979,8 @@ def test_whitebox_imaging_and_psd2live() -> dict:
         used_tmp: set[str] = set()
         assert _pcp.map_psd2live_layer_name({"id": "eye_r_iris"}, used_tmp) == "irides_r"
         assert _pcp.map_psd2live_layer_name({"id": "eye_l_iris"}, used_tmp) == "irides_l"
+        assert _pcp.map_psd2live_layer_name({"id": "eye_r_lower_lash"}, used_tmp) == "eyelash lower_r"
+        assert _pcp.map_psd2live_layer_name({"id": "eye_l_crease"}, used_tmp) == "eyelash lid_l"
         assert _pcp.map_psd2live_layer_name({"id": "hair_front"}, used_tmp) == "front hair"
         assert _pcp.map_psd2live_layer_name({"id": "hair_back"}, used_tmp) == "back hair"
         assert _pcp.map_psd2live_layer_name({"id": "eye_r_closed"}, used_tmp) == "eye close_r"
