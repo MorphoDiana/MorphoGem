@@ -36,7 +36,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 | `build_morph.py` | 从多视角图（最多 9 视角，支持 AI 图与 MorphoGem 3D 视口渲染）构建 `multiview/head_morph.json`（TPS+DIS、`--tps-only` 纯 TPS 或纯 DIS 光流），并输出网格雅可比 `minJacobianDet` / `maxLaplacianPx` 与 50/50 对角组合 `diagonals` 自检 |
 | `build_lighting.py` | 生成单位化 `normal_map.png`（轮廓外严格 `(128,128,255)`）、`specular_mask.png`、校准 `depth_base.png`（轮廓外严格为 0） |
 | `pack_cubism_psd.py` | 支持 `--preset standard`（Cubism 分组 PSD）与 `--preset psd2live`（扁平规范英文层名 + `--all-visible` + 隐藏层警告），自动读回校验 |
-| `export_psd2live.py` | 一键打包 PSD2Live 规范 PSD，自动检测本机 `psd2live` CLI 编译 `.moc3`/`.cmo3`/`.model3.json`/`.physics3.json` 进 VTube Studio（无 CLI 时优雅输出 PSD + 安装/命令指引） |
+| `export_psd2live.py` | 一键打包 PSD2Live 规范 PSD，通过受信任的外部 CLI 编译 `.moc3` 与 `.model3.json`，缺少编译器或编译失败时输出 PSD 和操作说明 |
 | `audit_rig.py` | 11 项 0..100 自动打分审计器，生成/更新 `manifest.json`（同时写入 `cubismAudit`、`audit` 与 `stabilityDiagnostics` 4 大防呆体检），支持 `--strict --strict-stability --json` |
 | `qa_render_studio.mjs` | 零 npm 依赖无头 Edge/Chrome CDP 动态验收：输出 3×3 极限转头九宫格、全快捷表情网格、6 姿态互动压测板 `qa_stress_grid.png`、3D 亚克力拆层图、轮廓裁剪网格图与 `qa_report.json` |
 
@@ -145,9 +145,14 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
    python "<MorphoGemRoot>/scripts/live2d/pack_cubism_psd.py" --character-dir "<charDir>"
    # 可选：直出 VTube Studio (.moc3 / .model3.json / .physics3.json) 或 PSD2Live 规范扁平 PSD
    python "<MorphoGemRoot>/scripts/live2d/export_psd2live.py" \
-     --character-dir "<charDir>" --out-dir "<charDir>/export/vts_bundle" --all-visible
+     --character-dir "<charDir>" --out-dir "<charDir>/export/vts_bundle"
    ```
-   > Web 工作台同样提供一键接口 `POST /api/node-graph/live2d/export-vts`（头 `x-node-id`、`x-vts-mode: auto|psd-only`）。
+   - 工作台按平台选择默认官方归档。Windows 使用不含 FFmpeg 的 portable ZIP（约 115 MB），Linux 使用对应架构的完整 tar.gz（约 121 MB），macOS 使用 headless tar.gz。PSD2Live 是用户按需安装的独立外部工具，GPL-3.0 源码和二进制均不入仓、不随安装包分发。
+   - 在安装或升级修复弹窗中，可从 GitHub Releases 在线下载，或选择「📂 导入本地官方压缩包」。保留官方原文件名，支持 `.zip`、`.tar.gz`、`.tgz`，上限 512 MiB。两种方式都必须联网获取官方 `SHA256SUMS.txt`。本地导入按文件名中的版本查询，无法识别版本时查询 latest。网络不可达、缺少对应条目、摘要不一致均中止。校验通过后才安全解压、检查插件、替换受管安装并自动编译。
+   - 为避免 VTS 半眯时睫毛与眼皮挤成折皱，每眼拆成上主睫毛 `eye_*_lash`、独立下睫毛 `eye_*_lower_lash`、独立双眼皮折线 `eye_*_crease` 三层，`*` 取 `r` 或 `l`。右眼对应 `eyelash_r`、`eyelash lower_r`、`eyelash lid_r`。眼睑阴影可独立为 `eye_*_lid_shadow`。
+   - 仅当最终映射名为 `mouth open`、`mouth close`、`tongue`、`tooth-t`、`tooth-b`、`eye close_r` 或 `eye close_l` 时，才把不超过 0.01 的默认不透明度提升至绑定峰值（无有效峰值时为 255）。隐藏腮红与特效保留原不透明度。显式指定 `psd2liveName` 的层不会被辅助层过滤。只有确认要展开隐藏层时才使用 `--all-visible`。
+   - 首选 `export --target vtube-studio`，预期生成 `.moc3`、`.model3.json` 和 `.vtube.json`。未生成有效 `.moc3` 且退出码为 2 或出现命令用法提示时，自动回退到旧 CLI，可能需要手动配置面捕。已有 `.vtube.json` 的受支持通道强制开启 `ClampInput` 与 `ClampOutput`，保留反向映射。头部 X/Y/Z 分别限 ±30/20/25，身体各轴 ±10，视线 ±0.85，双眼开合和张嘴 0～1。
+   - 默认省略可编辑的 `.cmo3`。需要时在上面的 Python 命令末尾追加 `--include-cmo3`，新版 VTS 编译成功后会额外调用 `export --target cmo3`。若已有模型，则保留旧目录。核对 `vts_export_report.json` 中的 `vtsDir`、`compiledMoc3`、`hasEditableCmo3`、`generatedFiles` 和 `warnings`。
 5. 执行 11 项严格审计并启用稳定性防呆门禁，直到拿到 **100/100** 且 `stabilityDiagnostics.warningCount == 0`：
    ```bash
    python "<MorphoGemRoot>/scripts/live2d/audit_rig.py" --character-dir "<charDir>" --strict --strict-stability --json

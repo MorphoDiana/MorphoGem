@@ -31,6 +31,27 @@ import { buildMascotEmbedHtml } from './live2d/mascot-embed-template.mjs';
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
+export async function requestPsd2LiveInstall(file = null) {
+  if (file && (!/^[a-zA-Z0-9][a-zA-Z0-9._+-]*\.(?:zip|tar\.gz|tgz)$/i.test(file.name) ||
+      file.name.includes('..') || /[\r\n]/.test(file.name) || file.name.length > 200)) {
+    throw Error(tr('请使用官方归档的原始文件名。', 'Use the original official archive filename.'));
+  }
+  if (file && (!file.size || file.size > 512 * 1024 * 1024)) {
+    throw Error(tr('归档不能为空或超过 512 MiB。', 'The archive must be nonempty and at most 512 MiB.'));
+  }
+  const endpoint = file ? 'install-local' : 'install';
+  const resp = await fetch('/api/node-graph/live2d/psd2live/' + endpoint, file ? {
+    method: 'POST',
+    headers: {'Content-Type': 'application/octet-stream', 'X-Archive-Name': file.name},
+    body: file,
+  } : {method: 'POST'});
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok || data.sha256Verified !== true || !data.installed) {
+    throw Error(data?.error || tr('安装或 SHA-256 校验失败', 'Installation or SHA-256 verification failed'));
+  }
+  return data;
+}
+
 function ensureStylesheetLoaded() {
   if (typeof document === 'undefined') return;
   const exists = [...document.querySelectorAll('link[rel="stylesheet"]')].some(el =>
@@ -877,6 +898,8 @@ export function initViewport2D(hooks = {}) {
         </div>
         <div class="vp2d-modal-actions">
           <button type="button" class="vp2d-btn violet" id="vp2dVtsInstallBtn"></button>
+          <button type="button" class="vp2d-btn" id="vp2dVtsLocalBtn"></button>
+          <input type="file" id="vp2dVtsArchive" accept=".zip,.tar.gz,.tgz" hidden>
           <button type="button" class="vp2d-btn emerald" id="vp2dVtsPsdOnlyBtn"></button>
           <button type="button" class="vp2d-btn" id="vp2dVtsCancelBtn"></button>
         </div>
@@ -932,6 +955,8 @@ export function initViewport2D(hooks = {}) {
   const vtsProgressWrap = root.querySelector('#vp2dVtsProgressWrap');
   const vtsProgressFill = root.querySelector('#vp2dVtsProgressFill');
   const vtsProgressText = root.querySelector('#vp2dVtsProgressText');
+  const vtsLocalBtn = root.querySelector('#vp2dVtsLocalBtn');
+  const vtsArchive = root.querySelector('#vp2dVtsArchive');
   const vtsInstallBtn = root.querySelector('#vp2dVtsInstallBtn');
   const vtsPsdOnlyBtn = root.querySelector('#vp2dVtsPsdOnlyBtn');
   const vtsCancelBtn = root.querySelector('#vp2dVtsCancelBtn');
@@ -1544,6 +1569,10 @@ export function initViewport2D(hooks = {}) {
         range.addEventListener('input', () => {
           const num = Number(range.value);
           manualParams[p.id] = num;
+          if (paused || deterministicMode) {
+            currentParams[p.id] = num;
+            renderer?.render(currentParams);
+          }
           valEl.textContent = num.toFixed(Math.abs(p.max - p.min) > 10 ? 1 : 2);
           if (controlMode !== 'manual') {
             setControlMode('manual');
@@ -1565,7 +1594,10 @@ export function initViewport2D(hooks = {}) {
           if (controlMode !== 'manual') {
             setControlMode('manual');
           }
-          if (paused || deterministicMode) renderer?.render(currentParams);
+          if (paused || deterministicMode) {
+            currentParams[p.id] = defVal;
+            renderer?.render(currentParams);
+          }
         };
         range.title = tr(LIVE2D_STUDIO_I18N.sliderResetHint.zh, LIVE2D_STUDIO_I18N.sliderResetHint.en);
         range.addEventListener('dblclick', ev => {
@@ -2428,17 +2460,18 @@ export function initViewport2D(hooks = {}) {
 
     if (needsRepair) {
       const reasonText = String(statusInfo?.brokenReason || '').trim();
+      const packageName = isHeadlessPkg ? tr('无头版', 'headless') : tr('便携版', 'portable');
       vtsModalTitle.textContent = tr(
         '🔄 升级修复 PSD2Live 编译引擎 (.moc3)',
         '🔄 Upgrade & Repair PSD2Live Compiler (.moc3)'
       );
       vtsModalDesc.textContent = tr(
-        `${reasonText || '本机已安装的 PSD2Live 缺少内置算法插件 runtime.jar，无法编译 .moc3。'} 点击下方按钮将直接从官方 GitHub Releases 拉取完整便携版（约 ${sizeHintMB} MB，自带完整插件与运行库、自动校验 SHA-256、零 GPL 入仓）覆盖修复，并自动编译下载 Cubism 5 .moc3 模型包。`,
-        `${reasonText ? `${reasonText} ` : 'The local PSD2Live installation is missing bundled algorithm plugin runtime.jar files and cannot compile .moc3. '}Click below to fetch the official full portable archive (~${sizeHintMB} MB, complete plugins & JRE, SHA-256 verified, not bundled in MorphoGem) from GitHub Releases, replace the broken install, and auto-compile your Cubism 5 .moc3 package.`
+        `${reasonText || '本机已安装的 PSD2Live 缺少内置算法插件 runtime.jar，无法编译 .moc3。'} 点击下方按钮将直接从官方 GitHub Releases 拉取${packageName}（约 ${sizeHintMB} MB），校验 SHA-256 和插件布局后替换旧版，并自动编译下载 Cubism 5 .moc3 模型包。`,
+        `${reasonText ? `${reasonText} ` : 'The local PSD2Live installation is missing bundled algorithm plugin runtime.jar files and cannot compile .moc3. '}Click below to fetch the official ${packageName} archive (~${sizeHintMB} MB, SHA-256 and plugin layout checked) from GitHub Releases, replace the broken install, and auto-compile your Cubism 5 .moc3 package.`
       );
       vtsInstallBtn.textContent = tr(
-        `🔄 一键升级为完整便携版 (~${sizeHintMB} MB) 并编译 .moc3`,
-        `🔄 Upgrade to Full Portable (~${sizeHintMB} MB) + Compile .moc3`
+        `🔄 一键升级为${packageName} (~${sizeHintMB} MB) 并编译 .moc3`,
+        `🔄 Upgrade to ${packageName} (~${sizeHintMB} MB) + Compile .moc3`
       );
     } else {
       vtsModalTitle.textContent = tr(
@@ -2463,6 +2496,12 @@ export function initViewport2D(hooks = {}) {
       `目标包：${pkgLabel}  ·  安装目录：${dirLabel}`,
       `Package: ${pkgLabel}  ·  Install dir: ${dirLabel}`
     );
+    vtsModalMeta.textContent += tr(
+      '。本地导入请保留官方原文件名，仍需联网获取 SHA256SUMS.txt。',
+      '. For local import, keep the official filename. Internet access is required for SHA256SUMS.txt.'
+    );
+    vtsLocalBtn.textContent = tr('📂 导入本地官方压缩包', '📂 Import local official archive');
+    vtsLocalBtn.disabled = false;
     vtsPsdOnlyBtn.textContent = tr('📦 仅导出 PSD2Live 规范 PSD', '📦 Export PSD2Live PSD Only');
     vtsCancelBtn.textContent = tr('取消', 'Cancel');
     vtsInstallBtn.disabled = false;
@@ -2606,8 +2645,20 @@ export function initViewport2D(hooks = {}) {
     await runVtsExport(nodeId, { mode: 'psd-only' });
   };
 
-  vtsInstallBtn.onclick = async () => {
+  vtsInstallBtn.onclick = () => installAndExport();
+  vtsLocalBtn.onclick = () => {
+    if (!vtsInstallInFlight) vtsArchive.click();
+  };
+  vtsArchive.onchange = () => {
+    const file = vtsArchive.files?.[0];
+    vtsArchive.value = '';
+    if (file && !vtsModal.hidden) return installAndExport(file);
+  };
+
+  async function installAndExport(file = null) {
     if (vtsInstallInFlight) return;
+    const nodeId = vtsModalPendingNodeId;
+    vtsLocalBtn.disabled = true;
     vtsInstallInFlight = true;
     vtsInstallBtn.disabled = true;
     vtsPsdOnlyBtn.disabled = true;
@@ -2615,19 +2666,31 @@ export function initViewport2D(hooks = {}) {
     vtsCloseX.disabled = true;
     vtsProgressWrap.hidden = false;
     vtsProgressFill.style.width = '3%';
-    vtsProgressText.textContent = tr('正在连接 GitHub Releases 获取最新版 PSD2Live 编译引擎信息…', 'Fetching latest PSD2Live release metadata...');
+    vtsProgressText.textContent = file
+      ? tr('正在导入 ' + file.name, 'Importing ' + file.name)
+      : tr('正在连接 GitHub Releases 获取最新版 PSD2Live 编译引擎信息…', 'Fetching latest PSD2Live release metadata...');
 
+    let polling = false;
+    let stopped = false;
     const pollTimer = setInterval(async () => {
+      if (polling) return;
+      polling = true;
       try {
         const pr = await fetch('/api/node-graph/live2d/psd2live/progress');
         if (!pr.ok) return;
         const p = await pr.json();
+        if (stopped) return;
         const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
         vtsProgressFill.style.width = `${pct}%`;
         const dlMB = ((Number(p.downloadedBytes) || 0) / (1024 * 1024)).toFixed(1);
         const totMB = ((Number(p.totalBytes) || 0) / (1024 * 1024)).toFixed(1);
         if (p.state === 'fetching_meta') {
-          vtsProgressText.textContent = tr('正在查询最新发行版与 SHA256SUMS.txt…', 'Querying latest release & SHA256SUMS.txt...');
+          vtsProgressText.textContent = tr('正在查询官方发行版与 SHA256SUMS.txt…', 'Checking the official release and SHA256SUMS.txt...');
+        } else if (p.state === 'uploading') {
+          vtsProgressText.textContent = tr(
+            `正在导入 ${p.assetName}（${dlMB} / ${totMB} MB · ${pct}%）…`,
+            `Importing ${p.assetName} (${dlMB} / ${totMB} MB · ${pct}%)...`
+          );
         } else if (p.state === 'downloading') {
           vtsProgressText.textContent = tr(
             `正在下载 ${p.assetName || 'PSD2Live'}（${dlMB} / ${totMB} MB · ${pct}%）…`,
@@ -2641,16 +2704,14 @@ export function initViewport2D(hooks = {}) {
           vtsProgressText.textContent = tr(`✅ 已安装 PSD2Live ${p.version || ''}，正在自动编译 .moc3…`, `✅ Installed PSD2Live ${p.version || ''}, compiling .moc3...`);
         }
       } catch {
-        // ignore transient poll hiccup
+        // The POST response carries the final result.
+      } finally {
+        polling = false;
       }
     }, 350);
 
     try {
-      const resp = await fetch('/api/node-graph/live2d/psd2live/install', { method: 'POST' });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.ok) {
-        throw new Error(data.error || `Install failed (HTTP ${resp.status})`);
-      }
+      const data = await requestPsd2LiveInstall(file);
       vtsProgressFill.style.width = '100%';
       vtsProgressText.textContent = tr(
         `✅ PSD2Live ${data.version || ''} 安装成功（${data.sizeMB || '?'} MB${data.sha256Verified ? ' · SHA-256 已校验' : ''}），正在自动编译 .moc3…`,
@@ -2663,14 +2724,16 @@ export function initViewport2D(hooks = {}) {
         ),
         5000
       );
+      stopped = true;
       clearInterval(pollTimer);
       vtsInstallInFlight = false;
-      const nodeId = vtsModalPendingNodeId;
       closeVtsModal();
       await runVtsExport(nodeId, { mode: 'auto' });
     } catch (err) {
+      stopped = true;
       clearInterval(pollTimer);
       vtsInstallInFlight = false;
+      vtsLocalBtn.disabled = false;
       vtsInstallBtn.disabled = false;
       vtsPsdOnlyBtn.disabled = false;
       vtsCancelBtn.disabled = false;
@@ -2681,7 +2744,7 @@ export function initViewport2D(hooks = {}) {
       );
       notify(tr(`PSD2Live 安装失败：${err.message || err}`, `PSD2Live install failed: ${err.message || err}`), 6500);
     }
-  };
+  }
 
   exportVtsBtn.onclick = async () => {
     const stateObj = typeof hooks.get === 'function' ? hooks.get() : null;
@@ -3004,7 +3067,7 @@ export function initViewport2D(hooks = {}) {
   function hidePickOverlay() {
     if (!pickOverlay) return;
     pickOverlay.hidden = true;
-    if (pickList) pickList.innerHTML = '';
+    if (pickList) pickList.replaceChildren();
     if (pickCoord) pickCoord.textContent = '';
   }
 
@@ -3027,7 +3090,7 @@ export function initViewport2D(hooks = {}) {
     pickCloseBtn.textContent = tr('✕', '✕');
     pickCloseBtn.title = tr(LIVE2D_STUDIO_I18N.pickClose.zh, LIVE2D_STUDIO_I18N.pickClose.en);
     pickCoord.textContent = `canvas (${Math.round(canvasPt.x)}, ${Math.round(canvasPt.y)}) · ${hits.length} hit${hits.length === 1 ? '' : 's'}`;
-    pickList.innerHTML = '';
+    pickList.replaceChildren();
     if (!hits.length) {
       const empty = document.createElement('div');
       empty.className = 'vp2d-pick-empty';

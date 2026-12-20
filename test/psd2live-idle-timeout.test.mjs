@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  streamPsd2LiveAsset,
   createIdleTimeoutController,
   fetchOfficialPsd2LiveAsset,
 } from '../server-node-graph.mjs';
@@ -152,4 +153,16 @@ test('idle heartbeat timeout: redirect hops validate official host and clean up 
     /非官方下载域名/
   );
   assert.equal(hops, 1);
+});
+
+test('disk failure during backpressure rejects the install and aborts the fetch', async () => {
+  const {Writable} = await import('node:stream');
+  const writer = new Writable({
+    highWaterMark: 1,
+    write(chunk, enc, callback) { callback(new Error('disk full')); },
+  });
+  const timer = createIdleTimeoutController(5000);
+  await assert.rejects(streamPsd2LiveAsset(new Response('mock').body, writer, timer, () => {}), /disk full/);
+  assert.equal(timer.signal.aborted, true);
+  assert.equal(timer.isTimedOut(), false);
 });

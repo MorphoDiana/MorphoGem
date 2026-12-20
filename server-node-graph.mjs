@@ -1,5 +1,7 @@
 import fs from 'node:fs/promises';
 import {createWriteStream} from 'node:fs';
+import {pipeline} from 'node:stream/promises';
+import {PassThrough} from 'node:stream';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
@@ -47,7 +49,7 @@ const PSD2LIVE_ARCHIVE_MAX_TOTAL_BYTES = 1024 * 1024 * 1024; // 1 GiB
 const PSD2LIVE_ARCHIVE_MAX_FILE_BYTES = 512 * 1024 * 1024; // 512 MiB
 
 let psd2liveInstallState = {
-  state: 'idle', // idle | fetching_meta | downloading | verifying | extracting | done | error
+  state: 'idle', // idle | uploading | fetching_meta | downloading | verifying | extracting | done | error
   percent: 0,
   downloadedBytes: 0,
   totalBytes: 0,
@@ -100,17 +102,14 @@ export function getExpectedPsd2LiveSizeHintMB(plat = process.platform) {
 }
 
 function parseSha256Sums(text, targetAssetName) {
-  const targetLow = String(targetAssetName || '').toLowerCase();
-  for (const rawLine of String(text || '').split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const m = line.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
-    if (!m) continue;
-    const digest = m[1].toLowerCase();
-    const fname = path.basename(m[2].trim()).toLowerCase();
-    if (fname === targetLow) return digest;
+  let digest = null;
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = line.trim().match(/^([a-fA-F0-9]{64})\s+\*?(?:\.\/)?(.+)$/);
+    if (!m || m[2] !== targetAssetName) continue;
+    if (digest !== null) throw Error('SHA256SUMS.txt 包含重复条目，已拒绝安装');
+    digest = m[1].toLowerCase();
   }
-  return null;
+  return digest;
 }
 
 function isPathInsideDir(baseDir, targetPath, {allowSame = false} = {}) {
@@ -465,59 +464,77 @@ const PSD2LIVE_PLUGIN_MANIFEST_RE = /(?:^|\/)algorithm-plugins\/([^/]+)\/plugin\
 const PSD2LIVE_PLUGIN_RUNTIME_JAR_RE = /(?:^|\/)algorithm-plugins\/([^/]+)\/runtime\.jar$/i;
 const PSD2LIVE_STANDALONE_WORKER_JAR_RE = /^algorithm-worker(?:-[^/]+)?\.jar$/i;
 
-async function listZipEntryNamesFromFile(filePath, {maxEntries = 100000} = {}) {
+export async function listZipEntryNamesFromFile(filePath, {maxEntries = 100000} = {}) {
   let fh = null;
   try {
     fh = await fs.open(filePath, 'r');
     const st = await fh.stat();
-    const fileSize = Number(st.size || 0);
-    if (fileSize < 22) return null;
-
-    const tailLen = Math.min(fileSize, 65557);
-    const tailStart = fileSize - tailLen;
-    const tailBuf = Buffer.alloc(tailLen);
-    await fh.read(tailBuf, 0, tailLen, tailStart);
-
-    const eocdOff = findZipEocdOffset(tailBuf);
-    if (eocdOff < 0) return null;
-
-    let totalEntries = tailBuf.readUInt16LE(eocdOff + 10);
-    let cdSize = tailBuf.readUInt32LE(eocdOff + 12);
-    let cdOffset = tailBuf.readUInt32LE(eocdOff + 16);
-
-    if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
-      const locOff = eocdOff - 20;
-      if (locOff < 0 || tailBuf.readUInt32LE(locOff) !== 0x07064b50) return null;
-      const z64Off = readUInt64AsSafeNumber(tailBuf, locOff + 8, 'zip64EocdOffset');
-      if (z64Off + 56 > fileSize) return null;
-      const z64Buf = Buffer.alloc(56);
-      await fh.read(z64Buf, 0, 56, z64Off);
-      if (z64Buf.readUInt32LE(0) !== 0x06064b50) return null;
-      totalEntries = readUInt64AsSafeNumber(z64Buf, 32, 'zip64TotalEntries');
-      cdSize = readUInt64AsSafeNumber(z64Buf, 40, 'zip64CdSize');
-      cdOffset = readUInt64AsSafeNumber(z64Buf, 48, 'zip64CdOffset');
-    }
-
-    if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > fileSize || cdSize > 64 * 1024 * 1024) {
+    const size = st.size;
+    if (!st.isFile() || !Number.isSafeInteger(size) || size < 22) return null;
+    const read = async (pos, length) => {
+      if (pos < 0 || pos > size - length) throw Error('Invalid ZIP range');
+      const buf = Buffer.alloc(length);
+      for (let off = 0; off < length;) {
+        const {bytesRead} = await fh.read(buf, off, length - off, pos + off);
+        if (!bytesRead) throw Error('Truncated ZIP');
+        off += bytesRead;
+      }
+      return buf;
+    };
+    // Leave room for the ZIP64 locator before a maximum-length EOCD comment.
+    const start = Math.max(0, size - 65557 - 20);
+    const tail = await read(start, size - start);
+    const end = findZipEocdOffset(tail);
+    if (end < 0 || tail.readUInt32LE(end + 4) !== 0) return null;
+    const diskCount = tail.readUInt16LE(end + 8);
+    let totalEntries = tail.readUInt16LE(end + 10);
+    let cdSize = tail.readUInt32LE(end + 12);
+    let cdOffset = tail.readUInt32LE(end + 16);
+    let boundary = start + end;
+    const loc = end - 20;
+    if (loc >= 0 && tail.readUInt32LE(loc) === 0x07064b50) {
+      if (tail.readUInt32LE(loc + 4) !== 0 || tail.readUInt32LE(loc + 16) !== 1) return null;
+      boundary = readUInt64AsSafeNumber(tail, loc + 8, 'offset');
+      if (boundary > start + loc - 56) return null;
+      const z = await read(boundary, 56);
+      if (z.readUInt32LE(0) !== 0x06064b50 || z.readBigUInt64LE(16) !== 0n ||
+          readUInt64AsSafeNumber(z, 4, 'size') !== start + loc - boundary - 12 ||
+          z.readBigUInt64LE(24) !== z.readBigUInt64LE(32)) return null;
+      const merge = (value, sentinel, field) => {
+        const actual = readUInt64AsSafeNumber(z, field, 'directory');
+        if (value !== sentinel && value !== actual) throw Error('Conflicting ZIP64 fields');
+        return actual;
+      };
+      merge(diskCount, 0xffff, 32);
+      totalEntries = merge(totalEntries, 0xffff, 32);
+      cdSize = merge(cdSize, 0xffffffff, 40);
+      cdOffset = merge(cdOffset, 0xffffffff, 48);
+    } else if (diskCount !== totalEntries || totalEntries === 0xffff ||
+               cdOffset === 0xffffffff || cdSize === 0xffffffff) {
       return null;
     }
-
-    const cdBuf = Buffer.alloc(cdSize);
-    await fh.read(cdBuf, 0, cdSize, cdOffset);
+    if (!Number.isSafeInteger(maxEntries) || totalEntries > Math.min(maxEntries, 100000) ||
+        cdSize > 16 * 1024 * 1024 || cdSize < totalEntries * 47 || cdOffset !== boundary - cdSize) return null;
+    const cdBuf = await read(cdOffset, cdSize);
 
     const names = [];
     let cursor = 0;
-    while (cursor + 46 <= cdBuf.length && names.length < maxEntries) {
-      if (cdBuf.readUInt32LE(cursor) !== 0x02014b50) break;
+    while (cursor < cdSize) {
+      if (names.length >= totalEntries || cursor > cdSize - 46 ||
+          cdBuf.readUInt32LE(cursor) !== 0x02014b50 || cdBuf.readUInt16LE(cursor + 34)) return null;
       const nameLen = cdBuf.readUInt16LE(cursor + 28);
       const extraLen = cdBuf.readUInt16LE(cursor + 30);
       const commentLen = cdBuf.readUInt16LE(cursor + 32);
       const recordEnd = cursor + 46 + nameLen + extraLen + commentLen;
-      if (recordEnd > cdBuf.length) break;
-      names.push(cdBuf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8'));
+      if (!nameLen || nameLen > 4096 || recordEnd <= cursor || recordEnd > cdSize) return null;
+      const local = cdBuf.readUInt32LE(cursor + 42);
+      if (local !== 0xffffffff && local > cdOffset - 30 - nameLen) return null;
+      const name = cdBuf.toString('utf8', cursor + 46, cursor + 46 + nameLen);
+      if (name.includes('\0')) return null;
+      names.push(name);
       cursor = recordEnd;
     }
-    return names;
+    return names.length === totalEntries ? names : null;
   } catch {
     return null;
   } finally {
@@ -554,26 +571,36 @@ export async function verifyPsd2LiveInstallIntegrity(installDir) {
   const pluginManifests = new Set();
   const pluginRuntimeJars = new Set();
   const jarPaths = [];
-  let hasStandaloneWorkerJar = false;
+  const workers = new Set();
+  const manifestDirs = new Set();
+  const unpackedRoots = new Set();
+  let incompleteScan = false;
   const resolvedBase = path.resolve(installDir);
 
-  function recordCandidatePath(rawPath) {
+  function recordCandidatePath(rawPath, jarDir) {
     const norm = String(rawPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
     const mManifest = norm.match(PSD2LIVE_PLUGIN_MANIFEST_RE);
-    if (mManifest) pluginManifests.add(mManifest[1].toLowerCase());
+    if (mManifest) {
+      pluginManifests.add(mManifest[1].toLowerCase());
+      if (jarDir) manifestDirs.add(jarDir);
+      else unpackedRoots.add(path.resolve(resolvedBase, norm.slice(0, mManifest.index)));
+      if (pluginManifests.size > 4096) incompleteScan = true;
+    }
     const mRuntime = norm.match(PSD2LIVE_PLUGIN_RUNTIME_JAR_RE);
     if (mRuntime) pluginRuntimeJars.add(mRuntime[1].toLowerCase());
   }
 
   async function walk(dir, depth) {
-    if (depth > 6) return;
+    if (depth > 6 || incompleteScan) return;
     let entries = [];
     try {
       entries = await fs.readdir(dir, {withFileTypes: true});
     } catch {
+      incompleteScan = true;
       return;
     }
     for (const ent of entries) {
+      if (incompleteScan) break;
       if (ent.isSymbolicLink()) continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
@@ -581,12 +608,12 @@ export async function verifyPsd2LiveInstallIntegrity(installDir) {
         await walk(full, depth + 1);
       } else if (ent.isFile()) {
         const relPosix = path.relative(resolvedBase, full).replace(/\\/g, '/');
-        recordCandidatePath(relPosix);
-        if (PSD2LIVE_STANDALONE_WORKER_JAR_RE.test(ent.name)) {
-          hasStandaloneWorkerJar = true;
-        }
-        if (ent.name.toLowerCase().endsWith('.jar') && jarPaths.length < 500) {
+        if (!ent.name.toLowerCase().endsWith('.jar')) {
+          recordCandidatePath(relPosix);
+        } else if (jarPaths.length < 500) {
           jarPaths.push(full);
+        } else {
+          incompleteScan = true;
         }
       }
     }
@@ -597,19 +624,36 @@ export async function verifyPsd2LiveInstallIntegrity(installDir) {
   let scannedJarCount = 0;
   for (const jarPath of jarPaths) {
     const names = await listZipEntryNamesFromFile(jarPath);
-    if (!names) continue;
+    const base = path.basename(jarPath);
+    const dir = path.dirname(jarPath);
+    if (!names?.length) {
+      if (/^psd2live.*\.jar$/i.test(base)) incompleteScan = true;
+      continue;
+    }
     scannedJarCount += 1;
-    for (const name of names) {
-      recordCandidatePath(name);
+    if (PSD2LIVE_STANDALONE_WORKER_JAR_RE.test(base) && !/-(sources|javadoc|tests)\.jar$/i.test(base)) {
+      workers.add(dir);
+    }
+    recordCandidatePath(path.relative(resolvedBase, jarPath));
+    for (const name of names) recordCandidatePath(name, dir);
+    if (pluginManifests.size + pluginRuntimeJars.size > 4096) {
+      incompleteScan = true;
+      break;
     }
   }
 
-  // Modular jpackage portable builds ship a standalone `algorithm-worker-*.jar` on the app classpath
-  // and do not require nested `algorithm-plugins/*/runtime.jar` inside a single headless fat-jar.
-  const missingAllRuntimeJars = !hasStandaloneWorkerJar && pluginManifests.size > 0 && pluginRuntimeJars.size === 0;
-  const missingCoreBodyArms =
-    !hasStandaloneWorkerJar && pluginManifests.has('body-arms') && !pluginRuntimeJars.has('body-arms');
-  if (missingAllRuntimeJars || missingCoreBodyArms) {
+  // A worker in an unrelated tool directory cannot satisfy a headless classpath.
+  const hasStandaloneWorkerJar = workers.size > 0 && [...manifestDirs].every(dir => workers.has(dir)) &&
+    [...unpackedRoots].every(root => ['', 'app', 'lib/app'].some(sub => workers.has(path.join(root, sub))));
+  if (incompleteScan) {
+    return {
+      ok: false, missingBundledRuntimeJars: false, hasStandaloneWorkerJar, scannedJarCount,
+      pluginManifestCount: pluginManifests.size, runtimeJarCount: pluginRuntimeJars.size,
+      reason: 'PSD2Live 主程序 JAR 损坏或目录超过检查上限，请重新安装。',
+    };
+  }
+  const missing = [...pluginManifests].filter(id => !pluginRuntimeJars.has(id));
+  if (!hasStandaloneWorkerJar && missing.length) {
     return {
       ok: false,
       missingBundledRuntimeJars: true,
@@ -618,7 +662,7 @@ export async function verifyPsd2LiveInstallIntegrity(installDir) {
       runtimeJarCount: pluginRuntimeJars.size,
       scannedJarCount,
       reason:
-        `检测到已安装的 PSD2Live 缺少内置算法插件 runtime.jar（发现 ${pluginManifests.size} 个 plugin.json，且缺少独立 algorithm-worker.jar 或 algorithm-plugins/body-arms/runtime.jar），无法编译 .moc3；请一键升级为官方完整便携版。`,
+        `PSD2Live 缺少 ${missing.length} 个算法插件的 runtime.jar，且未检测到可用的同目录 algorithm-worker.jar，请重新安装官方发布包。`,
     };
   }
 
@@ -747,7 +791,7 @@ function parseZipEntries(buf, {maxEntries, maxTotalBytes, maxFileBytes}) {
   if (totalEntries > maxEntries) {
     throw Error(`ZIP 条目数超出安全上限（${totalEntries} > ${maxEntries}）`);
   }
-  if (cdOffset + cdSize > buf.length) {
+  if (cdSize > 16 * 1024 * 1024 || cdOffset > eocdOff - cdSize) {
     throw Error('ZIP 中央目录越界损坏');
   }
 
@@ -776,7 +820,7 @@ function parseZipEntries(buf, {maxEntries, maxTotalBytes, maxFileBytes}) {
     let localHeaderOffset = buf.readUInt32LE(cursor + 42);
 
     const recordEnd = cursor + 46 + nameLen + extraLen + commentLen;
-    if (recordEnd > cdEnd) {
+    if (!nameLen || nameLen > 4096 || recordEnd <= cursor || recordEnd > cdEnd) {
       throw Error('ZIP 中央目录条目长度越界');
     }
     if ((gpbf & 0x01) !== 0) {
@@ -852,6 +896,7 @@ function parseZipEntries(buf, {maxEntries, maxTotalBytes, maxFileBytes}) {
     cursor = recordEnd;
   }
 
+  if (entries.length !== totalEntries) throw Error('ZIP 中央目录条目数量不一致');
   return entries;
 }
 
@@ -933,6 +978,7 @@ async function extractZipSafely(archivePath, stageDir, limits) {
       throw Error(`不支持的 ZIP 压缩算法（method=${entry.method}）：${entry.rawName}`);
     }
 
+    if (fileData.length !== entry.uncompSize) throw Error('ZIP 解压长度与目录声明不一致');
     if (typeof zlib.crc32 === 'function') {
       const actualCrc = zlib.crc32(fileData) >>> 0;
       if (actualCrc !== (entry.crc32 >>> 0)) {
@@ -1243,160 +1289,185 @@ export async function promoteStagedPsd2LiveInstall({
   return {binPath, installMeta};
 }
 
-async function installPsd2LiveHeadless() {
-  if (activePsd2LiveInstallPromise) {
-    return activePsd2LiveInstallPromise;
+// pipeline propagates filesystem errors even during backpressure or a pending network read.
+export async function streamPsd2LiveAsset(body, writer, idleTimeout, onChunk) {
+  let downloaded = 0;
+  try {
+    await pipeline(body, async function* (source) {
+      for await (const chunk of source) {
+        if (!chunk.byteLength) continue;
+        idleTimeout?.touch();
+        downloaded += chunk.byteLength;
+        if (downloaded > PSD2LIVE_MAX_DOWNLOAD_BYTES) throw installError(413, '安装包体积超出安全下载上限');
+        onChunk(chunk, downloaded);
+        yield chunk;
+      }
+    }, writer, {signal: idleTimeout?.signal});
+    return downloaded;
+  } catch (err) {
+    if (idleTimeout?.isTimedOut()) throw idleTimeout.getReason();
+    idleTimeout?.abort(err);
+    throw err;
+  } finally {
+    idleTimeout?.clear();
+  }
+}
+
+function installError(status, message) {
+  return Object.assign(Error(message), {status});
+}
+
+function validateArchiveName(name) {
+  if (typeof name !== 'string' || name.length > 200 || name.includes('..') ||
+      !/^[a-z0-9][a-z0-9_.+-]*\.(?:zip|tar\.gz|tgz)$/i.test(name) ||
+      /[\r\n]/.test(name) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(name)) {
+    throw installError(400, '无效的官方归档文件名，请选择原始 .zip、.tar.gz 或 .tgz 文件');
+  }
+  const platform = name.match(/-(windows|linux|macos)-(x64|x86_64|arm64)(?=[.-])/i);
+  if (platform && (platform[1].toLowerCase() !== ({win32: 'windows', linux: 'linux', darwin: 'macos'})[process.platform] ||
+      platform[2].toLowerCase().replace('x86_64', 'x64') !== process.arch)) {
+    throw installError(400, '归档与当前操作系统或处理器架构不匹配');
+  }
+  return name;
+}
+
+async function officialInstallInfo(localName) {
+  const expectedSuffix = getExpectedPsd2LiveAssetSuffix();
+  const versionInName = localName?.match(/^psd2live[-_]v?(\d+\.\d+(?:\.\d+)*(?:-(?:rc|alpha|beta)[\d.]*)?)(?=[-_.])/i)?.[1];
+  const fetchMeta = tag => fetch(tag
+    ? PSD2LIVE_RELEASES_API.replace(/latest$/, 'tags/' + encodeURIComponent(tag))
+    : PSD2LIVE_RELEASES_API, {
+    headers: {'User-Agent': 'MorphoGem-Studio-Updater', Accept: 'application/vnd.github+json'},
+    redirect: 'error',
+    signal: AbortSignal.timeout(30000),
+  });
+  let requested = versionInName ? 'v' + versionInName : null;
+  let metaResp = await fetchMeta(requested);
+  if (requested && metaResp.status === 404) {
+    await metaResp.body?.cancel();
+    requested = versionInName;
+    metaResp = await fetchMeta(requested);
+  }
+  if (!metaResp.ok) {
+    throw Error(`无法访问 GitHub Releases（HTTP ${metaResp.status}），请检查网络或代理设置`);
+  }
+  const release = await metaResp.json();
+  const version = validatePsd2LiveReleaseMeta(release);
+  if (requested && version !== requested) throw Error('Release 版本与本地归档不匹配');
+  const assets = Array.isArray(release?.assets) ? release.assets : [];
+
+  const targetAsset = assets.find(a =>
+    localName ? a?.name === localName : String(a?.name || '').toLowerCase().endsWith(expectedSuffix.toLowerCase())
+  );
+  if (!targetAsset?.browser_download_url || !targetAsset?.name) {
+    throw Error(`在 PSD2Live ${version} 中未找到适配当前平台的官方发布包（${localName || expectedSuffix}）`);
+  }
+  const safeAssetName = validateArchiveName(targetAsset.name);
+  const officialTargetUrl = validateOfficialPsd2LiveDownloadUrl(
+    targetAsset.browser_download_url,
+    version,
+    safeAssetName
+  );
+
+  // Mandatory SHA256SUMS.txt fetch & parse — abort if missing, unreachable, or entry absent
+  const sumsAsset = assets.find(a => /^sha256sums\.txt$/i.test(String(a?.name || '')));
+  if (!sumsAsset?.browser_download_url || !sumsAsset?.name) {
+    throw Error(`PSD2Live ${version} 缺少官方 SHA256SUMS.txt 校验文件，已拒绝安装`);
+  }
+  const safeSumsName = assertSafeSingleSegment(sumsAsset.name, 'SHA256SUMS name');
+  const officialSumsUrl = validateOfficialPsd2LiveDownloadUrl(
+    sumsAsset.browser_download_url,
+    version,
+    safeSumsName
+  );
+  const {response: sumsResp} = await fetchOfficialPsd2LiveAsset(officialSumsUrl, {
+    expectedTag: version,
+    expectedAssetName: safeSumsName,
+    headers: {'User-Agent': 'MorphoGem-Studio-Updater'},
+    timeoutMs: 30000,
+  });
+  if (!sumsResp.ok) {
+    throw Error(`下载官方 SHA256SUMS.txt 失败（HTTP ${sumsResp.status}），已拒绝安装`);
+  }
+  const expectedSha256 = parseSha256Sums(await sumsResp.text(), safeAssetName);
+  if (!expectedSha256 || !/^[a-f0-9]{64}$/.test(expectedSha256)) {
+    throw Error(`SHA256SUMS.txt 中未找到 ${safeAssetName} 的有效 SHA-256 摘要，已拒绝安装`);
   }
 
+  return {version, safeAssetName, officialTargetUrl, expectedSha256, totalBytes: Number(targetAsset.size) || 0};
+}
+
+// Keep the HTTP socket writable for the JSON error response after a rejected upload.
+async function saveArchive(tmpDir, name, body, contentLen, idleTimeout, local) {
+  const archivePath = path.join(tmpDir, name);
+  const hash = crypto.createHash('sha256');
+  const state = local ? 'uploading' : 'downloading';
+  updatePsd2LiveInstallState({state, percent: 5, totalBytes: contentLen, assetName: name});
+  const relay = local ? new PassThrough() : null;
+  const onError = err => relay.destroy(err);
+  if (local) {
+    body.once('error', onError);
+    body.pipe(relay);
+  }
+  try {
+    const downloaded = await streamPsd2LiveAsset(relay || body, createWriteStream(archivePath, {flags: 'wx'}),
+      idleTimeout, (chunk, count) => {
+        hash.update(chunk);
+        const percent = contentLen > 0 ? Math.min(84, Math.round(5 + count / contentLen * 79))
+          : Math.min(80, 10 + Math.round(count / (1024 * 1024)));
+        updatePsd2LiveInstallState({state, percent, downloadedBytes: count});
+      });
+    if (!downloaded || (local && contentLen && downloaded !== contentLen)) {
+      throw installError(400, '归档为空或上传不完整');
+    }
+    return {archivePath, downloaded, actualSha256: hash.digest('hex')};
+  } finally {
+    if (local) {
+      body.unpipe(relay);
+      body.off('error', onError);
+    }
+  }
+}
+
+async function installPsd2LiveHeadless(upload = null) {
+  if (activePsd2LiveInstallPromise) throw installError(409, '已有 PSD2Live 安装任务正在进行');
   const run = async () => {
     const managedDir = getManagedPsd2LiveDir();
-    const expectedSuffix = getExpectedPsd2LiveAssetSuffix();
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'morphogem-psd2live-dl-'));
-
+    let tmpDir;
     try {
       updatePsd2LiveInstallState({
-        state: 'fetching_meta',
-        percent: 2,
-        downloadedBytes: 0,
-        totalBytes: 0,
-        version: null,
-        assetName: null,
-        sha256Verified: false,
-        binPath: null,
-        error: null,
+        state: 'fetching_meta', percent: 2, downloadedBytes: 0, totalBytes: 0,
+        version: null, assetName: null, sha256Verified: false, binPath: null, error: null,
       });
-
-      const metaResp = await fetch(PSD2LIVE_RELEASES_API, {
-        headers: {
-          'User-Agent': 'MorphoGem-Studio-Updater',
-          'Accept': 'application/vnd.github+json',
-        },
-        signal: AbortSignal.timeout(30000),
-      });
-      if (!metaResp.ok) {
-        throw Error(`无法访问 GitHub Releases（HTTP ${metaResp.status}），请检查网络或代理设置`);
+      const localName = upload ? validateArchiveName(upload.headers['x-archive-name']) : null;
+      const declared = Number(upload?.headers['content-length'] ?? 0);
+      if (declared > PSD2LIVE_MAX_DOWNLOAD_BYTES) throw installError(413, '安装包体积超出安全下载上限');
+      if (!Number.isSafeInteger(declared) || declared < 0) throw installError(400, '非法的上传长度');
+      tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'morphogem-psd2live-dl-'));
+      let saved;
+      if (upload) {
+        if (upload.destroyed || upload.aborted) throw installError(400, '上传已中断');
+        saved = await saveArchive(tmpDir, localName, upload, declared,
+          createIdleTimeoutController(PSD2LIVE_DOWNLOAD_IDLE_TIMEOUT_MS, '上传超时'), true);
+        updatePsd2LiveInstallState({state: 'fetching_meta', percent: 85});
       }
-      const release = await metaResp.json();
-      const version = validatePsd2LiveReleaseMeta(release);
-      const assets = Array.isArray(release?.assets) ? release.assets : [];
-
-      const targetAsset = assets.find(a =>
-        String(a?.name || '').toLowerCase().endsWith(expectedSuffix.toLowerCase())
-      );
-      if (!targetAsset?.browser_download_url || !targetAsset?.name) {
-        throw Error(`在 PSD2Live ${version} 中未找到适配当前平台的官方发布包（${expectedSuffix}）`);
-      }
-      const safeAssetName = assertSafeSingleSegment(targetAsset.name, 'Asset name');
-      const officialTargetUrl = validateOfficialPsd2LiveDownloadUrl(
-        targetAsset.browser_download_url,
-        version,
-        safeAssetName
-      );
-
-      // Mandatory SHA256SUMS.txt fetch & parse — abort if missing, unreachable, or entry absent
-      const sumsAsset = assets.find(a => /^sha256sums\.txt$/i.test(String(a?.name || '')));
-      if (!sumsAsset?.browser_download_url || !sumsAsset?.name) {
-        throw Error(`PSD2Live ${version} 缺少官方 SHA256SUMS.txt 校验文件，已拒绝安装`);
-      }
-      const safeSumsName = assertSafeSingleSegment(sumsAsset.name, 'SHA256SUMS name');
-      const officialSumsUrl = validateOfficialPsd2LiveDownloadUrl(
-        sumsAsset.browser_download_url,
-        version,
-        safeSumsName
-      );
-      const {response: sumsResp} = await fetchOfficialPsd2LiveAsset(officialSumsUrl, {
-        expectedTag: version,
-        expectedAssetName: safeSumsName,
-        headers: {'User-Agent': 'MorphoGem-Studio-Updater'},
-        timeoutMs: 30000,
-      });
-      if (!sumsResp.ok) {
-        throw Error(`下载官方 SHA256SUMS.txt 失败（HTTP ${sumsResp.status}），已拒绝安装`);
-      }
-      const expectedSha256 = parseSha256Sums(await sumsResp.text(), safeAssetName);
-      if (!expectedSha256 || !/^[a-f0-9]{64}$/.test(expectedSha256)) {
-        throw Error(`SHA256SUMS.txt 中未找到 ${safeAssetName} 的有效 SHA-256 摘要，已拒绝安装`);
-      }
-
-      const totalBytes = Number(targetAsset.size) || 0;
-      updatePsd2LiveInstallState({
-        state: 'downloading',
-        percent: 5,
-        downloadedBytes: 0,
-        totalBytes,
-        version,
-        assetName: safeAssetName,
-      });
-
-      const {response: dlResp, idleTimeout} = await fetchOfficialPsd2LiveAsset(officialTargetUrl, {
-        expectedTag: version,
-        expectedAssetName: safeAssetName,
-        headers: {'User-Agent': 'MorphoGem-Studio-Updater'},
-        idleTimeoutMs: PSD2LIVE_DOWNLOAD_IDLE_TIMEOUT_MS,
-      });
-      if (!dlResp.ok || !dlResp.body) {
-        idleTimeout?.clear();
-        throw Error(`下载 ${safeAssetName} 失败（HTTP ${dlResp.status}）`);
-      }
-
-      const contentLen = Number(dlResp.headers.get('content-length')) || totalBytes;
-      const archivePath = path.join(tmpDir, safeAssetName);
-      const hash = crypto.createHash('sha256');
-      const writer = createWriteStream(archivePath);
-      let downloaded = 0;
-
-      const reader = dlResp.body.getReader();
-      let streamFailed = false;
-      try {
-        while (true) {
-          let readRes;
-          try {
-            readRes = await reader.read();
-          } catch (readErr) {
-            if (idleTimeout?.isTimedOut()) {
-              throw idleTimeout.getReason() || readErr;
-            }
-            throw readErr;
-          }
-          const {done, value} = readRes;
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            idleTimeout?.touch();
-          }
-          const chunk = Buffer.from(value);
-          hash.update(chunk);
-          downloaded += chunk.length;
-          if (downloaded > PSD2LIVE_MAX_DOWNLOAD_BYTES) {
-            throw Error(`安装包体积超出安全下载上限（> ${PSD2LIVE_MAX_DOWNLOAD_BYTES} bytes），已中止下载`);
-          }
-          if (!writer.write(chunk)) {
-            await new Promise(res => writer.once('drain', res));
-          }
-          const pct = contentLen > 0
-            ? Math.min(84, Math.round(5 + (downloaded / contentLen) * 79))
-            : Math.min(80, 10 + Math.round(downloaded / (1024 * 1024)));
-          updatePsd2LiveInstallState({
-            state: 'downloading',
-            percent: pct,
-            downloadedBytes: downloaded,
-            totalBytes: contentLen || downloaded,
-          });
-        }
-      } catch (err) {
-        streamFailed = true;
-        try {
-          await reader.cancel(err);
-        } catch {}
-        throw err;
-      } finally {
-        idleTimeout?.clear();
-        await new Promise((res, rej) => {
-          writer.end(err => (err && !streamFailed ? rej(err) : res()));
+      const {version, safeAssetName, officialTargetUrl, expectedSha256, totalBytes} = await officialInstallInfo(localName);
+      updatePsd2LiveInstallState({version, assetName: safeAssetName});
+      if (!upload) {
+        const {response, idleTimeout} = await fetchOfficialPsd2LiveAsset(officialTargetUrl, {
+          expectedTag: version, expectedAssetName: safeAssetName,
+          headers: {'User-Agent': 'MorphoGem-Studio-Updater'},
+          idleTimeoutMs: PSD2LIVE_DOWNLOAD_IDLE_TIMEOUT_MS,
         });
+        if (!response.ok || !response.body) {
+          idleTimeout?.abort();
+          throw Error(`下载 ${safeAssetName} 失败（HTTP ${response.status}）`);
+        }
+        saved = await saveArchive(tmpDir, safeAssetName, response.body,
+          Number(response.headers.get('content-length')) || totalBytes, idleTimeout, false);
       }
-
-      updatePsd2LiveInstallState({state: 'verifying', percent: 86});
-      const actualSha256 = hash.digest('hex').toLowerCase();
+      const {archivePath, downloaded, actualSha256} = saved;
+      updatePsd2LiveInstallState({state: 'verifying', percent: 86, totalBytes: downloaded});
       if (actualSha256 !== expectedSha256) {
         throw Error(
           `SHA-256 校验失败！预期 ${expectedSha256.slice(0, 16)}…，实际 ${actualSha256.slice(0, 16)}…，已中止安装。`
@@ -1429,6 +1500,7 @@ async function installPsd2LiveHeadless() {
           binPath: resolvedBinPath,
           managedDir,
           sourceUrl: officialTargetUrl,
+          source: upload ? 'local' : 'download',
           license: 'GPL-3.0 (external on-demand user tool, not bundled in MorphoGem)',
           installedAt: new Date().toISOString(),
         }),
@@ -1438,7 +1510,7 @@ async function installPsd2LiveHeadless() {
         state: 'done',
         percent: 100,
         downloadedBytes: downloaded,
-        totalBytes: contentLen || downloaded,
+        totalBytes: downloaded,
         version,
         assetName: safeAssetName,
         sha256Verified: true,
@@ -1459,7 +1531,11 @@ async function installPsd2LiveHeadless() {
       });
       throw err;
     } finally {
-      await fs.rm(tmpDir, {recursive: true, force: true}).catch(() => {});
+      if (tmpDir) {
+        await fs.rm(tmpDir, {recursive: true, force: true, maxRetries: 3}).catch(err => {
+          console.warn('PSD2Live temporary directory cleanup failed', err.message);
+        });
+      }
     }
   };
 
@@ -1643,6 +1719,17 @@ export async function findPythonExecutable() {
     return firstWorking;
   }
   throw Error('未检测到可用的 Python 3 环境。请安装 Python 3（或通过环境变量 PYTHON 指定可执行路径）后再试。');
+}
+
+// Keep URI-encoded response metadata below common HTTP header budgets.
+// Full filenames and diagnostics remain in vts_export_report.json.
+export function encodeVtsSummary(summary) {
+  const encoded = encodeURIComponent(JSON.stringify(summary));
+  if (encoded.length <= 8192) return encoded;
+  const {compiledMoc3, mode, layerCount, psdFilename, compileError} = summary;
+  return encodeURIComponent(JSON.stringify({
+    compiledMoc3, mode, layerCount, psdFilename, compileError, truncated: true,
+  }));
 }
 
 function parseTrailingJson(text) {
@@ -2508,8 +2595,8 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-l2d-vts-'));
       try {
         const {safeCharId} = await extractLive2DToTempDir(p, files, nodeId, tmp);
-        const outDir = path.join(tmp, 'vts_out');
-        await fs.mkdir(outDir, {recursive: true});
+        // Reserve a fresh directory after unpacking project-controlled layer paths.
+        const outDir = await fs.mkdtemp(path.join(tmp, 'vts_out-'));
 
         const vtsArgs = ['--character-dir', tmp, '--out-dir', outDir];
         if (psdOnly) vtsArgs.push('--psd-only');
@@ -2517,13 +2604,16 @@ export async function handleNodeGraphRequest(req, res, pathname) {
 
         const vtsRun = await runLive2DPythonScript('export_psd2live.py', vtsArgs, {timeoutMs: 300000});
         const vtsReport = parseTrailingJson(vtsRun.stdout);
-        if (vtsRun.code !== 0 || vtsReport?.ok === false) {
+        if (vtsRun.code !== 0 || vtsReport?.ok !== true) {
           const detail = vtsReport?.error || vtsRun.stderr || `export_psd2live.py failed (${vtsRun.code})`;
           const fix = vtsReport?.fix ? ` (${vtsReport.fix})` : '';
           throw Error(`${detail}${fix}`);
         }
 
-        const psdFilename = `${safeCharId}-psd2live.psd`;
+        // Keep the README command and ZIP entry identical even for a sanitized character ID.
+        const reportedName = vtsReport?.psdFilename;
+        const psdFilename = typeof reportedName === 'string' && /^[\p{L}\p{N}_][\p{L}\p{N}_.-]{0,79}-psd2live\.psd$/u.test(reportedName)
+          ? reportedName : 'character-psd2live.psd';
         let psdFilePath = vtsReport?.psdPath ? path.resolve(vtsReport.psdPath) : '';
         if (!psdFilePath || !psdFilePath.startsWith(tmp + path.sep)) {
           const outList = await fs.readdir(outDir);
@@ -2554,7 +2644,9 @@ export async function handleNodeGraphRequest(req, res, pathname) {
           // README only emitted when not compiled into .moc3 or in psd-only mode
         }
 
-        await addDirectoryRecursiveToZipEntries(path.join(outDir, 'vts'), 'vts', zipEntries);
+        if (vtsReport?.compiledMoc3 === true) {
+          await addDirectoryRecursiveToZipEntries(path.join(outDir, 'vts'), 'vts', zipEntries);
+        }
 
         const activePath = await findActiveSessionProjectPath(p.id);
         if (activePath) {
@@ -2594,7 +2686,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
           'Content-Length': zipBuf.length,
           'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipDownloadName)}`,
           'X-PSD2Live-Compiled': compiled ? '1' : '0',
-          'X-PSD2Live-Summary': encodeURIComponent(JSON.stringify(summary)),
+          'X-PSD2Live-Summary': encodeVtsSummary(summary),
           'Cache-Control': 'no-store',
         });
         res.end(zipBuf);
@@ -2746,9 +2838,15 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       return true;
     }
 
-    if (pathname === '/api/node-graph/live2d/psd2live/install' && req.method === 'POST') {
-      const result = await installPsd2LiveHeadless();
-      sendJson(200, result);
+    const localInstall = pathname === '/api/node-graph/live2d/psd2live/install-local';
+    if ((localInstall || pathname === '/api/node-graph/live2d/psd2live/install') && req.method === 'POST') {
+      try {
+        const result = await installPsd2LiveHeadless(localInstall ? req : null);
+        sendJson(200, result);
+      } catch (err) {
+        if (localInstall && !req.complete) res.setHeader('Connection', 'close');
+        sendJson([400, 409, 413].includes(err.status) ? err.status : 500, {error: err.message});
+      }
       return true;
     }
 

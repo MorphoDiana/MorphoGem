@@ -9,7 +9,7 @@ and optionally renders a composite check PNG.
 Presets:
   * `standard` (default): Grouped bottom-to-top folders by `group` (lowest `zIndex` first),
     layer names use `cubismId` (falling back to `id`). 100% Kinetic2D Rig Contract v1.0.
-  * `psd2live`: Flat top-level pixel layers (100% recognition rate for PSD2Live auto-rigging),
+  * `psd2live`: Flat top-level pixel layers (canonical names for PSD2Live auto-rigging),
     mapping common Live2D layer IDs to official PSD2Live `PSD_LAYER_SPEC` names (`face`,
     `eyewhite_r`, `irides_r`, `eyelash_r`, `eye close_r`, `mouth close`, `mouth open`,
     `tongue`, `front hair`, `back hair`, `topwear`, `bottomwear`, `handwear_r`, `facedetail`).
@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections import OrderedDict
@@ -200,11 +201,38 @@ _PSD2LIVE_AUX_DIFF_IDS: set[str] = {
     "mouth_smile",
 }
 
-_OPEN_MOUTH_LAYER_IDS: set[str] = {"mouth_open", "mouth_a", "mouth_cavity"}
+_NATIVE_DIFFERENTIALS = {"mouth open", "mouth close", "tongue", "tooth-t", "tooth-b", "eye close_r", "eye close_l"}
+
+
+def _effective_tag(ldef: dict) -> str:
+    explicit = ldef.get("psd2liveName")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    lid = str(ldef.get("id") or "").strip().lower()
+    return PSD2LIVE_EXACT_MAP.get(lid, lid)
+
+
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return n if math.isfinite(n) else None
 
 
 def _eval_piecewise_binding(value: float, inp: list, out: list) -> float | None:
     if not isinstance(inp, list) or not isinstance(out, list) or len(inp) != len(out) or not inp:
+        return None
+    inp = [_finite_number(x) for x in inp]
+    out = [_finite_number(x) for x in out]
+    if None in inp or None in out:
+        return None
+    if inp[0] > inp[-1]:
+        inp.reverse()
+        out.reverse()
+    if any(a >= b for a, b in zip(inp, inp[1:])):
         return None
     if len(inp) == 1:
         return float(out[0])
@@ -223,47 +251,45 @@ def _eval_piecewise_binding(value: float, inp: list, out: list) -> float | None:
 def _is_rest_invisible_aux_diff(ldef: dict, default_params: dict[str, float]) -> bool:
     """Return True if a MorphoGem-only auxiliary differential layer is invisible at rest."""
     lid = str(ldef.get("id") or "").strip().lower()
+    explicit = ldef.get("psd2liveName")
+    if isinstance(explicit, str) and explicit.strip():
+        return False
     if lid not in _PSD2LIVE_AUX_DIFF_IDS:
         return False
     if not bool(ldef.get("defaultVisible", True)):
         return True
-    if float(ldef.get("defaultOpacity", 1.0)) <= 0.01:
+    opacity = _finite_number(ldef.get("defaultOpacity"))
+    if opacity is not None and opacity <= 0.01:
         return True
     for b in ldef.get("bindings") or []:
         if not isinstance(b, dict) or b.get("property") != "opacity":
             continue
         pname = str(b.get("param") or "")
-        pval = float(default_params.get(pname, 0.0))
+        pval = _finite_number(default_params.get(pname))
+        if pval is None:
+            continue
         eval_op = _eval_piecewise_binding(pval, b.get("inputRange") or [], b.get("outputRange") or [])
         if eval_op is not None and eval_op <= 0.01:
             return True
     return False
 
 
-def _resolve_psd2live_layer_opacity(ldef: dict) -> int:
-    """Resolve PSD layer opacity (0..255) for `--preset psd2live`.
-
-    MorphoGem's rig.json stores `defaultOpacity: 0.0` on dynamic differential layers
-    (such as `mouth_cavity`, `mouth_tongue`, `eye_r_closed`, `eye_l_closed`, `blush`)
-    whose runtime opacity is animated 0 -> 1 via `bindings`. PSD2Live multiplies every
-    mesh by its PSD layer opacity, so writing `opacity=0` causes `mouth open`, `tongue`,
-    and `eye close` to become permanently invisible when opened/closed in VTube Studio.
-    Promote such binding-driven layers to their peak binding opacity (or 255).
-    """
-    default_op = float(ldef.get("defaultOpacity", 1.0))
-    if default_op > 0.01:
-        return max(1, min(255, int(round(default_op * 255.0))))
+def _resolve_psd2live_layer_opacity(ldef: dict, mapped_name: str) -> int:
+    """Only native motion channels can hide the promoted mesh again at rest."""
+    default_op = _finite_number(ldef.get("defaultOpacity", 1.0))
+    if default_op is None:
+        raise ValueError("Invalid defaultOpacity")
+    if default_op > 0.01 or mapped_name.strip().lower() not in _NATIVE_DIFFERENTIALS:
+        return round(max(0.0, min(1.0, default_op)) * 255)
     peak_op = 0.0
     for b in ldef.get("bindings") or []:
         if not isinstance(b, dict) or b.get("property") != "opacity":
             continue
-        out_range = b.get("outputRange") or []
-        for v in out_range:
-            try:
-                peak_op = max(peak_op, float(v))
-            except (TypeError, ValueError):
-                pass
-    resolved = peak_op if peak_op > 0.01 else 1.0
+        out_range = b.get("outputRange")
+        if isinstance(out_range, list):
+            for value in out_range:
+                peak_op = max(peak_op, min(1.0, _finite_number(value) or 0.0))
+    resolved = peak_op if peak_op > 0 else 1.0
     return max(1, min(255, int(round(resolved * 255.0))))
 
 
@@ -344,6 +370,11 @@ def _resolve_layer_src(character_dir: Path, raw_src: object, layer_id: str = "")
     return resolved
 
 
+def _check_size(width: int, height: int, label: str) -> None:
+    if min(width, height) < 1 or max(width, height) > 30000 or width * height > 32 * 1024 * 1024:
+        raise ValueError(f"Invalid or oversized {label}: {width}x{height}")
+
+
 def pack(
     character_dir: Path,
     out_path: Path | None = None,
@@ -367,8 +398,11 @@ def pack(
 
     rig = json.loads(rig_path.read_text(encoding="utf-8"))
     char_id = rig["characterId"]
+    if not isinstance(char_id, str) or not char_id.strip() or re.search(r'[\\/:\x00-\x1f]', char_id):
+        raise ValueError("Invalid characterId for PSD output")
     width, height = int(rig["canvas"]["width"]), int(rig["canvas"]["height"])
 
+    _check_size(width, height, "canvas")
     layers = sorted(rig.get("layers", []), key=lambda l: l["zIndex"])
     if not layers:
         raise ValueError("rig.json contains no layers to pack")
@@ -395,12 +429,12 @@ def pack(
     layer_name_map: dict[str, str] = {}
     used_names: set[str] = set()
     default_params: dict[str, float] = {
-        str(p.get("id") or ""): float(p.get("default", 0.0))
+        str(p["id"]): value
         for p in (rig.get("parameters") or [])
-        if isinstance(p, dict) and p.get("id")
+        if isinstance(p, dict) and p.get("id") and (value := _finite_number(p.get("default"))) is not None
     }
     has_open_mouth = any(
-        str(l.get("id") or "").strip().lower() in _OPEN_MOUTH_LAYER_IDS
+        _effective_tag(l) == "mouth open"
         for l in layers
     )
 
@@ -409,9 +443,12 @@ def pack(
         layer_path = resolved_by_obj.get(id(ldef)) or _resolve_layer_src(
             character_dir, ldef.get("src"), str(ldef.get("id") or "")
         )
-        img = Image.open(layer_path).convert("RGBA")
         bbox = ldef["bbox"]
         bw, bh = int(round(bbox["width"])), int(round(bbox["height"]))
+        _check_size(bw, bh, "layer bbox")
+        with Image.open(layer_path) as source:
+            _check_size(*source.size, "layer texture")
+            img = source.convert("RGBA")
         if img.size != (bw, bh):
             resized.append(ldef["id"])
             img = img.resize((bw, bh), Image.Resampling.LANCZOS)
@@ -429,7 +466,7 @@ def pack(
             hidden_layers.append(ldef["id"])
         pl.visible = True if all_visible else default_vis
         if preset_norm == "psd2live":
-            pl.opacity = _resolve_psd2live_layer_opacity(ldef)
+            pl.opacity = _resolve_psd2live_layer_opacity(ldef, layer_name)
         else:
             pl.opacity = max(0, min(255, int(round(float(ldef.get("defaultOpacity", 1.0)) * 255.0))))
         pl.blend_mode = _BLEND_MODES.get(ldef.get("blendMode", "normal"), BlendMode.NORMAL)
@@ -458,9 +495,13 @@ def pack(
                 _add_pixel_layer(folder, ldef, lname)
 
     export_dir = character_dir / "export"
+    if export_dir.resolve().parent != character_dir.resolve():
+        raise ValueError("PSD export directory escapes character_dir")
     export_dir.mkdir(parents=True, exist_ok=True)
     default_filename = f"{char_id}-psd2live.psd" if preset_norm == "psd2live" else f"{char_id}-cubism.psd"
     out = out_path or (export_dir / default_filename)
+    if out_path is None and out.is_symlink():
+        raise ValueError("Refusing linked PSD output")
     out.parent.mkdir(parents=True, exist_ok=True)
     psd.save(str(out))
 
@@ -475,6 +516,8 @@ def pack(
                 if preset_norm == "psd2live"
                 else f"{char_id}-psd-composite-check.png"
             )
+            if (export_dir / comp_name).is_symlink():
+                raise ValueError("Refusing linked composite output")
             comp.save(str(export_dir / comp_name), format="PNG")
 
     try:
