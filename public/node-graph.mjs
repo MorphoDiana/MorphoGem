@@ -1415,6 +1415,8 @@ export function resolveUpstreamMeshNode(graph, nodeId, visited = new Set()) {
   visited.add(nodeId);
   const node = getNode(graph, nodeId);
   if (!node) return null;
+  // Published previews own local candidates, but are not pipeline mesh producers.
+  if (visited.size === 1 && node.type === 'model_preview' && node.data?.agentAsset?.id) return node;
   if (isDirectMeshProducerType(node.type)) return node;
   if (node.type === 'model_scorer' || node.type === 'model_preview') {
     const mEdge = incomingEdges(graph, nodeId, 'mesh')[0];
@@ -1704,6 +1706,7 @@ export function resolveUpstreamViewsNode(graph, nodeId, visited = new Set()) {
   const node = getNode(graph, nodeId);
   if (!node) return null;
   if (node.type === 'part_views') return node;
+  if (visited.size === 1 && node.type === 'model_preview' && node.data?.agentAsset?.id && node.data.views?.front) return node;
   const vEdge = incomingEdges(graph, nodeId, 'views')[0];
   if (vEdge) {
     const vn = getNode(graph, vEdge.fromNode);
@@ -3648,6 +3651,10 @@ export function collectReferencedGraphPaths(graph) {
     if (Array.isArray(n.data?.candidates)) {
       for (const c of n.data.candidates) {
         if (c?.path) used.add(c.path);
+        if (n.type === 'model_preview' && n.data.agentAsset?.id) {
+          if (c?.script?.path) used.add(c.script.path);
+          if (c?.previewImage?.path) used.add(c.previewImage.path);
+        }
         for (const r of c?.resources || []) {
           if (r?.path) used.add(r.path);
         }
@@ -3726,6 +3733,10 @@ export function validateNodeGraph(p) {
     if (Array.isArray(n.data?.candidates)) {
       for (const c of n.data.candidates) {
         if (!c?.path || !validPath(c.path)) throw Error('Referenced 3D candidate FBX is missing.');
+        if (n.type === 'model_preview' && n.data.agentAsset?.id) {
+          if (!validPath(c.script?.path)) throw Error('Referenced Agent script is missing.');
+          if (c.previewImage && !validPath(c.previewImage.path)) throw Error('Referenced Agent preview is missing.');
+        }
         for (const r of c.resources || []) {
           if (!r?.path || !validPath(r.path)) throw Error('Referenced 3D texture resource is missing.');
         }

@@ -5653,7 +5653,7 @@ export function initNodeCanvas(hooks) {
 
         const scoreSplitBtn = document.createElement('button');
         scoreSplitBtn.type = 'button';
-        scoreSplitBtn.className = 'ng-btn cyan';
+        scoreSplitBtn.className = 'ng-btn cyan ng-single-req-btn';
         scoreSplitBtn.dataset.allowWhenLocked = '1';
         scoreSplitBtn.style.justifyContent = 'center';
         scoreSplitBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
@@ -5680,7 +5680,7 @@ export function initNodeCanvas(hooks) {
         downRow.style.cssText = 'display:grid;grid-template-columns:1fr auto;gap:5px';
         const runDownBtn = document.createElement('button');
         runDownBtn.type = 'button';
-        runDownBtn.className = 'ng-btn emerald';
+        runDownBtn.className = 'ng-btn emerald ng-single-req-btn';
         runDownBtn.dataset.allowWhenLocked = '1';
         runDownBtn.style.justifyContent = 'center';
         runDownBtn.disabled = !hasDesign || Boolean(hooks.session?.()?.isRequestingViews?.());
@@ -6111,7 +6111,7 @@ export function initNodeCanvas(hooks) {
 
         const scoreViewsBtn = document.createElement('button');
         scoreViewsBtn.type = 'button';
-        scoreViewsBtn.className = 'ng-btn cyan';
+        scoreViewsBtn.className = 'ng-btn cyan ng-single-req-btn';
         scoreViewsBtn.dataset.allowWhenLocked = '1';
         scoreViewsBtn.dataset.compactKeep = '1';
         scoreViewsBtn.style.justifyContent = 'center';

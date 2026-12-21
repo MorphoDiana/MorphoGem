@@ -8,6 +8,7 @@ import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
+import {createBlenderRun} from './server-blender-agent.mjs';
 import {
   AGY_MASTER_SESSION_META,
   AGY_STAGE_IDS,
@@ -505,13 +506,15 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   async function withRunSlot(kind, params, execute) {
     sessionMgr?.assertProjectStable?.();
     const master = kind === 'master';
-    if (workerRun || (masterRun && (master || params.dispatchedBy !== 'master' || masterRun.aborted))) {
+    if (workerRun || (masterRun && (master || masterRun.blenderAgent || params.dispatchedBy !== 'master' || masterRun.aborted))) {
       throw conflict('Another agy session is already running. / 已有会话正在运行。');
     }
     const active = sessionMgr?.getState?.()?.active;
     const run = {key: projectKey(active), child: null, aborted: false, stage: params.stage || kind, loopMode: kind === 'loop'};
-    if (master) masterRun = run;
-    else workerRun = run;
+    if (master) {
+      run.blenderAgent = params.blenderAgent === true;
+      masterRun = run;
+    } else workerRun = run;
     try {
       await ensureProjectSessionsLoaded();
       assertRunCurrent(run);
@@ -1124,6 +1127,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   }
 
   async function executeMaster({
+    blenderAgent = false,
     intentStage = null,
     targetNodeIds = null,
     userMessage = '',
@@ -1152,9 +1156,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const clampedMaxRounds = isGoal ? Math.max(1, Math.min(20, Math.round(Number(maxGoalRounds) || 8))) : 1;
     const isFreshWorkers = freshWorkers !== false;
 
-    if (forceNewSession) {
-      masterSession = defaultEmptyStageSession('master');
+    blenderAgent = blenderAgent === true;
+    if (blenderAgent && (intentStage || validTargets.length || !trimmedMsg)) {
+      throw Object.assign(Error('Blender Agent requires a free-form master message without node targets.'), {statusCode:400});
     }
+    if (forceNewSession) masterSession = defaultEmptyStageSession('master');
+    // Do not leak a node scheduler conversation into direct modeling, or vice versa.
+    if (Boolean(masterSession.blenderAgent) !== blenderAgent) masterSession.conversationId = '';
+    masterSession.blenderAgent = blenderAgent;
 
     masterSession.status = 'running';
     masterSession.lastError = '';
@@ -1198,6 +1207,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       const autoApprove = sysCfg.agyAutoApprove !== false;
       const timeoutSec = Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0;
 
+      const direct = blenderAgent ? await createBlenderRun({projectPath:active.path, projectDir, appRoot,
+        userMessage:trimmedMsg, locale, assertCurrent:() => assertRunCurrent(masterRun)}) : null;
+      if (direct && masterSession.agentDir !== direct.env.MORPHOGEM_AGENT_DIR) {
+        masterSession.conversationId = '';
+        masterSession.agentDir = direct.env.MORPHOGEM_AGENT_DIR;
+      }
       for (let round = 1; round <= clampedMaxRounds; round++) {
         assertRunCurrent(masterRun);
         masterSession.lastResponse = '';
@@ -1208,7 +1223,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         if (isGoal) {
           appendSessionLog('master', {
             kind: 'system',
-            text: locale === 'en'
+            text: direct ? `Blender Agent · ${round}/${clampedMaxRounds}` : locale === 'en'
               ? `🎯 Goal Mode · Round ${round}/${clampedMaxRounds}${isFreshWorkers ? ' (Fresh clean workers enabled)' : ''}`
               : `🎯 Goal 闭环模式 · 第 ${round}/${clampedMaxRounds} 轮${isFreshWorkers ? '（建模/打分均开启纯净新会话）' : ''}`,
           });
@@ -1221,10 +1236,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         }
 
         const inputsDir = path.join(projectDir, 'work', 'graph_inputs');
-        await exportInputsForProject(active.path, inputsDir);
+        if (!direct) await exportInputsForProject(active.path, inputsDir);
 
-        const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
-        const prompt = buildMasterSessionPrompt({
+        const latestProj = direct ? null : (await unpackProject(await fs.readFile(active.path))).project;
+        const prompt = direct ? direct.prompt(round, clampedMaxRounds) : buildMasterSessionPrompt({
           appRoot,
           project: latestProj,
           projectPath: active.path,
@@ -1253,11 +1268,24 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           effort: effEffort,
           autoApprove,
           timeoutSec,
-          extraEnv: {MORPHOGEM_FRESH_WORKERS: isFreshWorkers ? '1' : '0'},
+          extraEnv: direct?.env || {MORPHOGEM_FRESH_WORKERS: isFreshWorkers ? '1' : '0'},
         });
 
         masterSession.turnCount += 1;
+        const observation = await direct?.finishTurn();
         await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
+        assertRunCurrent(masterRun);
+        if (observation) {
+          const {action, asset, feedback} = observation;
+          appendSessionLog('master', {kind:'system', text:`Blender Agent · ${feedback}`});
+          if (!isGoal) break;
+          if (turn.response.includes(GOAL_WAITING_USER_MARKER)) goalStatus = 'waiting_user';
+          else if (asset && turn.response.includes(GOAL_COMPLETE_MARKER)) goalStatus = 'completed';
+          else if (action === 'pause') goalStatus = 'stalled';
+          else if (round === clampedMaxRounds) goalStatus = 'max_rounds';
+          if (goalStatus !== 'running') break;
+          continue;
+        }
 
         if (!isGoal) {
           goalStatus = 'single_turn';
@@ -2062,6 +2090,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             locale: String(req.headers['x-locale'] || 'zh-CN'),
             model: String(req.headers['x-agy-model'] || '').trim(),
             effort: String(req.headers['x-agy-effort'] || '').trim(),
+            blenderAgent: req.headers['x-blender-agent'] === '1',
             goalMode: String(req.headers['x-goal-mode'] || '') === '1',
             maxGoalRounds: Number(req.headers['x-goal-max-rounds'] || 8) || 8,
             freshWorkers: String(req.headers['x-fresh-workers'] || '1') !== '0',

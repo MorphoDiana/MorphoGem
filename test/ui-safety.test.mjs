@@ -22,16 +22,93 @@ function browser() {
     window: {addEventListener: noop}, tr: (_, en) => en, getLocale: () => 'en', onLocaleChange: noop};
 }
 
-function consoleFixture(probe = () => new Promise(noop)) {
+function consoleFixture(probe = () => new Promise(noop), hooks = {}) {
   const ctx = browser();
+  ctx.hooks = hooks;
   ctx.fetch = url => url === '/api/agy/status' ? probe() : new Promise(noop);
   let stream;
   ctx.EventSource = class { constructor() { stream = this; } };
   const src = source('agy-sessions-ui');
-  const ui = vm.runInNewContext(src.slice(src.indexOf('const ALL_TAB_IDS')).replace('export function', 'function') + '\ninitAgySessionsUI()', ctx);
+  const ui = vm.runInNewContext(src.slice(src.indexOf('const ALL_TAB_IDS')).replace('export function', 'function') + '\ninitAgySessionsUI(hooks)', ctx);
   ui.openDrawer('master');
   return {ui, $: ctx.select, emit: payload => stream.onmessage({data: JSON.stringify({stage: 'master', ...payload})})};
 }
+
+test('Blender Agent is opt-in for master chat only and retains the Goal settings', async () => {
+  const calls = [];
+  const {ui, $} = consoleFixture(undefined, {
+    runAgyMaster: options => calls.push({...options}),
+    runAgyStage: (stage, ids, options) => calls.push({stage, ...options}),
+  });
+  const mode = $('#agyMasterMode');
+  const send = async () => {
+    $('#agyFollowupInput').value = '  model  ';
+    await $('#agyFollowupForm').onsubmit({preventDefault: noop});
+  };
+  $('#agyGoalModeToggle').checked = true;
+  $('#agyGoalMaxRoundsSelect').value = '12';
+  $('#agyFreshWorkersToggle').checked = true;
+  await send();
+  assert.deepEqual(calls.pop(), {userMessage: 'model', goalMode: true, maxGoalRounds: 12, freshWorkers: true});
+  mode.value = 'blender';
+  mode.onchange();
+  assert.equal($('#agyGoalControlBar').hidden, false);
+  assert.equal($('#agyGoalMaxRoundsSelect').disabled, false);
+  assert.ok($('#agyFreshWorkersControl').hidden && $('#agyWorkerModelControl').hidden);
+  assert.ok($('#agyQuickDispatchBar').hidden && $('#agyDrawerRunStageBtn').disabled);
+  $('#agyDrawerRunStageBtn').onclick();
+  assert.equal(calls.length, 0);
+  await send();
+  assert.deepEqual(calls.pop(), {userMessage: 'model', blenderAgent: true, goalMode: true, maxGoalRounds: 12});
+  $('#agyGoalModeToggle').checked = false;
+  await send();
+  assert.equal(calls.pop().goalMode, false);
+  ui.setActiveStage('clay');
+  assert.ok($('#agyModeBar').hidden && mode.disabled);
+  await send();
+  assert.deepEqual(calls.pop(), {userMessage: 'model', stage: 'clay'});
+  ui.setActiveStage('master');
+  assert.equal(mode.value, 'nodes');
+  assert.equal($('#agyFreshWorkersControl').hidden, false);
+  $('#agyQuickDispatchBar').children[1].onclick();
+  assert.deepEqual(calls.pop(), {intentStage: 'split', goalMode: false, maxGoalRounds: 12, freshWorkers: true});
+});
+
+test('master request isolates Blender headers, skips graph gates for chat and reports actual Goal outcomes', async () => {
+  const src = source('studio-app');
+  const ctx = browser();
+  let headers, toast, goalStatus;
+  Object.assign(ctx, {
+    state: {}, viewsRequestInFlight: false, canvasCtrl: null, agyUiCtrl: null,
+    pollSessionStatus: noop, setSaveBadge: noop, pruneUnusedGraphDocuments: noop,
+    packProject: async () => ({}), computeProjectDocsKey: noop, recordSyncedSnapshot: noop,
+    syncExternalDiskChangesFromServer: noop, updateLockStateFromRequest: noop,
+    showToast: text => { toast = text; },
+    fetch: async (url, options) => {
+      if (url !== '/api/agy/master/run') return Response.json({});
+      headers = options.headers;
+      return Response.json({goalMode: true, goalRoundsRan: 12, goalStatus});
+    },
+  });
+  const {runAgyMaster} = vm.runInNewContext(`({${src.slice(src.indexOf('  runAgyMaster: async'), src.indexOf('  runAgyStage: async'))}})`, ctx);
+  const agent = {blenderAgent: true, userMessage: 'model', goalMode: true, maxGoalRounds: 12};
+  for (const [status, expected] of Object.entries({completed: /Completed in 12/, waiting_user: /waiting for your reply/, stalled: /stalled/, max_rounds: /limit of 12/})) {
+    goalStatus = status;
+    await runAgyMaster(agent);
+    assert.equal(headers['x-blender-agent'], '1');
+    assert.equal(headers['X-Goal-Mode'], '1');
+    assert.equal(headers['X-Goal-Max-Rounds'], '12');
+    assert.equal(headers['X-Fresh-Workers'], undefined);
+    assert.match(toast, expected);
+    assert.doesNotMatch(toast, /confirmation|node/i);
+  }
+  for (const overrides of [{blenderAgent: false}, {intentStage: 'split'}, {targetNodeIds: ['part']}]) {
+    headers = null;
+    await runAgyMaster({...agent, ...overrides});
+    assert.equal(headers['x-blender-agent'], undefined);
+    assert.equal(headers['X-Fresh-Workers'], '1');
+  }
+});
 
 test('tool activity folds by default, retains expansion during streaming and leaves errors and replies visible', () => {
   const {ui, $, emit} = consoleFixture();

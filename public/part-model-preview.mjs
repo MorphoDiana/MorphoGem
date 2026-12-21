@@ -718,7 +718,9 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
       return;
     }
     candidateBar.hidden = false;
-    candidateBar.innerHTML = '<span class="pmp-cand-label">候选模型：</span>';
+    const agent = meshNode.data.agentAsset;
+    candidateBar.innerHTML = '<span class="pmp-cand-label"></span>';
+    candidateBar.firstElementChild.textContent = agent ? tr('过程版本：', 'Versions:') : tr('候选模型：', 'Candidates:');
     cands.forEach((cand, idx) => {
       const isViewing = cand.id === currentCandidateId;
       const isSelected = cand.id === (meshNode.data.selectedId || cands[0]?.id);
@@ -726,15 +728,24 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
       btn.type = 'button';
       btn.className = `pmp-cand-btn${isViewing ? ' active' : ''}`;
       btn.textContent = `${isSelected ? '★ ' : ''}候选 ${idx + 1}${cand.stage ? ` (${STAGE_LABELS[cand.stage] || cand.stage})` : ''}`;
+      if (agent) btn.textContent = `${isSelected ? '★ ' : ''}v${cand.version} · ${cand.stage}${cand.score == null ? '' : ` · ${cand.score}`}`;
       btn.onclick = () => {
         if (currentCandidateId === cand.id) return;
         currentCandidateId = cand.id;
+        if (agent) {
+          const doc = cand.previewImage;
+          currentViews = doc ? [{key:'front',label:tr('正视图','Front'),doc,url:fileUrl(doc)}] : [];
+          activeViewKey = 'front';
+          titleEl.textContent = `Blender Agent · v${cand.version} · ${cand.stage}`;
+          renderViewsPane();
+        }
         renderCandidateBar(meshNode);
         loadAndDisplayCurrentCandidate();
       };
       candidateBar.append(btn);
     });
-    if (currentCandidateId && currentCandidateId !== meshNode.data.selectedId) {
+    // Agent checkpoints are selected by the workspace, not by inspecting an old version.
+    if (!agent && currentCandidateId && currentCandidateId !== meshNode.data.selectedId) {
       const pickBtn = document.createElement('button');
       pickBtn.type = 'button';
       pickBtn.className = 'pmp-cand-apply';
@@ -888,6 +899,10 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
       ? `${ctx.views.filter(v => DIRECTIONAL_VIEWS.has(v.key)).length} 张参考视图 · 组装前独立白模检视`
       : '组装前独立 3D 模型检视';
 
+    if (ctx.meshNode?.data?.agentAsset) {
+      titleEl.textContent = partName;
+      subtitleEl.textContent = tr('版本仅供观察，切换预览不会回退建模进度。', 'Viewing an earlier version does not roll back the build.');
+    }
     if (ctx.meshNode?.type === 'blender_model') {
       const st = ctx.meshNode.params?.stage || 'clay';
       stageBadgeEl.hidden = false;

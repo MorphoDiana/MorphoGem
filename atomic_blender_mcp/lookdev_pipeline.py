@@ -836,11 +836,19 @@ def render_orthographic_stage_views(
     rendered: Dict[str, str] = {}
     try:
         for vname in views:
-            if vname not in ORTHO_VIEW_DIRS:
+            if vname == "iso":
+                # Observation only: never use this camera as a UV projection basis.
+                direction = Vector((1.0, -1.6, 0.9)).normalized()
+                cam_obj.location = center + direction * cam_dist
+                cam_obj.rotation_euler = (-direction).to_track_quat('-Z', 'Y').to_euler()
+                cam_data.ortho_scale = max(0.1, max_dim * 1.8)
+            elif vname in ORTHO_VIEW_DIRS:
+                off_dir, rot_deg = ORTHO_VIEW_DIRS[vname]
+                cam_obj.location = center + Vector(off_dir) * cam_dist
+                cam_obj.rotation_euler = Euler([math.radians(a) for a in rot_deg], "XYZ")
+                cam_data.ortho_scale = max(0.1, max_dim * 1.18)
+            else:
                 continue
-            off_dir, rot_deg = ORTHO_VIEW_DIRS[vname]
-            cam_obj.location = center + Vector(off_dir) * cam_dist
-            cam_obj.rotation_euler = Euler([math.radians(a) for a in rot_deg], "XYZ")
             out_png = os.path.abspath(os.path.join(out_dir, f"render_{vname}.png"))
             scene.render.filepath = out_png
             bpy.ops.render.render(write_still=True)
@@ -875,6 +883,7 @@ def _cli_main() -> None:
     ap.add_argument("--ref_views_json", default="")
     ap.add_argument("--out_dir", required=True)
     ap.add_argument("--out_fbx", default="")
+    ap.add_argument("--agent_snapshot", action="store_true")
     ap.add_argument("--resolution", type=int, default=512)
     ap.add_argument("--samples", type=int, default=24)
     ap.add_argument("--tex_size", type=int, default=1024)
@@ -908,7 +917,7 @@ def _cli_main() -> None:
         )
     elif args.mode == "apply_material":
         result["upgraded_materials"] = apply_dual_scale_stylized_pbr(meshes)
-        if args.out_fbx:
+        if args.out_fbx and not args.agent_snapshot:
             bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
             result["out_fbx"] = os.path.abspath(args.out_fbx)
         result["rendered_views"] = render_orthographic_stage_views(
@@ -918,6 +927,31 @@ def _cli_main() -> None:
         result["rendered_views"] = render_orthographic_stage_views(
             meshes, args.out_dir, stage=args.stage, views=view_list, resolution=args.resolution, samples=args.samples
         )
+
+    if args.agent_snapshot and args.mode in ("apply_coloring", "apply_material"):
+        # Preserve the full procedural shader in the editable snapshot. FBX only
+        # understands a directly connected texture, not Blender's AO mix graph.
+        bpy.ops.file.pack_all()
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(os.path.join(args.out_dir, 'model.blend')))
+        if args.mode == 'apply_material' and args.out_fbx:
+            for mat in {s.material for obj in meshes for s in obj.material_slots if s.material}:
+                nt = mat.node_tree
+                if not nt:
+                    continue
+                shader = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+                if not shader:
+                    continue
+                base = shader.inputs['Base Color']
+                if base.is_linked and base.links[0].from_node.type == 'MIX':
+                    albedo = base.links[0].from_node.inputs[6]
+                    if albedo.is_linked:
+                        nt.links.new(albedo.links[0].from_socket, base)
+                    else:
+                        nt.links.remove(base.links[0])
+                        base.default_value = albedo.default_value
+            bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False,
+                                     object_types={'MESH', 'ARMATURE', 'EMPTY'}, path_mode='COPY', embed_textures=False)
+            result['out_fbx'] = os.path.abspath(args.out_fbx)
 
     out_manifest = os.path.join(args.out_dir, "blender_render_manifest.json")
     Path(out_manifest).write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")

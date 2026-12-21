@@ -4,6 +4,22 @@
   display: none !important;
 }
 
+/* Keep node dispatch shortcuts out of the free-form Blender chat. */
+.blender-agent-mode :is(#ngRequestViews, #ngCtxAiReqBtn, .ng-single-req-btn, .ng-run-local-scorer-btn) {
+  display: none !important;
+}
+
+.blender-agent-mode #ngAgySessionsBtn::after {
+  content: ' · Blender Agent';
+  color: #fbbf24;
+}
+
+#agyAgentHint {
+  flex: 1 1 220px;
+  line-height: 1.45;
+  color: #fcd899;
+}
+
 .header-center-slot {
   display: flex;
   align-items: flex-end;

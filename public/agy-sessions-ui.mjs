@@ -23,6 +23,17 @@ export function initAgySessionsUI(hooks = {}) {
 
     <div class="agy-stage-tabs" id="agyStageTabs" role="tablist"></div>
 
+    <div id="agyModeBar" class="agy-goal-bar">
+      <label class="agy-goal-toggle">
+        <span id="agyModeLabel"></span>
+        <select id="agyMasterMode" class="agy-goal-select" aria-describedby="agyAgentHint">
+          <option id="agyNodeModeOption" value="nodes" selected></option>
+          <option value="blender">Blender Agent</option>
+        </select>
+      </label>
+      <span id="agyAgentHint" hidden></span>
+    </div>
+
     <div id="agyGoalControlBar" class="agy-goal-bar">
       <label class="agy-goal-toggle" title="启用后，主控会话将围绕设定阈值持续闭环推进直至磁盘工程达标">
         <input type="checkbox" id="agyGoalModeToggle" checked>
@@ -36,7 +47,7 @@ export function initAgySessionsUI(hooks = {}) {
           <option value="20">20 轮</option>
         </select>
       </label>
-      <label class="agy-goal-toggle" title="每次派发建模、上色或打分均新建纯净独立会话，不受老会话上下文污染">
+      <label id="agyFreshWorkersControl" class="agy-goal-toggle" title="每次派发建模、上色或打分均新建纯净独立会话，不受老会话上下文污染">
         <input type="checkbox" id="agyFreshWorkersToggle" checked>
         <span id="agyFreshWorkersLabel">🧹 建模/打分每次新会话</span>
       </label>
@@ -50,7 +61,7 @@ export function initAgySessionsUI(hooks = {}) {
           <span id="agyQuickMasterLbl">🧠 主模型</span>
           <select id="agyQuickMasterModelSelect" class="agy-model-select"></select>
         </label>
-        <label class="agy-model-chip" title="设置所有派发子会话（Worker）默认模型，不设则跟随全局默认">
+        <label id="agyWorkerModelControl" class="agy-model-chip" title="设置所有派发子会话（Worker）默认模型，不设则跟随全局默认">
           <span id="agyQuickWorkerLbl">⚙️ 子模型</span>
           <select id="agyQuickWorkerModelSelect" class="agy-model-select"></select>
         </label>
@@ -102,6 +113,10 @@ export function initAgySessionsUI(hooks = {}) {
   host.append(drawer);
 
   const tabsEl = drawer.querySelector('#agyStageTabs');
+  const modeBar = drawer.querySelector('#agyModeBar');
+  const masterMode = drawer.querySelector('#agyMasterMode');
+  const agentHint = drawer.querySelector('#agyAgentHint');
+  const isBlenderAgent = () => activeTab === 'master' && masterMode.value === 'blender';
   const goalControlBar = drawer.querySelector('#agyGoalControlBar');
   const goalModeToggle = drawer.querySelector('#agyGoalModeToggle');
   const goalModeLabel = drawer.querySelector('#agyGoalModeLabel');
@@ -362,9 +377,9 @@ export function initAgySessionsUI(hooks = {}) {
   }
 
   function renderQuickChips(anyBusy) {
-    quickBar.hidden = activeTab !== 'master';
-    if (activeTab !== 'master') return;
+    quickBar.hidden = activeTab !== 'master' || isBlenderAgent();
     quickBar.replaceChildren();
+    if (quickBar.hidden) return;
     const presets = [
       {stage: null, zh: '✨ 智能推进', en: '✨ Next Step'},
       {stage: 'split', zh: '✂️ 拆分图', en: '✂️ Split'},
@@ -528,7 +543,21 @@ export function initAgySessionsUI(hooks = {}) {
     const activeDef = AGY_SESSION_STAGES.find(x => x.id === activeTab);
 
     drawer.querySelector('#agyDrawerTitle').textContent = tr('🧠 MorphoGem AI 主控台', '🧠 MorphoGem Master AI');
+    if (!isMaster) masterMode.value = 'nodes';
+    const agent = isBlenderAgent();
+    modeBar.hidden = !isMaster;
+    masterMode.disabled = !isMaster || anyRunning;
+    drawer.querySelector('#agyModeLabel').textContent = tr('主会话模式', 'Master mode');
+    drawer.querySelector('#agyNodeModeOption').textContent = tr('节点工作流（默认）', 'Node workflow (default)');
+    agentHint.hidden = !agent;
+    agentHint.textContent = tr(
+      '可直接从原画建模，在当前工作区内续跑。节点仅用于展示，不调度节点阶段或 Tripo。',
+      'Model directly from concept art or resume in this workspace. Nodes are for display only. No node stages or Tripo are dispatched.'
+    );
+    host.classList.toggle('blender-agent-mode', agent);
     goalControlBar.hidden = !isMaster;
+    drawer.querySelector('#agyFreshWorkersControl').hidden = agent;
+    drawer.querySelector('#agyWorkerModelControl').hidden = agent;
     if (goalModeLabel) goalModeLabel.textContent = tr('🎯 Goal 自动闭环', '🎯 Goal Auto-Loop');
     if (freshWorkersLabel) freshWorkersLabel.textContent = tr('🧹 建模/打分每次新会话', '🧹 Fresh Worker Per Dispatch');
     if (goalMaxRoundsSelect) {
@@ -537,15 +566,16 @@ export function initAgySessionsUI(hooks = {}) {
       }
       goalModeToggle.disabled = anyRunning;
       goalMaxRoundsSelect.disabled = anyRunning || !goalModeToggle.checked;
-      freshWorkersToggle.disabled = anyRunning;
+      freshWorkersToggle.disabled = agent || anyRunning;
     }
 
     const showGoalBanner = Boolean(sessionsState.goalRunning && (sessionsState.goalRound || 0) > 0);
     goalBanner.hidden = !showGoalBanner;
     if (showGoalBanner) {
+      const showFreshWorkers = !agent && freshWorkersToggle.checked;
       goalBanner.textContent = tr(
-        `🎯 Goal 闭环模式推进中 · 第 ${sessionsState.goalRound} / ${sessionsState.maxGoalRounds || 8} 轮${freshWorkersToggle?.checked ? '（每轮建模/打分均启动纯净新会话）' : ''}…`,
-        `🎯 Goal Mode Active · Round ${sessionsState.goalRound}/${sessionsState.maxGoalRounds || 8}${freshWorkersToggle?.checked ? ' (Fresh isolated workers)' : ''}...`
+        `🎯 Goal 闭环模式推进中 · 第 ${sessionsState.goalRound} / ${sessionsState.maxGoalRounds || 8} 轮${showFreshWorkers ? '（每轮建模/打分均启动纯净新会话）' : ''}…`,
+        `🎯 Goal Mode Active · Round ${sessionsState.goalRound}/${sessionsState.maxGoalRounds || 8}${showFreshWorkers ? ' (Fresh isolated workers)' : ''}...`
       );
     }
 
@@ -571,6 +601,7 @@ export function initAgySessionsUI(hooks = {}) {
     followupInput.placeholder = isMaster
       ? tr('直接对主控会话下达制作指令或沟通需求（自动派发子会话）…', 'Tell Master Studio what to build or adjust next...')
       : tr(`单独向「${activeDef ? stageLabel(activeDef) : activeTab}」子会话追问微调…`, `Send direct follow-up to [${activeTab}] worker...`);
+    if (agent) followupInput.placeholder = tr('描述要从原画制作的模型，或说明如何继续…', 'Describe what to model from the concept art or how to continue…');
     if (readOnly) followupInput.placeholder = tr('历史派发日志只读', 'Read-only dispatch log');
     followupSendBtn.textContent = tr('发送', 'Send');
 
@@ -590,13 +621,13 @@ export function initAgySessionsUI(hooks = {}) {
     tokensBadge.hidden = !Number.isInteger(totalTok) || totalTok <= 0;
     tokensBadge.textContent = tokensBadge.hidden ? '' : `${totalTok} tok`;
 
-    runBtn.disabled = readOnly || anyRunning;
-    runBtn.hidden = readOnly || (isMaster ? Boolean(sessionsState.masterRunning) : Boolean(sessionsState.workerRunning));
+    runBtn.disabled = readOnly || anyRunning || agent;
+    runBtn.hidden = readOnly || agent || (isMaster ? Boolean(sessionsState.masterRunning) : Boolean(sessionsState.workerRunning));
     stopBtn.hidden = readOnly || !anyRunning;
     stopBtn.disabled = readOnly;
     resetBtn.disabled = readOnly || anyRunning;
     followupInput.disabled = readOnly;
-    followupSendBtn.disabled = readOnly || (isMaster ? Boolean(sessionsState.masterRunning) : anyRunning);
+    followupSendBtn.disabled = readOnly || (isMaster && !agent ? Boolean(sessionsState.masterRunning) : anyRunning);
     renderModelSelectors(readOnly || anyRunning);
     renderQuickChips(anyRunning);
 
@@ -611,6 +642,8 @@ export function initAgySessionsUI(hooks = {}) {
       empty.className = 'agy-log-empty';
       empty.textContent = readOnly
         ? tr('该派发快照暂无可用日志。', 'No logs available for this dispatch snapshot.')
+        : agent
+        ? tr('在下方输入建模指令。例如：按主立绘创建白模。', 'Enter a modeling request below. For example: Build a clay model from the source image.')
         : isMaster
         ? tr(
             '这里是软件内置唯一 AI 主控会话。你可以直接对话下达整套/局部目标，或在画布节点上点击运行；主控会自动按需派发独立的「拆分图 / 做视图 / 做白模 / 上色展UV / 打分」子会话完成资源制作并汇总结论。',
@@ -946,8 +979,12 @@ export function initAgySessionsUI(hooks = {}) {
     );
   };
   statusPill.onclick = () => hooks.openSettings?.('agy');
+  masterMode.onchange = () => {
+    renderActiveSession();
+    followupInput.focus?.();
+  };
   runBtn.onclick = () => {
-    if (inspectingHistory() || runBtn.disabled) return;
+    if (inspectingHistory() || isBlenderAgent() || runBtn.disabled) return;
     if (activeTab === 'master') void hooks.runAgyMaster?.({...getGoalOptions()});
     else void hooks.runAgyStage?.(activeTab, null, {});
   };
@@ -987,7 +1024,11 @@ export function initAgySessionsUI(hooks = {}) {
     if (!msg) return;
     followupInput.value = '';
     if (activeTab === 'master') {
-      await hooks.runAgyMaster?.({userMessage: msg, ...getGoalOptions()});
+      const {goalMode, maxGoalRounds, freshWorkers} = getGoalOptions();
+      await hooks.runAgyMaster?.({
+        userMessage: msg, goalMode, maxGoalRounds,
+        ...(isBlenderAgent() ? {blenderAgent: true} : {freshWorkers}),
+      });
     } else {
       await hooks.runAgyStage?.(activeTab, null, {userMessage: msg});
     }

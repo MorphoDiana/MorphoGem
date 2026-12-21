@@ -837,6 +837,7 @@ const hooks = {
     intentStage = null,
     targetNodeIds = null,
     userMessage = '',
+    blenderAgent = false,
     forceNewSession = false,
     goalMode = undefined,
     maxGoalRounds = undefined,
@@ -850,12 +851,12 @@ const hooks = {
     canvasCtrl?.render?.();
     try {
       await pollSessionStatus();
-      const g = ensureNodeGraph(state.project);
       const validIntent = AGY_STAGE_IDS.includes(intentStage) ? intentStage : null;
       const trimmedMsg = String(userMessage || '').trim();
 
       // Skip strict gate checks during freeform chat so the user can always converse with Master Studio
       if (!trimmedMsg) {
+        const g = ensureNodeGraph(state.project);
         const selection = selectAgyStageExecution(g, targetNodeIds, validIntent);
         if (!validIntent && selection.awaitConfirm && selection.pendingConfirmNodes?.length) {
           showToast(
@@ -913,6 +914,7 @@ const hooks = {
       }
 
       const uiGoal = agyUiCtrl?.getGoalOptions?.() || {goalMode: true, maxGoalRounds: 8, freshWorkers: true};
+      const useBlenderAgent = blenderAgent === true && trimmedMsg !== '' && intentStage == null && targetNodeIds == null;
       const effGoalMode = typeof goalMode === 'boolean' ? goalMode : Boolean(uiGoal.goalMode);
       const effMaxRounds = Number(maxGoalRounds || uiGoal.maxGoalRounds || 8) || 8;
       const effFreshWorkers = typeof freshWorkers === 'boolean' ? freshWorkers : (uiGoal.freshWorkers !== false);
@@ -932,13 +934,14 @@ const hooks = {
         'X-Locale': getLocale(),
         'X-Goal-Mode': effGoalMode ? '1' : '0',
         'X-Goal-Max-Rounds': String(effMaxRounds),
-        'X-Fresh-Workers': effFreshWorkers ? '1' : '0',
       };
+      if (!useBlenderAgent) headers['X-Fresh-Workers'] = effFreshWorkers ? '1' : '0';
       if (validIntent) headers['X-Intent-Stage'] = validIntent;
       if (Array.isArray(targetNodeIds) && targetNodeIds.length) {
         headers['X-Target-Nodes'] = targetNodeIds.join(',');
       }
       if (trimmedMsg) headers['X-User-Message'] = encodeURIComponent(trimmedMsg);
+      if (useBlenderAgent) headers['x-blender-agent'] = '1';
       if (forceNewSession) headers['X-Force-New'] = '1';
 
       const res = await fetch('/api/agy/master/run', {method: 'POST', headers, body: packed.bytes});
@@ -959,6 +962,21 @@ const hooks = {
       updateLockStateFromRequest(null);
       await agyUiCtrl?.refreshSessions?.();
       setSaveBadge('saved');
+      if (useBlenderAgent) {
+        const rounds = data.goalRoundsRan || 1;
+        const statuses = {
+          completed: tr(`已完成，共 ${rounds} 轮`, `Completed in ${rounds} round(s)`),
+          waiting_user: tr('已暂停，等待你的回复', 'Paused, waiting for your reply'),
+          stalled: tr('进展停滞，已暂停。请查看会话反馈', 'Progress stalled. Check the conversation for details.'),
+          max_rounds: tr(`已达到 ${rounds} 轮上限`, `Reached the limit of ${rounds} round(s)`),
+          single_turn: tr('本轮已结束', 'Turn finished'),
+          aborted: tr('已停止', 'Stopped'),
+          error: tr('执行失败', 'Run failed'),
+        };
+        const status = data.goalStatus || (data.goalMode ? 'unknown' : 'single_turn');
+        showToast(`Blender Agent · ${statuses[status] || tr(`状态：${status}`, `Status: ${status}`)}`, 4600);
+        return;
+      }
       const goalToast = data.goalMode
         ? (data.goalStatus === 'completed'
             ? tr(`🎯 Goal 模式已在第 ${data.goalRoundsRan || 1} 轮达标完成！`, `🎯 Goal Mode completed in ${data.goalRoundsRan || 1} round(s)!`)
