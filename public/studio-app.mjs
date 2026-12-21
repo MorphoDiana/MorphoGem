@@ -765,6 +765,7 @@ const hooks = {
   toast: msg => showToast(msg),
   download: (blob, filename) => triggerDownload(blob, filename),
   openSettings: () => openSettingsModal(),
+  openAiConfig: () => openAiSettings(),
   openAgyDrawer: (stageId = null) => agyUiCtrl?.openDrawer?.(stageId),
   toggleAgyDrawer: (stageId = null) => agyUiCtrl?.toggleDrawer?.(stageId),
   syncViewportMeshes: () => {
@@ -1848,6 +1849,13 @@ document.querySelector('#closeRecentBtn').onclick = () => recentDlg.close();
 document.querySelector('#closeRecentFooterBtn').onclick = () => recentDlg.close();
 
 // --- Settings Dialog ---
+async function openAiSettings() {
+  try {
+    const {openAiConfig} = await import('./ai-config.mjs');
+    await openAiConfig();
+  } catch (err) { showToast(err.message || 'AI configuration unavailable'); }
+}
+document.querySelector('#openAiConfigBtn').onclick = openAiSettings;
 document.querySelector('#openSettingsBtn').onclick = () => {
   openSettingsModal();
 };

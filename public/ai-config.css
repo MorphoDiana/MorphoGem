@@ -1,0 +1,89 @@
+dialog.studio-dialog.ai-config {
+  max-width: 840px;
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  overflow: auto;
+  font: inherit;
+  color-scheme: dark;
+}
+
+.ai-config .dialog-top { padding: 10px 16px; }
+.ai-config .aic-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ai-config > .aic-row { padding: 10px 16px; background: var(--bg-surface); }
+.ai-config .aic-body {
+  display: grid;
+  grid-template-columns: 215px minmax(0, 1fr);
+  height: clamp(330px, 62dvh, 510px);
+  border-block: 1px solid var(--border-dark);
+}
+.ai-config .aic-side, .ai-config .aic-editor {
+  min-height: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+.ai-config .aic-side { padding: 10px; background: var(--bg-topbar); }
+.ai-config .aic-side hr { border: 0; border-top: 1px solid var(--border-strong); margin: 10px 0; }
+.ai-config .aic-editor { display: flex; flex-direction: column; gap: 14px; padding: 18px; }
+.ai-config .aic-editor > * { flex: none; }
+.ai-config h3 { margin: 0; font-size: 14px; }
+.ai-config small { display: block; color: #bcbcbc; font-size: 11.5px; line-height: 1.5; }
+.ai-config :is(.aic-row, .aic-body) button {
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 6px 11px;
+  background: var(--bg-card);
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  min-height: 30px;
+}
+.ai-config .aic-side button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border-color: transparent;
+  margin-bottom: 3px;
+  overflow-wrap: anywhere;
+}
+.ai-config .aic-side button small { margin-top: 3px; }
+.ai-config :is(.aic-row, .aic-body) button:hover { background: var(--bg-elevated); }
+.ai-config .aic-side button.selected, .ai-config button[aria-pressed="true"] {
+  background: #304462;
+  border-color: var(--accent-blue-hi);
+  color: white;
+}
+.ai-config .aic-actions { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border-subtle); justify-content: flex-end; }
+.ai-config .aic-actions .primary { background: var(--accent-blue); color: white; }
+.ai-config .aic-actions .primary:hover { background: var(--accent-blue-hi); }
+.ai-config .aic-actions .danger { color: #ffaba4; margin-right: auto; }
+.ai-config .aic-pair, .ai-config .aic-model { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.ai-config .aic-model { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+.ai-config .aic-field { display: grid; gap: 5px; min-width: 0; }
+.ai-config .aic-row .aic-field { display: flex; flex-direction: row-reverse; align-items: center; cursor: pointer; }
+.ai-config input[type="checkbox"] { margin: 0; accent-color: var(--accent-blue-hi); }
+.ai-config :is(input:not([type="checkbox"]), select, textarea) {
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--bg-deep);
+  color: inherit;
+  font: inherit;
+}
+.ai-config textarea { resize: vertical; }
+.ai-config :focus-visible { outline: 2px solid var(--accent-blue-hi); outline-offset: 1px; }
+.ai-config .aic-status { min-height: 36px; padding: 9px 16px; color: #a8dac3; overflow-wrap: anywhere; }
+.ai-config .aic-status.error { color: #ffaba4; }
+
+@media (max-width: 650px) {
+  .ai-config .aic-body { grid-template-columns: 1fr; height: auto; }
+  .ai-config .aic-side { display: flex; gap: 4px; }
+  .ai-config .aic-side button { width: auto; flex: none; white-space: nowrap; margin: 0; }
+  .ai-config .aic-side hr { display: none; }
+  .ai-config .aic-editor { padding: 12px; }
+  .ai-config .aic-pair { grid-template-columns: 1fr; }
+}

@@ -9,6 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
 import {createBlenderRun} from './server-blender-agent.mjs';
+import {activeAgent, agentEnvironment, agentInvocation} from './server-agent-config.mjs';
 import {
   AGY_MASTER_SESSION_META,
   AGY_STAGE_IDS,
@@ -687,8 +688,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     timeoutSec = 0,
     dispatchId = null,
     extraEnv = null,
+    agent = null,
   }) {
-    const agyBin = await findAgyCliExecutable();
+    const agyBin = agent?.bin || await findAgyCliExecutable();
+    const external = agent && agent.id !== 'antigravity' ? agentInvocation(agent,prompt) : null;
+    const redact = text => agent?.secret ? text.replaceAll(agent.secret.value,'[redacted]') : text;
     if (!agyBin) {
       const err = Error(
         locale === 'en'
@@ -712,7 +716,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     }
 
     const originUrl = typeof getServerOrigin === 'function' ? String(getServerOrigin() || '').trim() : '';
-    const childEnv = {...process.env};
+    const childEnv = agent ? agentEnvironment(agent,process.env) : {...process.env};
     if (originUrl) childEnv.MORPHOGEM_ORIGIN = originUrl;
     if (extraEnv && typeof extraEnv === 'object') {
       for (const [k, v] of Object.entries(extraEnv)) {
@@ -720,8 +724,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       }
     }
 
-    const spec = buildSpawnSpec(agyBin, cliArgs, {
-      cwd: projectDir,
+    const spec = buildSpawnSpec(agyBin, external?.args || cliArgs, {
+      cwd: external ? extraEnv.MORPHOGEM_AGENT_DIR : projectDir,
+      ...(external && timeoutSec > 0 ? {timeout:timeoutSec*1000} : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
       env: childEnv,
     });
@@ -740,7 +745,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     let finalResult = null;
 
     const handleNdjsonLine = line => {
-      const trimmed = line.trim();
+      const trimmed = redact(line.trim());
       if (!trimmed) return;
       let evt;
       try {
@@ -839,6 +844,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
       stdoutBuf += chunk;
+      if (external) {
+        if (stdoutBuf.length > 4 * 1024 * 1024) child.kill();
+        return;
+      }
       let nlIdx;
       while ((nlIdx = stdoutBuf.indexOf('\n')) >= 0) {
         const line = stdoutBuf.slice(0, nlIdx);
@@ -852,7 +861,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       stderrText = trimText(stderrText + txt, 8000);
     });
 
-    const payload = JSON.stringify({event: 'user', message: {content: prompt}}) + '\n';
+    const payload = external ? (external.stdin || '') : JSON.stringify({event: 'user', message: {content: prompt}}) + '\n';
     let inputError;
     child.stdin.on('error', err => { inputError = err; });
     child.stdin.end(payload, 'utf8');
@@ -862,7 +871,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       child.on('close', code => resolve(code ?? 1));
     });
 
-    if (stdoutBuf.trim()) {
+    if (external) {
+      const response = redact(stdoutBuf.trim());
+      if (exitCode === 0 && response) {
+        finalResult = {status:'SUCCESS',response};
+        appendSessionLog(stageId, {kind:'text',text:trimText(response)});
+        broadcastEvent('text-delta', {stage:stageId,dispatchId,text:trimText(response)});
+      }
+    } else if (stdoutBuf.trim()) {
       handleNdjsonLine(stdoutBuf);
     }
     const slotAfter = isMaster ? masterRun : workerRun;
@@ -872,7 +888,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     assertRunCurrent(run);
     if (exitCode !== 0 || inputError) {
-      throw Error(finalResult?.error || stderrText.trim() || inputError?.message || `agy CLI exited with code ${exitCode}`);
+      if (agent?.secret) throw Error(`${agent.id} CLI failed (${exitCode}). Check the CLI and channel settings.`);
+      throw Error(finalResult?.error || stderrText.trim() || inputError?.message || `${agent?.id || 'agy'} CLI exited with code ${exitCode}`);
     }
     if (finalResult?.status !== 'SUCCESS' || finalResult.error ||
         typeof finalResult.response !== 'string' || !finalResult.response.trim()) {
@@ -1201,7 +1218,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     try {
       const sysCfg = await readSystemSettings();
-      const {model: effModel, effort: effEffort} = resolveEffectiveAgyModelConfig(sysCfg, 'master', {model, effort});
+      const agent = blenderAgent ? await activeAgent(findAgyCliExecutable) : null;
+      const {model: effModel, effort: effEffort} = agent ? {model:agent.model, effort:''}
+        : resolveEffectiveAgyModelConfig(sysCfg, 'master', {model, effort});
+      if (agent && masterSession.agentIdentity !== agent.identity) {
+        masterSession.conversationId = '';
+        masterSession.agentIdentity = agent.identity;
+      }
       masterSession.lastModel = effModel;
       masterSession.lastEffort = effEffort;
       const autoApprove = sysCfg.agyAutoApprove !== false;
@@ -1268,6 +1291,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           effort: effEffort,
           autoApprove,
           timeoutSec,
+          agent,
           extraEnv: direct?.env || {MORPHOGEM_FRESH_WORKERS: isFreshWorkers ? '1' : '0'},
         });
 

@@ -15,6 +15,8 @@ import {
   getPreviewGlbPath,
 } from './server-blender.mjs';
 import {createSessionManager} from './server-ai-session.mjs';
+import {cliConfig} from './server-agent-config.mjs';
+import {aiKeys} from './server-ai-keys.mjs';
 import {
   createAgySessionManager,
   findAgyCliExecutable,
@@ -80,6 +82,28 @@ export async function startMorphoGemServer({
     try {
       const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = decodeURIComponent(parsedUrl.pathname);
+
+      if (pathname === '/api/ai-config') {
+        if (req.method !== 'POST') return sendJson(405, {error:'POST required'});
+        if (!sameOrigin(req) || !['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
+            (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) || req.headers['sec-fetch-site'] === 'cross-site') {
+          return sendJson(403, {error:'Local access only'});
+        }
+        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) return sendJson(415, {error:'JSON required'});
+        let body;
+        try { body = await readJsonBody(req, 64 * 1024); }
+        catch { return sendJson(400, {error:'Invalid configuration request'}); }
+        const action = body?.action;
+        const cli = action === 'cli-list' || action === 'cli-save';
+        if (!cli && !['list','save','delete','models','test'].includes(action)) return sendJson(400, {error:'Unknown action'});
+        try {
+          const data = cli ? await cliConfig(action,body,findAgyCliExecutable) : await aiKeys(action,body);
+          return sendJson(200,data);
+        } catch (err) {
+          const msg = String(err.message || 'Configuration failed').slice(0,300);
+          return sendJson(400,{error:body.apiKey && typeof body.apiKey === 'string' ? msg.replaceAll(body.apiKey,'***') : msg});
+        }
+      }
 
       // --- System, Blender & agy CLI Configuration Endpoints ---
       if (pathname === '/api/capabilities' && req.method === 'GET') {
