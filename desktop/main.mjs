@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, BaseWindow, WebContentsView, Menu, session, ipcMain, shell, clipboard, dialog } from 'electron';
+import { app, BaseWindow, WebContentsView, Menu, session, ipcMain, shell, clipboard, dialog, Notification } from 'electron';
 import electronUpdaterPkg from 'electron-updater';
 
 const { autoUpdater } = electronUpdaterPkg;
@@ -1362,6 +1362,56 @@ app.on('second-instance', (_event, argv) => {
   }
 });
 
+function installClosePrompt(window) {
+  let asking = false;
+  window.on('close', async event => {
+    if (cleanupStarted || isSmokeTest) return;
+    event.preventDefault();
+    if (asking) return;
+    asking = true;
+    try {
+      const zh = app.getLocale().startsWith('zh');
+      const {response} = await dialog.showMessageBox(window, {
+        type: 'question', title: 'MorphoGem', defaultId: 0, cancelId: 2,
+        message: zh ? '如何关闭 MorphoGem？' : 'Close MorphoGem?',
+        detail: zh ? '最小化后任务会在后台继续运行，完成时会发送系统通知。完全退出会中断正在运行的任务。' : 'Minimize to keep tasks running and receive a desktop notification when done. Quitting interrupts active tasks.',
+        buttons: zh ? ['最小化到任务栏', '完全退出', '取消'] : ['Minimize to taskbar', 'Quit', 'Cancel'],
+      });
+      if (cleanupStarted || window.isDestroyed()) return;
+      if (response === 0) window.minimize();
+      if (response === 1) app.quit();
+    } catch (err) {
+      console.error('Close prompt failed', err);
+    } finally {
+      asking = false;
+    }
+  });
+}
+
+function notifyTaskFinished(status, locale = app.getLocale()) {
+  if (cleanupStarted || !win || win.isDestroyed() || (win.isFocused() && !win.isMinimized() && uiState.activeTab === 'workbench')) return;
+  const zh = String(locale).startsWith('zh');
+  const body = {
+    completed: zh ? '任务已完成，点击查看结果。' : 'Task complete. Click to view the result.',
+    single_turn: zh ? 'Agent 已回复，点击查看。' : 'Agent replied. Click to view.',
+    waiting_user: zh ? 'Agent 正在等待你的确认。' : 'Agent needs your input.',
+    stalled: zh ? '任务已暂停，请检查进度。' : 'Task paused. Check progress.',
+    max_rounds: zh ? '已达到轮次上限，目标尚未完成。' : 'Round limit reached. Goal not yet met.',
+  }[status];
+  if (!body) return;
+  const flash = () => { if (!cleanupStarted && !win.isDestroyed() && !win.isFocused()) win.flashFrame(true); };
+  if (!Notification.isSupported()) return flash();
+  const notice = new Notification({title: 'MorphoGem', body});
+  notice.once('failed', flash);
+  notice.once('click', () => {
+    if (cleanupStarted || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    setActiveTab('workbench');
+    win.focus();
+  });
+  notice.show();
+}
+
 app.whenReady().then(async () => {
   try {
     // Eliminate Chromium/Electron's default native "File | Edit | View | Window | Help" menu bar
@@ -1405,6 +1455,7 @@ app.whenReady().then(async () => {
     const srvMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'server.mjs')).href);
     const port = await findFreePort(Number(process.env.PORT || 8766));
     workbenchSrv = await srvMod.startMorphoGemServer({
+      onTaskFinished: notifyTaskFinished,
       port,
       host: '127.0.0.1',
       sessionOptions: {
@@ -1444,6 +1495,8 @@ app.whenReady().then(async () => {
       autoHideMenuBar: true,
       show: !isSmokeTest,
     });
+    installClosePrompt(win);
+    win.on('focus', () => win.flashFrame(false));
     win.once('closed', () => {
       // BaseWindow does not own the lifetime of its WebContentsViews. A hidden
       // popup can also keep window-all-closed from ever firing.
@@ -1671,26 +1724,48 @@ app.whenReady().then(async () => {
           renderedNodeCardsAfterAdd: afterCount,
         };
       })()`);
-      wbCheck.modelSettings = await workbenchView.webContents.executeJavaScript(`(() => {
-        const open = () => {
-          document.getElementById('ngAgentFlowBtn').click();
-          document.getElementById('ngModelSettings').click();
-        };
+      wbCheck.modelSettings = await workbenchView.webContents.executeJavaScript(`(async () => {
+        const flow = document.getElementById('ngAgentFlow');
+        const toggle = () => document.getElementById('ngAgentFlowBtn').click();
+        const mode = document.getElementById('agyMasterMode');
+        const settings = () => document.getElementById('ngModelSettings').click();
         const cards = () => document.querySelectorAll('#ngNodesLayer .ng-node[data-type="agent_settings"]');
-        open();
-        const field = name => cards()[0].querySelector('[name="'+name+'"]');
-        if (field('lowPoly').checked || field('automatic').checked || field('parts').value) return false;
-        for (const [name,value] of Object.entries({parts:8,faces:60000})) {
+        const field = name => flow.querySelector('[data-af=settingsPanel] [name="'+name+'"]');
+        toggle();
+        if (mode.value !== 'blender' || !document.getElementById('agySessionsDrawer').hidden) throw Error('Agent mode sync');
+        for (let i=0;i<80 && !flow.querySelector('[data-af=input]');i++) await new Promise(r=>setTimeout(r,50));
+        settings();
+        if (flow.hidden || !field('parts')?.offsetWidth || cards().length) throw Error('Expected inline, non-mutating settings');
+        if (field('lowPoly').checked || field('automatic').checked || field('parts').value || field('concurrency').value !== '4') return false;
+        for (const [name,value] of Object.entries({parts:8,faces:60000,concurrency:2})) {
           field(name).value = value;
           field(name).dispatchEvent(new Event('change',{bubbles:true}));
         }
         field('lowPoly').click();
         field('automatic').click();
-        open();
-        const ok = cards().length === 1 && field('parts').value === '8' && field('faces').value === '60000' &&
-          field('automatic').checked && field('lowFaces').offsetWidth > 0 && cards()[0].querySelector('select').disabled;
+        settings();
+        settings();
+        const ok = !flow.hidden && field('parts').value === '8' && field('faces').value === '60000' && field('concurrency').value === '2' &&
+          field('automatic').checked && field('lowFaces').offsetWidth > 0 && flow.querySelector('[data-af=settingsPanel] select').disabled;
         field('lowPoly').click();
-        return ok && !field('automatic').checked && field('lowFaces').offsetWidth === 0;
+        if (!ok || field('automatic').checked || field('lowFaces').offsetWidth !== 0) return false;
+        document.getElementById('ngAgySessionsBtn').click();
+        const picker = document.querySelector('#agyFollowupForm .agent-reference');
+        if (!picker?.offsetWidth) throw Error('Missing Agent composer reference picker');
+        const upload = picker.querySelector('input');
+        const transfer = new DataTransfer();
+        const image = document.createElement('canvas');
+        image.width = image.height = 64;
+        transfer.items.add(new File([await new Promise(r=>image.toBlob(r))], 'test-reference.png', {type:'image/png'}));
+        upload.onclick = e => e.preventDefault();
+        picker.querySelector('[data-choose]').click();
+        upload.files = transfer.files;
+        upload.dispatchEvent(new Event('change'));
+        for (let i=0;i<80 && !picker.querySelector('img').naturalWidth;i++) await new Promise(r=>setTimeout(r,50));
+        if (flow.hidden || picker.querySelector('img').naturalWidth !== 64) throw Error('Reference preview failed');
+        document.getElementById('agyDrawerCloseBtn').click();
+        toggle();
+        return flow.hidden && mode.value === 'nodes' && cards().length === 1 && cards()[0].querySelector('[name=parts]').value === '8';
       })()`);
       if (!wbCheck.modelSettings) throw Error('Agent model settings controls failed');
       // Verify instant dropdown onchange template switching (deluxe_composite = 16 nodes, mask_custom_split = 11 nodes)

@@ -10,7 +10,7 @@ import {checkFBX} from '../public/mgem-project.mjs';
 import {runBmeshInBlender} from './blender-ops-cli.mjs';
 import {branchFolder, refinementProgress} from './agent-refinement.mjs';
 import {artifactCheckpoint,recordArtifact} from './agent-artifacts.mjs';
-import {artifactStages,modelStages as stages,partKey,assemblyConfig,readReceipt,readManifest,listReceipts} from './agent-route.mjs';
+import {artifactStages,modelStages as stages,partKey,assemblyConfig,readReceipt,readManifest,listReceipts,verifyJoin,uuid} from './agent-route.mjs';
 
 const root = fileURLToPath(new URL('../atomic_blender_mcp/', import.meta.url));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -216,11 +216,20 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   if (cmd === 'record' && !artifactStages.includes(manifest?.stage)) throw Error('Invalid artifact stage');
   const stage = cmd === 'build' ? (arg || 'clay') : cmd === 'assemble' ? 'assembly' : manifest ? manifest.stage : cmd;
   if (cmd === 'build' && !stages.includes(stage)) throw Error('Invalid build stage');
+  const expected = uuid.test(run) && ['assemble','final'].includes(cmd)
+    ? await readManifest(draftDir,`join-${run}.json`).catch(e => { if (e.code !== 'ENOENT') throw e; }) : null;
   const progress = branch ? await refinementProgress(branch,run,current,key=>checkpoint(dir,key)) : null;
   const nextJob = branch?.jobs?.[progress.lineage.length];
   const whole = ['assembly','final','whole_views','bom'].includes(stage);
   const requestedPart = manifest?.partId || (cmd === 'build' ? projectionViews : '');
   const partId = whole ? '' : requestedPart || nextJob?.partId || branch?.partId || current?.partId || '';
+  if (process.env.MORPHOGEM_PART_POOL === run && !expected && !['bom','whole_views'].includes(stage)) {
+    const shared = current?.stage === 'whole_views' ? await readReceipt(dir,current.id) : current;
+    const bomId = shared?.stage === 'bom' ? shared.id : shared?.stage === 'whole_views' ? shared.parent : null;
+    if (nextJob?.partId || (bomId && (await readReceipt(dir,bomId)).parts?.length > 1)) {
+      throw Error('并行拆件由主机调度，请结束本轮 / Shared inputs ready. End this turn now; the host will run the part pool.');
+    }
+  }
   if (branch?.jobs && (!nextJob || stage!==nextJob.stage || partId!==nextJob.partId)) throw Error(`Next task: ${JSON.stringify(nextJob || 'done')}`);
   if (nextJob?.partId && partId!==current?.partId) current=await readReceipt(dir,progress.shared);
   if (partId && (typeof partId !== 'string' || !partKey.test(partId))) throw Error('Invalid part ID');
@@ -253,6 +262,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   if (cmd === 'final') {
     if (!current || ![...stages,'assembly'].includes(current.stage)) throw Error('Select a completed model before finalizing');
     const source = await checkpoint(dir,current.id);
+    if (expected) verifyJoin(expected,source.components);
     const id = randomUUID(), folder = path.join(dir,id);
     await fs.mkdir(folder);
     for (const src of [source.fbxPath,source.scriptPath,...source.texturePaths,...source.reviewPaths]) {
@@ -310,7 +320,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   let faces, input, components;
   const renderStage = stage === 'assembly' ? 'material' : stage;
   if (cmd === 'assemble') {
-    const config = await assemblyConfig({draftDir,branch,current,name:arg,lineage:progress?.lineage,load:key=>checkpoint(dir,key)});
+    const config = await assemblyConfig({draftDir,branch,current,name:arg,lineage:progress?.lineage,load:key=>checkpoint(dir,key),expected});
     components = config.components;
     await save(file('assembly-inputs.json'),{parts:config.parts});
     await execute(blender,['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',

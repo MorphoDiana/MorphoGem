@@ -1,5 +1,5 @@
 import {tr} from './i18n.mjs';
-import {limits,modelSettings,highModels} from './agent-model-settings.mjs';
+import {defaultConcurrency,limits,modelSettings,highModels} from './agent-model-settings.mjs';
 
 // Keep an explicitly previewed version across canvas redraws, not across projects.
 const chosen = new WeakMap();
@@ -9,12 +9,13 @@ export function settingsCard(graph,node,{change,preview,generate,toast,busy}) {
   card.dataset.compactKeep = '1';
   card.className = 'ng-body';
   card.innerHTML = `
-    <small>${tr('本工程 · 仅 Blender Agent，无需连线。留空自动。','Project-wide · Blender Agent only. No wires. Blank = auto.')}</small>
+    <small>${tr('本工程 · 仅 Blender Agent，无需连线。部件数和面数留空自动。','Project-wide · Blender Agent only. No wires. Blank part and face targets are automatic.')}</small>
     <div class="ng-row2">
       <label class="ng-field"><span>${tr('拆分部件数 (1–64)','Parts (1–64)')}</span><input class="ng-input" name="parts" type="number"></label>
       <label class="ng-field"><span>${tr('高模总面数 (±10%)','High faces (±10%)')}</span><input class="ng-input" name="faces" type="number"></label>
     </div>
     <small>${tr('按整模多边形计。结构、开孔、轮廓优先用几何表现。','Whole-model polygons. Build structural detail, openings and silhouettes as geometry.')}</small>
+    <label class="ng-field"><span>${tr(`并行部件数 (1–8) · 默认 ${defaultConcurrency}，1 为串行`,`Parallel parts (1–8) · default ${defaultConcurrency}, 1 = serial`)}</span><input class="ng-input" name="concurrency" type="number"></label>
     <label><input type="checkbox" name="lowPoly"> ${tr('追加低模拓扑 · 保留高模','Add low-poly mesh · retain high model')}</label>
     <div data-low class="ng-body">
       <label class="ng-field"><span>${tr('低模面数 (±5%) · 留空保形优先','Low faces (±5%) · blank protects shape')}</span><input class="ng-input" name="lowFaces" type="number"></label>
@@ -28,7 +29,7 @@ export function settingsCard(graph,node,{change,preview,generate,toast,busy}) {
   const sync = () => {
     for (const field of inputs) {
       if (field.type === 'checkbox') field.checked = node.params[field.name] === true;
-      else field.value = node.params[field.name] ?? '';
+      else field.value = node.params[field.name] ?? field.defaultValue;
       field.disabled = busy;
     }
     low.style.display = node.params.lowPoly ? 'flex' : 'none';
@@ -36,12 +37,13 @@ export function settingsCard(graph,node,{change,preview,generate,toast,busy}) {
   for (const field of inputs) {
     if (field.type === 'number') {
       const [min,max] = limits[field.name];
-      Object.assign(field,{min,max,step:1,placeholder:tr('自动','Auto')});
+      if (field.name === 'concurrency') field.defaultValue = String(defaultConcurrency);
+      Object.assign(field,{min,max,step:1,placeholder:field.defaultValue || tr('自动','Auto')});
     }
     field.onchange = () => {
       try {
         if (!field.checkValidity()) throw Error(field.validationMessage);
-        const value = field.type === 'checkbox' ? field.checked : field.value === '' ? null : field.valueAsNumber;
+        const value = field.type === 'checkbox' ? field.checked : field.value === '' ? (Number(field.defaultValue) || null) : field.valueAsNumber;
         change(modelSettings({...node.params,[field.name]:value}));
       } catch (err) { toast(err.message); }
       sync();

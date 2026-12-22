@@ -164,4 +164,49 @@ async function exercise(createAgentFlow) {
   flow.update({...split,steps:[...split.steps,{id:'retry',stage:'clay',partId:'a',parent:'paint'}]});
   change(step('wing').querySelector('[data-af=version]'),'retry');
   check(root.querySelector('path.af-return[data-from=paint][data-to=retry]') && step('retry').offsetLeft===step('body').offsetLeft,'reverse edge');
+
+  const parts = ['left','right','top'].map(partId=>({partId,partName:partId,runId:`worker-${partId}`,status:'queued',headId:''}));
+  const parallel = {baseId:'whole',limit:4,parts};
+  const stages = ['part_design','part_views','clay','coloring','material'];
+  const chain = (p,base='whole',prefix='') => stages.map((stage,i)=>({
+    id:prefix+p.partId+stage,stage,partId:p.partId,createdBy:p.runId,parent:i ? prefix+p.partId+stages[i-1] : base
+  }));
+  const edge = (a,b) => root.querySelector(`path[data-from="${a}"][data-to="${b}"]`);
+  const status = id => root.querySelector(`[data-part-id="${id}"][data-status]`)?.dataset.status;
+  const live = {key:'parallel',projectId:'p',running:true,runId:'master',parallel,selectedId:'oldJoin',steps:[
+    {id:'old',stage:'bom',parts:[{id:'oldPart',name:'oldPart'}]},...chain(parts[0],'old','old'),
+    {id:'oldJoin',stage:'assembly',parents:['oldleftmaterial']},
+    {id:'new',stage:'bom',parent:'old',run:'master',parts:parts.map(p=>({id:p.partId,name:p.partName}))},
+    {id:'whole',stage:'whole_views',parent:'new',run:'master'}
+  ]};
+  flow.update(live);
+  check(parts.every(p=>status(p.partId)==='queued') && !step('oldJoin') && !step('oldleftmaterial'),'only this split queued');
+  parts[0].status='running'; parts[1].status='failed';
+  flow.update(live);
+  check(status('left')==='running' && status('right')==='failed','status-only poll');
+  live.steps.push(...chain(parts[2]),...chain(parts[0]),...chain(parts[1]));
+  for (const p of parts) { p.status='completed'; p.headId=p.partId+'material'; }
+  flow.update(live);
+  check(parts.every(p=>status(p.partId)==='completed') && !step('oldJoin'),'completed heads without a premature join');
+  const complete = {...live,running:false,parallel:null,selectedId:'finished',steps:[...live.steps,
+    {id:'assembled',stage:'assembly',parents:parts.map(p=>p.headId)}, {id:'finished',stage:'final',parent:'assembled'}]};
+  flow.update(complete);
+  for (const p of parts) {
+    const ids = chain(p).map(s=>s.id);
+    check(ids.every((id,i)=>edge(ids[i-1] || 'whole',id)?.classList.contains('af-active') && step(id).offsetTop===step(ids[0]).offsetTop),'independent active chain');
+    check(edge(p.headId,'assembled') && edge('assembled','finished'),'join then final');
+  }
+  check(step('leftclay').offsetTop<step('rightclay').offsetTop && step('rightclay').offsetTop<step('topclay').offsetTop,'stable BOM order');
+  change(step('new').querySelector('select'),'old');
+  check(step('oldJoin') && edge('old','oldleftpart_design') && !step('whole') && !step('assembled') && !step('rightclay'),'old BOM isolated');
+  check(![...q('targetPart').options].some(o=>o.value==='right'),'old rerun isolated');
+  change(step('old').querySelector('select'),'new');
+  check(edge('new','whole') && step('assembled') && !step('oldJoin'),'return to current BOM');
+  step('finished').click();
+  const revised = {...complete,steps:[...complete.steps,{id:'later',stage:'material',partId:'left',parent:'leftcoloring'},
+    {id:'laterJoin',stage:'assembly',parents:['later','rightmaterial','topmaterial']}]};
+  flow.update(revised);
+  check(step('leftmaterial') && !step('later') && edge('leftmaterial','assembled'),'selected final freezes exact inputs');
+  change(step('assembled').querySelector('select'),'laterJoin');
+  check(step('later') && edge('later','laterJoin') && !step('finished'),'revised join does not inherit stale final');
 }

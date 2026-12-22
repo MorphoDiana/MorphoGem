@@ -51,6 +51,19 @@ function trimText(val, maxLen = MAX_TEXT_FIELD_LEN) {
   return s.length > maxLen ? s.slice(-maxLen) : s;
 }
 
+function stopPartProcesses(run) {
+  for (const child of run?.partChildren || []) {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
+    if (process.platform === 'win32') {
+      execFile('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true},err=>{
+        if (err && child.exitCode === null) child.kill();
+      });
+    } else {
+      try { process.kill(-child.pid,'SIGTERM'); } catch { child.kill(); }
+    }
+  }
+}
+
 function defaultEmptyStageSession(stageId) {
   return {
     stage: stageId,
@@ -375,7 +388,7 @@ async function readBodyBuffer(req, maxBytes = 1536 * 1024 * 1024) {
 
 const MAX_DISPATCH_HISTORY = 50;
 
-export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, getServerOrigin = null} = {}) {
+export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, getServerOrigin = null, onTaskFinished} = {}) {
   const sseClients = new Set();
   let loadedProjectId = '';
   let loadedProjectDir = '';
@@ -510,6 +523,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   async function withRunSlot(kind, params, execute) {
     sessionMgr?.assertProjectStable?.();
     const master = kind === 'master';
+    const topLevel = !masterRun;
     if (workerRun || (masterRun && (master || masterRun.blenderAgent || params.dispatchedBy !== 'master' || masterRun.aborted))) {
       throw conflict('Another agy session is already running. / 已有会话正在运行。');
     }
@@ -522,7 +536,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     try {
       await ensureProjectSessionsLoaded();
       assertRunCurrent(run);
-      return await execute(params, {...active});
+      const result = await execute(params, {...active});
+      // Notify once per top-level request, never per dispatch, iteration or SSE client.
+      if (topLevel && !run.aborted && result?.ok !== false && run.key === projectKey(sessionMgr?.getState?.()?.active)) {
+        const status = result?.goalStatus ?? (result?.passed === false ? 'max_rounds' : 'completed');
+        try { onTaskFinished?.(status, params.locale); } catch { /* Desktop feedback is best effort. */ }
+      }
+      return result;
     } finally {
       if (master) masterRun = null;
       else workerRun = null;
@@ -691,6 +711,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     timeoutSec = 0,
     dispatchId = null,
     extraEnv = null,
+    partDraft = null,
     agent = null,
   }) {
     const agyBin = agent?.bin || await findAgyCliExecutable();
@@ -739,8 +760,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       }
     }
 
+    if (partDraft && agent?.id === 'codex') external.args.splice(1,0,'--add-dir',extraEnv.MORPHOGEM_AGENT_DIR);
     const spec = buildSpawnSpec(agyBin, external?.args || cliArgs, {
-      cwd: external ? extraEnv.MORPHOGEM_AGENT_DIR : projectDir,
+      cwd: partDraft || (external ? extraEnv.MORPHOGEM_AGENT_DIR : projectDir),
+      detached: Boolean(partDraft && process.platform !== 'win32'),
       ...(external && timeoutSec > 0 ? {timeout:timeoutSec*1000} : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
       env: childEnv,
@@ -750,10 +773,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const run = isMaster ? masterRun : workerRun;
     assertRunCurrent(run);
     const child = spawn(spec.command, spec.args, spec.options);
-    if (isMaster && masterRun) masterRun.child = child;
-    if (!isMaster && workerRun) workerRun.child = child;
+    if (partDraft) (run.partChildren ??= new Set()).add(child);
+    else run.child = child;
 
-    const sess = getSessionObj(stageId);
+    const sess = partDraft ? defaultEmptyStageSession(stageId) : getSessionObj(stageId);
     let stdoutBuf = '';
     let stderrText = '';
     let accumulatedResp = '';
@@ -766,11 +789,15 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       try {
         evt = JSON.parse(trimmed);
       } catch {
+        if (partDraft) return;
         appendSessionLog(stageId, {kind: 'system', text: trimmed});
         broadcastEvent('text-delta', {stage: stageId, dispatchId, text: `${trimmed}\n`});
         return;
       }
 
+      // Part conversations are isolated: their deltas, tool counters and
+      // conversation IDs must never replace the master's live chat state.
+      if (partDraft && evt?.event !== 'result') return;
       if (evt?.event === 'init') {
         const cid = evt.conversation_id || evt.init?.conversation_id || '';
         if (cid) {
@@ -885,14 +912,19 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const exitCode = await new Promise((resolve, reject) => {
       child.on('error', err => reject(err));
       child.on('close', code => resolve(code ?? 1));
-    }).finally(()=>imageTurn && fs.rm(imageTurn,{recursive:true,force:true}).catch(()=>{}));
+    }).finally(()=>{
+      run.partChildren?.delete(child);
+      return imageTurn && fs.rm(imageTurn,{recursive:true,force:true}).catch(()=>{});
+    });
 
     if (external) {
       const response = redact(stdoutBuf.trim());
       if (exitCode === 0 && response) {
         finalResult = {status:'SUCCESS',response};
-        appendSessionLog(stageId, {kind:'text',text:trimText(response)});
-        broadcastEvent('text-delta', {stage:stageId,dispatchId,text:trimText(response)});
+        if (!partDraft) {
+          appendSessionLog(stageId, {kind:'text',text:trimText(response)});
+          broadcastEvent('text-delta', {stage:stageId,dispatchId,text:trimText(response)});
+        }
       }
     } else if (stdoutBuf.trim()) {
       handleNdjsonLine(stdoutBuf);
@@ -1311,21 +1343,31 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         });
         masterSession.lastPrompt = trimText(prompt);
 
-        const turn = await runSingleAgyTurn({
-          stageId: 'master',
-          projectDir,
-          prompt,
-          convId: masterSession.conversationId,
-          locale,
-          model: effModel,
-          effort: effEffort,
-          autoApprove,
-          timeoutSec,
-          agent,
-          extraEnv: direct?.env || {MORPHOGEM_FRESH_WORKERS: isFreshWorkers ? '1' : '0'},
-        });
-
+        const common = {stageId:'master',projectDir,locale,model:effModel,effort:effEffort,autoApprove,timeoutSec,agent};
+        const masterTurn = text => runSingleAgyTurn({...common,prompt:text,convId:masterSession.conversationId,
+          extraEnv:direct?.env || {MORPHOGEM_FRESH_WORKERS:isFreshWorkers ? '1' : '0'}});
+        let turn = await masterTurn(prompt);
         masterSession.turnCount += 1;
+        if (direct && !turn.response.includes(GOAL_WAITING_USER_MARKER)) {
+          const batch = await direct.fanOut(async ({partId,folder,prompt,env}) => {
+            assertRunCurrent(masterRun);
+            appendSessionLog('master',{kind:'system',text:`Blender Agent · ${partId} · ${locale==='en'?'Building':'并行制作中'}`});
+            await runSingleAgyTurn({...common,prompt,partDraft:folder,extraEnv:env});
+          }, state => {
+            masterRun.parallel = state;
+            masterRun.traceBase = state.baseId;
+            masterRun.activity = locale==='en' ? `Building ${state.parts.length} parts · limit ${state.limit}` : `并行制作 ${state.parts.length} 件 · 并发上限 ${state.limit}`;
+          });
+          if (batch) {
+            assertRunCurrent(masterRun);
+            masterRun.activity = batch.assemble ? (locale==='en'?'Assembling all parts':'全部部件统一拼装') : '';
+            appendSessionLog('master',{kind:'system',text:`Blender Agent · ${batch.parts.length}/${batch.parts.length} · ${masterRun.activity}`});
+            const followup = direct.prompt(round,clampedMaxRounds);
+            masterSession.lastPrompt = trimText(followup);
+            turn = await masterTurn(followup);
+            masterSession.turnCount += 1;
+          }
+        }
         const observation = await direct?.finishTurn();
         await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
         assertRunCurrent(masterRun);
@@ -2036,6 +2078,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     }
     if (masterRun) {
       masterRun.aborted = true;
+      stopPartProcesses(masterRun);
       const mc = masterRun.child;
       if (mc && !mc.killed) {
         try { mc.kill('SIGTERM'); } catch {}
@@ -2116,6 +2159,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         sendJson(200,{...history,key,projectId:active.id,busy:isRunning(),running:Boolean(live),
           status:live ? 'running' : last === 'running' ? 'aborted' : last || 'idle',
           round:live ? masterRun.goalRound : 0,maxRounds:live ? masterRun.maxGoalRounds : 0,activity:live ? masterRun.activity : '',
+          parallel:live && masterRun.parallel ? {...masterRun.parallel,parts:masterRun.parallel.parts.map(({partId,partName,runId,status,headId})=>({partId,partName,runId,status,headId}))} : null,
           runId:live ? masterRun.traceRun : '',baseId:live ? masterRun.traceBase : ''});
         return true;
       }
@@ -2356,6 +2400,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   function close() {
     for (const runObj of [workerRun, masterRun]) {
       if (runObj) runObj.aborted = true;
+      stopPartProcesses(runObj);
       if (runObj?.child && !runObj.child.killed) {
         try { runObj.child.kill('SIGTERM'); } catch {}
       }

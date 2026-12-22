@@ -68,10 +68,20 @@ test('Blender Agent is opt-in for master chat only and retains the Goal settings
   await send();
   assert.deepEqual(calls.pop(), {userMessage: 'model', stage: 'clay'});
   ui.setActiveStage('master');
+  assert.equal(mode.value, 'blender'); // inspecting a worker does not change workspace
+  ui.syncMasterMode(false);
   assert.equal(mode.value, 'nodes');
   assert.equal($('#agyFreshWorkersControl').hidden, false);
   $('#agyQuickDispatchBar').children[1].onclick();
   assert.deepEqual(calls.pop(), {intentStage: 'split', goalMode: false, maxGoalRounds: 12, freshWorkers: true});
+  ui.setActiveStage('clay');
+  ui.closeDrawer();
+  ui.syncMasterMode(true);
+  assert.equal(mode.value, 'blender');
+  assert.equal($('#nodeGraphWorkspace').children.find(el => el.id === 'agySessionsDrawer').hidden, true);
+  ui.openDrawer();
+  await send();
+  assert.deepEqual(calls.pop(), {userMessage: 'model', blenderAgent: true, goalMode: false, maxGoalRounds: 12});
 });
 
 test('master request isolates Blender headers, skips graph gates for chat and reports actual Goal outcomes', async () => {

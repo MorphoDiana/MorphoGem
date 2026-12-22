@@ -768,6 +768,7 @@ const hooks = {
   openAiConfig: () => openAiSettings(),
   openAgyDrawer: (stageId = null) => agyUiCtrl?.openDrawer?.(stageId),
   showAgentFlow: visible => canvasCtrl?.showAgentFlow?.(visible),
+  syncMasterMode: visible => agyUiCtrl?.syncMasterMode(visible),
   refreshAgentFlow: () => canvasCtrl?.refreshAgentFlow?.(),
   generateLowPoly: async ({id,checkpointId,sha256}) => {
     if (switchingProject || viewsRequestInFlight || state.lockState.active) throw Error(tr('请等待当前任务结束','Wait for the active task'));

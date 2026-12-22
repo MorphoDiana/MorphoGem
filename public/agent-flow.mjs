@@ -1,6 +1,6 @@
 import {tr, getLocale, onLocaleChange} from './i18n.mjs';
 import {openImageZoom} from './image-zoom.mjs';
-import {W,H,DX,DY,layout,editable,rangeFor,targetParts} from './agent-flow-layout.mjs';
+import {W,H,DX,DY,layout,editable,rangeFor,targetParts,runOf} from './agent-flow-layout.mjs';
 
 const isInspection = s => s && (s.id.startsWith('inspection-') || !s.stage || s.stage === 'inspect');
 const stageName = stage => ({
@@ -68,7 +68,7 @@ function versions(data) {
   return rows;
 }
 
-export function createAgentFlow(container,{onRefine,onPreview} = {}) {
+export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChooseReference} = {}) {
   let link = document.querySelector('link[data-agent-flow]');
   if (!link) {
     link = el('link');
@@ -90,6 +90,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     <div class="af-body">
       <div data-af="viewport"><div data-af="world"></div><div data-af="empty"></div></div>
       <aside data-af="details">
+        <section data-af="settingsPanel" hidden></section>
         <div data-af="summary"></div>
         <fieldset data-af="feedback">
           <legend></legend><div data-af="lock"></div>
@@ -106,7 +107,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     </div>`;
   const ui = Object.fromEntries([...container.querySelectorAll('[data-af]')].map(n => [n.dataset.af,n]));
   let data, identity, signature, rows = [], selected, pinned, bounds, pending;
-  let x = 0, y = 0, scale = 1, drag, needsFit = false, explicitEnd = false;
+  let x = 0, y = 0, scale = 1, drag, needsFit = false, explicitEnd = false, manualView = false;
   const {viewport,world,details} = ui;
   const choices = new Map();
   const current = () => rows.find(r => r.id === selected);
@@ -131,6 +132,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
   new ResizeObserver(() => { if (needsFit) fit(); }).observe(viewport);
   viewport.onwheel = e => {
     e.preventDefault();
+    manualView = true;
     const rect = viewport.getBoundingClientRect(), ax = e.clientX-rect.left, ay = e.clientY-rect.top;
     const next = Math.max(.02,Math.min(2.5,scale*Math.exp(-e.deltaY*(e.deltaMode ? .05 : .0015))));
     x = ax-(ax-x)*next/scale;
@@ -146,11 +148,12 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
   };
   viewport.onpointermove = e => {
     if (drag?.id !== e.pointerId) return;
+    manualView = true;
     x = drag.x+e.clientX; y = drag.y+e.clientY;
     transform();
   };
   viewport.onlostpointercapture = () => { drag = null; };
-  ui.fit.onclick = fit;
+  ui.fit.onclick = () => { manualView = false; fit(); };
   ui.latest.onclick = () => focusVersion(latest());
   function focusVersion(r) {
     if (!r) return;
@@ -163,10 +166,26 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
   }
   function toggle(hidden) {
     details.hidden = hidden;
+    ui.settings.setAttribute('aria-expanded',String(!hidden && !ui.settingsPanel.hidden));
     ui.toggle.setAttribute('aria-expanded',String(!hidden));
     ui.toggle.textContent = hidden ? tr('展开详情','Show details') : tr('收起详情','Hide details');
   }
   ui.toggle.onclick = () => toggle(!details.hidden);
+  ui.settings.hidden = !onSettings;
+  const labelSettings = () => { ui.settings.textContent = tr('建模配置','Model settings'); };
+  labelSettings();
+  function syncSettings() {
+    const open = !ui.settingsPanel.hidden;
+    ui.settings.setAttribute('aria-expanded',String(open && !details.hidden));
+    if (open) onSettings(ui.settingsPanel,Boolean(data?.busy || data?.running));
+    else ui.settingsPanel.replaceChildren();
+  }
+  ui.settings.onclick = () => {
+    ui.settingsPanel.hidden = !details.hidden && !ui.settingsPanel.hidden;
+    toggle(false);
+    syncSettings();
+    details.scrollTop = 0;
+  };
   function select(r) {
     pinned = true;
     choices.set(r.group,r.id);
@@ -177,7 +196,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
   }
   function draw(reset) {
     const chosen = current();
-    const {source,right,height,cards,edges} = layout(rows,chosen,choices);
+    const {source,right,height,cards,edges,progress} = layout(rows,chosen,choices,data.parallel);
     bounds = {width:right+W+(chosen || data.running ? DX : 0),height};
     const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
     svg.setAttribute('width',bounds.width);
@@ -211,8 +230,11 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
       return box;
     }
     const input = {url:data.sourceUrl,label:data.sourceName || tr('参考图','Reference')};
-    card(source,'input',tr('输入','Input'),input.url && input,input.label,input.url && (() => openImageZoom([input])));
+    const choose = !input.url && onChooseReference;
+    card(source,'input',tr('输入','Input'),input.url && input,choose ? tr('选择参考图','Choose reference') : input.label,
+      input.url ? () => openImageZoom([input]) : choose);
     for (const {a,b,active} of edges) edge(a,b,active);
+    const boxes = new Map();
     for (const {current:r,history} of cards) {
       const title = label(r);
       const suffix = r.published.length ? tr('已发布','Published') : r.step?.round != null ? `${tr('轮次','Round')} ${r.step.round}` : '';
@@ -220,6 +242,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
         ['part_design','part_views','whole_views'].includes(r.stage) ? tr(`${r.items.length} 张图`,`${r.items.length} images`) : `${tr('评分','Score')} ${r.score ?? '—'}   ${suffix}`;
       const box = card(r,r.step ? 'step' : 'published',title,r.thumbnail,caption,() => select(r));
       if (r.stage==='bom' && !r.thumbnail) box.querySelector('.af-placeholder').textContent = r.step?.parts?.slice(0,4).map(p=>p.name).join('\n') || '—';
+      boxes.set(r,box);
       box.dataset.id = r.id;
       box.dataset.stage = r.stage;
       if (r.partId) box.dataset.partId = r.partId;
@@ -255,9 +278,23 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
       card(output,'output',tr('选中产物','Selected output'),chosen.thumbnail,`${chosen.title} · ${stageName(chosen.stage)}`,
         chosen.thumbnail && (() => openImageZoom(chosen.items,chosen.items.indexOf(chosen.thumbnail))));
     }
-    if (data.running) {
-      const origin = (data.runId && rows.findLast(r => r.step?.run === data.runId && !isInspection(r.step))) ||
-        rows.find(r => r.id === data.baseId) || rows.find(r => r.id === data.selectedId) || source;
+    const statuses = {queued:tr('排队中','Queued'),running:tr('执行中','Running'),completed:tr('已完成','Completed'),failed:tr('失败','Failed')};
+    for (const {job,head,base,y} of progress) {
+      const text = statuses[job.status];
+      let box = boxes.get(head);
+      if (box) box.append(el('span','af-job',text));
+      else if (!head) {
+        const pos = {id:`worker:${job.runId}`,x:base.x+DX,y};
+        edge(base,pos,job.status==='running');
+        box = card(pos,'worker',job.partName || job.partId,null,text);
+        box.dataset.partId = job.partId;
+      } else continue;
+      box.dataset.status = job.status;
+    }
+    if (data.running && !data.parallel?.parts?.length) {
+      const visible = [...boxes.keys()];
+      const origin = (data.runId && rows.findLast(r => boxes.has(r) && runOf(r) === data.runId && !isInspection(r.step))) ||
+        visible.find(r => r.id === data.baseId) || visible.find(r => r.id === data.selectedId) || source;
       const live = {id:'working', x:origin.x+DX, y:origin.y};
       const occupied = Array.from(world.querySelectorAll('.af-card'));
       while (occupied.some(n => parseInt(n.style.left,10) === live.x && Math.abs(parseInt(n.style.top,10)-live.y)<DY)) live.y += DY;
@@ -405,10 +442,14 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     }
   };
 
-  function clear() {
+  function clear(keepSettings = false) {
     data = identity = signature = selected = bounds = pending = drag = null;
     choices.clear();
-    rows = []; pinned = needsFit = false;
+    if (!keepSettings) {
+      ui.settingsPanel.hidden = true;
+      syncSettings();
+    }
+    rows = []; pinned = needsFit = manualView = false;
     world.replaceChildren();
     ui.route.textContent = '';
     ui.parts.replaceChildren();
@@ -421,9 +462,12 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
   }
   function update(next) {
     const id = JSON.stringify([next.projectId,next.key]);
-    if (identity !== id) clear();
+    // Settings belong to the project, not to a trace. The first response or
+    // a replacement reference can change the trace key while editing.
+    if (identity !== id) clear(!data || data.projectId === next.projectId);
     identity = id;
     data = next;
+    syncSettings();
     const statuses = {idle:tr('Agent 流程','Agent flow'),completed:tr('已完成','Completed'),waiting_user:tr('等待回复','Waiting for input'),
       max_rounds:tr('已达轮数上限','Round limit'),stalled:tr('已暂停','Paused'),aborted:tr('已停止','Stopped'),
       error:tr('运行失败','Run failed'),single_turn:tr('本轮结束','Turn finished')};
@@ -434,7 +478,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     ui.progress.max = data.maxRounds || 1;
     ui.progress.value = data.round || 0;
     ui.empty.textContent = data.running ? tr('等待首个版本…','Waiting for the first version…') : tr('暂无执行记录','No execution history');
-    const nextSignature = JSON.stringify([getLocale(),data.steps,data.published,data.selectedId,data.sourceUrl,data.sourceName,data.running,data.runId,data.baseId,data.round]);
+    const nextSignature = JSON.stringify([getLocale(),data.steps,data.published,data.selectedId,data.sourceUrl,data.sourceName,data.running,data.runId,data.baseId,data.round,data.parallel]);
     if (nextSignature === signature) {
       const caption=world.querySelector('[data-af="working"] span:last-child');
       if (caption) caption.textContent=data.activity || tr('等待产物','Awaiting build');
@@ -451,19 +495,21 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     ui.part.setAttribute('aria-label',ui.part.placeholder);
     ui.messageLabel.textContent = tr('改进意见','Feedback');
     ui.endLabel.textContent = tr('重跑至','Rerun through');
-    ui.settings.textContent = tr('建模配置','Model settings');
     ui.refine.textContent = tr('提交并重跑','Submit & rerun');
-    const old = selected, first = !bounds || !rows.length;
+    const old = selected, previous = bounds, first = !bounds || !rows.length;
     rows = versions(data);
     if (!current()) pinned = false;
     if (!pinned) {
-      const active = data.running && data.runId ? rows.findLast(r => r.step?.run === data.runId) : null;
+      const active = data.running && (rows.find(r=>r.id===data.parallel?.baseId) ||
+        (data.runId && rows.findLast(r => runOf(r) === data.runId)));
       selected = active?.id ?? rows.find(r => r.id === data.selectedId)?.id ?? latest()?.id;
     }
     draw(old !== selected);
-    if (first) fit();
+    // Keep growing parallel lanes in view until the user pans, zooms or pins a version.
+    const split = data.parallel?.parts?.length > 1 || bounds.height > H;
+    if (first || (split && !manualView && !pinned && (bounds.width!==previous.width || bounds.height!==previous.height))) fit();
     const target = current();
-    if (!pinned && target && viewport.clientWidth && (first || old !== selected) &&
+    if (!split && !pinned && target && viewport.clientWidth && (first || old !== selected) &&
         (scale < .48 || x+(target.x+W)*scale > viewport.clientWidth || y+(target.y+H)*scale > viewport.clientHeight)) {
       scale = Math.min(.9, viewport.clientWidth/(W+70));
       x = viewport.clientWidth/2-(target.x+W/2)*scale;
@@ -474,7 +520,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
   // Editing pins the checkpoint even if the agent selects a newer result during polling.
   ui.feedback.addEventListener('focusin',() => { pinned = true; });
   ui.feedback.oninput = ui.feedback.onchange = () => { pinned = true; };
-  onLocaleChange(() => { if (data) update(data); });
+  onLocaleChange(() => { labelSettings(); if (data) update(data); else syncSettings(); });
   clear();
-  return {update,fit,clear};
+  return {update,fit,clear,syncSettings};
 }

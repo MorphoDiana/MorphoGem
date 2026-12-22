@@ -1,6 +1,7 @@
 import {openImageZoom} from './image-zoom.mjs';
 import {attachAgentFlow} from './agent-flow-controller.mjs';
 import {settingsCard} from './agent-settings-card.mjs';
+import {attachReferencePicker,inlineSettings} from './agent-project-inputs.mjs';
 import {
   NODE_SPECS,
   GRAPH_VIEWS_6,
@@ -1880,12 +1881,33 @@ export function initNodeCanvas(hooks) {
     onOpenAssemblyViewport: () => setWorkspaceMode('viewport'),
   });
 
-  const agentFlow = attachAgentFlow({root,hooks,fileUrl,preview:partModelPreview,onToggle(visible) {
-    closeQuickMenu();
-    closeCtxMenu();
-    stageEl.hidden = visible;
-    if (!visible) requestAnimationFrame(renderEdges);
-  }});
+  const agentBusy = () => Boolean(getAgentLockState().active || hooks.session?.()?.isRequestingViews?.());
+  let agentReference;
+  function attachAgentReference() {
+    const form = $('#agyFollowupForm');
+    if (!form || agentReference) return;
+    agentReference = attachReferencePicker(form,{
+      getGraph:currentGraph, fileUrl, busy:agentBusy, toast:hooks.toast,
+      upload:(file,id) => handleImageUpload(file,id,null,true),
+    });
+  }
+  // The session drawer is initialized immediately after the canvas.
+  queueMicrotask(attachAgentReference);
+  const agentFlow = attachAgentFlow({root,hooks,fileUrl,preview:partModelPreview,
+    onChooseReference:() => agentReference?.open(),
+    onSettings:inlineSettings({getGraph:currentGraph,busy:agentBusy,pushUndo,toast:hooks.toast,
+      changed() { hooks.changed(); render(); },
+      preview:({nodeId,candidate})=>partModelPreview.open(nodeId,{candidateId:candidate.id,defaultShading:'textured'}),
+      generate:candidate=>hooks.generateLowPoly(candidate),
+    }),
+    onToggle(visible) {
+      hooks.syncMasterMode?.(visible);
+      closeQuickMenu();
+      closeCtxMenu();
+      stageEl.hidden = visible;
+      if (!visible) requestAnimationFrame(renderEdges);
+    },
+  });
 
   function decodeSmallImage(docRef, maxDim = 240, {withColorBlocks = false} = {}) {
     if (!docRef?.path) return Promise.resolve(null);
@@ -3042,27 +3064,38 @@ export function initNodeCanvas(hooks) {
   };
 
   // --- Image Upload Handling ---
-  async function handleImageUpload(file, nodeId, viewKey = null) {
+  async function handleImageUpload(file, nodeId, viewKey = null, agentSource = false) {
     if (!file) return;
-    if (isNodeLocked(nodeId)) {
-      hooks.toast('🔒 该节点正在执行任务中，已局部锁定，暂时无法替换图片');
+    const original = agentSource && currentGraph();
+    if (isNodeLocked(nodeId) || (agentSource && agentBusy())) {
+      hooks.toast(tr('该节点正在执行任务中，暂时无法替换图片','This node is busy. Wait before replacing the image.'));
       return;
     }
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 25 * 1024 * 1024) {
-      hooks.toast('请选择 25MB 以内的 PNG / JPG / WebP 图片');
+      hooks.toast(tr('请选择 25MB 以内的 PNG / JPG / WebP 图片','Choose a PNG / JPG / WebP image up to 25 MB.'));
       return;
     }
     const raw = new Uint8Array(await file.arrayBuffer());
     const ext = file.type === 'image/png' ? 'png' : file.type === 'image/webp' ? 'webp' : 'jpg';
     const info = await inspectImage(raw, ext);
     const {project: curP, files: curF} = hooks.get();
+    const stale = () => Error(tr('工程已更改，请重新选择参考图。','Project changed. Choose the reference again.'));
+    if (agentSource && original !== curP.nodeGraph) throw stale();
+    const before = agentSource && snapshotState(original);
     const p = structuredClone(curP);
     const f = new Map(curF);
     const g = ensureNodeGraph(p);
-    const node = getNode(g, nodeId);
+    let node = getNode(g, nodeId);
+    if (agentSource && !nodeId) {
+      if (g.nodes.length >= 192) throw Error(tr('画布节点已达上限','Canvas is full'));
+      node = createNode('source_image',Math.min(0,...g.nodes.map(n=>n.x))-380,80);
+      g.nodes.push(node);
+    }
+    if (agentSource && node?.type !== 'source_image') throw stale();
     if (!node) return;
 
     const doc = await registerGraphDocument(p, f, file.name, raw, viewKey === '__mask__' ? 'mask_ref' : node.type);
+    if (agentSource && (agentBusy() || original !== currentGraph() || snapshotState(original) !== before)) throw stale();
     const imgMeta = {...doc, mime: info.mime, width: info.width, height: info.height};
 
     if (viewKey === '__mask__') {
@@ -7353,6 +7386,7 @@ export function initNodeCanvas(hooks) {
   }
 
   function render() {
+    agentReference?.sync();
     if (!flowPanel.hidden) void agentFlow.refresh();
     if (activeMode !== 'canvas' && nodesLayer.childElementCount > 0) {
       pendingCanvasRender = true;
@@ -8554,7 +8588,6 @@ export function initNodeCanvas(hooks) {
     render();
     fitCanvas(true);
   }
-  $('#ngModelSettings').onclick = () => openModelSettings();
   $('#ngFitCanvas').onclick = () => flowPanel.hidden ? fitCanvas(selectedNodeIds.size > 0) : agentFlow.fit();
   $('#ngAutoLayoutBtn').onclick = () => autoLayoutCanvas({fit: true});
   $('#ngCompactModeBtn').onclick = () => toggleCompactPreviewMode();

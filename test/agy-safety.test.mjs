@@ -12,7 +12,7 @@ import {GOAL_COMPLETE_MARKER} from '../public/node-graph-prompts.mjs';
 const goal = {locale: 'en', goalMode: true, maxGoalRounds: 1};
 const busy = {statusCode: 409};
 
-async function fixture(t) {
+async function fixture(t, onTaskFinished) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-agy-safety-'));
   const cli = path.join(directory, 'mock-agy.mjs');
   const env = {MORPHOGEM_AGY_CLI: cli, MORPHOGEM_NO_BLENDER: '1', MORPHOGEM_SETTINGS_FILE: path.join(directory, 'settings.json')};
@@ -57,7 +57,7 @@ async function fixture(t) {
   await save();
   const state = {active};
   const sessionMgr = {getState: () => state};
-  const mgr = createAgySessionManager({sessionMgr});
+  const mgr = createAgySessionManager({sessionMgr, onTaskFinished});
   t.after(() => mgr.close());
   return {mgr, sessionMgr, state, active, save, model, sc, mode: value => fs.writeFile(path.join(directory, 'mode'), value)};
 }
@@ -92,7 +92,8 @@ test('Scoring distinguishes one-shot reports from threshold goals; current thres
 });
 
 test('An already-full archive cannot hide a new master dispatch from the fresh-scoring check', async t => {
-  const {mgr, active, sessionMgr, model, sc, save} = await fixture(t);
+  const notices = [];
+  const {mgr, active, sessionMgr, model, sc, save} = await fixture(t, status => notices.push(status));
   sc.data.currentScore = 99;
   await save();
   const work = path.join(active.directory, 'work');
@@ -104,6 +105,7 @@ test('An already-full archive cannot hide a new master dispatch from the fresh-s
     await mgr.runStageSession({stage: 'clay', targetNodeIds: [model.id], dispatchedBy: 'master'});
   };
   const out = await mgr.runMasterSession({...goal, intentStage: 'clay', targetNodeIds: [model.id]});
+  assert.deepEqual(notices, ['max_rounds']); // no separate success toast for the nested worker
   assert.equal(out.dispatches.length, 50);
   assert.equal(out.dispatches.at(-1).stage, 'clay');
   assert.equal(out.goalStatus, 'max_rounds');
@@ -111,7 +113,8 @@ test('An already-full archive cannot hide a new master dispatch from the fresh-s
 });
 
 test('Missing, empty, malformed, partial or nonzero-exit turns cannot reuse a prior Goal marker', async t => {
-  const {mgr, mode} = await fixture(t);
+  const notices = [];
+  const {mgr, mode} = await fixture(t, (status, locale) => notices.push([status, locale]));
   const report = {...goal, intentStage: 'scoring', userMessage: 'Score once'};
   assert.equal((await mgr.runMasterSession(report)).goalStatus, 'completed');
   for (const value of ['silent', 'empty', 'malformed', 'delta', 'bad-exit']) {
@@ -123,6 +126,7 @@ test('Missing, empty, malformed, partial or nonzero-exit turns cannot reuse a pr
     if (value === 'silent') assert.equal(snapshot.master.lastResponse, '');
     assert.equal(mgr.isRunning(), false);
   }
+  assert.deepEqual(notices, [['completed', 'en']]);
 });
 
 test('Slot reservation precedes async work, blocks project reload/uploads, and releases even on begin failure', async t => {

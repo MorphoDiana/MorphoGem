@@ -52,7 +52,10 @@ export async function resolveRoute(dir,spec,base) {
   for (let changed = true; changed;) {
     changed = false;
     for (const item of all) {
-      if (reachable.has(item.id) || (spec.partId && !['bom','whole_views','assembly','final'].includes(item.stage) && item.partId !== spec.partId)) continue;
+      // Match the history selector: a new BOM or a revised shared view starts
+      // another split. Its parts must not enlarge this version's replay plan.
+      if (reachable.has(item.id) || item.stage === 'bom' || (base.stage === 'whole_views' && item.stage === 'whole_views')) continue;
+      if (spec.partId && !['assembly','final','whole_views'].includes(item.stage) && item.partId !== spec.partId) continue;
       if (parentsOf(item).some(id=>reachable.has(id))) { reachable.add(item.id); changed=true; }
     }
   }
@@ -100,7 +103,17 @@ export async function resolveRoute(dir,spec,base) {
   }
 }
 
-export async function assemblyConfig({draftDir,branch,current,name,load,lineage=[]}) {
+// A completed batch freezes one verified head for every BOM component. The
+// master may adjust placement, never substitute a sibling or an older version.
+export function verifyJoin(expected, components) {
+  const byPart = new Map(components?.map(c => [c.partId,c.id]));
+  if (!expected.length || components?.length !== expected.length || byPart.size !== expected.length ||
+      expected.some(p => !p.headId || byPart.get(p.partId) !== p.headId)) {
+    throw Error('必须一次拼装全部已完成部件 / Assembly requires every current part exactly once');
+  }
+}
+
+export async function assemblyConfig({draftDir,branch,current,name,load,lineage=[],expected}) {
   const manifest = name ? await readManifest(draftDir,name) : null;
   let parts = manifest?.parts;
   const old = branch?.components;
@@ -130,5 +143,6 @@ export async function assemblyConfig({draftDir,branch,current,name,load,lineage=
     inputs.push({...component,fbx:asset.fbxPath});
   }
   if (old && branch.sequence[0]==='assembly' && (old.length!==components.length || old.some(a=>!components.some(b=>b.id===a.id)))) throw Error('Assembly-only refinement must retain source components');
+  if (expected) verifyJoin(expected,components);
   return {components,parts:inputs};
 }

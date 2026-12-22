@@ -559,7 +559,6 @@ export function initAgySessionsUI(hooks = {}) {
     const activeDef = AGY_SESSION_STAGES.find(x => x.id === activeTab);
 
     drawer.querySelector('#agyDrawerTitle').textContent = tr('🧠 MorphoGem AI 主控台', '🧠 MorphoGem Master AI');
-    if (!isMaster) masterMode.value = 'nodes';
     const agent = isBlenderAgent();
     modeBar.hidden = !isMaster;
     masterMode.disabled = !isMaster || anyRunning;
@@ -1064,6 +1063,15 @@ export function initAgySessionsUI(hooks = {}) {
   connectSse();
 
   return {
+    syncMasterMode: visible => {
+      const mode = visible ? 'blender' : 'nodes';
+      if (masterMode.value === mode && activeTab === 'master' && !inspectedDispatchId) return;
+      activeTab = 'master';
+      inspectedDispatchId = null;
+      masterMode.value = mode;
+      if (visible) void refreshAgentCli();
+      renderAll();
+    },
     openBlenderAgent: () => {
       activeTab = 'master';
       inspectedDispatchId = null;

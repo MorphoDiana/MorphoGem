@@ -679,7 +679,7 @@ export function estimateNodeSize(node, {compact = false} = {}) {
           ? 330
           : 316;
 
-  if (type === 'agent_settings') return {width, height: 430};
+  if (type === 'agent_settings') return {width, height: 500};
   const isCompact = Boolean(compact || node?.params?.collapsed);
   if (isCompact) {
     if (type === 'source_image' || type === 'style_ref' || type === 'ratio_ref' || type === 'mask_ref') {

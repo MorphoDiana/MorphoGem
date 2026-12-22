@@ -61,6 +61,7 @@ export async function startMorphoGemServer({
   port = Number(process.env.PORT || 8766),
   host = '127.0.0.1',
   sessionOptions = {},
+  onTaskFinished,
 } = {}) {
   let serverOrigin = '';
   const sessionMgr = createSessionManager({...sessionOptions, isAgyRunning: () => agyMgr.isRunning()});
@@ -68,6 +69,7 @@ export async function startMorphoGemServer({
     sessionMgr,
     appRoot: root,
     getServerOrigin: () => serverOrigin,
+    onTaskFinished,
   });
 
   const server = http.createServer(async (req, res) => {

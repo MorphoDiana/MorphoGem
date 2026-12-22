@@ -33,13 +33,13 @@ export function referenceInputs(graph,fileUrl) {
   return rows;
 }
 
-// No graph mutations, undo entries, graph ports or stage dispatch. The only
-// write path is the explicit refine button on a completed local checkpoint.
-export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle}) {
+// Trace polling is read-only. Explicit project edits go through the canvas callbacks.
+export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSettings, onChooseReference}) {
   const panel = root.querySelector('#ngAgentFlow');
   const button = root.querySelector('#ngAgentFlowBtn');
   let timer, epoch=0, identity, view, loading=false, queued=false;
   const graph = createAgentFlow(panel,{
+    onSettings, onChooseReference,
     async onPreview({nodeId,candidateId,stage,step,items}) {
       const defaultShading = stage === 'clay' ? 'clay' : 'textured';
       if (!step) return preview.open(nodeId,{candidateId,defaultShading});
@@ -87,10 +87,11 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle}) {
   async function refresh() {
     if (panel.hidden) return;
     clearTimeout(timer);
-    if (loading) { queued=true; return; }
-    loading=true;
     const projectId = hooks.get().project.id, token=epoch;
     if (identity !== projectId) { graph.clear(); view=null; identity=projectId; }
+    else graph.syncSettings(); // A committed upload replaces the graph before the next trace arrives.
+    if (loading) { queued=true; return; }
+    loading=true;
     const current=()=>token === epoch && !panel.hidden && hooks.get().project.id === projectId;
     try {
       const res = await fetch(`/api/agy/trace?projectId=${encodeURIComponent(projectId)}`,{cache:'no-store'});

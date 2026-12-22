@@ -14,6 +14,16 @@
   color: #fbbf24;
 }
 
+.agent-reference { display: none; }
+.blender-agent-mode .agent-reference { display: flex; gap: 4px; }
+.agent-reference [data-preview] { padding: 1px; }
+.agent-reference img { width: 30px; height: 26px; object-fit: contain; }
+.blender-agent-mode #agyFollowupInput { min-width: 0; }
+@media (max-width: 420px) {
+  .blender-agent-mode .agy-followup-bar { flex-wrap: wrap; }
+  .blender-agent-mode .agent-reference { flex-basis: 100%; }
+}
+
 #agyAgentHint {
   flex: 1 1 220px;
   line-height: 1.45;

@@ -17,7 +17,8 @@ export function refinementSpec(request, key) {
 }
 
 export async function prepareBranch(dir,run,spec,asset) {
-  if (!uuid.test(run) || asset.id !== spec.checkpointId || asset.stage !== spec.sequence[0]) throw Error('Checkpoint stage mismatch / 版本阶段不匹配');
+  const shared = spec.parallelPart && spec.partId && ['bom','whole_views'].includes(asset.stage);
+  if (!uuid.test(run) || asset.id !== spec.checkpointId || (!shared && asset.stage !== spec.sequence[0])) throw Error('Checkpoint stage mismatch / 版本阶段不匹配');
   const folder = path.join(dir,`refine-${run}`);
   await fs.mkdir(folder);
   const script = asset.scriptPath || (spec.priorBuilder && path.join(dir,spec.priorBuilder,'build.py'));
@@ -86,7 +87,8 @@ async function parallelProgress(spec,run,choice,load) {
   for (const id of ids) {
     const task=spec.jobs[lineage.length];
     const item=await load(id);
-    if (item.createdBy!==run || item.stage!==task.stage || (item.partId||'')!==task.partId) throw Error('Unexpected replay version');
+    const owner = spec.parallelRuns?.find(p => p.partId === task.partId)?.runId ?? run;
+    if (item.createdBy!==owner || item.stage!==task.stage || (item.partId||'')!==task.partId) throw Error('Unexpected replay version');
     if (task.stage==='assembly') {
       for (const p of spec.components) {
         const source=item.components?.find(c=>c.partId===p.partId);

@@ -92,6 +92,21 @@
 .af-card[data-stage=coloring] { --stripe: #705083; }
 .af-card[data-stage=material] { --stripe: #805d38; }
 .af-card[data-af=output] { --stripe: #316451; }
+.agent-flow .af-card[data-status] { --job: #b1bbc9; border-color: var(--job); }
+.agent-flow .af-card[data-status=running] { --job: #f5ba66; }
+.agent-flow .af-card[data-status=completed] { --job: #86edbe; }
+.agent-flow .af-card[data-status=failed] { --job: #ff9086; }
+.agent-flow .af-card[data-af=worker] { border-style: dashed; color: var(--job); }
+.af-card .af-job {
+  position: absolute;
+  top: 34px;
+  right: 5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: #151515ed;
+  color: var(--job);
+  pointer-events: none;
+}
 .agent-flow .af-card[data-af=working] { --stripe: #805a28; border: 1px dashed #f5ba66; }
 .agent-flow [data-af=working] .af-placeholder { color: #f5ba66; font-size: 16px; }
 .af-card[aria-pressed=true] { outline: 2px solid #89b8ff; }
@@ -131,6 +146,11 @@
 }
 .agent-flow :is(h3,h4,p) { margin: 0 0 6px; }
 .agent-flow h3 { font-size: 14px; }
+.agent-flow [data-af=settings][aria-expanded=true] { border-color: #7296c6; background: #394e67; }
+.agent-flow [data-af=settingsPanel] { margin-bottom: 12px; border: 1px solid #50657f; border-radius: 6px; }
+.agent-flow [data-af=settingsPanel] .ng-row2 { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.agent-flow [data-af=settingsPanel] input[type=checkbox] { display: inline-block; width: auto; cursor: pointer; vertical-align: middle; }
+.agent-flow [data-af=settingsPanel] button { white-space: normal; height: auto; }
 .agent-flow h4 { margin-top: 12px; color: #a8c6ed; }
 .af-muted { color: #bababa; }
 .af-warning, .agent-flow [data-af=lock] { color: #f0c587; }

@@ -37,6 +37,14 @@
 
 > 📌 **详细图文与进阶技巧请查阅**：**[📖 中文完整教程 (TUTORIAL.zh-CN.md)](docs/TUTORIAL.zh-CN.md)** | **[📖 English Guide (TUTORIAL.en.md)](docs/TUTORIAL.en.md)**
 
+### Blender Agent：并行拆件与后台运行 | Parallel parts and background tasks
+
+- 切换 **Agent 流程 / 节点图** 时，主会话模式自动跟随。在 Agent 输入卡或主会话输入框选择参考图，点 **建模配置** 即可原地修改工程参数。
+- 多件建模时，主控先确定拆件清单和共享参考。每件独立按设计、视图、白模、上色、材质推进。**并行部件数默认 4，可设 1–8**（1 为串行）。并行会启动多个本地 CLI 会话；显存不足或服务限流时请调低。流程图展示各分支，失败件自动重试一次，全部验证通过后才一起拼装。
+- Windows 桌面版点关闭可选 **最小化到任务栏** 继续运行、**完全退出** 或 **取消**。后台任务完成或需要确认时会发出系统通知；请允许 Windows 通知。最小化不等同于关机或休眠后继续执行。
+
+*Switching between Agent flow and the node graph also switches master mode. Choose a reference on the input card or in chat, and edit model settings in place. Multi-part builds use up to four independent local CLI sessions by default (1–8, 1 = serial). Each part runs its stages in order. Failed parts retry once; assembly waits for every verified part. On Windows, minimize to the taskbar to keep working and receive desktop notifications, or quit to stop.*
+
 ### 🌟 最佳 AI 搭档推荐 | Recommended AI Agent
 目前我们**最优先推荐使用 [Google Antigravity（谷歌反重力）](https://antigravity.google/)**，并在模型列表中选择 **`Neon`** 或 **`Carbon`** 模型！它们在多模态立绘细节拆解、正交四视图高一致性绘制以及本地自动化脚本执行上表现最佳。（同时兼容 Claude Code / Cursor / Codex 等支持生图与终端的 Agent；本机建议预装 `pip install pillow` 供自动像素对齐脚本使用。）
 

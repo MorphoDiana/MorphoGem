@@ -11,6 +11,20 @@ import {agentCommand,checkpoint,readSelection} from '../scripts/blender-agent.mj
 import {createBlenderRun,agentWorkspaceKey} from '../server-blender-agent.mjs';
 import {startMorphoGemServer} from '../server.mjs';
 
+test('parallel parts default to four for old projects and accept only integers from one to eight',async()=>{
+  const p=createNewProject();
+  const node=createNode('agent_settings');
+  assert.equal(node.params.concurrency,4);
+  delete node.params.concurrency;
+  p.nodeGraph.nodes.push(node);
+  const reopened=(await unpackProject((await packProject(p)).bytes)).project;
+  assert.equal(projectSettings(reopened.nodeGraph).concurrency,4);
+  for (const concurrency of [1,8]) assert.equal(modelSettings({concurrency}).concurrency,concurrency);
+  for (const concurrency of [0,9,1.5,'4',null,true,NaN]) {
+    assert.throws(()=>modelSettings({concurrency}),/concurrency: .*1–8/);
+  }
+});
+
 test('project settings are opt-in, unique, portable and do not fork the image workspace',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-config-'));
   t.after(()=>fs.rm(dir,{recursive:true,force:true}));
@@ -18,20 +32,22 @@ test('project settings are opt-in, unique, portable and do not fork the image wo
   const save=async()=>fs.writeFile(file,(await packProject(p)).bytes);
   await save();
   const key=await agentWorkspaceKey(file);
-  assert.deepEqual(projectSettings(p.nodeGraph),{parts:null,faces:null,lowFaces:null,lowPoly:false,automatic:false});
-  const node=createNode('agent_settings',0,0,{parts:8,faces:60000,automatic:true});
+  assert.deepEqual(projectSettings(p.nodeGraph),{parts:null,concurrency:4,faces:null,lowFaces:null,lowPoly:false,automatic:false});
+  const node=createNode('agent_settings',0,0,{parts:8,concurrency:1,faces:60000,automatic:true});
   assert.equal(node.params.automatic,false);
   p.nodeGraph.nodes.push(node);
   assert.deepEqual(cloneNodesInGraph(p.nodeGraph,[node.id]),[]);
   await save();
   assert.equal(await agentWorkspaceKey(file),key);
-  assert.equal(projectSettings((await unpackProject(await fs.readFile(file))).project.nodeGraph).faces,60000);
+  const saved=projectSettings((await unpackProject(await fs.readFile(file))).project.nodeGraph);
+  assert.equal(saved.faces,60000);
+  assert.equal(saved.concurrency,1);
   const run=await createBlenderRun({projectPath:file,projectDir:dir,appRoot:process.cwd(),assertCurrent(){}});
   assert.match(run.prompt(1,2),/Exactly 8 logical parts/);
   assert.match(run.prompt(1,2),/60000 high-model polygons/);
   Object.assign(node.params,{lowPoly:true,automatic:true});
   const template=instantiateGraphFromTemplate(serializeGraphAsTemplate(p.nodeGraph));
-  assert.deepEqual(projectSettings(template),{parts:8,faces:60000,lowFaces:null,lowPoly:false,automatic:false});
+  assert.deepEqual(projectSettings(template),{parts:8,concurrency:1,faces:60000,lowFaces:null,lowPoly:false,automatic:false});
   p.nodeGraph.nodes.push(createNode('agent_settings'));
   await assert.rejects(save(),/Only one/);
   for (const bad of [{parts:0},{parts:65},{faces:12.5},{lowFaces:-1},{lowPoly:true,faces:500,lowFaces:501}]) assert.throws(()=>modelSettings(bad));
