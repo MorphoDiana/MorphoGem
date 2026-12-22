@@ -1,11 +1,14 @@
 // Read-only history, not checkpoint verification: polling must never load FBX or texture data.
 import fs, {constants} from 'node:fs/promises';
 import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {checkFBX,zipStoreBytes} from './public/mgem-project.mjs';
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const INSPECTION = /^inspection-[a-zA-Z0-9_-]{1,48}$/;
 const views = ['front','iso','back','left','right','top','bottom','side'];
-const images = ['local_comparison.png', ...Array.from({length:6}, (_,i)=>`part_review_${i+1}.png`),
+const referenceNames = ['design','front','left','right','back','top','bottom'].map(v=>`ref_${v}.png`);
+const images = [...referenceNames,'local_comparison.png', ...Array.from({length:6}, (_,i)=>`part_review_${i+1}.png`),
   ...views.map(v=>`geometry/${v}.png`), ...views.map(v=>`render_${v}.png`),
   ...['clay','coloring','material'].map(s=>`${s}_audit_board.png`)];
 const MAX_STEPS = 64, MB = 1024 * 1024;
@@ -105,7 +108,7 @@ async function imageNames(dir) {
       if (!entry.isFile() || !images.includes(name)) continue;
       const stat = await fs.lstat(path.join(dir,name)).catch(()=>null);
       // Skip empty/partial renders without loading image bytes during polling.
-      if (stat?.isFile() && stat.nlink === 1 && stat.size >= 33 && stat.size <= 16*MB) names.add(name);
+      if (stat?.isFile() && stat.nlink === 1 && stat.size >= 33 && stat.size <= (referenceNames.includes(name) ? 64 : 16)*MB) names.add(name);
     }
   }
   return images.filter(name=>names.has(name));
@@ -113,10 +116,25 @@ async function imageNames(dir) {
 
 async function details(dir, step) {
   const {value:report} = await json(dir,'part_review.json',4*MB);
-  const parts = list(report?.parts).slice(0,128).map(p=>({name:text(p?.name),triangles:number(p?.triangles)}));
-  const {review,...base} = step;
+  const parts = step.bom?.length ? step.bom : list(report?.parts).slice(0,128).map(p=>({name:text(p?.name),triangles:number(p?.triangles)}));
+  const {review,bom,...base} = step;
   return {...base,parts,geometry:findings(review,report,'geometry'),color:findings(review,report,'color'),
     images:await imageNames(dir)};
+}
+
+// Older projects only have a loose refs.json. Expose just existing local PNGs
+// as a read-only reference set, not as an invented build or generation step.
+async function looseViews(dir) {
+  const {value:refs} = await json(dir,'refs.json');
+  const files = new Map();
+  for (const angle of views.filter(v=>v!=='iso')) {
+    const raw=refs?.[angle];
+    if (typeof raw !== 'string' || !/^[^\\/:\x00-\x1f]+\.png$/i.test(raw)) continue;
+    const file=path.join(dir,raw);
+    const stat=await fs.lstat(file).catch(()=>null);
+    if (stat?.isFile() && stat.nlink===1 && stat.size>=33 && stat.size<=16*MB) files.set(`ref_${angle}.png`,file);
+  }
+  return files;
 }
 
 export async function readAgentTrace(dir) {
@@ -133,37 +151,99 @@ export async function readAgentTrace(dir) {
     if (!await directory(folder)) continue;
     // An inspection is evidence, never a checkpoint. Older inspections have no
     // metadata; never infer their source from today's selection or references.
-    const {value,mtime} = await json(folder,inspection ? 'part_review.json' : 'receipt.json',inspection ? 4*MB : undefined);
+    const {value,mtime} = await json(folder,inspection ? 'part_review.json' : 'receipt.json',inspection ? 4*MB : MB);
     if (inspection ? !Array.isArray(value?.parts) : value?.id !== id) continue;
     let r = value;
     if (inspection) {
       const {value:meta} = await json(folder,'inspection.json');
-      r = {stage:'inspect',parent:meta?.checkpointId,createdBy:meta?.run};
+      r = {stage:'inspect',parent:meta?.checkpointId,createdBy:meta?.run,partId:meta?.partId,partName:meta?.partName};
     }
     const creator = text(r.createdBy), p = r.projection;
     const event = events.get(creator ? `${id}:${creator}` : id);
     const createdAt = typeof r.createdAt === 'string' && Number.isFinite(Date.parse(r.createdAt)) ?
       new Date(r.createdAt).toISOString() : mtime.toISOString();
-    steps.push({id,parent:uuid(r.parent) ? r.parent : null,stage:text(r.stage),createdAt,
+    const bom = list(r.parts || r.components).slice(0,64).map(p=>({id:text(p?.partId || p?.id),name:text(p?.partName || p?.name),description:text(p?.description)}));
+    steps.push({id,parent:uuid(r.parent) ? r.parent : null,parents:list(r.parents).filter(uuid).slice(0,65),stage:text(r.stage),createdAt,
+      partId:text(r.partId),partName:text(r.partName),summary:text(r.summary),bom,readOnly:inspection || r.stage==='final',
+      inspectionId:r.stage==='final' && INSPECTION.test(r.inspectionId||'') ? r.inspectionId : undefined,
       faces:number(r.faces),score:number(r.score),missing:number(r.missing),warnings:list(r.warnings).slice(0,12).map(text),
       run:creator || event?.run || '',round:event?.round ?? null,action:event?.action || '',review:r.review,
       projection:p && Number.isFinite(p.covered_texels) ? {covered_texels:p.covered_texels,
         projected_texels:number(p.projected_texels),objects:list(p.objects).slice(0,128).map(text)} : null,
       sha256:text(r.sha256)});
-    steps.sort((a,b)=>a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-    if (steps.length > MAX_STEPS) steps.splice(steps[0].id === selectedId ? 1 : 0,1);
+  }
+  steps.sort((a,b)=>a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  // Bound each stage independently: many clay revisions must not evict the BOM or sibling parts.
+  const groupOf = s => JSON.stringify([s.stage,s.partId]);
+  const selectedStep = steps.find(s=>s.id===selectedId);
+  const counts = new Map(selectedStep ? [[groupOf(selectedStep),1]] : []);
+  const retained = [];
+  for (let i=steps.length-1; i>=0; i--) {
+    const s = steps[i], group=groupOf(s);
+    if (s===selectedStep) { retained.push(s); continue; }
+    const count=counts.get(group)||0;
+    if (count >= MAX_STEPS || retained.length >= 512) continue;
+    counts.set(group,count+1);
+    retained.push(s);
+  }
+  steps.length=0;
+  steps.push(...retained.reverse());
+  for (const step of steps) {
+    if (!step.inspectionId) continue;
+    const linked=steps.find(s=>s.id===step.inspectionId && s.stage==='inspect' && s.parent===step.parent);
+    if (linked) { step.parent=linked.id; step.parents=[linked.id]; }
   }
   // Expand only the retained versions, serially so large review reports don't pile up.
   for (const [i,step] of steps.entries()) steps[i] = await details(path.join(dir,step.id),step);
+  if (!steps.some(s=>s.stage==='whole_views')) {
+    const loose = await looseViews(dir);
+    if (loose.size) steps.unshift({id:'legacy-refs',stage:'whole_views',legacy:true,readOnly:true,images:[...loose.keys()],parents:[],parts:[]});
+  }
   return {selectedId,steps};
 }
 
+// Fetch a local-only mesh on demand. Never expose build.py, .blend or arbitrary
+// receipt paths; open only verified mesh/texture basenames in this checkpoint.
+export async function readAgentTraceModel(dir,id) {
+  if (!uuid(id) || !await directory(dir)) throw Error('Invalid checkpoint');
+  const folder = path.join(dir,id);
+  if (!await directory(folder)) throw Error('Missing checkpoint');
+  const {value:record} = await json(folder,'receipt.json');
+  if (record?.id !== id || !['clay','coloring','material','assembly','final'].includes(record.stage)) throw Error('Not a mesh checkpoint');
+  const entries = Object.create(null);
+  let remaining = 384*MB;
+  async function add(file,name,digest) {
+    const {data} = await readFile(file,remaining);
+    if (!digest || createHash('sha256').update(data).digest('hex') !== digest) throw Error('Checkpoint changed');
+    remaining -= data.length;
+    entries[name] = data;
+  }
+  await add(path.join(folder,'model.fbx'),'model.fbx',record.sha256);
+  checkFBX(entries['model.fbx']);
+  for (const [name,digest] of Object.entries(record.resources || {})) {
+    if (!/^[^\\/:\x00-\x1f]+\.(png|jpe?g|webp|tga)$/i.test(name) || /^render_/.test(name)) continue;
+    const fbm = path.join(folder,'model.fbm');
+    const rootFile = path.join(folder,name);
+    if (name.startsWith('T_') && await fs.lstat(rootFile).catch(()=>null)) await add(rootFile,name,digest);
+    else if (await directory(fbm)) await add(path.join(fbm,name),name,digest);
+  }
+  return zipStoreBytes(entries);
+}
+
 export async function readAgentTraceImage(dir,id,name) {
+  if (id==='legacy-refs' && await directory(dir)) {
+    const file=(await looseViews(dir)).get(name);
+    if (file) {
+      const {data}=await readFile(file,16*MB);
+      if (data.subarray(0,16).equals(Buffer.from('89504e470d0a1a0a0000000d49484452','hex'))) return data;
+    }
+    throw Error('Trace image unavailable');
+  }
   try {
     if (typeof id === 'string' && (uuid(id) || INSPECTION.test(id)) && images.includes(name) &&
         await directory(dir) && await directory(path.join(dir,id)) &&
         (!name.startsWith('geometry/') || await directory(path.join(dir,id,'geometry')))) {
-      const {data} = await readFile(path.join(dir,id,name),16*MB);
+      const {data} = await readFile(path.join(dir,id,name),referenceNames.includes(name) ? 64*MB : 16*MB);
       if (data.length >= 33 && data.subarray(0,16).equals(Buffer.from('89504e470d0a1a0a0000000d49484452','hex'))) return data;
     }
   } catch { /* don't leak local paths through filesystem errors */ }

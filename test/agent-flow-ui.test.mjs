@@ -17,7 +17,7 @@ test('Agent flow: forks, polling, feedback, inspection and offline publications'
       (${exercise})(createAgentFlow).then(() => document.body.textContent='FLOW_OK',
         error => document.body.textContent=error.stack);
       </script>`);
-    if (!['/agent-flow.mjs','/i18n.mjs','/image-zoom.mjs','/agent-flow.css'].includes(req.url)) {
+    if (!['/agent-flow.mjs','/agent-flow-layout.mjs','/i18n.mjs','/image-zoom.mjs','/agent-flow.css'].includes(req.url)) {
       res.writeHead(404).end();
       return;
     }
@@ -35,6 +35,15 @@ async function exercise(createAgentFlow) {
   const root = document.getElementById('root');
   const q = key => root.querySelector(`[data-af="${key}"]`);
   const check = (ok,label) => { if (!ok) throw Error(label); };
+  const step = id => root.querySelector(`[data-af=step][data-id="${id}"]`);
+  const change = (el,value) => {
+    el.value = value;
+    el.dispatchEvent(new Event('change',{bubbles:true}));
+  };
+  const type = (field,value) => {
+    q(field).value = value;
+    q(field).dispatchEvent(new Event('input',{bubbles:true}));
+  };
   let args,preview;
   const flow = createAgentFlow(root,{onRefine:a => { args=a; },onPreview:a => { preview=a; }});
   const data = {key:'k &',projectId:'p',selectedId:'a',steps:[
@@ -50,6 +59,13 @@ async function exercise(createAgentFlow) {
   check(q('through').value==='material','default end');
   check(!q('details').querySelector('svg'),'text only');
   check(q('step').querySelector('img').src.includes('geometry%2Fiso.png'),'url');
+  const fitted = q('world').style.transform;
+  q('viewport').dispatchEvent(new WheelEvent('wheel',{deltaY:-100,cancelable:true}));
+  check(q('world').style.transform!==fitted,'zoom');
+  q('output').click();
+  const zoom = document.querySelector('dialog.image-zoom');
+  check(zoom?.open && zoom.querySelector('img').src.includes('id=a'),'original image preview');
+  zoom.close();
   q('message').value='hi';
   q('message').dispatchEvent(new Event('input',{bubbles:true}));
   const transform = q('world').style.transform;
@@ -59,6 +75,7 @@ async function exercise(createAgentFlow) {
   q('refine').click();
   await Promise.resolve();
   check(args.checkpointId==='a' && args.throughStage==='material' && args.message==='hi','submit');
+  check(args.stages.join() === 'clay,coloring,material','legacy route');
   root.querySelector('[data-id=inspection-1]').click();
   check(q('feedback').hidden,'inspect');
   q('parent').click();
@@ -66,6 +83,85 @@ async function exercise(createAgentFlow) {
   flow.update({...data,steps:[],published:[{nodeId:'node',candidateId:'123',stage:'clay'}]});
   q('preview').click();
   check(preview.nodeId==='node' && q('feedback').hidden,'fallback');
+  flow.update({...data,key:'published',steps:[{id:'one',stage:'clay',sha256:'x'},{id:'two',stage:'clay',sha256:'y'}],
+    published:[{id:'one',nodeId:'source',candidateId:'original',stage:'clay',sha256:'x'}]});
+  change(q('version'),'one');
+  q('preview').click();
+  check(preview.candidateId==='original' && step('one') && !q('feedback').hidden,'matched publication');
   flow.clear();
   check(!q('published'),'clear');
+
+  const iterations = Array.from({length:36},(_,i) => ({id:`v${i}`,stage:'clay',parent:i ? `v${i-1}` : null,summary:`summary ${i}`}));
+  const repeated = {...data,key:'repeat',steps:iterations,selectedId:'v35'};
+  flow.update(repeated);
+  check(root.querySelectorAll('[data-af=step]').length===1 && step('v35') && q('version').options.length===36,'36 compact versions');
+  check(q('world').querySelector('svg').width.baseVal.value<800 && !q('world').querySelector('path[data-from^=v][data-to^=v]'),'no version self-loops');
+  q('prev').click();
+  check(step('v34') && q('summary').textContent.includes('summary 34'),'previous');
+  check(q('version').getBoundingClientRect().bottom<=step('v34').getBoundingClientRect().bottom,'picker inside card');
+  q('next').click();
+  check(step('v35'),'next');
+  change(q('version'),'v7');
+  type('message','revise v7');
+  type('part','manual');
+  change(q('through'),'coloring');
+  const polled = {...repeated,steps:[...iterations,{id:'v36',stage:'clay',parent:'v35'}],selectedId:'v36'};
+  flow.update({...polled,running:true,activity:'RUN'});
+  check(q('working').textContent.includes('RUN') && q('feedback').disabled,'live');
+  flow.update(polled);
+  check(step('v7') && q('version').value==='v7' && q('message').value==='revise v7' && q('through').value==='coloring','pinned edit');
+  q('refine').click();
+  await Promise.resolve();
+  check(args.checkpointId==='v7' && args.part==='manual' && args.stages.join()==='clay,coloring','version request');
+  q('parent').click();
+  check(step('v6'),'same-group parent');
+  flow.update({...data,key:'legacy',selectedId:'old',steps:[{id:'refs',stage:'whole_views',legacy:true,readOnly:true},{id:'old',stage:'clay'}]});
+  check(q('through').options.length===3 && q('through').value==='clay','legacy model range');
+  step('refs').click();
+  check(q('feedback').hidden,'read-only legacy');
+
+  const split = {...data,key:'split',selectedId:'bom',steps:[
+    {id:'bom',stage:'bom',parts:[{id:'a',name:'Wing'},{id:'b',name:'Body'}]},
+    {id:'design',stage:'part_design',partId:'a',partName:'Wing',parent:'bom'},
+    {id:'view',stage:'part_views',partId:'b',partName:'Body',parent:'bom'},
+    {id:'wing',stage:'clay',partId:'a',partName:'Wing',parent:'design'},
+    {id:'body',stage:'clay',partId:'b',partName:'Body',parent:'view'},
+    {id:'paint',stage:'material',partId:'a',parent:'wing'},
+    {id:'join',stage:'assembly',parent:'paint',parents:['paint','body']},
+    {id:'audit',stage:'inspect',parents:['join']},
+    {id:'done',stage:'final',readOnly:true,parent:'audit'}
+  ]};
+  flow.update(split);
+  check(step('wing').offsetLeft===step('body').offsetLeft && step('wing').offsetTop!==step('body').offsetTop,'parallel lanes');
+  check(step('join').offsetTop===(step('wing').offsetTop+step('body').offsetTop)/2,'centered join');
+  check(root.querySelectorAll('path[data-to=join]').length===2 && !root.querySelector('[data-stage=coloring]'),'real edges only');
+  check(step('wing').textContent.includes('Wing') && q('metrics').textContent.includes('Body'),'part names');
+  check(q('through').value==='final' && q('targetPart').options.length===3,'full rerun');
+  type('message','whole');
+  q('refine').click();
+  await Promise.resolve();
+  check(!args.partId && args.stages.join()==='bom,part_design,part_views,clay,coloring,material,assembly,final','whole rerun');
+  change(q('targetPart'),'b');
+  type('message','part B');
+  q('refine').click();
+  await Promise.resolve();
+  check(args.partId==='b' && args.stages.join()==='bom,part_views,clay,assembly,final','part rerun skips unrelated stages');
+  step('wing').click();
+  check(q('target').hidden && q('through').value==='final','fixed part');
+  change(q('through'),'material');
+  type('message','wing');
+  q('refine').click();
+  await Promise.resolve();
+  check(args.checkpointId==='wing' && args.partId==='a' && args.stages.join()==='clay,coloring,material','model range');
+  step('done').click();
+  check(q('feedback').hidden,'read-only final');
+  q('parent').click();
+  check(step('audit').getAttribute('aria-pressed')==='true' && q('feedback').hidden,'inspect via final');
+  q('parent').click();
+  check(root.querySelectorAll('[data-af=parent]').length===2,'multiple parents');
+  root.querySelector('[data-parent-id=body]').click();
+  check(step('body').getAttribute('aria-pressed')==='true','source navigation');
+  flow.update({...split,steps:[...split.steps,{id:'retry',stage:'clay',partId:'a',parent:'paint'}]});
+  change(step('wing').querySelector('[data-af=version]'),'retry');
+  check(root.querySelector('path.af-return[data-from=paint][data-to=retry]') && step('retry').offsetLeft===step('body').offsetLeft,'reverse edge');
 }

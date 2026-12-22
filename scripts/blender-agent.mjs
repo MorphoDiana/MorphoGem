@@ -9,6 +9,8 @@ import {atomicWrite, findBlender, findVisionPython} from '../server-blender.mjs'
 import {checkFBX} from '../public/mgem-project.mjs';
 import {runBmeshInBlender} from './blender-ops-cli.mjs';
 import {branchFolder, refinementProgress} from './agent-refinement.mjs';
+import {artifactCheckpoint,recordArtifact} from './agent-artifacts.mjs';
+import {artifactStages,modelStages as stages,partKey,assemblyConfig,readReceipt,readManifest,listReceipts} from './agent-route.mjs';
 
 const root = fileURLToPath(new URL('../atomic_blender_mcp/', import.meta.url));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -25,7 +27,6 @@ async function pixels(file) {
   return Buffer.concat(chunks);
 }
 const save = (p, data) => atomicWrite(p, JSON.stringify(data, null, 2));
-const stages = ['clay', 'coloring', 'material'];
 const angles = ['front', 'back', 'left', 'right', 'top', 'bottom', 'side', 'iso'];
 const execute = async (bin, args) => {
   try {
@@ -43,11 +44,12 @@ export async function readSelection(dir) {
 export async function checkpoint(dir, id) {
   if (!/^[a-f0-9-]{36}$/.test(id)) throw Error('Invalid checkpoint id');
   const folder = path.join(dir, id);
-  const record = await load(path.join(folder, 'receipt.json'));
+  const record = await readReceipt(dir,id);
+  if (artifactStages.includes(record.stage)) return artifactCheckpoint(dir,id);
   const fbxPath = path.join(folder, 'model.fbx');
   const bytes = await fs.readFile(fbxPath);
   checkFBX(bytes);
-  if (record.id !== id || !stages.includes(record.stage) || !record.faces || record.sha256 !== hash(bytes)) {
+  if (record.id !== id || !record.faces || record.sha256 !== hash(bytes)) {
     throw Error('Checkpoint does not match the exported mesh');
   }
   const resources = await snapshotResources(folder, record.preview);
@@ -82,16 +84,31 @@ async function snapshotResources(folder, preview) {
 async function select(dir, id, run) {
   const asset = await checkpoint(dir, id);
   const folder = await branchFolder(dir,run);
+  let pathIds;
   if (folder !== dir) {
     const spec = await load(path.join(folder,'branch.json'));
-    await refinementProgress(spec,run,{id},key => checkpoint(dir,key));
+    if (spec.jobs) {
+      const previous = await readSelection(folder);
+      const index = spec.jobs.findIndex(t=>t.stage===asset.stage && t.partId===(asset.partId||''));
+      if (index<0) throw Error('Unexpected revision task');
+      pathIds = [...(previous.pathIds || []).slice(0,index),id];
+    }
+    await refinementProgress(spec,run,{id,pathIds},key => checkpoint(dir,key));
   }
-  await save(path.join(folder, 'selected.json'), {id, run, stage:asset.stage, fingerprint:asset.fingerprint});
+  await save(path.join(folder, 'selected.json'), {id, run, pathIds,stage:asset.stage, fingerprint:asset.fingerprint,
+    partId:asset.partId || '',partName:asset.partName || '',viewId:asset.viewId || null});
   return asset;
 }
 
-async function references(dir) {
+async function references(dir,viewId,partId) {
   const refs = {};
+  if (viewId) {
+    const record = await artifactCheckpoint(dir,viewId);
+    if ((record.partId || '') !== partId || !['whole_views','part_views'].includes(record.stage)) throw Error('Wrong reference scope');
+    for (const [angle,file] of Object.entries(record.images)) refs[angle] = path.join(dir,record.id,file);
+    return refs;
+  }
+  if (partId) return refs; // Never project a whole concept over an isolated component.
   let map;
   try { map = await load(path.join(dir, 'refs.json')); }
   catch (e) { if (e.code === 'ENOENT') return refs; throw e; }
@@ -119,28 +136,23 @@ export async function inspectParts({folder,fbxPath,stage,refs,blender}) {
 export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   if (!dir || !run) throw Error('Blender Agent workspace and run are required');
   const draftDir = await branchFolder(dir,run);
-  const current = await readSelection(draftDir);
+  let current = await readSelection(draftDir);
   const branch = draftDir !== dir ? await load(path.join(draftDir,'branch.json')) : null;
   if (cmd === 'status') {
-    const versions = [];
-    for (const id of await fs.readdir(dir)) {
-      if (!/^[a-f0-9-]{36}$/.test(id)) continue;
-      try {
-        const {stage, score, missing, createdAt} = await load(path.join(dir,id,'receipt.json'));
-        versions.push({id,stage,score,missing,createdAt});
-      } catch { /* ignore incomplete builds */ }
-    }
-    return {current, ...(branch ? {branch,draftDir} : {}), versions:versions.sort((a,b)=>b.createdAt.localeCompare(a.createdAt))};
+    const versions = (await listReceipts(dir)).reverse().map(({id,parent,stage,partId,partName,score,missing,createdAt}) =>
+      ({id,parent,stage,partId,partName,score,missing,createdAt}));
+    return {current, ...(branch ? {branch,draftDir} : {}), versions};
   }
   if (cmd === 'select') return select(dir, arg, run);
   if (cmd === 'inspect') {
     if (!current) throw Error('Select a checkpoint before inspection');
     const asset = await checkpoint(dir,current.id);
+    if (!asset.fbxPath) throw Error('Choose a mesh checkpoint to inspect');
     const blender = await findBlender();
     if (!blender) throw Error('Configure Blender first');
     // Existing immutable checkpoints can be inspected without re-running their Python.
     const folder = await fs.mkdtemp(path.join(dir,'inspection-'));
-    const refs = await references(dir);
+    const refs = await references(dir,asset.viewId,asset.partId || '');
     await save(path.join(folder,'refs.json'),refs);
     for (const key of angles) {
       const name = `render_${key}.png`;
@@ -148,16 +160,70 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
       catch (e) { if (e.code !== 'ENOENT') throw e; }
     }
     const review = await inspectParts({folder,refs,blender,stage:asset.stage,fbxPath:asset.fbxPath});
-    await save(path.join(folder,'inspection.json'),{checkpointId:current.id,stage:asset.stage,run});
+    await save(path.join(folder,'inspection.json'),{checkpointId:current.id,stage:asset.stage,partId:asset.partId,partName:asset.partName,run});
+    await save(path.join(draftDir,'last-inspection.json'),{checkpointId:current.id,id:path.basename(folder),run});
     return {folder,id:current.id,...review};
   }
-  if (!['build','coloring','material'].includes(cmd)) throw Error('Expected build [stage], coloring, material, inspect, select <id> or status');
-  const stage = cmd === 'build' ? (arg || 'clay') : cmd;
-  if (!stages.includes(stage)) throw Error('Invalid stage');
+  if (!['record','build','coloring','material','assemble','final'].includes(cmd)) throw Error('Expected record, build, coloring, material, assemble, inspect, final, select or status');
+  const manifest = cmd === 'record' ? await readManifest(draftDir,arg) : null;
+  if (cmd === 'record' && !artifactStages.includes(manifest?.stage)) throw Error('Invalid artifact stage');
+  const stage = cmd === 'build' ? (arg || 'clay') : cmd === 'assemble' ? 'assembly' : manifest ? manifest.stage : cmd;
+  if (cmd === 'build' && !stages.includes(stage)) throw Error('Invalid build stage');
+  const progress = branch ? await refinementProgress(branch,run,current,key=>checkpoint(dir,key)) : null;
+  const nextJob = branch?.jobs?.[progress.lineage.length];
+  const whole = ['assembly','final','whole_views','bom'].includes(stage);
+  const requestedPart = manifest?.partId || (cmd === 'build' ? projectionViews : '');
+  const partId = whole ? '' : requestedPart || nextJob?.partId || branch?.partId || current?.partId || '';
+  if (branch?.jobs && (!nextJob || stage!==nextJob.stage || partId!==nextJob.partId)) throw Error(`Next task: ${JSON.stringify(nextJob || 'done')}`);
+  if (nextJob?.partId && partId!==current?.partId) current=await readReceipt(dir,progress.shared);
+  if (partId && (typeof partId !== 'string' || !partKey.test(partId))) throw Error('Invalid part ID');
+  if (branch?.partId && !whole && partId !== branch.partId) throw Error('Cannot change sibling parts');
+  const samePart = (current?.partId || '') === partId;
+  const partName = manifest?.partName || (samePart && current?.partName) || nextJob?.partName || branch?.partName || partId;
   if (branch) {
-    const progress = await refinementProgress(branch,run,current,key => checkpoint(dir,key));
     const allowed = branch.sequence.slice(0,branch.sequence.length-progress.remaining.length+1);
     if (!allowed.includes(stage)) throw Error(`先完成当前版本的前置阶段 / Next required stage: ${progress.remaining[0] || branch.sequence.at(-1)}`);
+  }
+  if (manifest) {
+    // Record the actual parent; a separate component must not inherit its sibling's chain.
+    const inherit = current && artifactStages.includes(current.stage) && (samePart || !current.partId);
+    const parent = branch ? current.id : manifest.parent ?? manifest.parents?.[0] ?? (inherit ? current.id : null);
+    if (branch && !artifactStages.includes(current.stage)) throw Error('Select the branch source before revising images');
+    if (branch?.partId && stage==='bom') {
+      const original = await artifactCheckpoint(dir,branch.checkpointId);
+      const siblings = parts=>parts.filter(p=>p.id!==branch.partId);
+      if (!manifest.parts?.some(p=>p.id===branch.partId) || JSON.stringify(siblings(manifest.parts))!==JSON.stringify(siblings(original.parts))) {
+        throw Error('A scoped BOM edit must preserve the other component definitions');
+      }
+    }
+    for (const pid of new Set([parent,...(manifest.parents || [])].filter(Boolean))) {
+      const prior = await readReceipt(dir,pid);
+      if (prior.partId && prior.partId !== partId) throw Error('Unrelated component reference');
+    }
+    const item = await recordArtifact(dir,run,{...manifest,partId,partName},{baseDir:draftDir,parent});
+    return select(dir,item.id,run);
+  }
+  if (cmd === 'final') {
+    if (!current || ![...stages,'assembly'].includes(current.stage)) throw Error('Select a completed model before finalizing');
+    const source = await checkpoint(dir,current.id);
+    const id = randomUUID(), folder = path.join(dir,id);
+    await fs.mkdir(folder);
+    for (const src of [source.fbxPath,source.scriptPath,...source.texturePaths,...source.reviewPaths]) {
+      const dest = source.texturePaths.includes(src) ? path.join(folder,'model.fbm') : folder;
+      await fs.mkdir(dest,{recursive:true});
+      await fs.copyFile(src,path.join(dest,path.basename(src)));
+    }
+    for (const name of ['model.blend','part_review.json','diagnostics.json','assembly.json',...angles.map(v=>`render_${v}.png`)]) {
+      try { await fs.copyFile(path.join(dir,current.id,name),path.join(folder,name)); }
+      catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
+    const {hashes:resources} = await snapshotResources(folder,source.preview);
+    const receipt = await readReceipt(dir,current.id);
+    const inspection = await readManifest(draftDir,'last-inspection.json').catch(()=>null);
+    const inspectionId = inspection?.checkpointId===current.id && inspection.run===run ? inspection.id : null;
+    await save(path.join(folder,'receipt.json'),{...receipt,id,stage:'final',parent:current.id,parents:[current.id],inspectionId,
+      createdAt:new Date().toISOString(),createdBy:run,resources,fingerprint:hash('final:'+source.fingerprint)});
+    return select(dir,id,run);
   }
   const blender = await findBlender();
   if (!blender) throw Error('Configure Blender in Studio settings first. 请先在设置中配置 Blender。');
@@ -165,8 +231,14 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   await fs.mkdir(folder);
   const file = name => path.join(folder, name);
   const warnings = [];
+  let viewId = samePart && current ? (['part_views','whole_views'].includes(current.stage) ? current.id : current.viewId) : null;
+  if (cmd==='assemble' && !viewId) {
+    const whole = progress?.lineage.findLast(s=>s.stage==='whole_views');
+    viewId = whole?.id || (branch?.assemblyId && (await readReceipt(dir,branch.assemblyId)).viewId);
+    if (!viewId && !branch) viewId = (await listReceipts(dir)).findLast(s=>s.stage==='whole_views' && s.createdBy===run)?.id;
+  }
   let refs = {};
-  try { refs = await references(dir); } catch (e) { warnings.push(e.message); }
+  try { refs = await references(dir,viewId,partId); } catch (e) { if (viewId) throw e; warnings.push(e.message); }
   // Scope only the paint operation. Diagnostics must still compare every trusted camera.
   const include = cmd === 'coloring' && projectionViews ? projectionViews.split(',').map(v => v.trim()) : null;
   if (include?.some(v => v === 'iso' || !Object.hasOwn(refs,v))) throw Error('Use trusted orthographic camera names from refs.json');
@@ -175,8 +247,20 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   await save(file('refs.json'), refs);
   await save(file('projection.json'), projectable);
   const fbxPath = file('model.fbx');
-  let faces, input;
-  if (cmd === 'build') {
+  let faces, input, components;
+  const renderStage = stage === 'assembly' ? 'material' : stage;
+  if (cmd === 'assemble') {
+    const config = await assemblyConfig({draftDir,branch,current,name:arg,lineage:progress?.lineage,load:key=>checkpoint(dir,key)});
+    components = config.components;
+    await save(file('assembly-inputs.json'),{parts:config.parts});
+    await execute(blender,['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
+      '--python',path.join(root,'agent_assembly.py'),'--',file('assembly-inputs.json'),folder]);
+    const report = await load(file('assembly.json'));
+    faces = report.faces;
+    warnings.push(...report.warnings);
+    await fs.writeFile(file('build.py'),'# Assembly recipe: use the assemble command with these verified component IDs.\nPARTS = '+JSON.stringify(components)+'\n');
+    input = fbxPath;
+  } else if (cmd === 'build') {
     await fs.copyFile(path.join(draftDir, 'build.py'), file('build.py'));
     const result = await runBmeshInBlender({scriptPath:file('build.py'), blendPath:file('model.blend'),
       outFbxPath:fbxPath, clearExisting:true, preferLive:false});
@@ -186,11 +270,12 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   } else {
     if (!current) throw Error('Build a mesh first');
     const source = await checkpoint(dir, current.id);
+    if (!source.fbxPath) throw Error('Build a component mesh first');
     await fs.copyFile(source.scriptPath, file('build.py'));
     faces = source.faces;
     input = source.fbxPath;
   }
-  const mode = {build:'render_stage', coloring:'apply_coloring', material:'apply_material'}[cmd];
+  const mode = {build:'render_stage',assemble:'render_stage',coloring:'apply_coloring',material:'apply_material'}[cmd];
   const targets = cmd === 'coloring' && arg ? arg.split(',').map(s => s.trim()).filter(Boolean) : null;
   if (targets && !targets.length) throw Error('Specify exact target names');
   const views = [...new Set(['front','iso',...Object.keys(refs)])];
@@ -198,7 +283,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   const reviewHashes = {};
   try {
     await execute(blender, ['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
-      '--python',path.join(root,'lookdev_pipeline.py'),'--','--mode',mode,'--fbx',input,'--stage',stage,
+      '--python',path.join(root,'lookdev_pipeline.py'),'--','--mode',mode,'--fbx',input,'--stage',renderStage,
       '--ref_views_json',file('projection.json'),'--views',views.join(','),'--out_dir',folder,
       '--out_fbx',fbxPath,'--resolution','512','--samples','12','--agent_snapshot',
       '--tex_size',!targets && faces > 8000 ? '4096' : '2048',
@@ -212,7 +297,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     try {
       await save(file('renders.json'), Object.fromEntries(Object.entries(renders).filter(([v]) => refs[v])));
       await execute(await findVisionPython(), [path.join(root,'agent_diagnostics.py'),'--refs',file('refs.json'),
-        '--renders',file('renders.json'),'--stage',stage,'--out-dir',folder,...(refs.iso ? ['--held-out','iso'] : [])]);
+        '--renders',file('renders.json'),'--stage',renderStage,'--out-dir',folder,...(refs.iso ? ['--held-out','iso'] : [])]);
       const report = await load(file('diagnostics.json'));
       score = report.score;
       if (report.local_board_path) reviewHashes['local_comparison.png'] = hash(await fs.readFile(file('local_comparison.png')));
@@ -222,7 +307,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     } catch (e) { warnings.push(`Diagnostics: ${e.message}`); }
   } else warnings.push('No matching references: inspect renders manually. No numeric score.');
   try {
-    review = await inspectParts({folder,fbxPath,stage,refs,blender});
+    review = await inspectParts({folder,fbxPath,stage:renderStage,refs,blender});
     for (const name of review.boards) reviewHashes[name] = hash(await fs.readFile(file(name)));
   } catch (e) { warnings.push(`Part inspection unavailable: ${e.message}`); }
   const bytes = await fs.readFile(fbxPath);
@@ -230,8 +315,10 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   const content = renders.iso ? await Promise.all(Object.values(renders).map(pixels)) : [await fs.readFile(file('build.py'))];
   const fingerprint = hash(Buffer.concat([Buffer.from(stage), ...content]));
   const {hashes:resources} = await snapshotResources(folder, Boolean(renders.iso));
-  await save(file('receipt.json'), {id, parent:current?.id || null, stage, faces, score, missing, warnings, resources,
-    review,reviewHashes,projection,createdBy:run,
+  const parent = components ? (branch ? current.id : components[0].id) : (samePart || !current?.partId ? current?.id || null : null);
+  const parents = [...new Set([parent,...(components || []).map(c=>c.id)].filter(Boolean))];
+  await save(file('receipt.json'), {id,parent,parents,partId,partName:partId ? partName : '',components,viewId,
+    stage,faces,score,missing,warnings,resources,review,reviewHashes,projection,createdBy:run,
     preview:Boolean(renders.iso), sha256:hash(bytes), fingerprint, createdAt:new Date().toISOString()});
   return select(dir, id, run);
 }

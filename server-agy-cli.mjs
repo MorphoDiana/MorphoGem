@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
 import {createBlenderRun,agentWorkspaceKey} from './server-blender-agent.mjs';
-import {readAgentTrace,readAgentTraceImage} from './server-agent-trace.mjs';
+import {readAgentTrace,readAgentTraceImage,readAgentTraceModel} from './server-agent-trace.mjs';
 import {activeAgent, agentEnvironment, agentInvocation} from './server-agent-config.mjs';
 import {
   AGY_MASTER_SESSION_META,
@@ -1321,7 +1321,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           appendSessionLog('master', {kind:'system', text:`Blender Agent · ${feedback}`});
           if (!isGoal) break;
           if (turn.response.includes(GOAL_WAITING_USER_MARKER)) goalStatus = 'waiting_user';
-          else if (asset && !observation.pendingStages.length && !observation.needsReview && turn.response.includes(GOAL_COMPLETE_MARKER)) goalStatus = 'completed';
+          else if (observation.deliverable && !observation.pendingStages.length && !observation.needsReview && turn.response.includes(GOAL_COMPLETE_MARKER)) goalStatus = 'completed';
           else if (action === 'pause') goalStatus = 'stalled';
           else if (round === clampedMaxRounds) goalStatus = 'max_rounds';
           if (goalStatus !== 'running') break;
@@ -2069,19 +2069,21 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     }
 
     try {
-      if ((pathname === '/api/agy/trace' || pathname === '/api/agy/trace-image') && req.method === 'GET') {
+      if (['/api/agy/trace','/api/agy/trace-image','/api/agy/trace-model'].includes(pathname) && req.method === 'GET') {
         const params = new URL(req.url,'http://localhost').searchParams;
         const active = sessionMgr.getState().active;
         if (!active?.path || params.get('projectId') !== active.id) throw conflict('Active project mismatch');
         const {dir,key} = await traceWorkspace(active);
-        if (pathname.endsWith('-image')) {
+        if (pathname !== '/api/agy/trace') {
           if (params.get('key') !== key) throw conflict('Stale workspace');
-          const bytes = await readAgentTraceImage(dir,params.get('id'),params.get('name')).catch(() => null);
+          const mesh = pathname.endsWith('-model');
+          const read = mesh ? readAgentTraceModel : readAgentTraceImage;
+          const bytes = await read(dir,params.get('id'),params.get('name')).catch(() => null);
           if (!bytes || projectKey(active) !== projectKey(sessionMgr.getState().active)) {
-            sendJson(404,{error:'Image unavailable'});
+            sendJson(404,{error:'Trace asset unavailable'});
             return true;
           }
-          res.writeHead(200,{'Content-Type':'image/png','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+          res.writeHead(200,{'Content-Type':mesh ? 'application/zip' : 'image/png','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
           res.end(bytes);
           return true;
         }

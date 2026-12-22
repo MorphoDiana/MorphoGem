@@ -53,7 +53,8 @@
 .agent-flow [data-af=viewport]:active { cursor: grabbing; }
 .agent-flow [data-af=world] { position: absolute; transform-origin: 0 0; }
 .agent-flow [data-af=empty] { position: absolute; bottom: 12px; left: 12px; color: #aaa; }
-.agent-flow svg { position: absolute; pointer-events: none; }
+.agent-flow svg { position: absolute; pointer-events: none; overflow: visible; }
+.agent-flow path.af-return { stroke-dasharray: 5 4; stroke-linejoin: round; }
 .agent-flow path { fill: none; stroke: #858585; stroke-width: 2.5; }
 .agent-flow path.af-active { stroke: #83b7ff; stroke-width: 3; }
 .agent-flow .af-card {
@@ -70,6 +71,23 @@
   text-align: center;
   box-shadow: 0 4px 12px #0005;
 }
+.agent-flow .af-card:is([data-af=step],[data-af=published]) { grid-template-rows: minmax(0,1fr) 31px; }
+.agent-flow .af-face {
+  display: grid;
+  grid-template-rows: 29px minmax(0,1fr) 25px;
+  grid-template-columns: minmax(0,1fr);
+  padding: 0;
+  border: none;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+}
+.af-versions { display: flex; gap: 3px; padding: 1px 4px 4px; min-width: 0; }
+.agent-flow .af-versions :is(button,select) { margin: 0; padding: 0 4px; }
+.agent-flow .af-versions button { flex: 0 0 26px; font-size: 17px; line-height: 1; }
+.agent-flow .af-versions select { flex: 1; text-overflow: ellipsis; }
+.af-card:is([data-stage=bom],[data-stage=whole_views]) { --stripe: #41605f; }
+.af-card:is([data-stage=part_design],[data-stage=part_views]) { --stripe: #435073; }
+.af-card:is([data-stage=assembly],[data-stage=final]) { --stripe: #37664b; }
 .af-card[data-stage=clay] { --stripe: #405878; }
 .af-card[data-stage=coloring] { --stripe: #705083; }
 .af-card[data-stage=material] { --stripe: #805d38; }
@@ -100,7 +118,7 @@
 }
 .af-card strong { background: var(--stripe); border-radius: 8px 8px 0 0; }
 .agent-flow img, .af-placeholder { display: block; width: 100%; height: 100%; object-fit: contain; background: #222; }
-.af-placeholder { color: #777; line-height: 100px; }
+.af-placeholder { color: #777; align-content: center; }
 .agent-flow [data-af=details] {
   width: clamp(276px, 29%, 360px);
   overflow: auto;

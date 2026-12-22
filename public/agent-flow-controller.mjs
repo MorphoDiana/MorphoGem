@@ -1,5 +1,37 @@
 import {createAgentFlow} from './agent-flow.mjs';
 import {tr,onLocaleChange} from './i18n.mjs';
+import {unzip,sha256} from './mgem-project.mjs';
+
+// Native canvas inputs are reference evidence, not Agent output. They are
+// read-only and never become dependencies or selectable branch sources.
+export function referenceInputs(graph,fileUrl) {
+  const rows=[];
+  for (const n of graph.nodes) {
+    if (!['part_design','balance_views','part_views','auto_split'].includes(n.type)) continue;
+    const stage=({balance_views:'whole_views',auto_split:'bom'})[n.type] || n.type;
+    const design = n.type==='part_views' && graph.nodes.find(p=>p.type==='part_design' && graph.edges.some(e=>e.fromNode===p.id && e.toNode===n.id && e.toPort==='source'));
+    const partId = stage.startsWith('part_') ? n.params?.partId || design?.params?.partId || design?.id || n.id : '';
+    const source={partId,partName:partId ? n.params?.partName : '',stage,readOnly:true,legacy:true,reference:true,parts:[]};
+    if (stage==='bom') {
+      if (!n.data?.completedStamp || !n.data.bomParts?.length) continue;
+      rows.push({...source,id:`input:${n.id}`,parts:n.data.bomParts.map(p=>({id:p.partId,name:p.partName,description:p.splitHint}))});
+      continue;
+    }
+    if (stage==='part_design') {
+      const used=new Set();
+      for (const doc of [...(n.data?.revisions || []),n.data?.image]) {
+        if (!doc?.path || used.has(doc.sha256)) continue;
+        used.add(doc.sha256);
+        const url=fileUrl(doc);
+        if (url) rows.push({...source,id:`input:${n.id}:${doc.sha256}`,inputImages:[{url,label:doc.label || doc.filename || 'design'}]});
+      }
+    } else {
+      const inputImages=Object.entries(n.data?.views || {}).filter(([,doc])=>doc?.path).map(([label,doc])=>({label,url:fileUrl(doc)})).filter(i=>i.url);
+      if (inputImages.length) rows.push({...source,id:`input:${n.id}`,inputImages});
+    }
+  }
+  return rows;
+}
 
 // No graph mutations, undo entries, graph ports or stage dispatch. The only
 // write path is the explicit refine button on a completed local checkpoint.
@@ -8,8 +40,21 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle}) {
   const button = root.querySelector('#ngAgentFlowBtn');
   let timer, epoch=0, identity, view, loading=false, queued=false;
   const graph = createAgentFlow(panel,{
-    onPreview({nodeId,candidateId,stage}) {
-      preview.open(nodeId,{candidateId,defaultShading:stage === 'clay' ? 'clay' : 'textured'});
+    async onPreview({nodeId,candidateId,stage,step,items}) {
+      const defaultShading = stage === 'clay' ? 'clay' : 'textured';
+      if (!step) return preview.open(nodeId,{candidateId,defaultShading});
+      const {projectId,key}=view;
+      try {
+        const response=await fetch('/api/agy/trace-model?'+new URLSearchParams({projectId,key,id:step.id}));
+        if (!response.ok) throw Error(tr('检查点不存在或网格校验失败','Missing checkpoint or invalid mesh'));
+        const files=new Map(Object.entries(await unzip(await response.arrayBuffer())));
+        const resources=[];
+        for (const [name,bytes] of files) if (name!=='model.fbx') resources.push({filename:name,path:name,sha256:await sha256(bytes)});
+        if (panel.hidden || view?.key!==key || projectId!==hooks.get().project.id) return;
+        const candidate={id:step.id,stage,path:'model.fbx',sha256:step.sha256,resources,version:step.id.slice(0,8)};
+        const views=items.filter(x=>x.label.startsWith('render_')).map(x=>({...x,key:x.label.slice(7,-4)}));
+        preview.open(step.id,{defaultShading,inspection:{candidate,files,views}});
+      } catch(e) {hooks.toast(e.message);}
     },
     async onRefine(request) {
       if (!view || view.busy || view.running || view.key !== request.key || hooks.get().project.id !== view.projectId) {
@@ -31,11 +76,12 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle}) {
     for (const n of project.nodeGraph.nodes) {
       if (n.type !== 'model_preview' || !n.data?.agentAsset) continue;
       for (const c of n.data.candidates || []) {
-        published.push({id:c.checkpointId,sha256:c.sha256,candidateId:c.id,nodeId:n.id,version:c.version,
+        published.push({id:c.checkpointId,partId:c.partId,partName:c.partName,sha256:c.sha256,candidateId:c.id,nodeId:n.id,version:c.version,
           stage:c.stage,score:c.score,previewUrl:fileUrl(c.previewImage),reviewUrls:(c.reviewImages || []).map(fileUrl)});
       }
     }
-    graph.update({...data,published,sourceName:source?.data.image.filename || project.name,
+    const inputs=referenceInputs(project.nodeGraph,fileUrl);
+    graph.update({...data,steps:[...inputs,...(data.steps || [])],published,sourceName:source?.data.image.filename || project.name,
       sourceUrl:fileUrl(source?.data.image),busy:Boolean(data.busy || hooks.session?.()?.isRequestingViews?.())});
   }
   async function refresh() {

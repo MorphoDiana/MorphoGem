@@ -257,6 +257,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   let loadToken = 0;
 
   let currentNodeId = '';
+  let inspection = null; // Local-only Agent versions never enter the mutable project graph.
   let currentMeshNodeId = '';
   let currentCandidateId = '';
   let currentViews = []; // [{ key, label, doc, url }]
@@ -713,7 +714,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
 
   async function loadAndDisplayCurrentCandidate() {
     const myToken = ++loadToken;
-    const {project, files} = hooks.get();
+    const {project, files} = inspection || hooks.get();
     const graph = ensureNodeGraph(project);
     const meshNode = currentMeshNodeId ? getNode(graph, currentMeshNodeId) : null;
     const cands = Array.isArray(meshNode?.data?.candidates) ? meshNode.data.candidates : [];
@@ -789,7 +790,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   }
 
   function resolvePreviewContext(nodeId) {
-    const {project} = hooks.get();
+    const {project} = inspection || hooks.get();
     const graph = ensureNodeGraph(project);
     const targetNode = getNode(graph, nodeId);
     const meshNode = resolveUpstreamMeshNode(graph, nodeId);
@@ -831,6 +832,11 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   }
 
   function open(nodeId, options = {}) {
+    inspection = options.inspection || null;
+    if (inspection) {
+      const node={id:nodeId,type:'model_preview',params:{title:'Blender Agent'},data:{agentAsset:{id:nodeId},candidates:[inspection.candidate],selectedId:nodeId}};
+      inspection.project={nodeGraph:{version:1,nodes:[node],edges:[]}};
+    }
     const ctx = resolvePreviewContext(nodeId);
     if (!ctx.targetNode) {
       hooks?.toast?.('未找到可预览的目标节点');
@@ -860,7 +866,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
       titleEl.textContent = viewing ? `Blender Agent · v${viewing.version} · ${viewing.stage}` : partName;
       if (viewing) {
         const doc = viewing.previewImage;
-        currentViews = doc ? [{key:'front',label:tr('正视图','Front'),doc,url:fileUrl(doc)}] : [];
+        currentViews = inspection?.views || (doc ? [{key:'front',label:tr('正视图','Front'),doc,url:fileUrl(doc)}] : []);
       }
       subtitleEl.textContent = tr('版本仅供观察，切换预览不会回退建模进度。', 'Viewing an earlier version does not roll back the build.');
     }
@@ -931,6 +937,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   // --- Wire UI Controls ---
   closeBtn.onclick = close;
   dialog.addEventListener('close', () => {
+    inspection = null;
     loadToken++;
     isOpen = false;
     if (rafId) {
@@ -1032,7 +1039,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   function refreshIfOpen() {
     if (!isOpen || !currentNodeId) return;
     const curShading = showWireframe && shadingMode === 'clay' ? 'wireframe' : shadingMode;
-    open(currentNodeId, {defaultShading: curShading, camera: activeCamMode});
+    open(currentNodeId, {defaultShading: curShading, camera: activeCamMode, inspection, candidateId:currentCandidateId});
   }
 
   return {

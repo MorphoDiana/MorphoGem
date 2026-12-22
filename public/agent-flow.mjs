@@ -1,10 +1,14 @@
 import {tr, getLocale, onLocaleChange} from './i18n.mjs';
 import {openImageZoom} from './image-zoom.mjs';
+import {W,H,DX,DY,layout,editable,rangeFor,targetParts} from './agent-flow-layout.mjs';
 
-const stages = ['clay', 'coloring', 'material'];
 const isInspection = s => s && (s.id.startsWith('inspection-') || !s.stage || s.stage === 'inspect');
-const stageName = stage => ({inspect:tr('检查','Inspection'), clay:tr('白模','Clay'), coloring:tr('上色','Coloring'), material:tr('材质','Material')})[stage] || stage;
-const W = 184, H = 178, DX = W + 68, DY = H + 40;
+const stageName = stage => ({
+  bom:tr('部件清单','BOM'), whole_views:tr('整体视图','Whole views'), part_design:tr('部件设计','Part design'),
+  part_views:tr('部件视图','Part views'), assembly:tr('装配','Assembly'), final:tr('成品','Final'),
+  inspect:tr('检查','Inspection'), clay:tr('白模','Clay'), coloring:tr('上色','Coloring'), material:tr('材质','Material')
+})[stage] || stage;
+const label = r => [stageName(r.stage),r.step?.partName || r.partId].filter(Boolean).join(' · ');
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -37,14 +41,15 @@ function versions(data) {
     const items = (step.images || []).map(name => ({label:name, url:'/api/agy/trace-image?' + new URLSearchParams({
       key:data.key, id:step.id, name, projectId:data.projectId
     })}));
-    return {step, id:step.id, stage:isInspection(step) ? 'inspect' : step.stage, score:step.score, title:`#${index+1}`, items, published:[], children:[]};
+    if (step.reference) items.push(...(step.inputImages || []));
+    return {step, id:step.id, partId:step.partId || '', stage:isInspection(step) ? 'inspect' : step.stage, score:step.score, title:`#${index+1}`, items, published:[], children:[]};
   });
   const byId = new Map(rows.map(r => [r.id,r]));
   for (const [index,p] of (data.published || []).entries()) {
     const matches = p.sha256 ? rows.filter(r => r.step?.sha256 === p.sha256 && r.stage === p.stage) : [];
     let row = matches.find(r => r.id === p.id) || (!p.id && matches.length === 1 ? matches[0] : null);
     if (!row) {
-      row = {id:`published:${p.nodeId}:${p.candidateId ?? index}`, stage:p.stage, score:p.score,
+      row = {id:`published:${p.nodeId}:${p.candidateId ?? index}`, stage:p.stage, partId:p.partId || '', score:p.score,
         title:`V${p.version ?? index+1}`, items:[], published:[], children:[]};
       rows.push(row);
     }
@@ -54,33 +59,13 @@ function versions(data) {
     }
   }
   for (const r of rows) {
-    const parent = byId.get(r.step?.parent);
-    if (parent && parent !== r) parent.children.push(r);
+    const ids = new Set([r.step?.parent,...(r.step?.parents || [])].filter(Boolean));
+    r.hasParent = ids.size > 0;
+    r.parents = [...ids].map(id => byId.get(id)).filter(parent => parent && parent !== r);
+    for (const parent of r.parents) parent.children.push(r);
     r.thumbnail = r.items.find(x => x.label === 'render_iso.png') || r.items.find(x => x.label === 'render_front.png') || r.items[0];
   }
   return rows;
-}
-
-// Give each leaf its own lane, centering forks over their descendants. Input order is not ancestry.
-function layout(rows) {
-  const source = {x:0,y:0,children:[]};
-  const seen = new Set(), children = new Set(rows.flatMap(r => r.children));
-  let lane = 0, right = 0;
-  function visit(r,parent) {
-    if (seen.has(r)) return;
-    seen.add(r);
-    r.parent = parent;
-    r.x = parent.x + DX;
-    right = Math.max(right,r.x);
-    const first = lane;
-    for (const child of r.children) visit(child,r);
-    if (first === lane) lane++;
-    r.y = DY * (first + lane - 1) / 2;
-  }
-  for (const r of rows) if (!children.has(r)) visit(r,source);
-  for (const r of rows) visit(r,source); // Tolerate cyclic or damaged history.
-  source.y = Math.max(0,lane-1)*DY/2;
-  return {source,right,height:Math.max(0,lane-1)*DY+H};
 }
 
 export function createAgentFlow(container,{onRefine,onPreview} = {}) {
@@ -107,6 +92,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
         <div data-af="summary"></div>
         <fieldset data-af="feedback">
           <legend></legend><div data-af="lock"></div>
+          <label data-af="target"><span data-af="targetLabel"></span><select data-af="targetPart"></select></label>
           <label><span data-af="partLabel"></span><select data-af="parts"></select></label>
           <input data-af="part" type="text" maxlength="200" autocomplete="off">
           <label><span data-af="messageLabel"></span><textarea data-af="message" rows="3"></textarea></label>
@@ -121,6 +107,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
   let data, identity, signature, rows = [], selected, pinned, bounds, pending;
   let x = 0, y = 0, scale = 1, drag, needsFit = false, explicitEnd = false;
   const {viewport,world,details} = ui;
+  const choices = new Map();
   const current = () => rows.find(r => r.id === selected);
   const latest = () => rows.findLast(r => r.step) || rows.at(-1);
   function transform() {
@@ -151,7 +138,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     transform();
   };
   viewport.onpointerdown = e => {
-    if (e.button !== 1 && (e.button !== 0 || e.target.closest('button'))) return;
+    if (e.button !== 1 && (e.button !== 0 || e.target.closest('button,select'))) return;
     e.preventDefault();
     viewport.setPointerCapture(e.pointerId);
     drag = {id:e.pointerId,x:x-e.clientX,y:y-e.clientY};
@@ -181,6 +168,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
   ui.toggle.onclick = () => toggle(!details.hidden);
   function select(r) {
     pinned = true;
+    choices.set(r.group,r.id);
     toggle(false);
     if (selected === r.id) return;
     selected = r.id;
@@ -188,7 +176,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
   }
   function draw(reset) {
     const chosen = current();
-    const {source,right,height} = layout(rows);
+    const {source,right,height,cards,edges} = layout(rows,chosen,choices);
     bounds = {width:right+W+(chosen || data.running ? DX : 0),height};
     const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
     svg.setAttribute('width',bounds.width);
@@ -197,42 +185,71 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     function edge(a,b,active) {
       const path = document.createElementNS(svg.namespaceURI,'path');
       const sx = a.x+W, sy = a.y+H/2, ey = b.y+H/2;
-      path.setAttribute('d',`M${sx} ${sy} C${sx+36} ${sy},${b.x-36} ${ey},${b.x} ${ey}`);
+      if (b.x-a.x !== DX) {
+        // Skip occupied columns via a gutter, not through unrelated cards.
+        const back = b.x <= a.x;
+        const gutter = back ? -12 : height+12;
+        path.setAttribute('d',`M${sx} ${sy} h16 V${gutter} H${b.x-16} V${ey} H${b.x}`);
+        if (back) path.classList.add('af-return');
+      } else path.setAttribute('d',`M${sx} ${sy} C${sx+30} ${sy},${b.x-30} ${ey},${b.x} ${ey}`);
       path.dataset.from = a.id ?? 'input';
       path.dataset.to = b.id ?? 'output';
       if (active) path.classList.add('af-active');
       svg.append(path);
     }
     function card(pos,kind,title,thumb,caption,click) {
-      const box = el(click ? 'button' : 'div','af-card');
+      const versioned = kind === 'step' || kind === 'published';
+      const box = el(click && !versioned ? 'button' : 'div','af-card');
       box.dataset.af = kind;
       box.style.left = `${pos.x}px`; box.style.top = `${pos.y}px`;
-      box.append(el('strong','',title),thumb ? image(thumb) : el('span','af-placeholder','—'),el('span','',caption));
+      const face = versioned ? el('button','af-face') : box;
+      if (versioned) box.append(face);
+      face.append(el('strong','',title),thumb ? image(thumb) : el('span','af-placeholder','—'),el('span','',caption));
       if (click) box.onclick = click;
       world.append(box);
       return box;
     }
     const input = {url:data.sourceUrl,label:data.sourceName || tr('参考图','Reference')};
     card(source,'input',tr('输入','Input'),input.url && input,input.label,input.url && (() => openImageZoom([input])));
-    const branch = new Set();
-    for (let r = chosen; r; r = r.parent) branch.add(r);
-    for (const r of rows) {
-      if (r.step && ((!r.step.parent && !isInspection(r.step)) || r.parent !== source)) edge(r.parent,r,branch.has(r));
-      const title = `${r.title} · ${stageName(r.stage)}`;
+    for (const {a,b,active} of edges) edge(a,b,active);
+    for (const {current:r,history} of cards) {
+      const title = label(r);
       const suffix = r.published.length ? tr('已发布','Published') : r.step?.round != null ? `${tr('轮次','Round')} ${r.step.round}` : '';
-      const box = card(r,r.step ? 'step' : 'published',title,r.thumbnail,`${tr('评分','Score')} ${r.score ?? '—'}   ${suffix}`,() => select(r));
+      const caption = r.step?.reference ? tr('画布输入','Canvas input') : r.stage==='bom' ? tr(`${r.step?.parts?.length || 0} 个部件`,`${r.step?.parts?.length || 0} parts`) :
+        ['part_design','part_views','whole_views'].includes(r.stage) ? tr(`${r.items.length} 张图`,`${r.items.length} images`) : `${tr('评分','Score')} ${r.score ?? '—'}   ${suffix}`;
+      const box = card(r,r.step ? 'step' : 'published',title,r.thumbnail,caption,() => select(r));
+      if (r.stage==='bom' && !r.thumbnail) box.querySelector('.af-placeholder').textContent = r.step?.parts?.slice(0,4).map(p=>p.name).join('\n') || '—';
       box.dataset.id = r.id;
       box.dataset.stage = r.stage;
+      if (r.partId) box.dataset.partId = r.partId;
+      const controls = el('div','af-versions');
+      controls.onclick = e => e.stopPropagation();
+      const picker = el('select');
+      picker.dataset.af = 'version';
+      picker.setAttribute('aria-label',`${title} · ${tr('版本','Version')}`);
+      const index = history.indexOf(r);
+      for (const [i,v] of history.entries()) picker.add(new Option(`V${i+1} / ${history.length} · ${v.title} · ${v.id}`,v.id));
+      picker.selectedIndex = index;
+      picker.onchange = () => select(history[picker.selectedIndex]);
+      function arrow(delta,key,text,hint) {
+        const button = el('button','',text);
+        button.dataset.af = key;
+        button.title = hint;
+        button.setAttribute('aria-label',hint);
+        button.disabled = !history[index+delta];
+        button.onclick = () => select(history[index+delta]);
+        return button;
+      }
+      controls.append(arrow(-1,'prev','‹',tr('上一版本','Previous version')),picker,
+        arrow(1,'next','›',tr('下一版本','Next version')));
+      box.append(controls);
       box.title = `${title} · ${r.id}`;
       box.setAttribute('aria-pressed',String(r === chosen));
+      box.querySelector('.af-face').setAttribute('aria-pressed',String(r === chosen));
       if (r.id === data.selectedId) box.dataset.agentSelected = 'true';
     }
     if (chosen) {
-      // Place the selected result below occupied lanes when a historical checkpoint has descendants.
-      const output = {x:chosen.x+DX,y:chosen.y};
-      while (rows.some(r => r.x === output.x && Math.abs(r.y-output.y)<DY)) output.y += DY;
-      bounds.height = Math.max(height,output.y+H);
-      svg.setAttribute('height',bounds.height);
+      const output = {x:right+DX,y:chosen.y};
       edge(chosen,output,true);
       card(output,'output',tr('选中产物','Selected output'),chosen.thumbnail,`${chosen.title} · ${stageName(chosen.stage)}`,
         chosen.thumbnail && (() => openImageZoom(chosen.items,chosen.items.indexOf(chosen.thumbnail))));
@@ -258,7 +275,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     const {summary,metrics,feedback} = ui;
     summary.replaceChildren(); metrics.replaceChildren();
     const s = r?.step;
-    feedback.hidden = !s || !stages.includes(r.stage);
+    feedback.hidden = !editable(r);
     feedback.disabled = feedback.hidden;
     if (reset) {
       details.scrollTop = 0;
@@ -266,20 +283,23 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
       explicitEnd = false;
     }
     if (!r) return;
-    summary.append(el('h3','',`${r.title} · ${stageName(r.stage)} · ${tr('评分','Score')} ${r.score ?? '—'}`));
+    summary.append(el('h3','',`${r.title} · ${label(r)} · ${tr('评分','Score')} ${r.score ?? '—'}`));
     if (!s) summary.append(el('p','af-warning',tr('仅有发布版本，本地检查点不可用，无法从此继续。','Published version only. No local checkpoint to resume from.')));
     else summary.append(el('p','af-muted',[s.id,s.createdAt,s.action].filter(Boolean).join(' · ')));
+    if (s?.summary) summary.append(el('p','',s.summary));
+    if (s?.reference) summary.append(el('p','af-muted',tr('画布参考输入，不是 Agent 生成的版本。','Canvas reference input, not an Agent build.')));
+    else if (s?.legacy) summary.append(el('p','af-muted',tr('旧工作区参考图，未记录生成历史。','Legacy reference images without generation history.')));
     if (isInspection(s)) {
-      const parent = rows.find(row => row.step && row.id === s.parent);
-      summary.append(el('p','af-warning',parent
+      summary.append(el('p','af-warning',r.parents.length
         ? tr('检查记录只读。如需改进，请选择关联的父版本。','Read-only inspection. Select its parent version to refine.')
         : tr('检查记录只读，未找到关联的父版本。','Read-only inspection. Parent version unavailable.')));
-      if (parent) {
-        const button = el('button','',`${tr('选择父版本','Select parent')} ${parent.title} · ${stageName(parent.stage)}`);
-        button.dataset.af = 'parent';
-        button.onclick = () => focusVersion(parent);
-        summary.append(button);
-      }
+    } else if (s && (s.readOnly || r.stage === 'final')) summary.append(el('p','af-warning',tr('只读记录','Read-only record')));
+    for (const parent of r.parents) {
+      const button = el('button','',`${tr('选择父版本','Select parent')} ${parent.title} · ${label(parent)}`);
+      button.dataset.af = 'parent';
+      button.dataset.parentId = parent.id;
+      button.onclick = () => focusVersion(parent);
+      summary.append(button);
     }
     for (const p of r.published) {
       const button = el('button','',`${tr('预览发布版本','Preview published version')} V${p.version ?? ''}`);
@@ -287,6 +307,13 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
       button.disabled = !onPreview;
       button.onclick = () => onPreview?.({nodeId:p.nodeId,candidateId:p.candidateId,stage:p.stage});
       summary.append(button);
+    }
+    if (!r.published.length && s?.sha256 && ['clay','coloring','material','assembly','final'].includes(r.stage)) {
+      const inspect = el('button','',tr('预览此版 3D','Preview 3D checkpoint'));
+      inspect.dataset.af='mesh';
+      inspect.disabled=!onPreview;
+      inspect.onclick=()=>onPreview?.({step:s,stage:r.stage,items:r.items});
+      summary.append(inspect);
     }
     if (r.items.length) summary.append(gallery(r.items));
     if (!s) return;
@@ -308,10 +335,10 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
       }
     }
     if (s.projection != null) metrics.append(el('h4','',tr('投影','Projection')),el('p','af-muted',JSON.stringify(s.projection)));
-    if (s.parts?.length) metrics.append(el('h4','',tr('部件 · 三角面','Parts · Triangles')));
+    if (s.parts?.length) metrics.append(el('h4','',['bom','assembly','final'].includes(s.stage) ? tr('拆件清单','Part list') : tr('部件 · 三角面','Parts · Triangles')));
     for (const part of s.parts || []) {
       names.add(part.name);
-      metrics.append(el('p','',`${part.name} · ${part.triangles ?? '—'}`));
+      metrics.append(el('p','',[part.name,part.description || part.triangles].filter(x=>x!=null).join(' · ')));
     }
     if (feedback.hidden) {
       for (const issue of metrics.querySelectorAll('.af-issue')) issue.disabled = true;
@@ -319,9 +346,18 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     }
     ui.parts.replaceChildren(new Option(tr('全部 / 手动填写','All / enter manually'),''),...[...names].filter(Boolean).map(n => new Option(n,n)));
     if (names.has(ui.part.value)) ui.parts.value = ui.part.value;
-    const start = stages.indexOf(s.stage);
-    const end = explicitEnd ? ui.through.value : stages[Math.max(start,...rows.map(v => stages.indexOf(v.stage)))];
-    ui.through.replaceChildren(...stages.slice(start).map(k => new Option(stageName(k),k)));
+    const targets = targetParts(r);
+    const previous = reset ? '' : ui.targetPart.value;
+    ui.target.hidden = !targets.size || !!r.partId;
+    ui.targetPart.replaceChildren(new Option(tr('整机','Whole model'),''),...[...targets].map(([id,name]) => new Option(name,id)));
+    if (targets.has(previous)) ui.targetPart.value = previous;
+    updateRange(r);
+  }
+  function updateRange(r) {
+    const stages = rangeFor(r,rows,ui.targetPart.value);
+    const end = explicitEnd && stages.includes(ui.through.value) ? ui.through.value :
+      stages.findLast(stage => rows.some(v => v.step && v.stage === stage));
+    ui.through.replaceChildren(...stages.map(k => new Option(stageName(k),k)));
     ui.through.value = end;
     refreshForm();
   }
@@ -334,17 +370,25 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     ui.lock.textContent = pending ? tr('正在提交…','Submitting…') : tr('任务进行中，结束后可反馈。','Feedback is available when the task finishes.');
     ui.refine.disabled = locked || !onRefine || !ui.message.value.trim();
     for (const issue of ui.metrics.querySelectorAll('.af-issue')) issue.disabled = locked;
-    const route = stages.slice(stages.indexOf(r.stage),stages.indexOf(ui.through.value)+1).map(stageName);
+    const route = routeStages().map(stageName);
     ui.route.textContent = `${tr('从','From')} ${r.title} (${r.id}) ${tr('重跑','rerun')}: ${route.join(' → ')}`;
   }
+  function routeStages() {
+    return Array.from(ui.through.options,o => o.value).slice(0,ui.through.selectedIndex+1);
+  }
+  ui.targetPart.onchange = () => { explicitEnd = false; updateRange(current()); };
   ui.parts.onchange = () => { ui.part.value = ui.parts.value; };
   ui.part.oninput = () => { ui.parts.value = ''; };
   ui.message.oninput = refreshForm;
   ui.through.onchange = () => { explicitEnd = true; refreshForm(); };
   ui.refine.onclick = async () => {
-    const step = current()?.step, message = ui.message.value.trim(), throughStage = ui.through.value;
-    if (!step || isInspection(step) || !onRefine || !message || pending || data.running || data.busy || !stages.includes(step.stage) || stages.indexOf(throughStage)<stages.indexOf(step.stage)) return;
-    const request = pending = {checkpointId:step.id,key:data.key,part:ui.part.value.trim(),message,fromStage:step.stage,throughStage};
+    const row = current(), message = ui.message.value.trim(), throughStage = ui.through.value;
+    const stages = routeStages();
+    if (!onRefine || !message || pending || data.running || data.busy || !editable(row) || !stages.length) return;
+    const {step} = row;
+    const request = pending = {checkpointId:step.id,key:data.key,part:ui.part.value.trim(),message,fromStage:step.stage,throughStage,stages};
+    const partId = row.partId || ui.targetPart.value;
+    if (partId) request.partId = partId;
     ui.notice.textContent = '';
     refreshForm();
     try {
@@ -362,10 +406,12 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
 
   function clear() {
     data = identity = signature = selected = bounds = pending = drag = null;
+    choices.clear();
     rows = []; pinned = needsFit = false;
     world.replaceChildren();
     ui.route.textContent = '';
     ui.parts.replaceChildren();
+    ui.targetPart.replaceChildren();
     ui.through.replaceChildren();
     showDetails(null,true);
     ui.status.textContent = ui.activity.textContent = ui.round.textContent = ui.empty.textContent = '';
@@ -398,6 +444,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     ui.latest.textContent = tr('聚焦最新','Latest');
     toggle(details.hidden);
     ui.feedback.querySelector('legend').textContent = tr('从此版本改进','Refine this version');
+    ui.targetLabel.textContent = tr('重跑范围','Rerun target');
     ui.partLabel.textContent = tr('问题部件（可选）','Problem part (optional)');
     ui.part.placeholder = tr('手动填写部件名称','Enter a part name');
     ui.part.setAttribute('aria-label',ui.part.placeholder);

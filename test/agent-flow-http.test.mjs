@@ -7,7 +7,7 @@ import {randomUUID} from 'node:crypto';
 import {activeAgent} from '../server-agent-config.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {startMorphoGemServer} from '../server.mjs';
-import {createNewProject,packProject,unpackProject} from '../public/mgem-project.mjs';
+import {createNewProject,packProject,unpackProject,unzip} from '../public/mgem-project.mjs';
 import {agentWorkspaceKey} from '../server-blender-agent.mjs';
 
 // The subprocess pretends every turn is complete, even after clay. Only a
@@ -81,6 +81,13 @@ test('HTTP flow inspection is read-only, busy jobs reject edits, and refinement 
   assert.equal((await fetch(url+q,{headers:{origin:'https://example.invalid'}})).status,403);
   assert.equal((await fetch(img+'build.py')).status,404);
   assert.deepEqual(Buffer.from(await (await fetch(img+'render_front.png')).arrayBuffer()),png);
+  const modelUrl=url+'-model'+q+`&key=${key}&id=${base}`;
+  assert.equal((await fetch(modelUrl.replace(key,'stale'))).status,409);
+  const model=await fetch(modelUrl);
+  assert.equal(model.status,200);
+  const entries=await unzip(await model.arrayBuffer());
+  assert.deepEqual(Object.keys(entries),['model.fbx']);
+  assert.deepEqual(Buffer.from(entries['model.fbx']),await fs.readFile(path.join(workspace,base,'model.fbx')));
   assert.deepEqual(await fs.readFile(active.path),Buffer.from(bytes));
   const refinement={projectId:project.id,key,checkpointId:base,fromStage:'clay',throughStage:'material',part:'Antenna'};
   const start=(overrides={})=>fetch(app.url+'/api/agy/master/run',{method:'POST',headers:{'content-type':'application/json'},
