@@ -2225,9 +2225,12 @@ app.whenReady().then(async () => {
       const traceKey = await agentWorkspaceKey(preExtSess.active.path);
       const traceRoot = path.join(preExtSess.active.directory,'work','blender-agent',traceKey);
       const smokeCheckpoint = '12345678-1234-4123-8123-123456789abc';
+      const previousCheckpoint = '12345678-1234-4123-8123-123456789abb';
       const traceFolder = path.join(traceRoot,smokeCheckpoint);
+      await fs.mkdir(path.join(traceRoot,previousCheckpoint),{recursive:true});
+      await fs.writeFile(path.join(traceRoot,previousCheckpoint,'receipt.json'),JSON.stringify({id:previousCheckpoint,stage:'clay',faces:4,score:68,createdAt:new Date(Date.now()-1000).toISOString()}));
       await fs.mkdir(traceFolder,{recursive:true});
-      await fs.writeFile(path.join(traceFolder,'receipt.json'),JSON.stringify({id:smokeCheckpoint,stage:'clay',faces:6,score:72,createdAt:new Date().toISOString()}));
+      await fs.writeFile(path.join(traceFolder,'receipt.json'),JSON.stringify({id:smokeCheckpoint,parent:previousCheckpoint,stage:'clay',faces:6,score:72,createdAt:new Date().toISOString()}));
       await fs.writeFile(path.join(traceRoot,'selected.json'),JSON.stringify({id:smokeCheckpoint}));
       const beforeFlow = await fs.readFile(preExtSess.active.path);
       wbCheck.agentFlowReadOnly = await workbenchView.webContents.executeJavaScript(`(async () => {
@@ -2236,11 +2239,16 @@ app.whenReady().then(async () => {
         const panel=document.getElementById('ngAgentFlow');
         const count=document.querySelectorAll('#ngNodesLayer .ng-node').length;
         button.click();
-        for(let i=0;i<80 && !panel.querySelector('[data-af=step]');i++) await new Promise(r=>setTimeout(r,50));
-        const step=panel.querySelector('[data-af=step]');
+        const selector='[data-af=step][data-stage=clay]';
+        for(let i=0;i<80 && !panel.querySelector(selector);i++) await new Promise(r=>setTimeout(r,50));
+        const step=panel.querySelector(selector);
         const ok=!panel.hidden && step?.dataset.id==='${smokeCheckpoint}' && !!step.offsetWidth &&
+          panel.querySelectorAll(selector).length===1 && step.querySelector('[data-af=version]')?.options.length===2 &&
           panel.querySelector('[data-af=through]')?.value==='clay' && panel.querySelector('[data-af=refine]')?.disabled;
-        if (!ok) throw Error('Agent flow smoke: '+JSON.stringify({panel:panel.hidden,step:step?.dataset.id,width:step?.offsetWidth,text:panel.innerText.slice(0,400),through:panel.querySelector('[data-af=through]')?.value}));
+        step?.querySelector('[data-af=prev]')?.click();
+        const switched=panel.querySelector(selector)?.dataset.id==='${previousCheckpoint}' &&
+          panel.querySelector('[data-af=route]')?.textContent.includes('${previousCheckpoint}');
+        if (!ok || !switched) throw Error('Agent flow smoke: '+JSON.stringify({panel:panel.hidden,step:step?.dataset.id,width:step?.offsetWidth,text:panel.innerText.slice(0,400),through:panel.querySelector('[data-af=through]')?.value}));
         button.click();
         return Boolean(panel.hidden && document.querySelectorAll('#ngNodesLayer .ng-node').length===count);
       })()`);
