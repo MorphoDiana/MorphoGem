@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {tmpdir} from 'node:os';
 import {spawn, execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
@@ -692,6 +693,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     agent = null,
   }) {
     const agyBin = agent?.bin || await findAgyCliExecutable();
+    const imageCli = agent?.id ?? (['split','views'].includes(stageId) ? 'antigravity' : null);
+    if (['codex','antigravity'].includes(imageCli)) {
+      const imageTool = path.join(appRoot,'scripts','agent-image.mjs');
+      prompt += `\nFor EVERY AI image generation (including splits, designs and views), use ONLY node "${imageTool}" ${imageCli} request.json, not your own image tool or API. Write a JSON file next to the desired output: {"prompt":"visual instructions for one image","references":["relative/path/to/source.png"],"output":"new-name.png"}. References resolve relative to request.json; use [] for text-only. Use a fresh output filename. This command tries the CLI first and handles quota fallback. On failure report the error, never retry automatically. Inspect the resulting PNG before using it.`;
+    }
     const external = agent && agent.id !== 'antigravity' ? agentInvocation(agent,prompt) : null;
     const redact = text => agent?.secret ? text.replaceAll(agent.secret.value,'[redacted]') : text;
     if (!agyBin) {
@@ -718,6 +724,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     const originUrl = typeof getServerOrigin === 'function' ? String(getServerOrigin() || '').trim() : '';
     const childEnv = agent ? agentEnvironment(agent,process.env) : {...process.env};
+    const imageTurn = ['codex','antigravity'].includes(imageCli) ? path.join(tmpdir(),`mg-turn-${crypto.randomUUID()}`) : null;
+    if (imageTurn) {
+      childEnv.MORPHOGEM_IMAGE_TURN = imageTurn;
+      childEnv.MORPHOGEM_IMAGE_ROOT = projectDir;
+      childEnv.MORPHOGEM_IMAGE_BIN = agyBin;
+      childEnv.MORPHOGEM_IMAGE_CLI = imageCli;
+    }
     if (originUrl) childEnv.MORPHOGEM_ORIGIN = originUrl;
     if (extraEnv && typeof extraEnv === 'object') {
       for (const [k, v] of Object.entries(extraEnv)) {
@@ -871,7 +884,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const exitCode = await new Promise((resolve, reject) => {
       child.on('error', err => reject(err));
       child.on('close', code => resolve(code ?? 1));
-    });
+    }).finally(()=>imageTurn && fs.rm(imageTurn,{recursive:true,force:true}).catch(()=>{}));
 
     if (external) {
       const response = redact(stdoutBuf.trim());
