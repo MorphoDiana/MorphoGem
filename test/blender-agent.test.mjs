@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {createAgySessionManager} from '../server-agy-cli.mjs';
-import {observeProgress} from '../server-blender-agent.mjs';
+import {observeProgress,partFeedback,shouldReviewParts} from '../server-blender-agent.mjs';
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
 import {registerGraphDocument} from '../public/node-graph.mjs';
 import {agentCommand, checkpoint, readSelection} from '../scripts/blender-agent.mjs';
@@ -78,6 +78,19 @@ test('Blender Agent never uses graph gates, rejects false completion, changes st
   assert.equal(after.resumed,false);
 });
 
+test('a high paint score cannot immediately close Goal on a newly flagged FBX', () => {
+  const hit={view:'back',name:'Radar',bbox:[0,1,80,88],review_edge_pct:42,color_outlier_pct:19};
+  const asset={id:'version',createdBy:'run',score:95,fingerprint:'mesh',review:{partCount:1,measured:3,geometry:[hit],color:[hit],boards:['part_review_1.png']}};
+  const seen=new Set();
+  assert.equal(shouldReviewParts(asset,'different',seen),false);
+  assert.equal(shouldReviewParts(asset,'run',seen),true);
+  assert.equal(shouldReviewParts(asset,'run',seen),false);
+  assert.equal(shouldReviewParts({...asset,fingerprint:'new'},'run',seen),true);
+  assert.match(partFeedback(asset),/Radar .*42%/);
+  assert.match(partFeedback(asset,'en'),/color outliers.*19%/);
+  assert.equal(partFeedback({}), '');
+});
+
 test('scored progress rewards local fixes, not repeated or regressing geometry', () => {
   const state={seen:new Set(),best:new Map(),stale:0};
   const base={stage:'clay',score:81,missing:30,fingerprint:'a'};
@@ -97,6 +110,13 @@ test('real Blender: build from ungated master, publish, resume, reject stale and
   const asset = await checkpoint(dir,current.id);
   assert.equal(asset.faces,6);
   assert.ok(asset.previewPath);
+  if (process.env.MG_AGENT_LOOKDEV) {
+    const inspection = await agentCommand(dir,'inspection','inspect');
+    assert.equal(inspection.partCount,1);
+    assert.equal(inspection.measured,0);
+    assert.deepEqual(await readSelection(dir),current);
+    assert.ok((await fs.stat(path.join(inspection.folder,'geometry','iso.png'))).size > 100);
+  }
   const project = async () => (await unpackProject(await fs.readFile(active.path))).project;
   const preview = async () => (await project()).nodeGraph.nodes.filter(n=>n.data?.agentAsset);
   assert.equal((await preview()).length,1);

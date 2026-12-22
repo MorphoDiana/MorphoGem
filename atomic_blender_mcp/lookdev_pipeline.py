@@ -296,6 +296,16 @@ def setup_blender52_studio_lighting_and_compositor(
             pass
 
 
+def _agent_base_image(mat):
+    # A normal/roughness texture can precede the albedo in an imported FBX.
+    for node in mat.node_tree.nodes:
+        if node.type == 'BSDF_PRINCIPLED':
+            base = node.inputs['Base Color']
+            if base.is_linked and base.links[0].from_node.type == 'TEX_IMAGE':
+                return base.links[0].from_node.image
+    return None
+
+
 def apply_dual_scale_stylized_pbr(
     mesh_objs: Sequence[bpy.types.Object],
     micro_ao_dist: float = 0.09,
@@ -303,6 +313,7 @@ def apply_dual_scale_stylized_pbr(
     cavity_rough_lift: float = 0.22,
     metallic_default: float = 0.35,
     roughness_default: float = 0.36,
+    *, agent_snapshot: bool = False,
 ) -> int:
     """Upgrade mesh materials in-place with Dual-Scale Colored AO (Micro 0.09m x Macro 0.48m)
     and cavity roughness lift while preserving existing Base Color image textures!
@@ -339,6 +350,8 @@ def apply_dual_scale_stylized_pbr(
                     except Exception:
                         pass
 
+            if agent_snapshot:
+                existing_img = _agent_base_image(mat)
             nt.nodes.clear()
             out = nt.nodes.new("ShaderNodeOutputMaterial")
             out.location = (760, 0)
@@ -725,7 +738,8 @@ def project_multiview_albedo_texture(
     return os.path.abspath(out_png_path)
 
 
-def _build_flat_albedo_override_material(src_mat: Optional[bpy.types.Material], idx: int) -> bpy.types.Material:
+def _build_flat_albedo_override_material(src_mat: Optional[bpy.types.Material], idx: int,
+                                         *, agent_snapshot: bool = False) -> bpy.types.Material:
     """Temporary unlit Emission(1.0) material preserving Base Color texture or RGB for `coloring` audit renders."""
     tmp = bpy.data.materials.new(f"_MG_FlatAlbedoTmp_{idx}")
     tmp.use_nodes = True
@@ -747,6 +761,8 @@ def _build_flat_albedo_override_material(src_mat: Optional[bpy.types.Material], 
                     base_col = tuple(n.inputs["Base Color"].default_value)
                 except Exception:
                     pass
+        if agent_snapshot:
+            tex_img = _agent_base_image(src_mat)
     elif src_mat is not None:
         base_col = tuple(src_mat.diffuse_color)
 
@@ -766,6 +782,7 @@ def render_orthographic_stage_views(
     views: Sequence[str] = ("front", "left", "right", "back"),
     resolution: int = 512,
     samples: int = 24,
+    *, agent_snapshot: bool = False,
 ) -> Dict[str, str]:
     """Render stage-accurate orthographic transparent PNGs (`render_<view>.png`) for scoring."""
     os.makedirs(out_dir, exist_ok=True)
@@ -804,7 +821,7 @@ def render_orthographic_stage_views(
                 for slot in obj.material_slots:
                     sm = slot.material
                     if sm not in flat_cache:
-                        fm = _build_flat_albedo_override_material(sm, len(temp_created_mats))
+                        fm = _build_flat_albedo_override_material(sm, len(temp_created_mats), agent_snapshot=agent_snapshot)
                         flat_cache[sm] = fm
                         temp_created_mats.append(fm)
                     slot.material = flat_cache[sm]
@@ -884,6 +901,7 @@ def _cli_main() -> None:
     ap.add_argument("--out_dir", required=True)
     ap.add_argument("--out_fbx", default="")
     ap.add_argument("--agent_snapshot", action="store_true")
+    ap.add_argument('--agent_parts', default='')
     ap.add_argument("--resolution", type=int, default=512)
     ap.add_argument("--samples", type=int, default=24)
     ap.add_argument("--tex_size", type=int, default=1024)
@@ -908,15 +926,33 @@ def _cli_main() -> None:
     if args.mode == "apply_coloring":
         ref_map = json.loads(Path(args.ref_views_json).read_text(encoding="utf-8")) if args.ref_views_json else {}
         tex_out = os.path.join(args.out_dir, "T_Albedo_projected.png")
-        result["albedo_texture"] = project_multiview_albedo_texture(meshes, ref_map, tex_out, tex_size=args.tex_size)
+        if args.agent_snapshot:
+            # Blender -P does not add this script's directory to sys.path.
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            try:
+                from agent_coloring import project_atlas
+            finally:
+                sys.path.pop(0)
+            targets = json.loads(args.agent_parts) if args.agent_parts else None
+            if targets is not None:
+                # Distinct basename from any atlas still bound to untouched components.
+                from uuid import uuid4
+                tex_out = os.path.join(args.out_dir, 'T_Albedo_patch_' + uuid4().hex[:12] + '.png')
+            result["projection"] = project_atlas(meshes, ref_map, tex_out, args.tex_size,
+                                                 ORTHO_VIEW_DIRS, project_norm_coords_to_view_uv,
+                                                 _load_rgba_u8, _save_rgb_u8, targets=targets)
+            result["albedo_texture"] = os.path.abspath(tex_out)
+        else:
+            result["albedo_texture"] = project_multiview_albedo_texture(meshes, ref_map, tex_out, tex_size=args.tex_size)
         if args.out_fbx:
             bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
             result["out_fbx"] = os.path.abspath(args.out_fbx)
         result["rendered_views"] = render_orthographic_stage_views(
-            meshes, args.out_dir, stage="coloring", views=view_list, resolution=args.resolution, samples=args.samples
+            meshes, args.out_dir, stage="coloring", views=view_list, resolution=args.resolution, samples=args.samples,
+            agent_snapshot=args.agent_snapshot
         )
     elif args.mode == "apply_material":
-        result["upgraded_materials"] = apply_dual_scale_stylized_pbr(meshes)
+        result["upgraded_materials"] = apply_dual_scale_stylized_pbr(meshes, agent_snapshot=args.agent_snapshot)
         if args.out_fbx and not args.agent_snapshot:
             bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
             result["out_fbx"] = os.path.abspath(args.out_fbx)
@@ -925,7 +961,8 @@ def _cli_main() -> None:
         )
     else:
         result["rendered_views"] = render_orthographic_stage_views(
-            meshes, args.out_dir, stage=args.stage, views=view_list, resolution=args.resolution, samples=args.samples
+            meshes, args.out_dir, stage=args.stage, views=view_list, resolution=args.resolution, samples=args.samples,
+            agent_snapshot=args.agent_snapshot
         )
 
     if args.agent_snapshot and args.mode in ("apply_coloring", "apply_material"):

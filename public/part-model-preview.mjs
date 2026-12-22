@@ -8,6 +8,7 @@ import {openImageZoom} from './image-zoom.mjs';
 import {OrbitControls} from './vendor/OrbitControls.js';
 import {GLTFLoader} from './vendor/GLTFLoader.js';
 import {FBXLoader} from './vendor/FBXLoader.js';
+import {clonePreviewModel, previewCacheKey, withPreviewTextures} from './preview-materials.mjs';
 import {
   ensureNodeGraph,
   getNode,
@@ -69,7 +70,6 @@ function disposeObject3D(root, protectedMat) {
       }
     };
     collectMat(obj.material);
-    collectMat(obj.userData?.__origMat);
   });
 
   for (const t of textures) {
@@ -83,7 +83,7 @@ function disposeObject3D(root, protectedMat) {
   }
 }
 
-function collectMeshStatsAndCaptureOrigMat(root) {
+function collectMeshStats(root) {
   let verts = 0;
   let tris = 0;
   let submeshes = 0;
@@ -100,12 +100,7 @@ function collectMeshStatsAndCaptureOrigMat(root) {
     } else if (pos) {
       tris += Math.floor(pos.count / 3);
     }
-    if (!obj.userData.__origMat && obj.material) {
-      obj.userData.__origMat = obj.material;
-    }
-    const mats = Array.isArray(obj.userData.__origMat)
-      ? obj.userData.__origMat
-      : obj.userData.__origMat ? [obj.userData.__origMat] : [];
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
     for (const m of mats) {
       if (m && (m.map || m.emissiveMap || m.normalMap || m.roughnessMap || m.metalnessMap)) {
         hasTextures = true;
@@ -168,6 +163,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
               <div class="pmp-btn-group">
                 <button type="button" id="pmpClayBtn" class="pmp-tool-btn active" title="纯白雕塑泥材质，专注检视剪影与倒角（快捷键 C）">🗿 白模</button>
                 <button type="button" id="pmpTexBtn" class="pmp-tool-btn" title="原始材质与烘焙贴图预览（快捷键 C）">🎨 原材质</button>
+                <button type="button" id="pmpAlbedoBtn" class="pmp-tool-btn" hidden></button>
                 <button type="button" id="pmpWireBtn" class="pmp-tool-btn" title="叠加/关闭拓扑线框（快捷键 W）">🕸️ 线框</button>
               </div>
               <label class="pmp-light-ctrl" title="旋转主光源方向以检查白模倒角与法线起伏">
@@ -218,6 +214,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
 
   const clayBtn = dialog.querySelector('#pmpClayBtn');
   const texBtn = dialog.querySelector('#pmpTexBtn');
+  const albedoBtn = dialog.querySelector('#pmpAlbedoBtn');
   const wireBtn = dialog.querySelector('#pmpWireBtn');
   const lightSlider = dialog.querySelector('#pmpLightSlider');
   const lightAngleVal = dialog.querySelector('#pmpLightAngleVal');
@@ -266,11 +263,11 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   let activeViewKey = 'front';
   let viewLayoutMode = 'single'; // 'single' | 'grid'
   let backdropMode = 'checker'; // 'checker' | 'black' | 'white'
-  let shadingMode = 'clay'; // 'clay' | 'textured'
+  let shadingMode = 'clay'; // 'clay' | 'textured' | 'albedo'
   let showWireframe = false;
   let activeCamMode = 'orbit'; // 'orbit' | 'front' | 'left' | 'right' | 'back' | 'top' | 'bottom'
   let lightAzimuthDeg = 38;
-  let activeModelObj = null;
+  let activePreview = null;
   let activeLocalBox = null;
   let activeStats = null;
 
@@ -402,24 +399,8 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   }
 
   function applyShadingToActiveModel() {
-    CLAY_MATERIAL.wireframe = Boolean(showWireframe);
-    if (activeModelObj) {
-      activeModelObj.traverse(obj => {
-        if (!obj.isMesh) return;
-        const orig = obj.userData.__origMat;
-        if (shadingMode === 'clay' || !orig) {
-          obj.material = CLAY_MATERIAL;
-        } else {
-          obj.material = orig;
-          const mats = Array.isArray(orig) ? orig : [orig];
-          for (const m of mats) {
-            if (m && 'wireframe' in m) {
-              m.wireframe = Boolean(showWireframe);
-            }
-          }
-        }
-      });
-    }
+    activePreview?.apply(shadingMode, showWireframe, CLAY_MATERIAL);
+    albedoBtn.classList.toggle('active', shadingMode === 'albedo');
     clayBtn.classList.toggle('active', shadingMode === 'clay');
     texBtn.classList.toggle('active', shadingMode === 'textured');
     wireBtn.classList.toggle('active', showWireframe);
@@ -499,24 +480,19 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     modelCache.set(key, entry);
   }
 
-  async function loadCandidateForPreview(cand, partLabel, filesMap) {
-    const cacheKey = cand.sha256 || `${cand.path}:${cand.id || '0'}`;
+  async function loadCandidateForPreview(cand, partLabel, filesMap, token) {
+    const targetH = cand.normalization?.height || defaultHeightForPartName(partLabel) || 1.0;
+    const cacheKey = previewCacheKey(cand, targetH);
     if (modelCache.has(cacheKey)) {
       const hit = modelCache.get(cacheKey);
       touchCacheKey(cacheKey, hit);
-      const clone = hit.template.clone(true);
-      clone.traverse(obj => {
-        if (obj.isMesh && obj.material && !obj.userData.__origMat) {
-          obj.userData.__origMat = obj.material;
-        }
-      });
-      return {obj: clone, localBox: hit.localBox.clone(), stats: hit.stats};
+      return hit;
     }
 
     let rawObj = null;
 
-    // 1. Prefer lightweight server GLB proxy when available
-    if (cand.sha256) {
+    // The proxy is keyed only by mesh bytes and cannot distinguish texture revisions.
+    if (cand.sha256 && !cand.resources?.length) {
       try {
         const res = await fetch(`/api/preview-glb/${cand.sha256}.glb`);
         if (res.ok) {
@@ -540,40 +516,20 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
         const gltf = await gltfLoader.parseAsync(ab, '');
         rawObj = gltf.scene;
       } else {
-        const texBlobUrls = new Map();
-        for (const r of cand.resources || []) {
-          const rBytes = filesMap.get(r.path);
-          if (rBytes) {
-            const ext = r.path.split('.').pop()?.toLowerCase();
-            const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : 'image/png';
-            const url = URL.createObjectURL(new Blob([rBytes], {type: mime}));
-            texBlobUrls.set(r.path.split('/').pop().toLowerCase(), url);
-          }
-        }
-        const manager = new THREE.LoadingManager();
-        manager.setURLModifier(url => {
-          const base = decodeURIComponent(url).replace(/\\/g, '/').split('/').pop().toLowerCase();
-          return texBlobUrls.get(base) || url;
-        });
-        try {
-          const loader = new FBXLoader(manager);
-          rawObj = loader.parse(ab, '');
-        } finally {
-          setTimeout(() => {
-            for (const u of texBlobUrls.values()) {
-              try { URL.revokeObjectURL(u); } catch {}
-            }
-          }, 8000);
-        }
+        rawObj = withPreviewTextures(cand.resources, filesMap, requestRender,
+          manager => new FBXLoader(manager).parse(ab, ''));
       }
     }
 
+    if (token !== loadToken || !isOpen) {
+      disposeObject3D(rawObj, CLAY_MATERIAL);
+      return null;
+    }
     const normWrapper = new THREE.Group();
     const box = new THREE.Box3().setFromObject(rawObj);
     if (!box.isEmpty()) {
       const size = box.getSize(new THREE.Vector3());
       const center = box.getCenter(new THREE.Vector3());
-      const targetH = cand.normalization?.height || defaultHeightForPartName(partLabel) || 1.0;
       const maxAxis = Math.max(size.x, size.y, size.z, 1e-5);
       const sc = size.y > 1e-5 ? targetH / size.y : targetH / maxAxis;
       rawObj.scale.setScalar(sc);
@@ -582,17 +538,11 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     normWrapper.add(rawObj);
     normWrapper.updateMatrixWorld(true);
 
-    const stats = collectMeshStatsAndCaptureOrigMat(normWrapper);
+    const stats = collectMeshStats(normWrapper);
     const localBox = new THREE.Box3().setFromObject(normWrapper);
-    touchCacheKey(cacheKey, {template: normWrapper, localBox, stats});
-
-    const clone = normWrapper.clone(true);
-    clone.traverse(obj => {
-      if (obj.isMesh && obj.material && !obj.userData.__origMat) {
-        obj.userData.__origMat = obj.material;
-      }
-    });
-    return {obj: clone, localBox: localBox.clone(), stats};
+    const entry = {template: normWrapper, localBox, stats};
+    touchCacheKey(cacheKey, entry);
+    return entry;
   }
 
   function detachActiveModel() {
@@ -601,7 +551,8 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
         modelHost.remove(modelHost.children[0]);
       }
     }
-    activeModelObj = null;
+    activePreview?.dispose();
+    activePreview = null;
     activeLocalBox = null;
     activeStats = null;
   }
@@ -804,13 +755,14 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     const partLabel = pvNode?.params?.partName || meshNode?.params?.title || '部件';
 
     try {
-      const {obj, localBox, stats} = await loadCandidateForPreview(cand, partLabel, files);
-      if (myToken !== loadToken || !isOpen) return;
+      const entry = await loadCandidateForPreview(cand, partLabel, files, myToken);
+      if (!entry || myToken !== loadToken || !isOpen) return;
 
-      activeModelObj = obj;
-      activeLocalBox = localBox;
+      const {template, localBox, stats} = entry;
+      activePreview = clonePreviewModel(template);
+      activeLocalBox = localBox.clone();
       activeStats = stats;
-      modelHost.add(obj);
+      modelHost.add(activePreview.obj);
 
       if (gridHelper && localBox && !localBox.isEmpty()) {
         gridHelper.position.y = localBox.min.y;
@@ -899,7 +851,11 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
       ? `${ctx.views.filter(v => DIRECTIONAL_VIEWS.has(v.key)).length} 张参考视图 · 组装前独立白模检视`
       : '组装前独立 3D 模型检视';
 
-    if (ctx.meshNode?.data?.agentAsset) {
+    const isAgent = ctx.meshNode?.type === 'model_preview' && Boolean(ctx.meshNode.data?.agentAsset);
+    albedoBtn.hidden = !isAgent;
+    if (isAgent) {
+      albedoBtn.textContent = tr('固有色', 'Albedo');
+      albedoBtn.title = tr('不受灯光和色调映射影响，优先显示贴图原色', 'Unlit texture or material color without tone mapping');
       titleEl.textContent = partName;
       subtitleEl.textContent = tr('版本仅供观察，切换预览不会回退建模进度。', 'Viewing an earlier version does not roll back the build.');
     }
@@ -928,8 +884,8 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     if (prefShading === 'wireframe') {
       shadingMode = 'clay';
       showWireframe = true;
-    } else if (prefShading === 'textured') {
-      shadingMode = 'textured';
+    } else if (prefShading === 'textured' || (isAgent && prefShading === 'albedo')) {
+      shadingMode = prefShading;
       showWireframe = false;
     } else {
       shadingMode = 'clay';
@@ -1013,6 +969,10 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     shadingMode = 'textured';
     applyShadingToActiveModel();
   };
+  albedoBtn.onclick = () => {
+    shadingMode = 'albedo';
+    applyShadingToActiveModel();
+  };
   wireBtn.onclick = () => {
     showWireframe = !showWireframe;
     applyShadingToActiveModel();
@@ -1055,6 +1015,9 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   });
 
   function clearCache() {
+    loadToken++;
+    detachActiveModel();
+    CLAY_MATERIAL.dispose();
     for (const entry of modelCache.values()) {
       disposeObject3D(entry?.template, CLAY_MATERIAL);
     }

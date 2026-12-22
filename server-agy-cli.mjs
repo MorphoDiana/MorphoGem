@@ -1304,7 +1304,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           appendSessionLog('master', {kind:'system', text:`Blender Agent · ${feedback}`});
           if (!isGoal) break;
           if (turn.response.includes(GOAL_WAITING_USER_MARKER)) goalStatus = 'waiting_user';
-          else if (asset && turn.response.includes(GOAL_COMPLETE_MARKER)) goalStatus = 'completed';
+          else if (asset && !observation.needsReview && turn.response.includes(GOAL_COMPLETE_MARKER)) goalStatus = 'completed';
           else if (action === 'pause') goalStatus = 'stalled';
           else if (round === clampedMaxRounds) goalStatus = 'max_rounds';
           if (goalStatus !== 'running') break;

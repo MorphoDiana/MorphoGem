@@ -3654,6 +3654,7 @@ export function collectReferencedGraphPaths(graph) {
         if (n.type === 'model_preview' && n.data.agentAsset?.id) {
           if (c?.script?.path) used.add(c.script.path);
           if (c?.previewImage?.path) used.add(c.previewImage.path);
+          for (const image of c?.reviewImages || []) if (image?.path) used.add(image.path);
         }
         for (const r of c?.resources || []) {
           if (r?.path) used.add(r.path);
@@ -3736,6 +3737,7 @@ export function validateNodeGraph(p) {
         if (n.type === 'model_preview' && n.data.agentAsset?.id) {
           if (!validPath(c.script?.path)) throw Error('Referenced Agent script is missing.');
           if (c.previewImage && !validPath(c.previewImage.path)) throw Error('Referenced Agent preview is missing.');
+          for (const image of c.reviewImages || []) if (!validPath(image?.path)) throw Error('Referenced Agent review is missing.');
         }
         for (const r of c.resources || []) {
           if (!r?.path || !validPath(r.path)) throw Error('Referenced 3D texture resource is missing.');

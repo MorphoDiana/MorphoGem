@@ -63,7 +63,7 @@ test('standalone preview resolves embedded mesh and image without affecting Trip
 
 test('republishing keeps moved position and selectable versions across graph pruning and save', async t => {
   const {file, opts, load} = await fixture(t);
-  const first = await publishAgentAsset(file, opts);
+  const first = await publishAgentAsset(file, {...opts,reviewPaths:[opts.previewPath]});
   const prior = await load();
   Object.assign(prior.project.nodeGraph.nodes.at(-1), {x: -42, y: 912});
   await writeFile(file, (await packProject(prior.project, prior.files)).bytes);
@@ -80,6 +80,8 @@ test('republishing keeps moved position and selectable versions across graph pru
   assert.equal(nodeStatus(g, n.id).state, 'ready');
   assert.deepEqual(n.data.candidates.map(c => c.id), [second.candidateId, first.candidateId]);
   pruneUnusedGraphDocuments(project, files);
+  const [review] = n.data.candidates[1].reviewImages;
+  assert.deepEqual(Buffer.from(files.get(review.path)),await readFile(opts.previewPath));
   await unpackProject((await packProject(project, files)).bytes);
 });
 

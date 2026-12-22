@@ -7053,6 +7053,16 @@ export function initNodeCanvas(hooks) {
       metaBox.querySelector('.ng-preview-part-name').textContent = partName;
       metaBox.querySelector('.ng-preview-mesh-tag').textContent = meshSummary;
       body.append(metaBox);
+      const audits = cands.find(c => c.id === upMesh?.data?.selectedId)?.reviewImages;
+      if (upMesh?.data?.agentAsset && audits?.length) {
+        const inspect = document.createElement('button');
+        inspect.type = 'button';
+        inspect.className = 'ng-btn violet';
+        inspect.dataset.compactKeep = inspect.dataset.allowWhenLocked = '1';
+        inspect.textContent = tr('局部结构与色差对照', 'Detail & color comparison');
+        inspect.onclick = () => openImageZoom(audits.map(ref => ({url:fileUrl(ref),label:ref.filename})),0,'checker');
+        body.append(inspect);
+      }
 
       const shadeField = document.createElement('label');
       shadeField.className = 'ng-field';

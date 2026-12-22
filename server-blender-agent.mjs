@@ -28,6 +28,26 @@ async function inputs(projectPath) {
   return {key:digest.digest('hex').slice(0,16), images};
 }
 
+// Keep stage scores separate: a good projected texture is not evidence of relief.
+export function partFeedback(asset, locale = 'zh-CN') {
+  const r = asset?.review;
+  if (!r) return '';
+  const en = locale === 'en';
+  const points = (items,key) => items.slice(0,4).map(p => `${p.name} (${p.view}, ${p[key]}%, [${p.bbox.join(',')}])`).join('; ');
+  const lines = [en ? `${r.partCount} meshes · ${r.measured} visible view/mesh pairs` : `${r.partCount} 个网格 · ${r.measured} 组可比部件视图`];
+  if (r.geometry.length) lines.push((en ? 'Check depth vs painted lines: ' : '参考边线附近缺少几何转折，需区分涂装线：') + points(r.geometry,'review_edge_pct'));
+  if (r.color.length) lines.push((en ? 'Unlit color outliers (ΔE≥12): ' : '固有色局部偏差（ΔE≥12）：') + points(r.color,'color_outlier_pct'));
+  if (asset.projection?.covered_texels) lines.push(`${en ? 'Projected UV coverage' : '可见参考投影覆盖率'}: ${(asset.projection.projected_texels/asset.projection.covered_texels*100).toFixed(1)}%`);
+  if (r.boards.length) lines.push(`${asset.id}/part_review.json · ${r.boards.join(', ')}`);
+  return lines.join('\n');
+}
+
+export function shouldReviewParts(asset, run, seen) {
+  if (!asset?.review || asset.createdBy !== run || seen.has(asset.fingerprint)) return false;
+  seen.add(asset.fingerprint);
+  return Boolean(asset.review.geometry.length || asset.review.color.length);
+}
+
 export function observeProgress(state, asset) {
   const fresh = asset && !state.seen.has(asset.fingerprint);
   const best = asset && state.best.get(asset.stage);
@@ -46,12 +66,16 @@ export async function createBlenderRun({projectPath, projectDir, appRoot, userMe
   for (const img of images) await atomicWrite(path.join(dir,img.name),img.data);
   const run = randomUUID();
   const state = {seen:new Set(), best:new Map(), stale:0};
+  const seenReviews = new Set();
+  let feedback = '', published = null;
   let last = await readSelection(dir);
   if (last) {
-    try { observeProgress(state, await checkpoint(dir,last.id)); }
-    catch { last = null; } // The draft is still usable after a damaged checkpoint.
+    try {
+      const selected = await checkpoint(dir,last.id);
+      observeProgress(state, selected);
+      feedback = partFeedback(selected,locale) || 'Legacy checkpoint. Run inspect before revising the model.';
+    } catch { last = null; } // The draft is still usable after a damaged checkpoint.
   }
-  let feedback = '', published = null;
   const cmd = `node "${path.join(appRoot,'scripts','blender-agent.mjs')}"`;
   return {
     env:{MORPHOGEM_AGENT_DIR:dir, MORPHOGEM_AGENT_RUN:run},
@@ -61,9 +85,11 @@ You control Blender directly. The node graph is a read-only display, never a sch
 Inputs: ${JSON.stringify(images.map(({name,label})=>({name,label})))}. Start from the source_image or user description, not a required set of views. Resolve conflicting views by lowering their confidence. Never invent scores.
 Selected checkpoint: ${JSON.stringify(last)}. Read notes.md if present. Resume from <id>/build.py, render_iso.png and diagnostics.json if present; do not overwrite a checkpoint. Keep notes.md short: dimensions, agreed parts, missing semantic details/counts, unsuccessful tactics and next step.
 Write a standalone build.py in the workspace (bpy, bmesh, math, Vector, Matrix, Euler, ao, sco provided; clean scene, Z up, front -Y). Establish dimensions, contacts and silhouettes first. Use separate named objects. Inspect front and iso renders; preserve correct geometry, then edit only missing details. For paint and PBR use these commands, not node registration:
+${cmd} inspect — inspect the selected exported FBX without re-running its script, changing selection or rewriting the model. On legacy checkpoints use this first. Read the returned folder's part_review.json, part_review_*.png and geometry/iso.png. New builds produce these in their version folder. Inspect local_comparison.png when available. Inspect geometry/front.png and geometry/iso.png against the original even without orthographic references.
+For refinement preserve the established layout, dimensions, anchors and correct parts. Inventory named components with real counts, proportions, openings, tiers, depths, bevels and material boundaries in notes.md. Zoom the original at each component, not just the generated views. Work on one related group per pass, editing its local builder only. Check visible faces from at least two directions; do not turn paint into relief or rely on texture to mimic physical recesses. Cyan marks reference edges lacking nearby surface breaks, NOT confirmed defects; pink marks local color differences. Never optimize line count or overall score at the cost of a correct component. Verify changed parts in clay before repainting, then check albedo, occluded surfaces and an oblique lit view separately. Compare with the previous checkpoint and restore it if the fix regresses other parts.
 ${cmd} build [clay|coloring|material] — rebuild from workspace build.py, snapshot, export FBX and render. For hand-painted meshes pass the appropriate stage.
 Optional refs.json maps trusted camera names (front/back/left/right/top/bottom) to image filenames relative to workspace. Only put an independent matching oblique image under iso, never a construction input. Missing views are OK. Do not assume perspective concept art is orthographic. Diagnostics are advisory; worst_bbox is normalized 512px. Compare counts and real mesh depth too.
-${cmd} coloring — UV and project trusted orthographic views on selected geometry. Without those, paint via build.py instead. ${cmd} material — apply styled PBR to selected FBX. Reproject after geometry changes.
+${cmd} coloring — UV and project trusted orthographic views on selected geometry. For an existing textured asset prefer ${cmd} coloring "MeshA,MeshB" with exact FBX names from part_review.json to repaint only defective objects while preserving the rest. Optionally append a second argument such as "back,left" to paint only from those cameras, while scoring all views. Check projection coverage and compare the same areas before/after; do not keep a repaint that damages other views. Assign distinct base materials to named regions first, including roofs, undersides and occluded interiors. Only use consistent unlit views; do not copy whole-asset shadows, highlights, text or neighbors across parts. Never borrow colors through occluders. Where views conflict or are missing, use the original palette and per-material paint via build.py instead. ${cmd} material — apply styled PBR to selected FBX. Reproject after geometry changes. Compare the unlit albedo and lit material independently. Never report a coloring score as structural fidelity.
 ${cmd} status | ${cmd} select <id> — list or restore a checkpoint. Run commands serially. Only a valid build or selection this run can be delivered. Select the best asset if a change regresses. State remaining issues honestly. For completed work output <!-- MORPHOGEM_GOAL_COMPLETE -->. If blocked on essential user input or answering a question without a build, output <!-- MORPHOGEM_WAITING_USER -->.
 ${feedback}
 User: ${userMessage}`;
@@ -80,9 +106,13 @@ User: ${userMessage}`;
         last = choice;
       }
       feedback = asset ? `Selected ${asset.stage}: ${asset.score ?? 'unscored'}. ${asset.warnings.join('; ').slice(0,500)}` : 'No verified build or selection this run. Use build or select, not a claim of completion.';
+      const local = partFeedback(asset,locale);
+      if (local) feedback += `\n${local}`;
+      const needsReview = shouldReviewParts(asset,run,seenReviews);
+      if (needsReview) feedback += locale === 'en' ? '\nReview local evidence before completion. Fix real defects or explain which are paint or view conflicts; do not repeat the same build.' : '\n请先核对局部对照图。只修真实缺陷，说明哪些是涂装或视角冲突，不要重复构建同一版本。';
       if (action === 'change') feedback += `\nCHANGE STRATEGY: no progress for ${state.stale} rounds. Do not repeat. Recover a good checkpoint, isolate the conflicting part or work on a different detail. Prior candidates: ${JSON.stringify([...state.best.values()].map(x=>[x.stage,x.id,x.score]))}`;
       await fs.appendFile(path.join(dir,'progress.jsonl'),JSON.stringify({run, id:asset?.id, stage:asset?.stage,score:asset?.score,action,stale:state.stale})+'\n');
-      return {action, asset, feedback};
+      return {action, asset, feedback, needsReview};
     },
   };
 }

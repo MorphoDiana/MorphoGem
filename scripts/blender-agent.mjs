@@ -51,7 +51,14 @@ export async function checkpoint(dir, id) {
   }
   const resources = await snapshotResources(folder, record.preview);
   if (JSON.stringify(record.resources) !== JSON.stringify(resources.hashes)) throw Error('Checkpoint script, texture or preview changed');
-  return {...record, fbxPath, texturePaths:resources.texturePaths, scriptPath:path.join(folder, 'build.py'),
+  const reviewPaths = Object.keys(record.reviewHashes || {}).map(name => {
+    if (!/^(?:part_review_[1-6]|local_comparison)\.png$/.test(name)) throw Error('Invalid review image name');
+    return path.join(folder,name);
+  });
+  for (const file of reviewPaths) {
+    if (hash(await fs.readFile(file)) !== record.reviewHashes[path.basename(file)]) throw Error('Review image changed');
+  }
+  return {...record, fbxPath, reviewPaths, texturePaths:resources.texturePaths, scriptPath:path.join(folder, 'build.py'),
     previewPath:record.preview ? path.join(folder, 'render_front.png') : ''};
 }
 
@@ -88,7 +95,22 @@ async function references(dir) {
   return refs;
 }
 
-export async function agentCommand(dir, run, cmd, arg) {
+// Render-independent evidence: do not let a projected line count as a mesh detail.
+export async function inspectParts({folder,fbxPath,stage,refs,blender}) {
+  const names = [...new Set(['front','iso',...Object.keys(refs).filter(k => angles.includes(k))])];
+  await execute(blender,['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
+    '--python',path.join(root,'agent_geometry.py'),'--',fbxPath,path.join(folder,'geometry'),names.join(',')]);
+  await execute(await findVisionPython(),['-B',path.join(root,'agent_part_review.py'),folder,stage]);
+  const {parts,views,boards} = await load(path.join(folder,'part_review.json'));
+  const geometry = views.filter(x => x.edge_px >= 60 && x.review_edge_pct >= 30)
+    .sort((a,b) => b.review_edge_px-a.review_edge_px);
+  const color = views.filter(x => x.interior_px >= 256 && x.color_outlier_pct >= 15)
+    .sort((a,b) => b.color_outlier_pct-a.color_outlier_pct);
+  const unique = rows => [...new Set(rows.map(r => r.id))].slice(0,6).map(id => rows.find(r => r.id === id));
+  return {partCount:parts.length, measured:views.length,boards,geometry:unique(geometry),color:unique(color)};
+}
+
+export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   if (!dir || !run) throw Error('Blender Agent workspace and run are required');
   const current = await readSelection(dir);
   if (cmd === 'status') {
@@ -103,7 +125,23 @@ export async function agentCommand(dir, run, cmd, arg) {
     return {current, versions:versions.sort((a,b)=>b.createdAt.localeCompare(a.createdAt))};
   }
   if (cmd === 'select') return select(dir, arg, run);
-  if (!['build','coloring','material'].includes(cmd)) throw Error('Expected build [stage], coloring, material, select <id> or status');
+  if (cmd === 'inspect') {
+    if (!current) throw Error('Select a checkpoint before inspection');
+    const asset = await checkpoint(dir,current.id);
+    const blender = await findBlender();
+    if (!blender) throw Error('Configure Blender first');
+    // Existing immutable checkpoints can be inspected without re-running their Python.
+    const folder = await fs.mkdtemp(path.join(dir,'inspection-'));
+    const refs = await references(dir);
+    await save(path.join(folder,'refs.json'),refs);
+    for (const key of angles) {
+      const name = `render_${key}.png`;
+      try { await fs.copyFile(path.join(dir,current.id,name),path.join(folder,name)); }
+      catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
+    return {folder, id:current.id, ...await inspectParts({folder,refs,blender,stage:asset.stage,fbxPath:asset.fbxPath})};
+  }
+  if (!['build','coloring','material'].includes(cmd)) throw Error('Expected build [stage], coloring, material, inspect, select <id> or status');
   const stage = cmd === 'build' ? (arg || 'clay') : cmd;
   if (!stages.includes(stage)) throw Error('Invalid stage');
   const blender = await findBlender();
@@ -114,7 +152,10 @@ export async function agentCommand(dir, run, cmd, arg) {
   const warnings = [];
   let refs = {};
   try { refs = await references(dir); } catch (e) { warnings.push(e.message); }
-  const projectable = Object.fromEntries(Object.entries(refs).filter(([v]) => v !== 'iso'));
+  // Scope only the paint operation. Diagnostics must still compare every trusted camera.
+  const include = cmd === 'coloring' && projectionViews ? projectionViews.split(',').map(v => v.trim()) : null;
+  if (include?.some(v => v === 'iso' || !Object.hasOwn(refs,v))) throw Error('Use trusted orthographic camera names from refs.json');
+  const projectable = Object.fromEntries(Object.entries(refs).filter(([v]) => v !== 'iso' && (!include || include.includes(v))));
   if (cmd === 'coloring' && !Object.keys(projectable).length) throw Error('No orthographic references; paint in build.py and use build coloring instead.');
   await save(file('refs.json'), refs);
   await save(file('projection.json'), projectable);
@@ -135,14 +176,19 @@ export async function agentCommand(dir, run, cmd, arg) {
     input = source.fbxPath;
   }
   const mode = {build:'render_stage', coloring:'apply_coloring', material:'apply_material'}[cmd];
+  const targets = cmd === 'coloring' && arg ? arg.split(',').map(s => s.trim()).filter(Boolean) : null;
+  if (targets && !targets.length) throw Error('Specify exact target names');
   const views = [...new Set(['front','iso',...Object.keys(refs)])];
-  let renders = {}, score = null, missing = null;
+  let renders = {}, score = null, missing = null, projection, review;
+  const reviewHashes = {};
   try {
     await execute(blender, ['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
       '--python',path.join(root,'lookdev_pipeline.py'),'--','--mode',mode,'--fbx',input,'--stage',stage,
       '--ref_views_json',file('projection.json'),'--views',views.join(','),'--out_dir',folder,
-      '--out_fbx',fbxPath,'--resolution','512','--samples','12','--agent_snapshot']);
-    renders = (await load(file('blender_render_manifest.json'))).rendered_views;
+      '--out_fbx',fbxPath,'--resolution','512','--samples','12','--agent_snapshot',
+      '--tex_size',!targets && faces > 8000 ? '4096' : '2048',
+      ...(targets ? ['--agent_parts',JSON.stringify(targets)] : [])]);
+    ({rendered_views:renders,projection} = await load(file('blender_render_manifest.json')));
   } catch (e) {
     if (cmd !== 'build') throw e;
     warnings.push(`Render: ${e.message}`);
@@ -154,17 +200,23 @@ export async function agentCommand(dir, run, cmd, arg) {
         '--renders',file('renders.json'),'--stage',stage,'--out-dir',folder,...(refs.iso ? ['--held-out','iso'] : [])]);
       const report = await load(file('diagnostics.json'));
       score = report.score;
+      if (report.local_board_path) reviewHashes['local_comparison.png'] = hash(await fs.readFile(file('local_comparison.png')));
       const errors = report.details.map(x => x.missing_edge_pct).filter(Number.isFinite);
       if (errors.length) missing = Math.max(...errors);
       warnings.push(...report.warnings);
     } catch (e) { warnings.push(`Diagnostics: ${e.message}`); }
   } else warnings.push('No matching references: inspect renders manually. No numeric score.');
+  try {
+    review = await inspectParts({folder,fbxPath,stage,refs,blender});
+    for (const name of review.boards) reviewHashes[name] = hash(await fs.readFile(file(name)));
+  } catch (e) { warnings.push(`Part inspection unavailable: ${e.message}`); }
   const bytes = await fs.readFile(fbxPath);
   checkFBX(bytes);
   const content = renders.iso ? await Promise.all(Object.values(renders).map(pixels)) : [await fs.readFile(file('build.py'))];
   const fingerprint = hash(Buffer.concat([Buffer.from(stage), ...content]));
   const {hashes:resources} = await snapshotResources(folder, Boolean(renders.iso));
   await save(file('receipt.json'), {id, parent:current?.id || null, stage, faces, score, missing, warnings, resources,
+    review,reviewHashes,projection,createdBy:run,
     preview:Boolean(renders.iso), sha256:hash(bytes), fingerprint, createdAt:new Date().toISOString()});
   return select(dir, id, run);
 }
