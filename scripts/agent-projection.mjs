@@ -36,9 +36,9 @@ async function replaceProject(file, original, bytes) {
 }
 
 /** Publish a new selectable version on the preview node identified by the Agent asset id. */
-export async function publishAgentAsset(projectPath, {id, stage, fbxPath, scriptPath, previewPath, score = null, texturePaths, reviewPaths = [], checkpointId, parent, partId, partName, parents}) {
+export async function publishAgentAsset(projectPath, {id, stage, faces, expectedProject, assertCurrent, fbxPath, scriptPath, previewPath, score = null, texturePaths, reviewPaths = [], checkpointId, parent, partId, partName, parents}) {
   if (typeof id !== 'string' || !id.trim()) throw Error('Agent asset id is required.');
-  if (!['clay', 'coloring', 'material', 'assembly', 'final'].includes(stage)) throw Error('Invalid Agent stage.');
+  if (!['clay', 'coloring', 'material', 'assembly', 'final', 'lowpoly'].includes(stage)) throw Error('Invalid Agent stage.');
   if (score !== null && !Number.isFinite(score)) throw Error('Invalid Agent score.');
   texturePaths ??= [];
   if (!Array.isArray(texturePaths) || texturePaths.some(p => typeof p !== 'string' || !path.isAbsolute(p))) {
@@ -49,6 +49,7 @@ export async function publishAgentAsset(projectPath, {id, stage, fbxPath, script
   const lock = await acquire(lockPath);
   try {
     const original = await readFile(file);
+    if (expectedProject && !original.equals(expectedProject)) throw Error('工程已变更，未写入低模 / Project changed, low model not published');
     // Preserve unlisted ZIP entries and transient fields that packProject normalizes.
     const entries = await unzip(original);
     const project = JSON.parse(new TextDecoder().decode(entries['project.json']));
@@ -90,7 +91,7 @@ export async function publishAgentAsset(projectPath, {id, stage, fbxPath, script
       nodes.push(node);
     }
     const version = (node.data.candidates?.length ?? 0) + 1;
-    const candidate = {...mesh, id: randomUUID(), version, stage, score, resources, script, previewImage, reviewImages,
+    const candidate = {...mesh, id: randomUUID(), version, stage, faces, score, resources, script, previewImage, reviewImages,
       ...(checkpointId ? {checkpointId, parentCheckpointId:parent || null, parentCheckpointIds:parents, partId, partName} : {})};
     node.params.title = `Agent · ${id} · ${stage} · v${version}${score === null ? '' : ` · ${score}`}`;
     node.params.defaultShading = stage === 'clay' ? 'clay' : 'textured';
@@ -107,6 +108,7 @@ export async function publishAgentAsset(projectPath, {id, stage, fbxPath, script
     if (payloads.length > 2048 || payloads.reduce((sum, b) => sum + b.byteLength, 0) > 1536 * 1024 * 1024) {
       throw Error('Agent publication exceeds .mgem archive limits.');
     }
+    assertCurrent?.();
     await replaceProject(file, original, zipStoreBytes(entries));
     return {id, stage, nodeId: node.id, candidateId: candidate.id, version, score};
   } finally {

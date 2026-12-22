@@ -1,5 +1,6 @@
 // Composable DAG Node-Graph workflow for arbitrary part extraction & per-part 3D generation.
 import {safePath, sha256} from './mgem-project.mjs';
+import {modelSettings,projectSettings} from './agent-model-settings.mjs';
 import {
   PROPORTION_ARCHETYPES,
   createProportionSpecFromArchetype,
@@ -224,6 +225,9 @@ export const NODE_SPECS = Object.freeze({
     inputs: [],
     outputs: [{id: 'ratio', label: '头身比例', kind: 'ratio'}],
   },
+  agent_settings: {
+    type:'agent_settings', category:'input', badge:'Blender Agent', defaultTitle:'Agent 建模配置', inputs:[], outputs:[],
+  },
   auto_split: {
     type: 'auto_split',
     category: 'split',
@@ -426,6 +430,8 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       ),
     };
     base.data = {image: null}; // { path, filename, mime, sha256, width, height }
+  } else if (type === 'agent_settings') {
+    base.params = {title:spec.defaultTitle,...modelSettings(overrides)};
   } else if (type === 'auto_split') {
     base.params = {
       title: overrides.title || spec.defaultTitle,
@@ -673,6 +679,7 @@ export function estimateNodeSize(node, {compact = false} = {}) {
           ? 330
           : 316;
 
+  if (type === 'agent_settings') return {width, height: 430};
   const isCompact = Boolean(compact || node?.params?.collapsed);
   if (isCompact) {
     if (type === 'source_image' || type === 'style_ref' || type === 'ratio_ref' || type === 'mask_ref') {
@@ -1975,9 +1982,11 @@ export function instantiateGraphFromTemplate(tplDef) {
   const realIdMap = new Map();
 
   for (const item of tplDef.nodes) {
-    if (!NODE_SPECS[item.type]) continue;
+    if (!NODE_SPECS[item.type] || (item.type === 'agent_settings' && nodes.some(n=>n.type===item.type))) continue;
     const created = createNode(item.type, item.x ?? 80, item.y ?? 80, item.params || {});
     created.params = {...created.params, ...structuredClone(item.params || {})};
+    // Project templates carry budgets, not consent to generate an extra mesh.
+    if (item.type === 'agent_settings') Object.assign(created.params,{lowPoly:false,automatic:false});
     realIdMap.set(item.relId, created.id);
     nodes.push(created);
   }
@@ -2158,9 +2167,10 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
   const createdNodes = [];
 
   for (const item of branchDef.nodes) {
-    if (!NODE_SPECS[item.type]) continue;
+    if (!NODE_SPECS[item.type] || (item.type === 'agent_settings' && graph.nodes.some(n=>n.type===item.type))) continue;
     const node = createNode(item.type, baseX + (item.dx || 0), baseY + (item.dy || 0), item.params || {});
     node.params = {...node.params, ...structuredClone(item.params || {})};
+    if (item.type === 'agent_settings') Object.assign(node.params,{lowPoly:false,automatic:false});
     realIdMap.set(item.relId, node.id);
     graph.nodes.push(node);
     createdNodes.push(node);
@@ -2223,7 +2233,7 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
 export function cloneNodesInGraph(graph, nodeIds = [], offsetX = 40, offsetY = 60) {
   const validIds = nodeIds.filter(id => {
     const n = getNode(graph, id);
-    return n && n.type !== 'assembly_export';
+    return n && n.type !== 'assembly_export' && n.type !== 'agent_settings';
   });
   if (!validIds.length) return [];
   const chosen = new Set(validIds);
@@ -2489,6 +2499,7 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
 export function nodeStatus(graph, nodeId) {
   const node = getNode(graph, nodeId);
   if (!node) return {state: 'empty', label: '未知'};
+  if (node.type === 'agent_settings') return {state:'ready', label:node.params.lowPoly ? '高模 + 低模' : '仅高模'};
 
   if (node.type === 'source_image' || node.type === 'mask_ref' || node.type === 'style_ref' || node.type === 'ratio_ref') {
     return node.data?.image?.sha256
@@ -3745,6 +3756,7 @@ export function validateNodeGraph(p) {
       }
     }
   }
+  projectSettings(g);
   for (const e of g.edges) {
     if (!e || typeof e.id !== 'string' || !nodeIds.has(e.fromNode) || !nodeIds.has(e.toNode)) {
       throw Error('Invalid edge connection in nodeGraph.');

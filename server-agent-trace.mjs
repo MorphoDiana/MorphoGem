@@ -164,7 +164,7 @@ export async function readAgentTrace(dir) {
       new Date(r.createdAt).toISOString() : mtime.toISOString();
     const bom = list(r.parts || r.components).slice(0,64).map(p=>({id:text(p?.partId || p?.id),name:text(p?.partName || p?.name),description:text(p?.description)}));
     steps.push({id,parent:uuid(r.parent) ? r.parent : null,parents:list(r.parents).filter(uuid).slice(0,65),stage:text(r.stage),createdAt,
-      partId:text(r.partId),partName:text(r.partName),summary:text(r.summary),bom,readOnly:inspection || r.stage==='final',
+      partId:text(r.partId),partName:text(r.partName),summary:text(r.summary),bom,readOnly:inspection || r.stage==='final' || r.stage==='lowpoly',
       inspectionId:r.stage==='final' && INSPECTION.test(r.inspectionId||'') ? r.inspectionId : undefined,
       faces:number(r.faces),score:number(r.score),missing:number(r.missing),warnings:list(r.warnings).slice(0,12).map(text),
       run:creator || event?.run || '',round:event?.round ?? null,action:event?.action || '',review:r.review,
@@ -209,7 +209,7 @@ export async function readAgentTraceModel(dir,id) {
   const folder = path.join(dir,id);
   if (!await directory(folder)) throw Error('Missing checkpoint');
   const {value:record} = await json(folder,'receipt.json');
-  if (record?.id !== id || !['clay','coloring','material','assembly','final'].includes(record.stage)) throw Error('Not a mesh checkpoint');
+  if (record?.id !== id || !['clay','coloring','material','assembly','final','lowpoly'].includes(record.stage)) throw Error('Not a mesh checkpoint');
   const entries = Object.create(null);
   let remaining = 384*MB;
   async function add(file,name,digest) {

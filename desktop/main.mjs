@@ -1671,6 +1671,28 @@ app.whenReady().then(async () => {
           renderedNodeCardsAfterAdd: afterCount,
         };
       })()`);
+      wbCheck.modelSettings = await workbenchView.webContents.executeJavaScript(`(() => {
+        const open = () => {
+          document.getElementById('ngAgentFlowBtn').click();
+          document.getElementById('ngModelSettings').click();
+        };
+        const cards = () => document.querySelectorAll('#ngNodesLayer .ng-node[data-type="agent_settings"]');
+        open();
+        const field = name => cards()[0].querySelector('[name="'+name+'"]');
+        if (field('lowPoly').checked || field('automatic').checked || field('parts').value) return false;
+        for (const [name,value] of Object.entries({parts:8,faces:60000})) {
+          field(name).value = value;
+          field(name).dispatchEvent(new Event('change',{bubbles:true}));
+        }
+        field('lowPoly').click();
+        field('automatic').click();
+        open();
+        const ok = cards().length === 1 && field('parts').value === '8' && field('faces').value === '60000' &&
+          field('automatic').checked && field('lowFaces').offsetWidth > 0 && cards()[0].querySelector('select').disabled;
+        field('lowPoly').click();
+        return ok && !field('automatic').checked && field('lowFaces').offsetWidth === 0;
+      })()`);
+      if (!wbCheck.modelSettings) throw Error('Agent model settings controls failed');
       // Verify instant dropdown onchange template switching (deluxe_composite = 16 nodes, mask_custom_split = 11 nodes)
       await workbenchView.webContents.executeJavaScript(`(() => {
         const sel = document.getElementById('ngTemplateSelect');

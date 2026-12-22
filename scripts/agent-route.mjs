@@ -22,7 +22,7 @@ export async function readReceipt(dir,id) {
   const folder = path.join(dir,id);
   if (!(await fs.lstat(folder)).isDirectory()) throw Error('Invalid checkpoint folder');
   const r = await readManifest(folder,'receipt.json');
-  if (r.id !== id || !orderedStages.includes(r.stage)) throw Error('Invalid checkpoint receipt');
+  if (r.id !== id || !(orderedStages.includes(r.stage) || r.stage === 'lowpoly')) throw Error('Invalid checkpoint receipt');
   return r;
 }
 

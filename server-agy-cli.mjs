@@ -10,6 +10,7 @@ import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
 import {createBlenderRun,agentWorkspaceKey} from './server-blender-agent.mjs';
+import {deriveLowPoly} from './scripts/agent-model-plan.mjs';
 import {readAgentTrace,readAgentTraceImage,readAgentTraceModel} from './server-agent-trace.mjs';
 import {activeAgent, agentEnvironment, agentInvocation} from './server-agent-config.mjs';
 import {
@@ -1337,6 +1338,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           else if (observation.deliverable && !observation.pendingStages.length && !observation.needsReview && turn.response.includes(GOAL_COMPLETE_MARKER)) goalStatus = 'completed';
           else if (action === 'pause') goalStatus = 'stalled';
           else if (round === clampedMaxRounds) goalStatus = 'max_rounds';
+          if (goalStatus === 'completed') {
+            const low = await direct.afterGoal(asset,goalStatus);
+            if (low) {
+              await sessionMgr.syncActiveFromDiskIfChanged({broadcast:true});
+              assertRunCurrent(masterRun);
+              appendSessionLog('master',{kind:'system',text:`Blender Agent · ${locale === 'en' ? 'Low-poly faces' : '低模拓扑面数'}: ${low.sourceFaces} → ${low.faces}`});
+            }
+          }
           if (goalStatus !== 'running') break;
           continue;
         }
@@ -2177,6 +2186,20 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           clearInterval(pingTimer);
           sseClients.delete(res);
         });
+        return true;
+      }
+
+      if (pathname === '/api/agy/low-poly' && req.method === 'POST') {
+        const request = JSON.parse((await readBodyBuffer(req,8192)).toString('utf8'));
+        const result = await withRunSlot('master',{blenderAgent:true},async (_,active) => {
+          if (!active.path || request.projectId !== active.id) throw conflict('Active project mismatch');
+          const run = masterRun;
+          const {dir,key} = await traceWorkspace(active);
+          const low = await deriveLowPoly({projectPath:active.path,dir,key,request,assertCurrent:()=>assertRunCurrent(run)});
+          await sessionMgr.syncActiveFromDiskIfChanged({broadcast:true});
+          return low;
+        });
+        sendJson(200,result);
         return true;
       }
 

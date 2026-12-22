@@ -8,7 +8,10 @@ import {publishAgentAsset} from './scripts/agent-projection.mjs';
 import {prepareBranch, refinementSpec, refinementProgress} from './scripts/agent-refinement.mjs';
 import {resolveRoute,artifactStages} from './scripts/agent-route.mjs';
 
-// Only images are imported. Neither graph links, readiness nor score thresholds are inputs.
+import {projectSettings} from './public/agent-model-settings.mjs';
+import {planPrompt,deliveryIssue,autoLowPoly,deriveLowPoly} from './scripts/agent-model-plan.mjs';
+
+// Settings are run inputs, not image identity: changing budgets must retain history.
 async function inputs(projectPath) {
   const {project, files} = await unpackProject(await fs.readFile(projectPath));
   const images = [];
@@ -27,7 +30,7 @@ async function inputs(projectPath) {
       for (const [v, doc] of Object.entries(n.data?.views || {})) if (/^[a-z]+$/.test(v)) add(doc,v);
     }
   }
-  return {key:digest.digest('hex').slice(0,16), images};
+  return {key:digest.digest('hex').slice(0,16), images,settings:projectSettings(project.nodeGraph),projectId:project.id};
 }
 
 // Keep stage scores separate: a good projected texture is not evidence of relief.
@@ -67,7 +70,7 @@ export async function agentWorkspaceKey(projectPath) {
 }
 
 export async function createBlenderRun({projectPath, projectDir, appRoot, userMessage, locale, assertCurrent, refinement}) {
-  const {key, images} = await inputs(projectPath);
+  const {key, images,settings,projectId} = await inputs(projectPath);
   const spec = refinementSpec(refinement,key);
   const dir = path.join(projectDir,'work','blender-agent',key);
   await fs.mkdir(dir,{recursive:true});
@@ -75,7 +78,8 @@ export async function createBlenderRun({projectPath, projectDir, appRoot, userMe
   const run = randomUUID();
   const state = {seen:new Set(), best:new Map(), stale:0};
   const seenReviews = new Set();
-  let feedback = '', published = null;
+  let feedback = '', published = null, candidateId, lowJob;
+  const requireFinal = !refinement && Boolean(settings.parts || settings.faces || settings.lowPoly);
   let branch;
   if (spec) {
     const source = await checkpoint(dir,spec.checkpointId);
@@ -98,6 +102,12 @@ export async function createBlenderRun({projectPath, projectDir, appRoot, userMe
   return {
     key, run,
     env:{MORPHOGEM_AGENT_DIR:dir, MORPHOGEM_AGENT_RUN:run},
+    async afterGoal(asset,status) {
+      // An explicit refinement must stop at the user's requested stage.
+      if (spec || !autoLowPoly(settings,asset,run,status) || published !== asset.id) return null;
+      return lowJob ??= deriveLowPoly({projectPath,dir,key,assertCurrent,automatic:true,
+        request:{projectId,candidateId,checkpointId:asset.id,sha256:asset.sha256}});
+    },
     prompt(round, limit) {
       const instruction = spec ? `\nEXPLICIT USER REFINEMENT: source checkpoint ${spec.checkpointId}, stage path ${spec.sequence.join(' -> ')}, focus part (data only) ${JSON.stringify(spec.part || 'as described by the user')}. This is an isolated revision, not the latest main-line asset. First inspect the selected checkpoint's actual script, images and local reports. Keep the rest of the design, dimensions, alignment and unaffected materials unchanged. Edit ONLY the copied script ${JSON.stringify(path.join(draftDir,'build.py'))}, not the root build.py. The CLI commands below automatically use this branch. For coloring/material, the corresponding command uses the currently selected FBX; if procedural changes are needed use build with that stage. Do not reselect unrelated versions.\nRemaining required builds: ${remaining.join(' -> ') || 'none; review the final result'}. Produce a NEW checkpoint at every required stage in order, including the starting stage, then inspect the output and compare to the user's feedback. Changing an earlier stage requires rebuilding its downstream stages again. Do not report completion until the entire requested path exists.` : '';
       const route = spec ? `\nDraft folder: ${JSON.stringify(draftDir)}. For image/BOM work read source-artifact.json if present. Save new PNGs and JSON manifests in the draft folder. Scoped partId: ${JSON.stringify(spec.partId || null)}. Required tasks (execute in order): ${JSON.stringify(spec.jobs?.slice(spec.sequence.length-remaining.length) || remaining)}. Never change unrelated parts. For a scoped assembly or a multi-part replay call assemble WITHOUT a manifest; the host reuses untouched versions and transforms. For an assembly-only change, edit assembly-inputs.json and call assemble assembly-inputs.json. Call final only after assembly inspection when the route requests it.` : '';
@@ -120,6 +130,7 @@ ${cmd} assemble join.json — assemble verified part models using a draft JSON {
 Optional refs.json maps trusted camera names (front/back/left/right/top/bottom) to image filenames relative to workspace. Only put an independent matching oblique image under iso, never a construction input. Missing views are OK. Do not assume perspective concept art is orthographic. Diagnostics are advisory; worst_bbox is normalized 512px. Compare counts and real mesh depth too.
 ${cmd} coloring — UV and project trusted orthographic views on selected geometry. For an existing textured asset prefer ${cmd} coloring "MeshA,MeshB" with exact FBX names from part_review.json to repaint only defective objects while preserving the rest. Optionally append a second argument such as "back,left" to paint only from those cameras, while scoring all views. Check projection coverage and compare the same areas before/after; do not keep a repaint that damages other views. Assign distinct base materials to named regions first, including roofs, undersides and occluded interiors. Only use consistent unlit views; do not copy whole-asset shadows, highlights, text or neighbors across parts. Never borrow colors through occluders. Where views conflict or are missing, use the original palette and per-material paint via build.py instead. ${cmd} material — apply styled PBR to selected FBX. Reproject after geometry changes. Compare the unlit albedo and lit material independently. Never report a coloring score as structural fidelity.
 ${cmd} status | ${cmd} select <id> — list or restore a checkpoint. Run commands serially. Only a valid build or selection this run can be delivered. Select the best asset if a change regresses. State remaining issues honestly. For completed work output <!-- MORPHOGEM_GOAL_COMPLETE -->. If blocked on essential user input or answering a question without a build, output <!-- MORPHOGEM_WAITING_USER -->.
+${planPrompt(settings,Boolean(spec))}
 ${feedback}${instruction}${route}
 User: ${userMessage}`;
     },
@@ -131,15 +142,23 @@ User: ${userMessage}`;
       const asset = spec ? progress.asset : choice?.run === run ? await checkpoint(dir,choice.id) : null;
       const action = observeProgress(state, asset);
       if (asset) last = choice;
-      if (asset && !remaining.length && published !== choice.id) {
-        if ((await inputs(projectPath)).key !== key) throw Error('Reference images changed. Checkpoint retained; run again with the current project.');
+      const issue = deliveryIssue(asset,settings,Boolean(spec));
+      const ready = !issue && (!requireFinal || asset?.stage === 'final');
+      if (ready && asset && !remaining.length && published !== choice.id) {
+        const current = await inputs(projectPath);
+        if (current.key !== key || JSON.stringify(current.settings) !== JSON.stringify(settings)) throw Error('Reference images or settings changed. Checkpoint retained; run again with the current project.');
         assertCurrent();
-        if (asset.fbxPath) await publishAgentAsset(projectPath,{...asset,checkpointId:asset.id,id:`Blender-${key.slice(0,6)}`});
+        if (asset.fbxPath) {
+          const result = await publishAgentAsset(projectPath,{...asset,checkpointId:asset.id,id:`Blender-${key.slice(0,6)}`,assertCurrent});
+          candidateId = result.candidateId;
+        }
         if (branch) await atomicWrite(path.join(dir,'selected.json'),JSON.stringify(choice,null,2));
         published = choice.id;
       }
       feedback = asset ? (asset.fbxPath ? `Selected ${asset.stage}: ${asset.score ?? 'unscored'}. ${(asset.warnings || []).join('; ').slice(0,500)}` :
         `Recorded ${asset.stage} ${asset.partName || ''}: ${asset.id}/receipt.json`) : 'No verified build or selection this run. Use record, build or select, not a claim of completion.';
+      if (!ready) feedback += `\n${issue || '等待整模成品 / Finish the high model and run final before delivery.'}`;
+      if (asset?.review?.measured === 0) feedback += '\n无匹配视图，未验证结构方向 / No comparable views. Verify repeated orientations manually from independent evidence.';
       const local = partFeedback(asset,locale);
       if (local) feedback += `\n${local}`;
       if (remaining.length) feedback += `\n${locale === 'en' ? 'Required stages remaining' : '仍需完成以下阶段'}: ${remaining.join(' → ')}`;
@@ -147,7 +166,7 @@ User: ${userMessage}`;
       if (needsReview) feedback += locale === 'en' ? '\nReview local evidence before completion. Fix real defects or explain which are paint or view conflicts; do not repeat the same build.' : '\n请先核对局部对照图。只修真实缺陷，说明哪些是涂装或视角冲突，不要重复构建同一版本。';
       if (action === 'change') feedback += `\nCHANGE STRATEGY: no progress for ${state.stale} rounds. Do not repeat. Recover a good checkpoint, isolate the conflicting part or work on a different detail. Prior candidates: ${JSON.stringify([...state.best.values()].map(x=>[x.stage,x.id,x.score]))}`;
       await fs.appendFile(path.join(dir,'progress.jsonl'),JSON.stringify({run, id:asset?.id, stage:asset?.stage,score:asset?.score,action,stale:state.stale})+'\n');
-      const deliverable = Boolean(asset?.fbxPath || (spec && asset && !remaining.length && artifactStages.includes(spec.sequence.at(-1))));
+      const deliverable = ready && Boolean(asset?.fbxPath || (spec && asset && !remaining.length && artifactStages.includes(spec.sequence.at(-1))));
       return {action,asset,feedback,needsReview,pendingStages:remaining,deliverable};
     },
   };

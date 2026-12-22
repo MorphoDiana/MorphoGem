@@ -36,6 +36,52 @@ const execute = async (bin, args) => {
   }
 };
 
+// Derived output: never change selected.json or execute the high model's build script.
+export async function buildLowPoly(dir,source,target,run) {
+  const blender = await findBlender();
+  if (!blender) throw Error('请先配置 Blender / Configure Blender first');
+  const id = randomUUID(), folder = path.join(dir,id);
+  await fs.mkdir(folder);
+  const file = name => path.join(folder,name);
+  const input = await fs.mkdtemp(path.join(dir,'low-input-'));
+  const args = ['--background','--factory-startup','--disable-autoexec','--python-exit-code','1','--python'];
+  try {
+    // FBX import can extract embedded images next to its input. Work on a copy.
+    const copy = path.join(input,'model.fbx');
+    await fs.copyFile(source.fbxPath,copy);
+    if (hash(await fs.readFile(copy)) !== source.sha256) throw Error('High model changed');
+    await fs.mkdir(path.join(input,'model.fbm'));
+    for (const texture of source.texturePaths) {
+      const dest = path.join(input,'model.fbm',path.basename(texture));
+      await fs.copyFile(texture,dest);
+      if (hash(await fs.readFile(dest)) !== source.resources[path.basename(texture)]) throw Error('High model texture changed');
+    }
+    await execute(blender,[...args,path.join(root,'agent_lowpoly.py'),'--',copy,folder,String(target ?? 'auto')]);
+    const report = await load(file('lowpoly.json'));
+    const {faces,sourceFaces} = report;
+    if (!Number.isInteger(faces) || !Number.isInteger(sourceFaces) || faces < 1 || faces >= sourceFaces ||
+        (target && Math.abs(faces-target) > target*.05)) throw Error('低模面数校验失败 / Invalid low-poly result');
+    const fbxPath = file('model.fbx'), bytes = await fs.readFile(fbxPath);
+    checkFBX(bytes);
+    await execute(blender,[...args,path.join(root,'lookdev_pipeline.py'),'--','--mode','render_stage','--agent_snapshot',
+      '--stage','material','--fbx',fbxPath,'--views','front,iso','--out_dir',folder,'--resolution','512','--samples','12']);
+    const scriptPath = file('build.py');
+    await fs.writeFile(scriptPath,`# Derived using agent_lowpoly.py from ${source.id} (${source.sha256})\n# Target: ${target ?? 'auto'}; polygons: ${sourceFaces} -> ${faces}\n`);
+    const {hashes:resources,texturePaths} = await snapshotResources(folder,true);
+    const receipt = {id,stage:'lowpoly',parent:source.id,parents:[source.id],sourceHash:source.sha256,faces,sourceFaces,
+      targetFaces:report.targetFaces,automaticBudget:report.auto,createdBy:run,createdAt:new Date().toISOString(),preview:true,resources,sha256:hash(bytes),
+      fingerprint:hash(Buffer.concat([Buffer.from('lowpoly'),bytes])),score:null,
+      warnings:report.targetMet ? [] : [`保形优先 / Protected detail: ${sourceFaces} → ${faces} polygons`]};
+    await save(file('receipt.json'),receipt);
+    return {...receipt,fbxPath,texturePaths,scriptPath,previewPath:file('render_front.png')};
+  } catch (err) {
+    await fs.rm(folder,{recursive:true,force:true});
+    throw err;
+  } finally {
+    await fs.rm(input,{recursive:true,force:true});
+  }
+}
+
 export async function readSelection(dir) {
   try { return await load(path.join(dir, 'selected.json')); }
   catch (e) { if (e.code !== 'ENOENT') throw e; return null; }
@@ -83,6 +129,7 @@ async function snapshotResources(folder, preview) {
 
 async function select(dir, id, run) {
   const asset = await checkpoint(dir, id);
+  if (asset.stage === 'lowpoly') throw Error('Low-poly outputs are read-only. Select the source high model.');
   const folder = await branchFolder(dir,run);
   let pathIds;
   if (folder !== dir) {
@@ -286,6 +333,8 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     if (!source.fbxPath) throw Error('Build a component mesh first');
     await fs.copyFile(source.scriptPath, file('build.py'));
     faces = source.faces;
+    // Paint/material passes retain the assembly; a fresh build does not.
+    components = source.components;
     input = source.fbxPath;
   }
   const mode = {build:'render_stage',assemble:'render_stage',coloring:'apply_coloring',material:'apply_material'}[cmd];
@@ -328,7 +377,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   const content = renders.iso ? await Promise.all(Object.values(renders).map(pixels)) : [await fs.readFile(file('build.py'))];
   const fingerprint = hash(Buffer.concat([Buffer.from(stage), ...content]));
   const {hashes:resources} = await snapshotResources(folder, Boolean(renders.iso));
-  const parent = components ? (branch ? current.id : components[0].id) : (samePart || !current?.partId ? current?.id || null : null);
+  const parent = cmd === 'assemble' ? (branch ? current.id : components[0].id) : (samePart || !current?.partId ? current?.id || null : null);
   const parents = [...new Set([parent,...(components || []).map(c=>c.id)].filter(Boolean))];
   await save(file('receipt.json'), {id,parent,parents,partId,partName:partId ? partName : '',components,viewId,
     stage,faces,score,missing,warnings,resources,review,reviewHashes,projection,createdBy:run,

@@ -769,6 +769,26 @@ const hooks = {
   openAgyDrawer: (stageId = null) => agyUiCtrl?.openDrawer?.(stageId),
   showAgentFlow: visible => canvasCtrl?.showAgentFlow?.(visible),
   refreshAgentFlow: () => canvasCtrl?.refreshAgentFlow?.(),
+  generateLowPoly: async ({id,checkpointId,sha256}) => {
+    if (switchingProject || viewsRequestInFlight || state.lockState.active) throw Error(tr('请等待当前任务结束','Wait for the active task'));
+    const token = projectToken();
+    viewsRequestInFlight = true;
+    try {
+      if (savingPromise || saveTimer || hasUnsavedLocalEdits) await flushSaveNow();
+      requireCurrentProject(token);
+      const res = await fetch('/api/agy/low-poly',{
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({projectId:state.project.id,candidateId:id,checkpointId,sha256}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw Error(data.error || 'Low-poly build failed');
+      await syncExternalDiskChangesFromServer();
+      showToast(tr(`低模已生成：${data.faces} 面，高模已保留。`,`Low model: ${data.faces} faces. High model retained.`));
+    } finally {
+      viewsRequestInFlight = false;
+      canvasCtrl?.render?.();
+    }
+  },
   refineAgent: async ({message,...refinement}) => {
     if (switchingProject || viewsRequestInFlight || refinement.projectId !== state.project.id) {
       throw Error(tr('请等待当前任务结束并确认项目。','Finish the active task and check the project.'));

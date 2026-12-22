@@ -5,7 +5,7 @@ import {W,H,DX,DY,layout,editable,rangeFor,targetParts} from './agent-flow-layou
 const isInspection = s => s && (s.id.startsWith('inspection-') || !s.stage || s.stage === 'inspect');
 const stageName = stage => ({
   bom:tr('部件清单','BOM'), whole_views:tr('整体视图','Whole views'), part_design:tr('部件设计','Part design'),
-  part_views:tr('部件视图','Part views'), assembly:tr('装配','Assembly'), final:tr('成品','Final'),
+  part_views:tr('部件视图','Part views'), assembly:tr('装配','Assembly'), final:tr('成品','Final'), lowpoly:tr('低模拓扑','Low-poly'),
   inspect:tr('检查','Inspection'), clay:tr('白模','Clay'), coloring:tr('上色','Coloring'), material:tr('材质','Material')
 })[stage] || stage;
 const label = r => [stageName(r.stage),r.step?.partName || r.partId].filter(Boolean).join(' · ');
@@ -83,6 +83,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     <div class="af-bar">
       <strong data-af="status"></strong><progress data-af="progress"></progress><span data-af="round"></span>
       <span data-af="activity" aria-live="polite"></span>
+      <button type="button" id="ngModelSettings" data-af="settings"></button>
       <button type="button" data-af="fit"></button><button type="button" data-af="latest"></button>
       <button type="button" data-af="toggle"></button>
     </div>
@@ -308,7 +309,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
       button.onclick = () => onPreview?.({nodeId:p.nodeId,candidateId:p.candidateId,stage:p.stage});
       summary.append(button);
     }
-    if (!r.published.length && s?.sha256 && ['clay','coloring','material','assembly','final'].includes(r.stage)) {
+    if (!r.published.length && s?.sha256 && ['clay','coloring','material','assembly','final','lowpoly'].includes(r.stage)) {
       const inspect = el('button','',tr('预览此版 3D','Preview 3D checkpoint'));
       inspect.dataset.af='mesh';
       inspect.disabled=!onPreview;
@@ -450,6 +451,7 @@ export function createAgentFlow(container,{onRefine,onPreview} = {}) {
     ui.part.setAttribute('aria-label',ui.part.placeholder);
     ui.messageLabel.textContent = tr('改进意见','Feedback');
     ui.endLabel.textContent = tr('重跑至','Rerun through');
+    ui.settings.textContent = tr('建模配置','Model settings');
     ui.refine.textContent = tr('提交并重跑','Submit & rerun');
     const old = selected, first = !bounds || !rows.length;
     rows = versions(data);
