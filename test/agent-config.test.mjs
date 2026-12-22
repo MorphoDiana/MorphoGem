@@ -51,6 +51,19 @@ test('configuration endpoint stays local, filters unknown actions, has no accoun
   assert.ok(!JSON.stringify(list).includes(key));
 });
 
+test('Windows agy npm shim resolves to the same script for detection, discovery and invocation',{skip:process.platform!=='win32'}, async t=>{
+  const dir=await temp(t);
+  const shim=path.join(dir,'agy.cmd');
+  const bin=path.join(dir,'node_modules','agy','entry.js');
+  await fs.mkdir(path.dirname(bin),{recursive:true});
+  await fs.writeFile(shim,'@node "%~dp0node_modules\\agy\\entry.js" %*');
+  await fs.writeFile(bin,`if(process.argv[2]==='models') console.log('demo-model\\tDemo');`);
+  const find=async()=>shim;
+  assert.equal((await cliConfig('cli-list',{},find)).clis[0].detectedPath,bin);
+  assert.deepEqual((await cliConfig('cli-models',{id:'antigravity'},find)).models,['demo-model']);
+  assert.equal((await activeAgent(find)).bin,bin);
+});
+
 test('Blender master executes selected custom CLI with literal arguments and isolated environment', async t=>{
   const dir=await temp(t);
   const mock=path.join(dir,'mock client.mjs');

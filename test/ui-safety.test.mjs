@@ -212,12 +212,14 @@ test('historical dispatch stays read-only even when its logs disappear', async (
   const ctx = browser();
   const actions = [];
   ctx.fetch = (url, options) => {
-    if (options?.method === 'POST') actions.push(url);
+    if (options?.method === 'POST') actions.push([url,options.body]);
     return new Promise(noop);
   };
   const src = source('agy-sessions-ui');
   const init = vm.runInNewContext(src.slice(src.indexOf('const ALL_TAB_IDS')).replace('export function', 'function') + '\ninitAgySessionsUI', ctx);
   const ui = init({runAgyStage: () => actions.push('run'), stopAgyRun: () => actions.push('stop')});
+  // The local configuration endpoint uses POST even for the initial read-only lookup.
+  assert.deepEqual(actions.splice(0), [['/api/ai-config',JSON.stringify({action:'cli-list'})]]);
   const state = ui.getSessionsState();
   state.master.logs = [{kind: 'dispatch', stage: 'clay', dispatchId: 'old'}];
   state.sessions.clay.logs = [{text: 'live'}];

@@ -54,6 +54,15 @@ async function detect(names) {
   return '';
 }
 
+async function locate(id,file,names,findAgy) {
+  if (file) return executable(file);
+  if (id==='antigravity') {
+    const bin = await executable(await findAgy());
+    if (bin) return bin;
+  }
+  return detect(names);
+}
+
 async function read() {
   try { return JSON.parse(await fs.readFile(configFile(),'utf8')); }
   catch (e) {
@@ -145,7 +154,7 @@ export async function cliConfig(action, body, findAgy) {
       if (typeof providerId !== 'string' || providerId.length > 64) fail('Invalid provider');
       let pin;
       if (providerId) {
-        const bin = file ? await executable(file) : id === 'antigravity' ? await findAgy() : '';
+        const bin = await locate(id,file,specs.find(([key])=>key===id).slice(2),findAgy);
         pin = (await credentials(id,providerId,bin)).pin;
       }
       if (!config.routes && body.activate !== false) config.activeCli = id;
@@ -158,8 +167,7 @@ export async function cliConfig(action, body, findAgy) {
   const config = await read();
   const clis = await Promise.all(specs.map(async ([id,label,...names])=>{
     const entry = config.profiles[id] || {};
-    const detectedPath = entry.path ? await executable(entry.path) :
-      (id === 'antigravity' && await findAgy()) || await detect(names);
+    const detectedPath = await locate(id,entry.path,names,findAgy);
     return {id,label,detectedPath,path:entry.path || '',model:entry.model || '',args:entry.args || [],providerId:entry.providerId || ''};
   }));
   const result = {activeCli:config.activeCli,clis,routes:config.routes ?? null,images:config.images ?? null};
@@ -172,8 +180,15 @@ export async function cliConfig(action, body, findAgy) {
   return result;
 }
 
-export async function profileAgent(id,findAgy) {
-  return resolveAgent(await read(),id,findAgy);
+export async function profileAgent(id,findAgy,legacyBin='') {
+  const config = await read();
+  // Only unconfigured legacy callers can supply a binary. Never send a saved key to an environment override.
+  if (legacyBin && !config.routes && !config.profiles[id]) {
+    const bin = await executable(legacyBin);
+    if (!bin) badPath();
+    return {id,bin};
+  }
+  return resolveAgent(config,id,findAgy);
 }
 
 // Old CLI profiles were Blender-only. Node projects opt in on the first routing save.
@@ -188,8 +203,7 @@ async function resolveAgent(config,id,findAgy,override) {
   const spec = specs.find(([key])=>key===id);
   if (!spec) fail('Unknown CLI');
   const profile = config.profiles[id] || {};
-  const bin = profile.path ? await executable(profile.path) :
-    (id === 'antigravity' && await findAgy()) || await detect(spec.slice(2));
+  const bin = await locate(id,profile.path,spec.slice(2),findAgy);
   if (!bin) fail(`${spec[1]} 未找到，请检查 CLI 配置 / CLI not found`);
   const secret = await credentials(id,profile.providerId,bin,profile.pin || '');
   const model = override || profile.model || '';

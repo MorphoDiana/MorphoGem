@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 import {setTimeout as delay} from 'node:timers/promises';
-import {agentEnvironment,cliConfig,imageRoutes,profileAgent} from '../server-agent-config.mjs';
+import {agentEnvironment,imageRoutes,profileAgent} from '../server-agent-config.mjs';
 import {aiKeys,getProviderSecret} from '../server-ai-keys.mjs';
 import {findVisionPython} from '../server-blender.mjs';
 
@@ -201,14 +201,10 @@ async function explicitImage(routes,cwd,prompt,refs) {
 }
 
 async function legacyImage(id,cwd,prompt,refs) {
-  let bin = process.env.MORPHOGEM_IMAGE_CLI===id && process.env.MORPHOGEM_IMAGE_BIN;
-  if (!bin) {
-    const {findAgyCliExecutable} = await import('../server-agy-cli.mjs');
-    const {clis} = await cliConfig('cli-list',{},findAgyCliExecutable);
-    bin = clis.find(c=>c.id===id)?.detectedPath;
-  }
-  if (!bin) throw Error('Image CLI not found');
-  const attempt = ()=>viaCli({id,bin},cwd,prompt,refs);
+  const {findAgyCliExecutable} = await import('../server-agy-cli.mjs');
+  const legacyBin = process.env.MORPHOGEM_IMAGE_CLI===id && process.env.MORPHOGEM_IMAGE_BIN;
+  const agent = await profileAgent(id,findAgyCliExecutable,legacyBin);
+  const attempt = ()=>viaCli(agent,cwd,prompt,refs);
   const first = await attempt();
   if (first.bytes) return {bytes:first.bytes,channel:id};
   const protocol = protocols.get(id);

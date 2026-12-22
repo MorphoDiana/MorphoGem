@@ -152,6 +152,9 @@ test('explicit image routes use only selected profiles and advance only on confi
   await assert.rejects(run(undefined,[]),/No configured image routes/);
   process.env.antigravity_ERROR='HTTP 503';
   process.env.codex_ERROR='quota exceeded';
+  // An empty image order must still honor the saved CLI path and model, not the wrong ambient binary.
+  assert.equal((await run(null,[200],'codex')).channel,'openai_image');
+  assert.equal(await calls(),'codex openai');
   assert.equal((await run(['cli:antigravity','cli:codex',...apis],[429,200],'codex')).channel,'gemini_image');
   assert.equal(await calls(),'antigravity antigravity codex openai gemini');
   assert.equal((await run(apis,[503,200],'antigravity')).channel,'openai_image');

@@ -438,7 +438,7 @@ export function initNodeCanvas(hooks) {
       if (openCfgBtn) {
         openCfgBtn.onclick = () => {
           blenderMcpDlg.close();
-          hooks.openSettings?.();
+          hooks.openAiConfig?.();
         };
       }
       if (openSessBtn) {

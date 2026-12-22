@@ -346,11 +346,13 @@ export function initAgySessionsUI(hooks = {}) {
     quickStageModelSelect.disabled = anyBusy;
   }
 
-  let activeCli = null, workerCli = null, unified = false;
+  let activeCli = null, workerCli = null, unified = false, cliRevision = 0;
   async function refreshAgentCli() {
+    const revision = ++cliRevision;
     try {
       const res = await fetch('/api/ai-config', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'cli-list'})});
       const data = await res.json();
+      if (revision !== cliRevision) return;
       const resolve = role => {
         const item = data.clis?.find(c=>c.id===(role?.id || data.activeCli));
         return item && {...item,model:role?.model || item.model};
@@ -358,7 +360,10 @@ export function initAgySessionsUI(hooks = {}) {
       unified = !!data.routes;
       activeCli = resolve(data.routes?.master);
       workerCli = data.routes?.worker ? resolve(data.routes.worker) : activeCli;
-    } catch { activeCli = workerCli = null; }
+    } catch {
+      if (revision !== cliRevision) return;
+      activeCli = workerCli = null;
+    }
     renderModelSelectors(inspectingHistory() || sessionsState.running || sessionsState.masterRunning || sessionsState.workerRunning);
     renderStatusPill();
   }
@@ -1066,6 +1071,7 @@ export function initAgySessionsUI(hooks = {}) {
   };
 
   onLocaleChange(() => renderAll());
+  void refreshAgentCli();
   void refreshStatus();
   void refreshSessions();
   connectSse();

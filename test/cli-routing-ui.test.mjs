@@ -59,6 +59,9 @@ test('CLI settings: discover, select, reorder, persist and reopen both roles', {
     await page.waitForSelector(add);
     assert.deepEqual(await page.$$eval(`${form} input`,els=>els.map(e=>e.value)),['planner-two','worker-one']);
     const saved=JSON.parse(await fs.readFile(path.join(dir,'agent-cli.json'),'utf8'));
+    await page.reload();
+    await page.waitForFunction(()=>document.querySelector('#agyDrawerStatusPill')?.textContent.includes('planner-two'));
+    assert.equal(await page.$eval('#agyMasterModelControls',el=>el.hidden),true);
     assert.deepEqual(saved.images,['cli:antigravity','cli:codex']);
     assert.deepEqual(saved.routes,{master:{id:'codex',model:'planner-two'},worker:{id:'antigravity',model:'worker-one'}});
   } finally { await browser.close(); }

@@ -995,7 +995,7 @@ const hooks = {
       if (!res.ok) {
         if (!refinement && res.status === 400 && data.code === 'AGY_NOT_FOUND') {
           showToast(tr('未检测到可用的 agy CLI，请在设置中配置或扫描 agy 路径！', 'agy CLI not found; please configure or scan it in Settings!'), 5200);
-          openSettingsModal();
+          void openAiSettings();
           return;
         }
         throw Error(data.error || `Master agy run failed (${res.status})`);
@@ -1158,7 +1158,7 @@ const hooks = {
       if (!res.ok) {
         if (res.status === 400 && data.code === 'AGY_NOT_FOUND') {
           showToast(tr('未检测到可用的 agy CLI，请在设置中配置或扫描 agy 路径！', 'agy CLI not found; please configure or scan it in Settings!'), 5200);
-          openSettingsModal();
+          void openAiSettings();
           return;
         }
         throw Error(data.error || `agy stage run failed (${res.status})`);
@@ -1208,7 +1208,7 @@ const hooks = {
       if (!res.ok) {
         if (res.status === 400 && data.code === 'AGY_NOT_FOUND') {
           showToast(tr('未检测到可用的 agy CLI，请在设置中配置路径！', 'agy CLI not found; please configure it in Settings!'), 5200);
-          openSettingsModal();
+          void openAiSettings();
           return;
         }
         throw Error(data.error || `Closed loop failed (${res.status})`);
@@ -1671,9 +1671,7 @@ if (window.morphogemDesktop) {
   document.querySelector('#blOpenExportsDirBtn')?.addEventListener('click', () => desktopBridge.openDownloadsDir?.());
   document.querySelector('#blChooseExportsDirBtn')?.addEventListener('click', () => desktopBridge.chooseDownloadsDir?.());
   document.querySelector('#blOpenModsDirBtn')?.addEventListener('click', () => desktopBridge.openModsDir?.());
-  document.querySelector('#blCopyMcpConfigBtn')?.addEventListener('click', () => {
-    openSettingsModal();
-  });
+  document.querySelector('#blCopyMcpConfigBtn')?.addEventListener('click', openAiSettings);
 
   desktopBridge.onWorkspaceMode?.(mode => {
     canvasCtrl.setWorkspaceMode(mode === 'viewport' ? 'viewport' : 'canvas');
