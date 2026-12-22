@@ -315,8 +315,8 @@ export function initAgySessionsUI(hooks = {}) {
 
   function renderModelSelectors(anyBusy) {
     const isMaster = activeTab === 'master';
-    masterModelControls.hidden = !isMaster || isBlenderAgent();
-    stageModelControls.hidden = isMaster || inspectingHistory();
+    masterModelControls.hidden = !isMaster || isBlenderAgent() || unified;
+    stageModelControls.hidden = isMaster || inspectingHistory() || unified;
     const globalM = agyStatus.model || tr('CLI默认', 'CLI default');
     const workerDefault = agyStatus.workerModel || agyStatus.model || tr('CLI默认', 'CLI default');
 
@@ -346,20 +346,29 @@ export function initAgySessionsUI(hooks = {}) {
     quickStageModelSelect.disabled = anyBusy;
   }
 
-  let activeCli = null;
+  let activeCli = null, workerCli = null, unified = false;
   async function refreshAgentCli() {
     try {
       const res = await fetch('/api/ai-config', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'cli-list'})});
       const data = await res.json();
-      activeCli = data.clis?.find(c=>c.id===data.activeCli) || null;
-    } catch { activeCli = null; }
+      const resolve = role => {
+        const item = data.clis?.find(c=>c.id===(role?.id || data.activeCli));
+        return item && {...item,model:role?.model || item.model};
+      };
+      unified = !!data.routes;
+      activeCli = resolve(data.routes?.master);
+      workerCli = data.routes?.worker ? resolve(data.routes.worker) : activeCli;
+    } catch { activeCli = workerCli = null; }
+    renderModelSelectors(inspectingHistory() || sessionsState.running || sessionsState.masterRunning || sessionsState.workerRunning);
     renderStatusPill();
   }
   function renderStatusPill() {
-    if (isBlenderAgent()) {
-      statusPill.title = tr('配置本地 CLI 和 API 密钥','Configure local CLI and API keys');
-      statusPill.className = activeCli?.detectedPath ? 'sys-tag ok' : 'sys-tag warn';
-      statusPill.textContent = activeCli ? `${activeCli.detectedPath ? '✓' : '⚠'} ${activeCli.label}${activeCli.model ? ` · ${activeCli.model}` : ''}` : 'Blender Agent CLI';
+    if (isBlenderAgent() || unified) {
+      const current = activeTab==='master' ? activeCli : workerCli;
+      const label = c => c ? `${c.label}${c.model ? ` · ${c.model}` : ''}` : 'CLI · API Keys';
+      statusPill.title = `${tr('主会话','Master')}: ${label(activeCli)}\n${tr('子会话','Worker')}: ${label(workerCli)}`;
+      statusPill.className = current?.detectedPath ? 'sys-tag ok' : 'sys-tag warn';
+      statusPill.textContent = `${current?.detectedPath ? '✓' : '⚠'} ${label(current)}`;
       return;
     }
     statusPill.title = agyStatus.agyPath || agyStatus.configuredPath || tr('点击配置 agy CLI', 'Configure agy CLI');
@@ -565,7 +574,7 @@ export function initAgySessionsUI(hooks = {}) {
     drawer.querySelector('#agyModeLabel').textContent = tr('主会话模式', 'Master mode');
     drawer.querySelector('#agyNodeModeOption').textContent = tr('节点工作流（默认）', 'Node workflow (default)');
     agentHint.hidden = !agent;
-    drawer.querySelector('#agentCliSettings').hidden = !agent;
+    drawer.querySelector('#agentCliSettings').hidden = false;
     renderStatusPill();
     agentHint.textContent = tr(
       '可直接从原画建模，在当前工作区内续跑。节点仅用于展示，不调度节点阶段或 Tripo。',
@@ -691,14 +700,13 @@ export function initAgySessionsUI(hooks = {}) {
           const msg = document.createElement('div');
           msg.textContent = `✖ ${entry.text || 'Error'}`;
           box.append(msg);
-          if (entry.kind === 'error' && (agent || agyStatus.installed === false || (agyStatus.installed && !agyStatus.authenticated))) {
+          if (entry.kind === 'error' && (agent || unified || agyStatus.installed === false || (agyStatus.installed && !agyStatus.authenticated))) {
             const cfgBtn = document.createElement('button');
             cfgBtn.type = 'button';
             cfgBtn.className = 'ng-btn amber';
             cfgBtn.style.marginTop = '6px';
-            cfgBtn.textContent = tr('⚙ 打开 agy CLI 设置 / 登录', '⚙ Open agy CLI Settings');
-            if (agent) cfgBtn.textContent = 'CLI · API Keys';
-            cfgBtn.onclick = () => agent ? hooks.openAiConfig?.() : hooks.openSettings?.('agy');
+            cfgBtn.textContent = 'CLI · API Keys';
+            cfgBtn.onclick = () => hooks.openAiConfig?.();
             box.append(cfgBtn);
           }
           logView.append(box);
@@ -997,9 +1005,9 @@ export function initAgySessionsUI(hooks = {}) {
       val ? tr(`🤖 「${activeTab}」已指定模型 ${val}`, `🤖 [${activeTab}] model: ${val}`) : tr(`🤖 「${activeTab}」已恢复跟随子会话默认`, `🤖 [${activeTab}] model: worker default`)
     );
   };
-  statusPill.onclick = () => isBlenderAgent() ? hooks.openAiConfig?.() : hooks.openSettings?.('agy');
+  statusPill.onclick = () => hooks.openAiConfig?.();
   drawer.querySelector('#agentCliSettings').onclick = () => hooks.openAiConfig?.();
-  window.addEventListener('morphogem-ai-config-changed', () => { if (isBlenderAgent()) void refreshAgentCli(); });
+  window.addEventListener('morphogem-ai-config-changed', refreshAgentCli);
   masterMode.onchange = () => {
     hooks.showAgentFlow?.(isBlenderAgent());
     if (isBlenderAgent()) void refreshAgentCli();

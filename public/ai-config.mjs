@@ -67,7 +67,7 @@ async function post(action, fields = {}) {
   });
   const data = await response.json();
   if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
-  if (['save', 'delete', 'cli-save'].includes(action)) {
+  if (['save', 'delete', 'cli-save', 'cli-routes'].includes(action)) {
     window.dispatchEvent(new CustomEvent('morphogem-ai-config-changed'));
   }
   return data;
@@ -81,7 +81,7 @@ export function openAiConfig() {
   };
   const dialog = el('dialog', null, 'studio-dialog ai-config');
   const header = el('div', null, 'dialog-top');
-  const title = tr('AI 配置', 'AI settings');
+  const title = 'CLI · API Keys';
   dialog.setAttribute('aria-label', title);
   const close = button('×', () => dialog.close());
   close.setAttribute('aria-label', tr('关闭', 'Close'));
@@ -101,9 +101,10 @@ export function openAiConfig() {
 
   let channels, cliData;
   let capability = 'dialogue';
-  const channelTab = button(tr('API 渠道', 'API channels'), () => load(false));
-  const cliTab = button('Blender Agent CLI', () => load(true));
-  tabs.append(channelTab, cliTab);
+  const routeTab = button(tr('会话与生图', 'Sessions & images'), () => load('routes'));
+  const channelTab = button(tr('API 渠道', 'API channels'), () => load('channels'));
+  const cliTab = button(tr('CLI 配置','CLI profiles'), () => load('cli'));
+  tabs.append(routeTab, cliTab, channelTab);
 
   function notify(text = '', error = false) {
     status.textContent = text;
@@ -124,16 +125,18 @@ export function openAiConfig() {
     }
   }
 
-  function load(cli) {
+  function load(tab) {
     run(async () => {
-      channelTab.setAttribute('aria-pressed', String(!cli));
-      cliTab.setAttribute('aria-pressed', String(cli));
+      channelTab.setAttribute('aria-pressed', String(tab==='channels'));
+      cliTab.setAttribute('aria-pressed', String(tab==='cli'));
+      routeTab.setAttribute('aria-pressed', String(tab==='routes'));
       sidebar.replaceChildren();
       editor.replaceChildren();
       channels ??= await post('list');
-      if (cli) {
+      if (tab!=='channels') {
         cliData = await post('cli-list');
-        renderCli(cliData.activeCli);
+        if (tab==='routes') renderRoutes();
+        else renderCli(cliData.activeCli);
       } else {
         renderChannels();
       }
@@ -260,7 +263,93 @@ export function openAiConfig() {
     pair.append(field(tr('渠道名称', 'Channel name'), name), field(tr('接口协议', 'Protocol'), protocol));
     const modelRow = el('div', null, 'aic-model');
     modelRow.append(field(tr('模型', 'Model'), model), fetchModels, models);
-    editor.append(pair, field(tr('接口地址', 'Base URL'), baseUrl), keyField, modelRow, flags, actions);
+    editor.append(pair, field(tr('接口地址', 'Base URL'), baseUrl), keyField, modelRow);
+    if (current?.protocol==='gemini_image' && current.model==='gemini-2.5-flash-image-preview') {
+      editor.append(el('small',tr('旧预览模型可能返回 404。请获取模型列表，选择 gemini-2.5-flash-image 或其他可用生图模型并保存。','The old preview model may return 404. Fetch models, select gemini-2.5-flash-image or another available image model, then save.')));
+    }
+    editor.append(flags,actions);
+  }
+
+  function modelPicker(key, getId, value, placeholder) {
+    const row = el('div', null, 'aic-model');
+    const model = input(value, placeholder);
+    const list = el('select');
+    list.id = `aic-${key}-models`;
+    list.hidden = true;
+    list.style.gridColumn = '1 / -1';
+    list.setAttribute('aria-label',tr('可用模型','Available models'));
+    list.onchange = ()=>{if (list.value) model.value = list.value;};
+    model.oninput = ()=>{list.value = '';};
+    const fetchModels = button(tr('获取模型','Get models'), () => run(async () => {
+      const {models} = await post('cli-models',{id:getId()});
+      list.replaceChildren(option('',tr('选择可用模型…','Select available model…')),...models.map(name=>option(name,name)));
+      list.hidden = !models.length;
+      return models.length ? tr(`获取到 ${models.length} 个模型。`,`${models.length} models found.`)
+        : tr('CLI 未返回模型列表，可手动填写模型 ID。','No model list returned. Enter a model ID manually.');
+    }));
+    row.append(field(tr('模型 ID','Model ID'),model),fetchModels,list);
+    return {row,model,reset:()=>{model.value='';list.hidden=true;list.replaceChildren();}};
+  }
+
+  function renderRoutes() {
+    sidebar.replaceChildren(el('h3',tr('本机设置','Local settings')),el('small',tr('适用于节点工作流与 Blender Agent 的并行部件。模型留空使用对应 CLI 配置。','Applies to node workflows and parallel Blender Agent parts. Blank models use the CLI profile.')));
+    if (!cliData.routes) sidebar.append(el('small',tr('尚未保存统一设置，当前沿用旧配置。','Legacy settings remain active until you save.')));
+    function role(key,label,initial) {
+      const pair = el('div',null,'aic-pair');
+      const select = el('select');
+      if (key==='worker') select.append(option('',tr('跟随主会话','Follow master')));
+      for (const c of cliData.clis) {
+        const item = option(c.id,c.label+(c.detectedPath?'':tr(' · 未检测到',' · Not detected')));
+        item.disabled = !c.detectedPath;
+        select.append(item);
+      }
+      select.value = initial?.id ?? '';
+      const picker = modelPicker(key,()=>select.value,initial?.model,'');
+      function sync() {
+        picker.row.inert = !select.value;
+        picker.model.placeholder = cliData.clis.find(c=>c.id===select.value)?.model || tr('默认','Default');
+      }
+      select.onchange = ()=>{picker.reset(); sync();};
+      sync();
+      pair.append(field(label,select),picker.row);
+      editor.append(pair);
+      return ()=>select.value ? {id:select.value,model:picker.model.value.trim()} : null;
+    }
+    const roles = cliData.routes || cliData.suggested;
+    const master = role('master',tr('主会话','Master'),roles?.master || {id:cliData.activeCli});
+    const worker = role('worker',tr('子会话','Worker'),roles?.worker);
+    editor.append(el('h3',tr('生图顺序','Image generation order')),el('small',tr('从上到下调用。429 / 额度用尽立即切换，连续两次 503 后切换。API 可能计费。','Runs top to bottom. Switch on quota/429 or two consecutive 503s. API calls may incur charges.')));
+    const choices = new Map();
+    for (const c of cliData.clis) if (c.detectedPath && ['antigravity','codex'].includes(c.id)) choices.set(`cli:${c.id}`,c.label);
+    for (const p of channels.providers) if (p.enabled && p.configured && p.capability==='image' && p.model && ['gemini_image','openai_image'].includes(p.protocol)) choices.set(`api:${p.id}`,`API · ${p.name} · ${p.model}`);
+    const order = [...(cliData.images || [])];
+    const rows = el('div');
+    function draw() {
+      rows.replaceChildren();
+      if (!order.length) rows.append(el('small',tr('默认：当前 Codex / agy 优先，限额时使用匹配的已启用生图 API。','Default: current Codex / agy, then its matching enabled image API on capacity errors.')));
+      order.forEach((key,i)=>{
+        const row = el('div',null,'aic-row');
+        row.append(el('span',`${i+1}. ${choices.get(key) || tr('渠道不可用','Channel unavailable')}`));
+        if (i) row.append(button(tr('上移','Move up'),()=>{order.splice(i-1,0,...order.splice(i,1));draw();}));
+        row.append(button(tr('移除','Remove'),()=>{order.splice(i,1);draw();}));
+        rows.append(row);
+      });
+      const add = el('select');
+      add.append(option('',tr('＋ 添加生图渠道','＋ Add image channel')));
+      for (const [key,label] of choices) if (!order.includes(key)) add.append(option(key,label));
+      add.disabled = add.options.length===1;
+      add.onchange = ()=>{if(add.value) order.push(add.value);draw();};
+      rows.append(add);
+    }
+    draw();
+    const actions = el('div',null,'aic-row aic-actions');
+    actions.append(button(tr('保存会话与生图','Save sessions & images'),()=>run(async()=>{
+      cliData = await post('cli-routes',{master:master(),worker:worker(),images:order.length ? order : null});
+      editor.replaceChildren();
+      renderRoutes();
+      return tr('已保存，下次启动会话时生效。','Saved for the next session.');
+    }),'primary'));
+    editor.append(rows,actions);
   }
 
   function renderCli(id) {
@@ -275,10 +364,10 @@ export function openAiConfig() {
     }
     if (!current) return notify(tr('没有可用的 CLI', 'No CLI available'), true);
     const path = input(current.path, current.detectedPath || tr('本地可执行文件路径', 'Local executable path'));
-    const model = input(current.model, tr('留空使用 CLI 默认模型', 'Leave blank for the CLI default'));
-    editor.append(el('h3', current.label), el('small', tr('保存后，选中的 CLI 将成为本地 Blender Agent 的默认工具，不影响原有节点。', 'Saving sets the default CLI for the local Blender Agent only. Existing nodes are unaffected.')),
+    const {model,row} = modelPicker('profile',()=>current.id,current.model,tr('留空使用 CLI 默认模型','Leave blank for CLI default'));
+    editor.append(el('h3', current.label), el('small', tr('改动路径或绑定后请先保存，再获取模型。主、子会话在「会话与生图」分配。','Save changes to the path or binding before fetching models. Assign roles in Sessions & images.')),
       field(tr('可执行文件路径', 'Executable path'), path, current.detectedPath ? tr(`检测到：${current.detectedPath}`, `Detected: ${current.detectedPath}`) : tr('未自动检测到', 'Not detected')),
-      field(tr('模型', 'Model'), model));
+      row);
     const args = el('textarea');
     if (current.id === 'custom') {
       args.rows = 3;
@@ -296,7 +385,7 @@ export function openAiConfig() {
     editor.append(field(tr('绑定渠道 Key（可选）', 'Channel key (optional)'), provider,
       tr('仅支持 PATH 检测到的 CLI 和协议匹配的官方对话渠道。绑定后该程序可读取密钥，请确认路径可信。', 'Requires a CLI detected on PATH and an official chat endpoint. Verify the executable before granting it access to the key.')));
     const actions = el('div', null, 'aic-row aic-actions');
-    actions.append(button(tr('保存并设为默认', 'Save as default'), () => run(async () => {
+    actions.append(button(tr('保存 CLI 配置', 'Save CLI profile'), () => run(async () => {
       let argv = [];
       if (current.id === 'custom') {
         try { argv = JSON.parse(args.value.trim() || '[]'); } catch { argv = null; }
@@ -304,12 +393,13 @@ export function openAiConfig() {
           throw new Error(tr('参数必须是 JSON 字符串数组', 'Arguments must be a JSON array of strings'));
         }
       }
-      cliData = await post('cli-save', {id: current.id, path: path.value.trim(), model: model.value.trim(), args: argv, providerId: provider.value});
-      renderCli(cliData.activeCli);
-      return tr('Blender Agent 默认 CLI 已保存', 'Default Blender Agent CLI saved');
+      cliData = await post('cli-save', {id: current.id, activate:false, path: path.value.trim(), model: model.value.trim(), args: argv, providerId: provider.value});
+      renderCli(current.id);
+      return tr('CLI 配置已保存', 'CLI profile saved');
     }), 'primary'));
     editor.append(actions);
+    if (current.id==='antigravity') window.dispatchEvent(new CustomEvent('morphogem-agy-profile',{detail:{editor,unified:!!cliData.routes}}));
   }
 
-  load(false);
+  load('routes');
 }

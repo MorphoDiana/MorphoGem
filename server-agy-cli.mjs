@@ -12,7 +12,7 @@ import {unpackProject} from './public/mgem-project.mjs';
 import {createBlenderRun,agentWorkspaceKey} from './server-blender-agent.mjs';
 import {deriveLowPoly} from './scripts/agent-model-plan.mjs';
 import {readAgentTrace,readAgentTraceImage,readAgentTraceModel} from './server-agent-trace.mjs';
-import {activeAgent, agentEnvironment, agentInvocation} from './server-agent-config.mjs';
+import {activeAgent, agentEnvironment, agentInvocation, agyProfilePath} from './server-agent-config.mjs';
 import {
   AGY_MASTER_SESSION_META,
   AGY_STAGE_IDS,
@@ -217,7 +217,8 @@ function buildSpawnSpec(agyBin, args, spawnOpts = {}) {
     return {
       command: process.execPath,
       args: [agyBin, ...args],
-      options: {...spawnOpts, shell: false, windowsHide: true},
+      options: {...spawnOpts, shell: false, windowsHide: true,
+        ...(process.versions.electron ? {env:{...(spawnOpts.env || process.env),ELECTRON_RUN_AS_NODE:'1'}} : {})},
     };
   }
   if (process.platform === 'win32' && /\.(cmd|bat)$/.test(lower)) {
@@ -321,7 +322,8 @@ export function resolveEffectiveAgyModelConfig(sysCfg = {}, roleOrStage = 'maste
 
 export async function probeAgyCliStatus() {
   const settings = await readSystemSettings();
-  const agyPath = await findAgyCliExecutable(settings);
+  const profilePath = await agyProfilePath();
+  const agyPath = profilePath ?? await findAgyCliExecutable(settings);
   const installCommand = process.platform === 'win32'
     ? 'irm https://antigravity.google/cli/install.ps1 | iex'
     : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
@@ -338,7 +340,7 @@ export async function probeAgyCliStatus() {
     architecture: 'master-dispatch',
     installed: Boolean(agyPath),
     agyPath: agyPath || '',
-    configuredPath: settings.agyCliPath || '',
+    configuredPath: profilePath ?? (settings.agyCliPath || ''),
     version: '',
     authenticated: false,
     authStatusMessage: '',
@@ -715,10 +717,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     agent = null,
   }) {
     const agyBin = agent?.bin || await findAgyCliExecutable();
-    const imageCli = agent?.id ?? (['split','views'].includes(stageId) ? 'antigravity' : null);
-    if (['codex','antigravity'].includes(imageCli)) {
+    const imageCli = agent?.configuredImages ? 'configured' : agent?.id ?? (['split','views'].includes(stageId) ? 'antigravity' : null);
+    const useImages = ['configured','codex','antigravity'].includes(imageCli);
+    if (useImages) {
       const imageTool = path.join(appRoot,'scripts','agent-image.mjs');
-      prompt += `\nFor EVERY AI image generation (including splits, designs and views), use ONLY node "${imageTool}" ${imageCli} request.json, not your own image tool or API. Write a JSON file next to the desired output: {"prompt":"visual instructions for one image","references":["relative/path/to/source.png"],"output":"new-name.png"}. References resolve relative to request.json; use [] for text-only. Use a fresh output filename. This command tries the CLI first and handles quota fallback. On failure report the error, never retry automatically. Inspect the resulting PNG before using it.`;
+      prompt += `\nFor EVERY AI image generation (including splits, designs and views), use ONLY node "${imageTool}" ${imageCli} request.json, not your own image tool or API. Write a JSON file next to the desired output: {"prompt":"visual instructions for one image","references":["relative/path/to/source.png"],"output":"new-name.png"}. References resolve relative to request.json; use [] for text-only. Use a fresh output filename. This command handles the configured image channels and quota fallback. On failure report the error, never retry automatically. Inspect the resulting PNG before using it.`;
     }
     const external = agent && agent.id !== 'antigravity' ? agentInvocation(agent,prompt) : null;
     const redact = text => agent?.secret ? text.replaceAll(agent.secret.value,'[redacted]') : text;
@@ -746,7 +749,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     const originUrl = typeof getServerOrigin === 'function' ? String(getServerOrigin() || '').trim() : '';
     const childEnv = agent ? agentEnvironment(agent,process.env) : {...process.env};
-    const imageTurn = ['codex','antigravity'].includes(imageCli) ? path.join(tmpdir(),`mg-turn-${crypto.randomUUID()}`) : null;
+    const imageTurn = useImages ? path.join(tmpdir(),`mg-turn-${crypto.randomUUID()}`) : null;
     if (imageTurn) {
       childEnv.MORPHOGEM_IMAGE_TURN = imageTurn;
       childEnv.MORPHOGEM_IMAGE_ROOT = projectDir;
@@ -762,7 +765,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     if (partDraft && agent?.id === 'codex') external.args.splice(1,0,'--add-dir',extraEnv.MORPHOGEM_AGENT_DIR);
     const spec = buildSpawnSpec(agyBin, external?.args || cliArgs, {
-      cwd: partDraft || (external ? extraEnv.MORPHOGEM_AGENT_DIR : projectDir),
+      cwd: partDraft || (external && extraEnv?.MORPHOGEM_AGENT_DIR) || projectDir,
       detached: Boolean(partDraft && process.platform !== 'win32'),
       ...(external && timeoutSec > 0 ? {timeout:timeoutSec*1000} : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1272,13 +1275,15 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     try {
       const sysCfg = await readSystemSettings();
-      const agent = blenderAgent ? await activeAgent(findAgyCliExecutable) : null;
-      const {model: effModel, effort: effEffort} = agent ? {model:agent.model, effort:''}
-        : resolveEffectiveAgyModelConfig(sysCfg, 'master', {model, effort});
+      const agent = await activeAgent(findAgyCliExecutable,'master',blenderAgent);
+      let partAgent;
+      const legacy = resolveEffectiveAgyModelConfig(sysCfg, 'master', {model, effort});
+      const {model: effModel, effort: effEffort} = agent ? {model:agent.model, effort:agent.id==='antigravity' ? legacy.effort : ''} : legacy;
       if (agent && masterSession.agentIdentity !== agent.identity) {
         masterSession.conversationId = '';
         masterSession.agentIdentity = agent.identity;
       }
+      masterSession.lastCli = agent?.id || 'antigravity';
       masterSession.lastModel = effModel;
       masterSession.lastEffort = effEffort;
       const autoApprove = sysCfg.agyAutoApprove !== false;
@@ -1351,8 +1356,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         if (direct && !turn.response.includes(GOAL_WAITING_USER_MARKER)) {
           const batch = await direct.fanOut(async ({partId,folder,prompt,env}) => {
             assertRunCurrent(masterRun);
-            appendSessionLog('master',{kind:'system',text:`Blender Agent · ${partId} · ${locale==='en'?'Building':'并行制作中'}`});
-            await runSingleAgyTurn({...common,prompt,partDraft:folder,extraEnv:env});
+            const worker = await (partAgent ??= activeAgent(findAgyCliExecutable,'worker'));
+            assertRunCurrent(masterRun);
+            appendSessionLog('master',{kind:'system',text:`Blender Agent · ${partId} · ${worker.id} ${worker.model} · ${locale==='en'?'Building':'并行制作中'}`});
+            const workerEffort = worker.id==='antigravity' ? resolveEffectiveAgyModelConfig(sysCfg,'worker').effort : '';
+            await runSingleAgyTurn({...common,agent:worker,model:worker.model,effort:workerEffort,prompt,partDraft:folder,extraEnv:env});
           }, state => {
             masterRun.parallel = state;
             masterRun.traceBase = state.baseId;
@@ -1871,7 +1879,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       sess.lastPrompt = trimText(prompt);
 
       const sysCfg = await readSystemSettings();
-      const {model: effModel, effort: effEffort} = resolveEffectiveAgyModelConfig(sysCfg, activeStage, {model, effort});
+      const agent = await activeAgent(findAgyCliExecutable,'worker',false);
+      const legacy = resolveEffectiveAgyModelConfig(sysCfg, activeStage, {model, effort});
+      const {model: effModel, effort: effEffort} = agent ? {model:agent.model,effort:agent.id==='antigravity' ? legacy.effort : ''} : legacy;
+      if (agent && sess.agentIdentity !== agent.identity) {
+        sess.conversationId = '';
+        sess.agentIdentity = agent.identity;
+      }
+      sess.lastCli = dispatchRec.cli = agent?.id || 'antigravity';
       sess.lastModel = effModel;
       sess.lastEffort = effEffort;
       dispatchRec.model = effModel;
@@ -1881,6 +1896,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
       await runSingleAgyTurn({
         stageId: activeStage,
+        agent,
         projectDir,
         prompt,
         convId: sess.conversationId,

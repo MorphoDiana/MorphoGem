@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {createNewProject,packProject,unpackProject} from '../public/mgem-project.mjs';
-import {createAgySessionManager} from '../server-agy-cli.mjs';
+import {createAgySessionManager,findAgyCliExecutable} from '../server-agy-cli.mjs';
+import {cliConfig} from '../server-agent-config.mjs';
 import {createBlenderRun} from '../server-blender-agent.mjs';
 import {verifyJoin} from '../scripts/agent-route.mjs';
 import {runPartPool} from '../scripts/agent-parallel.mjs';
@@ -156,6 +157,24 @@ test('CLI success without a verified branch cannot trigger assembly or replace m
   assert.equal((await events()).length,12);
   assert.equal((await readSelection(dir)).stage,'bom');
   assert.equal((await mgr.getSessionsSnapshot()).master.conversationId,'master-only');
+});
+
+test('unified routing isolates Codex part workers from the agy planner and sends the selected model',async t=>{
+  const {run,events,projectDir,mgr}=await masterFixture(t,'missing');
+  const file=path.join(projectDir,'worker.mjs');
+  await fs.writeFile(file,`import fs from 'node:fs/promises';import path from 'node:path';
+    let text='';for await(const c of process.stdin)text+=c;
+    if(process.argv[2]!=='exec'||process.argv[process.argv.indexOf('--model')+1]!=='worker-2'||!text.includes('configured request.json')) throw Error('wrong invocation');
+    await fs.appendFile(path.join(process.env.MORPHOGEM_AGENT_DIR,'events'),'codex '+process.env.MORPHOGEM_PART_ID+'\\n');
+    console.log('done');`);
+  await cliConfig('cli-save',{id:'codex',path:file,model:'base',activate:false},findAgyCliExecutable);
+  await cliConfig('cli-routes',{master:{id:'antigravity',model:'planner'},worker:{id:'codex',model:'worker-2'},images:['cli:codex']},findAgyCliExecutable);
+  await assert.rejects(run(),/Assembly blocked/);
+  // Missing checkpoints trigger exactly one retry, also on the worker route.
+  assert.deepEqual((await events()).sort(),parts.flatMap(p=>['codex '+p.id,'codex '+p.id]));
+  const {master}=await mgr.getSessionsSnapshot();
+  assert.equal(master.lastModel,'planner');
+  assert.equal(master.conversationId,'master-only');
 });
 
 test('stop kills all active part CLIs and leaves queued branches untouched',async t=>{

@@ -33,7 +33,7 @@ const templates = [
   template('local_ollama', 'Ollama / LM Studio', 'http://127.0.0.1:11434/v1', 'qwen2.5:14b', 'ollama'),
   template('vision_compat', 'OpenAI 视觉兼容', openai, 'gpt-4o', 'openai', 'multimodal'),
   template('openai_image_official', 'OpenAI Image', openai, 'gpt-image-1', 'openai_image', 'image'),
-  template('gemini_image_official', 'Gemini Image', google, 'gemini-2.5-flash-image-preview', 'gemini_image', 'image'),
+  template('gemini_image_official', 'Gemini Image', google, 'gemini-2.5-flash-image', 'gemini_image', 'image'),
   template('mcp_image_custom', 'MCP 生图 (HTTP)', 'http://127.0.0.1:8188/mcp', 'generate_image', 'mcp_image', 'image'),
 ];
 function builtin(id, name, source, overrides = {}) {

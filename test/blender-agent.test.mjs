@@ -36,11 +36,13 @@ async function fixture(t) {
     const prompt=JSON.parse(data).message.content;
     const dir=process.env.MORPHOGEM_AGENT_DIR, run=process.env.MORPHOGEM_AGENT_RUN;
     await fs.appendFile('calls',JSON.stringify({dir,prompt,resumed:process.argv.includes('--conversation')})+'\\n');
-    if (dir && prompt.endsWith('User: build cube')) {
+    // Image routing instructions may follow the user line.
+    const lines = prompt.split(/\\r?\\n/);
+    if (dir && lines.includes('User: build cube')) {
       await fs.writeFile(path.join(dir,'build.py'),'bpy.ops.mesh.primitive_cube_add(size=1)');
       await (await import(${JSON.stringify(agentUrl)})).agentCommand(dir,run,'build');
     }
-    if (dir && prompt.endsWith('User: restore')) {
+    if (dir && lines.includes('User: restore')) {
       const {agentCommand,readSelection}=await import(${JSON.stringify(agentUrl)});
       await agentCommand(dir,run,'select',(await readSelection(dir)).id);
     }

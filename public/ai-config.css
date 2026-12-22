@@ -23,6 +23,17 @@ dialog.studio-dialog.ai-config {
   scrollbar-width: thin;
 }
 .ai-config .aic-side { padding: 10px; background: var(--bg-topbar); }
+.ai-config .aic-side > small { margin-top: 10px; }
+.ai-config .aic-side:has(> h3) { display: block; }
+.ai-config .aic-model[inert] { opacity: .45; }
+.ai-config .aic-status { position: sticky; bottom: 0; background: var(--bg-surface); }
+.ai-config .aic-status:empty { min-height: 0; padding: 0; }
+.ai-config .aic-pair > .aic-model { min-width: 0; }
+.ai-config .aic-editor > div > .aic-row { margin-bottom: 6px; }
+.ai-config .aic-row > span:first-child { flex: 1; min-width: 0; }
+.ai-config .settings-agy-box { overflow: auto; }
+.ai-config .settings-agy-box > summary { cursor: pointer; }
+.ai-config .settings-agy-box.unified :is([data-legacy-agy], #agyStageModelsDetails, #agyStageModelsDetails + div) { display: none !important; }
 .ai-config .aic-side hr { border: 0; border-top: 1px solid var(--border-strong); margin: 10px 0; }
 .ai-config .aic-editor { display: flex; flex-direction: column; gap: 14px; padding: 18px; }
 .ai-config .aic-editor > * { flex: none; }

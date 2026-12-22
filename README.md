@@ -37,6 +37,14 @@
 
 > 📌 **详细图文与进阶技巧请查阅**：**[📖 中文完整教程 (TUTORIAL.zh-CN.md)](docs/TUTORIAL.zh-CN.md)** | **[📖 English Guide (TUTORIAL.en.md)](docs/TUTORIAL.en.md)**
 
+### CLI · API Keys：会话与生图 | Sessions & images
+
+- 打开 **设置 → CLI · API Keys**。在「CLI 配置」保存路径与可选的官方对话 Key 绑定；不绑定时使用本机 CLI 登录。「API 渠道」单独管理生图 Key，不能用对话 Key 代替。
+- 「会话与生图」分别选择主、子会话的 CLI，点击「获取模型」或手填 ID。支持直接读取 agy、Codex、OpenCode 的模型列表。子会话可跟随主会话，也可选择同一 CLI 的不同模型。保存后同时用于节点派发与 Blender Agent 并行部件；旧设置在首次保存前继续生效。
+- 只添加一个渠道即可限定为仅 CLI 或仅 API。添加多个时由上至下尝试，例如 **agy → Codex → Gemini Image API**。遇 429 或明确额度耗尽立即顺延；有备用渠道时，503 短暂退避后重试一次，仍为 503 再顺延。认证失败、超时、内容限制或图片校验失败不会触发换渠道。API 可能计费。留空沿用 Codex / agy 优先、匹配生图 API 备用的旧规则。
+
+*In Settings → CLI · API Keys, save CLI paths and optional key bindings, then choose master and worker profiles under Sessions & images. Fetch model IDs from agy, Codex or OpenCode, or enter them manually. Saved roles cover node dispatch and Blender Agent parts. Add only the image channels you want to authorize, in priority order. Quota/429 advances immediately; a 503 retries once before advancing. Other failures stop. API calls may incur charges.*
+
 ### Blender Agent：并行拆件与后台运行 | Parallel parts and background tasks
 
 - 切换 **Agent 流程 / 节点图** 时，主会话模式自动跟随。在 Agent 输入卡或主会话输入框选择参考图，点 **建模配置** 即可原地修改工程参数。

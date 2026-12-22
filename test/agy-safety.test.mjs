@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {Readable} from 'node:stream';
-import {createAgySessionManager} from '../server-agy-cli.mjs';
+import {createAgySessionManager,findAgyCliExecutable} from '../server-agy-cli.mjs';
+import {cliConfig} from '../server-agent-config.mjs';
 import {createNewProject, packProject} from '../public/mgem-project.mjs';
 import {ensureNodeGraph, registerGraphDocument, resolveUpstreamMeshNode} from '../public/node-graph.mjs';
 import {GOAL_COMPLETE_MARKER} from '../public/node-graph-prompts.mjs';
@@ -61,6 +62,28 @@ async function fixture(t, onTaskFinished) {
   t.after(() => mgr.close());
   return {mgr, sessionMgr, state, active, save, model, sc, mode: value => fs.writeFile(path.join(directory, 'mode'), value)};
 }
+
+test('node master and direct worker use separate saved profiles; invalid routes cannot replace them', async t=>{
+  const {mgr,active,model}=await fixture(t);
+  const bin=path.join(active.directory,'codex.mjs');
+  await fs.writeFile(bin,`for await (const c of process.stdin) {} console.log('worker:'+process.argv[process.argv.indexOf('--model')+1]);`);
+  const config=(action,body)=>cliConfig(action,body,findAgyCliExecutable);
+  await config('cli-save',{id:'codex',path:bin,model:'default',activate:false});
+  const routes={master:{id:'antigravity',model:'primary'},worker:{id:'codex',model:'secondary'}};
+  await config('cli-routes',routes);
+  for (const invalid of [{worker:{id:'bad'}},{worker:{id:'codex',model:'--help'}},{images:['api:tripo_api']},{images:['cli:codex','cli:codex']}]) {
+    await assert.rejects(config('cli-routes',{...routes,...invalid}));
+  }
+  const first=await mgr.runMasterSession({userMessage:'test'});
+  assert.equal(first.session.lastModel,'primary');
+  const work=()=>mgr.runStageSession({stage:'clay',targetNodeIds:[model.id],reuseSession:true});
+  assert.equal((await work()).session.lastResponse,'worker:secondary');
+  await config('cli-routes',{master:{id:'codex',model:'shared'}});
+  assert.equal((await work()).session.lastResponse,'worker:shared');
+  const next=await mgr.runMasterSession({userMessage:'test'});
+  assert.equal(next.session.conversationId,'');
+  assert.equal(next.session.lastResponse,'worker:shared');
+});
 
 test('Goal rejects an unreadable post-turn archive rather than accepting the completion marker', async t => {
   const {mgr, sessionMgr, active} = await fixture(t);

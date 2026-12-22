@@ -96,7 +96,7 @@ export async function startMorphoGemServer({
         try { body = await readJsonBody(req, 64 * 1024); }
         catch { return sendJson(400, {error:'Invalid configuration request'}); }
         const action = body?.action;
-        const cli = action === 'cli-list' || action === 'cli-save';
+        const cli = ['cli-list','cli-save','cli-routes','cli-models'].includes(action);
         if (!cli && !['list','save','delete','models','test'].includes(action)) return sendJson(400, {error:'Unknown action'});
         try {
           const data = cli ? await cliConfig(action,body,findAgyCliExecutable) : await aiKeys(action,body);

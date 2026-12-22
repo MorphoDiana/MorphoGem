@@ -201,24 +201,22 @@ export function initModAndSystemUI(hooks) {
       desktopBridge.getState().then(syncUpdateUI);
     }
 
-    // --- 1b. Mount In-App agy CLI Configuration Box right before .settings-project ---
-    const agyBox = document.createElement('div');
+    // Keep login/status and pre-migration preferences in the Antigravity profile.
+    const agyBox = document.createElement('details');
     agyBox.className = 'settings-engine-box settings-agy-box';
     agyBox.innerHTML = `
+      <summary>Antigravity · 登录与权限 / Login & permissions</summary>
       <div class="settings-sec-head">
-        <h3>🤖 Antigravity CLI (agy) 软件内执行引擎</h3>
+        <h3>Antigravity CLI (agy)</h3>
         <span id="agyStatusTag" class="sys-tag warn">检测中…</span>
       </div>
-      <p class="small-note" style="margin:4px 0 8px;line-height:1.5">
-        所有拆图、多视图、白模、展 UV 上色与视觉打分均在软件内通过本机 <code>agy</code> CLI 分会话直连执行，无需外部 Agent 跨软件复制粘贴。
-      </p>
-      <div class="blender-path-row">
+      <div class="blender-path-row" data-legacy-agy>
         <input type="text" id="agyPathInput" class="ng-input" placeholder="例如：%LOCALAPPDATA%\\agy\\bin\\agy.exe（留空则自动从 PATH 探测）" autocomplete="off">
         <button type="button" id="browseAgyBtn" class="ng-btn" hidden>📂 浏览…</button>
         <button type="button" id="saveAgyBtn" class="ng-btn primary">校验并保存</button>
       </div>
       <div style="display:flex;align-items:center;gap:8px;margin-top:7px;flex-wrap:wrap">
-        <button type="button" id="scanAgyBtn" class="ng-btn">🔍 扫描 agy</button>
+        <button type="button" id="scanAgyBtn" class="ng-btn" data-legacy-agy>🔍 扫描 agy</button>
         <button type="button" id="agyRefreshBtn" class="ng-btn">↻ 刷新状态</button>
         <button type="button" id="agyLoginBtn" class="ng-btn cyan">🔑 agy login 登录授权</button>
         <span id="agySaveMsg" style="font-size:11.5px;color:#94a3b8"></span>
@@ -228,13 +226,13 @@ export function initModAndSystemUI(hooks) {
         未检测到本机 <code>agy</code> CLI？可在 PowerShell 运行：<code id="agyInstallCmdText" style="user-select:all">irm https://antigravity.google/cli/install.ps1 | iex</code>
       </div>
       <div style="display:grid;grid-template-columns:1fr 130px auto auto;gap:8px;align-items:end;margin-top:10px">
-        <label class="ng-field">
+        <label class="ng-field" data-legacy-agy>
           <span>全局默认模型 (--model)</span>
           <select id="agyModelSelect" class="ng-select" style="width:100%">
             <option value="">默认模型（跟随 agy CLI 配置）</option>
           </select>
         </label>
-        <label class="ng-field">
+        <label class="ng-field" data-legacy-agy>
           <span>全局推理深度 (--effort)</span>
           <select id="agyEffortSelect" class="ng-select" style="width:100%">
             <option value="">默认</option>
@@ -249,7 +247,7 @@ export function initModAndSystemUI(hooks) {
         </label>
         <button type="button" id="agySavePrefsBtn" class="ng-btn emerald">保存策略</button>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 115px 1fr 115px;gap:8px;align-items:end;margin-top:9px;padding-top:9px;border-top:1px dashed rgba(148,163,184,.22)">
+      <div data-legacy-agy style="display:grid;grid-template-columns:1fr 115px 1fr 115px;gap:8px;align-items:end;margin-top:9px;padding-top:9px;border-top:1px dashed rgba(148,163,184,.22)">
         <label class="ng-field">
           <span>🧠 主控会话模型（调度官）</span>
           <select id="agyMasterModelSelect" class="ng-select" style="width:100%"></select>
@@ -297,7 +295,11 @@ export function initModAndSystemUI(hooks) {
         <button type="button" id="agyAddCustomModelBtn" class="ng-btn">+ 添加模型选项</button>
       </div>
     `;
-    settingsProject.before(agyBox);
+    window.addEventListener('morphogem-agy-profile', ({detail}) => {
+      agyBox.classList.toggle('unified',detail.unified);
+      detail.editor.append(agyBox);
+      void refreshAgySettingsUI();
+    });
 
     const agyStatusTag = agyBox.querySelector('#agyStatusTag');
     const agyPathInput = agyBox.querySelector('#agyPathInput');

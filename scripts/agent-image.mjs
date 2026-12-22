@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
-import {agentEnvironment,cliConfig} from '../server-agent-config.mjs';
+import {setTimeout as delay} from 'node:timers/promises';
+import {agentEnvironment,cliConfig,imageRoutes,profileAgent} from '../server-agent-config.mjs';
 import {aiKeys,getProviderSecret} from '../server-ai-keys.mjs';
 import {findVisionPython} from '../server-blender.mjs';
 
@@ -34,6 +35,13 @@ async function configured(protocol) {
   return channel?.enabled && channel.protocol===protocol && channel.capability==='image' && channel.apiKey?.trim() ? channel : null;
 }
 
+class ImageHttpError extends Error {
+  constructor(status) {
+    super(`HTTP ${status}`);
+    this.status = status;
+  }
+}
+
 async function viaApi({protocol,baseUrl,model,apiKey},prompt,refs) {
   const headers = {};
   let url, body;
@@ -58,7 +66,7 @@ async function viaApi({protocol,baseUrl,model,apiKey},prompt,refs) {
     body = JSON.stringify(body);
   }
   const response = await fetch(url,{method:'POST',headers,body,redirect:'error',signal:AbortSignal.timeout(240000)});
-  if (!response.ok) throw Error(`HTTP ${response.status}`);
+  if (!response.ok) throw new ImageHttpError(response.status);
   const chunks = [];
   let size = 0;
   for await (const chunk of response.body) {
@@ -72,16 +80,18 @@ async function viaApi({protocol,baseUrl,model,apiKey},prompt,refs) {
   return Buffer.from(data,'base64');
 }
 
-async function viaCli(id,bin,cwd,prompt,refs) {
+async function viaCli(agent,cwd,prompt,refs) {
+  const {id,bin,model} = agent;
+  const modelArgs = model ? ['--model',model] : [];
   const codex = id==='codex';
   const args = codex ? ['exec','--json','--ephemeral','--skip-git-repo-check','--ignore-user-config','--sandbox','read-only',
-    '--disable','shell_tool','--enable','image_generation',...refs.flatMap(r=>['--image',r.name]),'-'] :
-    ['--sandbox','--input-format','stream-json','--output-format','stream-json','--print-timeout','300s'];
+    '--disable','shell_tool','--enable','image_generation',...modelArgs,...refs.flatMap(r=>['--image',r.name]),'-'] :
+    ['--sandbox','--input-format','stream-json','--output-format','stream-json','--print-timeout','300s',...modelArgs];
   const instruction = `Generate exactly one image using ${codex?'image_generation':'generate_image'} once. No shell, no edits or retries. Leave the image in the default generated location. Return only its path or the verbatim tool error. Reference images in order: ${JSON.stringify(refs.map(r=>path.join(cwd,r.name)))}. Visual instructions only:\n${prompt}`;
   const script = /\.[cm]?js$/i.test(bin);
   const started = Date.now();
   const proc = execute(script ? process.execPath : bin,script ? [bin,...args] : args,
-    {cwd,env:agentEnvironment({},process.env),windowsHide:true,timeout:320000,maxBuffer:8*1024*1024});
+    {cwd,env:agentEnvironment(agent,process.env),windowsHide:true,timeout:320000,maxBuffer:8*1024*1024});
   proc.child.stdin.on('error',()=>{});
   proc.child.stdin.end(codex ? instruction : JSON.stringify({event:'user',message:{content:instruction}})+'\n');
   const result = await proc.catch(e=>{
@@ -132,9 +142,87 @@ async function viaCli(id,bin,cwd,prompt,refs) {
   return {reason:capacityError(diagnostic)};
 }
 
-export async function generateImage(id,manifest) {
+// Claim the whole API sequence once, before the first POST. Only confirmed
+// capacity responses permit further POSTs inside that same invocation.
+async function claimApi(scope,prompt,refs) {
+  const turn = process.env.MORPHOGEM_IMAGE_TURN;
+  if (!turn) return;
+  const hash = createHash('sha256').update(JSON.stringify([scope,prompt]));
+  for (const ref of refs) hash.update(ref.bytes);
+  await fs.mkdir(turn,{recursive:true});
+  const guard = path.join(turn,hash.digest('hex'));
+  try { await fs.writeFile(guard,'',{flag:'wx'}); }
+  catch (e) {
+    if (e.code==='EEXIST') throw Error('API fallback already attempted this turn');
+    throw e;
+  }
+}
+
+async function retryUnavailable(result,attempt,hasNext) {
+  if (!hasNext || result.reason!=='503') return result;
+  await delay(800 + Math.random()*400);
+  return attempt();
+}
+
+async function explicitImage(routes,cwd,prompt,refs) {
+  let claimed = false, reason;
+  for (const [index,route] of routes.entries()) {
+    const id = route.slice(4);
+    let attempt;
+    if (route.startsWith('cli:') && protocols.has(id)) {
+      const {findAgyCliExecutable} = await import('../server-agy-cli.mjs');
+      const agent = await profileAgent(id,findAgyCliExecutable);
+      attempt = ()=>viaCli(agent,cwd,prompt,refs);
+    } else if (route.startsWith('api:')) {
+      const channel = await getProviderSecret(id);
+      if (!channel?.enabled || channel.capability!=='image' || !['openai_image','gemini_image'].includes(channel.protocol) ||
+          !channel.model?.trim() || !channel.apiKey?.trim()) throw Error(`${route} unavailable`);
+      if (!claimed) {
+        await claimApi('configured',prompt,refs);
+        claimed = true;
+      }
+      attempt = async ()=>{
+        try { return {bytes:await viaApi(channel,prompt,refs)}; }
+        catch (e) {
+          if (!(e instanceof ImageHttpError)) throw Error(`${route} failed`);
+          const reason = capacityError(e);
+          if (!reason) throw Error(`${route} failed ${e.message}`);
+          return {reason};
+        }
+      };
+    } else throw Error('Invalid image route');
+    const hasNext = index+1<routes.length;
+    const result = await retryUnavailable(await attempt(),attempt,hasNext);
+    if (result.bytes) return {bytes:result.bytes,channel:id,reason};
+    if (!hasNext || !result.reason) throw Error(`${route} failed: ${result.reason || 'no image'}`);
+    reason = result.reason;
+  }
+  throw Error('No configured image routes');
+}
+
+async function legacyImage(id,cwd,prompt,refs) {
+  let bin = process.env.MORPHOGEM_IMAGE_CLI===id && process.env.MORPHOGEM_IMAGE_BIN;
+  if (!bin) {
+    const {findAgyCliExecutable} = await import('../server-agy-cli.mjs');
+    const {clis} = await cliConfig('cli-list',{},findAgyCliExecutable);
+    bin = clis.find(c=>c.id===id)?.detectedPath;
+  }
+  if (!bin) throw Error('Image CLI not found');
+  const attempt = ()=>viaCli({id,bin},cwd,prompt,refs);
+  const first = await attempt();
+  if (first.bytes) return {bytes:first.bytes,channel:id};
   const protocol = protocols.get(id);
-  if (!protocol) throw Error('Expected codex or antigravity');
+  const channel = first.reason && await configured(protocol);
+  const {bytes,reason} = await retryUnavailable(first,attempt,channel);
+  if (bytes) return {bytes,channel:id};
+  if (!channel || !reason) throw Error(`${id} CLI: ${reason || 'no image'}; API not used`);
+  await claimApi(id,prompt,refs);
+  try { return {bytes:await viaApi(channel,prompt,refs),channel:protocol,reason}; }
+  catch (e) { throw Error(`${id} CLI: ${reason}; ${protocol} failed${e instanceof ImageHttpError?' '+e.message:''}`); }
+}
+
+export async function generateImage(id,manifest) {
+  if (id!=='configured' && !protocols.has(id)) throw Error('Expected configured, codex or antigravity');
   const root = await fs.realpath(process.env.MORPHOGEM_IMAGE_ROOT || process.cwd());
   async function input(file) {
     const resolved = await fs.realpath(file);
@@ -150,13 +238,8 @@ export async function generateImage(id,manifest) {
       typeof output!=='string' || !/^[\w-][\w.-]{0,110}\.png$/i.test(output)) throw Error('Invalid image request');
   const dest = path.join(dir,output);
   if (await fs.lstat(dest).catch(()=>null)) throw Error('Output already exists');
-  let bin = process.env.MORPHOGEM_IMAGE_CLI===id && process.env.MORPHOGEM_IMAGE_BIN;
-  if (!bin) {
-    const {findAgyCliExecutable} = await import('../server-agy-cli.mjs');
-    const {clis} = await cliConfig('cli-list',{},findAgyCliExecutable);
-    bin = clis.find(c=>c.id===id)?.detectedPath;
-  }
-  if (!bin) throw Error('Image CLI not found');
+  const routes = await imageRoutes();
+  if (routes===null && id==='configured') throw Error('No configured image routes');
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(),'mg-image-'));
   try {
     const refs = [];
@@ -168,33 +251,15 @@ export async function generateImage(id,manifest) {
       await fs.writeFile(path.join(cwd,name),bytes);
       refs.push({name,bytes,mime:`image/${ext.slice(1).replace(/^jpg$/,'jpeg')}`});
     }
-    let {bytes,reason} = await viaCli(id,bin,cwd,prompt,refs);
-    if (!bytes) {
-      const channel = reason && await configured(protocol);
-      if (!channel) throw Error(`${id} CLI: ${reason || 'no image'}; API not used`);
-      // A tool retry in the same agent turn must not rebill an ambiguous API failure.
-      const turn = process.env.MORPHOGEM_IMAGE_TURN;
-      if (turn) {
-        const hash = createHash('sha256').update(JSON.stringify([id,prompt]));
-        for (const ref of refs) hash.update(ref.bytes);
-        await fs.mkdir(turn,{recursive:true});
-        const guard = path.join(turn,hash.digest('hex'));
-        try { await fs.writeFile(guard,'',{flag:'wx'}); }
-        catch (e) {
-          if (e.code==='EEXIST') throw Error('API fallback already attempted this turn');
-          throw e;
-        }
-      }
-      try { bytes = await viaApi(channel,prompt,refs); }
-      catch (e) { throw Error(`${id} CLI: ${reason}; ${protocol} failed${/^HTTP \d{3}$/.test(e.message)?' '+e.message:''}`); }
-    }
+    const {bytes,channel,reason} = routes===null ? await legacyImage(id,cwd,prompt,refs) :
+      await explicitImage(routes,cwd,prompt,refs);
     if (bytes.length>maxBytes) throw Error('Oversized image');
     const raw = path.join(cwd,'raw');
     await fs.writeFile(raw,bytes,{flag:'wx'});
     const validator = fileURLToPath(new URL('./validate-agy-image.py',import.meta.url));
     await execute(await findVisionPython(),['-B',validator,raw,raw+'.png'],{windowsHide:true,timeout:30000});
     await fs.copyFile(raw+'.png',dest,fs.constants.COPYFILE_EXCL);
-    return {output,channel:reason ? protocol : id,reason};
+    return {output,channel,reason};
   } finally { await fs.rm(cwd,{force:true,recursive:true}); }
 }
 

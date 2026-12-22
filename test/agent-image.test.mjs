@@ -98,3 +98,76 @@ test('image process uses CLI login first, then at most one matching configured i
   assert.equal(urls.length,1);
   assert.match(urls[0],/generateContent$/);
 });
+
+test('explicit image routes use only selected profiles and advance only on confirmed capacity failures',async t=>{
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(),'mg-image-routes-'));
+  const env = {...process.env};
+  t.after(async()=>{
+    for (const k of Object.keys(process.env)) if (!(k in env)) delete process.env[k];
+    Object.assign(process.env,env);
+    await fs.rm(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  const manifest = path.join(dir,'request.json');
+  const bin = path.join(dir,'profile.mjs');
+  const log = path.join(dir,'calls');
+  const png = Buffer.from(encodeRgbaPng(40,40,new Uint8Array(40*40*4).fill(255)));
+  await fs.writeFile(path.join(dir,'source.png'),png);
+  Object.assign(process.env,{MORPHOGEM_IMAGE_ROOT:dir,MORPHOGEM_SETTINGS_FILE:path.join(dir,'settings.json'),
+    MORPHOGEM_IMAGE_CLI:'codex',MORPHOGEM_IMAGE_BIN:path.join(dir,'wrong.mjs'),CODEX_HOME:dir,
+    OPENAI_API_KEY:'ambient',GEMINI_API_KEY:'ambient'});
+  delete process.env.MORPHOGEM_IMAGE_TURN;
+  await fs.writeFile(bin,`import fs from 'node:fs/promises';
+    for await (const chunk of process.stdin) {}
+    const id=process.argv[2]==='exec'?'codex':'antigravity';
+    if (process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY ||
+        process.argv[process.argv.indexOf('--model')+1]!==id+'-model' ||
+        !(await fs.readFile('ref0.png')).equals(Buffer.from('${png.toString('base64')}','base64'))) process.exit(1);
+    await fs.appendFile(process.env.CODEX_HOME+'/calls',id+' ');
+    console.log(JSON.stringify({type:'turn.failed',error:{message:process.env[id+'_ERROR']}}));`);
+  const profiles = Object.fromEntries(['codex','antigravity'].map(id=>[id,{path:bin,model:id+'-model'}]));
+  await aiKeys('save',{id:'openai_image',enabled:true,apiKey:'fake-openai'});
+  await aiKeys('save',{id:'gemini_image',enabled:true,apiKey:'fake-gemini'});
+  const statuses = [];
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    const gemini = url.includes('generateContent');
+    await fs.appendFile(log,gemini?'gemini ':'openai ');
+    if (gemini) assert.equal(JSON.parse(options.body).contents[0].parts[0].inlineData.data,png.toString('base64'));
+    else assert.equal(options.body.get('image[]').size,png.length);
+    const status = statuses.shift();
+    if (status==='timeout') throw Error('HTTP 503');
+    if (status!==200) return new Response('secret quota exceeded',{status});
+    const data = png.toString('base64');
+    return Response.json(gemini ? {candidates:[{content:{parts:[{inlineData:{data}}]}}]} : {data:[{b64_json:data}]});
+  });
+  let n = 0;
+  async function run(images,responses,id='configured') {
+    await fs.writeFile(log,'');
+    statuses.splice(0,statuses.length,...responses);
+    await fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({activeCli:'claude',profiles,images}));
+    await fs.writeFile(manifest,JSON.stringify({prompt:'portrait',references:['source.png'],output:`out${++n}.png`}));
+    return generateImage(id,manifest);
+  }
+  const calls = async()=> (await fs.readFile(log,'utf8')).trim();
+  const apis = ['api:openai_image','api:gemini_image'];
+  await assert.rejects(run(undefined,[]),/No configured image routes/);
+  process.env.antigravity_ERROR='HTTP 503';
+  process.env.codex_ERROR='quota exceeded';
+  assert.equal((await run(['cli:antigravity','cli:codex',...apis],[429,200],'codex')).channel,'gemini_image');
+  assert.equal(await calls(),'antigravity antigravity codex openai gemini');
+  assert.equal((await run(apis,[503,200],'antigravity')).channel,'openai_image');
+  assert.equal(await calls(),'openai openai');
+  await assert.rejects(run(apis,[503,401]),/HTTP 401/);
+  assert.equal(await calls(),'openai openai');
+  await assert.rejects(run(apis,['timeout']),/openai_image failed$/);
+  assert.equal(await calls(),'openai');
+  process.env.codex_ERROR='HTTP 401';
+  await assert.rejects(run(['cli:codex',...apis],[]),/no image/);
+  assert.equal(await calls(),'codex');
+  await assert.rejects(run(['cli:antigravity'],[]),/503/);
+  assert.equal(await calls(),'antigravity');
+  process.env.MORPHOGEM_IMAGE_TURN=path.join(dir,'turn');
+  await assert.rejects(run(apis,[503,503,503]),/503/);
+  assert.equal(await calls(),'openai openai gemini');
+  await assert.rejects(run(apis,[200],'codex'),/already attempted/);
+  assert.equal(await calls(),'');
+});
