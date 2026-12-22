@@ -194,6 +194,7 @@ def setup_blender52_studio_lighting_and_compositor(
     center: Vector,
     max_dim: float,
     stage: str = "material",
+    *, agent_snapshot: bool = False,
 ) -> None:
     """Configure clean studio lighting, 3-band reflection dome, and Blender 5.2 compositor Bloom."""
     for obj in list(bpy.data.objects):
@@ -251,6 +252,14 @@ def setup_blender52_studio_lighting_and_compositor(
             ("MG_StageLight_Fill", Vector((-0.95, -0.55, 0.45)), fill_e * e_scale, (0.86, 0.91, 1.0), dist * 0.75),
             ("MG_StageLight_Rim",  Vector((-0.35,  1.05, 0.80)), rim_e * e_scale, (0.94, 0.94, 1.0), dist * 0.60),
         ]
+        if agent_snapshot and stage == 'material':
+            # Projected sRGB paint already carries some shading. Avoid washing
+            # out the palette with a second full-strength frontal key + fill.
+            rig = [
+                ('MG_StageLight_Key', Vector((-.74, -1, 1.3)), 175 * e_scale, (1, .95, .90), dist * .37),
+                ('MG_StageLight_Fill', Vector((1, -.25, .32)), 42 * e_scale, (.79, .86, 1), dist * .55),
+                ('MG_StageLight_Rim', Vector((.5, 1, 1.2)), 85 * e_scale, (.86, .92, 1), dist * .40),
+            ]
         for lname, dvec, energy, col, lsize in rig:
             ld = bpy.data.lights.new(lname, type="AREA")
             ld.energy = float(energy)
@@ -350,18 +359,33 @@ def apply_dual_scale_stylized_pbr(
                     except Exception:
                         pass
 
+            source = None
             if agent_snapshot:
-                existing_img = _agent_base_image(mat)
-            nt.nodes.clear()
-            out = nt.nodes.new("ShaderNodeOutputMaterial")
-            out.location = (760, 0)
-            bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-            bsdf.location = (440, 0)
-            bsdf.inputs["Metallic"].default_value = existing_metal
-            if "Coat Weight" in bsdf.inputs:
-                bsdf.inputs["Coat Weight"].default_value = 0.16
-                bsdf.inputs["Coat Roughness"].default_value = 0.18
-            nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+                # Decorate the active FBX shader in place. Rebuilding from only
+                # its albedo loses emission, alpha, normals and PBR maps.
+                out = nt.get_output_node('ALL')
+                surface = out.inputs['Surface'] if out else None
+                bsdf = surface.links[0].from_node if surface and surface.is_linked else None
+                if not bsdf or bsdf.type != 'BSDF_PRINCIPLED':
+                    continue
+                base = bsdf.inputs['Base Color']
+                source = base.links[0].from_socket if base.is_linked else None
+                if source and source.node.get('mg_lookdev_ao'):
+                    continue
+                existing_img = None
+                existing_col = tuple(base.default_value)
+                existing_rough = bsdf.inputs['Roughness'].default_value
+            else:
+                nt.nodes.clear()
+                out = nt.nodes.new("ShaderNodeOutputMaterial")
+                out.location = (760, 0)
+                bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+                bsdf.location = (440, 0)
+                bsdf.inputs["Metallic"].default_value = existing_metal
+                if "Coat Weight" in bsdf.inputs:
+                    bsdf.inputs["Coat Weight"].default_value = 0.16
+                    bsdf.inputs["Coat Roughness"].default_value = 0.18
+                nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
 
             # Dual-Scale AO: tight micro crevices (0.09m) x broad macro occlusion (0.48m)
             ao_mi = nt.nodes.new("ShaderNodeAmbientOcclusion")
@@ -394,7 +418,11 @@ def apply_dual_scale_stylized_pbr(
             mix_albedo.blend_type = "MULTIPLY"
             mix_albedo.inputs["Factor"].default_value = 0.72
             mix_albedo.location = (120, 180)
-            if existing_img is not None:
+            if agent_snapshot:
+                mix_albedo['mg_lookdev_ao'] = True
+            if source is not None:
+                nt.links.new(source, mix_albedo.inputs[6])
+            elif existing_img is not None:
                 tex = nt.nodes.new("ShaderNodeTexImage")
                 tex.image = existing_img
                 tex.location = (-260, 380)
@@ -418,7 +446,10 @@ def apply_dual_scale_stylized_pbr(
             r_lift.use_clamp = True
             r_lift.location = (80, -120)
             nt.links.new(inv_ao.outputs["Value"], r_lift.inputs[0])
-            nt.links.new(r_lift.outputs["Value"], bsdf.inputs["Roughness"])
+            rough = bsdf.inputs['Roughness']
+            if rough.is_linked:
+                nt.links.new(rough.links[0].from_socket, r_lift.inputs[2])
+            nt.links.new(r_lift.outputs["Value"], rough)
 
             # Subtle Bevel normal softening
             try:
@@ -426,7 +457,10 @@ def apply_dual_scale_stylized_pbr(
                 bevel.samples = 4
                 bevel.inputs["Radius"].default_value = 0.003
                 bevel.location = (120, -280)
-                nt.links.new(bevel.outputs["Normal"], bsdf.inputs["Normal"])
+                normal = bsdf.inputs['Normal']
+                if normal.is_linked:
+                    nt.links.new(normal.links[0].from_socket, bevel.inputs['Normal'])
+                nt.links.new(bevel.outputs["Normal"], normal)
             except Exception:
                 pass
             upgraded += 1
@@ -791,7 +825,7 @@ def render_orthographic_stage_views(
     _enable_fast_render_engine(scene, samples=eff_samples, prefer_cycles=(stage == "material"))
 
     vmin, vmax, center, max_dim = compute_meshes_world_bounds(mesh_objs)
-    setup_blender52_studio_lighting_and_compositor(scene, center, max_dim, stage=stage)
+    setup_blender52_studio_lighting_and_compositor(scene, center, max_dim, stage=stage, agent_snapshot=agent_snapshot)
 
     # Save & apply stage-specific temporary material overrides in-place per slot (preserves polygon material_index!)
     saved_slot_mats = []
@@ -952,12 +986,19 @@ def _cli_main() -> None:
             agent_snapshot=args.agent_snapshot
         )
     elif args.mode == "apply_material":
+        # FBX cannot encode AO/Bevel nodes. Export the authored channels before
+        # wrapping them, rather than trying to undo a shader graph afterwards.
+        if args.agent_snapshot and args.out_fbx:
+            bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False,
+                                     object_types={'MESH', 'ARMATURE', 'EMPTY'}, path_mode='COPY', embed_textures=False)
+            result['out_fbx'] = os.path.abspath(args.out_fbx)
         result["upgraded_materials"] = apply_dual_scale_stylized_pbr(meshes, agent_snapshot=args.agent_snapshot)
         if args.out_fbx and not args.agent_snapshot:
             bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
             result["out_fbx"] = os.path.abspath(args.out_fbx)
         result["rendered_views"] = render_orthographic_stage_views(
-            meshes, args.out_dir, stage="material", views=view_list, resolution=args.resolution, samples=args.samples
+            meshes, args.out_dir, stage="material", views=view_list, resolution=args.resolution, samples=args.samples,
+            agent_snapshot=args.agent_snapshot
         )
     else:
         result["rendered_views"] = render_orthographic_stage_views(
@@ -970,25 +1011,6 @@ def _cli_main() -> None:
         # understands a directly connected texture, not Blender's AO mix graph.
         bpy.ops.file.pack_all()
         bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(os.path.join(args.out_dir, 'model.blend')))
-        if args.mode == 'apply_material' and args.out_fbx:
-            for mat in {s.material for obj in meshes for s in obj.material_slots if s.material}:
-                nt = mat.node_tree
-                if not nt:
-                    continue
-                shader = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
-                if not shader:
-                    continue
-                base = shader.inputs['Base Color']
-                if base.is_linked and base.links[0].from_node.type == 'MIX':
-                    albedo = base.links[0].from_node.inputs[6]
-                    if albedo.is_linked:
-                        nt.links.new(albedo.links[0].from_socket, base)
-                    else:
-                        nt.links.remove(base.links[0])
-                        base.default_value = albedo.default_value
-            bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False,
-                                     object_types={'MESH', 'ARMATURE', 'EMPTY'}, path_mode='COPY', embed_textures=False)
-            result['out_fbx'] = os.path.abspath(args.out_fbx)
 
     out_manifest = os.path.join(args.out_dir, "blender_render_manifest.json")
     Path(out_manifest).write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")

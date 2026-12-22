@@ -27,7 +27,7 @@ export async function prepareBranch(dir,run,spec,asset) {
   }
   if (asset.images) await atomicWrite(path.join(folder,'source-artifact.json'),JSON.stringify(asset,null,2));
   if (spec.components) await atomicWrite(path.join(folder,'assembly-inputs.json'),JSON.stringify({parts:spec.components},null,2));
-  const base = {id:asset.id,stage:asset.stage,partId:asset.partId || '',partName:asset.partName || '',fingerprint:asset.fingerprint};
+  const base = {id:asset.id,stage:asset.stage,partId:asset.partId || '',partName:asset.partName || '',viewId:asset.viewId || null,fingerprint:asset.fingerprint};
   await atomicWrite(path.join(folder,'selected.json'),JSON.stringify(base));
   await atomicWrite(path.join(folder,'branch.json'),JSON.stringify(spec));
   return {folder,base};

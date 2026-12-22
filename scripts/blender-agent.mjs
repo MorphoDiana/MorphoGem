@@ -225,6 +225,19 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
       createdAt:new Date().toISOString(),createdBy:run,resources,fingerprint:hash('final:'+source.fingerprint)});
     return select(dir,id,run);
   }
+  // A script rebuild starts with an empty Blender scene, not the selected FBX.
+  // Never silently substitute procedural paint for a reviewed atlas.
+  if (stage === 'material' && samePart && current) {
+    if (cmd === 'build' && ['coloring','material','assembly','final'].includes(current.stage)) {
+      const prior = await readReceipt(dir,current.id);
+      if (Object.keys(prior.resources || {}).some(name => /^T_Albedo_(projected|patch_.*)\.png$/i.test(name))) {
+        throw Error('重建会丢失投影上色，请使用 material / Use material on the selected painted FBX. For intentional repainting start with build coloring.');
+      }
+    }
+    if (partId && (current.stage === 'part_views' || (current.stage === 'clay' && current.viewId))) {
+      throw Error('请先完成部件上色 / Use coloring on the approved clay FBX, or build coloring for authored paint, before material.');
+    }
+  }
   const blender = await findBlender();
   if (!blender) throw Error('Configure Blender in Studio settings first. 请先在设置中配置 Blender。');
   const id = randomUUID(), folder = path.join(dir, id);
