@@ -102,6 +102,17 @@ body.node-graph-active #nodeGraphWorkspace {
   display: flex;
 }
 
+#ngAgentFlowBtn { flex: none; position: sticky; left: 0; z-index: 1; }
+#nodeGraphWorkspace.show-agent-flow .ng-toolbar { justify-content: flex-start; }
+#nodeGraphWorkspace.show-agent-flow .ng-toolbar > .ng-toolbar-group > :not(#ngAgySessionsBtn, #ngBlenderMcpBtn) { display:none !important; }
+#nodeGraphWorkspace.show-agent-flow .ng-toolbar > .ng-toolbar-group:last-child { margin-left: auto; }
+#nodeGraphWorkspace.show-agent-flow:has(#agySessionsDrawer:not([hidden])) #ngAgentFlow { margin-right: min(556px, 45vw); }
+#nodeGraphWorkspace.show-agent-flow #agySessionsDrawer { width: min(532px, calc(45vw - 24px)); }
+@media (max-width: 940px) {
+  #nodeGraphWorkspace.show-agent-flow:has(#agySessionsDrawer:not([hidden])) #ngAgentFlow { margin-right: 0; }
+  #nodeGraphWorkspace.show-agent-flow #agySessionsDrawer { width: min(520px, calc(100vw - 24px)); }
+}
+
 /* Granular Execution Status Strip inside Node Canvas */
 .ng-exec-banner {
   display: flex;

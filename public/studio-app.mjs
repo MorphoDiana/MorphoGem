@@ -767,6 +767,18 @@ const hooks = {
   openSettings: () => openSettingsModal(),
   openAiConfig: () => openAiSettings(),
   openAgyDrawer: (stageId = null) => agyUiCtrl?.openDrawer?.(stageId),
+  showAgentFlow: visible => canvasCtrl?.showAgentFlow?.(visible),
+  refreshAgentFlow: () => canvasCtrl?.refreshAgentFlow?.(),
+  refineAgent: async ({message,...refinement}) => {
+    if (switchingProject || viewsRequestInFlight || refinement.projectId !== state.project.id) {
+      throw Error(tr('请等待当前任务结束并确认项目。','Finish the active task and check the project.'));
+    }
+    const token = projectToken();
+    if (savingPromise || saveTimer || hasUnsavedLocalEdits) await flushSaveNow();
+    requireCurrentProject(token);
+    if (!message.trim()) throw Error(tr('请填写改进意见','Enter feedback'));
+    return hooks.runAgyMaster({userMessage:message,blenderAgent:true,goalMode:true,refinement});
+  },
   toggleAgyDrawer: (stageId = null) => agyUiCtrl?.toggleDrawer?.(stageId),
   syncViewportMeshes: () => {
     if (!document.body.classList.contains('node-graph-active')) {
@@ -839,12 +851,14 @@ const hooks = {
     targetNodeIds = null,
     userMessage = '',
     blenderAgent = false,
+    refinement = null,
     forceNewSession = false,
     goalMode = undefined,
     maxGoalRounds = undefined,
     freshWorkers = undefined,
   } = {}) => {
     if (viewsRequestInFlight) {
+      if (refinement) throw Error(tr('已有任务正在运行','A task is already running'));
       showToast(tr('主控会话正在执行调度，请稍候或先点击停止', 'Master Studio session is already running.'));
       return;
     }
@@ -920,15 +934,22 @@ const hooks = {
       const effMaxRounds = Number(maxGoalRounds || uiGoal.maxGoalRounds || 8) || 8;
       const effFreshWorkers = typeof freshWorkers === 'boolean' ? freshWorkers : (uiGoal.freshWorkers !== false);
 
-      agyUiCtrl?.openDrawer?.('master');
+      if (useBlenderAgent) canvasCtrl?.showAgentFlow?.(true);
+      if (refinement) agyUiCtrl?.openBlenderAgent?.();
+      else agyUiCtrl?.openDrawer?.('master');
       setSaveBadge('saving', effGoalMode
         ? tr('主控 Goal 闭环调度中…', 'Master Goal loop running...')
         : tr('主控会话正在调度…', 'Master orchestrating...'));
-      pruneUnusedGraphDocuments(state.project, state.files);
-      const packed = await packProject(state.project, state.files);
-      hasUnsavedLocalEdits = false;
-      lastSavedDocsKey = computeProjectDocsKey(packed.project);
-      recordSyncedSnapshot(packed.project);
+      let packed;
+      if (!refinement) {
+        pruneUnusedGraphDocuments(state.project, state.files);
+        packed = await packProject(state.project, state.files);
+        hasUnsavedLocalEdits = false;
+        lastSavedDocsKey = computeProjectDocsKey(packed.project);
+        recordSyncedSnapshot(packed.project);
+      } else if (!useBlenderAgent || refinement.projectId !== state.project.id || switchingProject || hasUnsavedLocalEdits) {
+        throw Error(tr('工程已更改，请重新选择版本。','Project changed. Select the version again.'));
+      }
 
       const headers = {
         'Content-Type': 'application/octet-stream',
@@ -945,10 +966,13 @@ const hooks = {
       if (useBlenderAgent) headers['x-blender-agent'] = '1';
       if (forceNewSession) headers['X-Force-New'] = '1';
 
-      const res = await fetch('/api/agy/master/run', {method: 'POST', headers, body: packed.bytes});
+      const res = await fetch('/api/agy/master/run', refinement ? {
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({refinement,userMessage:trimmedMsg,blenderAgent:true,locale:getLocale(),goalMode:true,maxGoalRounds:effMaxRounds}),
+      } : {method: 'POST', headers, body: packed.bytes});
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        if (res.status === 400 && data.code === 'AGY_NOT_FOUND') {
+        if (!refinement && res.status === 400 && data.code === 'AGY_NOT_FOUND') {
           showToast(tr('未检测到可用的 agy CLI，请在设置中配置或扫描 agy 路径！', 'agy CLI not found; please configure or scan it in Settings!'), 5200);
           openSettingsModal();
           return;
@@ -992,6 +1016,7 @@ const hooks = {
       await syncExternalDiskChangesFromServer({sessionData: sessJson}).catch(() => {});
       await agyUiCtrl?.refreshSessions?.();
       showToast(err?.message || String(err), 5200);
+      if (refinement) throw err;
     } finally {
       viewsRequestInFlight = false;
       canvasCtrl?.render?.();

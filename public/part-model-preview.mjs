@@ -856,7 +856,12 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     if (isAgent) {
       albedoBtn.textContent = tr('固有色', 'Albedo');
       albedoBtn.title = tr('不受灯光和色调映射影响，优先显示贴图原色', 'Unlit texture or material color without tone mapping');
-      titleEl.textContent = partName;
+      const viewing = cands.find(c => c.id === currentCandidateId);
+      titleEl.textContent = viewing ? `Blender Agent · v${viewing.version} · ${viewing.stage}` : partName;
+      if (viewing) {
+        const doc = viewing.previewImage;
+        currentViews = doc ? [{key:'front',label:tr('正视图','Front'),doc,url:fileUrl(doc)}] : [];
+      }
       subtitleEl.textContent = tr('版本仅供观察，切换预览不会回退建模进度。', 'Viewing an earlier version does not roll back the build.');
     }
     if (ctx.meshNode?.type === 'blender_model') {

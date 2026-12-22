@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {atomicWrite, findBlender, findVisionPython} from '../server-blender.mjs';
 import {checkFBX} from '../public/mgem-project.mjs';
 import {runBmeshInBlender} from './blender-ops-cli.mjs';
+import {branchFolder, refinementProgress} from './agent-refinement.mjs';
 
 const root = fileURLToPath(new URL('../atomic_blender_mcp/', import.meta.url));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -80,7 +81,12 @@ async function snapshotResources(folder, preview) {
 
 async function select(dir, id, run) {
   const asset = await checkpoint(dir, id);
-  await save(path.join(dir, 'selected.json'), {id, run, stage:asset.stage, fingerprint:asset.fingerprint});
+  const folder = await branchFolder(dir,run);
+  if (folder !== dir) {
+    const spec = await load(path.join(folder,'branch.json'));
+    await refinementProgress(spec,run,{id},key => checkpoint(dir,key));
+  }
+  await save(path.join(folder, 'selected.json'), {id, run, stage:asset.stage, fingerprint:asset.fingerprint});
   return asset;
 }
 
@@ -112,7 +118,9 @@ export async function inspectParts({folder,fbxPath,stage,refs,blender}) {
 
 export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   if (!dir || !run) throw Error('Blender Agent workspace and run are required');
-  const current = await readSelection(dir);
+  const draftDir = await branchFolder(dir,run);
+  const current = await readSelection(draftDir);
+  const branch = draftDir !== dir ? await load(path.join(draftDir,'branch.json')) : null;
   if (cmd === 'status') {
     const versions = [];
     for (const id of await fs.readdir(dir)) {
@@ -122,7 +130,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
         versions.push({id,stage,score,missing,createdAt});
       } catch { /* ignore incomplete builds */ }
     }
-    return {current, versions:versions.sort((a,b)=>b.createdAt.localeCompare(a.createdAt))};
+    return {current, ...(branch ? {branch,draftDir} : {}), versions:versions.sort((a,b)=>b.createdAt.localeCompare(a.createdAt))};
   }
   if (cmd === 'select') return select(dir, arg, run);
   if (cmd === 'inspect') {
@@ -139,11 +147,18 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
       try { await fs.copyFile(path.join(dir,current.id,name),path.join(folder,name)); }
       catch (e) { if (e.code !== 'ENOENT') throw e; }
     }
-    return {folder, id:current.id, ...await inspectParts({folder,refs,blender,stage:asset.stage,fbxPath:asset.fbxPath})};
+    const review = await inspectParts({folder,refs,blender,stage:asset.stage,fbxPath:asset.fbxPath});
+    await save(path.join(folder,'inspection.json'),{checkpointId:current.id,stage:asset.stage,run});
+    return {folder,id:current.id,...review};
   }
   if (!['build','coloring','material'].includes(cmd)) throw Error('Expected build [stage], coloring, material, inspect, select <id> or status');
   const stage = cmd === 'build' ? (arg || 'clay') : cmd;
   if (!stages.includes(stage)) throw Error('Invalid stage');
+  if (branch) {
+    const progress = await refinementProgress(branch,run,current,key => checkpoint(dir,key));
+    const allowed = branch.sequence.slice(0,branch.sequence.length-progress.remaining.length+1);
+    if (!allowed.includes(stage)) throw Error(`先完成当前版本的前置阶段 / Next required stage: ${progress.remaining[0] || branch.sequence.at(-1)}`);
+  }
   const blender = await findBlender();
   if (!blender) throw Error('Configure Blender in Studio settings first. 请先在设置中配置 Blender。');
   const id = randomUUID(), folder = path.join(dir, id);
@@ -162,7 +177,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   const fbxPath = file('model.fbx');
   let faces, input;
   if (cmd === 'build') {
-    await fs.copyFile(path.join(dir, 'build.py'), file('build.py'));
+    await fs.copyFile(path.join(draftDir, 'build.py'), file('build.py'));
     const result = await runBmeshInBlender({scriptPath:file('build.py'), blendPath:file('model.blend'),
       outFbxPath:fbxPath, clearExisting:true, preferLive:false});
     faces = result.parts.reduce((n, p) => n + p.faces, 0);

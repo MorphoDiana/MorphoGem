@@ -1,4 +1,5 @@
 import {openImageZoom} from './image-zoom.mjs';
+import {attachAgentFlow} from './agent-flow-controller.mjs';
 import {
   NODE_SPECS,
   GRAPH_VIEWS_6,
@@ -166,6 +167,7 @@ export function initNodeCanvas(hooks) {
   root.id = 'nodeGraphWorkspace';
   root.innerHTML = `
     <div class="ng-toolbar">
+      <button type="button" id="ngAgentFlowBtn" class="ng-btn amber"></button>
       <div class="ng-toolbar-group">
         <select id="ngTemplateSelect" class="ng-select" title="选择内置或自定义保存的整图模板"></select>
         <button type="button" id="ngApplyTemplate" class="ng-btn icon-btn" title="重置套用左侧选中的模板（保留已上传的主立绘与参考图）">↻</button>
@@ -196,6 +198,7 @@ export function initNodeCanvas(hooks) {
         <button type="button" id="ngExecCancel" class="ng-btn danger" hidden>⏹ 停止并解锁</button>
       </div>
     </div>
+    <div id="ngAgentFlow" hidden></div>
     <div class="ng-stage" id="ngStage">
       <div class="ng-world" id="ngWorld">
         <svg class="ng-edges-svg" id="ngEdgesSvg"></svg>
@@ -981,6 +984,7 @@ export function initNodeCanvas(hooks) {
 
   const $ = s => root.querySelector(s) || document.querySelector(s);
   const stageEl = $('#ngStage');
+  const flowPanel = $('#ngAgentFlow');
   const worldEl = $('#ngWorld');
   const svgEl = $('#ngEdgesSvg');
   const nodesLayer = $('#ngNodesLayer');
@@ -1053,6 +1057,7 @@ export function initNodeCanvas(hooks) {
   }
 
   function resolveCanvasOverlaps({fit = false} = {}) {
+    if (!flowPanel.hidden) return 0;
     const g = currentGraph();
     if (g.nodes.length < 2) return 0;
     const measured = measureDomNodeSizes();
@@ -1873,6 +1878,13 @@ export function initNodeCanvas(hooks) {
     fileUrl,
     onOpenAssemblyViewport: () => setWorkspaceMode('viewport'),
   });
+
+  const agentFlow = attachAgentFlow({root,hooks,fileUrl,preview:partModelPreview,onToggle(visible) {
+    closeQuickMenu();
+    closeCtxMenu();
+    stageEl.hidden = visible;
+    if (!visible) requestAnimationFrame(renderEdges);
+  }});
 
   function decodeSmallImage(docRef, maxDim = 240, {withColorBlocks = false} = {}) {
     if (!docRef?.path) return Promise.resolve(null);
@@ -7324,6 +7336,7 @@ export function initNodeCanvas(hooks) {
   }
 
   function render() {
+    if (!flowPanel.hidden) void agentFlow.refresh();
     if (activeMode !== 'canvas' && nodesLayer.childElementCount > 0) {
       pendingCanvasRender = true;
       return;
@@ -7980,7 +7993,7 @@ export function initNodeCanvas(hooks) {
 
   // --- Global Keyboard Shortcuts (Space, Shift+A, Delete/Backspace/X, Shift+D, G, B, A, F, Ctrl+Z/Y) ---
   window.addEventListener('keydown', ev => {
-    if (activeMode !== 'canvas') return;
+    if (activeMode !== 'canvas' || !flowPanel.hidden) return;
     if (document.querySelector('dialog[open]')) return;
 
     const activeTag = document.activeElement?.tagName?.toLowerCase() || '';
@@ -8509,7 +8522,7 @@ export function initNodeCanvas(hooks) {
   $('#ngUndoBtn').onclick = undo;
   $('#ngRedoBtn').onclick = redo;
   $('#ngDeleteSelected').onclick = () => deleteNodesByIds([...selectedNodeIds]);
-  $('#ngFitCanvas').onclick = () => fitCanvas(selectedNodeIds.size > 0);
+  $('#ngFitCanvas').onclick = () => flowPanel.hidden ? fitCanvas(selectedNodeIds.size > 0) : agentFlow.fit();
   $('#ngAutoLayoutBtn').onclick = () => autoLayoutCanvas({fit: true});
   $('#ngCompactModeBtn').onclick = () => toggleCompactPreviewMode();
   $('#ngGalleryBtn').onclick = () => openMultiViewInspector(null, null, {matrixAll: true});
@@ -8665,6 +8678,8 @@ export function initNodeCanvas(hooks) {
     render,
     clearBlobUrls,
     refreshOpenPreview: () => partModelPreview?.refreshIfOpen?.(),
+    showAgentFlow: (visible = true) => agentFlow.show(visible),
+    refreshAgentFlow: () => agentFlow.refresh(),
     fitCanvas: () => fitCanvas(false),
     autoLayout: opts => autoLayoutCanvas(opts),
     resolveOverlaps: opts => resolveCanvasOverlaps(opts),

@@ -91,6 +91,10 @@ Choose the ideal mesh pipeline per part:
 
 ---
 
+### Blender Agent flow and revision branches
+
+Select **Blender Agent** in Master AI, or use **Agent flow** on the node canvas to inspect the current project's local checkpoints. Pan and zoom without changing the scheduler. While the Agent runs this is read-only. Select a completed clay, coloring or material checkpoint, enter a part and feedback, choose **Rerun through**, then **Submit & rerun**. A new Agent Goal run uses a separate script and verifies the requested downstream stages. Viewing a result does not select it for modeling. Inspections are read-only: choose their parent checkpoint to revise. Keep the project's `work/blender-agent` directory; an archive alone only provides previews of published versions.
+
 ## ⌨️ 3. Blender-Style Node Canvas Shortcuts
 
 | Shortcut / Gesture | Action |

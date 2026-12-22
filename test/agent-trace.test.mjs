@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import {randomUUID} from 'node:crypto';
+import {readAgentTrace,readAgentTraceImage} from '../server-agent-trace.mjs';
+
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64');
+async function workspace(t) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(),'agent trace '));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const dir = path.join(root,'workspace');
+  async function write(file,value) {
+    const target = path.join(dir,file);
+    await fs.mkdir(path.dirname(target),{recursive:true});
+    await fs.writeFile(target,typeof value === 'string' || Buffer.isBuffer(value) ? value : JSON.stringify(value));
+  }
+  return {root,dir,write};
+}
+
+test('orders completed receipts, including unpublished builds; preserves actual stages and progress',async t=>{
+  const {dir,write} = await workspace(t);
+  assert.deepEqual(await readAgentTrace(dir),{selectedId:'',steps:[]});
+  const first = randomUUID(), next = randomUUID(), run = randomUUID();
+  const row = {name:'Top',view:'front',bbox:[1,2,3,4],review_edge_pct:42};
+  const projection = {covered_texels:50,projected_texels:35,objects:['Top']};
+  await write(`${next}/receipt.json`,{id:next,stage:'coloring',createdAt:'2026-01-02',parent:first,createdBy:run,
+    faces:155,score:0,missing:0,sha256:'a'.repeat(64),projection,review:{geometry:[{...row,edge_px:90}],color:[]},
+    warnings:['Render: C:\\private\\asset.png','Missing /private/refs.json']});
+  await write(`${next}/part_review.json`,{parts:[{name:'Top',id:1,triangles:120}]});
+  await write(`${first}/receipt.json`,{id:first,stage:'clay',createdAt:'2026-01-01',faces:3,createdBy:run});
+  await write('selected.json',{id:first,run});
+  await write('progress.jsonl',[{run,action:'continue'},{run,id:first,action:'change'},
+    {run,id:first,action:'pause'},{run:randomUUID(),id:first,action:'continue'}].map(r=>JSON.stringify(r)).join('\n')+'\n{');
+  await write(`${randomUUID()}/receipt.json`,'{');
+  await write(`${randomUUID()}/receipt.json`,{id:first});
+  await write('refs.json',{front:'/private/image.png'});
+  const history = await readAgentTrace(dir);
+  assert.equal(history.selectedId,first);
+  assert.deepEqual(history.steps.map(s=>s.id),[first,next]);
+  const [a,b] = history.steps;
+  assert.deepEqual([a.stage,a.score,a.round,a.run,a.action,a.parts,a.images],['clay',null,3,run,'pause',[],[]]);
+  assert.deepEqual([b.parent,b.stage,b.faces,b.score,b.missing,b.run,b.round,b.action],[first,'coloring',155,0,0,run,null,'']);
+  assert.deepEqual(b.parts,[{name:'Top',triangles:120}]);
+  assert.deepEqual(b.geometry,[row]);
+  assert.deepEqual(b.projection,projection);
+  assert.doesNotMatch(JSON.stringify(history),/private/);
+});
+
+test('independent inspection has no guessed stage or parent and uses inspectParts thresholds',async t=>{
+  const {dir,write} = await workspace(t), id = 'inspection-A1bc23';
+  const row = {id:1,name:'Panel',view:'left',bbox:[1,2,6,7],edge_px:90,review_edge_pct:40,review_edge_px:36,
+    interior_px:300,color_outlier_pct:20};
+  await write('selected.json',{id:randomUUID(),stage:'material'});
+  await write(`${id}/part_review.json`,{parts:[{name:'Panel',triangles:21}],views:[row,
+    {...row,id:2,edge_px:10,interior_px:20},{...row,view:'front',review_edge_px:45,color_outlier_pct:15}]});
+  const names = ['local_comparison.png','part_review_1.png','geometry/iso.png','render_front.png','coloring_audit_board.png'];
+  for (const name of [...names,'T_albedo.png']) await write(`${id}/${name}`,png);
+  const {steps:[step]} = await readAgentTrace(dir);
+  assert.deepEqual([step.id,step.parent,step.stage,step.score],[id,null,'inspect',null]);
+  const checkpointId = randomUUID(), run = randomUUID();
+  await write(`${id}/inspection.json`,{checkpointId,stage:'coloring',run});
+  const {steps:[linked]} = await readAgentTrace(dir);
+  assert.deepEqual([linked.id,linked.parent,linked.stage,linked.run],[id,checkpointId,'inspect',run]);
+  assert.deepEqual(step.geometry.map(x=>x.view),['front']);
+  assert.deepEqual(step.color,[{name:row.name,view:row.view,bbox:row.bbox,color_outlier_pct:20}]);
+  assert.deepEqual(step.images,names);
+  for (const name of names) assert.deepEqual(await readAgentTraceImage(dir,id,name),png);
+});
+
+test('denies traversal, alternate streams, renamed non-PNG files, hardlinks and linked folders',async t=>{
+  const {root,dir,write} = await workspace(t), id = randomUUID(), linked = randomUUID();
+  await write(`${id}/receipt.json`,{id,stage:'clay'});
+  await write(`${id}/render_back.png`,'not PNG');
+  await write('../outside/iso.png',png);
+  await write('../outside/render_front.png',png);
+  await fs.link(path.join(root,'outside/iso.png'),path.join(dir,id,'render_iso.png'));
+  for (const folder of [linked,`${id}/geometry`]) await fs.symlink(path.join(root,'outside'),path.join(dir,folder),'junction');
+  if (process.platform !== 'win32') await fs.symlink(path.join(root,'outside/iso.png'),path.join(dir,id,'render_left.png'));
+  for (const name of ['geometry/iso.png','geometry\\iso.png','render_back.png','render_iso.png','render_left.png',
+    '../outside/iso.png','render_front.png:stream','refs.json','T_albedo.png','part_review_7.png','/render_front.png']) {
+    await assert.rejects(readAgentTraceImage(dir,id,name),{message:'Trace image unavailable'});
+  }
+  for (const bad of [linked,'../outside',`${id}/..`,'inspection-../outside',null,[id]]) {
+    await assert.rejects(readAgentTraceImage(dir,bad,'render_front.png'),{message:'Trace image unavailable'});
+  }
+  assert.deepEqual((await readAgentTrace(dir)).steps[0].images,[]);
+});
+
+test('bounds history and part lists without evicting the selected checkpoint',async t=>{
+  const {dir,write} = await workspace(t), ids = Array.from({length:67},()=>randomUUID());
+  await write('selected.json',{id:ids[0]});
+  for (const [i,id] of ids.entries()) await write(`${id}/receipt.json`,{id,stage:'clay',createdAt:new Date(1000*i)});
+  await write(`${ids[0]}/part_review.json`,{parts:Array(200).fill({name:'mesh',triangles:3})});
+  const {steps} = await readAgentTrace(dir);
+  assert.deepEqual(steps.map(s=>s.id),[ids[0],...ids.slice(-63)]);
+  assert.equal(steps[0].parts.length,128);
+});

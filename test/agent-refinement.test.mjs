@@ -1,0 +1,173 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import {createHash,randomUUID} from 'node:crypto';
+import {createNewProject,packProject,unpackProject} from '../public/mgem-project.mjs';
+import {registerGraphDocument} from '../public/node-graph.mjs';
+import {createBlenderRun} from '../server-blender-agent.mjs';
+import {agentCommand,readSelection} from '../scripts/blender-agent.mjs';
+import {refinementSpec,refinementProgress} from '../scripts/agent-refinement.mjs';
+
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const cube = 'bpy.ops.mesh.primitive_cube_add(size=1)';
+const stages = ['clay','coloring','material'];
+
+// Mock only the Blender output. The CLI still validates receipts, scripts and FBX hashes.
+async function snapshot(dir,createdBy,parent,stage,{id=randomUUID(),script=cube}={}) {
+  const folder = path.join(dir,id);
+  await fs.mkdir(folder);
+  const mesh = Buffer.alloc(80);
+  mesh.write('Kaydara FBX Binary  \0');
+  mesh.writeUInt32LE(7400,23);
+  mesh.write(id,32);
+  const record = {id,parent,createdBy,stage,faces:6,sha256:hash(mesh),fingerprint:hash(id),
+    resources:{'build.py':hash(script)},score:null,missing:null,warnings:[],createdAt:new Date().toISOString()};
+  await fs.writeFile(path.join(folder,'model.fbx'),mesh);
+  await fs.writeFile(path.join(folder,'build.py'),script);
+  await fs.writeFile(path.join(folder,'receipt.json'),JSON.stringify(record));
+  return id;
+}
+
+async function fixture(t) {
+  const projectDir = await fs.mkdtemp(path.join(os.tmpdir(),'agent refinement '));
+  t.after(()=>fs.rm(projectDir,{recursive:true,force:true}));
+  const projectPath = path.join(projectDir,'synthetic.mgem');
+  const project = createNewProject({preset:'blender_mcp_auto_pipeline'}), files = new Map();
+  const source = project.nodeGraph.nodes.find(n=>n.type === 'source_image');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64');
+  source.data.image = await registerGraphDocument(project,files,'source.png',png,source.id);
+  await fs.writeFile(projectPath,(await packProject(project,files)).bytes);
+  const bytes = ()=>fs.readFile(projectPath);
+  const candidates = async ()=> (await unpackProject(await bytes())).project.nodeGraph.nodes
+    .find(n=>n.data?.agentAsset)?.data.candidates || [];
+  const start = (refinement,file=projectPath)=>createBlenderRun({projectPath:file,projectDir,appRoot:process.cwd(),
+    userMessage:'fix the antenna',locale:'en',assertCurrent(){},refinement});
+  const ordinary = await start(), dir = ordinary.env.MORPHOGEM_AGENT_DIR;
+  const base = await snapshot(dir,ordinary.run,null,'clay');
+  const latest = await snapshot(dir,ordinary.run,base,'material',{script:'# not the requested version'});
+  await agentCommand(dir,ordinary.run,'select',latest);
+  await fs.writeFile(path.join(dir,'build.py'),'# main draft');
+  const spec = {key:ordinary.key,checkpointId:base,part:'Antenna',fromStage:'clay',throughStage:'material'};
+  return {dir,base,latest,ordinary,spec,start,bytes,candidates,projectPath};
+}
+
+test('ordinary selection still publishes immediately on finishTurn, without a refinement folder',async t=>{
+  const {ordinary,latest,dir,candidates} = await fixture(t);
+  assert.doesNotMatch(ordinary.prompt(1,3),/EXPLICIT USER REFINEMENT/);
+  assert.equal((await readSelection(dir)).id,latest);
+  const result = await ordinary.finishTurn();
+  assert.deepEqual(result.pendingStages,[]);
+  assert.equal(result.asset.id,latest);
+  assert.equal((await candidates())[0].sha256,result.asset.sha256);
+  assert.equal((await fs.readdir(dir)).some(name=>name.startsWith('refine-')),false);
+});
+
+test('historical branch isolates drafts, requires each new stage and publishes only the completed path',async t=>{
+  const {dir,base,latest,start,spec,bytes,candidates} = await fixture(t);
+  const before = await bytes(), selection = await readSelection(dir);
+  const direct = await start(spec), {run} = direct, branch = path.join(dir,`refine-${run}`);
+  const prompt = direct.prompt(1,6);
+  assert.ok(prompt.includes(base) && prompt.includes('Antenna') && prompt.includes(`refine-${run}`));
+  assert.equal(await fs.readFile(path.join(branch,'build.py'),'utf8'),cube);
+  assert.equal((await agentCommand(dir,run,'status')).current.id,base);
+  assert.deepEqual((await direct.finishTurn()).pendingStages,stages);
+  await assert.rejects(agentCommand(dir,run,'build','coloring'),/Next required stage: clay/);
+  await assert.rejects(agentCommand(dir,run,'select',latest),/outside refinement/);
+  let parent = base;
+  for (const [index,stage] of stages.entries()) {
+    const id = await snapshot(dir,run,parent,stage);
+    await agentCommand(dir,run,'select',id);
+    assert.deepEqual(await readSelection(dir),selection);
+    assert.deepEqual(await bytes(),before);
+    const result = await direct.finishTurn();
+    assert.equal(result.asset.id,id);
+    assert.deepEqual(result.pendingStages,stages.slice(index+1));
+    if (index === 0) await assert.rejects(agentCommand(dir,run,'build','material'),/Next required stage: coloring/);
+    if (result.pendingStages.length) {
+      assert.deepEqual(await readSelection(dir),selection);
+      assert.deepEqual(await bytes(),before);
+    }
+    parent = id;
+  }
+  assert.equal((await readSelection(dir)).id,parent);
+  assert.equal(await fs.readFile(path.join(dir,'build.py'),'utf8'),'# main draft');
+  await direct.finishTurn();
+  assert.deepEqual((await candidates()).map(c=>c.stage),['material']);
+});
+
+test('rejects requests for a different project, invalid range, inspection and wrong source stage',async t=>{
+  const {dir,projectPath,bytes,spec,start} = await fixture(t);
+  const other = path.join(path.dirname(projectPath),'other.mgem');
+  await fs.writeFile(other,await bytes());
+  await assert.rejects(start(spec,other),/Stale checkpoint/);
+  for (const overrides of [{checkpointId:'inspection-abcdef'},{fromStage:'inspect'},
+    {fromStage:'material',throughStage:'clay'},{part:'bad\npart'}]) {
+    await assert.rejects(start({...spec,...overrides}),/invalid refinement range/);
+  }
+  await assert.rejects(start({...spec,fromStage:'coloring'}),/stage mismatch/);
+  assert.equal((await fs.readdir(dir)).some(name=>name.startsWith('refine-')),false);
+});
+
+test('both CLI selection and server publication reject forged, skipped and cyclic ancestry',async t=>{
+  const {dir,base,spec,start,bytes} = await fixture(t);
+  const direct = await start(spec), {run} = direct, draft = path.join(dir,`refine-${run}`);
+  const before = await bytes(), selection = await readSelection(dir);
+  const cycle = randomUUID(), alien = await snapshot(dir,randomUUID(),base,'clay');
+  const bad = [
+    [await snapshot(dir,run,alien,'coloring'),/outside refinement/],
+    [await snapshot(dir,run,base,'material'),/Skipped a required stage/],
+    [await snapshot(dir,run,cycle,'clay',{id:cycle}),/Invalid refinement lineage/],
+    [await snapshot(dir,run,null,'clay'),/Invalid refinement lineage/],
+  ];
+  for (const [id,reason] of bad) {
+    await assert.rejects(agentCommand(dir,run,'select',id),reason);
+    await fs.writeFile(path.join(draft,'selected.json'),JSON.stringify({id,run}));
+    await assert.rejects(direct.finishTurn(),reason);
+  }
+  assert.deepEqual(await readSelection(dir),selection);
+  assert.deepEqual(await bytes(),before);
+});
+
+test('an earlier-stage revision invalidates its entire downstream tail',async ()=>{
+  const run = randomUUID(), checkpointId = randomUUID();
+  const spec = refinementSpec({key:'key',checkpointId,fromStage:'clay',throughStage:'material'},'key');
+  const assets = new Map();
+  let parent = checkpointId;
+  for (const stage of [...stages,'clay']) {
+    const id = randomUUID();
+    assets.set(id,{id,parent,stage,createdBy:run});
+    parent = id;
+  }
+  const progress = await refinementProgress(spec,run,{id:parent},id=>assets.get(id));
+  assert.deepEqual(progress.remaining,['coloring','material']);
+});
+
+test('real Blender: build uses the historical draft, not root build.py, until final publication',
+  {skip:process.env.MG_AGENT_REAL !== '1'},async t=>{
+    const {dir,base,spec,start,bytes,candidates} = await fixture(t);
+    const direct = await start({...spec,throughStage:'coloring'}), {run} = direct;
+    const draft = path.join(dir,`refine-${run}`,'build.py');
+    const revision = `${cube}\nbpy.context.object.name = 'Antenna'`;
+    await fs.writeFile(draft,revision);
+    const before = await bytes(), selection = await readSelection(dir);
+    const clay = await agentCommand(dir,run,'build','clay');
+    assert.equal(clay.parent,base);
+    assert.equal(clay.faces,6);
+    assert.equal(await fs.readFile(clay.scriptPath,'utf8'),revision);
+    assert.deepEqual((await direct.finishTurn()).pendingStages,['coloring']);
+    assert.deepEqual(await readSelection(dir),selection);
+    assert.deepEqual(await bytes(),before);
+    const paint = await agentCommand(dir,run,'build','coloring');
+    assert.equal(paint.parent,clay.id);
+    assert.deepEqual(await readSelection(dir),selection);
+    assert.deepEqual((await direct.finishTurn()).pendingStages,[]);
+    assert.equal((await readSelection(dir)).id,paint.id);
+    const [candidate] = await candidates();
+    assert.equal(candidate.sha256,paint.sha256);
+    assert.equal(candidate.checkpointId,paint.id);
+    assert.equal(candidate.parentCheckpointId,clay.id);
+    assert.equal(await fs.readFile(path.join(dir,'build.py'),'utf8'),'# main draft');
+    assert.equal(await fs.readFile(path.join(dir,base,'build.py'),'utf8'),cube);
+  });

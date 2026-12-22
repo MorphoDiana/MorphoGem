@@ -8,7 +8,8 @@ import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
-import {createBlenderRun} from './server-blender-agent.mjs';
+import {createBlenderRun,agentWorkspaceKey} from './server-blender-agent.mjs';
+import {readAgentTrace,readAgentTraceImage} from './server-agent-trace.mjs';
 import {activeAgent, agentEnvironment, agentInvocation} from './server-agent-config.mjs';
 import {
   AGY_MASTER_SESSION_META,
@@ -793,6 +794,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         } else if (su.step_type === 'tool' || su.tool_name) {
           const tName = su.tool_name || su.tool_info?.name || 'tool';
           const tState = su.state || 'DONE';
+          if (isMaster && run.blenderAgent) run.activity = `${tName} · ${tState}`.slice(0,120);
           const dur = su.duration_seconds;
           const errMsg = su.tool_info?.error?.message || '';
           const summaryTxt = errMsg
@@ -1145,6 +1147,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
   async function executeMaster({
     blenderAgent = false,
+    refinement = null,
     intentStage = null,
     targetNodeIds = null,
     userMessage = '',
@@ -1177,7 +1180,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     if (blenderAgent && (intentStage || validTargets.length || !trimmedMsg)) {
       throw Object.assign(Error('Blender Agent requires a free-form master message without node targets.'), {statusCode:400});
     }
+    if (refinement && (!blenderAgent || !isGoal || refinement.projectId !== active.id || typeof refinement !== 'object')) {
+      throw Object.assign(Error('本次优化与当前工程不匹配 / Invalid refinement context'), {statusCode:409});
+    }
     if (forceNewSession) masterSession = defaultEmptyStageSession('master');
+    if (refinement || masterSession.refining) masterSession.conversationId = '';
+    masterSession.refining = Boolean(refinement);
     // Do not leak a node scheduler conversation into direct modeling, or vice versa.
     if (Boolean(masterSession.blenderAgent) !== blenderAgent) masterSession.conversationId = '';
     masterSession.blenderAgent = blenderAgent;
@@ -1231,7 +1239,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       const timeoutSec = Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0;
 
       const direct = blenderAgent ? await createBlenderRun({projectPath:active.path, projectDir, appRoot,
-        userMessage:trimmedMsg, locale, assertCurrent:() => assertRunCurrent(masterRun)}) : null;
+        userMessage:trimmedMsg, locale, refinement, assertCurrent:() => assertRunCurrent(masterRun)}) : null;
+      if (direct) {
+        masterRun.workspaceKey = direct.key;
+        masterRun.traceRun = direct.run;
+        masterRun.traceBase = refinement?.checkpointId || '';
+        masterSession.traceStatus = 'running';
+        masterSession.traceKey = direct.key;
+      }
       if (direct && masterSession.agentDir !== direct.env.MORPHOGEM_AGENT_DIR) {
         masterSession.conversationId = '';
         masterSession.agentDir = direct.env.MORPHOGEM_AGENT_DIR;
@@ -1241,6 +1256,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         masterSession.lastResponse = '';
         const dispatchesBeforeRound = allRunDispatches.length;
         masterRun.goalRound = round;
+        masterRun.activity = '';
         goalRoundsRan = round;
 
         if (isGoal) {
@@ -1301,10 +1317,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         assertRunCurrent(masterRun);
         if (observation) {
           const {action, asset, feedback} = observation;
+          if (asset) masterRun.traceBase = asset.id;
           appendSessionLog('master', {kind:'system', text:`Blender Agent · ${feedback}`});
           if (!isGoal) break;
           if (turn.response.includes(GOAL_WAITING_USER_MARKER)) goalStatus = 'waiting_user';
-          else if (asset && !observation.needsReview && turn.response.includes(GOAL_COMPLETE_MARKER)) goalStatus = 'completed';
+          else if (asset && !observation.pendingStages.length && !observation.needsReview && turn.response.includes(GOAL_COMPLETE_MARKER)) goalStatus = 'completed';
           else if (action === 'pause') goalStatus = 'stalled';
           else if (round === clampedMaxRounds) goalStatus = 'max_rounds';
           if (goalStatus !== 'running') break;
@@ -1388,6 +1405,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       }
 
       masterSession.status = 'completed';
+      if (direct) masterSession.traceStatus = goalStatus;
       const graphSummary = await readGraphSummaryForPath(active.path);
       if (isGoal) {
         masterRun.goalMode = false;
@@ -1421,6 +1439,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     } catch (err) {
       const isAbort = err?.code === 'AGY_ABORTED';
       masterSession.status = isAbort ? 'aborted' : 'error';
+      if (blenderAgent) masterSession.traceStatus = masterSession.status;
       masterSession.lastError = String(err?.message || err);
       appendSessionLog('master', {kind: 'error', text: masterSession.lastError});
       if (isGoal) {
@@ -2015,6 +2034,29 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     return {ok: true, stopped: true, stage: stoppedWorker, stoppedMaster};
   }
 
+  // The read-only projection never dispatches, saves the graph, or selects a checkpoint.
+  // Derive the directory from verified project inputs, never a path from the renderer.
+  let traceCache;
+  async function traceWorkspace(active) {
+    const stat = await fs.stat(active.path);
+    const cacheId = JSON.stringify([projectKey(active),active.sha256,stat.mtimeMs,stat.size]);
+    if (traceCache?.id !== cacheId) {
+      const cache = {id:cacheId,key:agentWorkspaceKey(active.path)};
+      traceCache = cache;
+      cache.key.catch(() => { if (traceCache === cache) traceCache = null; });
+    }
+    const key = await traceCache.key;
+    if (projectKey(active) !== projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
+    const base = path.dirname(active.path);
+    let dir = base;
+    for (const name of ['work','blender-agent',key]) {
+      dir = path.join(dir,name);
+      const item = await fs.lstat(dir).catch(e => { if (e.code !== 'ENOENT') throw e; });
+      if (item && !item.isDirectory()) throw conflict('Invalid workspace');
+    }
+    return {dir,key};
+  }
+
   async function handleAgyRequest(req, res, pathname) {
     if (pathname !== '/api/agy' && !pathname.startsWith('/api/agy/')) return false;
     const sendJson = (code, payload) => {
@@ -2027,6 +2069,32 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     }
 
     try {
+      if ((pathname === '/api/agy/trace' || pathname === '/api/agy/trace-image') && req.method === 'GET') {
+        const params = new URL(req.url,'http://localhost').searchParams;
+        const active = sessionMgr.getState().active;
+        if (!active?.path || params.get('projectId') !== active.id) throw conflict('Active project mismatch');
+        const {dir,key} = await traceWorkspace(active);
+        if (pathname.endsWith('-image')) {
+          if (params.get('key') !== key) throw conflict('Stale workspace');
+          const bytes = await readAgentTraceImage(dir,params.get('id'),params.get('name')).catch(() => null);
+          if (!bytes || projectKey(active) !== projectKey(sessionMgr.getState().active)) {
+            sendJson(404,{error:'Image unavailable'});
+            return true;
+          }
+          res.writeHead(200,{'Content-Type':'image/png','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+          res.end(bytes);
+          return true;
+        }
+        const history = await readAgentTrace(dir);
+        if (projectKey(active) !== projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
+        const live = masterRun?.blenderAgent && masterRun.key === projectKey(active) && (!masterRun.workspaceKey || masterRun.workspaceKey === key);
+        const last = loadedProjectKey === projectKey(active) && masterSession.traceKey === key ? masterSession.traceStatus : null;
+        sendJson(200,{...history,key,projectId:active.id,busy:isRunning(),running:Boolean(live),
+          status:live ? 'running' : last === 'running' ? 'aborted' : last || 'idle',
+          round:live ? masterRun.goalRound : 0,maxRounds:live ? masterRun.maxGoalRounds : 0,activity:live ? masterRun.activity : '',
+          runId:live ? masterRun.traceRun : '',baseId:live ? masterRun.traceBase : ''});
+        return true;
+      }
       if (pathname === '/api/agy/status' && req.method === 'GET') {
         sendJson(200, await probeAgyCliStatus());
         return true;
@@ -2122,6 +2190,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         } else {
           const raw = await readBodyBuffer(req, 2 * 1024 * 1024);
           params = JSON.parse(raw.toString('utf8') || '{}');
+          if (params.refinement && (!params.blenderAgent || !params.goalMode || params.refinement.projectId !== sessionMgr.getState().active?.id)) {
+            throw conflict('Invalid Agent refinement request');
+          }
         }
         const out = await runMasterSession(params);
         sendJson(200, out);

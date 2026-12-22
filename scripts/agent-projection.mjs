@@ -36,7 +36,7 @@ async function replaceProject(file, original, bytes) {
 }
 
 /** Publish a new selectable version on the preview node identified by the Agent asset id. */
-export async function publishAgentAsset(projectPath, {id, stage, fbxPath, scriptPath, previewPath, score = null, texturePaths, reviewPaths = []}) {
+export async function publishAgentAsset(projectPath, {id, stage, fbxPath, scriptPath, previewPath, score = null, texturePaths, reviewPaths = [], checkpointId, parent}) {
   if (typeof id !== 'string' || !id.trim()) throw Error('Agent asset id is required.');
   if (!['clay', 'coloring', 'material'].includes(stage)) throw Error('Invalid Agent stage.');
   if (score !== null && !Number.isFinite(score)) throw Error('Invalid Agent score.');
@@ -90,7 +90,8 @@ export async function publishAgentAsset(projectPath, {id, stage, fbxPath, script
       nodes.push(node);
     }
     const version = (node.data.candidates?.length ?? 0) + 1;
-    const candidate = {...mesh, id: randomUUID(), version, stage, score, resources, script, previewImage, reviewImages};
+    const candidate = {...mesh, id: randomUUID(), version, stage, score, resources, script, previewImage, reviewImages,
+      ...(checkpointId ? {checkpointId, parentCheckpointId:parent || null} : {})};
     node.params.title = `Agent · ${id} · ${stage} · v${version}${score === null ? '' : ` · ${score}`}`;
     node.params.defaultShading = stage === 'clay' ? 'clay' : 'textured';
     node.data.agentAsset = {id, stage, version, score};

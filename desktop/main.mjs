@@ -92,6 +92,7 @@ const paths = resolvePaths();
 if (isSmokeTest) {
   const smokeTmp = path.join(paths.userDataRoot, '.smoke-' + process.pid);
   paths.chromiumDir = path.join(smokeTmp, 'chromium');
+  paths.projectsDir = path.join(smokeTmp, 'Projects');
   paths.localDir = path.join(smokeTmp, 'local');
   paths.tripoStagingDir = path.join(smokeTmp, 'staging');
   paths.settingsFile = path.join(smokeTmp, 'desktop-settings.json');
@@ -2218,6 +2219,33 @@ app.whenReady().then(async () => {
       }
       wbCheck.externalAgentSyncAndAutosaveSafeOk = externalAgentSyncAndAutosaveSafeOk;
 
+      // A synthetic completed checkpoint exercises the real read-only trace API.
+      // Never launch a provider or use an existing user workspace in a smoke test.
+      const {agentWorkspaceKey} = await import(pathToFileURL(path.join(paths.appCoreDir,'server-blender-agent.mjs')).href);
+      const traceKey = await agentWorkspaceKey(preExtSess.active.path);
+      const traceRoot = path.join(preExtSess.active.directory,'work','blender-agent',traceKey);
+      const smokeCheckpoint = '12345678-1234-4123-8123-123456789abc';
+      const traceFolder = path.join(traceRoot,smokeCheckpoint);
+      await fs.mkdir(traceFolder,{recursive:true});
+      await fs.writeFile(path.join(traceFolder,'receipt.json'),JSON.stringify({id:smokeCheckpoint,stage:'clay',faces:6,score:72,createdAt:new Date().toISOString()}));
+      await fs.writeFile(path.join(traceRoot,'selected.json'),JSON.stringify({id:smokeCheckpoint}));
+      const beforeFlow = await fs.readFile(preExtSess.active.path);
+      wbCheck.agentFlowReadOnly = await workbenchView.webContents.executeJavaScript(`(async () => {
+        document.querySelector('[data-ws-mode="canvas"]')?.click();
+        const button=document.getElementById('ngAgentFlowBtn');
+        const panel=document.getElementById('ngAgentFlow');
+        const count=document.querySelectorAll('#ngNodesLayer .ng-node').length;
+        button.click();
+        for(let i=0;i<80 && !panel.querySelector('[data-af=step]');i++) await new Promise(r=>setTimeout(r,50));
+        const step=panel.querySelector('[data-af=step]');
+        const ok=!panel.hidden && step?.dataset.id==='${smokeCheckpoint}' && !!step.offsetWidth &&
+          panel.querySelector('[data-af=through]')?.value==='clay' && panel.querySelector('[data-af=refine]')?.disabled;
+        if (!ok) throw Error('Agent flow smoke: '+JSON.stringify({panel:panel.hidden,step:step?.dataset.id,width:step?.offsetWidth,text:panel.innerText.slice(0,400),through:panel.querySelector('[data-af=through]')?.value}));
+        button.click();
+        return Boolean(panel.hidden && document.querySelectorAll('#ngNodesLayer .ng-node').length===count);
+      })()`);
+      if (!beforeFlow.equals(await fs.readFile(preExtSess.active.path))) throw Error('Project changed during read-only trace smoke');
+
       const agyDrawerCheck = await workbenchView.webContents.executeJavaScript(`(() => {
         const btn = document.getElementById('ngAgySessionsBtn');
         const drawer = document.getElementById('agySessionsDrawer');
@@ -2295,7 +2323,7 @@ app.whenReady().then(async () => {
         webdriverHidden: uaCheck.webdriver === false,
       };
       if (
-        !wbCheck.hasModsBtn ||
+        !wbCheck.hasModsBtn || !wbCheck.agentFlowReadOnly ||
         wbCheck.canvasVisibleHeight < 300 ||
         !wbCheck.headerNoOverlap ||
         wbCheck.renderedNodeCardsAfterAdd <= wbCheck.renderedNodeCardsBefore ||

@@ -907,6 +907,7 @@ export function initAgySessionsUI(hooks = {}) {
             }
             return;
           }
+          if (['goal-round','run-complete','run-error'].includes(data.event) && data.stage === 'master') hooks.refreshAgentFlow?.();
           if (data.event === 'goal-round') {
             sessionsState.goalRunning = data.goalStatus === 'running';
             sessionsState.goalRound = data.round || 0;
@@ -1001,6 +1002,7 @@ export function initAgySessionsUI(hooks = {}) {
   drawer.querySelector('#agentCliSettings').onclick = () => hooks.openAiConfig?.();
   window.addEventListener('morphogem-ai-config-changed', () => { if (isBlenderAgent()) void refreshAgentCli(); });
   masterMode.onchange = () => {
+    hooks.showAgentFlow?.(isBlenderAgent());
     if (isBlenderAgent()) void refreshAgentCli();
     renderActiveSession();
     followupInput.focus?.();
@@ -1062,6 +1064,15 @@ export function initAgySessionsUI(hooks = {}) {
   connectSse();
 
   return {
+    openBlenderAgent: () => {
+      activeTab = 'master';
+      inspectedDispatchId = null;
+      masterMode.value = 'blender';
+      goalModeToggle.checked = true;
+      drawer.hidden = false;
+      void refreshAgentCli();
+      renderAll();
+    },
     openDrawer: (tabId = null) => {
       refreshIfNeeded();
       if (ALL_TAB_IDS.includes(tabId)) {

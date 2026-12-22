@@ -110,6 +110,31 @@ test('master request isolates Blender headers, skips graph gates for chat and re
   }
 });
 
+test('flow feedback starts only a direct Goal branch and never uploads the canvas', async () => {
+  const src = source('studio-app');
+  const ctx = browser();
+  let sent;
+  Object.assign(ctx, {
+    state:{project:{id:'demo'}},switchingProject:false,hasUnsavedLocalEdits:false,viewsRequestInFlight:false,
+    canvasCtrl:null,agyUiCtrl:null,pollSessionStatus:noop,setSaveBadge:noop,showToast:noop,
+    syncExternalDiskChangesFromServer:async()=>{},updateLockStateFromRequest:noop,
+    fetch:async (url,options) => {
+      if (url === '/api/agy/master/run') sent = options;
+      return Response.json({goalStatus:'completed'});
+    },
+  });
+  const {runAgyMaster}=vm.runInNewContext(`({${src.slice(src.indexOf('  runAgyMaster: async'),src.indexOf('  runAgyStage: async'))}})`,ctx);
+  const refinement={projectId:'demo',part:'Radar',checkpointId:'id',key:'k',fromStage:'clay',throughStage:'material'};
+  const request={blenderAgent:true,goalMode:true,userMessage:'fix radar',refinement};
+  await runAgyMaster(request);
+  assert.equal(sent.headers['Content-Type'],'application/json');
+  assert.deepEqual(JSON.parse(sent.body),{...request,locale:'en',maxGoalRounds:8});
+  sent=null;
+  ctx.state.project.id='other';
+  await assert.rejects(runAgyMaster(request),/Project changed/);
+  assert.equal(sent,null);
+});
+
 test('tool activity folds by default, retains expansion during streaming and leaves errors and replies visible', () => {
   const {ui, $, emit} = consoleFixture();
   const log = $('#agyLogViewport');
