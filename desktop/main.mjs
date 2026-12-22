@@ -1444,6 +1444,15 @@ app.whenReady().then(async () => {
       autoHideMenuBar: true,
       show: !isSmokeTest,
     });
+    win.once('closed', () => {
+      // BaseWindow does not own the lifetime of its WebContentsViews. A hidden
+      // popup can also keep window-all-closed from ever firing.
+      for (const view of [workbenchView, toolbarView, tripoView]) {
+        const contents = view?.webContents;
+        if (contents && !contents.isDestroyed()) contents.close();
+      }
+      if (!cleanupStarted) app.quit();
+    });
     win.setMenuBarVisibility?.(false);
 
     toolbarView = new WebContentsView({
@@ -1526,6 +1535,7 @@ app.whenReady().then(async () => {
     }
 
     await toolbarView.webContents.loadFile(path.join(__dirname, 'toolbar.html'));
+    if (cleanupStarted) return;
     void workbenchView.webContents.loadURL(workbenchSrv.url);
     if (!isSmokeTest) {
       void tripoView.webContents.loadURL(TRIPO_START_URL);
@@ -1576,6 +1586,7 @@ app.whenReady().then(async () => {
       extraStates.push(path.join(paths.appCoreDir, 'tripo_mcp', '.daemon-state.json'));
     }
 
+    if (cleanupStarted) return;
     tripoDaemon = await daemonMod.startTripoRpcDaemon({
       wsEndpoint: cdp.wsEndpoint,
       embedded: true,
@@ -1603,6 +1614,10 @@ app.whenReady().then(async () => {
       },
     });
 
+    if (cleanupStarted) {
+      await tripoDaemon.close();
+      return;
+    }
     pushUiState();
     syncTripoSuspensionState({ immediate: false });
     statusPollTimer = setInterval(() => { void refreshTripoQuickState({ background: true }); }, 8000);
@@ -2368,9 +2383,21 @@ app.whenReady().then(async () => {
         throw new Error('Workbench UI layout, Blender UI, box-select/context-menu, template-switch, or tab-switch check failed: ' + JSON.stringify(wbCheck));
       }
       console.log('DESKTOP_SMOKE_OK ' + JSON.stringify(smokeResult));
-      setTimeout(() => app.quit(), 250);
+      // Exercise the main-window close path even with another window alive.
+      const auxiliary = new BaseWindow({ show: false });
+      setTimeout(() => {
+        win.close();
+        setTimeout(() => {
+          if (!auxiliary.isDestroyed()) {
+            console.error('DESKTOP_EXIT_TIMEOUT');
+            app.exit(1);
+          }
+        }, 4000);
+      }, 250);
     }
   } catch (err) {
+    // Closing the window while a view is loading rejects its pending navigation.
+    if (cleanupStarted) return;
     console.error('DESKTOP_INIT_FAILED:', err);
     if (isSmokeTest) {
       app.exit(1);
@@ -2389,15 +2416,14 @@ async function shutdownServicesFast(timeoutMs = 1200) {
   if (updateRecheckTimer) { clearInterval(updateRecheckTimer); updateRecheckTimer = null; }
   if (savedNoticeTimer) { clearTimeout(savedNoticeTimer); savedNoticeTimer = null; }
   if (googleHintTimer) { clearTimeout(googleHintTimer); googleHintTimer = null; }
-  try {
-    workbenchSrv?.server?.closeAllConnections?.();
-  } catch {
-    // ignore
-  }
+  const server = workbenchSrv?.server;
   await Promise.race([
     Promise.allSettled([
       tripoDaemon?.close?.(),
-      workbenchSrv?.server ? new Promise(r => workbenchSrv.server.close(() => r())) : Promise.resolve(),
+      server && new Promise(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }),
     ]),
     new Promise(r => setTimeout(r, timeoutMs)),
   ]);
@@ -2420,5 +2446,5 @@ app.on('before-quit', (e) => {
 });
 
 app.on('window-all-closed', () => {
-  app.quit();
+  if (!cleanupStarted) app.quit();
 });
