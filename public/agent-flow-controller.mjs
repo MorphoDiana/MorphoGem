@@ -40,9 +40,9 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSett
   let timer, epoch=0, identity, view, loading=false, queued=false;
   const graph = createAgentFlow(panel,{
     onSettings, onChooseReference,
-    async onPreview({nodeId,candidateId,stage,step,items}) {
+    async onPreview({nodeId,candidateId,stage,step,items,references}) {
       const defaultShading = stage === 'clay' ? 'clay' : 'textured';
-      if (!step) return preview.open(nodeId,{candidateId,defaultShading});
+      if (!step) return preview.open(nodeId,{candidateId,defaultShading,references});
       const {projectId,key}=view;
       try {
         const response=await fetch('/api/agy/trace-model?'+new URLSearchParams({projectId,key,id:step.id}));
@@ -52,7 +52,7 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSett
         for (const [name,bytes] of files) if (name!=='model.fbx') resources.push({filename:name,path:name,sha256:await sha256(bytes)});
         if (panel.hidden || view?.key!==key || projectId!==hooks.get().project.id) return;
         const candidate={id:step.id,stage,path:'model.fbx',sha256:step.sha256,resources,version:step.id.slice(0,8)};
-        const views=items.filter(x=>x.label.startsWith('render_')).map(x=>({...x,key:x.label.slice(7,-4)}));
+        const views=references.length ? references : items.filter(x=>x.label.startsWith('render_')).map(x=>({...x,key:x.label.slice(7,-4)}));
         preview.open(step.id,{defaultShading,inspection:{candidate,files,views}});
       } catch(e) {hooks.toast(e.message);}
     },

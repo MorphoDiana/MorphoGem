@@ -118,6 +118,12 @@ async function details(dir, step) {
   const {value:report} = await json(dir,'part_review.json',4*MB);
   const parts = step.bom?.length ? step.bom : list(report?.parts).slice(0,128).map(p=>({name:text(p?.name),triangles:number(p?.triangles)}));
   const {review,bom,...base} = step;
+  if (['clay','coloring','material','assembly'].includes(step.stage)) {
+    const {value:audit} = await json(path.dirname(dir),`audit-${step.id}.json`,32*1024);
+    if (audit?.id===step.id && uuid(audit.bestId)) base.audit = {
+      bestId:audit.bestId,rolledBack:audit.rolledBack===true,rotate:audit.rotate===true,
+      critique:text(audit.critique)};
+  }
   return {...base,parts,geometry:findings(review,report,'geometry'),color:findings(review,report,'color'),
     images:await imageNames(dir)};
 }
@@ -164,8 +170,11 @@ export async function readAgentTrace(dir) {
       new Date(r.createdAt).toISOString() : mtime.toISOString();
     const bom = list(r.parts || r.components).slice(0,64).map(p=>({id:text(p?.partId || p?.id),name:text(p?.partName || p?.name),description:text(p?.description)}));
     steps.push({id,parent:uuid(r.parent) ? r.parent : null,parents:list(r.parents).filter(uuid).slice(0,65),stage:text(r.stage),createdAt,
-      partId:text(r.partId),partName:text(r.partName),summary:text(r.summary),bom,readOnly:inspection || r.stage==='final' || r.stage==='lowpoly',
+      partId:text(r.partId),partName:text(r.partName),viewId:uuid(r.viewId) ? r.viewId : null,summary:text(r.summary),bom,readOnly:inspection || r.stage==='final' || r.stage==='lowpoly',
       inspectionId:r.stage==='final' && INSPECTION.test(r.inspectionId||'') ? r.inspectionId : undefined,
+      quality:r.quality && ['clay','coloring','material'].includes(r.stage) ? {
+        target:number(r.quality.target),attempt:number(r.quality.attempt),limit:number(r.quality.limit),
+        passed:r.quality.passed===true,bestScore:number(r.quality.bestScore)} : undefined,
       faces:number(r.faces),score:number(r.score),missing:number(r.missing),warnings:list(r.warnings).slice(0,12).map(text),
       run:creator || event?.run || '',round:event?.round ?? null,action:event?.action || '',review:r.review,
       projection:p && Number.isFinite(p.covered_texels) ? {covered_texels:p.covered_texels,

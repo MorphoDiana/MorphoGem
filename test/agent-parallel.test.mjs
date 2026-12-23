@@ -4,21 +4,25 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
+import {randomUUID,createHash} from 'node:crypto';
+import {createNode} from '../public/node-graph.mjs';
 import {createNewProject,packProject,unpackProject} from '../public/mgem-project.mjs';
 import {createAgySessionManager,findAgyCliExecutable} from '../server-agy-cli.mjs';
 import {cliConfig} from '../server-agent-config.mjs';
 import {createBlenderRun} from '../server-blender-agent.mjs';
 import {verifyJoin} from '../scripts/agent-route.mjs';
 import {runPartPool} from '../scripts/agent-parallel.mjs';
+import {createStudioWorkers} from '../scripts/agent-studio-workers.mjs';
 import {agentCommand,readSelection,checkpoint} from '../scripts/blender-agent.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 
 const png = encodeRgbaPng(8,8,new Uint8Array(256).fill(255));
 const parts = Array.from({length:6},(_,i)=>({id:`p${i}`,name:`Part ${i}`}));
-async function fixture(t) {
+async function fixture(t,settings) {
   const projectDir=await fs.mkdtemp(path.join(os.tmpdir(),'mg parallel '));
   const projectPath=path.join(projectDir,'sample.mgem');
   const project=createNewProject();
+  if (settings) project.nodeGraph.nodes.push(createNode('agent_settings',0,0,settings));
   await fs.writeFile(projectPath,(await packProject(project)).bytes);
   t.after(()=>fs.rm(projectDir,{recursive:true,force:true,maxRetries:5}));
   const start=refinement=>createBlenderRun({projectDir,projectPath,appRoot:process.cwd(),userMessage:'build',assertCurrent(){},refinement});
@@ -31,6 +35,51 @@ async function fixture(t) {
   };
   return {projectDir,projectPath,job,dir,start,record,active:{id:project.id,path:projectPath,directory:projectDir}};
 }
+
+test('parallel gates retry only the failing part, respect custom limits and prevent a partial join',async t=>{
+  const {job,dir,record}=await fixture(t,{clayThreshold:75,coloringThreshold:80,materialThreshold:85,maxIterations:2});
+  const base=await record(job.run,dir,{stage:'bom',parts:parts.slice(0,2)});
+  const calls={p0:0,p1:0};
+  let batch;
+  const workers=createStudioWorkers({dir,assertCurrent(){},log(){},async invoke({env,partId,folder,prompt,convId}) {
+    if (env.MORPHOGEM_AGENT_ROLE==='audit') {
+      assert.equal(convId,'');
+      return {response:'Check the silhouette',conversationId:'never-use-this'};
+    }
+    const run=env.MORPHOGEM_AGENT_RUN;
+    const n=++calls[partId];
+    assert.equal(convId,n===1 ? '' : partId);
+    assert.match(prompt,/clay >= 75, coloring >= 80, material >= 85/);
+    if (n===1) {
+      await record(run,folder,{stage:'part_design',partId,partName:partId,images:{design:'image.png'}});
+      await record(run,folder,{stage:'part_views',partId,partName:partId,images:{front:'image.png'}});
+    } else if (partId==='p0') assert.match(prompt,/Quality threshold not met/);
+    const build=async (stage,score)=>{
+      const id=randomUUID(), output=path.join(dir,id), parent=(await readSelection(folder)).id;
+      const mesh=Buffer.alloc(80),hash=b=>createHash('sha256').update(b).digest('hex');
+      mesh.write('Kaydara FBX Binary  \0'); mesh.writeUInt32LE(7400,23);
+      await fs.mkdir(output);
+      await fs.writeFile(path.join(output,'model.fbx'),mesh);
+      await fs.writeFile(path.join(output,'build.py'),'# mock');
+      await fs.writeFile(path.join(output,'receipt.json'),JSON.stringify({id,parent,partId,createdBy:run,stage,score,
+        faces:6,sha256:hash(mesh),resources:{'build.py':hash('# mock')}}));
+      await agentCommand(dir,run,'select',id);
+    };
+    if (partId==='p0') {
+      await build('clay',n===1 ? 46 : 42);
+      await assert.rejects(agentCommand(dir,run,'coloring'),/Quality/);
+    } else await build(['clay','coloring','material'][n-1],[75,80,85][n-1]);
+    return {conversationId:partId,response:'done'};
+  }});
+  await assert.rejects(job.fanOut(workers.work,state=>{batch=state;},workers.audited),/Assembly blocked: p0: .*2\/2.*best 46/);
+  assert.deepEqual(calls,{p0:2,p1:3});
+  assert.equal(workers.audited.size,5);
+  const saved=await readSelection(path.join(dir,'refine-'+batch.parts[0].runId));
+  assert.equal((await checkpoint(dir,saved.id)).score,46);
+  assert.deepEqual(batch.parts.map(p=>p.status),['failed','completed']);
+  assert.equal((await readSelection(dir)).id,base.id);
+  await assert.rejects(fs.stat(path.join(dir,'join.json')),{code:'ENOENT'});
+});
 
 test('six sibling replays overlap four at a time; retry only two failed parts and merge in route order',async t=>{
   const {job,dir,start,record}=await fixture(t);
@@ -119,31 +168,50 @@ async function masterFixture(t,mode) {
     const cmd=(...args)=>agentCommand(dir,run,...args);
     const mode='${mode}';
     const log=msg=>fs.appendFile(path.join(dir,'events'),msg+'\\n');
+    const role=process.env.MORPHOGEM_AGENT_ROLE;
+    if(role==='scheduler') {
+      if(!prompt.includes('scheduler ONLY') || prompt.includes('build.py'))throw Error('planner received modeling tools');
+      try { await cmd('build','clay'); throw Error('scheduler can build'); } catch(e) {if(!e.message.includes('only read status'))throw e;}
+      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'master-only',response:'<!-- MORPHOGEM_DISPATCH -->'}}));
+      process.exit(0);
+    }
+    if(role==='audit') {
+      if(process.argv.includes('--conversation'))throw Error('audit inherited a conversation');
+      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'audit',response:'reviewed'}}));
+      process.exit(0);
+    }
     if(id){
-      if(process.argv.includes('--conversation'))throw Error('worker inherited master session');
-      await log('start '+id);
+      if(process.argv.includes('--conversation') && process.argv[process.argv.indexOf('--conversation')+1]!==id)throw Error('worker inherited unrelated session');
+      const current=await readSelection(process.cwd());
+      if(!process.argv.includes('--conversation')) await log('start '+id);
+      else if(mode!=='real') await log('resume '+id);
       if(mode==='stop') await new Promise(r=>setTimeout(r,90000));
       if(mode==='real'){
+        if(current.stage==='clay') await cmd('build','coloring',id);
+        else if(current.stage==='coloring') {await cmd('material');await log('end '+id);}
+        else {
         await fs.writeFile('image.png',Buffer.from('${Buffer.from(png).toString('base64')}','base64'));
         for(const [stage,role] of [['part_design','design'],['part_views','front']]){
           await fs.writeFile('step.json',JSON.stringify({stage,partId:id,partName:id,images:{[role]:'image.png'}}));
           await cmd('record','step.json');
         }
         await fs.writeFile('build.py','bpy.ops.mesh.primitive_cube_add(size=1)');
-        await cmd('build','clay',id);await cmd('build','coloring',id);await cmd('material');
-        await log('end '+id);
+        await cmd('build','clay',id);
+        }
       }
+    }else if((await readSelection(dir))?.stage==='assembly') {
+      await cmd('final');
     }else if(prompt.includes('HOST BARRIER PASSED')){
       await log('join');
       const join=JSON.parse(await fs.readFile(path.join(dir,'join.json')));
       join.parts[1].position=[1,0,0];
       await fs.writeFile(path.join(dir,'join.json'),JSON.stringify(join));
-      await cmd('assemble','join.json');await cmd('final');
+      await cmd('assemble','join.json');
     }else{
       await fs.writeFile(path.join(dir,'bom.json'),JSON.stringify({stage:'bom',parts:${JSON.stringify(parts)}.slice(0,mode==='real'?2:6)}));
       await cmd('record','bom.json');
     }
-    console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:id||'master-only',response:'<!-- MORPHOGEM_GOAL_COMPLETE -->'}}));`);
+    console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:id||'shared-worker',response:'<!-- MORPHOGEM_GOAL_COMPLETE -->'}}));`);
   const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})}});
   t.after(()=>mgr.close());
   const events=async()=> (await fs.readFile(path.join(data.dir,'events'),'utf8').catch(()=>'' )).trim().split(/\r?\n/).filter(Boolean);
@@ -165,7 +233,12 @@ test('unified routing isolates Codex part workers from the agy planner and sends
   await fs.writeFile(file,`import fs from 'node:fs/promises';import path from 'node:path';
     let text='';for await(const c of process.stdin)text+=c;
     if(process.argv[2]!=='exec'||process.argv[process.argv.indexOf('--model')+1]!=='worker-2'||!text.includes('configured request.json')) throw Error('wrong invocation');
-    await fs.appendFile(path.join(process.env.MORPHOGEM_AGENT_DIR,'events'),'codex '+process.env.MORPHOGEM_PART_ID+'\\n');
+    const dir=process.env.MORPHOGEM_AGENT_DIR;
+    if(!process.env.MORPHOGEM_PART_ID){
+      const {agentCommand}=await import('${new URL('../scripts/blender-agent.mjs',import.meta.url).href}');
+      await fs.writeFile(path.join(dir,'bom.json'),JSON.stringify({stage:'bom',parts:${JSON.stringify(parts)}}));
+      await agentCommand(dir,process.env.MORPHOGEM_AGENT_RUN,'record','bom.json');
+    }else await fs.appendFile(path.join(dir,'events'),'codex '+process.env.MORPHOGEM_PART_ID+'\\n');
     console.log('done');`);
   await cliConfig('cli-save',{id:'codex',path:file,model:'base',activate:false},findAgyCliExecutable);
   await cliConfig('cli-routes',{master:{id:'antigravity',model:'planner'},worker:{id:'codex',model:'worker-2'},images:['cli:codex']},findAgyCliExecutable);

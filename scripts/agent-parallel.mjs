@@ -5,6 +5,7 @@ import {atomicWrite} from '../server-blender.mjs';
 import {checkpoint,readSelection} from './blender-agent.mjs';
 import {prepareBranch,refinementProgress} from './agent-refinement.mjs';
 import {modelStages,readReceipt} from './agent-route.mjs';
+import {qualityIssue,qualityMessage,savePolicy,stageBudget} from './agent-quality.mjs';
 
 // A lane owns its CLI session, draft and selection. Receipts are immutable UUID
 // folders shared for inspection only. Never advance the master cursor from a lane.
@@ -44,7 +45,7 @@ async function findBom(dir,base) {
   return item.stage === 'bom' ? checkpoint(dir,item.id) : null;
 }
 
-export async function runParallelParts({dir,draftDir,run,spec,settings,assertCurrent,execute,onState}) {
+export async function runParallelParts({dir,draftDir,run,spec,settings,assertCurrent,execute,onState,audited}) {
   if (spec && !spec.jobs) return;
   const choice = await readSelection(draftDir);
   if (choice?.run !== run || !['bom','whole_views'].includes(choice.stage)) return;
@@ -74,18 +75,43 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
     let folder = branches.get(runId);
     if (!folder) {
       ({folder} = await prepareBranch(dir,runId,plan,base));
+      await savePolicy(folder,runId,settings);
       branches.set(runId,folder);
     }
     assertCurrent();
-    const current = await readSelection(folder);
-    const progress = () => refinementProgress(plan,runId,current,id=>checkpoint(dir,id));
-    const pending = (await progress()).remaining;
-    if (pending.length) {
-      await execute({part,folder,baseId:base.id,bomId:bom?.id,sequence:pending,total:parts.length,current});
+    const progress = choice => refinementProgress(plan,runId,choice,id=>checkpoint(dir,id));
+    let current = await readSelection(folder);
+    let verified = await progress(current);
+    const seen = new Set();
+    let attemptId = current.id;
+    for (;;) {
+      // A transport retry may find a valid FBX saved just before a failed
+      // audit. Its score alone does not authorize continuing or joining.
+      if (audited && verified.lineage.some(r=>modelStages.includes(r.stage) && !audited.has(r.id))) {
+        throw Error('独立审核未完成 / Missing independent audit');
+      }
+      const failed = await qualityIssue(dir,verified.asset,settings);
+      let pending = verified.remaining, feedback = '';
+      if (failed) {
+        const budget = await stageBudget(dir,runId,failed.stage,partId,settings);
+        feedback = qualityMessage(failed,budget);
+        part.exhausted = budget.attempt >= budget.limit;
+        if (part.exhausted || seen.has(attemptId) || failed.id!==verified.asset.id) throw Error(feedback);
+        pending = [failed.stage,...pending];
+      } else if (!pending.length || seen.has(attemptId)) break;
+      seen.add(attemptId);
+      assertCurrent();
+      const result = await execute({part,folder,baseId:base.id,bomId:bom?.id,sequence:pending,total:parts.length,current,feedback});
+      assertCurrent();
+      current = await readSelection(folder);
+      // The host can restore an older selection after a regression. Count the
+      // actual attempt, not the restored checkpoint, when detecting stalls.
+      attemptId = result?.attemptId || current.id;
+      verified = await progress(current);
+      // Only model checkpoints warrant another quality turn. Missing inputs
+      // without a build use the ordinary one-time transport retry.
+      if (!modelStages.includes(verified.asset?.stage)) break;
     }
-    assertCurrent();
-    const selected = await readSelection(folder);
-    const verified = await refinementProgress(plan,runId,selected,id=>checkpoint(dir,id));
     if (verified.remaining.length || !verified.asset || verified.asset.partId !== partId) {
       throw Error(`Missing verified stages: ${verified.remaining.join(', ')}`);
     }
@@ -94,7 +120,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
     delete part.error;
   };
   await runPartPool(parts,limit,processPart,assertCurrent);
-  const retry = parts.filter(p=>p.status==='failed');
+  const retry = parts.filter(p=>p.status==='failed' && !p.exhausted);
   if (retry.length) await runPartPool(retry,limit,processPart,assertCurrent);
   const failed = parts.filter(p=>p.status!=='completed');
   if (failed.length) throw Error('部件未完成，已阻止拼装 / Assembly blocked: '+failed.map(p=>`${p.partId}: ${p.error}`).join('; ').slice(0,1600));

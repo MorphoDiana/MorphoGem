@@ -10,6 +10,7 @@ import {checkFBX} from '../public/mgem-project.mjs';
 import {runBmeshInBlender} from './blender-ops-cli.mjs';
 import {branchFolder, refinementProgress} from './agent-refinement.mjs';
 import {artifactCheckpoint,recordArtifact} from './agent-artifacts.mjs';
+import {beforeBuild,qualityIssue,qualityMessage,readPolicy,stageBudget} from './agent-quality.mjs';
 import {artifactStages,modelStages as stages,partKey,assemblyConfig,readReceipt,readManifest,listReceipts,verifyJoin,uuid} from './agent-route.mjs';
 
 const root = fileURLToPath(new URL('../atomic_blender_mcp/', import.meta.url));
@@ -190,6 +191,25 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
       ({id,parent,stage,partId,partName,score,missing,createdAt}));
     return {current, ...(branch ? {branch,draftDir} : {}), versions};
   }
+  const role = process.env.MORPHOGEM_AGENT_ROLE;
+  if (role==='scheduler' || role==='audit') throw Error('只读会话 / Scheduler and auditor may only read status');
+  // One mesh per dispatched turn. The exclusive file also guards concurrent CLI
+  // processes in the same draft. Only the host issues a fresh turn token.
+  const token = process.env.MORPHOGEM_BUILD_TURN;
+  if (role==='builder' && cmd!=='inspect') {
+    if (!uuid.test(token)) throw Error('Invalid builder turn');
+    const attempt = path.join(draftDir,`attempt-${token}`);
+    try {
+      if (['build','coloring','material','assemble'].includes(cmd)) await fs.writeFile(attempt,cmd,{flag:'wx'});
+      else {
+        await fs.stat(attempt);
+        throw Error('请等待独立审核 / Stop this turn for independent audit');
+      }
+    } catch (e) {
+      if (e.code==='EEXIST') throw Error('请等待独立审核 / Stop this turn for independent audit');
+      if (e.code!=='ENOENT') throw e;
+    }
+  }
   if (cmd === 'select') return select(dir, arg, run);
   if (cmd === 'inspect') {
     if (!current) throw Error('Select a checkpoint before inspection');
@@ -219,7 +239,11 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   const expected = uuid.test(run) && ['assemble','final'].includes(cmd)
     ? await readManifest(draftDir,`join-${run}.json`).catch(e => { if (e.code !== 'ENOENT') throw e; }) : null;
   const progress = branch ? await refinementProgress(branch,run,current,key=>checkpoint(dir,key)) : null;
-  const nextJob = branch?.jobs?.[progress.lineage.length];
+  const policy = await readPolicy(draftDir,run);
+  // A replay cursor has one slot per task. A retry replaces that slot, not
+  // the following task, and keeps the failed receipt available for inspection.
+  const retryJob = branch?.jobs && policy && stages.includes(stage) && progress.asset?.stage===stage;
+  const nextJob = branch?.jobs?.[progress.lineage.length-(retryJob ? 1 : 0)];
   const whole = ['assembly','final','whole_views','bom'].includes(stage);
   const requestedPart = manifest?.partId || (cmd === 'build' ? projectionViews : '');
   const partId = whole ? '' : requestedPart || nextJob?.partId || branch?.partId || current?.partId || '';
@@ -259,9 +283,16 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     const item = await recordArtifact(dir,run,{...manifest,partId,partName},{baseDir:draftDir,parent});
     return select(dir,item.id,run);
   }
+  const checkSource = async source => {
+    if (!policy) return;
+    const failed = await qualityIssue(dir,source,policy);
+    if (failed) throw Error(qualityMessage(failed,await stageBudget(dir,run,failed.stage,failed.partId,policy)));
+  };
+  const quality = policy && stages.includes(stage) ? await beforeBuild(dir,run,stage,partId,current,policy) : undefined;
   if (cmd === 'final') {
     if (!current || ![...stages,'assembly'].includes(current.stage)) throw Error('Select a completed model before finalizing');
     const source = await checkpoint(dir,current.id);
+    await checkSource(source);
     if (expected) verifyJoin(expected,source.components);
     const id = randomUUID(), folder = path.join(dir,id);
     await fs.mkdir(folder);
@@ -278,7 +309,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     const receipt = await readReceipt(dir,current.id);
     const inspection = await readManifest(draftDir,'last-inspection.json').catch(()=>null);
     const inspectionId = inspection?.checkpointId===current.id && inspection.run===run ? inspection.id : null;
-    await save(path.join(folder,'receipt.json'),{...receipt,id,stage:'final',parent:current.id,parents:[current.id],inspectionId,
+    await save(path.join(folder,'receipt.json'),{...receipt,id,stage:'final',quality:undefined,parent:current.id,parents:[current.id],inspectionId,
       createdAt:new Date().toISOString(),createdBy:run,resources,fingerprint:hash('final:'+source.fingerprint)});
     return select(dir,id,run);
   }
@@ -322,6 +353,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   if (cmd === 'assemble') {
     const config = await assemblyConfig({draftDir,branch,current,name:arg,lineage:progress?.lineage,load:key=>checkpoint(dir,key),expected});
     components = config.components;
+    if (policy) await checkSource({stage:'assembly',components});
     await save(file('assembly-inputs.json'),{parts:config.parts});
     await execute(blender,['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
       '--python',path.join(root,'agent_assembly.py'),'--',file('assembly-inputs.json'),folder]);
@@ -387,10 +419,15 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   const content = renders.iso ? await Promise.all(Object.values(renders).map(pixels)) : [await fs.readFile(file('build.py'))];
   const fingerprint = hash(Buffer.concat([Buffer.from(stage), ...content]));
   const {hashes:resources} = await snapshotResources(folder, Boolean(renders.iso));
-  const parent = cmd === 'assemble' ? (branch ? current.id : components[0].id) : (samePart || !current?.partId ? current?.id || null : null);
+  const parent = retryJob ? progress.asset.parent : cmd === 'assemble' ? (branch ? current.id : components[0].id) : (samePart || !current?.partId ? current?.id || null : null);
+  if (quality) {
+    quality.passed = Number.isFinite(score) && score >= quality.target && score <= 100;
+    if (Number.isFinite(score) && score > (quality.bestScore ?? -Infinity)) Object.assign(quality,{bestId:id,bestScore:score});
+    if (!quality.passed) warnings.push(qualityMessage({stage,partId,score},quality));
+  }
   const parents = [...new Set([parent,...(components || []).map(c=>c.id)].filter(Boolean))];
   await save(file('receipt.json'), {id,parent,parents,partId,partName:partId ? partName : '',components,viewId,
-    stage,faces,score,missing,warnings,resources,review,reviewHashes,projection,createdBy:run,
+    stage,faces,score,quality,missing,warnings,resources,review,reviewHashes,projection,createdBy:run,
     preview:Boolean(renders.iso), sha256:hash(bytes), fingerprint, createdAt:new Date().toISOString()});
   return select(dir, id, run);
 }

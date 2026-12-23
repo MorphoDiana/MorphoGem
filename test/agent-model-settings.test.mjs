@@ -11,6 +11,28 @@ import {agentCommand,checkpoint,readSelection} from '../scripts/blender-agent.mj
 import {createBlenderRun,agentWorkspaceKey} from '../server-blender-agent.mjs';
 import {startMorphoGemServer} from '../server.mjs';
 
+const gateDefaults={clayThreshold:90,coloringThreshold:90,materialThreshold:90,maxIterations:5};
+
+test('stage gates default for new and legacy projects and reject invalid inputs before saving',async()=>{
+  const p=createNewProject();
+  const node=createNode('agent_settings');
+  p.nodeGraph.nodes.push(node);
+  for (const [key,value] of Object.entries(gateDefaults)) {
+    assert.equal(node.params[key],value);
+    delete node.params[key];
+    const max=key==='maxIterations'?20:100;
+    for (const n of [1,max]) assert.equal(modelSettings({[key]:n})[key],n);
+    for (const n of [0,max+1,1.5,'5','',null,true,NaN,Infinity]) {
+      assert.throws(()=>modelSettings({[key]:n}),new RegExp(`${key}: .*1–${max}`));
+    }
+  }
+  const reopened=(await unpackProject((await packProject(p)).bytes)).project;
+  const settings=projectSettings(reopened.nodeGraph);
+  for (const [key,value] of Object.entries(gateDefaults)) assert.equal(settings[key],value);
+  node.params.maxIterations=21;
+  await assert.rejects(packProject(p),/maxIterations/);
+});
+
 test('parallel parts default to four for old projects and accept only integers from one to eight',async()=>{
   const p=createNewProject();
   const node=createNode('agent_settings');
@@ -32,8 +54,9 @@ test('project settings are opt-in, unique, portable and do not fork the image wo
   const save=async()=>fs.writeFile(file,(await packProject(p)).bytes);
   await save();
   const key=await agentWorkspaceKey(file);
-  assert.deepEqual(projectSettings(p.nodeGraph),{parts:null,concurrency:4,faces:null,lowFaces:null,lowPoly:false,automatic:false});
-  const node=createNode('agent_settings',0,0,{parts:8,concurrency:1,faces:60000,automatic:true});
+  assert.deepEqual(projectSettings(p.nodeGraph),{parts:null,concurrency:4,faces:null,lowFaces:null,lowPoly:false,automatic:false,...gateDefaults});
+  const gates={clayThreshold:81,coloringThreshold:92,materialThreshold:97,maxIterations:3};
+  const node=createNode('agent_settings',0,0,{parts:8,concurrency:1,faces:60000,automatic:true,...gates});
   assert.equal(node.params.automatic,false);
   p.nodeGraph.nodes.push(node);
   assert.deepEqual(cloneNodesInGraph(p.nodeGraph,[node.id]),[]);
@@ -42,12 +65,13 @@ test('project settings are opt-in, unique, portable and do not fork the image wo
   const saved=projectSettings((await unpackProject(await fs.readFile(file))).project.nodeGraph);
   assert.equal(saved.faces,60000);
   assert.equal(saved.concurrency,1);
+  for (const [key,value] of Object.entries(gates)) assert.equal(saved[key],value);
   const run=await createBlenderRun({projectPath:file,projectDir:dir,appRoot:process.cwd(),assertCurrent(){}});
   assert.match(run.prompt(1,2),/Exactly 8 logical parts/);
   assert.match(run.prompt(1,2),/60000 high-model polygons/);
   Object.assign(node.params,{lowPoly:true,automatic:true});
   const template=instantiateGraphFromTemplate(serializeGraphAsTemplate(p.nodeGraph));
-  assert.deepEqual(projectSettings(template),{parts:8,concurrency:1,faces:60000,lowFaces:null,lowPoly:false,automatic:false});
+  assert.deepEqual(projectSettings(template),{parts:8,concurrency:1,faces:60000,lowFaces:null,lowPoly:false,automatic:false,...gates});
   p.nodeGraph.nodes.push(createNode('agent_settings'));
   await assert.rejects(save(),/Only one/);
   for (const bad of [{parts:0},{parts:65},{faces:12.5},{lowFaces:-1},{lowPoly:true,faces:500,lowFaces:501}]) assert.throws(()=>modelSettings(bad));

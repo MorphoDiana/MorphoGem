@@ -88,6 +88,17 @@ async function exercise(createAgentFlow) {
   change(q('version'),'one');
   q('preview').click();
   check(preview.candidateId==='original' && step('one') && !q('feedback').hidden,'matched publication');
+  flow.update({...data,key:'references',selectedId:'paint',steps:[
+    {id:'old',stage:'part_views',partId:'arm',images:['ref_front.png','ref_left.png','ref_design.png']},
+    {id:'new',stage:'part_views',partId:'arm',images:['ref_back.png']},
+    {id:'mesh',stage:'clay',partId:'arm',viewId:'old',sha256:'x'},
+    {id:'paint',stage:'coloring',partId:'arm',parent:'mesh',sha256:'y',images:['render_iso.png']}
+  ],published:[{nodeId:'node',candidateId:'v1',id:'mesh',stage:'clay',sha256:'x'}]});
+  q('mesh').click();
+  check(preview.references.map(v=>v.key).join()==='front,left' && preview.references[0].url.includes('id=old'),'inherited original references');
+  step('mesh').click();
+  q('preview').click();
+  check(preview.references.get('v1')[1].key==='left','published references');
   flow.clear();
   check(!q('published'),'clear');
 

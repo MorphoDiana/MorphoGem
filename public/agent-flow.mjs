@@ -68,6 +68,31 @@ function versions(data) {
   return rows;
 }
 
+// Follow the model's own reference revision, not the latest edit of the part.
+export function modelReferences(row,rows) {
+  const stage = row.partId ? 'part_views' : 'whole_views';
+  const matches = r => r.stage === stage && r.partId === row.partId;
+  const seen = new Set();
+  const queue = [row];
+  let source;
+  for (const r of queue) {
+    if (seen.has(r)) continue;
+    seen.add(r);
+    if (matches(r)) { source = r; break; }
+    if (r.partId !== row.partId) continue;
+    if (r.step?.viewId) {
+      source = rows.find(v => v.id === r.step.viewId && matches(v));
+      break;
+    }
+    queue.push(...r.parents);
+  }
+  source ??= rows.find(r => matches(r) && r.step?.legacy);
+  return (source?.items || []).flatMap(item => {
+    const key = /^(?:ref_)?(front|left|right|back|top|bottom)(?:\.png)?$/.exec(item.label)?.[1];
+    return key ? [{...item,key,label:({front:tr('正视图','Front'),left:tr('左视图','Left'),right:tr('右视图','Right'),back:tr('背视图','Back'),top:tr('顶视图','Top'),bottom:tr('底视图','Bottom')})[key]}] : [];
+  });
+}
+
 export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChooseReference} = {}) {
   let link = document.querySelector('link[data-agent-flow]');
   if (!link) {
@@ -238,7 +263,8 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
     for (const {current:r,history} of cards) {
       const title = label(r);
       const suffix = r.published.length ? tr('已发布','Published') : r.step?.round != null ? `${tr('轮次','Round')} ${r.step.round}` : '';
-      const caption = r.step?.reference ? tr('画布输入','Canvas input') : r.stage==='bom' ? tr(`${r.step?.parts?.length || 0} 个部件`,`${r.step?.parts?.length || 0} parts`) :
+      const gate = r.step?.quality;
+      const caption = gate ? `${gate.passed ? '✓' : gate.attempt>=gate.limit ? '⏸' : '↻'} ${r.score ?? '—'}/${gate.target} · ${tr('尝试','Try')} ${gate.attempt}/${gate.limit}` : r.step?.reference ? tr('画布输入','Canvas input') : r.stage==='bom' ? tr(`${r.step?.parts?.length || 0} 个部件`,`${r.step?.parts?.length || 0} parts`) :
         ['part_design','part_views','whole_views'].includes(r.stage) ? tr(`${r.items.length} 张图`,`${r.items.length} images`) : `${tr('评分','Score')} ${r.score ?? '—'}   ${suffix}`;
       const box = card(r,r.step ? 'step' : 'published',title,r.thumbnail,caption,() => select(r));
       if (r.stage==='bom' && !r.thumbnail) box.querySelector('.af-placeholder').textContent = r.step?.parts?.slice(0,4).map(p=>p.name).join('\n') || '—';
@@ -325,6 +351,17 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
     if (!s) summary.append(el('p','af-warning',tr('仅有发布版本，本地检查点不可用，无法从此继续。','Published version only. No local checkpoint to resume from.')));
     else summary.append(el('p','af-muted',[s.id,s.createdAt,s.action].filter(Boolean).join(' · ')));
     if (s?.summary) summary.append(el('p','',s.summary));
+    if (s?.quality) {
+      const {target,attempt,limit,passed,bestScore} = s.quality;
+      const status = passed ? tr('已达标','Passed') : attempt>=limit ? tr('未达标，已暂停','Limit reached · paused') : tr('未达标，需重试','Retry required');
+      summary.append(el('p',passed ? '' : 'af-warning',`${status} · ${tr('目标','Target')} ${target} · ${tr('尝试','Try')} ${attempt}/${limit} · ${tr('本轮最佳','Run best')} ${bestScore ?? '—'}`));
+    }
+    if (s?.audit) {
+      const {rolledBack,rotate,bestId,critique} = s.audit;
+      if (rolledBack) summary.append(el('p','af-warning',tr(`已回滚到最佳版本 ${bestId.slice(0,8)}`,`Rolled back to best ${bestId.slice(0,8)}`)));
+      if (rotate) summary.append(el('p','af-muted',tr('连续两次未提升，下次返工使用新会话。','Two repairs without improvement. Next repair starts fresh.')));
+      summary.append(el('h4','',tr('独立审核','Independent review')),el('p','',critique));
+    }
     if (s?.reference) summary.append(el('p','af-muted',tr('画布参考输入，不是 Agent 生成的版本。','Canvas reference input, not an Agent build.')));
     else if (s?.legacy) summary.append(el('p','af-muted',tr('旧工作区参考图，未记录生成历史。','Legacy reference images without generation history.')));
     if (isInspection(s)) {
@@ -343,14 +380,20 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       const button = el('button','',`${tr('预览发布版本','Preview published version')} V${p.version ?? ''}`);
       button.dataset.af = 'preview';
       button.disabled = !onPreview;
-      button.onclick = () => onPreview?.({nodeId:p.nodeId,candidateId:p.candidateId,stage:p.stage});
+      button.onclick = () => {
+        const references = new Map();
+        for (const row of rows) for (const candidate of row.published) {
+          if (candidate.nodeId === p.nodeId) references.set(candidate.candidateId,modelReferences(row,rows));
+        }
+        onPreview?.({nodeId:p.nodeId,candidateId:p.candidateId,stage:p.stage,references});
+      };
       summary.append(button);
     }
     if (!r.published.length && s?.sha256 && ['clay','coloring','material','assembly','final','lowpoly'].includes(r.stage)) {
       const inspect = el('button','',tr('预览此版 3D','Preview 3D checkpoint'));
       inspect.dataset.af='mesh';
       inspect.disabled=!onPreview;
-      inspect.onclick=()=>onPreview?.({step:s,stage:r.stage,items:r.items});
+      inspect.onclick=()=>onPreview?.({step:s,stage:r.stage,items:r.items,references:modelReferences(r,rows)});
       summary.append(inspect);
     }
     if (r.items.length) summary.append(gallery(r.items));

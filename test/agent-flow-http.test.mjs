@@ -12,7 +12,7 @@ import {agentWorkspaceKey} from '../server-blender-agent.mjs';
 
 // The subprocess pretends every turn is complete, even after clay. Only a
 // verified path to the requested stage may satisfy the master's Goal guard.
-async function buildVersion(dir,run,parent,stage) {
+async function buildVersion(dir,run,parent,stage,score=95) {
   const fs=await import('node:fs/promises'), path=await import('node:path');
   const {randomUUID,createHash}=await import('node:crypto');
   const hash=b=>createHash('sha256').update(b).digest('hex');
@@ -21,7 +21,7 @@ async function buildVersion(dir,run,parent,stage) {
   await fs.mkdir(folder,{recursive:true});
   await fs.writeFile(path.join(folder,'model.fbx'),fbx);
   await fs.writeFile(path.join(folder,'build.py'),script);
-  await fs.writeFile(path.join(folder,'receipt.json'),JSON.stringify({id,parent,createdBy:run,stage,faces:6,
+  await fs.writeFile(path.join(folder,'receipt.json'),JSON.stringify({id,parent,createdBy:run,stage,faces:6,score,
     warnings:[],resources:{'build.py':hash(script)},sha256:hash(fbx),fingerprint:hash(id),createdAt:new Date().toISOString()}));
   return id;
 }
@@ -31,11 +31,27 @@ async function mock(build,commands) {
   const {agentCommand}=await import(commands);
   let input='';for await(const chunk of process.stdin.setEncoding('utf8'))input+=chunk;
   const text=JSON.parse(input).message.content;
-  if(!text.includes('Antenna') || !text.includes('make fins thinner'))throw Error('Missing user feedback');
   const dir=process.env.MORPHOGEM_AGENT_DIR,run=process.env.MORPHOGEM_AGENT_RUN;
+  const resumed=process.argv.includes('--conversation') ? process.argv[process.argv.indexOf('--conversation')+1] : '';
+  if(process.env.MORPHOGEM_AGENT_ROLE==='audit') {
+    if(resumed || !text.includes('Independent read-only') || !process.argv.includes('--sandbox')) throw Error('Leaked auditor context');
+    await fs.appendFile(path.join(dir,'audits'),'audit\n');
+    console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'audit-only',response:'Check the side fins.'}}));
+    return;
+  }
+  if(process.env.MORPHOGEM_AGENT_ROLE!=='builder' || !text.includes('Antenna') || !text.includes('make fins thinner'))throw Error('Missing user feedback');
   const {current}=await agentCommand(dir,run,'status');
   const lines=await fs.readFile(path.join(dir,'calls'),'utf8').catch(()=>'');
-  const stage=['clay','coloring','material'][lines.trim().split('\n').filter(Boolean).length];
+  const attempt=lines.trim().split('\n').filter(Boolean).length;
+  const stage=['clay','clay','clay','clay','coloring','material'][attempt];
+  const expected=['','first','first','','fresh','fresh'][attempt];
+  if(resumed!==expected) throw Error(`Wrong builder session ${attempt}: ${resumed}`);
+  if(attempt && !text.includes('Check the side fins.')) throw Error('Missing audit');
+  if([2,3].includes(attempt)) {
+    const best=await fs.readFile(path.join(dir,'first-id'),'utf8');
+    if(current.id!==best || await fs.readFile('build.py','utf8')!==`# ${best}`) throw Error('Rollback failed');
+  }
+  if(attempt===1 && !text.includes('Quality threshold not met')) throw Error('Missing host repair feedback');
   await fs.appendFile(path.join(dir,'calls'),stage+'\n');
   if(stage==='clay') {
     console.log(JSON.stringify({event:'step_update',step_update:{step_type:'tool',tool_name:'edit_file',state:'ACTIVE'}}));
@@ -44,7 +60,9 @@ async function mock(build,commands) {
       await new Promise(resolve=>setTimeout(resolve,40));
     }
   }
-  const id=await build(dir,run,current.id,stage);
+  const id=await build(dir,run,current.id,stage,[42,40,42,95,95,95][attempt]);
+  if(!attempt) await fs.writeFile(path.join(dir,'first-id'),id);
+  console.log(JSON.stringify({event:'init',init:{conversation_id:attempt<3?'first':'fresh'}}));
   await agentCommand(dir,run,'select',id);
   console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'<!-- MORPHOGEM_GOAL_COMPLETE -->'}}));
 }
@@ -69,14 +87,15 @@ test('HTTP flow inspection is read-only, busy jobs reject edits, and refinement 
   const {active}=await app.sessionMgr.saveArchiveBytes(bytes);
   const key=await agentWorkspaceKey(active.path),workspace=path.join(active.directory,'work','blender-agent',key);
   const base=await buildVersion(workspace,randomUUID(),null,'clay');
-  const prior=await buildVersion(workspace,randomUUID(),base,'material');
+  const coloring=await buildVersion(workspace,randomUUID(),base,'coloring');
+  const prior=await buildVersion(workspace,randomUUID(),coloring,'material');
   await fs.writeFile(path.join(workspace,'selected.json'),JSON.stringify({id:prior}));
   const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64');
   await fs.writeFile(path.join(workspace,base,'render_front.png'),png);
   const url=app.url+'/api/agy/trace',q=`?projectId=${project.id}`,trace=async()=> (await fetch(url+q)).json();
   const img=url+'-image'+q+`&key=${key}&id=${base}&name=`;
   const history=await trace();
-  assert.equal(history.steps.length,2);assert.equal(history.selectedId,prior);
+  assert.equal(history.steps.length,3);assert.equal(history.selectedId,prior);
   assert.equal((await fetch(url+'?projectId=wrong')).status,409);
   assert.equal((await fetch(url+q,{headers:{origin:'https://example.invalid'}})).status,403);
   assert.equal((await fetch(img+'build.py')).status,404);
@@ -104,10 +123,15 @@ test('HTTP flow inspection is read-only, busy jobs reject edits, and refinement 
   assert.equal(response.status,200,data.error);
   assert.equal(data.goalStatus,'completed');assert.equal(data.goalRoundsRan,3);
   assert.deepEqual(data.dispatches,[]);
-  const after=await trace();assert.equal(after.steps.length,5);assert.equal(after.running,false);
+  assert.equal((await fs.readFile(path.join(workspace,'audits'),'utf8')).trim().split('\n').length,6);
+  const after=await trace();assert.equal(after.steps.length,9);assert.equal(after.running,false);
+  assert.equal(after.steps.filter(s=>s.audit?.rolledBack).length,2);
+  const rotated=after.steps.find(s=>s.audit?.rotate);
+  assert.equal(rotated.audit.bestId,await fs.readFile(path.join(workspace,'first-id'),'utf8'));
+  assert.equal(rotated.audit.critique,'Check the side fins.');
   const chain=[];
   for(let id=after.selectedId;id!==base;){const step=after.steps.find(s=>s.id===id);chain.unshift(step.stage);id=step.parent;}
-  assert.deepEqual(chain,['clay','coloring','material']);
+  assert.deepEqual(chain,['clay','clay','coloring','material']);
   const out=await unpackProject(await fs.readFile(active.path));
   const graph=out.project.nodeGraph;
   assert.deepEqual(graph.edges,project.nodeGraph.edges);

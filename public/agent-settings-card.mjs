@@ -16,6 +16,14 @@ export function settingsCard(graph,node,{change,preview,generate,toast,busy}) {
     </div>
     <small>${tr('按整模多边形计。结构、开孔、轮廓优先用几何表现。','Whole-model polygons. Build structural detail, openings and silhouettes as geometry.')}</small>
     <label class="ng-field"><span>${tr(`并行部件数 (1–8) · 默认 ${defaultConcurrency}，1 为串行`,`Parallel parts (1–8) · default ${defaultConcurrency}, 1 = serial`)}</span><input class="ng-input" name="concurrency" type="number"></label>
+    <strong>${tr('阶段达标分数 (1–100)','Stage pass scores (1–100)')}</strong>
+    <div class="ng-row2">
+      <label class="ng-field"><span>${tr('白模','Clay')}</span><input class="ng-input" name="clayThreshold" type="number"></label>
+      <label class="ng-field"><span>${tr('上色','Coloring')}</span><input class="ng-input" name="coloringThreshold" type="number"></label>
+      <label class="ng-field"><span>${tr('材质','Material')}</span><input class="ng-input" name="materialThreshold" type="number"></label>
+      <label class="ng-field"><span>${tr('尝试上限 (1–20)','Max attempts (1–20)')}</span><input class="ng-input" name="maxIterations" type="number"></label>
+    </div>
+    <small>${tr('每个部件的每个阶段单独计次，含首次尝试。达到上限仍未达标时暂停，不进入下一阶段。','Attempts count separately for each part and stage, including the first try. If the score is still below target at the limit, the workflow pauses without advancing.')}</small>
     <label><input type="checkbox" name="lowPoly"> ${tr('追加低模拓扑 · 保留高模','Add low-poly mesh · retain high model')}</label>
     <div data-low class="ng-body">
       <label class="ng-field"><span>${tr('低模面数 (±5%) · 留空保形优先','Low faces (±5%) · blank protects shape')}</span><input class="ng-input" name="lowFaces" type="number"></label>
@@ -36,8 +44,8 @@ export function settingsCard(graph,node,{change,preview,generate,toast,busy}) {
   };
   for (const field of inputs) {
     if (field.type === 'number') {
-      const [min,max] = limits[field.name];
-      if (field.name === 'concurrency') field.defaultValue = String(defaultConcurrency);
+      const [min,max,fallback] = limits[field.name];
+      if (fallback !== undefined) field.defaultValue = String(fallback);
       Object.assign(field,{min,max,step:1,placeholder:field.defaultValue || tr('自动','Auto')});
     }
     field.onchange = () => {

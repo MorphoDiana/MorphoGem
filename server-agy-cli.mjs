@@ -10,6 +10,8 @@ import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
 import {createBlenderRun,agentWorkspaceKey} from './server-blender-agent.mjs';
+import {workerInvocation} from './scripts/agent-worker-cli.mjs';
+import {createStudioWorkers} from './scripts/agent-studio-workers.mjs';
 import {deriveLowPoly} from './scripts/agent-model-plan.mjs';
 import {readAgentTrace,readAgentTraceImage,readAgentTraceModel} from './server-agent-trace.mjs';
 import {activeAgent, agentEnvironment, agentInvocation, agyProfilePath} from './server-agent-config.mjs';
@@ -729,12 +731,15 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   }) {
     const agyBin = agent?.bin || await findAgyCliExecutable();
     const imageCli = agent?.configuredImages ? 'configured' : agent?.id ?? (['split','views'].includes(stageId) ? 'antigravity' : null);
-    const useImages = ['configured','codex','antigravity'].includes(imageCli);
+    const readOnly = ['scheduler','audit'].includes(extraEnv?.MORPHOGEM_AGENT_ROLE);
+    const useImages = !readOnly && ['configured','codex','antigravity'].includes(imageCli);
     if (useImages) {
       const imageTool = path.join(appRoot,'scripts','agent-image.mjs');
       prompt += `\nFor EVERY AI image generation (including splits, designs and views), use ONLY node "${imageTool}" ${imageCli} request.json, not your own image tool or API. Write a JSON file next to the desired output: {"prompt":"visual instructions for one image","references":["relative/path/to/source.png"],"output":"new-name.png"}. References resolve relative to request.json; use [] for text-only. Use a fresh output filename. This command handles the configured image channels and quota fallback. On failure report the error, never retry automatically. Inspect the resulting PNG before using it.`;
     }
-    const external = agent && agent.id !== 'antigravity' ? agentInvocation(agent,prompt) : null;
+    const external = !agent || agent.id==='antigravity' ? null : partDraft || readOnly
+      ? workerInvocation(agent,prompt,{convId,audit:readOnly,workspace:extraEnv.MORPHOGEM_AGENT_DIR})
+      : agentInvocation(agent,prompt);
     const redact = text => agent?.secret ? text.replaceAll(agent.secret.value,'[redacted]') : text;
     if (!agyBin) {
       const err = Error(
@@ -749,7 +754,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     const cliArgs = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
     if (convId) cliArgs.push('--conversation', convId);
-    if (autoApprove) cliArgs.push('--dangerously-skip-permissions');
+    if (readOnly) cliArgs.push('--sandbox');
+    else if (autoApprove) cliArgs.push('--dangerously-skip-permissions');
     if (model) cliArgs.push('--model', model);
     if (effort && !modelEffort(model)) cliArgs.push('--effort', effort);
     if (timeoutSec > 0) cliArgs.push('--print-timeout', `${timeoutSec}s`);
@@ -774,7 +780,6 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       }
     }
 
-    if (partDraft && agent?.id === 'codex') external.args.splice(1,0,'--add-dir',extraEnv.MORPHOGEM_AGENT_DIR);
     const spec = buildSpawnSpec(agyBin, external?.args || cliArgs, {
       cwd: partDraft || (external && extraEnv?.MORPHOGEM_AGENT_DIR) || projectDir,
       detached: Boolean(partDraft && process.platform !== 'win32'),
@@ -811,7 +816,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
       // Part conversations are isolated: their deltas, tool counters and
       // conversation IDs must never replace the master's live chat state.
-      if (partDraft && evt?.event !== 'result') return;
+      if (partDraft && evt?.event !== 'result') {
+        const cid = evt?.conversation_id || evt?.init?.conversation_id || evt?.step_update?.conversation_id;
+        if (cid) sess.conversationId = cid;
+        if (evt?.step_update?.tool_name && !extraEnv.MORPHOGEM_PART_ID) run.activity = String(evt.step_update.tool_name).slice(0,100);
+        return;
+      }
       if (evt?.event === 'init') {
         const cid = evt.conversation_id || evt.init?.conversation_id || '';
         if (cid) {
@@ -932,7 +942,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     });
 
     if (external) {
-      const response = redact(stdoutBuf.trim());
+      const output = redact(stdoutBuf.trim());
+      const {response,conversationId} = external.parse ? external.parse(output) : {response:output};
+      if (partDraft && conversationId) sess.conversationId = conversationId;
       if (exitCode === 0 && response) {
         finalResult = {status:'SUCCESS',response};
         if (!partDraft) {
@@ -1247,7 +1259,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     if (refinement || masterSession.refining) masterSession.conversationId = '';
     masterSession.refining = Boolean(refinement);
     // Do not leak a node scheduler conversation into direct modeling, or vice versa.
-    if (Boolean(masterSession.blenderAgent) !== blenderAgent) masterSession.conversationId = '';
+    if (Boolean(masterSession.blenderAgent) !== blenderAgent || (blenderAgent && !masterSession.schedulerOnly)) masterSession.conversationId = '';
+    masterSession.schedulerOnly = blenderAgent;
     masterSession.blenderAgent = blenderAgent;
 
     masterSession.status = 'running';
@@ -1313,6 +1326,21 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         masterSession.conversationId = '';
         masterSession.agentDir = direct.env.MORPHOGEM_AGENT_DIR;
       }
+      const common = {stageId:'master',projectDir,locale,model:effModel,effort:effEffort,autoApprove,timeoutSec,agent};
+      const log = text => appendSessionLog('master',{kind:'system',text:`Blender Agent · ${text}`});
+      const workers = direct && createStudioWorkers({dir:direct.env.MORPHOGEM_AGENT_DIR,assertCurrent:()=>assertRunCurrent(masterRun),locale,log,
+        async invoke({partId,folder,prompt,env,convId}) {
+          assertRunCurrent(masterRun);
+          const worker = await (partAgent ??= activeAgent(findAgyCliExecutable,'worker'));
+          assertRunCurrent(masterRun);
+          const audit = env.MORPHOGEM_AGENT_ROLE==='audit';
+          const action = audit ? (locale==='en'?'Fresh audit':'独立审核') : convId ? (locale==='en'?'Resume builder':'续接建模会话') : (locale==='en'?'New builder':'新建模会话');
+          log(`${partId || (locale==='en'?'Whole':'整模')} · ${worker.id} ${worker.model} · ${action}`);
+          const effort = worker.id==='antigravity' ? resolveEffectiveAgyModelConfig(sysCfg,'worker').effort : '';
+          return runSingleAgyTurn({...common,agent:worker,model:worker.model,effort,prompt,convId:audit?'':convId,partDraft:folder,extraEnv:env});
+        }});
+      // A node refinement already has an explicit, host-validated route.
+      let plan = refinement ? 'Run the requested refinement only.' : '';
       for (let round = 1; round <= clampedMaxRounds; round++) {
         assertRunCurrent(masterRun);
         masterSession.lastResponse = '';
@@ -1340,7 +1368,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         if (!direct) await exportInputsForProject(active.path, inputsDir);
 
         const latestProj = direct ? null : (await unpackProject(await fs.readFile(active.path))).project;
-        const prompt = direct ? direct.prompt(round, clampedMaxRounds) : buildMasterSessionPrompt({
+        const prompt = direct ? direct.schedulerPrompt(round, clampedMaxRounds) : buildMasterSessionPrompt({
           appRoot,
           project: latestProj,
           projectPath: active.path,
@@ -1359,42 +1387,56 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         });
         masterSession.lastPrompt = trimText(prompt);
 
-        const common = {stageId:'master',projectDir,locale,model:effModel,effort:effEffort,autoApprove,timeoutSec,agent};
-        const masterTurn = text => runSingleAgyTurn({...common,prompt:text,convId:masterSession.conversationId,
-          extraEnv:direct?.env || {MORPHOGEM_FRESH_WORKERS:isFreshWorkers ? '1' : '0'}});
-        let turn = await masterTurn(prompt);
-        masterSession.turnCount += 1;
-        if (direct && !turn.response.includes(GOAL_WAITING_USER_MARKER)) {
-          const batch = await direct.fanOut(async ({partId,folder,prompt,env}) => {
-            assertRunCurrent(masterRun);
-            const worker = await (partAgent ??= activeAgent(findAgyCliExecutable,'worker'));
-            assertRunCurrent(masterRun);
-            appendSessionLog('master',{kind:'system',text:`Blender Agent · ${partId} · ${worker.id} ${worker.model} · ${locale==='en'?'Building':'并行制作中'}`});
-            const workerEffort = worker.id==='antigravity' ? resolveEffectiveAgyModelConfig(sysCfg,'worker').effort : '';
-            await runSingleAgyTurn({...common,agent:worker,model:worker.model,effort:workerEffort,prompt,partDraft:folder,extraEnv:env});
-          }, state => {
+        let turn;
+        if (!direct || !plan) {
+          turn = await runSingleAgyTurn({...common,prompt,convId:masterSession.conversationId,
+            extraEnv:direct ? {...direct.env,MORPHOGEM_AGENT_ROLE:'scheduler'} : {MORPHOGEM_FRESH_WORKERS:isFreshWorkers ? '1' : '0'}});
+          masterSession.turnCount += 1;
+          if (direct && turn.response.includes('MORPHOGEM_DISPATCH') && !turn.response.includes(GOAL_WAITING_USER_MARKER)) plan = turn.response;
+        }
+        let attempt;
+        const dispatch = async () => {
+          attempt = await workers.work(direct.workerTask(round,clampedMaxRounds,plan));
+          turn = attempt.turn;
+          masterSession.lastResponse = turn.response;
+        };
+        if (direct && plan) await dispatch();
+        if (direct && plan && !turn.response.includes(GOAL_WAITING_USER_MARKER)) {
+          const batch = await direct.fanOut(workers.work, state => {
             masterRun.parallel = state;
             masterRun.traceBase = state.baseId;
             masterRun.activity = locale==='en' ? `Building ${state.parts.length} parts · limit ${state.limit}` : `并行制作 ${state.parts.length} 件 · 并发上限 ${state.limit}`;
-          });
+          },workers.audited);
           if (batch) {
             assertRunCurrent(masterRun);
             masterRun.activity = batch.assemble ? (locale==='en'?'Assembling all parts':'全部部件统一拼装') : '';
             appendSessionLog('master',{kind:'system',text:`Blender Agent · ${batch.parts.length}/${batch.parts.length} · ${masterRun.activity}`});
-            const followup = direct.prompt(round,clampedMaxRounds);
-            masterSession.lastPrompt = trimText(followup);
-            turn = await masterTurn(followup);
-            masterSession.turnCount += 1;
+            if (batch.assemble) await dispatch();
           }
         }
-        const observation = await direct?.finishTurn();
+        let observation = await direct?.finishTurn(workers?.audited);
+        // A rollback selects an older checkpoint. Only the new audited attempt
+        // can trigger another repair; no new output means no automatic loop.
+        let finalRequested = false;
+        while (attempt?.attemptId && !turn.response.includes(GOAL_WAITING_USER_MARKER) &&
+            (observation.retryQuality || (!finalRequested && observation.asset?.stage==='assembly' && !observation.deliverable))) {
+          if (observation.asset.stage==='assembly') finalRequested = true;
+          assertRunCurrent(masterRun);
+          masterRun.traceBase = observation.asset.id;
+          log(observation.feedback);
+          await dispatch();
+          observation = await direct.finishTurn(workers.audited);
+        }
         await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
         assertRunCurrent(masterRun);
         if (observation) {
           const {action, asset, feedback} = observation;
           if (asset) masterRun.traceBase = asset.id;
           appendSessionLog('master', {kind:'system', text:`Blender Agent · ${feedback}`});
-          if (!isGoal) break;
+          if (!isGoal) {
+            if (action==='pause' || observation.retryQuality) goalStatus = 'stalled';
+            break;
+          }
           if (turn.response.includes(GOAL_WAITING_USER_MARKER)) goalStatus = 'waiting_user';
           else if (observation.deliverable && !observation.pendingStages.length && !observation.needsReview && turn.response.includes(GOAL_COMPLETE_MARKER)) goalStatus = 'completed';
           else if (action === 'pause') goalStatus = 'stalled';

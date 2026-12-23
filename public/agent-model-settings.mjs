@@ -1,12 +1,17 @@
 // Project-scoped Blender Agent settings. Null means automatic, not a zero budget.
 export const defaultConcurrency = 4;
-export const limits = {parts:[1,64], concurrency:[1,8], faces:[100,2000000], lowFaces:[20,1000000]};
+// [min, max, default]; only targets without a default allow null (automatic).
+export const limits = {
+  parts:[1,64], concurrency:[1,8,defaultConcurrency], faces:[100,2000000], lowFaces:[20,1000000],
+  clayThreshold:[1,100,90], coloringThreshold:[1,100,90], materialThreshold:[1,100,90],
+  maxIterations:[1,20,5],
+};
 
 export function modelSettings(params = {}) {
   const result = {};
-  for (const [key,[min,max]] of Object.entries(limits)) {
-    const n = params[key] === undefined ? (key === 'concurrency' ? defaultConcurrency : null) : params[key];
-    if ((n !== null || key === 'concurrency') && (!Number.isInteger(n) || n < min || n > max)) {
+  for (const [key,[min,max,fallback=null]] of Object.entries(limits)) {
+    const n = params[key] === undefined ? fallback : params[key];
+    if ((n !== null || fallback !== null) && (!Number.isInteger(n) || n < min || n > max)) {
       throw Error(`${key}: 请输入整数 / Expected integer ${min}–${max}`);
     }
     result[key] = n;

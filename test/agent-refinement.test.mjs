@@ -15,7 +15,7 @@ const cube = 'bpy.ops.mesh.primitive_cube_add(size=1)';
 const stages = ['clay','coloring','material'];
 
 // Mock only the Blender output. The CLI still validates receipts, scripts and FBX hashes.
-async function snapshot(dir,createdBy,parent,stage,{id=randomUUID(),script=cube}={}) {
+async function snapshot(dir,createdBy,parent,stage,{id=randomUUID(),script=cube,score=95}={}) {
   const folder = path.join(dir,id);
   await fs.mkdir(folder);
   const mesh = Buffer.alloc(80);
@@ -23,14 +23,14 @@ async function snapshot(dir,createdBy,parent,stage,{id=randomUUID(),script=cube}
   mesh.writeUInt32LE(7400,23);
   mesh.write(id,32);
   const record = {id,parent,createdBy,stage,faces:6,sha256:hash(mesh),fingerprint:hash(id),
-    resources:{'build.py':hash(script)},score:null,missing:null,warnings:[],createdAt:new Date().toISOString()};
+    resources:{'build.py':hash(script)},score,missing:null,warnings:[],createdAt:new Date().toISOString()};
   await fs.writeFile(path.join(folder,'model.fbx'),mesh);
   await fs.writeFile(path.join(folder,'build.py'),script);
   await fs.writeFile(path.join(folder,'receipt.json'),JSON.stringify(record));
   return id;
 }
 
-async function fixture(t) {
+async function fixture(t,{seed=true}={}) {
   const projectDir = await fs.mkdtemp(path.join(os.tmpdir(),'agent refinement '));
   t.after(()=>fs.rm(projectDir,{recursive:true,force:true}));
   const projectPath = path.join(projectDir,'synthetic.mgem');
@@ -45,8 +45,10 @@ async function fixture(t) {
   const start = (refinement,file=projectPath)=>createBlenderRun({projectPath:file,projectDir,appRoot:process.cwd(),
     userMessage:'fix the antenna',locale:'en',assertCurrent(){},refinement});
   const ordinary = await start(), dir = ordinary.env.MORPHOGEM_AGENT_DIR;
+  if (!seed) return {dir,ordinary,bytes,candidates};
   const base = await snapshot(dir,ordinary.run,null,'clay');
-  const latest = await snapshot(dir,ordinary.run,base,'material',{script:'# not the requested version'});
+  const coloring = await snapshot(dir,ordinary.run,base,'coloring');
+  const latest = await snapshot(dir,ordinary.run,coloring,'material',{script:'# not the requested version'});
   await agentCommand(dir,ordinary.run,'select',latest);
   await fs.writeFile(path.join(dir,'build.py'),'# main draft');
   const spec = {key:ordinary.key,checkpointId:base,part:'Antenna',fromStage:'clay',throughStage:'material'};
@@ -62,6 +64,44 @@ test('ordinary selection still publishes immediately on finishTurn, without a re
   assert.equal(result.asset.id,latest);
   assert.equal((await candidates())[0].sha256,result.asset.sha256);
   assert.equal((await fs.readdir(dir)).some(name=>name.startsWith('refine-')),false);
+});
+
+for (const score of [42,null]) {
+  test(`clay score ${score} is selectable but cannot advance or publish until repaired to the default 90`,async t=>{
+    const {dir,ordinary,bytes,candidates} = await fixture(t,{seed:false});
+    const {run} = ordinary, before = await bytes();
+    const id = await snapshot(dir,run,null,'clay',{score});
+    await agentCommand(dir,run,'select',id);
+    assert.equal((await readSelection(dir)).id,id);
+    const blocked = await ordinary.finishTurn();
+    assert.equal(blocked.deliverable,false);
+    assert.match(blocked.feedback,/\b90\b/);
+    assert.deepEqual(await bytes(),before);
+    for (const args of [['coloring'],['build','coloring'],['final']]) {
+      await assert.rejects(agentCommand(dir,run,...args),/quality|threshold/i);
+    }
+    assert.equal((await readSelection(dir)).id,id);
+    const repaired = await snapshot(dir,run,id,'clay',{score:90});
+    await agentCommand(dir,run,'select',repaired);
+    const result = await ordinary.finishTurn();
+    assert.equal(result.deliverable,true,result.feedback);
+    assert.deepEqual((await candidates()).map(c=>c.checkpointId),[repaired]);
+  });
+}
+
+test('five improving but subthreshold clay attempts pause the run and block another rebuild',async t=>{
+  const {dir,ordinary,bytes} = await fixture(t,{seed:false});
+  const {run} = ordinary, before = await bytes();
+  let parent = null;
+  for (let attempt=1;attempt<=5;attempt++) {
+    parent = await snapshot(dir,run,parent,'clay',{score:40+attempt});
+    await agentCommand(dir,run,'select',parent);
+    const result = await ordinary.finishTurn();
+    assert.equal(result.deliverable,false);
+    assert.equal(result.action === 'pause',attempt === 5,`attempt ${attempt}: ${result.feedback}`);
+  }
+  await assert.rejects(agentCommand(dir,run,'build','clay'),/quality|threshold/i);
+  assert.deepEqual(await bytes(),before);
 });
 
 test('historical branch isolates drafts, requires each new stage and publishes only the completed path',async t=>{
@@ -88,6 +128,11 @@ test('historical branch isolates drafts, requires each new stage and publishes o
     if (result.pendingStages.length) {
       assert.deepEqual(await readSelection(dir),selection);
       assert.deepEqual(await bytes(),before);
+    } else {
+      const [candidate] = await candidates();
+      assert.equal(candidate.sha256,result.asset.sha256);
+      assert.equal(candidate.checkpointId,id);
+      assert.equal(candidate.parentCheckpointId,parent);
     }
     parent = id;
   }
@@ -144,7 +189,7 @@ test('an earlier-stage revision invalidates its entire downstream tail',async ()
   assert.deepEqual(progress.remaining,['coloring','material']);
 });
 
-test('real Blender: build uses the historical draft, not root build.py, until final publication',
+test('real Blender: historical draft builds without matching views stay unscored and cannot advance',
   {skip:process.env.MG_AGENT_REAL !== '1'},async t=>{
     const {dir,base,spec,start,bytes,candidates} = await fixture(t);
     const direct = await start({...spec,throughStage:'coloring'}), {run} = direct;
@@ -156,18 +201,15 @@ test('real Blender: build uses the historical draft, not root build.py, until fi
     assert.equal(clay.parent,base);
     assert.equal(clay.faces,6);
     assert.equal(await fs.readFile(clay.scriptPath,'utf8'),revision);
-    assert.deepEqual((await direct.finishTurn()).pendingStages,['coloring']);
+    assert.equal(clay.score,null);
+    const blocked = await direct.finishTurn();
+    assert.equal(blocked.deliverable,false);
+    assert.match(blocked.feedback,/\b90\b/);
+    assert.equal((await agentCommand(dir,run,'status')).current.id,clay.id);
+    await assert.rejects(agentCommand(dir,run,'build','coloring'),/quality|threshold/i);
     assert.deepEqual(await readSelection(dir),selection);
     assert.deepEqual(await bytes(),before);
-    const paint = await agentCommand(dir,run,'build','coloring');
-    assert.equal(paint.parent,clay.id);
-    assert.deepEqual(await readSelection(dir),selection);
-    assert.deepEqual((await direct.finishTurn()).pendingStages,[]);
-    assert.equal((await readSelection(dir)).id,paint.id);
-    const [candidate] = await candidates();
-    assert.equal(candidate.sha256,paint.sha256);
-    assert.equal(candidate.checkpointId,paint.id);
-    assert.equal(candidate.parentCheckpointId,clay.id);
+    assert.deepEqual(await candidates(),[]);
     assert.equal(await fs.readFile(path.join(dir,'build.py'),'utf8'),'# main draft');
     assert.equal(await fs.readFile(path.join(dir,base,'build.py'),'utf8'),cube);
   });
