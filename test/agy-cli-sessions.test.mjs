@@ -1443,7 +1443,7 @@ process.stdout.write(JSON.stringify({
         agyMasterEffort: 'high',
         agyWorkerModel: 'gemini-2.5-flash',
         agyWorkerEffort: 'medium',
-        agyStageModels: {clay: 'claude-sonnet-4', scoring: 'gemini-2.5-pro-vision'},
+        agyStageModels: {clay: 'claude-sonnet-4', scoring: 'gemini-4-neon-high'},
         agyStageEfforts: {clay: 'high'},
       }),
     });
@@ -1459,14 +1459,14 @@ process.stdout.write(JSON.stringify({
     assert.equal(s2Json.agyMasterModel, 'gemini-2.5-pro');
     assert.equal(s2Json.agyWorkerModel, 'gemini-2.5-flash');
     assert.equal(s2Json.agyStageModels.clay, 'claude-sonnet-4');
-    assert.equal(s2Json.agyStageModels.scoring, 'gemini-2.5-pro-vision');
+    assert.equal(s2Json.agyStageModels.scoring, 'gemini-4-neon-high');
     assert.equal(s2Json.agyStageModels.views, 'gemini-2.5-flash-lite');
 
     const statusJson = await (await fetch(`${srv.url}/api/agy/status`, {headers: baseHeaders})).json();
     assert.equal(statusJson.effectiveModels.master, 'gemini-2.5-pro');
     assert.equal(statusJson.effectiveModels.split, 'gemini-2.5-flash');
     assert.equal(statusJson.effectiveModels.clay, 'claude-sonnet-4');
-    assert.equal(statusJson.effectiveModels.scoring, 'gemini-2.5-pro-vision');
+    assert.equal(statusJson.effectiveModels.scoring, 'gemini-4-neon-high');
 
     // 2. Open project with ready mesh candidate and run Master -> dispatches split, clay, scoring
     const {proj, files, autoSplit, designs, views, models, scorers} = await setupSamplePipelineProject(tmp);
@@ -1508,17 +1508,17 @@ process.stdout.write(JSON.stringify({
         ['master', 'gemini-2.5-pro', 'high'],
         ['split', 'gemini-2.5-flash', 'medium'],
         ['clay', 'claude-sonnet-4', 'high'],
-        ['scoring', 'gemini-2.5-pro-vision', 'medium'],
+        ['scoring', 'gemini-4-neon-high', ''],
       ]
     );
 
     const sessSnap = await (await fetch(`${srv.url}/api/agy/sessions`, {headers: baseHeaders})).json();
     assert.deepEqual(
-      sessSnap.dispatches.map(d => [d.stage, d.model]),
+      sessSnap.dispatches.map(d => [d.stage, d.model, d.effort]),
       [
-        ['split', 'gemini-2.5-flash'],
-        ['clay', 'claude-sonnet-4'],
-        ['scoring', 'gemini-2.5-pro-vision'],
+        ['split', 'gemini-2.5-flash', 'medium'],
+        ['clay', 'claude-sonnet-4', 'high'],
+        ['scoring', 'gemini-4-neon-high', 'high'],
       ]
     );
   } finally {

@@ -298,6 +298,17 @@ export function normalizeStageStringMap(raw, maxLen = 120) {
   return out;
 }
 
+// agy model variants already select an effort; don't override it with inherited settings.
+function modelEffort(model) {
+  return /-(none|low|medium|high|xhigh|max)$/i.exec(model)?.[1].toLowerCase();
+}
+
+function resolveTurnModel(agent, legacy) {
+  if (agent && agent.id !== 'antigravity') return {model: agent.model, effort: ''};
+  const model = agent ? agent.model : legacy.model;
+  return {model, effort: modelEffort(model) || legacy.effort};
+}
+
 export function resolveEffectiveAgyModelConfig(sysCfg = {}, roleOrStage = 'master', {model = '', effort = ''} = {}) {
   const explicitModel = String(model || '').trim();
   const explicitEffort = String(effort || '').trim();
@@ -740,7 +751,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     if (convId) cliArgs.push('--conversation', convId);
     if (autoApprove) cliArgs.push('--dangerously-skip-permissions');
     if (model) cliArgs.push('--model', model);
-    if (effort) cliArgs.push('--effort', effort);
+    if (effort && !modelEffort(model)) cliArgs.push('--effort', effort);
     if (timeoutSec > 0) cliArgs.push('--print-timeout', `${timeoutSec}s`);
     cliArgs.push('--add-dir', appRoot);
     if (path.resolve(projectDir) !== path.resolve(appRoot)) {
@@ -1278,7 +1289,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       const agent = await activeAgent(findAgyCliExecutable,'master',blenderAgent);
       let partAgent;
       const legacy = resolveEffectiveAgyModelConfig(sysCfg, 'master', {model, effort});
-      const {model: effModel, effort: effEffort} = agent ? {model:agent.model, effort:agent.id==='antigravity' ? legacy.effort : ''} : legacy;
+      const {model: effModel, effort: effEffort} = resolveTurnModel(agent, legacy);
       if (agent && masterSession.agentIdentity !== agent.identity) {
         masterSession.conversationId = '';
         masterSession.agentIdentity = agent.identity;
@@ -1881,7 +1892,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       const sysCfg = await readSystemSettings();
       const agent = await activeAgent(findAgyCliExecutable,'worker',false);
       const legacy = resolveEffectiveAgyModelConfig(sysCfg, activeStage, {model, effort});
-      const {model: effModel, effort: effEffort} = agent ? {model:agent.model,effort:agent.id==='antigravity' ? legacy.effort : ''} : legacy;
+      const {model: effModel, effort: effEffort} = resolveTurnModel(agent, legacy);
       if (agent && sess.agentIdentity !== agent.identity) {
         sess.conversationId = '';
         sess.agentIdentity = agent.identity;
