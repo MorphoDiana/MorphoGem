@@ -87,7 +87,8 @@ async function viaCli(agent,cwd,prompt,refs) {
   const args = codex ? ['exec','--json','--ephemeral','--skip-git-repo-check','--ignore-user-config','--sandbox','read-only',
     '--disable','shell_tool','--enable','image_generation',...modelArgs,...refs.flatMap(r=>['--image',r.name]),'-'] :
     ['--sandbox','--input-format','stream-json','--output-format','stream-json','--print-timeout','300s',...modelArgs];
-  const instruction = `Generate exactly one image using ${codex?'image_generation':'generate_image'} once. No shell, no edits or retries. Leave the image in the default generated location. Return only its path or the verbatim tool error. Reference images in order: ${JSON.stringify(refs.map(r=>path.join(cwd,r.name)))}. Visual instructions only:\n${prompt}`;
+  const generator = codex ? 'image_generation once.' : `only Antigravity's built-in image-generator subagent (native generate_image) once. Do not inspect or invoke MCP servers, external gateways, or Blender tools, even if named generate_image. If native image generation is unavailable, return only NATIVE_IMAGE_UNAVAILABLE.`;
+  const instruction = `Generate exactly one image using ${generator} No shell, no edits or retries. Leave the image in the default generated location. Return only its path or the verbatim tool error. Reference images in order: ${JSON.stringify(refs.map(r=>path.join(cwd,r.name)))}. Visual instructions only:\n${prompt}`;
   const script = /\.[cm]?js$/i.test(bin);
   const started = Date.now();
   const proc = execute(script ? process.execPath : bin,script ? [bin,...args] : args,
@@ -99,12 +100,16 @@ async function viaCli(agent,cwd,prompt,refs) {
     return e;
   });
   const sessions = new Set();
-  let failure, reply;
+  let failure, reply, permissionDenied = false;
   for (const line of result.stdout.split('\n')) {
     let e;
     try { e=JSON.parse(line); } catch { continue; }
     if (e.type==='thread.started') sessions.add(e.thread_id);
-    if (e.event==='init') sessions.add(e.conversation_id);
+    if (e.event==='init') sessions.add(e.conversation_id || e.init?.conversation_id);
+    if (e.step_update?.conversation_id) sessions.add(e.step_update.conversation_id);
+    if (e.result?.conversation_id) sessions.add(e.result.conversation_id);
+    const toolError = e.step_update?.tool_info?.error || e.step_update?.error;
+    if (!codex && /permission check failed|denied permission|permission denied/i.test(toolError?.message || toolError)) permissionDenied = true;
     for (const sub of e.step_update?.subagent_info?.subagents || []) {
       if (sub.type_name==='image-generator') sessions.add(sub.conversation_id);
     }
@@ -139,7 +144,17 @@ async function viaCli(agent,cwd,prompt,refs) {
   const toolFailure = /^(?:(?:Encountered error in tool execution|Error):\s*)?(?:image failed to generate:|image generation failed[:.]|transport error\b|HTTP (?:429|503)\b|quota (?:exceeded|exhausted)\b|resource_exhausted\b|you(?:'ve| have) hit your usage limit|(?:配额|额度)(?:已)?(?:用尽|耗尽|不足))/i;
   const diagnostic = failure || (result.code && result.stderr.trim().split(/\r?\n/).at(-1)) ||
     (toolFailure.test(terminal) && !prompt.includes(terminal) ? terminal : '');
-  return {reason:capacityError(diagnostic)};
+  const reason = capacityError(diagnostic);
+  if (!codex) {
+    const session = [...sessions].find(id=>uuid.test(id));
+    const context = session ? ` (agy session: ${session})` : '';
+    if (permissionDenied || /permission check failed|denied permission|permission denied/i.test(failure?.message || failure || terminal)) {
+      throw Error(`Antigravity image tool permission denied${context}; API not used`);
+    }
+    if (terminal==='NATIVE_IMAGE_UNAVAILABLE' || failure?.message==='NATIVE_IMAGE_UNAVAILABLE') throw Error(`Antigravity native image generation unavailable${context}; API not used`);
+    if (!reason && session) throw Error(`Antigravity returned no image${context}; API not used`);
+  }
+  return {reason};
 }
 
 // Claim the whole API sequence once, before the first POST. Only confirmed

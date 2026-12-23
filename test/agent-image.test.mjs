@@ -117,13 +117,21 @@ test('explicit image routes use only selected profiles and advance only on confi
     OPENAI_API_KEY:'ambient',GEMINI_API_KEY:'ambient'});
   delete process.env.MORPHOGEM_IMAGE_TURN;
   await fs.writeFile(bin,`import fs from 'node:fs/promises';
-    for await (const chunk of process.stdin) {}
+    let input=''; for await (const chunk of process.stdin) input+=chunk;
     const id=process.argv[2]==='exec'?'codex':'antigravity';
+    if (id==='antigravity') {
+      const text=JSON.parse(input).message.content;
+      if (!text.includes('built-in image-generator') || !text.includes('Do not inspect or invoke MCP')) process.exit(1);
+    }
     if (process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY ||
         process.argv[process.argv.indexOf('--model')+1]!==id+'-model' ||
         !(await fs.readFile('ref0.png')).equals(Buffer.from('${png.toString('base64')}','base64'))) process.exit(1);
     await fs.appendFile(process.env.CODEX_HOME+'/calls',id+' ');
-    console.log(JSON.stringify({type:'turn.failed',error:{message:process.env[id+'_ERROR']}}));`);
+    if (process.env[id+'_ERROR']==='denied') {
+      console.log(JSON.stringify({event:'init',init:{conversation_id:'430176b0-6a62-47b2-8366-44fb35194a1b'}}));
+      console.log(JSON.stringify({event:'step_update',step_update:{tool_info:{error:{message:'permission check failed for mcp: user denied permission'}}}}));
+      console.log(JSON.stringify({event:'result',result:{status:'ERROR',response:'HTTP 503'}}));
+    } else console.log(JSON.stringify({type:'turn.failed',error:{message:process.env[id+'_ERROR']}}));`);
   const profiles = Object.fromEntries(['codex','antigravity'].map(id=>[id,{path:bin,model:id+'-model'}]));
   await aiKeys('save',{id:'openai_image',enabled:true,apiKey:'fake-openai'});
   await aiKeys('save',{id:'gemini_image',enabled:true,apiKey:'fake-gemini'});
@@ -150,6 +158,12 @@ test('explicit image routes use only selected profiles and advance only on confi
   const calls = async()=> (await fs.readFile(log,'utf8')).trim();
   const apis = ['api:openai_image','api:gemini_image'];
   await assert.rejects(run(undefined,[]),/No configured image routes/);
+  process.env.antigravity_ERROR='denied';
+  await assert.rejects(run(['cli:antigravity','cli:codex',...apis],[]),/permission denied.*430176b0/);
+  assert.equal(await calls(),'antigravity');
+  process.env.antigravity_ERROR='NATIVE_IMAGE_UNAVAILABLE';
+  await assert.rejects(run(['cli:antigravity',...apis],[]),/native image generation unavailable/);
+  assert.equal(await calls(),'antigravity');
   process.env.antigravity_ERROR='HTTP 503';
   process.env.codex_ERROR='quota exceeded';
   // An empty image order must still honor the saved CLI path and model, not the wrong ambient binary.
