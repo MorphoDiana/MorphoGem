@@ -1,0 +1,285 @@
+"""Register trusted orthographic references to agent_geometry buffers (Vision Python)."""
+import argparse
+import itertools
+import json
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+if __package__:
+    from .agent_coloring import _prepare_projection_rgba
+else:
+    from agent_coloring import _prepare_projection_rgba
+
+
+SIZE = 512
+FACING = dict(front=(0, -1, 0), back=(0, 1, 0), left=(1, 0, 0),
+              right=(-1, 0, 0), side=(-1, 0, 0), top=(0, 0, 1), bottom=(0, 0, -1))
+
+
+def camera_for(view, bounds):
+    facing = FACING[view]
+    up = (0, facing[2], 0) if facing[2] else (0, 0, 1)
+    right = np.cross(up, facing)
+    # Signed coordinate axes make the two opposite bounds sufficient.
+    p = np.array([bounds['min'], bounds['max']], float) @ np.array([right, up, facing]).T
+    cx, cy, _ = p.mean(0)
+    span = max(*np.ptp(p, axis=0)[:2], 1.e-7)
+    return dict(size=SIZE, right=right.tolist(), up=list(up), facing=list(facing),
+                cx=float(cx), cy=float(cy), z_hi=float(p[:, 2].max()),
+                span=float(span), step=float(span / round(SIZE * .84)))
+
+
+def _core(mask):
+    mask = mask.astype(np.uint8)
+    distance = cv2.distanceTransform(np.pad(mask, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    radius = max(1, round(float(distance.max()) * .12))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2)
+    interior = cv2.erode(mask, kernel, borderValue=0)
+    body = cv2.dilate(interior, kernel) & mask
+    if not body.any():
+        body = mask
+    m = cv2.moments(body)
+    if not m['m00']:
+        raise ValueError('Empty registration foreground')
+    return body, np.array([m['m10'], m['m01']]) / m['m00'], m['m00']
+
+
+def _edge(mask):
+    return mask - cv2.erode(mask, np.ones((3, 3), np.uint8), borderValue=0)
+
+
+def _iou(a, b):
+    return float(np.count_nonzero(a & b) / max(1, np.count_nonzero(a | b)))
+
+
+def coarse_transform(source, target):
+    """Search an isotropic scale and destination center around opened silhouettes."""
+    src, center, area = _core(source)
+    dst, anchor, mass = _core(target)
+    initial = math.sqrt(mass / area)
+    best = np.array([initial, *anchor])
+
+    def affine(params, factor):
+        scale, x, y = params
+        tx, ty = (np.array([x, y]) - scale*center + .5)*factor - .5
+        return np.array([[scale*factor, 0, tx], [0, scale*factor, ty]])
+
+    for size, ds, delta in [(128, .08, 16), (256, .04, 8), (256, .02, 4),
+                            (512, .01, 2), (512, .005, 1), (512, .0025, .5)]:
+        factor = size / SIZE
+        goal = cv2.resize(dst, (size, size), interpolation=cv2.INTER_NEAREST_EXACT)
+        edge = _edge(goal).astype(bool)
+        dist = cv2.distanceTransform((~edge).astype(np.uint8), cv2.DIST_L2, 3)
+        score = -math.inf
+        origin = best
+        offsets = (0, -1, 1, -2, 2) if size == 128 else (0, -1, 1)
+        for shift in itertools.product(offsets, repeat=3):
+            params = origin + np.array(shift) * [ds*initial, delta, delta]
+            warped = cv2.warpAffine(src, affine(params, factor), (size, size), flags=cv2.INTER_NEAREST)
+            rim = _edge(warped).astype(bool)
+            if not rim.any() or not edge.any():
+                continue
+            reverse = cv2.distanceTransform((~rim).astype(np.uint8), cv2.DIST_L2, 3)
+            chamfer = (dist[rim].clip(max=12*factor).mean() +
+                       reverse[edge].clip(max=12*factor).mean()) / (2*factor)
+            value = _iou(warped, goal) - .008*chamfer
+            if value > score:
+                best, score = params, value
+    return affine(best, 1.)
+
+
+def geometry_edges(ids, depth, normals):
+    """Separate motion barriers from shading creases and mark only the far bank."""
+    valid = (ids > 0) & np.isfinite(depth)
+    depth_span = float(np.ptp(depth[valid])) if valid.any() else 0.
+    depth_jump = max(10., .04 * depth_span)
+    barrier = np.zeros_like(valid)
+    crease = np.zeros_like(valid)
+    far = np.zeros_like(valid)
+    links = []
+    for axis in (0, 1):
+        a, b = [slice(None)]*2, [slice(None)]*2
+        a[axis], b[axis] = slice(None, -1), slice(1, None)
+        a, b = tuple(a), tuple(b)
+        inside = valid[a] & valid[b]
+        diff = depth[b] - depth[a]
+        jump = inside & (np.abs(diff) > depth_jump)
+        hard = jump | (inside & (ids[a] != ids[b]))
+        links.append((a, b, inside & ~hard))
+        fold = inside & (np.linalg.norm(normals[b] - normals[a], axis=2) > .3)
+        barrier[a] |= hard
+        barrier[b] |= hard
+        crease[a] |= fold
+        crease[b] |= fold
+        far[a] |= jump & (diff < 0)
+        far[b] |= jump & (diff > 0)
+    # Grow two pixels along the background surface, never onto the nearer occluder.
+    guard = far.copy()
+    for _ in range(2):
+        grown = guard.copy()
+        for a, b, continuous in links:
+            grown[a] |= guard[b] & continuous
+            grown[b] |= guard[a] & continuous
+        guard = grown
+    return barrier, crease, guard
+
+
+def _image_edges(rgb):
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    return cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 1), 28, 75)
+
+
+def _structure_field(mask, edges, gray):
+    edges = edges | (_edge(mask.astype(np.uint8)) > 0)
+    distance = cv2.distanceTransform((~edges).astype(np.uint8), cv2.DIST_L2, 5)
+    heat = np.maximum(0., 1. - distance / 18.)
+    heat = .65 * cv2.GaussianBlur(heat, (0, 0), 1.5) + .35 * cv2.GaussianBlur(heat, (0, 0), 5.)
+    # Keep local luminance structure without matching absolute paint to clay.
+    light = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 2.)
+    detail = light - cv2.GaussianBlur(light, (0, 0), 10.)
+    return np.clip(40. * mask + 205. * heat + .25 * detail, 0, 255).astype(np.uint8)
+
+
+def _jacobian(flow):
+    dy, dx = np.gradient(flow, axis=(0, 1))
+    return (1 + dx[..., 0])*(1 + dy[..., 1]) - dx[..., 1]*dy[..., 0]
+
+
+def bounded_flow(raw, barrier, limit=22.):
+    """Inverse warp in pixels. Keep the entire bilinear footprint on one bank."""
+    magnitude = np.linalg.norm(raw, axis=2)
+    bad = ~np.isfinite(magnitude) | (magnitude > limit)
+    smoothed = cv2.GaussianBlur(np.where(bad[..., None], 0., raw), (0, 0), sigmaX=5.)
+    # Locally taper to the coarse transform. Bad motion is not missing paint.
+    # Leave slack for diagonal bilinear footprints at part boundaries.
+    for attempt in range(17):
+        if attempt == 1:
+            # Retry steep motion at a broader scale before rejecting a coherent stripe.
+            smoothed = cv2.GaussianBlur(smoothed, (0, 0), sigmaX=10.)
+        if attempt <= 1:
+            speed = np.maximum(np.linalg.norm(smoothed, axis=2), 1.e-6)
+        clearance = cv2.distanceTransform((~(barrier | bad)).astype(np.uint8),
+                                          cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        cap = np.clip((clearance - 1.5)*.36, 0., limit)
+        flow = smoothed * np.minimum(1., cap / speed)[..., None]
+        det = _jacobian(flow)
+        unsafe = ~np.isfinite(det) | (det < .55) | (det > 1.85)
+        if not unsafe.any():
+            break
+        if attempt > 0:
+            bad |= unsafe
+    else:
+        flow.fill(0)
+    return flow, bad
+
+
+def register_view(rgba, ids, normals, depth, clay=None):
+    if ids.shape != (SIZE, SIZE) or depth.shape != ids.shape or normals.shape != (*ids.shape, 3):
+        raise ValueError('Expected 512x512 agent_geometry buffers')
+    valid = ids > 0
+    rgba = _prepare_projection_rgba(rgba).copy()
+    rgba[rgba[..., 3] < 200] = 0
+    # Premultiplication keeps the white matte out of subpixel edge colors.
+    premul = rgba.astype(np.float32)
+    premul[..., :3] *= premul[..., 3:] / 255.
+    transform = coarse_transform(rgba[..., 3] > 0, valid)
+    coarse = cv2.warpAffine(premul, transform, (SIZE, SIZE))
+    mask = coarse[..., 3] >= 128
+    barrier, crease, guard = geometry_edges(ids, depth, normals)
+    structure = crease | barrier
+    light = np.abs(normals[..., 2]) * 255.
+    if clay is not None:
+        clay = cv2.resize(clay, (SIZE, SIZE))
+        structure |= valid & (_image_edges(clay) > 0)
+        light = cv2.cvtColor(clay, cv2.COLOR_RGB2GRAY)
+    guide = _structure_field(valid, structure, light)
+    rgb = coarse[..., :3].astype(np.uint8)
+    interior = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8))
+    ref = _structure_field(mask, (interior > 0) & (_image_edges(rgb) > 0),
+                           cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+    # Geometry -> reference, so remap samples the reference in geometry coordinates.
+    raw = cv2.calcOpticalFlowFarneback(guide, ref, None, .5, 4, 55, 5, 7, 1.5, 0)
+    flow, _ = bounded_flow(raw, barrier)
+    y, x = np.indices(ids.shape, dtype=np.float32)
+    warped = cv2.remap(coarse, x + flow[..., 0], y + flow[..., 1], cv2.INTER_LINEAR)
+    present = warped[..., 3] >= 128
+    # A warp into background cannot improve an already covered foreground pixel.
+    fallback = valid & mask & ~present
+    warped[fallback] = coarse[fallback]
+    present |= fallback
+    flow[fallback] = 0.
+    rejected = valid & (~present | ~np.isfinite(depth))
+    ratio = float(np.count_nonzero(rejected) / np.count_nonzero(valid))
+    warped[..., :3] *= 255 / np.maximum(warped[..., 3:], 1.)
+    warped[~valid | rejected] = 0
+    stats = dict(coarse_iou=_iou(mask, valid), registered_iou=_iou(present, valid),
+                 mean_disp_px=float(np.linalg.norm(flow[valid], axis=1).mean()),
+                 rejected_ratio=ratio, stage_a_needed=ratio >= .08)
+    meta = dict(depth=depth, ids=ids, valid_mask=valid, rejected_mask=rejected, bleed_guard=guard)
+    return np.rint(warped.clip(0, 255)).astype(np.uint8), meta, stats
+
+
+def _path(entry, base):
+    path = Path(entry['path'] if isinstance(entry, dict) else entry)
+    return (base / path).resolve() if not path.is_absolute() and (base / path).exists() else path.resolve()
+
+
+def register_projection(refs, geometry_dir, out_dir, clay_renders=None):
+    refs, geo, out = Path(refs), Path(geometry_dir), Path(out_dir).resolve()
+    sources = json.loads(refs.read_text(encoding='utf-8-sig'))
+    bounds = json.loads((geo / 'scene_bounds.json').read_text(encoding='utf8'))
+    renders = {}
+    if clay_renders:
+        renders = json.loads(Path(clay_renders).read_text(encoding='utf-8-sig'))
+        renders = renders.get('rendered_views', renders)
+    inputs = {_path(entry, refs.parent) for entry in sources.values()}
+    if 'aligned_refs' in (part.casefold() for part in out.parts):
+        raise ValueError('Choose a separate registration output directory')
+    outputs = [out / 'registered_projection.json']
+    for view in FACING.keys() & sources.keys():
+        outputs.extend([out / f'reg_{view}.png', out / f'reg_{view}_meta.npz'])
+    for path in outputs:
+        if path.is_symlink() or (path.exists() and any(src.exists() and path.samefile(src) for src in inputs)):
+            raise ValueError(f'Refusing to overwrite a reference or link: {path}')
+    out.mkdir(parents=True, exist_ok=True)
+    result = {}
+    for view, entry in sources.items():
+        weight = float(entry.get('weight', 1.)) if isinstance(entry, dict) else 1.
+        if view not in FACING or not math.isfinite(weight) or weight <= 0:
+            continue
+        src = _path(entry, refs.parent)
+        clay = None
+        with Image.open(src) as image:
+            rgba = np.array(image.convert('RGBA'))
+        if view in renders:
+            with Image.open(_path(renders[view], Path(clay_renders).parent)) as image:
+                clay = np.array(image.convert('RGB'))
+        buffer = geo / f'{view}.npz'
+        if not buffer.exists() and view in ('side', 'right'):
+            buffer = geo / ('right.npz' if view == 'side' else 'side.npz')
+        with np.load(buffer, allow_pickle=False) as data:
+            pixels, meta, stats = register_view(rgba, data['ids'], data['normals'], data['depth'], clay)
+        png, archive = out / f'reg_{view}.png', out / f'reg_{view}_meta.npz'
+        Image.fromarray(pixels).save(png)
+        np.savez_compressed(archive, **meta)
+        stats['source_ref'] = str(src)
+        result[view] = dict(path=str(png), meta_npz=str(archive), registered=True,
+                            weight=weight, camera=camera_for(view, bounds), stats=stats)
+    if not result:
+        raise ValueError('No trusted orthographic views')
+    (out / 'registered_projection.json').write_text(
+        json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf8')
+    return result
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--refs', required=True)
+    parser.add_argument('--geometry-dir', required=True)
+    parser.add_argument('--out-dir', required=True)
+    parser.add_argument('--clay-renders')
+    register_projection(**vars(parser.parse_args()))

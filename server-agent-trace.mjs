@@ -3,14 +3,26 @@ import fs, {constants} from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {checkFBX,zipStoreBytes} from './public/mgem-project.mjs';
+import {
+  compareQuality,
+  computeGateTrustedHashAndDigestsFromDisk,
+  createQualityCache,
+  parseJsonWithBom,
+  resolveQuality,
+  validateCommittedGateSchema,
+} from './scripts/agent-quality.mjs';
+import {isRolledBackCheckpoint,readRolledBackSet} from './scripts/agent-artifacts.mjs';
+import {modelSettings} from './public/agent-model-settings.mjs';
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const INSPECTION = /^inspection-[a-zA-Z0-9_-]{1,48}$/;
 const views = ['front','iso','back','left','right','top','bottom','side'];
-const referenceNames = ['design','front','left','right','back','top','bottom'].map(v=>`ref_${v}.png`);
-const images = [...referenceNames,'local_comparison.png', ...Array.from({length:6}, (_,i)=>`part_review_${i+1}.png`),
+const extraViews = ['iso_back','underside'];
+const referenceNames = ['design','front','left','right','back','top','bottom','iso'].map(v=>`ref_${v}.png`);
+const images = [...referenceNames,'local_comparison.png','critic_sheet.png', ...Array.from({length:6}, (_,i)=>`part_review_${i+1}.png`),
   ...views.map(v=>`geometry/${v}.png`), ...views.map(v=>`render_${v}.png`),
-  ...['clay','coloring','material'].map(s=>`${s}_audit_board.png`)];
+  ...['clay','coloring','material'].map(s=>`${s}_audit_board.png`),
+  ...extraViews.map(v=>`geometry/${v}.png`), ...extraViews.map(v=>`render_${v}.png`), 'view_gate_board.png', 'rulers.png'];
 const MAX_STEPS = 64, MB = 1024 * 1024;
 const uuid = id => typeof id === 'string' && UUID.test(id);
 const list = x => Array.isArray(x) ? x : [];
@@ -22,7 +34,78 @@ async function directory(dir) {
   return (await fs.lstat(dir).catch(()=>null))?.isDirectory(); // no junctions or symlinks
 }
 
-// Validate each component below the trusted workspace, then check the opened inode
+async function verifyGateRulersBundle(gateDir, preloadedGate = undefined, preloadedRulers = undefined) {
+  const invalidMarker = await fs.lstat(path.join(gateDir, '.rulers-invalid'))
+    .then(() => true, e => e?.code !== 'ENOENT');
+  if (invalidMarker) return {usable: false, gate: null, rulers: null};
+  const gate = preloadedGate !== undefined ? preloadedGate : (await json(gateDir, 'view_gate.json', 256 * 1024)).value;
+  const gateSchema = validateCommittedGateSchema(gate);
+  if (!gateSchema.ok) {
+    return {usable: false, gate: null, rulers: null};
+  }
+  let liveGateHashInfo = null;
+  if (gateSchema.gateTrustedHash) {
+    liveGateHashInfo = await computeGateTrustedHashAndDigestsFromDisk(gateDir, gate);
+    if (!liveGateHashInfo || liveGateHashInfo.computedTrustedHash !== gateSchema.gateTrustedHash.toLowerCase()) {
+      return {usable: false, gate: null, rulers: null};
+    }
+  }
+  const trustedOrtho = gateSchema.committedTrustedViews.filter(v => typeof v === 'string' && v !== 'iso');
+  if (!trustedOrtho.length) return {usable: false, gate, rulers: null};
+  // Disconnected-interval 21-layer manifests on complex silhouettes exceed 128 KiB (e.g. ~135 KiB at 160x160);
+  // allow up to 2 MiB bounded manifest reads (`Round 51 P2-04`)!
+  const rulers = preloadedRulers !== undefined ? preloadedRulers : (await json(gateDir, 'rulers.json', 2 * MB)).value;
+  if (!rulers || typeof rulers !== 'object' || rulers.ok !== true) {
+    return {usable: false, gate, rulers: null};
+  }
+  const gateRev = Number(gate.gate_revision || 0);
+  const rulersRev = Number(rulers.gate_revision || 0);
+  if (gateRev !== rulersRev) {
+    return {usable: false, gate, rulers: null};
+  }
+  const gateHash = typeof gate.trusted_hash === 'string' ? gate.trusted_hash : '';
+  const rulersHash = typeof rulers.trusted_hash === 'string' ? rulers.trusted_hash : '';
+  if (gateHash !== rulersHash) {
+    return {usable: false, gate, rulers: null};
+  }
+  if (liveGateHashInfo) {
+    if (!rulers.views || typeof rulers.views !== 'object' || Array.isArray(rulers.views)) {
+      return {usable: false, gate, rulers: null};
+    }
+    for (const tv of trustedOrtho) {
+      const rSha = typeof rulers.views[tv]?.sha256 === 'string' ? rulers.views[tv].sha256.toLowerCase() : '';
+      if (!/^[a-f0-9]{64}$/.test(rSha) || rSha !== liveGateHashInfo.alignedDigests.get(tv)) {
+        return {usable: false, gate, rulers: null};
+      }
+    }
+  }
+  // Require complete `trusted_views` and `rulers_png_sha256` bindings (`Round 51 P2-03`)!
+  if (!Array.isArray(rulers.trusted_views) || !rulers.trusted_views.length) {
+    return {usable: false, gate, rulers: null};
+  }
+  const trustedSet = new Set(trustedOrtho);
+  if (new Set(rulers.trusted_views).size !== rulers.trusted_views.length ||
+      rulers.trusted_views.some(v => typeof v !== 'string' || !trustedSet.has(v)) ||
+      trustedOrtho.some(v => !rulers.trusted_views.includes(v))) {
+    return {usable: false, gate, rulers: null};
+  }
+  if (typeof rulers.rulers_png_sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(rulers.rulers_png_sha256)) {
+    return {usable: false, gate, rulers: null};
+  }
+  try {
+    const {data: pngBytes} = await readFile(path.join(gateDir, 'rulers.png'), 16 * MB);
+    if (createHash('sha256').update(pngBytes).digest('hex') !== rulers.rulers_png_sha256.toLowerCase()) {
+      return {usable: false, gate, rulers: null};
+    }
+  } catch {
+    return {usable: false, gate, rulers: null};
+  }
+  return {usable: true, gate, rulers};
+}
+
+async function areGateRulersUsable(gateDir, preloadedGate = undefined) {
+  return (await verifyGateRulersBundle(gateDir, preloadedGate)).usable;
+}
 // before reading. Use an explicit length even if a writer is appending concurrently.
 async function readFile(file, limit, tail = false) {
   const stat = await fs.lstat(file);
@@ -47,7 +130,7 @@ async function readFile(file, limit, tail = false) {
 async function json(dir, name, limit = 256 * 1024) {
   try {
     const {data,mtime} = await readFile(path.join(dir,name),limit);
-    return {value:JSON.parse(data.toString('utf8')),mtime};
+    return {value:parseJsonWithBom(data),mtime};
   } catch { return {}; } // missing, oversized or not finished yet
 }
 
@@ -60,7 +143,7 @@ async function progress(dir) {
   let partialRun;
   for (const line of lines) {
     let row;
-    try { row = JSON.parse(line); } catch { continue; }
+    try { row = parseJsonWithBom(line); } catch { continue; }
     const run = text(row?.run);
     if (!run) continue;
     if (log.truncated) partialRun ??= run;
@@ -114,18 +197,186 @@ async function imageNames(dir) {
   return images.filter(name=>names.has(name));
 }
 
-async function details(dir, step) {
+async function validImageFile(file, limit = 16 * MB) {
+  const stat = await fs.lstat(file).catch(() => null);
+  return Boolean(stat?.isFile() && stat.nlink === 1 && stat.size >= 33 && stat.size <= limit);
+}
+
+async function readLatestWorkspacePolicy(dir) {
+  let latest = null;
+  let latestMtime = -1;
+  async function scanFolder(folder, expectedRun = '') {
+    if (!await directory(folder)) return;
+    const entries = await fs.opendir(folder).catch(() => null);
+    if (!entries) return;
+    for await (const entry of entries) {
+      if (entry.isFile() && !entry.isSymbolicLink() && /^quality-[0-9a-f-]{36}\.json$/i.test(entry.name)) {
+        if (expectedRun && entry.name.toLowerCase() !== `quality-${expectedRun.toLowerCase()}.json`) continue;
+        const {value, mtime} = await json(folder, entry.name, 16 * 1024);
+        if (value && mtime && mtime.getTime() > latestMtime) {
+          try {
+            latest = modelSettings(value);
+            latestMtime = mtime.getTime();
+          } catch { /* ignore invalid policy file */ }
+        }
+      } else if (folder === dir && entry.isDirectory() && !entry.isSymbolicLink()) {
+        const mBranch = /^refine-([0-9a-f-]{36})$/i.exec(entry.name);
+        if (mBranch) await scanFolder(path.join(dir, entry.name), mBranch[1]);
+      }
+    }
+  }
+  await scanFolder(dir);
+  return latest;
+}
+
+async function readStepRunPolicy(rootDir, runId) {
+  if (!uuid(runId)) return null;
+  for (const folder of [path.join(rootDir, `refine-${runId}`), rootDir]) {
+    if (!await directory(folder)) continue;
+    const {value} = await json(folder, `quality-${runId}.json`, 16 * 1024);
+    if (value) {
+      try { return modelSettings(value); } catch { /* ignore */ }
+    }
+  }
+  return null;
+}
+
+async function details(dir, step, livePolicy = null, qualityCache = null) {
+  const rootDir = path.dirname(dir);
   const {value:report} = await json(dir,'part_review.json',4*MB);
   const parts = step.bom?.length ? step.bom : list(report?.parts).slice(0,128).map(p=>({name:text(p?.name),triangles:number(p?.triangles)}));
-  const {review,bom,...base} = step;
-  if (['clay','coloring','material','assembly'].includes(step.stage)) {
-    const {value:audit} = await json(path.dirname(dir),`audit-${step.id}.json`,32*1024);
-    if (audit?.id===step.id && uuid(audit.bestId)) base.audit = {
-      bestId:audit.bestId,rolledBack:audit.rolledBack===true,rotate:audit.rotate===true,
-      critique:text(audit.critique)};
+  const {review,bom,mirroredFrom,auditRequired,qualityProtocol,preview,rawQuality,rawReceipt,hasRawMirror,flatExtrusionVeto,referenceHullVeto,qualityParent,...base} = step;
+  if (mirroredFrom) base.mirroredFrom = mirroredFrom;
+  const stepImages = await imageNames(dir);
+  if (['clay','coloring','material','assembly','final'].includes(step.stage)) {
+    const ownAudit = (await json(rootDir,`audit-${step.id}.json`,64*1024)).value;
+    if (ownAudit?.id===step.id && uuid(ownAudit.bestId)) {
+      base.audit = {
+        bestId:ownAudit.bestId,rolledBack:ownAudit.rolledBack===true,rotate:ownAudit.rotate===true,
+        ...(typeof ownAudit.qualitySource === 'string' ? {qualitySource:text(ownAudit.qualitySource)} : {}),
+        ...(typeof ownAudit.proofVerified === 'boolean' ? {proofVerified:ownAudit.proofVerified} : {}),
+        ...(Number.isFinite(ownAudit.agentScore) ? {agentScore:ownAudit.agentScore} : {}),
+        ...(Number.isFinite(ownAudit.fusedScore) ? {fusedScore:ownAudit.fusedScore} : {}),
+        ...(ownAudit.rubric && typeof ownAudit.rubric === 'object'
+          ? {rubric:Object.fromEntries(Object.entries(ownAudit.rubric).filter(([,v])=>Number.isFinite(v)).slice(0,4))}
+          : {}),
+        ...(typeof ownAudit.waiverApplied === 'boolean' ? {waiverApplied:ownAudit.waiverApplied} : {}),
+        ...(typeof ownAudit.hardVeto === 'boolean' ? {hardVeto:ownAudit.hardVeto} : {}),
+        ...(Array.isArray(ownAudit.vetoReasons) && ownAudit.vetoReasons.length ? {vetoReasons:ownAudit.vetoReasons.slice(0,6).map(text)} : {}),
+        ...(Number.isFinite(ownAudit.shapeScore) ? {shapeScore:ownAudit.shapeScore} : {}),
+        ...(typeof ownAudit.shapePass === 'boolean' ? {shapePass:ownAudit.shapePass} : {}),
+        ...(Number.isFinite(ownAudit.postDemotionScore) ? {postDemotionScore:ownAudit.postDemotionScore} : {}),
+        critique:text(ownAudit.critique),
+      };
+    }
+    // REG-P2-02, REG-P2-03, REG-P2-04 & REG-P2-08: run resolveQuality() unconditionally on ALL model/assembly/final steps
+    // using the un-sanitized rawReceipt so legacy records without a quality block still undergo structural validation.
+    if (['clay','coloring','material','assembly','final'].includes(step.stage)) {
+      const stageForCfg = ['clay','coloring','material'].includes(step.stage) ? step.stage : null;
+      const runPolicy = !livePolicy && step.run ? await readStepRunPolicy(rootDir, step.run) : null;
+      const effSettings = livePolicy || runPolicy || (stageForCfg && base.quality?.target != null
+        ? {[stageForCfg + 'Threshold']: base.quality.target}
+        : undefined);
+      const qualityInput = rawReceipt
+        ? (qualityParent ? {...rawReceipt, parent: qualityParent} : rawReceipt)
+        : {
+            id: step.id, stage: step.stage, partId: step.partId,
+            parent: qualityParent || step.parent, parents: step.parents,
+            score: step.score, quality: rawQuality || base.quality,
+            flatExtrusionVeto, referenceHullVeto, mirroredFrom,
+            auditRequired, qualityProtocol, preview,
+          };
+      let q = null;
+      try {
+        q = await resolveQuality(rootDir, qualityInput, effSettings, new Set(), qualityCache);
+      } catch {
+        q = {
+          stage: step.stage,
+          target: base.quality?.target ?? 90,
+          qualitySource: 'corrupt_record',
+          effectiveScore: null,
+          passed: false,
+          hardVeto: true,
+          corruptAudit: true,
+          vetoReasons: ['corrupt_receipt'],
+        };
+      }
+      if (q) {
+        if (Number.isFinite(q.effectiveScore)) {
+          if (step.score != null && q.effectiveScore !== step.score) base.scriptScore = step.score;
+          base.score = q.effectiveScore;
+        } else if (q.hardVeto || q.missingRequiredAudit) {
+          if (step.score != null) base.scriptScore = step.score;
+          base.score = null;
+        }
+        if (base.quality && ['clay','coloring','material'].includes(step.stage)) {
+          base.quality = {
+            ...base.quality,
+            target: q.target,
+            passed: q.passed,
+            bestScore: Number.isFinite(q.effectiveScore) ? q.effectiveScore : null,
+            _resolvedQuality: q,
+            ...(q.qualitySource === 'dual_track' || q.qualitySource === 'inherited_mirror' ? {
+              qualitySource: q.qualitySource,
+              ...(q.agentScore != null ? {agentScore: q.agentScore} : {}),
+              ...(q.fusedScore != null ? {fusedScore: q.fusedScore} : {}),
+              waiverApplied: Boolean(q.waiverApplied),
+            } : {}),
+          };
+        }
+        if (base.audit) {
+          base.audit.hardVeto = Boolean(q.hardVeto);
+          base.audit.waiverApplied = Boolean(q.waiverApplied);
+          if (q.vetoReasons?.length) base.audit.vetoReasons = q.vetoReasons.slice(0, 6).map(text);
+          else delete base.audit.vetoReasons;
+        } else if (q.hardVeto || q.missingRequiredAudit) {
+          base.audit = {
+            hardVeto: Boolean(q.hardVeto),
+            vetoReasons: list(q.vetoReasons).slice(0, 6).map(text),
+            critique: '',
+          };
+        }
+      }
+    }
+    if (!stepImages.includes('critic_sheet.png') && await validImageFile(path.join(rootDir, `critic-${step.id}.png`))) {
+      stepImages.push('critic_sheet.png');
+    }
+  }
+  if (['part_views','whole_views'].includes(step.stage)) {
+    const gatesRoot = path.join(rootDir,'view-gates');
+    const gateDir = path.join(gatesRoot,step.id);
+    if (await directory(gatesRoot) && await directory(gateDir)) {
+      const {value:gate} = await json(gateDir,'view_gate.json',64*1024);
+      if (gate && typeof gate === 'object') {
+        base.viewGate = {
+          trustedGeometryViews:list(gate.trusted_geometry_views).slice(0,8).map(text),
+          trustedProjectionViews:list(gate.trusted_projection_views).slice(0,8).map(text),
+          closureErrorPct:number(gate.closure_error_pct),
+          geometryCeiling:number(gate.geometry_ceiling),
+          needsViewRepair:gate.needs_view_repair===true,
+        };
+      }
+      const rulersBundle = await verifyGateRulersBundle(gateDir, gate);
+      const rulersUsable = rulersBundle.usable;
+      if (rulersUsable) {
+        const rulers = rulersBundle.rulers;
+        if (rulers?.ok && Array.isArray(rulers.dimensions)) {
+          base.metricRulers = {
+            dimensions:list(rulers.dimensions).slice(0,3).map(number),
+            scaleSource:text(rulers.scale_source),
+            originMode:text(rulers.origin_mode),
+            registrationMode:text(rulers.registration_mode),
+            multiAxisCarved:rulers.hull_stats?.multi_axis_carved===true,
+          };
+        }
+      }
+      for (const extra of ['view_gate_board.png', ...(rulersUsable ? ['rulers.png'] : [])]) {
+        if (!stepImages.includes(extra) && await validImageFile(path.join(gateDir,extra))) stepImages.push(extra);
+      }
+    }
   }
   return {...base,parts,geometry:findings(review,report,'geometry'),color:findings(review,report,'color'),
-    images:await imageNames(dir)};
+    images:images.filter(name=>stepImages.includes(name))};
 }
 
 // Older projects only have a loose refs.json. Expose just existing local PNGs
@@ -143,16 +394,23 @@ async function looseViews(dir) {
   return files;
 }
 
-export async function readAgentTrace(dir) {
+export async function readAgentTrace(dir, liveSettings = null) {
   if (!await directory(dir)) return {selectedId:'',steps:[]};
+  const activePolicy = liveSettings ? modelSettings(liveSettings) : await readLatestWorkspacePolicy(dir);
   const {value:selected} = await json(dir,'selected.json');
-  const selectedId = uuid(selected?.id) ? selected.id : '';
+  const rawSelectedId = uuid(selected?.id) ? selected.id : '';
+  const rolledBack = await readRolledBackSet(dir).catch(() => null);
+  const selectedRolledBack = rawSelectedId
+    ? (rolledBack ? rolledBack.has(rawSelectedId) : await isRolledBackCheckpoint(dir, rawSelectedId))
+    : false;
+  const selectedId = selectedRolledBack ? '' : rawSelectedId;
   const events = await progress(dir), steps = [];
   const entries = await fs.opendir(dir).catch(()=>null);
-  if (!entries) return {selectedId,steps};
+  if (!entries) return {selectedId: '', steps};
   for await (const entry of entries) {
     const id = entry.name, inspection = INSPECTION.test(id);
     if (!entry.isDirectory() || (!uuid(id) && !inspection)) continue;
+    if (rolledBack ? rolledBack.has(id) : await isRolledBackCheckpoint(dir, id)) continue;
     const folder = path.join(dir,id);
     if (!await directory(folder)) continue;
     // An inspection is evidence, never a checkpoint. Older inspections have no
@@ -170,7 +428,17 @@ export async function readAgentTrace(dir) {
       new Date(r.createdAt).toISOString() : mtime.toISOString();
     const bom = list(r.parts || r.components).slice(0,64).map(p=>({id:text(p?.partId || p?.id),name:text(p?.partName || p?.name),description:text(p?.description)}));
     steps.push({id,parent:uuid(r.parent) ? r.parent : null,parents:list(r.parents).filter(uuid).slice(0,65),stage:text(r.stage),createdAt,
-      partId:text(r.partId),partName:text(r.partName),viewId:uuid(r.viewId) ? r.viewId : null,summary:text(r.summary),bom,readOnly:inspection || r.stage==='final' || r.stage==='lowpoly',
+      partId:text(r.partId),partName:text(r.partName),viewId:uuid(r.viewId) ? r.viewId : null,
+      mirroredFrom:uuid(r.mirroredFrom) ? r.mirroredFrom : null,
+      hasRawMirror:r.mirroredFrom !== undefined && r.mirroredFrom !== null && r.mirroredFrom !== '',
+      rawReceipt:!inspection ? r : null,
+      auditRequired:r.auditRequired===true,
+      qualityProtocol:number(r.qualityProtocol),
+      preview:r.preview===true,
+      flatExtrusionVeto:r.flatExtrusionVeto===true || r.quality?.flatExtrusionVeto===true,
+      referenceHullVeto:r.referenceHullVeto===true || r.quality?.referenceHullVeto===true,
+      rawQuality:r.quality && typeof r.quality === 'object' ? r.quality : undefined,
+      summary:text(r.summary),bom,readOnly:inspection || r.stage==='final' || r.stage==='lowpoly' || Boolean(uuid(r.mirroredFrom)),
       inspectionId:r.stage==='final' && INSPECTION.test(r.inspectionId||'') ? r.inspectionId : undefined,
       quality:r.quality && ['clay','coloring','material'].includes(r.stage) ? {
         target:number(r.quality.target),attempt:number(r.quality.attempt),limit:number(r.quality.limit),
@@ -178,10 +446,19 @@ export async function readAgentTrace(dir) {
       faces:number(r.faces),score:number(r.score),missing:number(r.missing),warnings:list(r.warnings).slice(0,12).map(text),
       run:creator || event?.run || '',round:event?.round ?? null,action:event?.action || '',review:r.review,
       projection:p && Number.isFinite(p.covered_texels) ? {covered_texels:p.covered_texels,
-        projected_texels:number(p.projected_texels),objects:list(p.objects).slice(0,128).map(text)} : null,
+        projected_texels:number(p.projected_texels),objects:list(p.objects).slice(0,128).map(text),
+        ...(Number.isFinite(p.transferred_texels) ? {transferred_texels: p.transferred_texels} : {}),
+        ...(Array.isArray(p.synthesized_views) && p.synthesized_views.length ? {synthesized_views: p.synthesized_views.slice(0, 8).map(text)} : {})} : null,
       sha256:text(r.sha256)});
   }
   steps.sort((a,b)=>a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  const runKey = s => JSON.stringify([s.run || s.id,s.stage,s.partId || '']);
+  const runAttempts = new Map();
+  for (const s of steps) {
+    if (!s.quality) continue;
+    const key = runKey(s);
+    runAttempts.set(key,(runAttempts.get(key) || 0) + 1);
+  }
   // Bound each stage independently: many clay revisions must not evict the BOM or sibling parts.
   const groupOf = s => JSON.stringify([s.stage,s.partId]);
   const selectedStep = steps.find(s=>s.id===selectedId);
@@ -200,21 +477,47 @@ export async function readAgentTrace(dir) {
   for (const step of steps) {
     if (!step.inspectionId) continue;
     const linked=steps.find(s=>s.id===step.inspectionId && s.stage==='inspect' && s.parent===step.parent);
-    if (linked) { step.parent=linked.id; step.parents=[linked.id]; }
+    if (linked) { step.qualityParent = step.parent; step.parent=linked.id; step.parents=[linked.id]; }
   }
   // Expand only the retained versions, serially so large review reports don't pile up.
-  for (const [i,step] of steps.entries()) steps[i] = await details(path.join(dir,step.id),step);
+  // Share a single per-request quality cache so ancestor receipts and FBX hashes are read at most once (REG-P2-14).
+  const qualityCache = createQualityCache();
+  for (const [i,step] of steps.entries()) steps[i] = await details(path.join(dir,step.id),step,activePolicy,qualityCache);
+  // Recompute cumulative per-(run, stage, partId) bestScore from authoritative resolved quality (P2-02)
+  // so invalidated post-demotion builds never display a stale pre-audit receipt bestScore.
+  const runBests = new Map();
+  for (const s of steps) {
+    if (!s.quality?._resolvedQuality) continue;
+    const rq = s.quality._resolvedQuality;
+    delete s.quality._resolvedQuality;
+    const key = runKey(s);
+    const cand = {id: s.id, score: s.score, scriptScore: s.scriptScore ?? s.score, resolvedQuality: rq};
+    const prev = runBests.get(key);
+    const nextBest = (!prev || compareQuality(cand, prev) > 0) ? cand : prev;
+    runBests.set(key, nextBest);
+    if (!s.run) continue;
+    s.quality.bestScore = Number.isFinite(nextBest.resolvedQuality?.effectiveScore)
+      ? nextBest.resolvedQuality.effectiveScore
+      : null;
+  }
+  for (const s of steps) {
+    if (!s.quality) continue;
+    const key = runKey(s);
+    s.quality.runAttempts = runAttempts.get(key);
+    s.quality.bestId = runBests.get(key)?.id ?? null;
+  }
   if (!steps.some(s=>s.stage==='whole_views')) {
     const loose = await looseViews(dir);
     if (loose.size) steps.unshift({id:'legacy-refs',stage:'whole_views',legacy:true,readOnly:true,images:[...loose.keys()],parents:[],parts:[]});
   }
-  return {selectedId,steps};
+  return {selectedId: selectedStep ? selectedId : '', steps};
 }
 
 // Fetch a local-only mesh on demand. Never expose build.py, .blend or arbitrary
 // receipt paths; open only verified mesh/texture basenames in this checkpoint.
 export async function readAgentTraceModel(dir,id) {
   if (!uuid(id) || !await directory(dir)) throw Error('Invalid checkpoint');
+  if (await isRolledBackCheckpoint(dir, id)) throw Error('Missing checkpoint');
   const folder = path.join(dir,id);
   if (!await directory(folder)) throw Error('Missing checkpoint');
   const {value:record} = await json(folder,'receipt.json');
@@ -250,10 +553,51 @@ export async function readAgentTraceImage(dir,id,name) {
   }
   try {
     if (typeof id === 'string' && (uuid(id) || INSPECTION.test(id)) && images.includes(name) &&
-        await directory(dir) && await directory(path.join(dir,id)) &&
+        await directory(dir) && !(await isRolledBackCheckpoint(dir, id)) &&
+        await directory(path.join(dir,id)) &&
         (!name.startsWith('geometry/') || await directory(path.join(dir,id,'geometry')))) {
-      const {data} = await readFile(path.join(dir,id,name),referenceNames.includes(name) ? 64*MB : 16*MB);
-      if (data.length >= 33 && data.subarray(0,16).equals(Buffer.from('89504e470d0a1a0a0000000d49484452','hex'))) return data;
+      const limit = referenceNames.includes(name) ? 64*MB : 16*MB;
+      const gateRootOk = uuid(id) && await directory(path.join(dir,'view-gates'));
+      const gateDir = gateRootOk ? path.join(dir,'view-gates',id) : '';
+      const hasGateDir = gateDir ? await directory(gateDir) : false;
+      const gateRulersFile = hasGateDir ? path.join(gateDir, 'rulers.png') : '';
+      let isViewStageCheckpoint = false;
+      if (uuid(id) && name === 'rulers.png') {
+        const recStage = (await json(path.join(dir, id), 'receipt.json', MB)).value?.stage;
+        isViewStageCheckpoint = recStage === 'part_views' || recStage === 'whole_views';
+        if (isViewStageCheckpoint || hasGateDir) {
+          if (!hasGateDir) throw Error('Trace image unavailable');
+          const preGateBundle = await verifyGateRulersBundle(gateDir);
+          if (!preGateBundle.usable) throw Error('Trace image unavailable');
+        }
+      }
+      // For gate-backed view checkpoints (`part_views` / `whole_views` or `hasGateDir`), serve ONLY the
+      // digest-verified `gateRulersFile`, never an unverified `<checkpoint>/rulers.png`; mesh checkpoints
+      // (`!isViewStageCheckpoint && !hasGateDir`) serve their independent `<checkpoint>/rulers.png` snapshot (`Round 52 P2-03`)!
+      const candidates = (name === 'rulers.png' && (isViewStageCheckpoint || hasGateDir))
+        ? [gateRulersFile]
+        : [path.join(dir, id, name)];
+      if (uuid(id) && name === 'critic_sheet.png') candidates.push(path.join(dir,`critic-${id}.png`));
+      if (uuid(id) && name === 'view_gate_board.png' && hasGateDir) {
+        candidates.push(path.join(gateDir, name));
+      }
+      for (const candidate of candidates) {
+        try {
+          const {data} = await readFile(candidate, limit);
+          if (data.length >= 33 && data.subarray(0,16).equals(Buffer.from('89504e470d0a1a0a0000000d49484452','hex'))) {
+            if (gateRulersFile && candidate === gateRulersFile) {
+              const postBundle = await verifyGateRulersBundle(gateDir);
+              if (!postBundle.usable) throw Error('Trace image unavailable');
+              const expectedPngHash = (postBundle.rulers?.rulers_png_sha256 || '').toLowerCase();
+              if (!/^[a-f0-9]{64}$/.test(expectedPngHash) ||
+                  createHash('sha256').update(data).digest('hex') !== expectedPngHash) {
+                throw Error('Trace image unavailable');
+              }
+            }
+            return data;
+          }
+        } catch { /* try next candidate */ }
+      }
     }
   } catch { /* don't leak local paths through filesystem errors */ }
   throw Error('Trace image unavailable');

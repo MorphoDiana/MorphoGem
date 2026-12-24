@@ -9,6 +9,7 @@ import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
+import {projectSettings} from './public/agent-model-settings.mjs';
 import {createBlenderRun,agentWorkspaceKey} from './server-blender-agent.mjs';
 import {workerInvocation} from './scripts/agent-worker-cli.mjs';
 import {createStudioWorkers} from './scripts/agent-studio-workers.mjs';
@@ -759,9 +760,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     if (model) cliArgs.push('--model', model);
     if (effort && !modelEffort(model)) cliArgs.push('--effort', effort);
     if (timeoutSec > 0) cliArgs.push('--print-timeout', `${timeoutSec}s`);
-    cliArgs.push('--add-dir', appRoot);
-    if (path.resolve(projectDir) !== path.resolve(appRoot)) {
-      cliArgs.push('--add-dir', projectDir);
+    const isBlindCritic = Boolean(readOnly && extraEnv?.MORPHOGEM_BLIND_CRITIC === '1' && partDraft);
+    if (isBlindCritic) {
+      cliArgs.push('--add-dir', partDraft);
+    } else {
+      cliArgs.push('--add-dir', appRoot);
+      if (path.resolve(projectDir) !== path.resolve(appRoot)) {
+        cliArgs.push('--add-dir', projectDir);
+      }
     }
 
     const originUrl = typeof getServerOrigin === 'function' ? String(getServerOrigin() || '').trim() : '';
@@ -1337,7 +1343,33 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           const action = audit ? (locale==='en'?'Fresh audit':'独立审核') : convId ? (locale==='en'?'Resume builder':'续接建模会话') : (locale==='en'?'New builder':'新建模会话');
           log(`${partId || (locale==='en'?'Whole':'整模')} · ${worker.id} ${worker.model} · ${action}`);
           const effort = worker.id==='antigravity' ? resolveEffectiveAgyModelConfig(sysCfg,'worker').effort : '';
-          return runSingleAgyTurn({...common,agent:worker,model:worker.model,effort,prompt,convId:audit?'':convId,partDraft:folder,extraEnv:env});
+          const startedAt = new Date().toISOString();
+          try {
+            const res = await runSingleAgyTurn({...common,agent:worker,model:worker.model,effort,prompt,convId:audit?'':convId,partDraft:folder,extraEnv:env});
+            const isBlind = env.MORPHOGEM_BLIND_CRITIC === '1';
+            const safeTail = isBlind
+              ? '[blind_critic_redacted]'
+              : String(res?.response || '')
+                  .trim()
+                  .replace(/("proof"\s*:\s*")\s*\d{6}\s*(")/g, '$1[REDACTED]$2')
+                  .slice(-400);
+            await fs.appendFile(path.join(direct.env.MORPHOGEM_AGENT_DIR,'part-dispatches.jsonl'),JSON.stringify({
+              ts:startedAt,doneAt:new Date().toISOString(),partId:partId||'',role:isBlind?'blind_audit':(env.MORPHOGEM_AGENT_ROLE||'builder'),
+              cli:worker.id,model:worker.model,conversationId:res?.conversationId||'',ok:true,
+              tail:safeTail,
+            })+'\n').catch(()=>{});
+            return res;
+          } catch (err) {
+            const isBlind = env.MORPHOGEM_BLIND_CRITIC === '1';
+            const safeError = isBlind
+              ? String(err?.code || 'BLIND_CRITIC_FAILED').slice(0, 64)
+              : String(err?.message||err).slice(0,600);
+            await fs.appendFile(path.join(direct.env.MORPHOGEM_AGENT_DIR,'part-dispatches.jsonl'),JSON.stringify({
+              ts:startedAt,doneAt:new Date().toISOString(),partId:partId||'',role:isBlind?'blind_audit':(env.MORPHOGEM_AGENT_ROLE||'builder'),
+              cli:worker.id,model:worker.model,ok:false,error:safeError,
+            })+'\n').catch(()=>{});
+            throw err;
+          }
         }});
       // A node refinement already has an explicit, host-validated route.
       let plan = refinement ? 'Run the requested refinement only.' : '';
@@ -1400,8 +1432,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           turn = attempt.turn;
           masterSession.lastResponse = turn.response;
         };
-        if (direct && plan) await dispatch();
-        if (direct && plan && !turn.response.includes(GOAL_WAITING_USER_MARKER)) {
+        if (direct && plan && !direct.canResumeParallel?.()) await dispatch();
+        if (direct && plan && !turn?.response.includes(GOAL_WAITING_USER_MARKER)) {
           const batch = await direct.fanOut(workers.work, state => {
             masterRun.parallel = state;
             masterRun.traceBase = state.baseId;
@@ -2221,14 +2253,17 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           res.end(bytes);
           return true;
         }
-        const history = await readAgentTrace(dir);
+        const liveSettings = await unpackProject(await fs.readFile(active.path))
+          .then(({project}) => projectSettings(project.nodeGraph))
+          .catch(() => null);
+        const history = await readAgentTrace(dir, liveSettings);
         if (projectKey(active) !== projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
         const live = masterRun?.blenderAgent && masterRun.key === projectKey(active) && (!masterRun.workspaceKey || masterRun.workspaceKey === key);
         const last = loadedProjectKey === projectKey(active) && masterSession.traceKey === key ? masterSession.traceStatus : null;
         sendJson(200,{...history,key,projectId:active.id,busy:isRunning(),running:Boolean(live),
           status:live ? 'running' : last === 'running' ? 'aborted' : last || 'idle',
           round:live ? masterRun.goalRound : 0,maxRounds:live ? masterRun.maxGoalRounds : 0,activity:live ? masterRun.activity : '',
-          parallel:live && masterRun.parallel ? {...masterRun.parallel,parts:masterRun.parallel.parts.map(({partId,partName,runId,status,headId})=>({partId,partName,runId,status,headId}))} : null,
+          parallel:live && masterRun.parallel ? {...masterRun.parallel,parts:masterRun.parallel.parts.map(({partId,partName,runId,status,headId,seedId})=>({partId,partName,runId,status,headId,...(seedId ? {seedId} : {})}))} : null,
           runId:live ? masterRun.traceRun : '',baseId:live ? masterRun.traceBase : ''});
         return true;
       }

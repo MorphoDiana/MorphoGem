@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -22,9 +23,40 @@ from PIL import Image, ImageDraw
 from .strict_structure_scorer import (
     _extract_raw_rgba,
     _normalize_to_canvas,
+    _silhouette_match,
     build_strict_structure_board,
 )
 from .vision_aligner import OrthoCameraSpec, compute_iou
+
+
+def _load_geometry(path, size=512):
+    """Register all channels together. Depth units are source projection pixels."""
+    with np.load(path, allow_pickle=False) as data:
+        ids = data['ids'].astype(np.int32)
+        normals = data['normals'].astype(np.float32)
+        depth = data['depth'].astype(np.float32)
+    if ids.ndim != 2 or normals.shape != ids.shape + (3,) or depth.shape != ids.shape:
+        raise ValueError('inconsistent geometry channel sizes')
+    valid = ids > 0
+    if not valid.any() or not (np.isfinite(normals[valid]).all() and np.isfinite(depth[valid]).all()):
+        raise ValueError('invalid geometry foreground')
+    x, y, w, h = cv2.boundingRect(valid.astype(np.uint8))
+    scale = round(size * .84) / max(w, h)
+    width, height = max(1, round(w*scale)), max(1, round(h*scale))
+    ox, oy = (size-width)//2, (size-height)//2
+
+    def register(arr):
+        out = np.zeros((size, size) + arr.shape[2:], arr.dtype)
+        out[oy:oy+height, ox:ox+width] = cv2.resize(
+            arr[y:y+h, x:x+w], (width, height), interpolation=cv2.INTER_NEAREST_EXACT)
+        return out
+
+    ids, normals, depth = register(ids), register(normals), register(depth)
+    length = np.linalg.norm(normals, axis=2)
+    if np.any(length[ids > 0] < .01):
+        raise ValueError('missing foreground normals')
+    normals /= np.maximum(length[..., None], .001)
+    return ids, normals, depth*scale
 
 
 def _to_composite_rgb(rgba: np.ndarray, bg_rgb: Tuple[int, int, int] = (241, 243, 255)) -> Tuple[np.ndarray, np.ndarray]:
@@ -57,18 +89,184 @@ def _prepare_pair_rgb_mask(
         ren_rgba[:, :, 3] = np.where(ren_mask, 255, 0).astype(np.uint8)
         return ref_rgb, ref_mask, ren_rgba
 
-    ref_raw = np.array(Image.open(ref_path).convert("RGBA"), dtype=np.uint8)
-    if (ref_raw[:, :, 3] < 20).mean() > 0.05:
-        ref_rgb, ref_mask = _to_composite_rgb(ref_raw, bg_rgb=bg_rgb)
-    else:
-        ref_rgb = ref_raw[:, :, :3]
-        bg_c = np.median(
-            np.array([ref_rgb[0, 0], ref_rgb[0, -1], ref_rgb[-1, 0], ref_rgb[-1, -1]], dtype=np.float32),
-            axis=0,
-        )
-        ref_mask = np.linalg.norm(ref_rgb.astype(np.float32) - bg_c[None, None, :], axis=2) > 22.0
+    bg = np.array(bg_rgb, dtype=np.uint8)[None, None, :]
+    ref_rgb = np.where(ref_mask[:, :, None], ref_comp, bg)
     ren_rgba = np.array(Image.open(ren_path).convert("RGBA"), dtype=np.uint8)
     return ref_rgb, ref_mask, ren_rgba
+
+
+def _regional_color(ref, render, mask):
+    """Bidirectional local ΔE plus regional Lab moments on the common interior."""
+    if not mask.any():
+        return 0.
+
+    def pool(image, n):
+        return cv2.resize(image, (n, n), interpolation=cv2.INTER_AREA)
+
+    # A pooled pixel spans 4px. Search up to 20px without matching the matte.
+    valid = pool(mask.astype(np.float32), 128) >= .99
+    a, b = pool(ref, 128), pool(render, 128)
+    forward = np.full(valid.shape, np.inf, np.float32)
+    backward = forward.copy()
+    for dy in range(-5, 6):
+        for dx in range(-5, 6):
+            if dx*dx + dy*dy > 25:
+                continue
+            p = np.s_[max(0, -dy):128-max(0, dy), max(0, -dx):128-max(0, dx)]
+            q = np.s_[max(0, dy):128-max(0, -dy), max(0, dx):128-max(0, -dx)]
+            delta = cv2.magnitude(a[p][..., 0] - b[q][..., 0],
+                                  cv2.magnitude(a[p][..., 1] - b[q][..., 1],
+                                                a[p][..., 2] - b[q][..., 2]))
+            delta[~(valid[p] & valid[q])] = np.inf
+            np.minimum(forward[p], delta, out=forward[p])
+            np.minimum(backward[q], delta, out=backward[q])
+    if valid.any():
+        local = np.mean([np.minimum(d[valid], 50).mean() for d in (forward, backward)])
+    else:
+        local = np.linalg.norm(ref[mask] - render[mask], axis=1).mean()
+
+    # Local searches alone would accept duplicated or widened stripes.
+    regional = []
+    for n in (2, 4):
+        area = pool(mask.astype(np.float32), n)
+        def moments(lab):
+            weight = np.maximum(area[..., None], 1.e-6)
+            mean = pool(lab * mask[..., None], n) / weight
+            second = pool(lab**2 * mask[..., None], n) / weight
+            return mean, np.sqrt(np.maximum(0, second - mean**2))
+        shifts = [np.linalg.norm(x-y, axis=2) for x, y in zip(moments(ref), moments(render))]
+        regional.append(np.average(.7 * shifts[0] + .3 * shifts[1], weights=area))
+    return float(np.clip(100 - 1.5 * local - .7 * np.mean(regional), 0, 100))
+
+
+def _bleed_samples(lab, depth, interior, jump, axis):
+    """Compare the first 5 far-bank pixels with colors inside each surface."""
+    y, x = np.nonzero(jump)
+    if not len(y):
+        return 0, 0
+    step = (1-axis, axis)
+    sign = np.where(depth[y, x] > depth[y-step[0], x-step[1]], 1, -1)
+    def at(offset):
+        shift = sign * offset - (sign < 0)
+        return ((y + shift * step[0]).clip(0, depth.shape[0]-1),
+                (x + shift * step[1]).clip(0, depth.shape[1]-1))
+    near, far = at(-3), at(12)
+    separation = np.linalg.norm(lab[near] - lab[far], axis=1)
+    usable = (interior[near] & interior[far] & (separation > 15) &
+              (np.abs(depth[near] - depth[at(-1)]) < 3) &
+              (np.abs(depth[far] - depth[at(0)]) < 3))
+    leaked = total = 0
+    for i in range(5):
+        pos = at(i)
+        valid = usable & interior[pos] & (np.abs(depth[pos] - depth[far]) < 3)
+        d_near = np.linalg.norm(lab[pos] - lab[near], axis=1)
+        d_far = np.linalg.norm(lab[pos] - lab[far], axis=1)
+        leaked += int((valid & (d_near < .45 * separation) &
+                       (d_far > np.maximum(14., d_near + 8.))).sum())
+        total += int(valid.sum())
+    return leaked, total
+
+
+def _surface_color(lab, mask, geometry, ref, ref_mask):
+    ids, normals, depth = geometry
+    valid = (ids > 0) & np.isfinite(depth)
+    depth_span = float(np.ptp(depth[valid])) if valid.any() else 0.
+    depth_jump = max(8., .03 * depth_span)
+    interior = cv2.erode((mask & valid).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    folds = np.zeros_like(interior)
+    bevel = interior & (np.abs(normals[..., 2]) < .95)
+    leaked = samples = 0
+    for axis in (0, 1):
+        pair = interior & np.roll(interior, 1, axis)
+        jump = pair & (np.abs(depth - np.roll(depth, 1, axis)) > depth_jump)
+        bend = pair & (np.linalg.norm(normals - np.roll(normals, 1, axis), axis=2) > .3)
+        folds |= jump | bend
+        bad, count = _bleed_samples(lab, depth, interior, jump, axis)
+        leaked += bad
+        samples += count
+
+    dist = cv2.distanceTransform((~folds).astype(np.uint8), cv2.DIST_L2, 5)
+    band = cv2.dilate(bevel.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    common = interior & (cv2.erode(ref_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
+    edges, render_rate = _twin_rate(lab, interior, band & common, dist)
+    _, ref_rate = _twin_rate(ref, interior, band & common, dist)
+    close = edges & (dist <= 20)
+    alignment = np.clip((12 - dist[close]) / 10, 0, 1).mean() if close.any() else 1.
+    return dict(struct_align_pct=100 * float(alignment),
+                bleed_rate_pct=100 * leaked / max(1, samples),
+                ghosting_rate_pct=max(0., render_rate - ref_rate))
+
+
+def _twin_rate(lab, interior, band, dist):
+    # Repeated parallel transitions on a slope, excluding two real fold edges.
+    edges = np.zeros_like(interior)
+    twins = np.zeros_like(interior)
+    for axis in (0, 1):
+        grad = lab - np.roll(lab, 1, axis)
+        strength = np.linalg.norm(grad, axis=2)
+        edge = interior & np.roll(interior, 1, axis) & (strength > 12)
+        edges |= edge
+        direction = grad / np.maximum(1, strength[..., None])
+        for shift in range(3, 11):
+            pair = edge & band & np.roll(edge & band, shift, axis)
+            pair &= (dist > 2) | np.roll(dist > 2, shift, axis)
+            if pair.any():
+                parallel = (direction[pair] * np.roll(direction, shift, axis)[pair]).sum(1)
+                pair[pair] = np.abs(parallel) > .85
+                twins |= pair | np.roll(pair, -shift, axis)
+    return edges, 100 * int(twins.sum()) / max(1, int((edges & band).sum()))
+
+
+def _color_view(ref_rgb, ref_mask, rgba, geometry):
+    render_mask = rgba[..., 3] > 28
+    common = ref_mask & render_mask
+    inner = cv2.erode(common.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    if not inner.any():
+        inner = common
+    ref, render = [cv2.cvtColor(rgb.astype(np.float32) / 255, cv2.COLOR_RGB2LAB)
+                   for rgb in (ref_rgb, rgba[..., :3])]
+    result = dict(reg_col_pct=_regional_color(ref, render, inner))
+    if inner.any():
+        a, b = ref[inner], render[inner]
+        bias = np.linalg.norm((a - b).mean(0))
+        # Neutral paints are valid where the design is itself neutral.
+        gray = (np.linalg.norm(b[:, 1:], axis=1) < 6) & (np.linalg.norm(a[:, 1:], axis=1) > 14)
+        unpainted = 100 * gray.mean()
+    else:
+        bias, unpainted = 100., 100.
+    result.update(global_delta_e=float(bias), unpainted_clay_pct=float(unpainted))
+    if geometry is not None:
+        result.update(_surface_color(render, render_mask, geometry, ref, ref_mask))
+    return result
+
+
+def _coloring_v2(views, coverage, legacy):
+    def mean(key, default=0.):
+        values = [v[key] for v in views if key in v]
+        return float(np.mean(values)) if values else default
+
+    bleed, ghost = mean('bleed_rate_pct'), mean('ghosting_rate_pct')
+    gray = coverage.get('unpainted_clay_pct', mean('unpainted_clay_pct'))
+    valid = coverage.get('valid_coverage_pct', 100 - gray)
+    direct = coverage.get('direct_projected_pct')
+    metrics = dict(reg_col_pct=mean('reg_col_pct'), struct_align_pct=mean('struct_align_pct', 100.),
+                   cleanliness_pct=100 - min(100., bleed + ghost),
+                   coverage_pct=min(valid, 100 - gray), unpainted_clay_pct=gray,
+                   bleed_rate_pct=bleed, ghosting_rate_pct=ghost, global_delta_e=mean('global_delta_e'))
+    score = sum(metrics[k] * w for k, w in [('reg_col_pct', .35), ('struct_align_pct', .25),
+                                            ('cleanliness_pct', .25), ('coverage_pct', .15)])
+    reasons = []
+    if (gray >= 35 or valid <= 55 or mean('unpainted_clay_pct') >= 55
+            or (direct is not None and direct < 3.0)):
+        reasons.append('unpainted_clay')
+        score = min(score, 45.)
+    if metrics['global_delta_e'] >= 30:
+        reasons.append('global_color_shift')
+    if bleed >= 48:
+        reasons.append('occlusion_bleed')
+    return dict(legacy_coloring_score=legacy, coloring_v2_score=round(min(62., score) if reasons else score, 2),
+                coloring_v2_metrics={k: round(v, 3) for k, v in metrics.items()},
+                coloring_veto=bool(reasons), coloring_veto_reasons=reasons)
 
 
 def score_view_vector_5d(
@@ -91,6 +289,7 @@ def score_view_vector_5d(
     # 1. Silhouette IoU (Sil%)
     sil_iou = compute_iou(ref_mask, ren_mask)
     sil_pct = round(sil_iou * 100.0, 1)
+    sil_match6 = _silhouette_match(ref_mask, ren_mask, max(2, round(6 * max(h, w) / 512)))
 
     inter_mask = ref_mask & ren_mask
     ref_only = ref_mask & (~ren_mask)
@@ -109,6 +308,10 @@ def score_view_vector_5d(
     da = ref_lab[:, :, 1] - ren_lab[:, :, 1]
     db = ref_lab[:, :, 2] - ren_lab[:, :, 2]
     delta_e = np.sqrt(dL * dL + da * da + db * db)
+    core = cv2.erode(inter_mask.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 0
+    if core.sum() < 24:
+        core = inner_mask
+    core_de = round(float(delta_e[core].mean()), 2) if core.any() else 99.0
 
     # 2. Per-Pixel Color Fidelity (Col%) inside matched silhouette
     if np.any(inner_mask):
@@ -325,6 +528,8 @@ def score_view_vector_5d(
             "spec_pct": spec_pct,
             "bump_pct": bump_pct,
             "mean_delta_e": mean_de,
+            "core_delta_e": core_de,
+            "sil_match_6px_pct": sil_match6,
             "overall_pct": overall,
         },
         "defects": defects,
@@ -332,6 +537,33 @@ def score_view_vector_5d(
         "rcy_map": rcy_im,
         "ref_image": Image.fromarray(ref_rgb),
     }
+
+
+def _color_evidence(view_pairs, geometry_dir, coverage_json, warnings):
+    geometry, coverage = {}, {}
+    if geometry_dir:
+        for view in view_pairs:
+            path = Path(geometry_dir) / f'{view}.npz'
+            if not path.exists() and view in ('side', 'right'):
+                path = path.with_name('right.npz' if view == 'side' else 'side.npz')
+            if path.is_file():
+                try:
+                    geometry[view] = _load_geometry(path)
+                except (ValueError, OSError, KeyError) as exc:
+                    warnings.append(f'{view}: geometry unavailable ({exc})')
+    if coverage_json is not None:
+        try:
+            data = coverage_json if isinstance(coverage_json, dict) else json.loads(
+                Path(coverage_json).read_text(encoding='utf-8-sig'))
+            for key in ('valid_coverage_pct', 'unpainted_clay_pct', 'direct_projected_pct'):
+                if key in data:
+                    value = float(data[key])
+                    if not 0 <= value <= 100:
+                        raise ValueError(key)
+                    coverage[key] = value
+        except (ValueError, OSError, TypeError) as exc:
+            warnings.append(f'Coloring coverage unavailable ({exc})')
+    return geometry, coverage
 
 
 def build_vector_defect_report_board(
@@ -343,6 +575,8 @@ def build_vector_defect_report_board(
     bg_rgb: Tuple[int, int, int] = (241, 243, 255),
     normalize_bbox: bool = True,
     stage_mode: str = "material",
+    color_geometry=None,
+    coverage=None,
 ) -> dict:
     """Build a 3-Column Vector Defect Diagnostic Board (`Ref | Annotated 3D | [R/C/Y] Map`) + JSON checklist."""
     rows = []
@@ -360,6 +594,11 @@ def build_vector_defect_report_board(
         )
         rows.append(res)
         report_views[vname] = {"scores": res["scores"], "defects": res["defects"]}
+        if stage_mode == 'coloring' and (color_geometry or coverage):
+            frames = (ref_rgb, ref_mask, ren_rgba) if tile_size == 512 and normalize_bbox else (
+                _prepare_pair_rgb_mask(ref_p, ren_p))
+            report_views[vname]['coloring_v2_metrics'] = _color_view(
+                *frames, (color_geometry or {}).get(vname))
         all_defects.extend(res["defects"])
 
     if not rows:
@@ -381,14 +620,18 @@ def build_vector_defect_report_board(
         "board_path": os.path.abspath(out_board_path),
         "mean_scores": {
             k: round(float(np.mean([report_views[v]["scores"][k] for v in report_views])), 2)
-            for k in ("sil_pct", "edge_pct", "col_pct", "spec_pct", "bump_pct", "mean_delta_e", "overall_pct")
+            for k in ("sil_pct", "sil_match_6px_pct", "edge_pct", "col_pct", "spec_pct", "bump_pct",
+                      "mean_delta_e", "core_delta_e", "overall_pct")
         },
         "views": report_views,
         "ranked_defect_checklist": all_defects,
     }
+    if stage_mode == 'coloring' and (color_geometry or coverage):
+        summary.update(_coloring_v2([v['coloring_v2_metrics'] for v in report_views.values()],
+                                    coverage or {}, round(summary['mean_scores']['overall_pct'], 1)))
     os.makedirs(os.path.dirname(os.path.abspath(out_json_path)), exist_ok=True)
     with open(out_json_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
+        json.dump(summary, f, indent=2, ensure_ascii=False, allow_nan=False)
     return summary
 
 
@@ -401,11 +644,13 @@ def evaluate_model_stage(
     target_score: float = 88.0,
     eval_size: int = 512,
     normalize_bbox: bool = True,
+    geometry_dir=None,
+    coverage_json=None,
 ) -> dict:
     """Unified 3-stage quantitative scorer for MorphoGem (`clay` -> `coloring` -> `material`).
 
     - `clay`: Pure-structure & surface-curvature V2 scorer (`strict_structure_scorer.py`), zero color bias.
-    - `coloring`: Albedo & semantic residual scorer (`0.48*Col + 0.28*Sil + 0.24*Edge`, CIELAB ΔE).
+    - `coloring`: V2 with geometry or coverage, legacy Sil/Edge/Col otherwise.
     - `material`: Full 5D Stylized PBR + Dual-Scale AO scorer (`Sil/Edge/Col/Spec/Bump`).
     """
     norm_stage = stage if stage in ("clay", "coloring", "material") else "clay"
@@ -462,6 +707,13 @@ def evaluate_model_stage(
             "json_path": json_path,
         }
 
+    warnings = []
+    geometry, coverage = {}, {}
+    if norm_stage == 'coloring':
+        auto = Path(out_dir) / 'coloring_coverage.json'
+        if coverage_json is None and auto.is_file():
+            coverage_json = auto
+        geometry, coverage = _color_evidence(view_pairs, geometry_dir, coverage_json, warnings)
     raw = build_vector_defect_report_board(
         view_pairs=view_pairs,
         out_board_path=board_path,
@@ -469,18 +721,22 @@ def evaluate_model_stage(
         tile_size=eval_size,
         normalize_bbox=normalize_bbox,
         stage_mode=norm_stage,
+        color_geometry=geometry,
+        coverage=coverage,
     )
     mean_sc = raw.get("mean_scores", {})
-    score = round(float(mean_sc.get("overall_pct", 0.0)), 1)
+    score = raw.get('coloring_v2_score', round(float(mean_sc.get("overall_pct", 0.0)), 1))
     defects = list(raw.get("ranked_defect_checklist") or [])[:8]
     return {
         "ok": True,
         "stage": norm_stage,
+        **{k: v for k, v in raw.items() if k.startswith('coloring_') or k == 'legacy_coloring_score'},
+        **({'warnings': warnings} if warnings else {}),
         "part_name": part_name,
         "views_evaluated": list(view_pairs.keys()),
         "score": score,
         "target_score": round(float(target_score), 1),
-        "passed": bool(score >= float(target_score)),
+        "passed": bool(score >= float(target_score) and not raw.get('coloring_veto')),
         "metrics": mean_sc,
         "defects": defects,
         "surface_defects": [],

@@ -25,14 +25,14 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
 - **禁止填实心柱子骗分与逐区上下一致性铁律**：
   - **绝对禁止**为了遮盖上游蓝图镂空处未抠除的白色孔洞，而在开放式桁架、格栅或支架里面塞入实心圆柱/方柱来骗取高轮廓 IoU！若参考图存在 `[WHITE-HOLE]` / `unpunched_white_px > 0`，必须先对蓝图重新运行 `align_views.py` 抠透内孔，白模保持真正通透的斜撑杆件。
   - 严禁把正面独有结构（如正面排管）直接复制到背面（`+Y`），也严禁在侧面（`-X`/`+X`）凭空把竖直墙体改为斜坡舱盖；必须同时核对六张参考图的**上半部与下半部**以及 `top` 顶视前后轮廓。
-- **V3 结构张量与局部底线双框打分（`strict_structure_scorer.py`）**：
-  - 在强浮雕 AO+Bevel Clay 材质下（Cycles `>=32` samples、0 曝光中性打光）渲染与上游 `part_views` 同方向的 4/6 视图透明底正交图。
-  - 新增 **3D 结构张量方向场 + 多尺度浮雕能量（`SurfaceShading`）**、**2.2px 紧凑带方向 Canny 线稿 F1（`EdgeAlignment`）**、**3×3 局部最差区块底线 `region_struct_min_pct`**（专门揪出上部极高分掩盖下部错体/平墙的“假高分”）与第 0 列 `[WHITE-HOLE]` 蓝图白洞报警。
-  - **红框 `#1..#3`（外轮廓缺陷）**：`MISSING_GEOMETRY`（外扩补体积）或 `EXTRA_PROTRUSION`（内收切削轮廓）。
-  - **橙框 `S1..S3`（内部表面质量缺陷）**：
-    - `HARD_FACET_OR_EXTRA_CREASE`：低模硬折面伪影 → 补 `Subdivision(2)`、`Shade Smooth`、`Weighted Normal` 或加平滑环切！
-    - `MISSING_SURFACE_DETAIL`：缺失真实板缝、横纵肋条、凹槽、倒角棱线或铆钉 → 用 Exact Boolean / Extrude / Inset 补实三维起伏（严禁靠光秃平灰面混过 SurfaceShading）！
-    - `SHADING_CURVATURE_MISMATCH`：曲面鼓度/凹凸方向不对（如横肋画成竖肋） → 校准筋条方向与截面曲率半径。
+- **建模前图纸自洽体检与公制坐标标尺包络（`agent_view_gate.py` + `agent_metric_rulers.py`）**：
+  - 所有参考视图在进入 `clay` 建模与 `coloring` UV 投影前，统一完成纯白/纯色摄影棚背景抠图、封闭白洞穿透、三维正交宽高闭合率（$R_{top}\times R_{side}\div R_{front}=1$）、`224³` Visual Hull 体素解释率及底/背遮挡反转检测，输出每张视图独立的 `geometry`（建模参考权）与 `projection`（UV 投影权）可信等级。
+  - 系统基于可信正交视图自动生成 **`rulers.png`（公制网格标尺图）**、**`rulers.json`（含 Bulk/Full 自适应配准包围盒与 X/Y/Z 三轴各 21 层保留独立分离区间的截面表 `x_intervals`/`y_intervals`）**、**`hull_slices.json`（米制 2D 等高截面多边形轮廓，区分外圈与内孔）** 及参考包络 `visual_hull.obj`（`MG_REFERENCE_HULL`，仅作空间边界参考，严禁直接导出冒充模型）。新分件默认使用**底部中心局部原点**（`X ∈ [-W/2, W/2], Y ∈ [-D/2, D/2], Z ∈ [0, H]`, 正面朝 `-Y`）。
+  - 被判定为遮挡反转（如假底图透出上方结构）、镜像反相或严重比例冲突的视图自动隔离出硬性门槛与 UV 投影集合；核心三视图比例闭合严重失真时优先回退重绘问题视图，绝不强迫三维网格扭曲迁就坏图纸。
+- **70/30 双轨融合评分 + 6 位防伪码独立盲审 + 微透视豁免（全三阶 `clay / coloring / material` 生效）**：
+  - **70% 确定性几何与投影轨道**：白模阶段考核可信正交视图 `±3px` 轮廓/卡尺拟合（`Geometry Fit`）+ 真实 FBX 射线投射多尺度法线/深度结构（`True 3D Structure`），硬性否决平板拉伸体（`flat_extrusion_veto`）与直接导出参考 Visual Hull 作弊（`reference_hull_veto`）；上色与材质阶段考核 CIELAB 色差 `ΔE`（含深层核心区 `core_delta_e`）与 5D 高光/凹凸一致性。
+  - **30% 独立三维盲审轨道（`agent_critic_board.py` + `agent-critic.mjs`）**：在完全隔离脚本分数、目标阈值与 2D 正交草图的纯净目录中，独立 Critic 仅审阅带右上角 6 位随机像素防伪码的 `critic_sheet.png`（原概念/部件母版 vs `iso` 前 3/4、`iso_back` 后 3/4、`underside` 底面斜视），回填精确 6 位防伪码并按阶段三维量表打分（白模 `shape/volume/clean`、上色 `palette/placement/clean`、材质 `response/relief/clean`，执行短板封顶 `min(加权分, 10*(最低项+1))` 与 `<7/<7/<6` 硬底线否决）。
+  - **微透视豁免（Micro-Perspective Waiver）**：当 `target ∈ [85, 95]`、脚本得分达硬底线 `>= target - 6`、确定性证据确认误差仅属 2D 微透视/描边偏移（`±6px` 轮廓匹配率恢复至 `>= 92.5%` 且真三维结构/内部核心色差稳定）、且独立盲审极优（`agentScore >= 94`、各分项 `>= 9`、无主缺陷、融合分 `>= target - 3`）时，自动予以微透视豁免达标，避免为迎合 2D 透视误差扭曲正确的三维结构。
 - **过关条件**：`clay` 得分 `>= clayThreshold`（默认 `targetScore`）→ 自动锁定单件白模几何并进入 **`clay_assembly`（白模预拼接对位阶段）**（若节点关闭了白模拼接开关则直接进入 `coloring`）。
 
 ---

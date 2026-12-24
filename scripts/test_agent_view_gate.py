@@ -1,0 +1,206 @@
+'''Synthetic Z-up solids for the drawing gate.'''
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from atomic_blender_mcp.agent_view_gate import evaluate_view_gate, apply_audit_demotions
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        # Solid base and narrow elevated overhang extending toward -Y.
+        vox = np.zeros((100, 160, 120), bool)
+        vox[58:, 68:, :] = True
+        vox[12:58, 75:140, 30:90] = True
+        vox[:22, :110, 47:73] = True
+        self.images = {}
+        for v, mask in [('front', vox.any(1)), ('left', vox.any(2)), ('top', vox.any(0)[::-1])]:
+            arr = np.full((*mask.shape, 3), 255, np.uint8)
+            arr[mask] = (92, 95, 104)
+            self.images[v] = Image.fromarray(arr)
+        ImageDraw.Draw(self.images['top']).rectangle((47, 32, 72, 119), fill='cyan', outline='black', width=4)
+        ImageDraw.Draw(self.images['front']).rectangle((48, 4, 71, 18), fill='cyan')
+        self.images['iso'] = self.images['front'].copy()
+
+    def refs(self):
+        refs = {}
+        for name, image in self.images.items():
+            canvas = Image.new('RGB', (240, 240), 'white')
+            canvas.paste(image, (20, 20))
+            path = self.root / f'{name}.png'
+            canvas.save(path)
+            refs[name] = str(path)
+        return refs
+
+    def gate(self):
+        return evaluate_view_gate(self.refs(), self.root)
+
+    def test_orthographic_and_holdout(self):
+        gate = self.gate()
+        self.assertEqual(gate['trusted_geometry_views'], ['front', 'left', 'top'])
+        self.assertEqual(gate['trusted_projection_views'], gate['trusted_geometry_views'])
+        self.assertEqual(gate['views']['iso']['geometry'], 'held_out')
+        self.assertFalse(gate['needs_view_repair'])
+        self.assertTrue(Path(gate['board_path']).is_file())
+        self.assertGreater(gate['geometry_ceiling'], 98)
+        for info in gate['views'].values():
+            with Image.open(info['aligned_path']) as im:
+                self.assertEqual(im.getpixel((0, 0))[3], 0)
+
+    def test_canonical_opposites_solid_bottom_and_white_hole(self):
+        for v, other in [('left', 'right'), ('front', 'back')]:
+            self.images[other] = self.images[v].transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        # Different rear surface and a plain underside preserve the same silhouettes.
+        ImageDraw.Draw(self.images['back']).rectangle((47, 0, 72, 20), fill=(92, 95, 104))
+        bottom = self.images['top'].transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        ImageDraw.Draw(bottom).rectangle((47, 0, 72, 159), fill=(92, 95, 104))
+        self.images['bottom'] = bottom
+        ImageDraw.Draw(self.images['iso']).rectangle((40, 70, 80, 90), fill='white', outline='black')
+        gate = self.gate()
+        self.assertEqual(len(gate['trusted_geometry_views']), 6, gate['warnings'])
+        iso = gate['views']['iso']
+        self.assertGreater(iso['unpunched_white_px'], 0)
+        with Image.open(iso['aligned_path']) as im:
+            self.assertEqual(im.getpixel((80, 100))[3], 0)
+
+    def test_inverted_bottom_with_perfect_hull(self):
+        self.images['bottom'] = self.images['top'].transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        gate = self.gate()
+        bottom = gate['views']['bottom']
+        self.assertGreaterEqual(bottom['explained_pct'], 98)
+        self.assertEqual(bottom['reason'], 'bottom_occlusion_inversion')
+        self.assertEqual((bottom['geometry'], bottom['projection']), ('rejected', 'rejected'))
+        self.assertFalse(gate['needs_view_repair'])
+
+    def test_bottom_without_top_and_janus(self):
+        self.images['bottom'] = self.images.pop('top').transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        self.images['back'] = self.images['front'].transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        gate = self.gate()
+        self.assertEqual(gate['views']['bottom']['projection'], 'rejected')
+        self.assertEqual(gate['views']['back']['reason'], 'back_janus_clone')
+        self.assertFalse(gate['needs_view_repair'])
+
+    def test_closure_thresholds(self):
+        # Rectangular views isolate closure from orientation and hull evidence.
+        self.images = {v: Image.new('RGB', (100, 100), 'gray') for v in ('front', 'left')}
+        for error in (8, 9, 12, 13, 16, 17):
+            with self.subTest(error=error):
+                self.images['top'] = Image.new('RGB', (100+error, 100), 'gray')
+                gate = self.gate()
+                self.assertEqual(gate['closure_error_pct'], error)
+                self.assertEqual(gate['needs_view_repair'], error > 12)
+                self.assertEqual(any('closure_deviation' in w for w in gate['warnings']), 8 < error <= 12)
+                top = gate['views']['top']
+                if error > 12:
+                    self.assertEqual(top['reason'], 'orthographic_closure_conflict')
+                    self.assertEqual(top['geometry'], 'rejected' if error > 16 else 'advisory')
+                    self.assertEqual(top['projection'], 'rejected')
+                    self.assertNotIn('top', gate['trusted_geometry_views'])
+                    self.assertLess(gate['geometry_ceiling'], 100 - .3*error)
+        self.images['bottom'] = self.images.pop('top')
+        gate = self.gate()
+        self.assertEqual(gate['views']['bottom']['reason'], 'orthographic_closure_conflict')
+        self.assertFalse(gate['needs_view_repair'])
+
+    def test_facade_leak_despite_perfect_closure(self):
+        front = Image.new('RGB', (160, 100), 'gray')
+        draw = ImageDraw.Draw(front)
+        draw.rectangle((58, 35, 104, 99), fill='navy')
+        for x in (14, 116):
+            draw.rectangle((x, 18, x+28, 52), fill='cyan', outline='black', width=4)
+        top = Image.new('RGB', (160, 160), 'gray')
+        self.images = dict(front=front, left=Image.new('RGB', (160, 100), 'gray'), top=top)
+        self.assertFalse(self.gate()['needs_view_repair'])
+        top.paste(front.resize((160, 80)), (0, 80))
+        gate = self.gate()
+        self.assertEqual(gate['closure_error_pct'], 0)
+        self.assertEqual(gate['views']['top']['reason'], 'top_oblique_perspective')
+        self.assertEqual(gate['repair_views'], ['top'])
+        self.assertEqual(gate['trusted_geometry_views'], ['front', 'left'])
+
+    def test_stretch_rotation_and_mirror(self):
+        top = self.images['top']
+        self.images['top'] = top.resize((162, 160))
+        gate = self.gate()
+        self.assertGreater(gate['closure_error_pct'], 30)
+        self.assertTrue(gate['needs_view_repair'])
+        self.assertIn('top', gate['repair_views'])
+        self.images['top'] = top.transpose(Image.Transpose.ROTATE_90)
+        self.assertEqual(self.gate()['views']['top']['reason'], 'top_orientation_wrong')
+        self.images['top'] = top
+        self.images['left'] = self.images['left'].transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        gate = self.gate()
+        self.assertIn('left', gate['repair_views'])
+        self.assertEqual(gate['views']['left']['reason'], 'side_orientation_suspect')
+
+    def test_redundant_views_and_audit_cli(self):
+        self.images['right'] = self.images['left'].copy()
+        self.images['back'] = self.images['front'].resize((180, 100))
+        refs = self.root / 'refs.json'
+        refs.write_text(json.dumps(self.refs(), allow_nan=False))
+        cmd = [sys.executable, '-B', str(ROOT/'atomic_blender_mcp'/'agent_view_gate.py'),
+               '--refs', str(refs), '--out-dir', str(self.root)]
+        gate = json.loads(subprocess.check_output(cmd, cwd=self.root))
+        self.assertFalse(gate['needs_view_repair'])
+        self.assertEqual(gate['trusted_geometry_views'], ['front', 'left', 'top'])
+        self.assertEqual(gate['views']['right']['reason'], 'side_orientation_suspect')
+        items = [{'view': 'top', 'reason': 'occluded'}]
+        path = self.root / 'view_gate.json'
+        first = apply_audit_demotions(path, items)
+        self.assertEqual((gate['gate_revision'], first['gate_revision']), (1, 2))
+        self.assertRegex(gate['trusted_hash'], r'^[0-9a-f]{64}$')
+        self.assertNotEqual(gate['trusted_hash'], first['trusted_hash'])
+        self.assertEqual(first, apply_audit_demotions(path, items))
+        self.assertEqual(first['trusted_geometry_views'], ['front', 'left'])
+        self.assertEqual(first['trusted_projection_views'], ['front', 'left'])
+        self.assertEqual(json.loads(path.read_text())['views']['top']['reason'], 'occluded')
+        Image.new('RGBA', (240, 240), 'red').save(first['views']['front']['aligned_path'])
+        changed = apply_audit_demotions(path, items)
+        self.assertEqual(changed['gate_revision'], 3)
+        self.assertNotEqual(changed['trusted_hash'], first['trusted_hash'])
+
+    def test_thin_diagonal_strut_preserved_in_high_res_visual_hull(self):
+        # 1px diagonal antenna/strut on 1024x1024 must not vanish to 0% hull explained under downsampling
+        front = Image.new('RGBA', (1024, 1024), (0, 0, 0, 0))
+        left = Image.new('RGBA', (1024, 1024), (0, 0, 0, 0))
+        ImageDraw.Draw(front).line((200, 900, 820, 120), fill=(180, 180, 180, 255), width=1)
+        ImageDraw.Draw(left).line((200, 900, 820, 120), fill=(180, 180, 180, 255), width=1)
+        p_front = self.root / 'thin_front.png'
+        p_left = self.root / 'thin_left.png'
+        front.save(p_front)
+        left.save(p_left)
+        from atomic_blender_mcp.agent_view_gate import evaluate_view_gate
+        gate = evaluate_view_gate({'front': str(p_front), 'left': str(p_left)}, self.root / 'thin_gate')
+        self.assertGreaterEqual(gate['views']['front']['explained_pct'], 95.0)
+        self.assertEqual(gate['views']['front']['geometry'], 'trusted')
+        self.assertEqual(gate['algo_version'], 2)
+        # P2-10: Passing BOTH --refs and --demote-json on an existing old gate file must recompute fresh geometry AND apply demotions!
+        old_dir = self.root / 'legacy_gate'
+        old_dir.mkdir(parents=True, exist_ok=True)
+        (old_dir / 'view_gate.json').write_text(json.dumps({'schema_version': 1, 'views': {'front': {'geometry': 'rejected', 'reason': 'visual_hull_conflict'}}}), encoding='utf8')
+        refs_p = old_dir / 'refs.json'
+        refs_p.write_text(json.dumps({'front': str(p_front), 'left': str(p_left)}), encoding='utf8')
+        demote_p = old_dir / 'demote.json'
+        demote_p.write_text(json.dumps({'rejected_views': [{'view': 'left', 'reason': 'audit_rejected'}]}), encoding='utf8')
+        cmd = [sys.executable, '-B', str(ROOT/'atomic_blender_mcp'/'agent_view_gate.py'),
+               '--refs', str(refs_p), '--out-dir', str(old_dir), '--demote-json', str(demote_p)]
+        migrated = json.loads(subprocess.check_output(cmd, cwd=self.root))
+        self.assertEqual(migrated['algo_version'], 2)
+        self.assertEqual(migrated['views']['front']['geometry'], 'trusted')
+        self.assertEqual(migrated['views']['left']['geometry'], 'rejected')
+        self.assertEqual(migrated['views']['left']['reason'], 'audit_rejected')
+
+
+if __name__ == '__main__':
+    unittest.main()

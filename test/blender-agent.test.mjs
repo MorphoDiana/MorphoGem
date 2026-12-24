@@ -7,7 +7,146 @@ import {createAgySessionManager} from '../server-agy-cli.mjs';
 import {observeProgress,partFeedback,shouldReviewParts} from '../server-blender-agent.mjs';
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
 import {registerGraphDocument} from '../public/node-graph.mjs';
-import {agentCommand, checkpoint, readSelection} from '../scripts/blender-agent.mjs';
+import {agentCommand, checkpoint, prepareColoringProjection, readSelection, resolveMetricFrame} from '../scripts/blender-agent.mjs';
+import {createHash, randomUUID} from 'node:crypto';
+
+test('Stage B reuses complete clay geometry, exports missing views, and isolates Stage A failures', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-registration-'));
+  t.after(() => fs.rm(dir, {recursive: true, force: true}));
+  const current = {id: randomUUID(), stage: 'clay'};
+  const source = path.join(dir, current.id);
+  const input = path.join(source, 'model.fbx');
+  const geo = path.join(source, 'geometry');
+  await fs.mkdir(geo, {recursive: true});
+  const clayRenders = path.join(source, 'renders.json');
+  await fs.writeFile(clayRenders, '{}');
+  await fs.writeFile(path.join(geo, 'scene_bounds.json'), '{}');
+  await fs.writeFile(path.join(geo, 'front.npz'), '');
+  for (const scenario of ['reuse', 'no-key', 'compose', 'failed-registration']) {
+    const folder = path.join(dir, scenario);
+    const aligned = path.join(folder, '.gate-snapshot', 'aligned_refs', 'ref_front.png');
+    await fs.mkdir(path.dirname(aligned), {recursive: true});
+    await fs.writeFile(aligned, 'original');
+    const projectable = {front: aligned};
+    const original = path.join(folder, 'projection.json');
+    await fs.writeFile(original, JSON.stringify(projectable));
+    if (scenario === 'no-key') await fs.unlink(path.join(geo, 'front.npz'));
+    const warnings = [], calls = [];
+    const run = async (bin, args) => {
+      const arg = flag => args[args.indexOf(flag) + 1];
+      if (bin === 'blender') {
+        assert.equal(path.basename(arg('--python')), 'agent_geometry.py');
+        assert.deepEqual(args.slice(-3), [input, path.join(folder, 'pre_geometry'), 'front']);
+        calls.push('geometry');
+        return;
+      }
+      assert.equal(bin, 'vision');
+      const out = arg('--out-dir');
+      await fs.mkdir(out, {recursive: true});
+      if (path.basename(args[1]) === 'agent_coloring_register.py') {
+        calls.push('register');
+        assert.equal(arg('--refs'), original);
+        assert.equal(arg('--clay-renders'), clayRenders);
+        assert.equal(arg('--geometry-dir'), scenario === 'reuse' ? geo : path.join(folder, 'pre_geometry'));
+        if (scenario === 'failed-registration') throw Error('offline');
+      } else {
+        assert.equal(path.basename(args[1]), 'agent_coloring_repaint.py');
+        calls.push(arg('--mode'));
+        if (arg('--mode') === 'prepare') {
+          await fs.writeFile(path.join(out, 'stage_a_plan.json'), JSON.stringify({views: {front: {
+            guide_path: 'guide.png', mask_path: 'mask.png', source_ref: aligned, prompt_hint: 'Fill mask',
+          }}}));
+          return;
+        }
+        assert.deepEqual(JSON.parse(await fs.readFile(arg('--repainted-map'))), {front: path.join(out, 'repaint_front.png')});
+      }
+      const front = {path: path.join(out, 'reg_front.png'), meta_npz: path.join(out, 'reg_front_meta.npz'),
+        registered: true, stats: {stage_a_needed: scenario !== 'reuse'}};
+      await fs.writeFile(front.path, '');
+      await fs.writeFile(front.meta_npz, '');
+      await fs.writeFile(path.join(out, 'registered_projection.json'), JSON.stringify({front}));
+    };
+    const generateImage = async (_, file) => {
+      calls.push('generate');
+      if (scenario === 'no-key') throw Error('No key');
+      const request = JSON.parse(await fs.readFile(file));
+      assert.deepEqual(request.references, ['guide.png', 'mask.png', aligned]);
+      await fs.writeFile(path.join(path.dirname(file), request.output), '');
+    };
+    const result = await prepareColoringProjection({dir, folder, current, input, projectable, warnings,
+      blender: 'blender', visionPython: async () => 'vision', run, generateImage});
+    assert.deepEqual(calls, {
+      reuse: ['register'], 'failed-registration': ['geometry', 'register'],
+      'no-key': ['geometry', 'register', 'prepare', 'generate'],
+      compose: ['geometry', 'register', 'prepare', 'generate', 'compose'],
+    }[scenario]);
+    assert.equal(warnings.length, ['failed-registration', 'no-key'].includes(scenario) ? 1 : 0);
+    assert.equal(result, scenario === 'failed-registration' ? original :
+      path.join(folder, scenario === 'compose' ? 'stage_a' : 'registered_refs', 'registered_projection.json'));
+    assert.equal(await fs.readFile(aligned, 'utf8'), 'original');
+    assert.equal(await fs.readFile(original, 'utf8'), JSON.stringify(projectable));
+  }
+});
+
+test('coloring board pairs only verified renders with matching trusted aligned reference bytes', async t => {
+  const {coloringOrthoPairs} = await import('../scripts/agent-studio-workers.mjs');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-pairs-'));
+  t.after(() => fs.rm(dir, {recursive: true, force: true}));
+  const asset = {id: randomUUID(), stage: 'coloring', qualityProtocol: 3, gateKey: randomUUID()};
+  const cpDir = path.join(dir, asset.id);
+  const snapDir = path.join(cpDir, '.gate-snapshot');
+  const aligned = path.join(snapDir, 'aligned_refs');
+  await fs.mkdir(aligned, {recursive: true});
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+  const gate = JSON.stringify({trusted_geometry_views: ['front', 'top'], trusted_projection_views: ['front', 'top'],
+    views: {front: {geometry: 'trusted', projection: 'trusted'}, top: {geometry: 'trusted', projection: 'trusted'},
+      left: {geometry: 'rejected', projection: 'rejected'}}});
+  asset.evidenceHashes = {'.gate-snapshot/view_gate.json': digest(gate)};
+  await fs.writeFile(path.join(snapDir, 'view_gate.json'), gate);
+  await fs.writeFile(path.join(cpDir, 'refs.json'), JSON.stringify({front: 'raw', left: 'raw', top: 'raw'}));
+  const parsedDiag = {gate_binding: {gate_revision: 1, trusted_hash: 'a'.repeat(64), aligned_hashes: {}}};
+  for (const v of ['front', 'left', 'top']) {
+    await fs.writeFile(path.join(aligned, `ref_${v}.png`), v);
+    parsedDiag.gate_binding.aligned_hashes[v] = digest(v);
+  }
+  const verifiedFiles = ['diagnostics.json', 'render_front.png', 'render_left.png'];
+  const getPairs = () => coloringOrthoPairs({dir, asset, cpDir, verifiedFiles, parsedDiag});
+  const ref = path.join(aligned, 'ref_front.png');
+  assert.deepEqual(await getPairs(), [{ref, render: path.join(cpDir, 'render_front.png')}]);
+  await fs.writeFile(ref, 'changed');
+  assert.deepEqual(await getPairs(), []);
+});
+
+test('metric targets follow BOM then the same blueprint, never mesh measurements', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-frame-'));
+  t.after(() => fs.rm(dir, {recursive:true, force:true}));
+  const viewId = randomUUID(), bomId = randomUUID();
+  const current = {id: randomUUID(), parent:bomId, stage:'clay', partId:'tower'};
+  const resolve = () => resolveMetricFrame(dir, viewId, 'tower', current);
+  const write = async (file, value) => {
+    await fs.mkdir(path.dirname(file), {recursive:true});
+    await fs.writeFile(file, JSON.stringify(value));
+  };
+  await write(path.join(dir, current.id, 'geometry', 'scene_bounds.json'),
+    {min:[0,0,0], max:[9,9,9], size:[9,9,9]});
+  const lock = source => write(path.join(dir,'view-gates',viewId,'rulers.json'), {
+    ok:true, part_id:'tower', dimensions:[2,3,4], scale_source:source, origin_mode:'bottom_center',
+  });
+  await lock('existing_mesh');
+  assert.equal((await resolve()).sizeM, 1);
+  await lock('estimated_default');
+  assert.deepEqual((await resolve()).dimensions, [2,3,4]);
+  assert.equal((await resolveMetricFrame(dir, randomUUID(), 'tower', current)).sizeM, 1);
+  const bom = part => write(path.join(dir, bomId, 'receipt.json'), {
+    id:bomId, stage:'bom', dimensions:[4,8,6], parts:[{id:'tower', relativeSize:.25, ...part}],
+  });
+  await bom({});
+  assert.equal((await resolve()).sizeM, 2);
+  await bom({size:3});
+  assert.equal((await resolve()).sizeM, 3);
+  await bom({size:3, dimensions:[1,2,3]});
+  assert.deepEqual((await resolve()).dimensions, [1,2,3]);
+});
 
 async function fixture(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(),'mg agent test '));
@@ -35,6 +174,15 @@ async function fixture(t) {
     let data=''; for await (const chunk of process.stdin) data+=chunk;
     const prompt=JSON.parse(data).message.content;
     const dir=process.env.MORPHOGEM_AGENT_DIR, run=process.env.MORPHOGEM_AGENT_RUN;
+    if (process.env.MORPHOGEM_BLIND_CRITIC === '1') {
+      const {execFileSync}=await import('node:child_process');
+      const {findVisionPython}=await import(${JSON.stringify(new URL('../server-blender.mjs',import.meta.url).href)});
+      const py=await findVisionPython();
+      const code=execFileSync(py,['-c','import sys,numpy as np;from PIL import Image;from atomic_blender_mcp.agent_critic_board import DIGITS;im=np.asarray(Image.open("critic_sheet.png").convert("RGB"));w=im.shape[1];print("".join(str(DIGITS.index(tuple(sum((16>>c) for c in range(5) if int(im[26+r*6+2,w-260+i*40+c*6+2].sum())<200) for r in range(7)))) for i in range(6)))'],{env:{...process.env,PYTHONPATH:${JSON.stringify(process.cwd())}},encoding:'utf8'}).trim();
+      const reply=JSON.stringify({proof:code,rubric:{shape:9,volume:9,palette:9,placement:9,response:9,relief:9,clean:9},defects:[],summary:'ok'});
+      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'audit',response:reply}}));
+      process.exit(0);
+    }
     await fs.appendFile('calls',JSON.stringify({dir,prompt,resumed:process.argv.includes('--conversation')})+'\\n');
     // Image routing instructions may follow the user line.
     const lines = prompt.split(/\\r?\\n/);

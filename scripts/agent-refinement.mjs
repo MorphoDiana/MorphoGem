@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {atomicWrite} from '../server-blender.mjs';
 
-import {orderedStages as stages, uuid, partKey} from './agent-route.mjs';
+import {orderedStages as stages, MAX_LINEAGE_NODES, uuid, partKey, readManifest} from './agent-route.mjs';
 export function refinementSpec(request, key) {
   if (!request) return null;
   const {checkpointId,fromStage,throughStage,part='',partId=''} = request;
@@ -16,13 +16,33 @@ export function refinementSpec(request, key) {
   return {checkpointId,partId,part:part.trim(),sequence:stages.slice(stages.indexOf(fromStage),stages.indexOf(throughStage)+1)};
 }
 
+function validPlacement(raw) {
+  const p = raw?.recommended_placement ?? raw;
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+  const vectors = ['position','location','rotation','rotation_deg','rotationEulerRad']
+    .filter(key=>key in p).map(key=>p[key]);
+  if (p.scale !== undefined && !(Number.isFinite(p.scale) && p.scale > 0 && p.scale <= 1000)) return false;
+  return (vectors.length > 0 || p.scale !== undefined) && vectors.every(v=>
+    Array.isArray(v) && v.length === 3 && v.every(x=>Number.isFinite(x) && Math.abs(x) <= 10000));
+}
+
 export async function prepareBranch(dir,run,spec,asset) {
   const shared = spec.parallelPart && spec.partId && ['bom','whole_views'].includes(asset.stage);
-  if (!uuid.test(run) || asset.id !== spec.checkpointId || (!shared && asset.stage !== spec.sequence[0])) throw Error('Checkpoint stage mismatch / 版本阶段不匹配');
+  const seeded = spec.parallelPart && spec.partId && asset.partId === spec.partId &&
+    stages.indexOf(asset.stage) >= stages.indexOf('part_design') && stages.indexOf(asset.stage) <= stages.indexOf(spec.sequence[0]);
+  if (!uuid.test(run) || asset.id !== spec.checkpointId ||
+      (spec.parallelPart && spec.partId ? !shared && !seeded : asset.stage !== spec.sequence[0])) throw Error('Checkpoint stage mismatch / 版本阶段不匹配');
   const folder = path.join(dir,`refine-${run}`);
   await fs.mkdir(folder);
   const script = asset.scriptPath || (spec.priorBuilder && path.join(dir,spec.priorBuilder,'build.py'));
   if (script) await fs.copyFile(script,path.join(folder,'build.py'));
+  if (seeded && uuid.test(asset.createdBy)) {
+    const source = await branchFolder(dir,asset.createdBy);
+    const placement = source !== dir && await readManifest(source,'placement.json').catch(()=>null);
+    if (validPlacement(placement)) {
+      await atomicWrite(path.join(folder,'placement.json'),JSON.stringify(placement));
+    }
+  }
   for (const name of Object.values(asset.images || {})) {
     await fs.copyFile(path.join(dir,asset.id,name),path.join(folder,name));
   }
@@ -39,7 +59,7 @@ export async function branchFolder(dir,run) {
   const folder = path.join(dir,`refine-${run}`);
   try {
     const st = await fs.lstat(folder);
-    if (!st.isDirectory()) throw Error('Invalid refinement folder');
+    if (st.isSymbolicLink() || !st.isDirectory()) throw Error('Invalid refinement folder');
     return folder;
   } catch (e) { if (e.code === 'ENOENT') return dir; throw e; }
 }
@@ -51,7 +71,7 @@ export async function refinementProgress(spec,run,choice,load) {
   const lineage = [], seen = new Set();
   let id = choice?.id;
   while (id !== spec.checkpointId) {
-    if (!uuid.test(id) || seen.has(id) || seen.size >= 128) throw Error('Invalid refinement lineage / 续跑版本链无效');
+    if (!uuid.test(id) || seen.has(id) || seen.size >= MAX_LINEAGE_NODES) throw Error('Invalid refinement lineage / 续跑版本链无效');
     seen.add(id);
     const asset = await load(id);
     if (asset.createdBy !== run || !spec.sequence.includes(asset.stage)) throw Error('Checkpoint outside refinement / 不能跨分支选用旧版本');
@@ -59,11 +79,23 @@ export async function refinementProgress(spec,run,choice,load) {
       throw Error('Refinement cannot replace a different component');
     }
     if (asset.stage === 'assembly' && spec.components && spec.partId) {
-      if (asset.components?.length !== spec.components.length || spec.components.some(p => {
+      if (asset.components?.length !== spec.components.length) {
+        throw Error('Unrelated assembly component or transform changed');
+      }
+      for (const p of spec.components) {
         const actual = asset.components.find(a => a.partId === p.partId);
-        return !actual || (p.partId === spec.partId ? actual.id !== asset.parent : actual.id !== p.id) ||
-          ['position','rotation','scale'].some(k=>JSON.stringify(p[k]) !== JSON.stringify(actual[k]));
-      })) throw Error('Unrelated assembly component or transform changed');
+        if (!actual || ['position','rotation','scale'].some(k => JSON.stringify(p[k]) !== JSON.stringify(actual[k]))) {
+          throw Error('Unrelated assembly component or transform changed');
+        }
+        if (p.partId === spec.partId) {
+          if (actual.id !== asset.parent) throw Error('Unrelated assembly component or transform changed');
+        } else if (actual.id !== p.id) {
+          const syncedMirror = await load(actual.id).catch(() => null);
+          if (!syncedMirror || syncedMirror.mirroredFrom !== asset.parent || syncedMirror.createdBy !== run || syncedMirror.partId !== p.partId) {
+            throw Error('Unrelated assembly component or transform changed');
+          }
+        }
+      }
     }
     lineage.push(asset);
     id = asset.parent;

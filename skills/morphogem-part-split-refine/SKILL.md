@@ -12,8 +12,10 @@ description: MorphoGem「先拆件 → 设计细化迭代 → 正交多视图」
 1. **阶段一：拆分件与迭代细化 (`part_design`)**
    - 每次只聚焦一个独立部件的**单张正面标准设计母版图**（`1024×1024` 或 `2048×2048` 透明底 RGBA PNG）。
    - 用户可在画布中直接审阅拆出结果、填写细化要求（`refinePrompt`）、选择细化策略（`refineMode`），反复迭代 `v1 → v2 → v3`，也可手绘精修后直接回传覆盖；可随时点击版本徽标在历史版本间自由回滚。
-2. **阶段二：锁定母版生成正交多视图 (`part_views`)**
-   - 当用户确认 `part_design` 的最终版本后，下游 `part_views` 会以该节点的输出图（`<part_design_id>.png`）作为唯一外观母版，100% 锁定其全部造型、分缝、倒角、刻纹与配色来生成正交**四视图**（`front/left/right/back`）或**六视图**（`+ top/bottom`，硬表面分支默认启用，提供完整 XYZ 三维空间覆盖以适配后续 BlenderMCP 建模）。
+2. **阶段二：锁定母版生成受控多视图 (`part_views`)**
+   - 当确认 `part_design` 的最终版本后，下游 `part_views` 以该母版为唯一外观基准生成正交视图。
+   - **优先采用单张 `2×2` 四宫格联动生图（`iso,top,front,left` 或 `iso,top,front,right`）**，借助同图自注意力锁死长宽高比例与水平基线，再用 `python scripts/align_views.py --sheet-2x2 raw_sheet.png --layout iso,top,front,left --out-dir ...` 自动切分去白底、抠除封闭白洞并锁定正交世界尺度；背面存在独立非对称结构时再补 `back`。
+   - **默认严禁凭空生成 2D `bottom` 底视图**：单张概念图缺乏底面遮挡真值，AI 极易把底视图画成上下颠倒的顶视/斜视图（导致底座无法遮挡上方炮管/机匣并污染底板 UV 贴图）。底面结构与封口统一在建模阶段通过 Blender 真实 3D `underside` 斜视渲染核验；仅当需求明确包含底部推进器/底盘特写时才按需生成并通过遮挡一致性体检。
 
 ## 2. Phase A：双参考首次独立拆件（Initial Split）
 

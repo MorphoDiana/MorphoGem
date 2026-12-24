@@ -94,6 +94,145 @@ def _draw_hard_surface_shield(
 
 
 class TestBlenderScorerPipeline(unittest.TestCase):
+    def test_projection_white_studio_holes_and_color_border(self):
+        from atomic_blender_mcp.agent_coloring import _prepare_projection_rgba
+        for value in (255, 124):
+            rgba = np.full((1024, 1024, 4), 255, np.uint8)
+            rgba[..., :3] = value
+            rgba[272:752, 272:752, :3] = 48
+            rgba[400:450, 400:450, :3] = 255
+            clean = _prepare_projection_rgba(rgba)
+            self.assertEqual(cv2.boundingRect(clean[..., 3]), (272, 272, 480, 480))
+            self.assertEqual(clean[420, 420, 3], 0)
+        rgba[:, :512, :3] = (200, 50, 25)
+        rgba[:, 512:, :3] = (30, 80, 220)
+        np.testing.assert_array_equal(_prepare_projection_rgba(rgba), rgba)
+        self.assertFalse({'iso', 'iso_back', 'underside'} & ORTHO_VIEW_DIRS.keys())
+
+    def test_blender_weighted_projection(self):
+        blender = find_blender_executable()
+        if not blender:
+            self.skipTest('Requires Blender')
+        with tempfile.TemporaryDirectory() as td:
+            code = """
+import sys, bpy, numpy as np
+from pathlib import Path
+sys.path.insert(0, sys.argv[-2])
+from agent_coloring import project_atlas
+from lookdev_pipeline import _save_rgb_u8, _load_rgba_u8
+folder = Path(sys.argv[-1])
+cube = bpy.data.objects['Cube']
+paths = {}
+for name, color, weight in [('a', (180, 40, 60), 1), ('b', (20, 80, 180), 3), ('c', (10, 230, 10), 0)]:
+    path = str(folder/(name+'.png'))
+    frame = np.full((128, 128, 3), 255, np.uint8)
+    frame[30:98, 30:98] = color
+    _save_rgb_u8(frame, path)
+    paths[name] = path if name == 'a' else dict(path=path, weight=weight)
+directions = {v: ((0, -1, 0), None) for v in paths}
+def load(path):
+    assert not path.endswith('c.png')
+    return _load_rgba_u8(path)
+out = str(folder/'atlas.png')
+project_atlas([cube], paths, out, 128, directions, lambda x,y,z,v: (x, 1-z), load, _save_rgb_u8)
+pixels = _load_rgba_u8(out)[..., :3]
+assert (np.abs(pixels.astype(int) - [60, 70, 150]).max(axis=2) < 2).sum() > 500
+"""
+            proc = subprocess.run([blender, '-b', '--factory-startup', '--disable-autoexec',
+                                   '--python-exit-code', '1', '--python-expr', code, '--',
+                                   str(Path(REPO_ROOT)/'atomic_blender_mcp'), td],
+                                  capture_output=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, (proc.stdout+proc.stderr).decode(errors='replace'))
+
+    def test_mirror_world_axes_and_textures(self):
+        blender = find_blender_executable()
+        if not blender:
+            self.skipTest("Requires Blender")
+        cmd = [blender, '-b', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1']
+
+        def run(*args):
+            proc = subprocess.run([*cmd, *map(str, args)], capture_output=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, (proc.stdout+proc.stderr).decode(errors='replace'))
+
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td)/'original.fbx'
+            Image.new('RGB', (8, 8), 'orange').save(source.with_suffix('.png'))
+            run('--python-expr', """
+import bpy, sys
+from pathlib import Path
+src = Path(sys.argv[-1])
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.object.empty_add(location=(3, 1, -2))
+root = bpy.context.object
+root.rotation_euler = (.25, .4, .2)
+bpy.ops.mesh.primitive_cube_add()
+obj = bpy.context.object
+obj.parent = root
+obj.location = (1, -2, 3)
+obj.data.uv_layers.active.name = 'UV_LookDev'
+mat = bpy.data.materials.new('paint')
+mat.use_nodes = True
+nodes = mat.node_tree.nodes
+tex = nodes.new('ShaderNodeTexImage')
+tex.image = bpy.data.images.load(str(src.with_suffix('.png')))
+mat.node_tree.links.new(tex.outputs[0], nodes['Principled BSDF'].inputs['Base Color'])
+obj.data.materials.append(mat)
+other = obj.copy()
+bpy.context.collection.objects.link(other)
+other.location = (-4, 6, 1)
+bpy.ops.export_scene.fbx(filepath=str(src), path_mode='COPY', bake_anim=False)
+""", '--', source)
+            for axis in 'xyz':
+                out = Path(td)/axis
+                run('-P', Path(REPO_ROOT)/'atomic_blender_mcp'/'agent_mirror_part.py', '--',
+                    source, out, *([] if axis == 'x' else ['axis='+axis]))
+                report = json.loads((out/'mirror.json').read_text())
+                self.assertEqual((report['faces'], report['axis']), (12, axis))
+                self.assertTrue((out/'model.fbm'/'original.png').is_file())
+                self.assertTrue((out/'model.blend').is_file())
+            run('--python-expr', """
+import bpy, sys, numpy as np
+from pathlib import Path
+src = Path(sys.argv[-1])
+def read(path):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.fbx(filepath=str(path), use_image_search=False)
+    bpy.context.view_layer.update()
+    coords = {}
+    for o in bpy.context.scene.objects:
+        if o.type != 'MESH':
+            continue
+        assert o.parent and o.matrix_world.determinant() > 0
+        assert 'UV_LookDev' in o.data.uv_layers
+        assert all(f.center.dot(f.normal) > 0 for f in o.data.polygons)
+        img = next(n.image for n in o.data.materials[0].node_tree.nodes if n.type == 'TEX_IMAGE')
+        assert Path(bpy.path.abspath(img.filepath)).resolve().parent == path.with_suffix('.fbm')
+        coords[o.name] = np.array([o.matrix_world @ v.co for v in o.data.vertices])
+    assert len(coords) == 2
+    return coords
+original = read(src)
+for i, axis in enumerate('xyz'):
+    actual = read(src.parent/axis/'model.fbx')
+    for name, xyz in original.items():
+        expected = xyz.copy()
+        expected[:, i] *= -1
+        distances = np.linalg.norm(expected[:, None, :]-actual[name][None, :, :], axis=2)
+        assert distances.min(1).max() < 1.e-4, (axis, expected, actual[name])
+""", '--', source)
+
+    def test_three_pixel_tolerance(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = [str(Path(td)/f'{i}.png') for i in (0, 3, 12)]
+            for path, dx in zip(paths, (0, 3, 12)):
+                image = np.zeros((512, 512, 4), np.uint8)
+                image[60:450, 80+dx:400+dx] = (100, 100, 100, 255)
+                Image.fromarray(image).save(path)
+            for path in paths[1:]:
+                report = evaluate_model_stage('clay', {'front': paths[0]}, {'front': path}, td,
+                                              normalize_bbox=False)
+                for key in ('sil_match_3px_pct', 'caliper_3px_pct'):
+                    self.assertEqual(report['metrics'][key] == 100, path == paths[1])
+
     def test_clay_v2_structure_scoring_pass_vs_defect_boxes(self):
         with tempfile.TemporaryDirectory(prefix="mgem_clay_score_") as td:
             ref_p = os.path.join(td, "ref_front.png")
@@ -335,16 +474,29 @@ class TestBlenderScorerPipeline(unittest.TestCase):
                 [blender_exe, "--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1",
                  "--python", lookdev_script, "--",
                  "--mode", "render_stage", "--fbx", fbx_path, "--stage", "clay",
-                 "--views", "front,left,right,back,top,bottom",
+                 "--views", "front,left,right,back,top,bottom,iso,iso_back,underside",
                  "--out_dir", clay_dir, "--resolution", "256", "--samples", "16"],
                 check=True,
                 capture_output=True,
                 text=True,
             )
 
+            geometry_script = str(Path(REPO_ROOT)/'atomic_blender_mcp'/'agent_geometry.py')
+            subprocess.run([blender_exe, '-b', '--factory-startup', '--disable-autoexec',
+                            '--python-exit-code', '1', '-P', geometry_script, '--',
+                            fbx_path, clay_dir, 'iso_back,underside'], check=True, capture_output=True)
+            for view in ('iso_back', 'underside'):
+                with np.load(Path(clay_dir)/f'{view}.npz') as data:
+                    inside = data['ids'] > 0
+                    self.assertTrue(inside.any())
+                    self.assertTrue(np.isfinite(data['depth'][inside]).all())
+                    self.assertTrue((data['normals'][..., 2][inside] >= 0).all())
+
             def _load_mask(p: str) -> np.ndarray:
                 return np.array(Image.open(p).convert("RGBA"))[:, :, 3] > 32
 
+            for view in ("iso", "iso_back", "underside"):
+                self.assertTrue(_load_mask(os.path.join(clay_dir, f"render_{view}.png")).any())
             m_left = _load_mask(os.path.join(clay_dir, "render_left.png"))
             m_right = _load_mask(os.path.join(clay_dir, "render_right.png"))
             m_front = _load_mask(os.path.join(clay_dir, "render_front.png"))
@@ -583,6 +735,91 @@ class TestBlenderScorerPipeline(unittest.TestCase):
                 eval_size=256,
             )
             self.assertGreaterEqual(res_pocket["metrics"]["unpunched_white_px"], 100)
+
+    def test_opaque_midgray_backdrop_and_painted_stripes_do_not_corrupt_clay_score(self):
+        """Regression test: opaque #808080 backdrop behind gray armor + flat yellow/cyan paint stripes on clay."""
+        with tempfile.TemporaryDirectory(prefix="mgem_gray_bg_") as td:
+            size = 256
+            # Reference: opaque #808080 studio gray backdrop + steel-gray fortress block (RGB ~ 118..134, within 22 of 128!)
+            ref_rgb = np.full((size, size, 3), 128, dtype=np.uint8)
+            # Crisp dark metallic outline + interior shaded gray armor overlapping #808080 luminance
+            cv2.rectangle(ref_rgb, (44, 48), (212, 212), (58, 66, 82), thickness=-1)
+            xs = np.linspace(-1.0, 1.0, 160, dtype=np.float32)[None, :]
+            armor_gray = np.clip(124.0 + 18.0 * xs, 96, 152).astype(np.uint8)
+            ref_rgb[52:208, 48:208, 0] = armor_gray - 6
+            ref_rgb[52:208, 48:208, 1] = armor_gray
+            ref_rgb[52:208, 48:208, 2] = np.clip(armor_gray.astype(np.int16) + 12, 0, 255).astype(np.uint8)
+            # True geometric bevel groove across center
+            cv2.rectangle(ref_rgb, (76, 80), (180, 140), (52, 58, 70), thickness=3)
+            # High-chroma painted yellow hazard stripes & cyan glowing strip (not 3D relief)
+            cv2.rectangle(ref_rgb, (60, 158), (196, 168), (230, 178, 45), thickness=-1)
+            cv2.rectangle(ref_rgb, (60, 180), (196, 188), (56, 215, 255), thickness=-1)
+            # Enclosed open archway showing #808080 backdrop at bottom center
+            cv2.rectangle(ref_rgb, (104, 152), (152, 212), (48, 52, 62), thickness=3)
+            ref_rgb[155:213, 107:149, :] = 128
+
+            # Clay 3D render: RGBA transparent bg, monochrome gray clay with archway frame + recessed rear wall behind archway
+            ren_rgba = np.zeros((size, size, 4), dtype=np.uint8)
+            ren_rgba[48:213, 44:213, 3] = 255
+            clay_shade = np.clip(132.0 + 18.0 * np.linspace(-1.0, 1.0, 169, dtype=np.float32)[None, :], 95, 165).astype(np.uint8)
+            for c in range(3):
+                ren_rgba[48:213, 44:213, c] = clay_shade
+            cv2.rectangle(ren_rgba, (44, 48), (212, 212), (72, 72, 76, 255), thickness=3)
+            cv2.rectangle(ren_rgba, (76, 80), (180, 140), (68, 68, 72, 255), thickness=3)
+            # Open archway frame + darker recessed inner courtyard rear wall visible inside archway
+            cv2.rectangle(ren_rgba, (104, 152), (152, 212), (55, 55, 60, 255), thickness=3)
+            ren_rgba[155:213, 107:149, :3] = 88
+
+            ref_p = os.path.join(td, "ref_opaque_gray.png")
+            ren_p = os.path.join(td, "ren_clay.png")
+            Image.fromarray(ref_rgb, mode="RGB").save(ref_p)
+            Image.fromarray(ren_rgba, mode="RGBA").save(ren_p)
+
+            res = evaluate_model_stage(
+                stage="clay",
+                ref_view_paths={"front": ref_p},
+                render_view_paths={"front": ren_p},
+                out_dir=os.path.join(td, "audit_gray_bg"),
+                part_name="FortressWall",
+                target_score=85.0,
+                eval_size=256,
+            )
+            self.assertTrue(res["ok"])
+            self.assertGreaterEqual(res["metrics"]["sil_pct"], 94.0, f"Expected clean silhouette without Swiss-cheese holes, got {res['metrics']}")
+            self.assertLessEqual(res["metrics"]["hd95_px"], 6.0, f"Expected low outer HD95 without internal hole pollution, got {res['metrics']}")
+            self.assertGreaterEqual(res["score"], 85.0, f"Expected high clay score despite painted stripes & doorway rear wall, got {res['metrics']}")
+
+            # Repeated 22x22 genuine grille openings on opaque white backdrop + symmetric micro-hole invariance
+            grille_ref = np.full((512, 512, 3), 255, dtype=np.uint8)
+            grille_ren = np.zeros((512, 512, 4), dtype=np.uint8)
+            grille_ref[64:448, 64:448, :] = (112, 118, 128)
+            grille_ren[64:448, 64:448, :3] = (112, 118, 128)
+            grille_ren[64:448, 64:448, 3] = 255
+            for r in range(8):
+                for c in range(8):
+                    y0, x0 = 84 + r * 44, 84 + c * 44
+                    grille_ref[y0:y0 + 22, x0:x0 + 22, :] = 255
+                    grille_ren[y0:y0 + 22, x0:x0 + 22, :] = 0
+            # Also add identical 1px micro-pinholes to ensure symmetric micro-hole boundary handling
+            for k in range(20):
+                py_h, px_h = 74 + k * 16, 74
+                grille_ren[py_h, px_h, 3] = 0
+            g_ref_p = os.path.join(td, "grille_ref.png")
+            g_ren_p = os.path.join(td, "grille_ren.png")
+            Image.fromarray(grille_ref, mode="RGB").save(g_ref_p)
+            Image.fromarray(grille_ren, mode="RGBA").save(g_ren_p)
+            res_grille = evaluate_model_stage(
+                stage="clay",
+                ref_view_paths={"front": g_ref_p},
+                render_view_paths={"front": g_ren_p},
+                out_dir=os.path.join(td, "audit_grille"),
+                part_name="Grille",
+                target_score=90.0,
+                eval_size=512,
+            )
+            self.assertGreaterEqual(res_grille["metrics"]["sil_pct"], 98.0, f"Expected grille openings preserved: {res_grille['metrics']}")
+            self.assertLessEqual(res_grille["metrics"]["hd95_px"], 2.5, f"Expected tight grille HD95: {res_grille['metrics']}")
+            self.assertGreaterEqual(res_grille["score"], 92.0, f"Expected grille score >= 92: {res_grille['metrics']}")
 
 
 if __name__ == "__main__":

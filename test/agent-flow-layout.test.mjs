@@ -57,3 +57,24 @@ test('legacy single-part job without BOM keeps direct input and final ancestry',
   assert.ok(cards.every(c=>c.current.y===0));
   assert.deepEqual(edges.map(({a,b})=>[a.id,b.id]),[[undefined,'one'],['one','two'],['two','end']]);
 });
+
+test('resumed parallel run retains prior part_views/seed lineage and attaches live progress to resumed heads',()=>{
+  const show = graph([
+    ['bom','bom'],['whole','whole_views','',['bom']],
+    ['aDes','part_design','a',['whole'],'oldA'],['aViews','part_views','a',['aDes'],'oldA'],
+    ['aClayOld','clay','a',['aViews'],'oldA'],['aClayNew','clay','a',['aClayOld'],'newA'],
+    ['bDes','part_design','b',['whole'],'oldB'],['bViews','part_views','b',['bDes'],'oldB'],
+    ['bMat','material','b',['bViews'],'oldB']
+  ]);
+  const parallel = {
+    baseId:'whole',limit:4,
+    parts:[
+      {partId:'a',runId:'newA',seedId:'aClayOld',status:'running',headId:''},
+      {partId:'b',runId:'oldB',seedId:'bMat',status:'completed',headId:'bMat'}
+    ]
+  };
+  const live = show('whole',parallel);
+  assert.deepEqual(live.ids,['bom','whole','aDes','aViews','aClayNew','bDes','bViews','bMat']);
+  assert.equal(live.progress[0].head.id,'aClayNew');
+  assert.equal(live.progress[1].head.id,'bMat');
+});

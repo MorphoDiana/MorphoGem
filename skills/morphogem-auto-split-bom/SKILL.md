@@ -13,10 +13,11 @@ description: MorphoGem Stage 0 Auto Part-Split BOM Planning Skill — analyzes c
    - `mountBase`：用精简中文/英文写出该部件真实贴合的基座面（例如「顶层指挥平台右后角方形石基座」或「胸甲左侧肩轴插槽」），告诫下游禁止虚构额外底座。
    - `sourceBbox`：`[x0, y0, x1, y1]`（`0~1` 归一化坐标），供 `export-inputs` 自动生成原图红框定位与 2x~4x 局部高清放大裁剪图。
    - `guideBboxes`：整机正交图上的定位框（如 `{"front": [...], "top": [...]}`），供 `split` 与结构审计三联板锁死拓扑坐标。
-3. **明确标记 `surfaceType` 与 `symmetryX`**：
-   - `hard_surface`：机械结构、武器、护甲、载具外壳、通讯塔、炮塔、雷达天线（默认推荐 **6 视图** + `procedural_bmesh` / `subd_hard_surface`）。
+3. **明确标记 `surfaceType`、`symmetryX` 与成对镜像 `mirrorOf`**：
+   - `hard_surface`：机械结构、武器、护甲、载具外壳、通讯塔、炮塔、雷达天线（默认推荐 **`front + left/right + top + iso` 四视图/2×2 联动图纸**，仅在背面有显著独立结构时补 `back`，**默认不生成 2D `bottom` 底视图**，底面改由 Blender 3D `underside` 斜视渲染验收）。
    - `organic`：头雕、发束、柔体布料、羽翼或生物肌肉体量。
    - `general`：软硬混合部件（如武装服饰躯干）。
+   - **成对对称实例化 (`mirrorOf`) 与公制尺寸锚定 (`dimensions` / `placement`)**：在 Blender Agent 拆件清单中，推荐在顶层给出整机 `"dimensions": [W, D, H]`（米，`units: "m"`）并在各部件标注局部 `"dimensions": [w, d, h]`（或最大边 `"size"`）与装配落位 `"placement": {"position": [x, y, z]}`，驱动下游 `agent_metric_rulers.py` 生成跨部件尺度严格对齐的公制坐标标尺与 21 层截面表；对于左右完全镜像对称的独立分件（如左/右电磁炮台、左/右城墙堡垒、左/右肩甲），将主侧设为母件建模上色，另一侧声明 `"mirrorOf": "<主侧partId>"` 与 `"mirrorAxis": "x"`，主机自动完成精准几何+法线+UV 镜像实例化与双轨评分继承。
 4. **合理控制拆件粒度 (`1 ~ maxParts`)**：复杂建筑/机甲通常 6~12 个物理独立单元即可，宁可把不同底座的小炮台/天线拆开，也不要跨越不共面主体强行并件。
 
 ## 2. 注册 BOM 并自动派生下游节点链

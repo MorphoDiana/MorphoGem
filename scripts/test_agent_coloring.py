@@ -1,19 +1,129 @@
-"""blender -b --factory-startup --python-exit-code 1 -P scripts/test_agent_coloring.py"""
+"""Run with Python for NumPy tests or blender -b --factory-startup --python-exit-code 1 -P scripts/test_agent_coloring.py."""
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 
-try:
-    import bpy
-except ModuleNotFoundError:
-    raise unittest.SkipTest('Requires Blender Python (bpy)')
 import numpy as np
-from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'atomic_blender_mcp'))
-import lookdev_pipeline as pipeline
+import agent_coloring as coloring
+
+bpy = coloring.bpy
+if bpy is not None:
+    from mathutils import Vector
+    import lookdev_pipeline as pipeline
+
+
+class ColoringTests(unittest.TestCase):
+    def test_snap_registered_radius(self):
+        crop = np.zeros((512, 512, 4), np.uint8)
+        crop[40:480, 100:400] = [80, 60, 10, 255]
+        _, mask, clean = coloring._snap_foreground(crop, max_radius=3)
+        self.assertTrue(mask[250, 98])
+        self.assertFalse(mask[250, 97])
+        self.assertTrue(coloring._snap_foreground(crop)[1][250, 90])
+        np.testing.assert_array_equal(coloring._snap_foreground(crop, 0)[1], clean)
+
+    def test_registered_mirror_noncentered_bounds(self):
+        camera = dict(right=[0, 1, 0], up=[0, 0, 1], facing=[1, 0, 0],
+                      cx=7., cy=3., span=5., step=.1, z_hi=6.)
+        mirrored = coloring._mirror_camera(camera, np.array([2, 5, 1]), np.array([6, 9, 5]))
+        self.assertEqual(mirrored['right'], [0, -1, 0])
+        self.assertEqual(mirrored['facing'], [-1, 0, 0])
+        a = coloring._camera_pixels(np.array([[6, 8, 4]]), camera)
+        b = coloring._camera_pixels(np.array([[2, 8, 4]]), mirrored)
+        np.testing.assert_allclose([511-a[0], a[1], a[2]], b)
+
+    def test_one_sided_slope_tolerance_and_soft_guard(self):
+        meta = dict(valid_mask=np.ones(5, bool), ids=np.ones(5, int),
+                    depth=np.full(5, 430.), rejected_mask=np.arange(5) == 2,
+                    bleed_guard=np.arange(5) == 3)
+        blocked = coloring._geometry_blocked(meta, slice(None), np.array([400, 455, 430, 430, np.nan]), 1.)
+        np.testing.assert_array_equal(blocked, [False, True, True, False, True])
+        depth = np.array([434.5, 435., 430., 442., 443.])
+        np.testing.assert_array_equal(coloring._geometry_blocked(meta, slice(None), depth, 1.),
+                                      [False, True, True, True, True])
+        np.testing.assert_array_equal(coloring._geometry_blocked(meta, slice(None), depth, .2),
+                                      [False, False, True, False, True])
+
+    def test_seam_requires_close_weights_continuity_and_similar_colors(self):
+        colors = np.full((4, 2, 3), 100., np.float32)
+        colors[:, 1] = 130
+        colors[2, 1] = [240, 0, 0]
+        scores = np.ones((4, 2))
+        scores[1, 1] = .719
+        edges = np.zeros((4, 2), bool)
+        edges[3, 1] = True
+        rgb, blend = coloring._feather(colors, scores, edges)
+        np.testing.assert_array_equal(blend, [True, False, False, False])
+        np.testing.assert_allclose(rgb[:, 0], [115, 100, 100, 100])
+
+    def test_mirror_profiles_only(self):
+        crop = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+        directions = {'front', 'back', 'left', 'right', 'side'}
+        for source, target in [('left', 'right'), ('right', 'left'), ('side', 'left')]:
+            views = {source: (crop, .6)}
+            self.assertEqual(coloring._mirror_side(views, directions), [target])
+            np.testing.assert_array_equal(views[target][0], crop[:, ::-1])
+            self.assertAlmostEqual(views[target][1], .6 * .85)
+            self.assertEqual(coloring._mirror_side(views, directions), [])
+        for names in [('front',), ('left', 'right'), ('left', 'side')]:
+            views = {name: (crop, 1.) for name in names}
+            self.assertEqual(coloring._mirror_side(views, directions), [])
+            self.assertEqual(tuple(views), names)
+        self.assertEqual(coloring._mirror_side({'left': (crop, 1.)}, {'left'}), [])
+
+    def test_snap_rejects_white_fringe_and_distant_background(self):
+        crop = np.full((100, 100, 4), 255, np.uint8)
+        crop[..., 3] = 0
+        crop[10:90, 10:90, 3] = 255
+        crop[11:89, 11:89, :3] = [80, 120, 160]
+        crop[50, 9, 3] = 150
+        rgb, mask, clean = coloring._snap_foreground(crop)
+        self.assertTrue(clean[50, 11])
+        self.assertFalse(clean[50, 10])
+        self.assertTrue(mask[50, 7:11].all())
+        self.assertFalse(mask[50, 6])
+        np.testing.assert_array_equal(rgb[50, 7:11], np.tile([80, 120, 160], (4, 1)))
+        crop[..., 3] = 0
+        crop[50, 0] = [30, 40, 50, 200]
+        rgb, mask, clean = coloring._snap_foreground(crop)
+        self.assertTrue(clean[50, 0])
+        self.assertFalse(mask[50, -1])
+        np.testing.assert_array_equal(rgb[50, 1], [30, 40, 50])
+
+    def test_clay_excludes_paint(self):
+        clay = np.array([.7, .72, .69])
+        self.assertTrue(coloring._is_neutral_clay(clay, None))
+        self.assertFalse(coloring._is_neutral_clay(clay, np.zeros((3, 2))))
+        for paint in ([0, 1, 0], [1, 0, 1], [.6, .3, .15], [.1, .1, .1]):
+            self.assertFalse(coloring._is_neutral_clay(paint, None))
+
+    def test_height_transfer_isolated_slots_and_hidden_fallback(self):
+        atlas = np.full((1, 14, 3), 190, np.uint8)
+        low, high = [100, 50, 150], [200, 150, 50]
+        atlas[0, :6] = [low, low, [0]*3, high, high, [255]*3]
+        atlas[0, 8] = [30, 60, 90]
+        atlas[0, 12] = [155, 77, 38]
+        original = atlas.copy()
+        slots = np.array([[1]*8 + [2, 2, 3, 3, 0, 1]])
+        z = np.array([[0]*3 + [1]*3 + [.475, 0, .5, 0, 1, 0, .5, 1]])
+        seen = np.array([[True]*6 + [False, False, True] + [False]*5])
+        covered = np.ones_like(seen)
+        covered[0, -1] = False
+        down = np.zeros_like(seen)
+        down[0, [7, 11, 12]] = True
+        transferred = coloring._transfer_colors(atlas, covered, seen, slots, z, down)
+        np.testing.assert_array_equal(np.flatnonzero(transferred), [6, 7, 9, 10, 11])
+        np.testing.assert_array_equal(atlas[seen], original[seen])
+        np.testing.assert_array_equal(atlas[0, 6], [147, 97, 103])
+        np.testing.assert_array_equal(atlas[0, 7], [78, 39, 117])
+        np.testing.assert_array_equal(atlas[0, 9], [30, 60, 90])
+        np.testing.assert_array_equal(atlas[0, 10], high)
+        np.testing.assert_array_equal(atlas[0, 11], [78, 39, 117])
+        np.testing.assert_array_equal(atlas[0, 12:], original[0, 12:])
 
 
 def sample(obj, normal, x=0, z=0):
@@ -105,7 +215,15 @@ def run(folder):
     render = pipeline._load_rgba_u8(str(folder/'render_front.png'))
     np.testing.assert_allclose(render[64, 90], [30, 80, 220, 255], atol=2)
     stats = json.loads((folder/'blender_render_manifest.json').read_text())['projection']
+    assert json.loads((folder/'coloring_coverage.json').read_text()) == stats
+    assert not stats['used_camera_projection']
+    assert stats['direct_projected_pct'] == 100. * stats['projected_texels'] / stats['covered_texels']
+    # The unobserved sides of A and B already have valid materials.
+    assert stats['projected_texels'] + stats['transferred_texels'] < stats['covered_texels']
+    assert stats['valid_coverage_pct'] == 100. and stats['unpainted_clay_pct'] == 0., stats
     assert 0 < stats['projected_texels'] < stats['covered_texels']
+    assert stats['synthesized_views'] == []
+    assert stats['transferred_texels'] > 0
     for source in ['scene', 'blend', 'fbx', 'material']:
         if source == 'material':
             bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -137,7 +255,69 @@ def run(folder):
             assert any(image.packed_file for image in bpy.data.images if 'T_Albedo' in image.name)
 
 
-if __name__ == '__main__':
+def check_clay_cube(folder):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.mesh.primitive_cube_add()
+    cube = bpy.context.object
+    ref = np.empty((64, 64, 3), np.uint8)
+    ref[:32] = [200, 150, 50]
+    ref[32:] = [100, 50, 150]
+    path = str(folder/'clay.png')
+    pipeline._save_rgb_u8(ref, path)
+    stats = coloring.project_atlas(
+        [cube], {'front': path, 'left': path}, str(folder/'atlas.png'), 256,
+        pipeline.ORTHO_VIEW_DIRS, pipeline.project_norm_coords_to_view_uv,
+        pipeline._load_rgba_u8, pipeline._save_rgb_u8)
+    assert stats['synthesized_views'] == ['right']
+    assert stats['projected_texels'] + stats['transferred_texels'] == stats['covered_texels']
+    assert .45 < stats['projected_texels'] / stats['covered_texels'] < .55
+    for normal in [(1, 0, 0), (-1, 0, 0), (0, 1, 0)]:
+        np.testing.assert_allclose(sample(cube, normal, z=.5), [200, 150, 50], atol=2)
+        np.testing.assert_allclose(sample(cube, normal, z=-.5), [100, 50, 150], atol=2)
+    np.testing.assert_allclose(sample(cube, (0, 0, -1)), [78, 39, 117], atol=2)
+
+
+def check_registered_cube(folder):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.mesh.primitive_cube_add()
+    cube = bpy.context.object
+    path = str(folder/'registered.png')
+    ref = np.full((512, 512, 3), [30, 80, 180], np.uint8)
+    ref[:, :256] = [200, 80, 30]
+    pipeline._save_rgb_u8(ref, path)
+    meta = folder/'left.npz'
+    y, x = np.indices(ref.shape[:2])
+    valid = (x >= 41) & (x < 471) & (y >= 41) & (y < 471)
+    np.savez(meta, ids=valid.astype(int), valid_mask=valid, depth=np.where(x < 100, 385., 430.),
+             bleed_guard=(x >= 200) & (x < 300), rejected_mask=x >= 410)
+    camera = dict(right=[0, 1, 0], up=[0, 0, 1], facing=[1, 0, 0], cx=0., cy=0.,
+                  span=2., step=2./430, z_hi=1., size=512)
+    entry = dict(path=path, camera=camera, meta_npz=str(meta), registered=True)
+    views, _, _ = coloring._projection_views({'left': entry}, pipeline.ORTHO_VIEW_DIRS,
+                                             pipeline._load_rgba_u8, np.full(3, -1), np.ones(3))
+    for key in ('depth', 'bleed_guard', 'rejected_mask', 'ids'):
+        np.testing.assert_array_equal(views[1][-1][key], views[0][-1][key][:, ::-1])
+    stats = coloring.project_atlas([cube], {'left': entry}, str(folder/'reg_atlas.png'), 256,
+                                   pipeline.ORTHO_VIEW_DIRS, None, pipeline._load_rgba_u8,
+                                   pipeline._save_rgb_u8)
+    assert stats['registered_views'] == ['left', 'right'] and stats['used_camera_projection']
+    assert stats['rejected_bleed_texels'] > 0 and stats['seam_blend_texels'] == 0
+    assert 21 < stats['direct_projected_pct'] < 26, stats
+    assert stats['valid_coverage_pct'] == 100. and stats['unpainted_clay_pct'] == 0., stats
+    stats = {}
+    pipeline.project_multiview_albedo_texture([cube], {'front': path},
+                                             str(folder/'standard.png'), 128, stats=stats)
+    assert 0 < stats['projected_texels'] < stats['covered_texels']
+    assert stats['atlas_coverage_pct'] == 100. * stats['projected_texels'] / 128**2
+
+
+if __name__ == '__main__' and bpy is None:
+    unittest.main()
+elif __name__ == '__main__':
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ColoringTests)
+    assert unittest.TextTestRunner().run(suite).wasSuccessful()
     with tempfile.TemporaryDirectory() as tmp:
         run(Path(tmp))
+        check_clay_cube(Path(tmp))
+        check_registered_cube(Path(tmp))
     print('AGENT_COLOR_OK')

@@ -88,8 +88,8 @@ export function modelReferences(row,rows) {
   }
   source ??= rows.find(r => matches(r) && r.step?.legacy);
   return (source?.items || []).flatMap(item => {
-    const key = /^(?:ref_)?(front|left|right|back|top|bottom)(?:\.png)?$/.exec(item.label)?.[1];
-    return key ? [{...item,key,label:({front:tr('正视图','Front'),left:tr('左视图','Left'),right:tr('右视图','Right'),back:tr('背视图','Back'),top:tr('顶视图','Top'),bottom:tr('底视图','Bottom')})[key]}] : [];
+    const key = /^(?:ref_)?(front|left|right|back|top|bottom|iso)(?:\.png)?$/.exec(item.label)?.[1];
+    return key ? [{...item,key,label:({front:tr('正视图','Front'),left:tr('左视图','Left'),right:tr('右视图','Right'),back:tr('背视图','Back'),top:tr('顶视图','Top'),bottom:tr('底视图','Bottom'),iso:tr('斜视图','Iso')})[key]}] : [];
   });
 }
 
@@ -131,12 +131,25 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       </aside>
     </div>`;
   const ui = Object.fromEntries([...container.querySelectorAll('[data-af]')].map(n => [n.dataset.af,n]));
-  let data, identity, signature, rows = [], selected, pinned, bounds, pending;
+  let data, identity, signature, rows = [], selected, pinned, bounds, pending, lastRunKey = '';
   let x = 0, y = 0, scale = 1, drag, needsFit = false, explicitEnd = false, manualView = false;
   const {viewport,world,details} = ui;
   const choices = new Map();
   const current = () => rows.find(r => r.id === selected);
   const latest = () => rows.findLast(r => r.step) || rows.at(-1);
+  function budgetOf(r, history = null) {
+    const gate = r?.step?.quality;
+    if (!gate) return null;
+    const peers = (history || rows.filter(v => v.group === r.group)).filter(v => v.step?.quality && runOf(v) && runOf(v) === runOf(r));
+    const attempt = gate.attempt ?? 0;
+    const limit = gate.limit ?? 0;
+    const runAttempts = Math.max(gate.runAttempts || 0, attempt, ...peers.map(v => v.step.quality.attempt || 0), peers.length);
+    const bestId = gate.bestId || r.step?.audit?.bestId || '';
+    const exhausted = !gate.passed && limit > 0 && runAttempts >= limit;
+    const historical = attempt > 0 && runAttempts > attempt;
+    const isBest = Boolean(bestId && r.id === bestId);
+    return {gate, attempt, limit, runAttempts, bestId, exhausted, historical, isBest};
+  }
   function transform() {
     world.style.transform = `translate(${x}px,${y}px) scale(${scale})`;
     viewport.style.backgroundPosition = `${x}px ${y}px`;
@@ -263,9 +276,22 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
     for (const {current:r,history} of cards) {
       const title = label(r);
       const suffix = r.published.length ? tr('已发布','Published') : r.step?.round != null ? `${tr('轮次','Round')} ${r.step.round}` : '';
-      const gate = r.step?.quality;
-      const caption = gate ? `${gate.passed ? '✓' : gate.attempt>=gate.limit ? '⏸' : '↻'} ${r.score ?? '—'}/${gate.target} · ${tr('尝试','Try')} ${gate.attempt}/${gate.limit}` : r.step?.reference ? tr('画布输入','Canvas input') : r.stage==='bom' ? tr(`${r.step?.parts?.length || 0} 个部件`,`${r.step?.parts?.length || 0} parts`) :
-        ['part_design','part_views','whole_views'].includes(r.stage) ? tr(`${r.items.length} 张图`,`${r.items.length} images`) : `${tr('评分','Score')} ${r.score ?? '—'}   ${suffix}`;
+      const info = budgetOf(r,history);
+      const gate = info?.gate;
+      const waivedTag = gate?.waiverApplied || r.step?.audit?.waiverApplied ? tr(' · 豁免',' · Waived') : '';
+      const vetoTag = r.step?.audit?.hardVeto ? tr(' · 否决',' · Veto') : '';
+      const bestTag = info?.isBest && info.runAttempts > 1 ? tr('★','★') : '';
+      const attemptText = info ? (info.historical
+        ? tr(`第${info.attempt}次(已用${info.runAttempts}/${info.limit})`,`#${info.attempt} (${info.runAttempts}/${info.limit})`)
+        : `${tr('尝试','Try')} ${info.attempt}/${info.limit}`) : '';
+      const vg = r.step?.viewGate;
+      const viewCaption = vg?.needsViewRepair
+        ? tr(`⚠ 闭合 ${vg.closureErrorPct ?? '—'}% · 需修图`, `⚠ Closure ${vg.closureErrorPct ?? '—'}% · Repair`)
+        : vg?.closureErrorPct != null
+          ? tr(`${r.items.length} 张图 · 闭合 ${vg.closureErrorPct}%`, `${r.items.length} imgs · Closure ${vg.closureErrorPct}%`)
+          : tr(`${r.items.length} 张图`,`${r.items.length} images`);
+      const caption = gate ? `${gate.passed ? '✓' : info.exhausted ? '⏸' : '↻'} ${r.score ?? '—'}/${gate.target}${bestTag}${waivedTag}${vetoTag} · ${attemptText}` : r.step?.reference ? tr('画布输入','Canvas input') : r.stage==='bom' ? tr(`${r.step?.parts?.length || 0} 个部件`,`${r.step?.parts?.length || 0} parts`) :
+        ['part_design','part_views','whole_views'].includes(r.stage) ? viewCaption : `${tr('评分','Score')} ${r.score ?? '—'}   ${suffix}`;
       const box = card(r,r.step ? 'step' : 'published',title,r.thumbnail,caption,() => select(r));
       if (r.stage==='bom' && !r.thumbnail) box.querySelector('.af-placeholder').textContent = r.step?.parts?.slice(0,4).map(p=>p.name).join('\n') || '—';
       boxes.set(r,box);
@@ -278,9 +304,21 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       picker.dataset.af = 'version';
       picker.setAttribute('aria-label',`${title} · ${tr('版本','Version')}`);
       const index = history.indexOf(r);
-      for (const [i,v] of history.entries()) picker.add(new Option(`V${i+1} / ${history.length} · ${v.title} · ${v.id}`,v.id));
+      for (const [i,v] of history.entries()) {
+        const vi = budgetOf(v,history);
+        const vTag = vi ? ` · ${v.score ?? '—'}${vi.isBest ? '★' : ''} (${vi.attempt}/${vi.limit})` : '';
+        picker.add(new Option(`V${i+1} / ${history.length}${vTag} · ${v.title} · ${v.id}`,v.id));
+      }
       picker.selectedIndex = index;
       picker.onchange = () => select(history[picker.selectedIndex]);
+      if (index >= 0 && index < history.length - 1) {
+        box.dataset.staleVersion = 'true';
+        const latestRow = history.at(-1);
+        const newerBtn = el('button','af-newer',tr(`有新版 V${history.length}`,`Newer V${history.length}`));
+        newerBtn.title = tr('当前正在查看历史版本，点击切换至最新版本','Viewing older version; click to jump to latest');
+        newerBtn.onclick = e => { e.stopPropagation(); select(latestRow); };
+        box.append(newerBtn);
+      }
       function arrow(delta,key,text,hint) {
         const button = el('button','',text);
         button.dataset.af = key;
@@ -352,13 +390,51 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
     else summary.append(el('p','af-muted',[s.id,s.createdAt,s.action].filter(Boolean).join(' · ')));
     if (s?.summary) summary.append(el('p','',s.summary));
     if (s?.quality) {
-      const {target,attempt,limit,passed,bestScore} = s.quality;
-      const status = passed ? tr('已达标','Passed') : attempt>=limit ? tr('未达标，已暂停','Limit reached · paused') : tr('未达标，需重试','Retry required');
-      summary.append(el('p',passed ? '' : 'af-warning',`${status} · ${tr('目标','Target')} ${target} · ${tr('尝试','Try')} ${attempt}/${limit} · ${tr('本轮最佳','Run best')} ${bestScore ?? '—'}`));
+      const info = budgetOf(r);
+      const {target,attempt,limit,passed,bestScore,agentScore,waiverApplied} = s.quality;
+      const status = passed ? (waiverApplied ? tr('微透视豁免达标','Passed via waiver') : tr('已达标','Passed')) : info.exhausted ? tr('未达标，已暂停','Limit reached · paused') : tr('未达标，需重试','Retry required');
+      const trackInfo = agentScore != null
+        ? ` · ${tr('脚本','Script')} ${s.scriptScore ?? r.score ?? '—'} + ${tr('盲审','Blind')} ${agentScore}`
+        : '';
+      const budgetInfo = info.historical
+        ? tr(`本版第 ${attempt} 次（本轮累计已用 ${info.runAttempts}/${limit}）`,`Attempt #${attempt} (${info.runAttempts}/${limit} used this run)`)
+        : `${tr('尝试','Try')} ${attempt}/${limit}`;
+      summary.append(el('p',passed ? '' : 'af-warning',`${status} · ${tr('目标','Target')} ${target}${trackInfo} · ${budgetInfo} · ${tr('本轮最佳','Run best')} ${bestScore ?? '—'}${info.isBest ? tr('（当前即最佳）',' (best)') : ''}`));
+      const groupRows = rows.filter(v => v.group === r.group);
+      const latestRow = groupRows.at(-1);
+      const bestRow = info.bestId && info.bestId !== r.id ? groupRows.find(v => v.id === info.bestId) : null;
+      if (bestRow || (latestRow && latestRow.id !== r.id)) {
+        const jumpRow = el('div','af-jump-row');
+        if (bestRow) {
+          const b = el('button','',tr(`查看本轮最佳 (${bestRow.title})`,`Jump to best (${bestRow.title})`));
+          b.dataset.af = 'jumpBest';
+          b.onclick = () => select(bestRow);
+          jumpRow.append(b);
+        }
+        if (latestRow && latestRow.id !== r.id && latestRow.id !== bestRow?.id) {
+          const b = el('button','',tr(`查看最新版 (${latestRow.title})`,`Jump to latest (${latestRow.title})`));
+          b.dataset.af = 'jumpLatest';
+          b.onclick = () => select(latestRow);
+          jumpRow.append(b);
+        }
+        if (jumpRow.childNodes.length) summary.append(jumpRow);
+      }
+    }
+    if (s?.viewGate) {
+      const vg = s.viewGate;
+      const trusted = vg.trustedGeometryViews?.length ? vg.trustedGeometryViews.join(', ') : tr('无','none');
+      summary.append(el('p',vg.needsViewRepair ? 'af-warning' : 'af-muted',
+        `${tr('蓝图预检','View gate')}: ${vg.needsViewRepair ? tr('存在闭合/视角冲突，需修图','Conflict detected · repair needed') : tr('通过','OK')} · ${tr('闭合误差','Closure')} ${vg.closureErrorPct ?? '—'}% · ${tr('可信视图','Trusted')} [${trusted}]`));
+    }
+    if (s?.metricRulers?.dimensions?.length === 3) {
+      const dims = s.metricRulers.dimensions.map(v => v == null ? '—' : Number(v).toFixed(2)).join(' × ');
+      summary.append(el('p','af-muted',`${tr('公制标尺包络','Metric envelope')}: ${dims} m (${s.metricRulers.originMode || 'bottom_center'} · ${s.metricRulers.scaleSource || 'estimated'})`));
     }
     if (s?.audit) {
-      const {rolledBack,rotate,bestId,critique} = s.audit;
+      const {rolledBack,rotate,bestId,critique,rubric,hardVeto,vetoReasons} = s.audit;
       if (rolledBack) summary.append(el('p','af-warning',tr(`已回滚到最佳版本 ${bestId.slice(0,8)}`,`Rolled back to best ${bestId.slice(0,8)}`)));
+      if (hardVeto && vetoReasons?.length) summary.append(el('p','af-warning',`${tr('硬性否决','Hard veto')}: ${vetoReasons.join(', ')}`));
+      if (rubric) summary.append(el('p','af-muted',`${tr('盲审分项','Blind rubric')}: ${Object.entries(rubric).map(([k,v])=>`${k} ${v}/10`).join(' · ')}`));
       if (rotate) summary.append(el('p','af-muted',tr('连续两次未提升，下次返工使用新会话。','Two repairs without improvement. Next repair starts fresh.')));
       summary.append(el('h4','',tr('独立审核','Independent review')),el('p','',critique));
     }
@@ -368,6 +444,8 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       summary.append(el('p','af-warning',r.parents.length
         ? tr('检查记录只读。如需改进，请选择关联的父版本。','Read-only inspection. Select its parent version to refine.')
         : tr('检查记录只读，未找到关联的父版本。','Read-only inspection. Parent version unavailable.')));
+    } else if (s?.mirroredFrom) {
+      summary.append(el('p','af-warning',tr('镜像派生件只读。如需修改，请选择主侧源部件修订后自动同步镜像。','Read-only mirrored part. Select and refine its primary source part instead.')));
     } else if (s && (s.readOnly || r.stage === 'final')) summary.append(el('p','af-warning',tr('只读记录','Read-only record')));
     for (const parent of r.parents) {
       const button = el('button','',`${tr('选择父版本','Select parent')} ${parent.title} · ${label(parent)}`);
@@ -415,7 +493,17 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
         metrics.append(line);
       }
     }
-    if (s.projection != null) metrics.append(el('h4','',tr('投影','Projection')),el('p','af-muted',JSON.stringify(s.projection)));
+    if (s.projection != null) {
+      const p = s.projection;
+      const cov = Number(p.covered_texels) || 0;
+      const projPct = cov ? ((Number(p.projected_texels) || 0) / cov * 100).toFixed(1) : null;
+      const xferPct = cov && Number.isFinite(p.transferred_texels) ? (p.transferred_texels / cov * 100).toFixed(1) : null;
+      const syn = Array.isArray(p.synthesized_views) && p.synthesized_views.length ? ` · ${tr('镜像补投','Mirrored')}: ${p.synthesized_views.join(', ')}` : '';
+      const projText = projPct != null
+        ? `${tr('直接投影覆盖','Direct projection')} ${projPct}%${xferPct != null ? ` · ${tr('3D结构色彩迁移','3D color transfer')} ${xferPct}%` : ''}${syn}`
+        : JSON.stringify(p);
+      metrics.append(el('h4','',tr('投影与上色覆盖','Projection & color fill')),el('p','af-muted',projText));
+    }
     if (s.parts?.length) metrics.append(el('h4','',['bom','assembly','final'].includes(s.stage) ? tr('拆件清单','Part list') : tr('部件 · 三角面','Parts · Triangles')));
     for (const part of s.parts || []) {
       names.add(part.name);
@@ -487,6 +575,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
 
   function clear(keepSettings = false) {
     data = identity = signature = selected = bounds = pending = drag = null;
+    lastRunKey = '';
     choices.clear();
     if (!keepSettings) {
       ui.settingsPanel.hidden = true;
@@ -516,11 +605,18 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       error:tr('运行失败','Run failed'),single_turn:tr('本轮结束','Turn finished')};
     ui.status.textContent = data.running ? tr('执行中','Running') : statuses[data.status] || tr('执行流程','Agent flow');
     ui.activity.title = ui.activity.textContent = data.activity || '';
-    ui.round.textContent = data.maxRounds ? `${tr('轮次','Round')} ${data.round ?? 0}/${data.maxRounds}` : '';
+    ui.round.textContent = data.maxRounds ? `${tr('主控轮次','Master')} ${data.round ?? 0}/${data.maxRounds}` : '';
     ui.progress.hidden = !data.maxRounds;
     ui.progress.max = data.maxRounds || 1;
     ui.progress.value = data.round || 0;
     ui.empty.textContent = data.running ? tr('等待首个版本…','Waiting for the first version…') : tr('暂无执行记录','No execution history');
+    const nextRunKey = data.runId || data.parallel?.parts?.map(p => p.runId).join(',') || '';
+    const editingFeedback = Boolean(ui.message.value.trim() || (!ui.feedback.hidden && ui.feedback.contains(document.activeElement)));
+    if (data.running && nextRunKey && nextRunKey !== lastRunKey && !editingFeedback) {
+      choices.clear();
+      pinned = false;
+    }
+    if (nextRunKey) lastRunKey = nextRunKey;
     const nextSignature = JSON.stringify([getLocale(),data.steps,data.published,data.selectedId,data.sourceUrl,data.sourceName,data.running,data.runId,data.baseId,data.round,data.parallel]);
     if (nextSignature === signature) {
       const caption=world.querySelector('[data-af="working"] span:last-child');

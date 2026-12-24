@@ -64,3 +64,56 @@ test('runs, parts, stages and upstream lineages have independent bests and strea
   assert.equal(resumed.best.id,'a');
   assert.equal(resumed.rotate,true);
 });
+
+test('minGain preserves micro-improvements as best while rotating stagnant conversations',()=>{
+  const tracker = createRepairTracker({minGain: 0.8});
+  tracker.remember('citadel','conv-1');
+  tracker.observe(...build('c1',41.1,'clay','citadel'));
+  assert.equal(tracker.observe(...build('c2',42.0,'clay','citadel')).stale,0); // +0.9 >= 0.8 resets stale
+  const r3 = tracker.observe(...build('c3',41.9,'clay','citadel'));
+  assert.equal(r3.rolledBack,true);
+  assert.equal(r3.stale,1);
+  const r4 = tracker.observe(...build('c4',42.5,'clay','citadel')); // +0.5 > 0 updates best, but < 0.8 triggers rotation!
+  assert.equal(r4.best.id,'c4');
+  assert.equal(r4.rolledBack,false);
+  assert.equal(r4.rotate,true);
+  assert.equal(tracker.conversation('citadel'),'');
+});
+
+test('non-vetoed repairs supersede higher-scored vetoed checkpoints and resist vetoed regressions',()=>{
+  const tracker = createRepairTracker({minGain: 0.8});
+  const r1 = tracker.observe(...build('flat95',95,'clay','turret'),'views',{vetoed:true});
+  assert.equal(r1.best.id,'flat95');
+  assert.equal(r1.stale,1);
+  // Real 3D volumetric fix scores 93 (< 95), yet clears the veto so it MUST become best!
+  const r2 = tracker.observe(...build('vol93',93,'clay','turret'),'views',{vetoed:false});
+  assert.equal(r2.best.id,'vol93');
+  assert.equal(r2.rolledBack,false);
+  assert.equal(r2.stale,0);
+  // Another flat-extruded 97 vetoed build MUST roll back to vol93!
+  const r3 = tracker.observe(...build('flat97',97,'clay','turret'),'views',{vetoed:true});
+  assert.equal(r3.best.id,'vol93');
+  assert.equal(r3.rolledBack,true);
+});
+
+test('RepairTracker and compareQuality agree on unscored-to-vetoed fallback and scriptScore tie-breaks (P2-06)',async ()=>{
+  const {compareQuality} = await import('../scripts/agent-quality.mjs');
+  const tracker = createRepairTracker({minGain: 0.8});
+  // 1) Unscored first build -> finite vetoed build becomes fallback best without resetting stale
+  const r0 = tracker.observe(...build('unscored',null,'clay','hull'),'v1');
+  assert.equal(r0.best.id,'unscored');
+  const r1 = tracker.observe(...build('veto80',80,'clay','hull'),'v1',{vetoed:true});
+  assert.equal(r1.best.id,'veto80');
+  assert.equal(r1.rolledBack,false);
+  assert.ok(r1.stale >= 1);
+
+  // 2) Equal effectiveScore (90.0), higher deterministic scriptScore (96 vs 90) wins in BOTH compareQuality and RepairTracker
+  const qA = {qualitySource:'dual_track',effectiveScore:90,fusedScore:90,scoringBase:90,passed:true,hardVeto:false};
+  const qB = {qualitySource:'dual_track',effectiveScore:90,fusedScore:90,scoringBase:96,passed:true,hardVeto:false};
+  assert.ok(compareQuality({id:'B',resolvedQuality:qB},{id:'A',resolvedQuality:qA}) > 0);
+  const tracker2 = createRepairTracker({minGain: 0.8});
+  tracker2.observe(...build('A',90,'clay','wing'),'v2',{quality:qA});
+  const rB = tracker2.observe(...build('B',96,'clay','wing'),'v2',{quality:qB});
+  assert.equal(rB.best.id,'B');
+  assert.equal(rB.rolledBack,false);
+});

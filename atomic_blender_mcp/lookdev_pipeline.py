@@ -496,14 +496,7 @@ def ensure_compact_uv_lookdev(mesh_objs: Sequence[bpy.types.Object], island_marg
 
 
 def _load_rgba_u8(vpath: str) -> np.ndarray:
-    """Load an image file as `(H, W, 4)` uint8 RGBA, falling back to `bpy.data.images` if PIL is absent."""
-    try:
-        from PIL import Image
-        return np.array(Image.open(vpath).convert("RGBA"), dtype=np.uint8)
-    except ImportError:
-        pass
-    if bpy is None:
-        raise RuntimeError("Neither PIL nor Blender bpy is available to load images.")
+    """Load top-down uint8 RGBA through Blender."""
     img = bpy.data.images.load(os.path.abspath(vpath), check_existing=False)
     try:
         w, h = int(img.size[0]), int(img.size[1])
@@ -527,14 +520,7 @@ def _load_rgba_u8(vpath: str) -> np.ndarray:
 
 
 def _rasterize_poly_mask(local_pts: Sequence[Tuple[int, int]], bw: int, bh: int) -> np.ndarray:
-    """Rasterize a convex/simple polygon into a `(bh, bw)` bool mask without requiring PIL."""
-    try:
-        from PIL import Image, ImageDraw
-        poly_im = Image.new("L", (bw, bh), 0)
-        ImageDraw.Draw(poly_im).polygon(list(local_pts), fill=1, outline=1)
-        return np.asarray(poly_im, dtype=np.uint8) > 0
-    except ImportError:
-        pass
+    """Rasterize a convex polygon into a boolean mask."""
     mask = np.zeros((bh, bw), dtype=bool)
     if len(local_pts) < 3:
         return mask
@@ -558,17 +544,9 @@ def _rasterize_poly_mask(local_pts: Sequence[Tuple[int, int]], bw: int, bh: int)
 
 
 def _save_rgb_u8(u8_rgb: np.ndarray, out_png_path: str) -> None:
-    """Save an `(H, W, 3)` uint8 sRGB image as PNG, falling back to `bpy.data.images` if PIL is absent."""
+    """Save top-down uint8 RGB through Blender."""
     abs_out = os.path.abspath(out_png_path)
     os.makedirs(os.path.dirname(abs_out), exist_ok=True)
-    try:
-        from PIL import Image
-        Image.fromarray(u8_rgb, mode="RGB").save(abs_out)
-        return
-    except ImportError:
-        pass
-    if bpy is None:
-        raise RuntimeError("Neither PIL nor Blender bpy is available to save images.")
     h, w = int(u8_rgb.shape[0]), int(u8_rgb.shape[1])
     rgba_f = np.ones((h, w, 4), dtype=np.float32)
     rgba_f[:, :, :3] = u8_rgb[::-1].astype(np.float32) / 255.0
@@ -590,22 +568,30 @@ def project_multiview_albedo_texture(
     ref_view_paths: Dict[str, str],
     out_png_path: str,
     tex_size: int = 1024,
+    *, stats: Optional[dict] = None,
 ) -> Optional[str]:
     """Stage 2 Coloring: Project upstream multi-view RGBA blueprints onto `UV_LookDev` via 3D Z-buffer
     visibility raycasting (`BVHTree`) + directional normal weighting to synthesize `T_Albedo_<part>.png`.
     """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from agent_coloring import _prepare_projection_rgba
+    finally:
+        sys.path.pop(0)
     loaded_views = {}
     for vname, vpath in ref_view_paths.items():
+        if isinstance(vpath, dict):
+            vpath = vpath.get("path")
         if vname not in ORTHO_VIEW_DIRS or not vpath or not os.path.isfile(vpath):
             continue
-        arr = _load_rgba_u8(vpath)
+        arr = _prepare_projection_rgba(_load_rgba_u8(vpath))
         alpha = arr[:, :, 3] > 28
         ys, xs = np.where(alpha)
         if len(xs) < 16:
             continue
         loaded_views[vname] = {
             "rgb": arr[:, :, :3].astype(np.float32) / 255.0,
-            "alpha": alpha,
+            "alpha": arr[:, :, 3] >= 200,
             "bbox": (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())),
             "h": arr.shape[0],
             "w": arr.shape[1],
@@ -641,6 +627,7 @@ def project_multiview_albedo_texture(
     # Sample per-polygon world center & normal and paint onto UV canvas
     tex_acc = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     tex_wt = np.zeros((tex_size, tex_size), dtype=np.float32)
+    covered = np.zeros_like(tex_wt, dtype=bool)
 
     def _project_point_to_view_uv(pt: Vector, vname: str) -> Tuple[float, float]:
         # Map object bounding box proportionally to reference foreground bbox
@@ -690,9 +677,6 @@ def project_multiview_albedo_texture(
                 col_sum += vdata["rgb"][py, px] * wt
                 w_sum += wt
 
-            if w_sum <= 1e-5:
-                continue
-            avg_col = col_sum / w_sum
             uv_pts = []
             for li in poly.loop_indices:
                 uv = uv_layer.data[li].uv
@@ -708,16 +692,26 @@ def project_multiview_albedo_texture(
                 if bw <= 0 or bh <= 0:
                     continue
                 if bw == 1 and bh == 1:
-                    tex_acc[by0, bx0] += avg_col
-                    tex_wt[by0, bx0] += 1.0
+                    covered[by0, bx0] = True
+                    if w_sum > 1e-5:
+                        tex_acc[by0, bx0] += col_sum / w_sum
+                        tex_wt[by0, bx0] += 1.0
                 else:
                     local_pts = [(pt[0] - bx0, pt[1] - by0) for pt in uv_pts]
                     sel = _rasterize_poly_mask(local_pts, bw, bh)
-                    tex_acc[by0:by1 + 1, bx0:bx1 + 1][sel] += avg_col
-                    tex_wt[by0:by1 + 1, bx0:bx1 + 1][sel] += 1.0
+                    region = np.s_[by0:by1 + 1, bx0:bx1 + 1]
+                    covered[region][sel] = True
+                    if w_sum > 1e-5:
+                        tex_acc[region][sel] += col_sum / w_sum
+                        tex_wt[region][sel] += 1.0
 
     # Dilate painted islands slightly to prevent UV seam bleeding (pure NumPy, zero cv2 dependency in Blender Python)
     valid = tex_wt > 0
+    if stats is not None:
+        painted, count = int(valid.sum()), int(covered.sum())
+        stats.update(projected_texels=painted, covered_texels=count,
+                     valid_coverage_pct=100. * painted / max(1, count),
+                     atlas_coverage_pct=100. * painted / valid.size)
     rgb_out = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     if np.any(valid):
         rgb_out[valid] = tex_acc[valid] / tex_wt[valid, None]
@@ -887,9 +881,11 @@ def render_orthographic_stage_views(
     rendered: Dict[str, str] = {}
     try:
         for vname in views:
-            if vname == "iso":
+            if vname in ("iso", "iso_back", "underside"):
                 # Observation only: never use this camera as a UV projection basis.
-                direction = Vector((1.0, -1.6, 0.9)).normalized()
+                direction = Vector({"iso": (1.0, -1.6, 0.9),
+                                    "iso_back": (-1.0, 1.6, 0.85),
+                                    "underside": (1.0, -1.45, -0.85)}[vname]).normalized()
                 cam_obj.location = center + direction * cam_dist
                 cam_obj.rotation_euler = (-direction).to_track_quat('-Z', 'Y').to_euler()
                 cam_data.ortho_scale = max(0.1, max_dim * 1.8)
@@ -977,7 +973,11 @@ def _cli_main() -> None:
                                                  _load_rgba_u8, _save_rgb_u8, targets=targets)
             result["albedo_texture"] = os.path.abspath(tex_out)
         else:
-            result["albedo_texture"] = project_multiview_albedo_texture(meshes, ref_map, tex_out, tex_size=args.tex_size)
+            result["projection"] = {}
+            result["albedo_texture"] = project_multiview_albedo_texture(
+                meshes, ref_map, tex_out, tex_size=args.tex_size, stats=result["projection"])
+        (Path(args.out_dir) / "coloring_coverage.json").write_text(
+            json.dumps(result["projection"], indent=2, ensure_ascii=False), encoding="utf-8")
         if args.out_fbx:
             bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
             result["out_fbx"] = os.path.abspath(args.out_fbx)

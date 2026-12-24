@@ -107,6 +107,22 @@
   color: var(--job);
   pointer-events: none;
 }
+.agent-flow .af-card .af-newer {
+  position: absolute;
+  top: 34px;
+  left: 5px;
+  padding: 1px 6px;
+  border: 1px solid #d59d4d;
+  border-radius: 5px;
+  background: #2b2112eb;
+  color: #f6ce8e;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.agent-flow .af-card .af-newer:hover { background: #3f2f17; border-color: #f6ce8e; }
+.af-card[data-stale-version=true] { border-color: #9e773e; }
+.af-jump-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
+.af-jump-row button { flex: 1 1 auto; font-size: 11px; padding: 4px 7px; }
 .agent-flow .af-card[data-af=working] { --stripe: #805a28; border: 1px dashed #f5ba66; }
 .agent-flow [data-af=working] .af-placeholder { color: #f5ba66; font-size: 16px; }
 .af-card[aria-pressed=true] { outline: 2px solid #89b8ff; }

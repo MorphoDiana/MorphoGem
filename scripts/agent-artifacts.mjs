@@ -6,7 +6,35 @@ import {crc32, inflateSync} from 'node:zlib';
 import {isDeepStrictEqual} from 'node:util';
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+export const ROLLED_BACK_DIR = '.rolled-back';
+
+export async function isRolledBackCheckpoint(dir, id) {
+  if (!dir || typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(id)) return false;
+  try {
+    await fs.lstat(path.join(dir, ROLLED_BACK_DIR, id));
+    return true;
+  } catch (e) {
+    if (e?.code === 'ENOENT') return false;
+    return true; // Fail closed if tombstone lookup hits EACCES/IO error
+  }
+}
+
+export async function readRolledBackSet(dir, dirEntries = null) {
+  const out = new Set();
+  if (!dir) return out;
+  if (Array.isArray(dirEntries) && !dirEntries.includes(ROLLED_BACK_DIR)) return out;
+  try {
+    for (const name of await fs.readdir(path.join(dir, ROLLED_BACK_DIR))) {
+      out.add(name);
+      out.add(name.toLowerCase());
+    }
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e;
+  }
+  return out;
+}
 const directions = ['front','left','right','back','top','bottom'];
+const partViewDirections = [...directions,'iso'];
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const digest = value => hash(JSON.stringify(value));
 const maxReceipt = 1024 * 1024;
@@ -99,10 +127,30 @@ async function readRegular(root, relative, limit) {
   } finally { await handle.close(); }
 }
 
+function checkVec3(value, field, {positive = false, nonZero = false, max = 10000} = {}) {
+  check(Array.isArray(value) && value.length === 3 && value.every(v =>
+    typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= max &&
+    (!positive || v > 0) && (!nonZero || v !== 0)), field);
+  return value.map(v => Number(v));
+}
+
+function checkPlacement(value) {
+  check(value && typeof value === 'object' && !Array.isArray(value), 'placement');
+  const keys = Object.keys(value);
+  check(keys.includes('position') && keys.every(k => ['position','rotation','scale'].includes(k)), 'placement keys');
+  const out = {position: checkVec3(value.position, 'placement.position')};
+  if (value.rotation !== undefined) out.rotation = checkVec3(value.rotation, 'placement.rotation', {max: 3600});
+  if (value.scale !== undefined) out.scale = checkVec3(value.scale, 'placement.scale', {nonZero: true, max: 1000});
+  return out;
+}
+
 function metadata(manifest, parent) {
-  const {stage,parts = [],images = {},parents = [],summary = ''} = manifest;
+  const {stage,parts = [],images = {},parents = [],summary = '',dimensions,units} = manifest;
   check(['bom','whole_views','part_design','part_views'].includes(stage), 'stage');
   check(typeof summary === 'string' && Array.isArray(parents), 'summary or parents');
+  check((dimensions === undefined && units === undefined) || stage === 'bom', 'BOM-only metric fields');
+  const bomDims = dimensions === undefined ? undefined : checkVec3(dimensions, 'dimensions', {positive: true});
+  check(units === undefined || units === 'm', 'units');
   if (parent !== null) checkId(parent);
   for (const id of parents) checkId(id);
   const lineage = [...new Set(parent === null ? parents : [parent,...parents])];
@@ -111,17 +159,60 @@ function metadata(manifest, parent) {
   const partName = part ? text(manifest.partName,'partName') : '';
   check(Array.isArray(parts) && parts.length <= 64 && (stage === 'bom' ? parts.length > 0 : !parts.length), 'parts');
   const ids = new Set();
-  const bom = parts.map(({id,name,description}) => {
+  const bom = parts.map(({id,name,description,mirrorOf,mirrorAxis,mountBase,dimensions:partDims,size,relativeSize,placement}) => {
     checkPartId(id);
     check(!ids.has(id) && (description === undefined || typeof description === 'string'), 'duplicate part or description');
+    check(mountBase === undefined || (typeof mountBase === 'string' && mountBase.length <= 240), 'mountBase');
     ids.add(id);
-    return {id,name:text(name,'part name'),...(description === undefined ? {} : {description})};
+    const item = {id,name:text(name,'part name'),...(description === undefined ? {} : {description}),
+      ...(mountBase === undefined ? {} : {mountBase:mountBase.trim()})};
+    if (partDims !== undefined) item.dimensions = checkVec3(partDims, 'part.dimensions', {positive: true});
+    if (size !== undefined) {
+      check(typeof size === 'number' && Number.isFinite(size) && size > 0 && size <= 10000, 'part.size');
+      if (item.dimensions) {
+        const maxDim = Math.max(...item.dimensions);
+        check(Math.abs(maxDim - size) <= Math.max(1e-3, 0.05 * size), 'part.dimensions vs part.size mismatch');
+      }
+      item.size = Number(size);
+    }
+    if (relativeSize !== undefined) {
+      check(typeof relativeSize === 'number' && Number.isFinite(relativeSize) && relativeSize > 0 && relativeSize <= 1.5, 'part.relativeSize');
+      item.relativeSize = Number(relativeSize);
+    }
+    if (placement !== undefined) item.placement = checkPlacement(placement);
+    if (mirrorOf !== undefined) {
+      checkPartId(mirrorOf);
+      check(mirrorOf !== id, 'self mirrorOf');
+      const axis = mirrorAxis === undefined ? 'x' : String(mirrorAxis).toLowerCase();
+      check(['x','y','z'].includes(axis), 'mirrorAxis');
+      item.mirrorOf = mirrorOf;
+      if (mirrorAxis !== undefined || axis !== 'x') item.mirrorAxis = axis;
+    } else {
+      check(mirrorAxis === undefined, 'mirrorAxis requires mirrorOf');
+    }
+    return item;
   });
+  for (const item of bom) {
+    if (item.mirrorOf) {
+      const target = bom.find(p => p.id === item.mirrorOf);
+      check(target && !target.mirrorOf, 'mirrorOf must reference a primary BOM part');
+      if (item.dimensions && target.dimensions) {
+        check(item.dimensions.every((d, idx) => Math.abs(d - target.dimensions[idx]) <= Math.max(1e-3, 0.05 * target.dimensions[idx])),
+          'mirrorOf dimensions mismatch');
+      }
+      if (item.size !== undefined && target.size !== undefined) {
+        check(Math.abs(item.size - target.size) <= Math.max(1e-3, 0.05 * target.size), 'mirrorOf size mismatch');
+      }
+    }
+  }
   check(images && typeof images === 'object' && !Array.isArray(images), 'images');
   const keys = Object.keys(images).sort();
-  const allowed = stage === 'bom' ? [] : stage === 'part_design' ? ['design'] : directions;
+  const allowed = stage === 'bom' ? [] : stage === 'part_design' ? ['design'] : stage === 'part_views' ? partViewDirections : directions;
   check((stage === 'bom' || keys.length) && keys.every(k => allowed.includes(k)), 'image roles');
-  return {parent,parents:lineage,stage,partId,partName,parts:bom,summary,
+  return {parent,parents:lineage,stage,partId,partName,parts:bom,
+    ...(bomDims !== undefined ? {dimensions:bomDims} : {}),
+    ...(units !== undefined ? {units} : {}),
+    summary,
     images:Object.fromEntries(keys.map(k => [k,`ref_${k}.png`]))};
 }
 
@@ -129,8 +220,11 @@ function receipt(id, createdBy, createdAt, meta, resources, parentHashes) {
   text(createdBy,'run');
   check(typeof createdAt === 'string' && new Date(createdAt).toISOString() === createdAt, 'timestamp');
   // Content fingerprint is stable across runs; receipt digest also binds provenance.
-  const {stage,partId,partName,parts} = meta;
-  const fingerprint = digest({stage,partId,partName,parts,resources});
+  const {stage,partId,partName,parts,dimensions,units} = meta;
+  const fingerprint = digest({stage,partId,partName,parts,
+    ...(dimensions !== undefined ? {dimensions} : {}),
+    ...(units !== undefined ? {units} : {}),
+    resources});
   const record = {id,...meta,createdBy,createdAt,resources,parentHashes,fingerprint};
   return {...record,sha256:digest(record)};
 }
@@ -150,34 +244,49 @@ async function verifyParents(root, parents, seen = new Map()) {
 }
 async function verify(root, id, seen) {
   checkId(id);
+  check(!(await isRolledBackCheckpoint(root, id)), 'checkpoint was rolled back');
   if (seen.has(id)) {
     check(seen.get(id), 'parent cycle');
     return seen.get(id);
   }
   seen.set(id,null);
-  const folder = await directory(path.join(root,id));
-  check(path.relative(root,folder) === id, 'checkpoint folder');
-  const raw = JSON.parse(await readRegular(folder,'receipt.json',maxReceipt));
-  const meta = metadata(raw,raw.parent);
-  check(raw.id === id && isDeepStrictEqual(raw.images,meta.images), 'checkpoint identity or filenames');
-  const resources = {};
-  for (const name of Object.values(meta.images)) resources[name] = hash(await image(folder,name));
-  const parentHashes = await verifyParents(root,meta.parents,seen);
-  const expected = receipt(id,raw.createdBy,raw.createdAt,meta,resources,parentHashes);
-  check(isDeepStrictEqual(raw,expected), 'receipt or image changed');
-  seen.set(id,expected);
-  return expected;
+  try {
+    const folder = await directory(path.join(root,id));
+    check(path.relative(root,folder) === id, 'checkpoint folder');
+    const rawBytes = await readRegular(folder,'receipt.json',maxReceipt);
+    const raw = JSON.parse(rawBytes.toString('utf8').replace(/^\uFEFF/, ''));
+    const meta = metadata(raw,raw.parent);
+    check(raw.id === id && isDeepStrictEqual(raw.images,meta.images), 'checkpoint identity or filenames');
+    const resources = {};
+    for (const name of Object.values(meta.images)) resources[name] = hash(await image(folder,name));
+    const parentHashes = await verifyParents(root,meta.parents,seen);
+    const expected = receipt(id,raw.createdBy,raw.createdAt,meta,resources,parentHashes);
+    check(isDeepStrictEqual(raw,expected), 'receipt or image changed');
+    seen.set(id,expected);
+    return expected;
+  } catch (err) {
+    if (seen.get(id) === null) seen.delete(id);
+    throw err;
+  }
 }
 
-export async function artifactCheckpoint(dir,id) {
-  return verify(await directory(dir),id,new Map());
+export function validateArtifactMetadata(raw) {
+  check(raw && typeof raw === 'object' && !Array.isArray(raw), 'manifest');
+  const parent = raw.parent === undefined ? null : raw.parent;
+  const meta = metadata(raw, parent);
+  if (raw.images !== undefined) check(isDeepStrictEqual(raw.images, meta.images), 'image filenames');
+  return meta;
 }
 
-export async function recordArtifact(dir,run,manifest,{parent=null,baseDir=dir}={}) {
+export async function artifactCheckpoint(dir,id,seen=new Map()) {
+  return verify(await directory(dir),id,seen);
+}
+
+export async function recordArtifact(dir,run,manifest,{parent=null,baseDir=dir,seen=new Map()}={}) {
   const meta = metadata(manifest,parent);
   const sources = {...manifest.images};
   const root = await directory(dir);
-  const parentHashes = await verifyParents(root,meta.parents);
+  const parentHashes = await verifyParents(root,meta.parents,seen);
   const base = meta.stage === 'bom' ? null : await directory(baseDir);
   const id = randomUUID(), folder = path.join(root,id);
   await fs.mkdir(folder,{mode:0o700});
@@ -194,9 +303,20 @@ export async function recordArtifact(dir,run,manifest,{parent=null,baseDir=dir}=
     const tmp = path.join(folder,'.receipt.tmp');
     await fs.writeFile(tmp,data,{flag:'wx'});
     await fs.rename(tmp,path.join(folder,'receipt.json'));
+    seen.set(id,record);
     return record;
   } catch (error) {
-    await fs.rm(folder,{recursive:true,force:true});
+    try {
+      await fs.rm(folder,{recursive:true});
+    } catch (rmErr) {
+      if (rmErr?.code !== 'ENOENT') {
+        await fs.mkdir(path.join(root, ROLLED_BACK_DIR), {recursive: true}).catch(() => {});
+        await fs.writeFile(path.join(root, ROLLED_BACK_DIR, id), new Date().toISOString()).catch(() => {});
+        if (error && typeof error === 'object') {
+          error.cleanupErrors = [...(Array.isArray(error.cleanupErrors) ? error.cleanupErrors : []), rmErr];
+        }
+      }
+    }
     throw error;
   }
 }

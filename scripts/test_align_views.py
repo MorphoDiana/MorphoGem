@@ -8,10 +8,40 @@ from pathlib import Path
 
 from PIL import Image
 
-from align_views import align_orthographic_views, remove_white_background_and_pockets
+from align_views import split_sheet_2x2, align_orthographic_views, remove_white_background_and_pockets
 
 
 class AlignViewsTests(unittest.TestCase):
+    def test_sheet_and_separate_optional_back(self):
+        sheet = Image.new('RGB', (400, 400), 'white')
+        sheet.paste('black', (210, 0, 213, 400))
+        sheet.paste('black', (0, 188, 400, 191))
+        for x, y, w, h in [(20, 50, 160, 20), (250, 50, 100, 60),
+                           (50, 230, 100, 140), (250, 230, 60, 140)]:
+            sheet.paste('navy', (x, y, x+w, y+h))
+        parts = split_sheet_2x2(sheet)
+        self.assertEqual(parts['iso'].size, (206, 184))
+        with self.assertRaises(ValueError):
+            split_sheet_2x2(sheet, 'top,top,left,front')
+        with tempfile.TemporaryDirectory() as td:
+            sheet.save(Path(td)/'sheet.png')
+            separate = []
+            for name, image in parts.items():
+                image.save(Path(td)/f'{name}.png')
+                separate.extend(['--'+name, f'{name}.png'])
+            baseline = align_orthographic_views({k:v for k,v in parts.items() if k != 'iso'}, td, 200)
+            for args in (['--sheet-2x2', 'sheet.png'], separate):
+                cmd = [sys.executable, '-B', str(Path(__file__).with_name('align_views.py').resolve()),
+                       '--out-dir', td, '--size', '200', *args]
+                aligned = json.loads(subprocess.check_output(cmd, cwd=td))['aligned']
+                self.assertEqual(set(aligned), set(parts))
+                for key in baseline:
+                    self.assertEqual(aligned[key]['bbox'], baseline[key]['bbox'])
+                self.assertEqual(aligned['iso']['bbox'], [12, 89, 188, 111])
+                self.assertEqual(aligned['front']['topY'], aligned['left']['topY'])
+                self.assertEqual(aligned['top']['leftX'], aligned['front']['leftX'])
+                self.assertEqual(aligned['top']['topY'], aligned['left']['leftX'])
+
     def make_rgba_view(self, path: Path, size=(20, 20), box=(5, 3, 15, 17), alpha=255):
         image = Image.new('RGBA', size, (0, 0, 0, 0))
         image.paste((200, 100, 50, alpha), box)

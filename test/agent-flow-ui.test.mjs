@@ -220,4 +220,21 @@ async function exercise(createAgentFlow) {
   check(step('leftmaterial') && !step('later') && edge('leftmaterial','assembled'),'selected final freezes exact inputs');
   change(step('assembled').querySelector('select'),'laterJoin');
   check(step('later') && edge('later','laterJoin') && !step('finished'),'revised join does not inherit stale final');
+
+  // Verify historical attempt budget caption, stale-version jump pill, and auto-follow on new runId.
+  const run1 = {key:'budget',projectId:'p',running:false,runId:'run-1',selectedId:'c5',steps:[
+    {id:'c1',stage:'clay',partId:'wall',run:'w1',score:79,quality:{target:90,attempt:1,limit:5,runAttempts:5,bestId:'c2',bestScore:82,passed:false}},
+    {id:'c2',stage:'clay',partId:'wall',run:'w1',parent:'c1',score:82,quality:{target:90,attempt:2,limit:5,runAttempts:5,bestId:'c2',bestScore:82,passed:false}},
+    {id:'c5',stage:'clay',partId:'wall',run:'w1',parent:'c2',score:81,quality:{target:90,attempt:5,limit:5,runAttempts:5,bestId:'c2',bestScore:82,passed:false},audit:{bestId:'c2',rolledBack:true,critique:'fix'}}
+  ]};
+  flow.update(run1);
+  check(step('c5').textContent.includes('5/5') && !step('c5').dataset.staleVersion,'latest attempt shows 5/5');
+  change(step('c5').querySelector('[data-af=version]'),'c2');
+  check(step('c2').dataset.staleVersion==='true' && step('c2').textContent.includes('5/5') && step('c2').querySelector('.af-newer'),'historical attempt shows cumulative 5/5 and newer pill');
+  const run2 = {...run1,running:true,runId:'run-2',selectedId:'c6',steps:[
+    ...run1.steps,
+    {id:'c6',stage:'clay',partId:'wall',run:'w2',parent:'c2',score:91,quality:{target:90,attempt:1,limit:5,runAttempts:1,bestId:'c6',bestScore:91,passed:true}}
+  ]};
+  flow.update(run2);
+  check(step('c6') && step('c6').textContent.includes('1/5') && !step('c6').dataset.staleVersion,'new run auto-follows fresh 1/5 when not editing feedback');
 }

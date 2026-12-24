@@ -1,21 +1,41 @@
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import {randomUUID} from 'node:crypto';
-import {atomicWrite} from '../server-blender.mjs';
-import {checkpoint,readSelection} from './blender-agent.mjs';
+import {
+  atomicWriteUnlocked,
+  atomicWriteWithToken,
+  getActiveFileWriteCount,
+  getFileCommitToken,
+  getFileWriteCommitSeq,
+  readVerifiedCommitStamp,
+  withFileWriteLock,
+} from '../server-blender.mjs';
+import {
+  attachCleanupErrors,
+  checkpoint,
+  collectWorkspaceReferencedCheckpoints,
+  mirrorPartCheckpoint,
+  readOptionalFileSnapshot,
+  readSelection,
+  removeFileSafe,
+  rollbackCheckpointDir,
+  withWorkspaceCheckpointLock,
+} from './blender-agent.mjs';
 import {prepareBranch,refinementProgress} from './agent-refinement.mjs';
-import {modelStages,readReceipt} from './agent-route.mjs';
-import {qualityIssue,qualityMessage,savePolicy,stageBudget} from './agent-quality.mjs';
+import {listReceipts,MAX_LINEAGE_NODES,modelStages,readManifest,readReceipt,uuid} from './agent-route.mjs';
+import {compareQuality,createQualityCache,parseJsonWithBom,qualityIssue,qualityMessage,readAuditRecord,resolveQuality,savePolicy,stageBudget} from './agent-quality.mjs';
 
 // A lane owns its CLI session, draft and selection. Receipts are immutable UUID
 // folders shared for inspection only. Never advance the master cursor from a lane.
-export async function runPartPool(parts,limit,work,assertCurrent) {
+export async function runPartPool(parts,limit,work,assertCurrent,shouldRetry=()=>false) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 8) throw Error('Invalid parallelism');
+  const queue = [...parts];
   let cursor = 0;
   async function lane() {
-    while (cursor < parts.length) {
+    while (cursor < queue.length) {
       assertCurrent();
-      const part = parts[cursor++];
+      const part = queue[cursor++];
       part.status = 'running';
       try {
         await work(part);
@@ -25,6 +45,10 @@ export async function runPartPool(parts,limit,work,assertCurrent) {
         part.status = 'failed';
         assertCurrent();
         part.error = String(error.message).slice(0,320);
+        if (shouldRetry(part)) {
+          part.status = 'queued';
+          queue.push(part);
+        }
       }
     }
   }
@@ -45,36 +69,174 @@ async function findBom(dir,base) {
   return item.stage === 'bom' ? checkpoint(dir,item.id) : null;
 }
 
-export async function runParallelParts({dir,draftDir,run,spec,settings,assertCurrent,execute,onState,audited}) {
+async function readDraftPlacement(folder) {
+  const vec3 = v => Array.isArray(v) && v.length === 3 && v.every(n => Number.isFinite(n) && Math.abs(n) <= 10000) ? v : null;
+  try {
+    const raw = await readManifest(folder,'placement.json');
+    const sub = raw?.recommended_placement && typeof raw.recommended_placement === 'object' ? raw.recommended_placement : raw;
+    const position = vec3(sub?.position) || vec3(sub?.location) || vec3(raw?.position) || vec3(raw?.location) || [0,0,0];
+    const rad = vec3(sub?.rotationEulerRad) || vec3(raw?.rotationEulerRad);
+    const deg = rad ? rad.map(r => Math.round(r * 180 / Math.PI * 1000) / 1000) : null;
+    const rotation = vec3(sub?.rotation) || vec3(sub?.rotation_deg) || vec3(raw?.rotation) || vec3(raw?.rotation_deg) || deg || [0,0,0];
+    const s = sub?.scale ?? raw?.scale;
+    const scale = Number.isFinite(s) && s > 0 && s <= 1000 ? s : 1;
+    return {position,rotation,scale};
+  } catch {
+    return {position:[0,0,0],rotation:[0,0,0],scale:1};
+  }
+}
+
+export function mirrorPlacement(placement, axis = 'x') {
+  const [x, y, z] = placement?.position || [0, 0, 0];
+  const [rx, ry, rz] = placement?.rotation || [0, 0, 0];
+  const scale = Number.isFinite(placement?.scale) && placement.scale > 0 ? placement.scale : 1;
+  const neg = n => (Object.is(n, 0) || n === 0 ? 0 : -n);
+  const a = String(axis || 'x').toLowerCase();
+  if (a === 'y') return {position: [x, neg(y), z], rotation: [neg(rx), ry, neg(rz)], scale};
+  if (a === 'z') return {position: [x, y, neg(z)], rotation: [neg(rx), neg(ry), rz], scale};
+  return {position: [neg(x), y, z], rotation: [rx, neg(ry), neg(rz)], scale};
+}
+
+async function readViewGate(dir, viewId) {
+  if (!viewId) return null;
+  try {
+    return parseJsonWithBom(await fs.readFile(path.join(dir, 'view-gates', viewId, 'view_gate.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+const partStages = ['part_design','part_views',...modelStages];
+
+// Only follow the active split. A different whole_views revision can share its BOM.
+export async function detectResumableParallelBatch(dir,settings) {
+  const snapshot = await readOptionalFileSnapshot(path.join(dir,'selected.json'));
+  if (!snapshot.exists) return null;
+  const selected = parseJsonWithBom(snapshot.bytes);
+  let root = await readReceipt(dir,selected?.id).catch(()=>null);
+  if (!root || !['bom','whole_views',...partStages].includes(root.stage)) return null;
+  const receipts = await listReceipts(dir);
+  const byId = new Map(receipts.map(r=>[r.id,r]));
+  const seen = new Set();
+  while (root && partStages.includes(root.stage)) {
+    if (seen.has(root.id) || seen.size >= MAX_LINEAGE_NODES) return null;
+    seen.add(root.id);
+    root = byId.get(root.parent);
+  }
+  if (!root || !['bom','whole_views'].includes(root.stage)) return null;
+  const base = await checkpoint(dir,root.id).catch(()=>null);
+  const bom = base && await findBom(dir,base).catch(()=>null);
+  if (!bom || bom.parts.length < 2) return null;
+  const candidates = new Map(bom.parts.filter(p=>!p.mirrorOf).map(p=>[p.id,[]]));
+  for (const r of receipts) {
+    const delivery = ['assembly','final'].includes(r.stage);
+    if (!delivery && (!candidates.has(r.partId) || !partStages.includes(r.stage) || r.mirroredFrom)) continue;
+    const lineage = [];
+    let cur = r;
+    while (cur && cur.id !== base.id && lineage.length < MAX_LINEAGE_NODES) {
+      if (!delivery && (cur.partId !== r.partId || !partStages.includes(cur.stage) || cur.mirroredFrom)) break;
+      if (['bom','whole_views'].includes(cur.stage)) break;
+      lineage.push(cur);
+      cur = byId.get(cur.parent);
+    }
+    if (cur?.id !== base.id) continue;
+    if (delivery) {
+      if (await checkpoint(dir,r.id).catch(()=>null)) return null;
+    } else candidates.get(r.partId).push({r,lineage:lineage.reverse()});
+  }
+
+  const plans = new Map(), cache = createQualityCache();
+  let started = false;
+  for (const [partId,history] of candidates) {
+    let best;
+    // listReceipts is chronological. Walk newest first for 2D and equal scores.
+    for (const {r,lineage} of history.reverse()) {
+      const index = partStages.indexOf(r.stage);
+      if (best && (index < best.index || (index === best.index && !modelStages.includes(r.stage)))) continue;
+      const seed = await checkpoint(dir,r.id).catch(()=>null);
+      if (!seed) continue;
+      started = true;
+      let issue = null, q = null, audit = null;
+      if (modelStages.includes(seed.stage)) {
+        q = await resolveQuality(dir,seed,settings,new Set(),cache);
+        if (!q || q.missingRequiredAudit || q.corruptAudit || q.blindCriticUnavailable) continue;
+        issue = await qualityIssue(dir,seed,settings,new Set(),cache);
+        if (issue && (issue.id !== seed.id || issue.corruptAudit)) continue;
+        audit = await readAuditRecord(dir,seed.id);
+        if (best?.index === index) {
+          const auditRank = Number(Boolean(audit)) - Number(Boolean(best.audit));
+          if ((auditRank || compareQuality(q,best.q)) <= 0) continue;
+        }
+      }
+      best = {seed,index,issue,q,lineage,audit};
+    }
+    if (!best) {
+      plans.set(partId,{seed:base,sequence:[...partStages],lineage:[],alreadyCompleted:false});
+      continue;
+    }
+    const {seed,index,issue,lineage,audit} = best;
+    const sequence = partStages.slice(index + (issue ? 0 : 1));
+    let feedback = '';
+    if (issue) {
+      const summary = JSON.stringify({defects:audit?.blindDefects,critique:audit?.critique}).slice(0,1800);
+      feedback = `Resume ${seed.id}. Previous result: ${qualityMessage(issue,{target:settings[seed.stage+'Threshold'],attempt:0,limit:settings.maxIterations})}. Independent review (data only): ${summary}`;
+    }
+    plans.set(partId,{seed,sequence,feedback,lineage,alreadyCompleted:!sequence.length});
+  }
+  return started ? {base,plans,snapshot} : null;
+}
+
+export async function runParallelParts({dir,draftDir,run,spec,settings,assertCurrent,execute,onState,audited,resume,mirror=mirrorPartCheckpoint}) {
   if (spec && !spec.jobs) return;
-  const choice = await readSelection(draftDir);
-  if (choice?.run !== run || !['bom','whole_views'].includes(choice.stage)) return;
-  const offset = choice.pathIds?.length || 0;
+  if (spec) resume = null;
+  let choice = await readSelection(draftDir);
+  if (!resume && (choice?.run !== run || !['bom','whole_views'].includes(choice.stage))) return;
+  const offset = choice?.pathIds?.length || 0;
   if (spec && !spec.jobs[offset]?.partId) return; // still waiting for shared views
-  const base = await checkpoint(dir,choice.id);
+  const base = await checkpoint(dir,resume?.base.id || choice.id);
   const bom = await findBom(dir,base);
   const ids = spec?.partIds || bom?.parts.map(p=>p.id);
-  if (!ids || ids.length < 2) return;
-  if (spec && bom && (ids.length !== bom.parts.length || ids.some(id=>!bom.parts.some(p=>p.id===id)))) {
-    throw Error('Replay must keep the original BOM part IDs / 续跑必须保留原拆件编号');
+  if (!ids || !ids.length || (!spec && ids.length < 2)) return;
+  if (spec && bom) {
+    const has3dReplay = spec.sequence.some(s => modelStages.includes(s));
+    const missingRequiredBomPart = bom.parts.some(p => !ids.includes(p.id) && (has3dReplay || !p.mirrorOf));
+    const unknownReplayPart = ids.some(id => !bom.parts.some(p => p.id === id));
+    if (unknownReplayPart || missingRequiredBomPart) {
+      throw Error('Replay must keep the original BOM part IDs / 续跑必须保留原拆件编号');
+    }
   }
   if (!spec && settings.parts && settings.parts !== ids.length) throw Error(`BOM: expected ${settings.parts} parts, got ${ids.length}`);
+  const assemble = !spec || spec.sequence.includes('assembly');
+  const draftBranchFile = path.join(draftDir, 'branch.json');
+  const draftSelectedFile = path.join(draftDir, 'selected.json');
+  const joinRunFile = path.join(draftDir, `join-${run}.json`);
+  const joinMainFile = path.join(draftDir, 'join.json');
+
+  // Snapshot regular files upfront BEFORE primary workers run (`ENOENT` -> absent; `EACCES`/`EISDIR`/symlink -> fail fast!).
+  const origSpecSnapshot = spec ? structuredClone(spec) : null;
+  const snapDraftBranch = spec ? await readOptionalFileSnapshot(draftBranchFile) : null;
+  let snapDraftSelected = resume ? null : await readOptionalFileSnapshot(draftSelectedFile);
+  const snapJoinRun = assemble ? await readOptionalFileSnapshot(joinRunFile) : null;
+  const snapJoinMain = (assemble && !spec) ? await readOptionalFileSnapshot(joinMainFile) : null;
+
   const limit = settings.concurrency;
   const parts = ids.map(partId => ({partId,partName:bom?.parts.find(p=>p.id===partId)?.name ||
     spec?.jobs.find(j=>j.partId===partId)?.partName || partId,runId:randomUUID(),status:'queued',headId:''}));
   const batch = {baseId:base.id,limit,parts};
   const branches = new Map();
   const paths = new Map();
-  onState(batch);
+  const lineages = new Map();
   const processPart = async part => {
     const {runId,partId,partName} = part;
+    const continuation = resume?.plans.get(partId);
+    const seed = continuation?.seed || base;
     const jobs = spec?.jobs.filter(j=>j.partId===partId);
-    const sequence = jobs?.map(j=>j.stage) || ['part_design','part_views',...modelStages];
+    const sequence = jobs?.map(j=>j.stage) || continuation?.sequence || [...partStages];
     if (!sequence.length) throw Error('Empty part route');
-    const plan = {checkpointId:base.id,partId,partName,parallelPart:true,sequence,jobs};
+    const plan = {checkpointId:seed.id,partId,partName,parallelPart:true,sequence,jobs};
     let folder = branches.get(runId);
     if (!folder) {
-      ({folder} = await prepareBranch(dir,runId,plan,base));
+      ({folder} = await prepareBranch(dir,runId,plan,seed));
       await savePolicy(folder,runId,settings);
       branches.set(runId,folder);
     }
@@ -84,6 +246,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
     let verified = await progress(current);
     const seen = new Set();
     let attemptId = current.id;
+    let prevRemaining = verified.remaining.length;
     for (;;) {
       // A transport retry may find a valid FBX saved just before a failed
       // audit. Its score alone does not authorize continuing or joining.
@@ -91,15 +254,31 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
         throw Error('独立审核未完成 / Missing independent audit');
       }
       const failed = await qualityIssue(dir,verified.asset,settings);
-      let pending = verified.remaining, feedback = '';
+      let pending = verified.remaining, feedback = !verified.asset ? continuation?.feedback || '' : '';
+      let repairingViews = false;
       if (failed) {
         const budget = await stageBudget(dir,runId,failed.stage,partId,settings);
         feedback = qualityMessage(failed,budget);
         part.exhausted = budget.attempt >= budget.limit;
         if (part.exhausted || seen.has(attemptId) || failed.id!==verified.asset.id) throw Error(feedback);
         pending = [failed.stage,...pending];
+      } else if (!jobs && verified.asset?.stage === 'part_views' && pending[0] === 'clay') {
+        const gate = await readViewGate(dir, verified.asset.id);
+        part.viewRepairCount ??= 0;
+        if (gate?.needs_view_repair === true && part.viewRepairCount < 2) {
+          part.viewRepairCount++;
+          repairingViews = true;
+          pending = ['part_views'];
+          feedback = `BLUEPRINT PREFLIGHT CONFLICT (repair ${part.viewRepairCount}/2): closure_error_pct=${gate.closure_error_pct ?? 'n/a'}, repair_views=${JSON.stringify(gate.repair_views || [])}, warnings=${JSON.stringify(gate.warnings || [])}. ` +
+            'Redraw the flagged views. For an oblique top, look straight down from +Z, with no vertical facade visible. For closure conflicts, match front width and side depth at one scale. ' +
+            'Record a new part_views checkpoint and stop for view_gate revalidation before clay.';
+        } else if (gate?.needs_view_repair === true) {
+          feedback = `View repair limit reached. Build clay using only trusted_geometry_views=${JSON.stringify(gate.trusted_geometry_views || [])}. Exclude the rejected views from geometry and scoring.`;
+        }
       } else if (!pending.length || seen.has(attemptId)) break;
+      if (!repairingViews && (!pending.length || seen.has(attemptId))) break;
       seen.add(attemptId);
+      prevRemaining = verified.remaining.length;
       assertCurrent();
       const result = await execute({part,folder,baseId:base.id,bomId:bom?.id,sequence:pending,total:parts.length,current,feedback});
       assertCurrent();
@@ -108,41 +287,642 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
       // actual attempt, not the restored checkpoint, when detecting stalls.
       attemptId = result?.attemptId || current.id;
       verified = await progress(current);
-      // Only model checkpoints warrant another quality turn. Missing inputs
-      // without a build use the ordinary one-time transport retry.
-      if (!modelStages.includes(verified.asset?.stage)) break;
+      // Continue immediately when a turn recorded verified 2D progress toward
+      // remaining stages (e.g. part_design -> part_views, or a view-gate repair),
+      // without consuming the lane's failure retry budget.
+      const advanced2d = (verified.remaining.length < prevRemaining && verified.remaining.length > 0) ||
+        (repairingViews && verified.asset?.stage === 'part_views' && verified.asset.id !== attemptId) ||
+        (repairingViews && verified.remaining.length > 0 && verified.asset?.stage === 'part_views');
+      if (!advanced2d && !modelStages.includes(verified.asset?.stage)) break;
     }
     if (verified.remaining.length || !verified.asset || verified.asset.partId !== partId) {
       throw Error(`Missing verified stages: ${verified.remaining.join(', ')}`);
     }
+    lineages.set(partId,[...(continuation?.lineage || []),...verified.lineage]);
     paths.set(partId,verified.lineage.map(r=>r.id));
     part.headId = verified.asset.id;
     delete part.error;
   };
-  await runPartPool(parts,limit,processPart,assertCurrent);
-  const retry = parts.filter(p=>p.status==='failed' && !p.exhausted);
-  if (retry.length) await runPartPool(retry,limit,processPart,assertCurrent);
-  const failed = parts.filter(p=>p.status!=='completed');
-  if (failed.length) throw Error('部件未完成，已阻止拼装 / Assembly blocked: '+failed.map(p=>`${p.partId}: ${p.error}`).join('; ').slice(0,1600));
-  assertCurrent();
-  if ((await readSelection(draftDir))?.id !== base.id || (await checkpoint(dir,base.id)).sha256 !== base.sha256) {
-    throw Error('Shared input changed while building parts');
+  const bomById = new Map((bom?.parts || []).map(p => [p.id, p]));
+  const isMirroredInBatch = p => {
+    const srcId = bomById.get(p.partId)?.mirrorOf;
+    if (!srcId || !parts.some(q => q.partId === srcId)) return false;
+    // On a 2D-only replay (e.g. bom -> part_design), there are no 3D mesh stages to mirror.
+    if (spec?.jobs) {
+      return spec.jobs.some(j => j.partId === p.partId && modelStages.includes(j.stage));
+    }
+    return true;
+  };
+  const primaryParts = parts.filter(p => !isMirroredInBatch(p));
+  const mirroredParts = parts.filter(isMirroredInBatch);
+
+  const toBytes = payload => Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8');
+  const normSortPath = p => process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+
+  const withOrderedFileWriteLocks = async (filePaths, fn) => {
+    const unique = [...new Map(filePaths.map(p => [normSortPath(p), p])).entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, p]) => p);
+    const step = idx => idx >= unique.length ? fn() : withFileWriteLock(unique[idx], () => step(idx + 1));
+    return step(0);
+  };
+
+  // Destructive rollback requires a reliable positive inode (`ino > 0`) so cross-process atomic
+  // replacements with identical bytes and coarse/identical timestamps are never misidentified (P1-01).
+  const hasReliableInodeStat = st => Boolean(
+    st && Number.isFinite(st.ino) && st.ino > 0
+  );
+
+  const sameWeakStatIdentity = (a, b) => {
+    if (!a || !b || a.size !== b.size) return false;
+    if (Number.isFinite(a.mtimeMs) && Number.isFinite(b.mtimeMs) &&
+        (a.mtimeMs > 0 || b.mtimeMs > 0) && Math.abs(a.mtimeMs - b.mtimeMs) > 0.001) {
+      return false;
+    }
+    if (Number.isFinite(a.ctimeMs) && Number.isFinite(b.ctimeMs) &&
+        (a.ctimeMs > 0 || b.ctimeMs > 0) && Math.abs(a.ctimeMs - b.ctimeMs) > 0.001) {
+      return false;
+    }
+    if (Number.isFinite(a.birthtimeMs) && Number.isFinite(b.birthtimeMs) &&
+        (a.birthtimeMs > 0 || b.birthtimeMs > 0) && Math.abs(a.birthtimeMs - b.birthtimeMs) > 0.001) {
+      return false;
+    }
+    return true;
+  };
+
+  const sameFileStatIdentity = (a, b) => {
+    if (!hasReliableInodeStat(a) || !hasReliableInodeStat(b)) return false;
+    if (a.ino !== b.ino) return false;
+    if (a.dev && b.dev && a.dev !== b.dev) return false;
+    return sameWeakStatIdentity(a, b);
+  };
+
+  const verifyBaselineSync = (filePath, baselineSnap, {allowWeakWithVerifiedStamp = false} = {}) => {
+    if (!baselineSnap) return true;
+    if ((getFileCommitToken(filePath) || '') !== (baselineSnap.commitToken || '')) return false;
+    let stCur;
+    let bytesCur;
+    try {
+      stCur = fsSync.lstatSync(filePath);
+      if (!stCur.isFile() || stCur.isSymbolicLink()) return false;
+      bytesCur = fsSync.readFileSync(filePath);
+    } catch (e) {
+      return !baselineSnap.exists && e?.code === 'ENOENT';
+    }
+    if (!baselineSnap.exists || !Buffer.isBuffer(baselineSnap.bytes)) return false;
+    if (!bytesCur.equals(baselineSnap.bytes)) return false;
+    if (hasReliableInodeStat(baselineSnap.stat)) {
+      return hasReliableInodeStat(stCur) && sameFileStatIdentity(baselineSnap.stat, stCur);
+    }
+    return allowWeakWithVerifiedStamp && sameWeakStatIdentity(baselineSnap.stat, stCur);
+  };
+
+  const buildVerifyBaselineBeforeRename = (filePath, baselineSnap) => {
+    if (!baselineSnap) return null;
+    if (baselineSnap.exists && hasReliableInodeStat(baselineSnap.stat)) {
+      return () => verifyBaselineSync(filePath, baselineSnap, {allowWeakWithVerifiedStamp: false});
+    }
+    return async () => {
+      const expectedBaseDiskTok = baselineSnap.diskCommitToken || '';
+      const curDiskTok = await readVerifiedCommitStamp(filePath).catch(() => null);
+      if (curDiskTok === null || curDiskTok !== expectedBaseDiskTok) {
+        return {ok: false};
+      }
+      return {
+        ok: true,
+        finalSyncCheck: () => verifyBaselineSync(filePath, baselineSnap, {
+          allowWeakWithVerifiedStamp: Boolean(baselineSnap.exists && !hasReliableInodeStat(baselineSnap.stat)),
+        }),
+      };
+    };
+  };
+
+  if (resume) {
+    // Commit the recovered cursor independently. A stopped pool must still point
+    // at the shared input, and a concurrent selection must never be overwritten.
+    await withWorkspaceCheckpointLock(dir, () => withFileWriteLock(draftSelectedFile, async () => {
+      assertCurrent();
+      choice = {id:base.id,run,stage:base.stage,fingerprint:base.fingerprint,partId:'',partName:'',viewId:base.viewId || null};
+      const bytes = Buffer.from(JSON.stringify(choice));
+      const result = await atomicWriteUnlocked(draftSelectedFile,bytes,{
+        verifyBeforeRename:buildVerifyBaselineBeforeRename(draftSelectedFile,resume.snapshot),
+      });
+      snapDraftSelected = await readOptionalFileSnapshot(draftSelectedFile);
+      if (result?.ownershipLostAfterRename || !snapDraftSelected.bytes?.equals(bytes)) {
+        throw Error('Shared input changed while resuming parts');
+      }
+    }));
+    for (const part of primaryParts) {
+      const plan = resume.plans.get(part.partId);
+      if (plan?.seed?.id && plan.seed.id !== base.id) part.seedId = plan.seed.id;
+      if (!plan?.alreadyCompleted) continue;
+      const {seed,lineage} = plan;
+      if (uuid.test(seed.createdBy)) part.runId = seed.createdBy;
+      part.status = 'completed';
+      part.headId = seed.id;
+      lineages.set(part.partId,lineage);
+    }
   }
-  if (spec) {
-    // The historical replay cursor is serialized in the original route order,
-    // never completion order. The per-part parents still point at the shared base.
-    const pathIds = [...choice.pathIds,...ids.flatMap(id=>paths.get(id))];
-    const merged = {...choice,pathIds,id:pathIds.at(-1)};
-    spec.parallelRuns = parts.map(({partId,runId})=>({partId,runId}));
-    const {asset} = await refinementProgress(spec,run,merged,id=>checkpoint(dir,id));
-    Object.assign(merged,{stage:asset.stage,partId:asset.partId,partName:asset.partName,viewId:asset.viewId,fingerprint:asset.fingerprint});
-    await atomicWrite(path.join(draftDir,'branch.json'),JSON.stringify(spec));
-    await atomicWrite(path.join(draftDir,'selected.json'),JSON.stringify(merged));
+  onState(batch);
+  await runPartPool(primaryParts.filter(p=>p.status!=='completed'),limit,processPart,assertCurrent,p => {
+    if (p.exhausted || p.retried) return false;
+    p.retried = true;
+    return true;
+  });
+  const failedPrimary = primaryParts.filter(p=>p.status!=='completed');
+  if (failedPrimary.length) throw Error('部件未完成，已阻止拼装 / Assembly blocked: '+failedPrimary.map(p=>`${p.partId}: ${p.error}`).join('; ').slice(0,1600));
+
+  const writeCommittedFile = async (filePath, payload, baselineSnapOrCb = null, maybeOnCommitted = null) => {
+    const baselineSnap = typeof baselineSnapOrCb === 'function' ? null : baselineSnapOrCb;
+    const onCommitted = typeof baselineSnapOrCb === 'function' ? baselineSnapOrCb : maybeOnCommitted;
+    const writtenBytes = toBytes(payload);
+    const verifyBeforeRename = buildVerifyBaselineBeforeRename(filePath, baselineSnap);
+    try {
+      const writeRes = verifyBeforeRename
+        ? await withFileWriteLock(filePath, () => atomicWriteUnlocked(filePath, writtenBytes, {verifyBeforeRename}))
+        : await atomicWriteWithToken(filePath, writtenBytes);
+      if (writeRes?.committed === false) {
+        const raceErr = new Error('Shared input changed while building parts');
+        attachCleanupErrors(raceErr, writeRes.cleanupErrors);
+        throw raceErr;
+      }
+      if (writeRes?.ownershipLostAfterRename === true) {
+        throw writeRes.statError || new Error(`Target ${path.basename(filePath)} was replaced externally during publish`);
+      }
+      const {commitSeq, commitToken, stampCommitted, stat, statError} = writeRes;
+      const res = {
+        writtenBytes,
+        commitSeq,
+        commitToken,
+        stampCommitted: stampCommitted !== false,
+        stat,
+        statError,
+      };
+      if (onCommitted) onCommitted(res);
+      return res;
+    } catch (err) {
+      if ((err?.lockReleaseFailedAfterCommit === true || err?.committed === true) &&
+          err?.committedResult?.committed &&
+          err.committedResult.ownershipLostAfterRename !== true &&
+          onCommitted) {
+        onCommitted({
+          writtenBytes,
+          commitSeq: err.committedResult.commitSeq,
+          commitToken: err.committedResult.commitToken,
+          stampCommitted: err.committedResult.stampCommitted !== false,
+          priorDiskCommitToken: err.committedResult.priorDiskCommitToken,
+          stat: err.committedResult.stat,
+          statError: err.committedResult.statError,
+        });
+      }
+      throw err;
+    }
+  };
+
+  const restoreFileSnapshot = async (filePath, entry, cleanupErrors) => {
+    if (!entry?.snap || !entry?.writtenBytes) return;
+    const stampFailed = entry.stampCommitted === false;
+    const expectedMemTok = stampFailed ? '' : (entry.commitToken || '');
+    const expectedDiskTok = stampFailed
+      ? (entry.priorDiskCommitToken ?? entry.snap.diskCommitToken ?? '')
+      : (entry.commitToken || '');
+    if (!entry.stat || (!stampFailed && !expectedMemTok)) {
+      cleanupErrors.push(
+        entry.statError || new Error(`Cannot verify reliable inode identity for ${path.basename(filePath)}`)
+      );
+      return;
+    }
+    try {
+      await withFileWriteLock(filePath, async () => {
+        const verifyOwnedSync = ({allowWeakWithVerifiedStamp = false, onIoError = null} = {}) => {
+          if (getActiveFileWriteCount(filePath) > 0) return false;
+          if (entry.commitSeq !== undefined && getFileWriteCommitSeq(filePath) !== entry.commitSeq) return false;
+          if (!stampFailed && !expectedMemTok) return false;
+          if ((getFileCommitToken(filePath) || '') !== expectedMemTok) return false;
+          let stSync;
+          let curBytesSync;
+          try {
+            stSync = fsSync.lstatSync(filePath);
+            if (!stSync.isFile() || stSync.isSymbolicLink()) return false;
+            curBytesSync = fsSync.readFileSync(filePath);
+          } catch (ioErr) {
+            if (onIoError && ioErr?.code !== 'ENOENT') onIoError(ioErr);
+            return false;
+          }
+          if (!curBytesSync.equals(entry.writtenBytes)) return false;
+          if (hasReliableInodeStat(entry.stat)) {
+            return hasReliableInodeStat(stSync) && sameFileStatIdentity(entry.stat, stSync);
+          }
+          return allowWeakWithVerifiedStamp && sameWeakStatIdentity(entry.stat, stSync);
+        };
+
+        const checkOwnership = async () => {
+          if (hasReliableInodeStat(entry.stat)) {
+            let ioErr = null;
+            const owned = verifyOwnedSync({
+              allowWeakWithVerifiedStamp: false,
+              onIoError: e => { ioErr = e; },
+            });
+            return {owned, error: ioErr};
+          }
+          let diskTok;
+          try {
+            diskTok = await readVerifiedCommitStamp(filePath);
+          } catch (e) {
+            return {owned: false, error: e};
+          }
+          if (diskTok !== expectedDiskTok || (!stampFailed && !diskTok)) {
+            return {owned: false, error: null};
+          }
+          let ioErr = null;
+          const owned = verifyOwnedSync({
+            allowWeakWithVerifiedStamp: true,
+            onIoError: e => { ioErr = e; },
+          });
+          return {owned, error: ioErr};
+        };
+
+        let abortedUnlink = false;
+        const unlinkIfStillOwned = () => removeFileSafe(filePath, {
+          verifyBeforeAttempt: hasReliableInodeStat(entry.stat)
+            ? () => {
+                let ioErr = null;
+                const ok = verifyOwnedSync({
+                  allowWeakWithVerifiedStamp: false,
+                  onIoError: e => { ioErr = e; },
+                });
+                if (!ok && !ioErr) abortedUnlink = true;
+                return {abort: !ok, error: ioErr};
+              }
+            : async () => {
+                let diskTok;
+                try {
+                  diskTok = await readVerifiedCommitStamp(filePath);
+                } catch (e) {
+                  return {abort: true, error: e};
+                }
+                if (diskTok !== expectedDiskTok || (!stampFailed && !diskTok)) {
+                  abortedUnlink = true;
+                  return {abort: true, error: null};
+                }
+                return {
+                  abort: false,
+                  error: null,
+                  finalSyncCheck: () => {
+                    const ok = verifyOwnedSync({allowWeakWithVerifiedStamp: true});
+                    if (!ok) abortedUnlink = true;
+                    return ok;
+                  },
+                };
+              },
+        });
+
+        const preservedErr = () => new Error(
+          `Preserved intervening modification to ${path.basename(filePath)} (inode identity or commit stamp changed)`
+        );
+
+        if (entry.snap.exists) {
+          const initial = await checkOwnership();
+          if (initial.error) {
+            cleanupErrors.push(initial.error);
+            return;
+          }
+          if (!initial.owned) {
+            cleanupErrors.push(preservedErr());
+            return;
+          }
+          try {
+            let preRenameErr = null;
+            const verifyComp = hasReliableInodeStat(entry.stat)
+              ? () => verifyOwnedSync({allowWeakWithVerifiedStamp: false})
+              : async () => {
+                  let diskTok;
+                  try {
+                    diskTok = await readVerifiedCommitStamp(filePath);
+                  } catch (e) {
+                    preRenameErr = e;
+                    return {ok: false};
+                  }
+                  if (diskTok !== expectedDiskTok || (!stampFailed && !diskTok)) {
+                    return {ok: false};
+                  }
+                  return {
+                    ok: true,
+                    finalSyncCheck: () => verifyOwnedSync({allowWeakWithVerifiedStamp: true}),
+                  };
+                };
+            const compRes = await atomicWriteUnlocked(filePath, entry.snap.bytes, {
+              isRollbackRestore: true,
+              verifyBeforeRename: verifyComp,
+            });
+            if (preRenameErr) cleanupErrors.push(preRenameErr);
+            if (compRes?.committed === false) {
+              if (!preRenameErr) cleanupErrors.push(preservedErr());
+              if (Array.isArray(compRes.cleanupErrors)) {
+                cleanupErrors.push(...compRes.cleanupErrors);
+              }
+            }
+          } catch (e) {
+            cleanupErrors.push(e);
+            if (entry.unlinkOnWriteFailure) {
+              const uErr = await unlinkIfStillOwned();
+              if (uErr) cleanupErrors.push(uErr);
+              else if (abortedUnlink) cleanupErrors.push(preservedErr());
+            }
+          }
+        } else {
+          const uErr = await unlinkIfStillOwned();
+          if (uErr) cleanupErrors.push(uErr);
+          else if (abortedUnlink) cleanupErrors.push(preservedErr());
+        }
+      });
+    } catch (lockErr) {
+      // Never perform a lockless destructive rollback when mutual exclusion cannot be acquired!
+      cleanupErrors.push(lockErr);
+    }
+  };
+
+  const rollbackMirrorRecord = async (rec, cleanupErrors, candidateIds = null) => {
+    let coordinated = false;
+    try {
+      await withWorkspaceCheckpointLock(dir, async () => {
+        coordinated = true;
+        if (rec.folder) {
+          branches.delete(rec.runId);
+          if (rec.entrySelected) {
+            await restoreFileSnapshot(path.join(rec.folder, 'selected.json'), rec.entrySelected, cleanupErrors);
+          }
+          if (rec.entryPlacement) {
+            await restoreFileSnapshot(path.join(rec.folder, 'placement.json'), rec.entryPlacement, cleanupErrors);
+          }
+        }
+        const effectiveCandidates = candidateIds || rec.chain.map(m => m.id);
+        const graphRef = await collectWorkspaceReferencedCheckpoints(dir, effectiveCandidates);
+        for (let idx = rec.chain.length - 1; idx >= 0; idx--) {
+          const m = rec.chain[idx];
+          if (graphRef.unverifiable || graphRef.reachable.has(m.id)) {
+            const keepErr = new Error(`Retained committed mirror checkpoint ${m.id} because active lineage still references it`);
+            keepErr.code = 'EBUSY';
+            cleanupErrors.push(keepErr);
+            continue;
+          }
+          audited?.delete(m.id);
+          const rmErr = await rollbackCheckpointDir(dir, m.id);
+          if (rmErr) cleanupErrors.push(rmErr);
+        }
+      }, {timeoutMs: 1000});
+    } catch (coordErr) {
+      cleanupErrors.push(coordErr);
+      if (!coordinated) {
+        const keepErr = new Error('Retained mirror checkpoints because workspace graph coordination lock was unavailable');
+        keepErr.code = 'EBUSY';
+        cleanupErrors.push(keepErr);
+      }
+    }
+    lineages.delete(rec.part.partId);
+    paths.delete(rec.part.partId);
+    rec.part.headId = '';
+    if (rec.part.status === 'completed') {
+      rec.part.status = 'failed';
+      rec.part.error = rec.part.error || 'Rolled back after batch failure';
+    }
+  };
+
+  const committedMirrors = [];
+  const touchedMainFiles = new Map();
+  const pendingCleanupErrors = [];
+
+  try {
+    for (const mp of mirroredParts) {
+      assertCurrent();
+      const meta = bomById.get(mp.partId);
+      const axis = meta?.mirrorAxis || 'x';
+      const srcPart = primaryParts.find(p => p.partId === meta.mirrorOf);
+      const mpJobs = spec?.jobs?.filter(j => j.partId === mp.partId && modelStages.includes(j.stage));
+      const wantedStages = mpJobs?.length ? mpJobs.map(j => j.stage) : null;
+      const allSrcSteps = (lineages.get(srcPart?.partId) || []).filter(r => modelStages.includes(r.stage));
+      const srcSteps = wantedStages
+        ? wantedStages.map(st => allSrcSteps.find(r => r.stage === st)).filter(Boolean)
+        : resume ? modelStages.map(stage=>allSrcSteps.findLast(s=>s.stage===stage)).filter(Boolean) : allSrcSteps;
+      if (!srcPart || !srcSteps.length || (wantedStages && srcSteps.length !== wantedStages.length)) {
+        mp.status = 'failed';
+        mp.error = `Missing primary mirror source or stages: ${meta?.mirrorOf}`;
+        continue;
+      }
+      mp.status = 'running';
+      onState(batch);
+      const mirroredChain = [];
+      let mirrorBranchFolder = '';
+      let snapMirrorSelected = null;
+      let snapMirrorPlacement = null;
+      let writtenMirrorPlacement = null;
+      let writtenMirrorSelected = null;
+      try {
+        const plan = {checkpointId:base.id,partId:mp.partId,partName:mp.partName,parallelPart:true,sequence:srcSteps.map(s=>s.stage)};
+        const {folder} = await prepareBranch(dir,mp.runId,plan,base);
+        mirrorBranchFolder = folder;
+        snapMirrorSelected = await readOptionalFileSnapshot(path.join(folder, 'selected.json'));
+        snapMirrorPlacement = await readOptionalFileSnapshot(path.join(folder, 'placement.json'));
+        await savePolicy(folder,mp.runId,settings);
+        branches.set(mp.runId,folder);
+        let parentId = base.id;
+        for (const step of srcSteps) {
+          assertCurrent();
+          const mirrored = await mirror({
+            dir, run: mp.runId, sourceId: step.id, partId: mp.partId,
+            partName: mp.partName, parentId, axis, policy: settings,
+          });
+          audited?.add(mirrored.id);
+          mirroredChain.push(mirrored);
+          parentId = mirrored.id;
+        }
+        const lastMirrored = mirroredChain.at(-1);
+        const srcFolder = branches.get(srcPart.runId) || path.join(dir,`refine-${srcPart.runId}`);
+        const reflectedPlacement = mirrorPlacement(await readDraftPlacement(srcFolder), axis);
+        await writeCommittedFile(
+          path.join(folder, 'placement.json'),
+          JSON.stringify(reflectedPlacement, null, 2),
+          snapMirrorPlacement,
+          res => { writtenMirrorPlacement = res; }
+        );
+        await writeCommittedFile(
+          path.join(folder, 'selected.json'),
+          JSON.stringify({
+            id: lastMirrored.id, run: mp.runId, stage: lastMirrored.stage, fingerprint: lastMirrored.fingerprint,
+            partId: mp.partId, partName: mp.partName, viewId: null,
+          }),
+          snapMirrorSelected,
+          res => { writtenMirrorSelected = res; }
+        );
+        committedMirrors.push({
+          part: mp,
+          runId: mp.runId,
+          folder,
+          entrySelected: {snap: snapMirrorSelected, ...writtenMirrorSelected, unlinkOnWriteFailure: true},
+          entryPlacement: {snap: snapMirrorPlacement, ...writtenMirrorPlacement},
+          chain: [...mirroredChain],
+        });
+        lineages.set(mp.partId,mirroredChain);
+        paths.set(mp.partId,mirroredChain.map(r=>r.id));
+        mp.headId = lastMirrored.id;
+        mp.status = 'completed';
+        onState(batch);
+      } catch (err) {
+        if (Array.isArray(err?.cleanupErrors)) pendingCleanupErrors.push(...err.cleanupErrors);
+        await rollbackMirrorRecord({
+          part: mp,
+          runId: mp.runId,
+          folder: mirrorBranchFolder,
+          entrySelected: writtenMirrorSelected
+            ? {snap: snapMirrorSelected, ...writtenMirrorSelected, unlinkOnWriteFailure: true}
+            : null,
+          entryPlacement: writtenMirrorPlacement
+            ? {snap: snapMirrorPlacement, ...writtenMirrorPlacement}
+            : null,
+          chain: mirroredChain,
+        }, pendingCleanupErrors);
+        mp.status = 'failed';
+        mp.error = String(err?.message || err).slice(0,320);
+        onState(batch);
+      }
+    }
+    const failed = parts.filter(p=>p.status!=='completed');
+    if (failed.length) throw Error('部件未完成，已阻止拼装 / Assembly blocked: '+failed.map(p=>`${p.partId}: ${p.error}`).join('; ').slice(0,1600));
+
+    assertCurrent();
+    const matchesSnap = (cur, snap) => {
+      if (cur.exists !== snap.exists) return false;
+      if ((cur.commitToken || '') !== (snap.commitToken || '')) return false;
+      if ((cur.diskCommitToken || '') !== (snap.diskCommitToken || '')) return false;
+      if (!snap.exists) return true;
+      if (!cur.bytes.equals(snap.bytes)) return false;
+      if (hasReliableInodeStat(snap.stat) || hasReliableInodeStat(cur.stat)) {
+        return sameFileStatIdentity(snap.stat, cur.stat);
+      }
+      // On synthetic ino=0 filesystems, still check timestamps in addition to `commitToken` + `bytes`!
+      if (Number.isFinite(snap.stat?.mtimeMs) && Number.isFinite(cur.stat?.mtimeMs) &&
+          Math.abs(cur.stat.mtimeMs - snap.stat.mtimeMs) > 0.001) {
+        return false;
+      }
+      if (Number.isFinite(snap.stat?.ctimeMs) && Number.isFinite(cur.stat?.ctimeMs) &&
+          Math.abs(cur.stat.ctimeMs - snap.stat.ctimeMs) > 0.001) {
+        return false;
+      }
+      if (Number.isFinite(snap.stat?.birthtimeMs) && Number.isFinite(cur.stat?.birthtimeMs) &&
+          Math.abs(cur.stat.birthtimeMs - snap.stat.birthtimeMs) > 0.001) {
+        return false;
+      }
+      return true;
+    };
+
+    const verifySharedBaselineUnchanged = async () => {
+      const latestChoice = await readSelection(draftDir);
+      if (latestChoice?.id !== base.id || latestChoice?.run !== choice.run ||
+          JSON.stringify(latestChoice?.pathIds ?? null) !== JSON.stringify(choice.pathIds ?? null)) {
+        throw Error('Shared input changed while building parts');
+      }
+      if (!matchesSnap(await readOptionalFileSnapshot(draftSelectedFile), snapDraftSelected)) {
+        throw Error('Shared input changed while building parts');
+      }
+      if (spec && snapDraftBranch && !matchesSnap(await readOptionalFileSnapshot(draftBranchFile), snapDraftBranch)) {
+        throw Error('Shared input changed while building parts');
+      }
+      if (assemble && snapJoinRun && !matchesSnap(await readOptionalFileSnapshot(joinRunFile), snapJoinRun)) {
+        throw Error('Shared input changed while building parts');
+      }
+      if (assemble && !spec && snapJoinMain && !matchesSnap(await readOptionalFileSnapshot(joinMainFile), snapJoinMain)) {
+        throw Error('Shared input changed while building parts');
+      }
+      if ((await checkpoint(dir,base.id)).sha256 !== base.sha256) {
+        throw Error('Shared input changed while building parts');
+      }
+    };
+    await verifySharedBaselineUnchanged();
+
+    let merged = null;
+    if (spec) {
+      // If a replay BOM newly converted a historical part to mirrorOf, drop its obsolete 2D jobs
+      // so the replay cursor aligns 1:1 with the derived 3D mirrored chain.
+      if (mirroredParts.length && Array.isArray(spec.jobs)) {
+        const mirroredIds = new Set(mirroredParts.map(p => p.partId));
+        spec.jobs = spec.jobs.filter(j => !mirroredIds.has(j.partId) || modelStages.includes(j.stage));
+        spec.sequence = spec.jobs.map(j => j.stage);
+      }
+      // The historical replay cursor is serialized in the original route order,
+      // never completion order. The per-part parents still point at the shared base.
+      const pathIds = [...choice.pathIds,...ids.flatMap(id=>paths.get(id))];
+      merged = {...choice,pathIds,id:pathIds.at(-1)};
+      spec.parallelRuns = parts.map(({partId,runId})=>({partId,runId}));
+      const {asset} = await refinementProgress(spec,run,merged,id=>checkpoint(dir,id));
+      Object.assign(merged,{stage:asset.stage,partId:asset.partId,partName:asset.partName,viewId:asset.viewId,fingerprint:asset.fingerprint});
+    }
+    const seeded = (assemble && !spec)
+      ? await Promise.all(parts.map(async ({partId,headId,runId}) => {
+          const folder = branches.get(runId) || path.join(dir,`refine-${runId}`);
+          return {partId,id:headId,...(await readDraftPlacement(folder))};
+        }))
+      : null;
+
+    const commitLockTargets = [
+      draftSelectedFile,
+      ...(spec ? [draftBranchFile] : []),
+      ...(assemble ? [joinRunFile, ...(!spec ? [joinMainFile] : [])] : []),
+    ];
+    await withWorkspaceCheckpointLock(dir, async () => {
+      await withOrderedFileWriteLocks(commitLockTargets, async () => {
+        // Re-check cancellation AND re-verify ALL target baselines (`selected.json`, `branch.json`,
+        // `join-<run>.json`, `join.json`) inside the acquired lock set right before publication (`Round 49 P2-04` & `P1-02`)!
+        assertCurrent();
+        await verifySharedBaselineUnchanged();
+        assertCurrent();
+        if (spec) {
+          await writeCommittedFile(draftBranchFile, JSON.stringify(spec), snapDraftBranch, res => {
+            touchedMainFiles.set(draftBranchFile, {snap: snapDraftBranch, ...res});
+          });
+          await writeCommittedFile(draftSelectedFile, JSON.stringify(merged), snapDraftSelected, res => {
+            touchedMainFiles.set(draftSelectedFile, {snap: snapDraftSelected, ...res, unlinkOnWriteFailure: true});
+          });
+        }
+        if (assemble) {
+          await writeCommittedFile(joinRunFile, JSON.stringify(parts.map(({partId, headId}) => ({partId, headId}))), snapJoinRun, res => {
+            touchedMainFiles.set(joinRunFile, {snap: snapJoinRun, ...res});
+          });
+          if (!spec) {
+            await writeCommittedFile(joinMainFile, JSON.stringify({parts: seeded}, null, 2), snapJoinMain, res => {
+              touchedMainFiles.set(joinMainFile, {snap: snapJoinMain, ...res});
+            });
+          }
+        }
+      });
+    });
+    return {...batch,assemble};
+  } catch (err) {
+    if (spec && origSpecSnapshot) {
+      for (const k of Object.keys(spec)) delete spec[k];
+      Object.assign(spec, origSpecSnapshot);
+    }
+    const allBatchMirrorIds = committedMirrors.flatMap(cm => cm.chain.map(m => m.id));
+    let coordinatedRollback = false;
+    try {
+      await withWorkspaceCheckpointLock(dir, async () => {
+        coordinatedRollback = true;
+        for (const [fp, entry] of [...touchedMainFiles.entries()].reverse()) {
+          await restoreFileSnapshot(fp, entry, pendingCleanupErrors);
+        }
+        for (const cm of [...committedMirrors].reverse()) {
+          await rollbackMirrorRecord(cm, pendingCleanupErrors, allBatchMirrorIds);
+        }
+      }, {timeoutMs: 1000});
+    } catch (coordErr) {
+      pendingCleanupErrors.push(coordErr);
+      if (!coordinatedRollback) {
+        for (const [fp, entry] of [...touchedMainFiles.entries()].reverse()) {
+          await restoreFileSnapshot(fp, entry, pendingCleanupErrors);
+        }
+      }
+    }
+    if (committedMirrors.length) onState(batch);
+    attachCleanupErrors(err, pendingCleanupErrors);
+    throw err;
   }
-  const assemble = !spec || spec.sequence.includes('assembly');
-  if (assemble) {
-    await atomicWrite(path.join(draftDir,`join-${run}.json`),JSON.stringify(parts.map(({partId,headId})=>({partId,headId}))));
-    if (!spec) await atomicWrite(path.join(draftDir,'join.json'),JSON.stringify({parts:parts.map(({partId,headId})=>({partId,id:headId,position:[0,0,0],rotation:[0,0,0],scale:1}))},null,2));
-  }
-  return {...batch,assemble};
 }

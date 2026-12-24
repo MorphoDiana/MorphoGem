@@ -188,3 +188,97 @@ test('explicit image routes use only selected profiles and advance only on confi
   await assert.rejects(run(apis,[200],'codex'),/already attempted/);
   assert.equal(await calls(),'');
 });
+
+test('nested antigravity brain paths and multiline 503 retries preserve failover',async t=>{
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(),'mg-image-nested-'));
+  const env = {...process.env};
+  t.after(async()=>{
+    for (const k of Object.keys(process.env)) if (!(k in env)) delete process.env[k];
+    Object.assign(process.env,env);
+    await fs.rm(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  const home = path.join(dir,'home');
+  const nestedId = '08ff30a7-bba6-422a-8061-f791308eaa9c';
+  const outerId = 'ca2c3be0-8cd2-4e80-b09e-7b2cbe7dfdb5';
+  const nestedBrain = path.join(home,'.gemini','antigravity-cli','brain',nestedId);
+  await fs.mkdir(nestedBrain,{recursive:true});
+  const png = Buffer.from(encodeRgbaPng(40,40,new Uint8Array(40*40*4).fill(220)));
+  await fs.writeFile(path.join(dir,'source.png'),png);
+  const bin = path.join(dir,'agy-nested.mjs');
+  await fs.writeFile(bin,`import fs from 'node:fs/promises'; import path from 'node:path';
+    for await (const c of process.stdin) {}
+    const countFile = path.join(${JSON.stringify(dir)},'attempt-count');
+    const c = Number(await fs.readFile(countFile,'utf8').catch(()=>'0')) + 1;
+    await fs.writeFile(countFile,String(c));
+    const mode = process.env.NESTED_MODE;
+    console.log(JSON.stringify({event:'init',init:{conversation_id:${JSON.stringify(outerId)}}}));
+    if (mode === 'nested_ok') {
+      const target = path.join(${JSON.stringify(nestedBrain)},'gen.png');
+      await fs.writeFile(target,Buffer.from(${JSON.stringify(png.toString('base64'))},'base64'));
+      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:target}}));
+    } else if (mode === '503_then_empty') {
+      if (c === 1) {
+        console.log(JSON.stringify({event:'step_update',step_update:{step_index:1,text_delta:'Encountered error in tool execution: image failed to generate: HTTP '}}));
+        console.log(JSON.stringify({event:'step_update',step_update:{step_index:1,text_delta:'503 No capacity\\n'}}));
+        console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'Stopped without retrying.'}}));
+      } else {
+        console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'No output produced'}}));
+      }
+    } else if (mode === '429_then_401') {
+      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'HTTP 429 Too Many Requests\\nHTTP 401 Unauthorized'}}));
+    } else if (mode === '503_then_401') {
+      if (c === 1) {
+        console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'HTTP 503 Service Unavailable'}}));
+      } else {
+        console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'HTTP 401 Unauthorized'}}));
+      }
+    } else if (mode === 'streamed_nested_ok') {
+      const target = path.join(${JSON.stringify(nestedBrain)},'gen2.png');
+      await fs.writeFile(target,Buffer.from(${JSON.stringify(png.toString('base64'))},'base64'));
+      console.log(JSON.stringify({event:'step_update',step_update:{step_index:2,content:'Saved to ' + target}}));
+      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'Completed.'}}));
+    }`);
+  Object.assign(process.env,{
+    USERPROFILE:home,HOME:home,MORPHOGEM_IMAGE_ROOT:dir,
+    MORPHOGEM_SETTINGS_FILE:path.join(dir,'settings.json'),CODEX_HOME:dir,
+  });
+  await aiKeys('save',{id:'gemini_image',enabled:true,apiKey:'fake-gemini'});
+  t.mock.method(globalThis,'fetch',async()=>Response.json({candidates:[{content:{parts:[{inlineData:{data:png.toString('base64')}}]}}]}));
+  await fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({
+    activeCli:'antigravity',
+    profiles:{antigravity:{path:bin,model:'m'}},
+    images:['cli:antigravity','api:gemini_image'],
+  }));
+
+  process.env.NESTED_MODE = 'nested_ok';
+  const m1 = path.join(dir,'r1.json');
+  await fs.writeFile(m1,JSON.stringify({prompt:'view',references:['source.png'],output:'o1.png'}));
+  const r1 = await generateImage('configured',m1);
+  assert.equal(r1.channel,'antigravity');
+
+  await fs.rm(path.join(nestedBrain,'gen.png'),{force:true});
+  await fs.writeFile(path.join(dir,'attempt-count'),'0');
+  process.env.NESTED_MODE = '503_then_empty';
+  const m2 = path.join(dir,'r2.json');
+  await fs.writeFile(m2,JSON.stringify({prompt:'view',references:['source.png'],output:'o2.png'}));
+  const r2 = await generateImage('configured',m2);
+  assert.equal(r2.channel,'gemini_image');
+
+  process.env.NESTED_MODE = '429_then_401';
+  const m3 = path.join(dir,'r3.json');
+  await fs.writeFile(m3,JSON.stringify({prompt:'view',references:['source.png'],output:'o3.png'}));
+  await assert.rejects(generateImage('configured',m3),/returned no image/);
+
+  process.env.NESTED_MODE = 'streamed_nested_ok';
+  const m4 = path.join(dir,'r4.json');
+  await fs.writeFile(m4,JSON.stringify({prompt:'view',references:['source.png'],output:'o4.png'}));
+  const r4 = await generateImage('configured',m4);
+  assert.equal(r4.channel,'antigravity');
+
+  await fs.rm(path.join(nestedBrain,'gen2.png'),{force:true});
+  await fs.writeFile(path.join(dir,'attempt-count'),'0');
+  process.env.NESTED_MODE = '503_then_401';
+  const m5 = path.join(dir,'r5.json');
+  await fs.writeFile(m5,JSON.stringify({prompt:'view',references:['source.png'],output:'o5.png'}));
+  await assert.rejects(generateImage('configured',m5),/terminal error/);
+});

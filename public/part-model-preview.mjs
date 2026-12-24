@@ -30,6 +30,9 @@ const VIEW_LABELS = Object.freeze({
   back: '背视图',
   top: '顶视图',
   bottom: '底视图',
+  iso: '斜视图',
+  iso_back: '背斜视',
+  underside: '底斜视',
   design: '细化母版',
   board: '打分拼图',
 });

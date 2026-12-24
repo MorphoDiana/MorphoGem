@@ -99,6 +99,127 @@ def _detect_unpunched_white_pockets(rgba_u8: np.ndarray) -> Tuple[int, int]:
     return pocket_count, total_white_px
 
 
+def _fill_enclosed_holes(mask: np.ndarray) -> np.ndarray:
+    """Fill all interior holes not connected to the 2D canvas border."""
+    h, w = mask.shape[:2]
+    inv = (~mask).astype(np.uint8)
+    num, labels = cv2.connectedComponents(inv, connectivity=4)
+    if num <= 1:
+        return mask.copy()
+    border_labels = set(np.unique(labels[0, :])) | set(np.unique(labels[-1, :])) | set(np.unique(labels[:, 0])) | set(np.unique(labels[:, -1]))
+    border_labels.discard(0)
+    outer_bg = np.isin(labels, list(border_labels))
+    return ~outer_bg
+
+
+def _filter_micro_holes(mask: np.ndarray, min_hole_px: int = 36) -> np.ndarray:
+    """Fill tiny sub-threshold interior pinholes while preserving real openings >= min_hole_px."""
+    holes = _fill_enclosed_holes(mask) & (~mask)
+    if not holes.any():
+        return mask.copy()
+    num, lbl, stats, _ = cv2.connectedComponentsWithStats(holes.astype(np.uint8), connectivity=4)
+    out = mask.copy()
+    for idx in range(1, num):
+        if int(stats[idx, cv2.CC_STAT_AREA]) < min_hole_px:
+            out |= (lbl == idx)
+    return out
+
+
+def _segment_opaque_foreground(comp: np.ndarray) -> np.ndarray:
+    """Segment foreground from an opaque studio backdrop using border-connected flood-fill.
+
+    Prevents mid-gray (#787878/#808080) studio backgrounds from punching thousands of
+    Swiss-cheese holes into steel/gray metallic subjects while still cutting out genuine
+    large uniform enclosed background apertures (such as open gates or arches).
+    """
+    h, w = comp.shape[:2]
+    cf = comp.astype(np.float32)
+    b = max(1, min(4, h // 16, w // 16))
+    border_pixels = np.concatenate(
+        [
+            cf[:b, :, :].reshape(-1, 3),
+            cf[-b:, :, :].reshape(-1, 3),
+            cf[:, :b, :].reshape(-1, 3),
+            cf[:, -b:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg_init = np.median(border_pixels, axis=0)
+    b_dist = np.linalg.norm(border_pixels - bg_init[None, :], axis=1)
+    inliers = border_pixels[b_dist <= 36.0]
+    if len(inliers) >= 16:
+        bg_c = np.median(inliers, axis=0)
+        bg_std = float(np.std(np.linalg.norm(inliers - bg_c[None, :], axis=1)))
+    else:
+        bg_c = bg_init
+        bg_std = 4.0
+
+    dist = np.linalg.norm(cf - bg_c[None, None, :], axis=2)
+    tol = max(22.0, min(34.0, 18.0 + 2.5 * bg_std))
+
+    # Detect crisp object silhouette boundaries so soft neutral floor shadows merge with outer bg
+    gray = cv2.cvtColor(comp, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gray_blur = cv2.GaussianBlur(gray, (3, 3), 0.8)
+    gx = cv2.Sobel(gray_blur, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray_blur, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.hypot(gx, gy)
+
+    sat = np.max(cf, axis=2) - np.min(cf, axis=2)
+    bg_sat = float(np.max(bg_c) - np.min(bg_c))
+    bg_lum = float(bg_c.mean())
+    lum = cf.mean(axis=2)
+    soft_shadow = (
+        (bg_sat <= 16.0)
+        & (np.abs(sat - bg_sat) <= 12.0)
+        & (lum <= bg_lum + 4.0)
+        & (dist <= 46.0)
+        & (grad <= 10.0)
+    )
+    bg_cand = (dist <= tol) | soft_shadow
+
+    num, labels = cv2.connectedComponents(bg_cand.astype(np.uint8), connectivity=4)
+    border_labels = (
+        set(np.unique(labels[0, :]))
+        | set(np.unique(labels[-1, :]))
+        | set(np.unique(labels[:, 0]))
+        | set(np.unique(labels[:, -1]))
+    )
+    border_labels.discard(0)
+    if not border_labels:
+        return dist > 22.0
+
+    outer_bg = np.isin(labels, list(border_labels))
+
+    # Cut out genuine uniform studio-backdrop enclosed apertures (including repeated grille openings)
+    # while ignoring shaded gray metallic armor facets.
+    aperture_cand = (~outer_bg) & (dist <= 7.5)
+    min_ap_area = max(36, int(h * w * 0.00018))
+    if int(aperture_cand.sum()) >= min_ap_area:
+        ap_num, ap_lbl, ap_stats, _ = cv2.connectedComponentsWithStats(aperture_cand.astype(np.uint8), connectivity=4)
+        k_ring = np.ones((3, 3), dtype=np.uint8)
+        for idx in range(1, ap_num):
+            area = int(ap_stats[idx, cv2.CC_STAT_AREA])
+            if area < min_ap_area:
+                continue
+            x0 = max(0, int(ap_stats[idx, cv2.CC_STAT_LEFT]) - 2)
+            y0 = max(0, int(ap_stats[idx, cv2.CC_STAT_TOP]) - 2)
+            x1 = min(w, int(ap_stats[idx, cv2.CC_STAT_LEFT] + ap_stats[idx, cv2.CC_STAT_WIDTH]) + 2)
+            y1 = min(h, int(ap_stats[idx, cv2.CC_STAT_TOP] + ap_stats[idx, cv2.CC_STAT_HEIGHT]) + 2)
+            sub_ap = ap_lbl[y0:y1, x0:x1] == idx
+            if float(dist[y0:y1, x0:x1][sub_ap].mean()) > 5.5:
+                continue
+            if float(gray[y0:y1, x0:x1][sub_ap].std()) > 3.0:
+                continue
+            ring = (cv2.dilate(sub_ap.astype(np.uint8), k_ring) > 0) & (~sub_ap)
+            if ring.any() and float(np.median(grad[y0:y1, x0:x1][ring])) >= 16.0:
+                outer_bg[y0:y1, x0:x1] |= sub_ap
+
+    fg = ~outer_bg
+    if int(fg.sum()) < 20:
+        return dist > 22.0
+    return fg
+
+
 def _extract_raw_rgba(path: str) -> Tuple[np.ndarray, np.ndarray]:
     """Load RGBA image and return `(comp_rgb_u8, mask_bool)` composited onto neutral studio gray (236, 238, 244)."""
     im = Image.open(path).convert("RGBA")
@@ -110,8 +231,7 @@ def _extract_raw_rgba(path: str) -> Tuple[np.ndarray, np.ndarray]:
         comp = np.clip(arr[:, :, :3].astype(np.float32) * a + bg * (1.0 - a), 0, 255).astype(np.uint8)
     else:
         comp = arr[:, :, :3]
-        bg_c = np.median(np.array([comp[0, 0], comp[0, -1], comp[-1, 0], comp[-1, -1]], dtype=np.float32), axis=0)
-        mask = np.linalg.norm(comp.astype(np.float32) - bg_c[None, None, :], axis=2) > 22.0
+        mask = _segment_opaque_foreground(comp)
     return comp, mask
 
 
@@ -181,6 +301,7 @@ def _compute_caliper_profile_audit(
     ref_mask: np.ndarray,
     ren_mask: np.ndarray,
     n_slices: int = 16,
+    dead_zone: int = 0,
 ) -> Tuple[float, List[dict]]:
     """Slice bounding box into `n_slices` horizontal rows and measure exact left/right edge
     & width discrepancy between Reference and 3D render.
@@ -222,7 +343,7 @@ def _compute_caliper_profile_audit(
         d_left = ml - rl    # negative -> 3D sticks out LEFT; positive -> 3D missing on LEFT
         d_right = mr - rr   # positive -> 3D sticks out RIGHT; negative -> 3D missing on RIGHT
         d_width = (mr - ml) - (rr - rl)
-        norm_err = (abs(d_left) + abs(d_right)) / float(max(20, span_w))
+        norm_err = sum(max(0, abs(d) - dead_zone) for d in (d_left, d_right)) / float(max(20, span_w))
         errs.append(min(1.0, norm_err * 2.2))
 
         if abs(d_left) >= 5 or abs(d_right) >= 5:
@@ -342,6 +463,52 @@ def _compute_surface_shading_map(
     return surface_shading_pct, surf_err_map, rg_u8, mg_u8
 
 
+def _compute_paint_chroma_weight(
+    ref_rgb: np.ndarray,
+    ren_rgb: np.ndarray,
+    inner: np.ndarray,
+) -> Tuple[bool, np.ndarray, np.ndarray]:
+    """Detect colored-reference vs monochrome-clay evaluation and locate pure paint/albedo chroma transitions.
+
+    Returns `(cross_domain_clay, paint_edge_mask, surf_paint_weight)` so painted stripes/emissives
+    on colored concept blueprints do not falsely penalize untextured clay geometry, while keeping
+    achromatic 3D relief and flat-blank checks strictly active.
+    """
+    h, w = inner.shape[:2]
+    if int(inner.sum()) < 64:
+        return False, np.zeros((h, w), dtype=bool), np.ones((h, w), dtype=np.float32)
+
+    ref_lab = cv2.cvtColor(ref_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    ren_lab = cv2.cvtColor(ren_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    ref_chroma = np.hypot(ref_lab[:, :, 1] - 128.0, ref_lab[:, :, 2] - 128.0)
+    ren_chroma = np.hypot(ren_lab[:, :, 1] - 128.0, ren_lab[:, :, 2] - 128.0)
+
+    ren_c90 = float(np.percentile(ren_chroma[inner], 90))
+    ref_c90 = float(np.percentile(ref_chroma[inner], 90))
+    if not (ren_c90 < 6.0 and ref_c90 > 10.0):
+        return False, np.zeros((h, w), dtype=bool), np.ones((h, w), dtype=np.float32)
+
+    ab_a = cv2.GaussianBlur(ref_lab[:, :, 1], (3, 3), 0.8)
+    ab_b = cv2.GaussianBlur(ref_lab[:, :, 2], (3, 3), 0.8)
+    c_grad = np.hypot(cv2.Sobel(ab_a, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(ab_a, cv2.CV_32F, 0, 1, ksize=3)) + np.hypot(
+        cv2.Sobel(ab_b, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(ab_b, cv2.CV_32F, 0, 1, ksize=3)
+    )
+    paint_edge = inner & (c_grad >= 18.0)
+    paint_edge_dil = cv2.dilate(paint_edge.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)) > 0
+    # Attenuate local surface-shading error along strong paint/emissive color transitions
+    c_smooth = cv2.GaussianBlur(c_grad, (9, 9), 2.0)
+    surf_weight = 1.0 - 0.55 * np.clip((c_smooth - 8.0) / 36.0, 0.0, 1.0)
+    return True, paint_edge_dil, surf_weight.astype(np.float32)
+
+
+def _silhouette_match(ref_mask, ren_mask, radius):
+    band = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1, 2*radius+1))
+    missing = ref_mask & (cv2.dilate(ren_mask.astype(np.uint8), band) == 0)
+    extra = ren_mask & (cv2.dilate(ref_mask.astype(np.uint8), band) == 0)
+    unmatched = int(missing.sum() + extra.sum())
+    return round(100 * (1 - unmatched / max(1, int((ref_mask | ren_mask).sum()))), 1)
+
+
 def score_strict_structure_view(
     view_name: str,
     ref_path: str,
@@ -354,21 +521,41 @@ def score_strict_structure_view(
     """Compute brutally strict pure-geometry + structure-tensor + regional surface structural metrics (V3)."""
     raw_ref_rgba = np.array(Image.open(ref_path).convert("RGBA"), dtype=np.uint8)
     unpunched_white_cnt, unpunched_white_px = _detect_unpunched_white_pockets(raw_ref_rgba)
-    ref_gray, ref_mask, _ = _load_rgba_and_gray(ref_path, size=(eval_size, eval_size), normalize_bbox=normalize_bbox)
-    ren_gray, ren_mask, _ = _load_rgba_and_gray(ren_path, size=(eval_size, eval_size), normalize_bbox=normalize_bbox)
+    ref_gray, ref_mask, ref_rgb = _load_rgba_and_gray(ref_path, size=(eval_size, eval_size), normalize_bbox=normalize_bbox)
+    ren_gray, ren_mask, ren_rgb = _load_rgba_and_gray(ren_path, size=(eval_size, eval_size), normalize_bbox=normalize_bbox)
     h, w = ref_mask.shape
 
+    # Identify enclosed reference apertures (e.g. front gate archway) that are legitimately
+    # occluded by recessed rear walls in 3D, verified by matching 3D doorway frame edges.
+    ref_outer = _fill_enclosed_holes(ref_mask)
+    ref_apertures = ref_outer & (~ref_mask)
+    valid_occluded = np.zeros_like(ref_mask, dtype=bool)
+    if int((ref_apertures & ren_mask).sum()) >= 64:
+        ren_frame_edges = cv2.Canny(cv2.GaussianBlur(ren_gray, (3, 3), 0.7), 36, 105) > 0
+        ren_frame_near = cv2.dilate(ren_frame_edges.astype(np.uint8), np.ones((7, 7), dtype=np.uint8)) > 0
+        ap_num, ap_lbl, ap_stats, _ = cv2.connectedComponentsWithStats(ref_apertures.astype(np.uint8), connectivity=4)
+        k_ring = np.ones((3, 3), dtype=np.uint8)
+        for idx in range(1, ap_num):
+            if int(ap_stats[idx, cv2.CC_STAT_AREA]) < 64:
+                continue
+            ap = ap_lbl == idx
+            ring = (cv2.dilate(ap.astype(np.uint8), k_ring) > 0) & (~ap) & ref_mask
+            if int(ring.sum()) >= 12 and float(ren_frame_near[ring].mean()) >= 0.45:
+                valid_occluded |= ap & ren_mask
+
+    eval_ref_mask = ref_mask | valid_occluded
+
     # 1. Strict Outer Silhouette IoU
-    sil_iou = compute_iou(ref_mask, ren_mask)
+    sil_iou = compute_iou(eval_ref_mask, ren_mask)
     sil_pct = round(sil_iou * 100.0, 1)
 
-    ref_only = ref_mask & (~ren_mask)
-    ren_only = ren_mask & (~ref_mask)
-    inter = ref_mask & ren_mask
+    ref_only = eval_ref_mask & (~ren_mask)
+    ren_only = ren_mask & (~eval_ref_mask)
+    inter = eval_ref_mask & ren_mask
 
-    # 2. Boundary HD95 (95th-percentile Hausdorff Distance) & Strict 2px Boundary F1
-    bnd_ref = extract_boundary_edges(ref_mask)
-    bnd_ren = extract_boundary_edges(ren_mask)
+    # 2. Boundary HD95 & Strict 2px Boundary F1 (symmetric micro-hole filtering on both masks)
+    bnd_ref = extract_boundary_edges(_filter_micro_holes(eval_ref_mask, min_hole_px=36))
+    bnd_ren = extract_boundary_edges(_filter_micro_holes(ren_mask, min_hole_px=36))
     if np.any(bnd_ref) and np.any(bnd_ren):
         dt_ref = compute_distance_field(bnd_ref, max_dist=120.0)
         dt_ren = compute_distance_field(bnd_ren, max_dist=120.0)
@@ -382,36 +569,59 @@ def score_strict_structure_view(
     else:
         hd95, bnd_chamfer, bnd_f1_2px = 99.0, 99.0, 0.0
 
-    hd95_score = max(0.0, min(100.0, (1.0 - hd95 / 25.0) * 100.0))
+    if hd95 <= 18.0:
+        hd95_score = max(0.0, min(100.0, (1.0 - (hd95 / 18.0) * 0.72) * 100.0))
+    else:
+        hd95_score = max(0.0, min(28.0, 28.0 * math.exp(-(hd95 - 18.0) / 32.0)))
     bnd_2px_pct = round(bnd_f1_2px * 100.0, 1)
 
     # 3. 16-Slice Caliper Width & Position Profile Audit
-    caliper_pct, worst_slices = _compute_caliper_profile_audit(ref_mask, ren_mask, n_slices=16)
+    caliper_pct, worst_slices = _compute_caliper_profile_audit(eval_ref_mask, ren_mask, n_slices=16)
+    radius = max(1, round(3 * eval_size / 512))
+    radius6 = max(2, round(6 * eval_size / 512))
+    sil_match = _silhouette_match(eval_ref_mask, ren_mask, radius)
+    sil_match6 = _silhouette_match(eval_ref_mask, ren_mask, radius6)
+    relaxed_caliper, _ = _compute_caliper_profile_audit(eval_ref_mask, ren_mask, dead_zone=radius)
 
     # 4. Pure-Surface Shading / Curvature / Reflection Continuity + Internal Structural Edges (Missed AND Extra Hard Creases!)
     k_er = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-    inner = cv2.erode(inter.astype(np.uint8), k_er) > 0
+    inner = cv2.erode((ref_mask & ren_mask).astype(np.uint8), k_er) > 0
     if inner.sum() < 40:
-        inner = inter
+        inner = ref_mask & ren_mask
+
+    cross_domain_clay, paint_edge_mask, surf_paint_weight = _compute_paint_chroma_weight(ref_rgb, ren_rgb, inner)
 
     surface_shading_pct, surf_err_map, rg_n, mg_n = _compute_surface_shading_map(
         ref_gray, ren_gray, ref_mask, ren_mask, inner
     )
+    if cross_domain_clay and inner.sum() >= 40:
+        # Verify the clay render still carries real 3D relief energy before discounting painted stripes
+        gx_m_chk = cv2.Sobel(mg_n.astype(np.float32) / 255.0, cv2.CV_32F, 1, 0, ksize=3)
+        gy_m_chk = cv2.Sobel(mg_n.astype(np.float32) / 255.0, cv2.CV_32F, 0, 1, ksize=3)
+        clay_relief_p95 = float(np.percentile(np.hypot(gx_m_chk, gy_m_chk)[inner], 95))
+        if clay_relief_p95 >= 0.12:
+            surf_err_map = np.where(inner, surf_err_map * surf_paint_weight, 0.0)
+            surface_shading_pct = round(max(0.0, 1.0 - float(surf_err_map[inner].mean())) * 100.0, 1)
 
-    e_ref = (cv2.Canny(rg_n, 52, 135) > 0) & inner
+    e_ref_all = (cv2.Canny(rg_n, 52, 135) > 0) & inner
     e_ren = (cv2.Canny(mg_n, 52, 135) > 0) & inner
+    e_ref = (e_ref_all & (~paint_edge_mask)) if cross_domain_clay else e_ref_all
+    if cross_domain_clay and e_ref.sum() <= 10 and e_ref_all.sum() > 10:
+        e_ref = e_ref_all
+    hit_tol = 3.0 if cross_domain_clay else 2.2
     if e_ref.sum() > 10 and e_ren.sum() > 10:
+        dt_er_all = compute_distance_field(e_ref_all, max_dist=60.0)
         dt_er = compute_distance_field(e_ref, max_dist=60.0)
         dt_em = compute_distance_field(e_ren, max_dist=60.0)
-        edge_ch = 0.5 * (float(dt_em[e_ref].mean()) + float(dt_er[e_ren].mean()))
-        ep2 = float((dt_er[e_ren] <= 2.2).mean())
-        er2 = float((dt_em[e_ref] <= 2.2).mean())
+        edge_ch = 0.5 * (float(dt_em[e_ref].mean()) + float(dt_er_all[e_ren].mean()))
+        ep2 = float((dt_er_all[e_ren] <= hit_tol).mean())
+        er2 = float((dt_em[e_ref] <= hit_tol).mean())
         edge_f1_2px = 2.0 * ep2 * er2 / max(1e-6, ep2 + er2)
         gxr = cv2.Sobel(rg_n.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
         gyr = cv2.Sobel(rg_n.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
         gxm = cv2.Sobel(mg_n.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
         gym = cv2.Sobel(mg_n.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
-        hit_e = e_ren & (dt_er <= 2.2)
+        hit_e = e_ren & (dt_er_all <= hit_tol)
         if hit_e.sum() > 10:
             cos_a = np.abs(gxr[hit_e] * gxm[hit_e] + gyr[hit_e] * gym[hit_e]) / np.maximum(
                 1e-4, np.hypot(gxr[hit_e], gyr[hit_e]) * np.hypot(gxm[hit_e], gym[hit_e])
@@ -420,18 +630,30 @@ def score_strict_structure_view(
         else:
             ori_agree = 0.0
         missed_e = e_ref & (dt_em > 3.0)
-        extra_e = e_ren & (dt_er > 3.0)  # Spurious hard creases / misaligned seams
+        extra_e = e_ren & (dt_er_all > 3.0)  # Spurious hard creases absent from both geom & paint seams
         extra_crease_pct = round(float(extra_e.sum()) / max(1, int(e_ren.sum())) * 100.0, 1)
     elif e_ref.sum() <= 10 and e_ren.sum() <= 10 and inner.sum() > 30:
         edge_ch, edge_f1_2px, ori_agree = 0.0, 1.0, 1.0
-        dt_er = np.full((h, w), 30.0, dtype=np.float32)
+        dt_er_all = np.full((h, w), 30.0, dtype=np.float32)
+        dt_er = dt_er_all
         dt_em = np.full((h, w), 30.0, dtype=np.float32)
         missed_e = e_ref
         extra_e = e_ren
         extra_crease_pct = 0.0
+    elif e_ref.sum() <= 10 and e_ren.sum() > 10 and inner.sum() > 30:
+        spurious_ratio = min(1.0, float(e_ren.sum() - 10) / max(120.0, float(inner.sum()) * 0.025))
+        smooth_score = max(0.0, 1.0 - spurious_ratio)
+        edge_ch, edge_f1_2px, ori_agree = 30.0 * spurious_ratio, smooth_score, smooth_score
+        dt_er_all = np.full((h, w), 30.0, dtype=np.float32)
+        dt_er = dt_er_all
+        dt_em = np.full((h, w), 30.0, dtype=np.float32)
+        missed_e = e_ref
+        extra_e = e_ren
+        extra_crease_pct = round(spurious_ratio * 100.0, 1)
     else:
         edge_ch, edge_f1_2px, ori_agree = 30.0, 0.0, 0.0
-        dt_er = np.full((h, w), 30.0, dtype=np.float32)
+        dt_er_all = np.full((h, w), 30.0, dtype=np.float32)
+        dt_er = dt_er_all
         dt_em = np.full((h, w), 30.0, dtype=np.float32)
         missed_e = e_ref
         extra_e = e_ren
@@ -458,11 +680,11 @@ def score_strict_structure_view(
                 sub_er = e_ref[ty0:ty1, tx0:tx1]
                 sub_em = e_ren[ty0:ty1, tx0:tx1]
                 if int(sub_er.sum()) >= 10:
-                    t_rec = float((dt_em[ty0:ty1, tx0:tx1][sub_er] <= 2.2).mean())
-                    t_prec = float((dt_er[ty0:ty1, tx0:tx1][sub_em] <= 2.2).mean()) if int(sub_em.sum()) >= 5 else 0.0
+                    t_rec = float((dt_em[ty0:ty1, tx0:tx1][sub_er] <= hit_tol).mean())
+                    t_prec = float((dt_er_all[ty0:ty1, tx0:tx1][sub_em] <= hit_tol).mean()) if int(sub_em.sum()) >= 5 else 0.0
                     t_ef1 = 2.0 * t_rec * t_prec / max(1e-6, t_rec + t_prec)
                 else:
-                    t_ef1 = 1.0 if int(sub_em.sum()) < 15 else 0.4
+                    t_ef1 = 1.0 if int((dt_er_all[ty0:ty1, tx0:tx1][sub_em] > hit_tol).sum()) < 15 else 0.4
                 t_shd = max(0.0, 1.0 - float(surf_err_map[ty0:ty1, tx0:tx1][sub_in].mean()))
                 tile_scores.append((0.55 * t_ef1 + 0.45 * t_shd) * 100.0)
     tile_scores.sort()
@@ -497,7 +719,7 @@ def score_strict_structure_view(
     smap[ren_only] = (40, 224, 242)      # CYAN = extra outer protrusion
     smap[missed_e] = (55, 245, 95)       # GREEN = missing ref surface detail / seam / rivet
     smap[extra_e] = (255, 148, 20)       # ORANGE = extra 3D hard facet crease / artifact!
-    exact_hit = e_ren & (dt_er <= 2.2)
+    exact_hit = e_ren & (dt_er_all <= hit_tol)
     smap[exact_hit] = (255, 255, 255)    # WHITE = exact <=2px internal feature hit!
 
     # 7A. Outer Silhouette Red Defect Boxes `#1..#K` (PURE outer silhouette error!)
@@ -658,6 +880,9 @@ def score_strict_structure_view(
             "hd95_px": round(hd95, 2),
             "bnd_chamfer_px": round(bnd_chamfer, 2),
             "caliper_16_pct": caliper_pct,
+            "sil_match_3px_pct": sil_match,
+            "sil_match_6px_pct": sil_match6,
+            "caliper_3px_pct": relaxed_caliper,
             "struct_edge_pct": struct_edge_pct,
             "edge_chamfer_px": round(edge_ch, 2),
             "surface_shading_pct": surface_shading_pct,
@@ -718,6 +943,9 @@ def build_strict_structure_board(
             "bnd_f1_2px_pct",
             "hd95_px",
             "caliper_16_pct",
+            "sil_match_3px_pct",
+            "sil_match_6px_pct",
+            "caliper_3px_pct",
             "struct_edge_pct",
             "surface_shading_pct",
             "region_struct_min_pct",
@@ -735,5 +963,5 @@ def build_strict_structure_board(
         "views": views_out,
     }
     with open(out_json_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
+        json.dump(summary, f, indent=2, ensure_ascii=False, allow_nan=False)
     return summary

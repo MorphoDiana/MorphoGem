@@ -48,6 +48,28 @@ test('orders completed receipts, including unpublished builds; preserves actual 
   assert.doesNotMatch(JSON.stringify(history),/private/);
 });
 
+test('trace reports total attempts and winning checkpoint after selection rollback, isolated by run and part',async t=>{
+  const {dir,write}=await workspace(t);
+  const run=randomUUID();
+  async function build(attempt,score,partId='p0',createdBy=run) {
+    const id=randomUUID();
+    await write(`${id}/receipt.json`,{id,stage:'clay',partId,createdBy,score,faces:6,
+      createdAt:`2026-01-0${attempt}`,quality:{target:90,attempt,limit:5,bestScore:score}});
+    return id;
+  }
+  const first=await build(1,60),best=await build(2,82),last=await build(3,70);
+  await build(1,97,'p1');
+  await build(1,99,'p0',randomUUID());
+  const removed=await build(4,100);
+  await write(`.rolled-back/${removed}`,'');
+  await write('selected.json',{id:best,run});
+  const {steps}=await readAgentTrace(dir);
+  const group=steps.filter(s=>s.partId==='p0' && s.run===run);
+  assert.deepEqual(group.map(s=>s.id),[first,best,last]);
+  assert.deepEqual(group.map(({quality:q})=>[q.attempt,q.limit,q.bestScore,q.runAttempts,q.bestId]),
+    [[1,5,60,3,best],[2,5,82,3,best],[3,5,82,3,best]]);
+});
+
 test('independent inspection has no guessed stage or parent and uses inspectParts thresholds',async t=>{
   const {dir,write} = await workspace(t), id = 'inspection-A1bc23';
   const row = {id:1,name:'Panel',view:'left',bbox:[1,2,6,7],edge_px:90,review_edge_pct:40,review_edge_px:36,

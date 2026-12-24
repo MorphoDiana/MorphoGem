@@ -1,21 +1,195 @@
 // Standalone Blender workspace. Only the master publishes a selected checkpoint to the canvas.
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
-import {atomicWrite, findBlender, findVisionPython} from '../server-blender.mjs';
+import {
+  atomicWrite,
+  atomicWriteUnlocked,
+  findBlender,
+  findVisionPython,
+  getActiveFileWriteCount,
+  getFileCommitToken,
+  getFileWriteCommitSeq,
+  readVerifiedCommitStamp,
+  withFileWriteLock,
+} from '../server-blender.mjs';
 import {checkFBX} from '../public/mgem-project.mjs';
 import {runBmeshInBlender} from './blender-ops-cli.mjs';
 import {branchFolder, refinementProgress} from './agent-refinement.mjs';
-import {artifactCheckpoint,recordArtifact} from './agent-artifacts.mjs';
-import {beforeBuild,qualityIssue,qualityMessage,readPolicy,stageBudget} from './agent-quality.mjs';
-import {artifactStages,modelStages as stages,partKey,assemblyConfig,readReceipt,readManifest,listReceipts,verifyJoin,uuid} from './agent-route.mjs';
+import {artifactCheckpoint,isRolledBackCheckpoint,recordArtifact,ROLLED_BACK_DIR} from './agent-artifacts.mjs';
+import {modelSettings} from '../public/agent-model-settings.mjs';
+import {
+  beforeBuild,
+  checkpointEvidenceNames,
+  hasInvalidQualityProtocol,
+  computeGateTrustedHashAndDigestsFromDisk,
+  computeViewGateKey,
+  createQualityCache,
+  effectiveAsset,
+  findSingleLineageBom,
+  isValidViewGateKey,
+  qualityIssue,
+  qualityMessage,
+  readPolicy,
+  resolveQuality,
+  stageBudget,
+  validateCommittedGateSchema,
+  verifyStagePrerequisites,
+} from './agent-quality.mjs';
+import {artifactStages,modelStages as stages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,partKey,assemblyConfig,readReceipt,readManifest,listReceipts,verifyJoin,uuid} from './agent-route.mjs';
 
 const root = fileURLToPath(new URL('../atomic_blender_mcp/', import.meta.url));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-const load = async p => JSON.parse(await fs.readFile(p, 'utf8'));
+const load = async p => JSON.parse((await fs.readFile(p, 'utf8')).replace(/^\uFEFF/, ''));
+
+const TRANSIENT_FS_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY', 'EACCES']);
+
+export async function removeDirSafe(targetPath, {retries = 3, baseDelayMs = 40} = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      await fs.rm(targetPath, {recursive: true});
+      return null;
+    } catch (e) {
+      if (e?.code === 'ENOENT') return null;
+      lastErr = e;
+      if (attempt + 1 >= retries || !TRANSIENT_FS_CODES.has(e?.code)) break;
+      await new Promise(resolve => setTimeout(resolve, baseDelayMs * (attempt + 1)));
+    }
+  }
+  return lastErr;
+}
+
+export async function removeFileSafe(filePath, {retries = 3, baseDelayMs = 40, verifyBeforeAttempt = null} = {}) {
+  const isPlainVerdictObj = obj => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    const proto = Object.getPrototypeOf(obj);
+    return proto === Object.prototype || proto === null;
+  };
+  let lastErr = null;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    if (verifyBeforeAttempt !== null && verifyBeforeAttempt !== undefined) {
+      if (typeof verifyBeforeAttempt !== 'function') {
+        return new TypeError('verifyBeforeAttempt must be a function when provided');
+      }
+      const rawVerdict = verifyBeforeAttempt(attempt);
+      const verdict = (rawVerdict && typeof rawVerdict.then === 'function') ? await rawVerdict : rawVerdict;
+      if (typeof verdict === 'boolean') {
+        if (verdict !== true) return null;
+      } else {
+        if (!isPlainVerdictObj(verdict) || !Object.hasOwn(verdict, 'abort') || typeof verdict.abort !== 'boolean') {
+          return (isPlainVerdictObj(verdict) && Object.hasOwn(verdict, 'error') ? verdict.error : null) || null;
+        }
+        const ownError = Object.hasOwn(verdict, 'error') ? verdict.error : null;
+        if (verdict.abort === true) return ownError || null;
+        if ('finalSyncCheck' in verdict) {
+          if (!Object.hasOwn(verdict, 'finalSyncCheck')) return ownError || null;
+          if (verdict.finalSyncCheck !== undefined) {
+            if (typeof verdict.finalSyncCheck !== 'function' || verdict.finalSyncCheck() !== true) {
+              return ownError || null;
+            }
+          }
+        }
+      }
+    }
+    try {
+      await fs.unlink(filePath);
+      return null;
+    } catch (e) {
+      if (e?.code === 'ENOENT') return null;
+      lastErr = e;
+      if (attempt + 1 >= retries || !TRANSIENT_FS_CODES.has(e?.code)) break;
+      await new Promise(resolve => setTimeout(resolve, baseDelayMs * (attempt + 1)));
+    }
+  }
+  return lastErr;
+}
+
+export async function readOptionalFileSnapshot(filePath) {
+  const readResidualDiskStamp = () => readVerifiedCommitStamp(filePath).catch(() => '');
+  let st;
+  try {
+    st = await fs.lstat(filePath);
+  } catch (e) {
+    if (e?.code === 'ENOENT') {
+      return {
+        exists: false,
+        bytes: null,
+        stat: null,
+        commitToken: getFileCommitToken(filePath),
+        diskCommitToken: await readResidualDiskStamp(),
+      };
+    }
+    throw e;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    const err = new Error(`Expected regular file at ${path.basename(filePath)}`);
+    err.code = 'EISDIR';
+    throw err;
+  }
+  try {
+    const bytes = await fs.readFile(filePath);
+    let diskCommitToken = '';
+    if (!(Number.isFinite(st.ino) && st.ino > 0)) {
+      diskCommitToken = await readVerifiedCommitStamp(filePath);
+    }
+    return {
+      exists: true,
+      bytes,
+      stat: {
+        dev: st.dev, ino: st.ino, nlink: st.nlink, size: st.size,
+        mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, birthtimeMs: st.birthtimeMs,
+      },
+      commitToken: getFileCommitToken(filePath),
+      diskCommitToken,
+    };
+  } catch (e) {
+    if (e?.code === 'ENOENT') {
+      return {
+        exists: false,
+        bytes: null,
+        stat: null,
+        commitToken: getFileCommitToken(filePath),
+        diskCommitToken: await readResidualDiskStamp(),
+      };
+    }
+    throw e;
+  }
+}
+
+export function attachCleanupErrors(err, cleanupErrors) {
+  if (Array.isArray(cleanupErrors) && cleanupErrors.length && err && typeof err === 'object') {
+    const prev = Array.isArray(err.cleanupErrors) ? err.cleanupErrors : [];
+    err.cleanupErrors = [...prev, ...cleanupErrors];
+  }
+  return err;
+}
+
+export async function rollbackCheckpointDir(dir, id, opts) {
+  const targetPath = path.join(dir, id);
+  const rmErr = await removeDirSafe(targetPath, opts);
+  if (!rmErr) return null;
+  // Directory could not be deleted (persistent EBUSY/EPERM/EACCES):
+  // 1) Best-effort single-file unlink of its manifest;
+  // 2) Record workspace tombstone `.rolled-back/<id>` so status, stageBudget, Trace, and checkpoint()
+  //    exclude this rolled-back version even when receipt.json itself remains locked on disk.
+  const manifestName = id.startsWith('inspection-') ? 'part_review.json' : 'receipt.json';
+  await removeFileSafe(path.join(targetPath, manifestName), {retries: 1}).catch(() => {});
+  try {
+    const tombDir = path.join(dir, ROLLED_BACK_DIR);
+    await fs.mkdir(tombDir, {recursive: true});
+    await fs.mkdir(path.join(tombDir, id)).catch(e => {
+      if (e?.code !== 'EEXIST') throw e;
+    });
+  } catch (tombErr) {
+    rmErr.tombstoneError = tombErr;
+  }
+  return rmErr;
+}
 // PNG metadata includes the render time. Only compare the actual image payload.
 async function pixels(file) {
   const buf = await fs.readFile(file), chunks = [];
@@ -29,6 +203,8 @@ async function pixels(file) {
 }
 const save = (p, data) => atomicWrite(p, JSON.stringify(data, null, 2));
 const angles = ['front', 'back', 'left', 'right', 'top', 'bottom', 'side', 'iso'];
+const obliqueAngles = ['iso_back', 'underside'];
+const allRenderAngles = [...angles, ...obliqueAngles];
 const execute = async (bin, args) => {
   try {
     await promisify(execFile)(bin, args, {windowsHide: true, timeout: 360000, maxBuffer: 8 * 1024 * 1024});
@@ -76,10 +252,11 @@ export async function buildLowPoly(dir,source,target,run) {
     await save(file('receipt.json'),receipt);
     return {...receipt,fbxPath,texturePaths,scriptPath,previewPath:file('render_front.png')};
   } catch (err) {
-    await fs.rm(folder,{recursive:true,force:true});
+    const rmErr = await rollbackCheckpointDir(dir, id);
+    attachCleanupErrors(err, rmErr ? [rmErr] : []);
     throw err;
   } finally {
-    await fs.rm(input,{recursive:true,force:true});
+    await removeDirSafe(input);
   }
 }
 
@@ -108,8 +285,40 @@ export async function checkpoint(dir, id) {
   for (const file of reviewPaths) {
     if (hash(await fs.readFile(file)) !== record.reviewHashes[path.basename(file)]) throw Error('Review image changed');
   }
+  if (hasInvalidQualityProtocol(record)) {
+    throw Error('Invalid checkpoint qualityProtocol');
+  }
+  if (record.gateKey !== undefined && record.gateKey !== null && record.gateKey !== '') {
+    if (!isValidViewGateKey(record.gateKey)) throw Error('Invalid checkpoint gateKey');
+    if (record.viewId && uuid.test(record.viewId) && record.gateKey !== record.viewId) {
+      throw Error('Checkpoint gateKey does not match viewId');
+    }
+  }
+  if (Object.hasOwn(record, 'evidenceHashes') || (typeof record.qualityProtocol === 'number' && record.qualityProtocol >= 2)) {
+    const actualEvidence = (await snapshotEvidenceHashes(folder, record.qualityProtocol)) || {};
+    const recordedEvidence = record.evidenceHashes || {};
+    const allowedEvidence = new Set(checkpointEvidenceNames(record.qualityProtocol));
+    for (const rel of Object.keys(recordedEvidence)) {
+      if (!allowedEvidence.has(rel)) throw Error('Invalid evidence path in checkpoint');
+    }
+    if (JSON.stringify(recordedEvidence) !== JSON.stringify(actualEvidence)) {
+      throw Error('Checkpoint 3D audit evidence changed');
+    }
+  }
   return {...record, fbxPath, reviewPaths, texturePaths:resources.texturePaths, scriptPath:path.join(folder, 'build.py'),
     previewPath:record.preview ? path.join(folder, 'render_front.png') : ''};
+}
+
+async function snapshotEvidenceHashes(folder, protocol) {
+  const out = {};
+  for (const rel of checkpointEvidenceNames(protocol)) {
+    try {
+      out[rel] = hash(await fs.readFile(path.join(folder, rel)));
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 async function snapshotResources(folder, preview) {
@@ -128,24 +337,374 @@ async function snapshotResources(folder, preview) {
   return {texturePaths, hashes};
 }
 
-async function select(dir, id, run) {
+async function select(dir, id, run, {returnCommitMeta = false} = {}) {
   const asset = await checkpoint(dir, id);
   if (asset.stage === 'lowpoly') throw Error('Low-poly outputs are read-only. Select the source high model.');
   const folder = await branchFolder(dir,run);
-  let pathIds;
-  if (folder !== dir) {
-    const spec = await load(path.join(folder,'branch.json'));
-    if (spec.jobs) {
-      const previous = await readSelection(folder);
-      const index = spec.jobs.findIndex(t=>t.stage===asset.stage && t.partId===(asset.partId||''));
-      if (index<0) throw Error('Unexpected revision task');
-      pathIds = [...(previous.pathIds || []).slice(0,index),id];
+  const selectedFile = path.join(folder, 'selected.json');
+  const out = await withFileWriteLock(selectedFile, async () => {
+    const preSnap = await readOptionalFileSnapshot(selectedFile);
+    let pathIds;
+    if (folder !== dir) {
+      const spec = await load(path.join(folder,'branch.json'));
+      if (spec.jobs) {
+        const previous = await readSelection(folder);
+        const index = spec.jobs.findIndex(t=>t.stage===asset.stage && t.partId===(asset.partId||''));
+        if (index<0) throw Error('Unexpected revision task');
+        pathIds = [...(previous.pathIds || []).slice(0,index),id];
+      }
+      await refinementProgress(spec,run,{id,pathIds},key => checkpoint(dir,key));
     }
-    await refinementProgress(spec,run,{id,pathIds},key => checkpoint(dir,key));
+    const payloadBytes = Buffer.from(JSON.stringify({
+      id, run, pathIds, stage: asset.stage, fingerprint: asset.fingerprint,
+      partId: asset.partId || '', partName: asset.partName || '', viewId: asset.viewId || null,
+    }, null, 2));
+    let writeMeta;
+    try {
+      writeMeta = await atomicWriteUnlocked(selectedFile, payloadBytes);
+    } catch (writeErr) {
+      if (writeErr?.committed === true && writeErr?.committedResult &&
+          writeErr.committedResult.ownershipLostAfterRename !== true) {
+        writeErr.selectCommittedMeta = {
+          asset,
+          selectedFile,
+          preSnap,
+          writeMeta: writeErr.committedResult,
+          writtenBytes: payloadBytes,
+        };
+      }
+      throw writeErr;
+    }
+    if (writeMeta?.ownershipLostAfterRename === true) {
+      throw writeMeta.statError || new Error('Selection changed concurrently during commit');
+    }
+    return {asset, selectedFile, preSnap, writeMeta, writtenBytes: payloadBytes};
+  });
+  return returnCommitMeta ? out : out.asset;
+}
+
+function sameSelectionStatIdentity(a, b) {
+  if (!a || !b) return false;
+  if (!(Number.isFinite(a.ino) && a.ino > 0 && Number.isFinite(b.ino) && b.ino > 0)) return false;
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs &&
+    a.birthtimeMs === b.birthtimeMs
+  );
+}
+
+function sameSelectionWeakStatIdentity(a, b) {
+  if (!a || !b || a.size !== b.size) return false;
+  if (Number.isFinite(a.mtimeMs) && Number.isFinite(b.mtimeMs) &&
+      (a.mtimeMs > 0 || b.mtimeMs > 0) && Math.abs(a.mtimeMs - b.mtimeMs) > 0.001) {
+    return false;
   }
-  await save(path.join(folder, 'selected.json'), {id, run, pathIds,stage:asset.stage, fingerprint:asset.fingerprint,
-    partId:asset.partId || '',partName:asset.partName || '',viewId:asset.viewId || null});
-  return asset;
+  if (Number.isFinite(a.ctimeMs) && Number.isFinite(b.ctimeMs) &&
+      (a.ctimeMs > 0 || b.ctimeMs > 0) && Math.abs(a.ctimeMs - b.ctimeMs) > 0.001) {
+    return false;
+  }
+  if (Number.isFinite(a.birthtimeMs) && Number.isFinite(b.birthtimeMs) &&
+      (a.birthtimeMs > 0 || b.birthtimeMs > 0) && Math.abs(a.birthtimeMs - b.birthtimeMs) > 0.001) {
+    return false;
+  }
+  return true;
+}
+
+export function workspaceGraphLockPath(dir) {
+  return path.join(dir, '.workspace-checkpoints.json');
+}
+
+export function withWorkspaceCheckpointLock(dir, fn, opts = {}) {
+  return withFileWriteLock(workspaceGraphLockPath(dir), fn, {...opts, coordinationOnly: true});
+}
+
+function collectUuidsFromJson(val, outSet) {
+  if (!val) return;
+  if (typeof val === 'string') {
+    if (uuid.test(val)) outSet.add(val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectUuidsFromJson(item, outSet);
+    return;
+  }
+  if (typeof val === 'object') {
+    for (const [k, v] of Object.entries(val)) {
+      if (k === 'run' || k === 'runId' || k === 'createdBy') continue;
+      collectUuidsFromJson(v, outSet);
+    }
+  }
+}
+
+export async function collectWorkspaceReferencedCheckpoints(dir, candidateIds = []) {
+  const candidateSet = new Set(candidateIds.filter(Boolean));
+  const seedIds = new Set();
+
+  const scanJsonRootFile = async filePath => {
+    let raw;
+    try {
+      raw = await fs.readFile(filePath, 'utf8');
+    } catch (e) {
+      if (e?.code === 'ENOENT') return true;
+      return false;
+    }
+    try {
+      collectUuidsFromJson(JSON.parse(raw.replace(/^\uFEFF/, '')), seedIds);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const scanRootFolder = async folderPath => {
+    let entries;
+    try {
+      entries = await fs.readdir(folderPath, {withFileTypes: true});
+    } catch (e) {
+      if (e?.code === 'ENOENT') return true;
+      return false;
+    }
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      if (/^(?:selected|branch|assembly-inputs|placement|source-artifact|join(?:-[a-f0-9-]+)?)\.json$/i.test(ent.name)) {
+        if (!(await scanJsonRootFile(path.join(folderPath, ent.name)))) return false;
+      }
+    }
+    return true;
+  };
+
+  if (!(await scanRootFolder(dir))) {
+    return {unverifiable: true, reachable: candidateSet};
+  }
+
+  let topEntries;
+  try {
+    topEntries = await fs.readdir(dir, {withFileTypes: true});
+  } catch {
+    return {unverifiable: true, reachable: candidateSet};
+  }
+
+  for (const ent of topEntries) {
+    if (!ent.isDirectory()) continue;
+    if (ent.name.startsWith('refine-')) {
+      if (!(await scanRootFolder(path.join(dir, ent.name)))) {
+        return {unverifiable: true, reachable: candidateSet};
+      }
+      continue;
+    }
+    // Any committed non-rolled-back checkpoint outside `candidateIds` is also a live graph node:
+    // if a concurrent operation already created a child checkpoint referencing a candidate as parent,
+    // traverse from that child so its parent/component dependencies are never deleted (P1-01).
+    // Distinguish confirmed `.rolled-back/<id>` tombstones from unverifiable tombstone I/O errors (`EACCES`, P1-03):
+    // on any non-`ENOENT` lookup error, fail closed (`unverifiable: true`) so live parents are retained!
+    if (uuid.test(ent.name) && !candidateSet.has(ent.name)) {
+      let isTombstoned = false;
+      try {
+        await fs.lstat(path.join(dir, ROLLED_BACK_DIR, ent.name));
+        isTombstoned = true;
+      } catch (tombErr) {
+        if (tombErr?.code !== 'ENOENT') {
+          return {unverifiable: true, reachable: candidateSet};
+        }
+      }
+      if (!isTombstoned) {
+        const recExists = await fs.lstat(path.join(dir, ent.name, 'receipt.json')).then(
+          s => s.isFile(),
+          e => (e?.code === 'ENOENT' ? false : null)
+        );
+        if (recExists === null) return {unverifiable: true, reachable: candidateSet};
+        if (recExists) seedIds.add(ent.name);
+      }
+    }
+  }
+
+  const reachable = new Set();
+  const queue = [...seedIds];
+  while (queue.length > 0) {
+    const curId = queue.pop();
+    if (!uuid.test(curId) || reachable.has(curId)) continue;
+    reachable.add(curId);
+    let rawRec;
+    try {
+      rawRec = await fs.readFile(path.join(dir, curId, 'receipt.json'), 'utf8');
+    } catch (e) {
+      if (e?.code === 'ENOENT') continue;
+      return {unverifiable: true, reachable: candidateSet};
+    }
+    let rec;
+    try {
+      rec = JSON.parse(rawRec.replace(/^\uFEFF/, ''));
+    } catch {
+      return {unverifiable: true, reachable: candidateSet};
+    }
+    const deps = new Set();
+    if (typeof rec?.parent === 'string' && uuid.test(rec.parent)) deps.add(rec.parent);
+    if (Array.isArray(rec?.parents)) {
+      for (const p of rec.parents) if (typeof p === 'string' && uuid.test(p)) deps.add(p);
+    }
+    if (typeof rec?.mirroredFrom === 'string' && uuid.test(rec.mirroredFrom)) deps.add(rec.mirroredFrom);
+    if (typeof rec?.viewId === 'string' && uuid.test(rec.viewId)) deps.add(rec.viewId);
+    if (typeof rec?.inspectionId === 'string') deps.add(rec.inspectionId);
+    if (Array.isArray(rec?.components)) {
+      for (const c of rec.components) if (typeof c?.id === 'string' && uuid.test(c.id)) deps.add(c.id);
+    }
+    for (const depId of deps) {
+      if (uuid.test(depId) && !reachable.has(depId)) {
+        queue.push(depId);
+      }
+    }
+  }
+
+  return {unverifiable: false, reachable};
+}
+
+async function verifyCheckpointDependenciesAlive(dir, depIds) {
+  for (const depId of depIds) {
+    if (!depId) continue;
+    if (await isRolledBackCheckpoint(dir, depId)) {
+      throw Error(`Parent or component checkpoint was rolled back: ${depId}`);
+    }
+    await readReceipt(dir, depId);
+  }
+}
+
+async function rollbackCreatedCheckpointsSafely({dir, run, ids, viewGateId = '', err}) {
+  const cleanupErrors = [];
+  const committedMeta = err?.selectCommittedMeta ||
+    (err?.lockReleaseFailedAfterCommit === true ? err.committedResult : null);
+  let selectedFile = committedMeta?.selectedFile || '';
+  if (!selectedFile) {
+    selectedFile = await branchFolder(dir, run).then(f => path.join(f, 'selected.json')).catch(() => '');
+  }
+
+  let coordinated = false;
+  try {
+    await withWorkspaceCheckpointLock(dir, async () => {
+      coordinated = true;
+      if (committedMeta?.selectedFile && committedMeta?.writeMeta?.committed) {
+        const {preSnap, writeMeta, writtenBytes} = committedMeta;
+        const stampFailed = writeMeta.stampCommitted === false;
+        const expectedMemTok = stampFailed ? '' : (writeMeta.commitToken || '');
+        const expectedDiskTok = stampFailed
+          ? (writeMeta.priorDiskCommitToken ?? preSnap.diskCommitToken ?? '')
+          : (writeMeta.commitToken || '');
+        const hasReliableSelInode = st => Boolean(st && Number.isFinite(st.ino) && st.ino > 0);
+        if (!writeMeta.stat || (!stampFailed && !expectedMemTok)) {
+          cleanupErrors.push(
+            writeMeta.statError || new Error('Cannot verify reliable file identity for selected.json')
+          );
+        } else {
+          try {
+            await withFileWriteLock(selectedFile, async () => {
+              const verifyOwnedSelectionSync = ({allowWeakWithVerifiedStamp = false} = {}) => {
+                if (getActiveFileWriteCount(selectedFile) > 0) return false;
+                if (writeMeta.commitSeq !== undefined && getFileWriteCommitSeq(selectedFile) !== writeMeta.commitSeq) {
+                  return false;
+                }
+                if (!stampFailed && !expectedMemTok) return false;
+                if ((getFileCommitToken(selectedFile) || '') !== expectedMemTok) return false;
+                let stSync;
+                let curBytesSync;
+                try {
+                  stSync = fsSync.lstatSync(selectedFile);
+                  if (!stSync.isFile() || stSync.isSymbolicLink()) return false;
+                  curBytesSync = fsSync.readFileSync(selectedFile);
+                } catch {
+                  return false;
+                }
+                if (!curBytesSync.equals(writtenBytes)) return false;
+                if (hasReliableSelInode(writeMeta.stat)) {
+                  return hasReliableSelInode(stSync) && sameSelectionStatIdentity(writeMeta.stat, stSync);
+                }
+                return allowWeakWithVerifiedStamp && sameSelectionWeakStatIdentity(writeMeta.stat, stSync);
+              };
+
+              const matchesRestoredSelectionCommit = async () => {
+                if (hasReliableSelInode(writeMeta.stat)) {
+                  return verifyOwnedSelectionSync({allowWeakWithVerifiedStamp: false});
+                }
+                const diskTok = await readVerifiedCommitStamp(selectedFile).catch(() => null);
+                if (diskTok === null || diskTok !== expectedDiskTok) return false;
+                if (!stampFailed && !diskTok) return false;
+                return verifyOwnedSelectionSync({allowWeakWithVerifiedStamp: true});
+              };
+
+              if (!(await matchesRestoredSelectionCommit())) return;
+              if (preSnap.exists) {
+                const verifyComp = hasReliableSelInode(writeMeta.stat)
+                  ? () => verifyOwnedSelectionSync({allowWeakWithVerifiedStamp: false})
+                  : async () => {
+                      const diskTok = await readVerifiedCommitStamp(selectedFile).catch(() => null);
+                      if (diskTok === null || diskTok !== expectedDiskTok || (!stampFailed && !diskTok)) {
+                        return {ok: false};
+                      }
+                      return {
+                        ok: true,
+                        finalSyncCheck: () => verifyOwnedSelectionSync({allowWeakWithVerifiedStamp: true}),
+                      };
+                    };
+                const compRes = await atomicWriteUnlocked(selectedFile, preSnap.bytes, {
+                  isRollbackRestore: true,
+                  verifyBeforeRename: verifyComp,
+                });
+                if (compRes?.committed === false && Array.isArray(compRes.cleanupErrors)) {
+                  cleanupErrors.push(...compRes.cleanupErrors);
+                }
+              } else {
+                const verifyBeforeUnlink = hasReliableSelInode(writeMeta.stat)
+                  ? () => ({abort: !verifyOwnedSelectionSync({allowWeakWithVerifiedStamp: false}), error: null})
+                  : async () => {
+                      const diskTok = await readVerifiedCommitStamp(selectedFile).catch(() => null);
+                      if (diskTok === null || diskTok !== expectedDiskTok || (!stampFailed && !diskTok)) {
+                        return {abort: true, error: null};
+                      }
+                      return {
+                        abort: false,
+                        error: null,
+                        finalSyncCheck: () => verifyOwnedSelectionSync({allowWeakWithVerifiedStamp: true}),
+                      };
+                    };
+                const uErr = await removeFileSafe(selectedFile, {
+                  verifyBeforeAttempt: verifyBeforeUnlink,
+                });
+                if (uErr) cleanupErrors.push(uErr);
+              }
+            }, {timeoutMs: 120});
+          } catch (restoreErr) {
+            cleanupErrors.push(restoreErr);
+          }
+        }
+      }
+
+      const graphRef = await collectWorkspaceReferencedCheckpoints(dir, ids);
+      if (graphRef.unverifiable || ids.some(cid => graphRef.reachable.has(cid))) {
+        const keepErr = new Error(`Retained committed checkpoint ${ids[0]} because active lineage still references it`);
+        keepErr.code = 'EBUSY';
+        cleanupErrors.push(keepErr);
+        return;
+      }
+
+      for (const cid of ids) {
+        const rmErr = await rollbackCheckpointDir(dir, cid);
+        if (rmErr) cleanupErrors.push(rmErr);
+      }
+      if (viewGateId) {
+        const gateErr = await removeDirSafe(path.join(dir, 'view-gates', viewGateId));
+        if (gateErr) cleanupErrors.push(gateErr);
+      }
+    }, {timeoutMs: 1000});
+  } catch (coordErr) {
+    cleanupErrors.push(coordErr);
+    if (!coordinated) {
+      const keepErr = new Error(`Retained checkpoint ${ids[0]} because workspace graph coordination lock was unavailable`);
+      keepErr.code = 'EBUSY';
+      cleanupErrors.push(keepErr);
+    }
+  }
+  attachCleanupErrors(err, cleanupErrors);
 }
 
 async function references(dir,viewId,partId) {
@@ -166,9 +725,565 @@ async function references(dir,viewId,partId) {
   return refs;
 }
 
+async function resolveDesignPath(dir, viewId, partId) {
+  if (!viewId || !partId) return '';
+  try {
+    const rec = await readReceipt(dir, viewId);
+    for (const pid of [rec.parent, ...(rec.parents || [])].filter(Boolean)) {
+      const anc = await readReceipt(dir, pid).catch(() => null);
+      if (anc?.stage === 'part_design' && anc.partId === partId && anc.images?.design) {
+        const p = path.join(dir, anc.id, anc.images.design);
+        await fs.stat(p);
+        return p;
+      }
+    }
+  } catch { /* optional design reference */ }
+  return '';
+}
+
+export async function withViewGateLock(dir, gateKey, fn) {
+  const safeKey = String(gateKey || 'whole').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const lockTarget = path.join(dir, 'view-gates', `.gate-lock-${safeKey}.json`);
+  return withFileWriteLock(lockTarget, fn, {coordinationOnly: true});
+}
+
+async function ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries) {
+  const gateDir = path.join(dir, 'view-gates', gateKey);
+  const gatePath = path.join(gateDir, 'view_gate.json');
+  let priorManualDemotions = [];
+  try {
+    const existing = await load(gatePath);
+    if (existing?.schema_version === 1 && existing?.algo_version === 2) {
+      const existingSchema = validateCommittedGateSchema(existing);
+      if (existingSchema.ok && existingSchema.gateTrustedHash) {
+        const liveHash = await computeGateTrustedHashAndDigestsFromDisk(gateDir, existing);
+        if (liveHash && liveHash.computedTrustedHash === existingSchema.gateTrustedHash.toLowerCase()) {
+          return {...existing, gatePath, gateDir};
+        }
+      }
+    }
+    if (existing?.schema_version === 1 && existing?.views && typeof existing.views === 'object') {
+      const autoReasons = new Set([
+        'observation_only', 'bottom_occlusion_inversion', 'back_janus_clone',
+        'side_orientation_suspect', 'top_orientation_wrong', 'orthographic_closure_conflict',
+        'visual_hull_conflict', 'aspect_conflict', '',
+      ]);
+      priorManualDemotions = Object.entries(existing.views)
+        .filter(([v, info]) => v !== 'iso' && info?.geometry === 'rejected' && !autoReasons.has(typeof info.reason === 'string' ? info.reason : ''))
+        .map(([view, info]) => ({view, reason: (typeof info.reason === 'string' && info.reason) ? info.reason : 'audit_rejected'}));
+    }
+  } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  try {
+    await fs.mkdir(gateDir, {recursive: true});
+    const inputPath = path.join(gateDir, 'refs-input.json');
+    await save(inputPath, Object.fromEntries(orthoEntries));
+    const designPath = await resolveDesignPath(dir, viewId, partId);
+    const demotePath = priorManualDemotions.length ? path.join(gateDir, 'migrate-demote.json') : '';
+    if (demotePath) await save(demotePath, {rejected_views: priorManualDemotions});
+    const cliArgs = ['-B', path.join(root, 'agent_view_gate.py'), '--refs', inputPath, '--out-dir', gateDir,
+      '--part-id', partId || 'whole', ...(designPath ? ['--design', designPath] : []),
+      ...(demotePath ? ['--demote-json', demotePath] : [])];
+    try {
+      await execute(await findVisionPython(), cliArgs);
+    } finally {
+      if (demotePath) await fs.rm(demotePath, {force: true}).catch(() => {});
+    }
+    const report = await load(gatePath);
+    return {...report, gatePath, gateDir};
+  } catch {
+    return null;
+  }
+}
+
+export async function ensureViewGate(dir, viewId, partId, refs) {
+  const orthoEntries = Object.entries(refs || {}).filter(([k]) => angles.includes(k));
+  if (!orthoEntries.length) return null;
+  const gateKey = await computeViewGateKey(viewId, orthoEntries);
+  return withViewGateLock(dir, gateKey, () => ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries));
+}
+
+async function findUpstreamSharedBase(dir, startId, expectedBomId = '') {
+  const queue = uuid.test(startId || '') ? [startId] : [];
+  const seen = new Set();
+  while (queue.length && seen.size < MAX_TOTAL_LINEAGE_NODES) {
+    const id = queue.shift();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const rec = await readReceipt(dir, id).catch(() => null);
+    if (!rec) continue;
+    if (!rec.partId && ['whole_views', 'bom'].includes(rec.stage)) {
+      if (!expectedBomId) return rec;
+      if (rec.stage === 'bom' && rec.id === expectedBomId) return rec;
+      if (rec.stage === 'whole_views') {
+        const wLineage = await findSingleLineageBom(dir, rec);
+        if (wLineage.ok && wLineage.bom?.id === expectedBomId) return rec;
+      }
+    }
+    const skipMirror = typeof rec.mirroredFrom === 'string' ? rec.mirroredFrom : '';
+    for (const pid of [rec.parent, ...(Array.isArray(rec.parents) ? rec.parents : [])]) {
+      if (uuid.test(pid || '') && pid !== skipMirror && !seen.has(pid)) queue.push(pid);
+    }
+  }
+  return null;
+}
+
+async function findUpstreamBom(dir, startIds = []) {
+  for (const rootId of startIds) {
+    if (!uuid.test(rootId || '')) continue;
+    const startRec = await readReceipt(dir, rootId).catch(() => null);
+    if (!startRec) continue;
+    if (startRec.stage === 'bom') return startRec;
+    const lineage = await findSingleLineageBom(dir, startRec);
+    if (lineage.ok && lineage.bom) return lineage.bom;
+  }
+  return null;
+}
+
+export async function resolveMetricFrame(dir, viewId, partId, current = null) {
+  // The current mesh can identify the BOM, but its measured bounds are never a target.
+  const validDims = dims => Array.isArray(dims) && dims.length === 3 && dims.every(n => Number.isFinite(n) && n > 0);
+  const bom = await findUpstreamBom(dir, [viewId, current?.id, current?.parent]);
+  if (bom) {
+    const bomParts = Array.isArray(bom.parts) ? bom.parts : [];
+    if (partId) {
+      const partMeta = bomParts.find(p => p?.id === partId);
+      const srcMeta = partMeta?.mirrorOf ? bomParts.find(p => p?.id === partMeta.mirrorOf) : null;
+      for (const meta of [partMeta, srcMeta]) {
+        if (!meta) continue;
+        if (validDims(meta.dimensions)) {
+          return {dimensions: meta.dimensions, originMode: 'bottom_center',
+            scaleSource: meta === partMeta ? 'bom_part_dimensions' : 'bom_mirror_dimensions'};
+        }
+        if (Number.isFinite(meta.size) && meta.size > 0) {
+          return {sizeM: meta.size, scaleSource: 'bom_part_size', originMode: 'bottom_center'};
+        }
+        if (Number.isFinite(meta.relativeSize) && meta.relativeSize > 0 && validDims(bom.dimensions)) {
+          return {sizeM: Math.max(...bom.dimensions) * meta.relativeSize, scaleSource: 'bom_relative_size', originMode: 'bottom_center'};
+        }
+      }
+    } else if (validDims(bom.dimensions)) {
+      return {dimensions: bom.dimensions, scaleSource: 'bom_whole_dimensions', originMode: 'bottom_center'};
+    }
+  }
+
+  // Freeze all three axes from the first blueprint, even if a later audit drops a view.
+  if (uuid.test(viewId || '')) {
+    const locked = await load(path.join(dir, 'view-gates', viewId, 'rulers.json')).catch(() => null);
+    if (locked?.ok === true && locked.part_id === (partId || 'whole') &&
+        typeof locked.scale_source === 'string' && locked.scale_source && locked.scale_source !== 'existing_mesh' &&
+        validDims(locked.dimensions) && ['bottom_center', 'center'].includes(locked.origin_mode)) {
+      return {dimensions: locked.dimensions, scaleSource: locked.scale_source, originMode: locked.origin_mode};
+    }
+  }
+
+  return {
+    sizeM: partId ? 1.0 : 2.0,
+    scaleSource: 'estimated_default',
+    originMode: 'bottom_center',
+  };
+}
+
+const RULERS_INVALID_MARKER = '.rulers-invalid';
+
+async function purgeStaleMetricRulers(gateDir) {
+  if (!gateDir) return;
+  let hasResidual = false;
+  for (const name of ['rulers.json', 'rulers.png', 'hull_slices.json']) {
+    const p = path.join(gateDir, name);
+    const uErr = await removeFileSafe(p).catch(e => e);
+    if (uErr) hasResidual = true;
+  }
+  const objPath = path.join(gateDir, 'visual_hull.obj');
+  try {
+    const head = (await fs.readFile(objPath, 'utf8')).slice(0, 128);
+    if (head.startsWith('# MORPHOGEM_REFERENCE_ONLY:')) {
+      const uErr = await removeFileSafe(objPath).catch(e => e);
+      if (uErr) hasResidual = true;
+    }
+  } catch (e) {
+    if (e?.code !== 'ENOENT') hasResidual = true;
+  }
+  if (hasResidual) {
+    await atomicWrite(path.join(gateDir, RULERS_INVALID_MARKER), '1').catch(() => {});
+  }
+}
+
+async function ensureMetricRulersUnlocked(dir, gate, viewId, partId, current = null) {
+  if (!gate?.gatePath || !gate?.gateDir) return null;
+  const latestDiskGate = await load(gate.gatePath).catch(() => null);
+  const activeGate = latestDiskGate ? {...latestDiskGate, gatePath: gate.gatePath, gateDir: gate.gateDir} : gate;
+  const gateSchema = validateCommittedGateSchema(activeGate);
+  if (!gateSchema.ok) {
+    await purgeStaleMetricRulers(gate.gateDir);
+    return null;
+  }
+  if (gateSchema.gateTrustedHash) {
+    const liveHash = await computeGateTrustedHashAndDigestsFromDisk(gate.gateDir, activeGate);
+    if (!liveHash || liveHash.computedTrustedHash !== gateSchema.gateTrustedHash.toLowerCase()) {
+      await purgeStaleMetricRulers(gate.gateDir);
+      return null;
+    }
+  }
+  const trusted = gateSchema.committedTrustedViews.filter(v => v !== 'iso');
+  if (!trusted.length) {
+    await purgeStaleMetricRulers(gate.gateDir);
+    return null;
+  }
+  try {
+    const frame = await resolveMetricFrame(dir, viewId, partId, current);
+    const cliArgs = [
+      '-B', path.join(root, 'agent_metric_rulers.py'),
+      '--view-gate', gate.gatePath,
+      '--out-dir', gate.gateDir,
+      '--part-id', partId || 'whole',
+      '--scale-source', frame.scaleSource,
+      '--origin-mode', frame.originMode,
+    ];
+    if (frame.customBounds) cliArgs.push('--bounds-json', JSON.stringify(frame.customBounds));
+    else if (frame.dimensions) cliArgs.push('--dimensions', frame.dimensions.join(','));
+    else if (Number.isFinite(frame.sizeM)) cliArgs.push('--size-m', String(frame.sizeM));
+    const {stdout} = await promisify(execFile)(await findVisionPython(), cliArgs, {
+      windowsHide: true, timeout: 360000, maxBuffer: 8 * 1024 * 1024,
+    });
+    const cliResult = JSON.parse(String(stdout || '').trim() || '{}');
+    if (cliResult?.ok !== true) {
+      await purgeStaleMetricRulers(gate.gateDir);
+      return null;
+    }
+    const rulersPath = path.join(gate.gateDir, 'rulers.json');
+    const report = await load(rulersPath);
+    const expectedGateRev = Number(activeGate.gate_revision || 0);
+    if (
+      report?.ok !== true ||
+      (cliResult.frame_hash && report.frame_hash !== cliResult.frame_hash) ||
+      (expectedGateRev > 0 && Number(report.gate_revision || 0) !== expectedGateRev) ||
+      (activeGate.trusted_hash && report.trusted_hash && report.trusted_hash !== activeGate.trusted_hash)
+    ) {
+      await purgeStaleMetricRulers(gate.gateDir);
+      return null;
+    }
+    await removeFileSafe(path.join(gate.gateDir, RULERS_INVALID_MARKER)).catch(() => {});
+    return {...report, rulersPath, gateDir: gate.gateDir};
+  } catch {
+    await purgeStaleMetricRulers(gate.gateDir);
+    return null;
+  }
+}
+
+export async function ensureMetricRulers(dir, gate, viewId, partId, current = null) {
+  if (!gate?.gatePath || !gate?.gateDir) return null;
+  const gateLockKey = (viewId && uuid.test(viewId)) ? viewId : path.basename(gate.gateDir);
+  return withViewGateLock(dir, gateLockKey, () => ensureMetricRulersUnlocked(dir, gate, viewId, partId, current));
+}
+
+// Capture an immutable, checkpoint-local gate + rulers snapshot under a SINGLE `withViewGateLock` hold
+// (`Round 50 P1-05`) so projection eligibility, aligned reference crops, metric rulers, hull checks,
+// and diagnostics within one build ALWAYS consume one exact gate revision and frame hash!
+export async function captureCheckpointViewGateSnapshot({
+  dir, viewId, partId, refs, current = null, checkpointFolder, policy = null, cmd = '', stage = '',
+}) {
+  const orthoEntries = Object.entries(refs || {}).filter(([k]) => angles.includes(k));
+  if (!orthoEntries.length) return {gate: null, rulers: null, snapshotDir: '', gateKey: null};
+  const gateKey = await computeViewGateKey(viewId, orthoEntries);
+  const snapshotDir = path.join(checkpointFolder, '.gate-snapshot');
+
+  return withViewGateLock(dir, gateKey, async () => {
+    const rawGate = await ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries);
+    if (!rawGate) return {gate: null, rulers: null, snapshotDir: '', gateKey: null};
+
+    if (cmd === 'build' && stage === 'clay' && policy && viewId && rawGate.needs_view_repair === true) {
+      const viewRec = await readReceipt(dir, viewId).catch(() => null);
+      const priorView = viewRec?.parent ? await readReceipt(dir, viewRec.parent).catch(() => null) : null;
+      const alreadyRepaired = Boolean(
+        priorView && priorView.stage === viewRec?.stage && (priorView.partId || '') === (viewRec?.partId || '')
+      );
+      if (!alreadyRepaired) {
+        throw Error(`BLUEPRINT PREFLIGHT CONFLICT (${(rawGate.warnings || []).join('; ')}; repair_views=${JSON.stringify(rawGate.repair_views || [])}): regenerate/fix ${viewRec?.stage || 'part_views'} before building clay.`);
+      }
+    }
+
+    const rawRulers = await ensureMetricRulersUnlocked(dir, rawGate, viewId, partId, current);
+    const snapAlignedDir = path.join(snapshotDir, 'aligned_refs');
+    try {
+      await fs.mkdir(snapAlignedDir, {recursive: true});
+
+      const trustedGeomSet = new Set(Array.isArray(rawGate.trusted_geometry_views) ? rawGate.trusted_geometry_views : []);
+      const trustedProjSet = new Set(Array.isArray(rawGate.trusted_projection_views) ? rawGate.trusted_projection_views : []);
+      const snapViews = {};
+      for (const [viewName, info] of Object.entries(rawGate.views || {})) {
+        const cloned = {...info};
+        delete cloned.aligned_path;
+        const isRequiredTrusted = viewName !== 'iso' && (
+          info?.geometry === 'trusted' || info?.projection === 'trusted' ||
+          trustedGeomSet.has(viewName) || trustedProjSet.has(viewName)
+        );
+        if (typeof info?.aligned_path === 'string' && info.aligned_path) {
+          const srcAligned = path.isAbsolute(info.aligned_path)
+            ? info.aligned_path
+            : path.join(rawGate.gateDir, info.aligned_path);
+          const dstAligned = path.join(snapAlignedDir, `ref_${viewName}.png`);
+          try {
+            await fs.copyFile(srcAligned, dstAligned);
+            cloned.aligned_path = dstAligned;
+          } catch (copyErr) {
+            // Required trusted evidence MUST fail snapshot creation rather than retaining mutable live paths (`Round 51 P1-07`)!
+            if (isRequiredTrusted) throw copyErr;
+          }
+        } else if (isRequiredTrusted) {
+          throw new Error(`Missing aligned reference path for trusted view "${viewName}"`);
+        }
+        snapViews[viewName] = cloned;
+      }
+
+      const localBoardPath = path.join(checkpointFolder, 'view_gate_board.png');
+      let snapBoardPath = '';
+      if (rawGate.board_path) {
+        try {
+          await fs.copyFile(rawGate.board_path, localBoardPath);
+          snapBoardPath = localBoardPath;
+        } catch { /* optional board copy: omit mutable source path when unavailable */ }
+      }
+
+      const snapGatePath = path.join(snapshotDir, 'view_gate.json');
+      const snapGate = {
+        ...rawGate,
+        views: snapViews,
+        board_path: snapBoardPath,
+        gatePath: snapGatePath,
+        gateDir: snapshotDir,
+      };
+      await fs.writeFile(snapGatePath, JSON.stringify(snapGate, null, 2));
+
+      let snapRulers = null;
+      if (rawRulers?.ok === true) {
+        const localRulersPng = path.join(checkpointFolder, 'rulers.png');
+        let copiedRulersPng = '';
+        if (rawRulers.paths?.rulers_png) {
+          try {
+            await fs.copyFile(rawRulers.paths.rulers_png, localRulersPng);
+            copiedRulersPng = localRulersPng;
+          } catch { /* optional preview copy: never retain live rulers_png path */ }
+        }
+        const snapSlicesPath = path.join(snapshotDir, 'hull_slices.json');
+        const rawSlicesPath = rawRulers.paths?.hull_slices_json || path.join(rawGate.gateDir, 'hull_slices.json');
+        const slicesObj = await load(rawSlicesPath);
+        if (rawRulers.frame_hash && slicesObj?.frame_hash !== rawRulers.frame_hash) {
+          throw new Error('Mismatched hull_slices.json frame_hash while capturing gate snapshot');
+        }
+        await fs.writeFile(snapSlicesPath, JSON.stringify(slicesObj, null, 2));
+
+        const snapRulersViews = {};
+        for (const [viewName, info] of Object.entries(rawRulers.views || {})) {
+          const clonedRulerView = {...info};
+          if (snapViews[viewName]?.aligned_path) {
+            clonedRulerView.aligned_path = snapViews[viewName].aligned_path;
+          } else {
+            delete clonedRulerView.aligned_path;
+          }
+          snapRulersViews[viewName] = clonedRulerView;
+        }
+        const snapRulersPath = path.join(snapshotDir, 'rulers.json');
+        const cleanSnapshotPaths = {
+          rulers_json: snapRulersPath,
+          hull_slices_json: snapSlicesPath,
+          ...(copiedRulersPng ? {rulers_png: copiedRulersPng} : {}),
+        };
+        snapRulers = {
+          ...rawRulers,
+          views: snapRulersViews,
+          paths: cleanSnapshotPaths,
+          rulersPath: snapRulersPath,
+          gateDir: snapshotDir,
+        };
+        await fs.writeFile(snapRulersPath, JSON.stringify(snapRulers, null, 2));
+      }
+
+      return {gate: snapGate, rulers: snapRulers, snapshotDir, gateKey};
+    } catch (snapErr) {
+      await removeDirSafe(snapshotDir).catch(() => {});
+      throw snapErr;
+    }
+  });
+}
+
+export async function mirrorPartCheckpoint({dir, run, sourceId, partId, partName, parentId = undefined, axis = 'x', policy = null}) {
+  if (!partKey.test(partId)) throw Error('Invalid mirrored partId');
+  const normAxis = String(axis || 'x').toLowerCase();
+  if (!['x', 'y', 'z'].includes(normAxis)) throw Error('Invalid mirrorAxis');
+  const source = await checkpoint(dir, sourceId);
+  if (!source.fbxPath || !stages.includes(source.stage)) throw Error('Mirror source must be a verified component mesh');
+  const effParentPre = parentId !== undefined ? parentId : (source.parent || null);
+  const mirrorSlot = randomUUID();
+  const srcIssue = await qualityIssue(dir, source, policy, new Set([mirrorSlot]));
+  if (srcIssue && (policy || srcIssue.corruptAudit)) {
+    throw Error(qualityMessage(srcIssue, await stageBudget(dir, run, srcIssue.stage, srcIssue.partId, policy || modelSettings())));
+  }
+  if (effParentPre) {
+    const pBom = await findSingleLineageBom(dir, {id: mirrorSlot, stage: source.stage, partId, parent: effParentPre, parents: [effParentPre]});
+    if (!pBom.ok) throw Error('Corrupt or over-depth mirror parent lineage');
+  }
+  const blender = await findBlender();
+  if (!blender) throw Error('Configure Blender in Studio settings first. 请先在设置中配置 Blender。');
+  const id = randomUUID(), folder = path.join(dir, id);
+  await fs.mkdir(folder);
+  const file = name => path.join(folder, name);
+  try {
+    await execute(blender, ['--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
+      '--python', path.join(root, 'agent_mirror_part.py'), '--', source.fbxPath, folder, normAxis]);
+    const mirrorReport = await load(file('mirror.json'));
+    const fbxPath = file('model.fbx');
+    const warnings = [`Mirrored (${normAxis}-axis) from ${source.partId || source.id} (${source.id.slice(0, 8)})`];
+    let renders = {};
+    try {
+      await execute(blender, ['--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
+        '--python', path.join(root, 'lookdev_pipeline.py'), '--', '--mode', 'render_stage', '--fbx', fbxPath,
+        '--stage', source.stage, '--views', 'front,iso,iso_back,underside', '--out_dir', folder,
+        '--resolution', '512', '--samples', '12', '--agent_snapshot']);
+      ({rendered_views: renders} = await load(file('blender_render_manifest.json')));
+    } catch (e) {
+      warnings.push(`Render: ${e.message}`);
+    }
+    await fs.writeFile(file('build.py'),
+      `# Derived via agent_mirror_part.py (${normAxis}-axis reflection) from ${source.id} (${source.sha256})\n` +
+      `# Source part: ${source.partId || ''} -> Mirrored part: ${partId}\n`);
+    const bytes = await fs.readFile(fbxPath);
+    checkFBX(bytes);
+    const content = renders.iso ? await Promise.all(Object.values(renders).map(pixels)) : [bytes];
+    const fingerprint = hash(Buffer.concat([Buffer.from(source.stage), Buffer.from(`mirror:${normAxis}:`), ...content]));
+    const {hashes: resources} = await snapshotResources(folder, Boolean(renders.iso));
+    const score = source.score;
+    const srcQuality = policy ? await resolveQuality(dir, source, policy) : null;
+    const effScore = srcQuality?.effectiveScore ?? score;
+    const target = policy ? policy[source.stage + 'Threshold'] : source.quality?.target;
+    const quality = target != null ? {
+      target, attempt: 1, limit: policy?.maxIterations ?? source.quality?.limit ?? 5,
+      bestId: id, bestScore: effScore,
+      passed: srcQuality ? srcQuality.passed === true : (Number.isFinite(score) && score >= target && score <= 100),
+    } : undefined;
+    const effParent = parentId !== undefined ? parentId : (source.parent || null);
+    const parents = [...new Set([effParent, source.id].filter(Boolean))];
+    return await withWorkspaceCheckpointLock(dir, async () => {
+      await verifyCheckpointDependenciesAlive(dir, parents);
+      await save(file('receipt.json'), {
+        id, parent: effParent, parents, partId, partName: partName || partId,
+        mirroredFrom: source.id, mirrorAxis: normAxis, viewId: null,
+        stage: source.stage, faces: mirrorReport.faces || source.faces, score, quality,
+        missing: source.missing ?? null, warnings, resources, review: null, reviewHashes: {},
+        projection: source.projection || null, createdBy: run, preview: Boolean(renders.iso),
+        sha256: hash(bytes), fingerprint, createdAt: new Date().toISOString(),
+      });
+      return await checkpoint(dir, id);
+    });
+  } catch (err) {
+    await rollbackCreatedCheckpointsSafely({dir, run, ids: [id], err});
+    throw err;
+  }
+}
+
+const isFile = file => fs.stat(file).then(st => st.isFile(), () => false);
+
+async function upstreamClayRenders(dir, current) {
+  const seen = new Set();
+  let source = current;
+  while (source?.id && !seen.has(source.id) && seen.size < MAX_LINEAGE_NODES) {
+    if (source.stage === 'clay') {
+      const file = path.join(dir, source.id, 'renders.json');
+      return await isFile(file) ? ['--clay-renders', file] : [];
+    }
+    if (!['coloring', 'material'].includes(source.stage) || !uuid.test(source.parent)) break;
+    seen.add(source.id);
+    source = await readReceipt(dir, source.parent).catch(() => null);
+    if (source?.partId !== current.partId || source?.viewId !== current.viewId) break;
+  }
+  return [];
+}
+
+async function readRegisteredViews(manifest, views) {
+  const entries = await load(manifest);
+  for (const view of views) {
+    const item = entries?.[view];
+    if (!item?.registered || !await isFile(item.path) || !await isFile(item.meta_npz)) {
+      throw Error(`Incomplete registered view: ${view}`);
+    }
+  }
+  return entries;
+}
+
+export async function prepareColoringProjection({
+  dir, folder, current, input, projectable, blender, warnings,
+  run = execute, visionPython = findVisionPython, generateImage,
+}) {
+  const original = path.join(folder, 'projection.json');
+  const views = Object.keys(projectable);
+  if (!views.length) return original;
+  const registeredDir = path.join(folder, 'registered_refs');
+  const registered = path.join(registeredDir, 'registered_projection.json');
+  let geoDir = path.join(path.dirname(input), 'geometry');
+  let py, clayArgs, entries;
+  try {
+    py = await visionPython();
+    if (!py) throw Error('Vision Python unavailable');
+    const required = ['scene_bounds.json', ...views.map(view => view + '.npz')];
+    if (!(await Promise.all(required.map(name => isFile(path.join(geoDir, name))))).every(Boolean)) {
+      geoDir = path.join(folder, 'pre_geometry');
+      await run(blender, ['--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
+        '--python', path.join(root, 'agent_geometry.py'), '--', input, geoDir, views.join(',')]);
+    }
+    clayArgs = await upstreamClayRenders(dir, current);
+    await run(py, ['-B', path.join(root, 'agent_coloring_register.py'), '--refs', original,
+      '--geometry-dir', geoDir, '--out-dir', registeredDir, ...clayArgs]);
+    entries = await readRegisteredViews(registered, views);
+  } catch (err) {
+    warnings.push(`Stage B registration unavailable, using original projection: ${err.message}`);
+    return original;
+  }
+
+  const needed = views.filter(view => entries[view].stats?.stage_a_needed === true);
+  if (!needed.length) return registered;
+  // Stage A writes separately so a failed compose cannot damage Stage B's files.
+  const repaintDir = path.join(folder, 'stage_a');
+  const repaint = (mode, args) => run(py, ['-B', path.join(root, 'agent_coloring_repaint.py'),
+    '--mode', mode, '--reg-manifest', registered, '--out-dir', repaintDir, ...args]);
+  try {
+    await repaint('prepare', ['--geometry-dir', geoDir, ...clayArgs]);
+    const plan = await load(path.join(repaintDir, 'stage_a_plan.json'));
+    const generate = generateImage ?? (await import('./agent-image.mjs')).generateImage;
+    const provider = process.env.MORPHOGEM_IMAGE_CLI || 'configured';
+    const paints = {};
+    for (const view of needed) {
+      try {
+        const guide = plan.views[view];
+        const manifest = path.join(repaintDir, `request_${view}.json`);
+        const output = `repaint_${view}.png`;
+        await save(manifest, {
+          prompt: `Image 1 is the guide, image 2 the mask, image 3 the original color reference. ${guide.prompt_hint}`,
+          references: [guide.guide_path, guide.mask_path, guide.source_ref], output,
+        });
+        await generate(provider, manifest);
+        const painted = path.join(repaintDir, output);
+        if (!await isFile(painted)) throw Error('Missing repaint');
+        paints[view] = painted;
+      } catch (err) {
+        warnings.push(`Stage A repaint unavailable for ${view}: ${err.code || 'image generation failed'}`);
+      }
+    }
+    if (Object.keys(paints).length) {
+      const map = path.join(repaintDir, 'repainted.json');
+      await save(map, paints);
+      await repaint('compose', ['--repainted-map', map]);
+      const composed = path.join(repaintDir, 'registered_projection.json');
+      await readRegisteredViews(composed, views);
+      return composed;
+    }
+  } catch (err) {
+    warnings.push(`Stage A unavailable, keeping registered projection: ${err.message}`);
+  }
+  return registered;
+}
+
 // Render-independent evidence: do not let a projected line count as a mesh detail.
 export async function inspectParts({folder,fbxPath,stage,refs,blender}) {
-  const names = [...new Set(['front','iso',...Object.keys(refs).filter(k => angles.includes(k))])];
+  const names = [...new Set(['front','iso','iso_back','underside',...Object.keys(refs).filter(k => angles.includes(k))])];
   await execute(blender,['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
     '--python',path.join(root,'agent_geometry.py'),'--',fbxPath,path.join(folder,'geometry'),names.join(',')]);
   await execute(await findVisionPython(),['-B',path.join(root,'agent_part_review.py'),folder,stage]);
@@ -187,9 +1302,62 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   let current = await readSelection(draftDir);
   const branch = draftDir !== dir ? await load(path.join(draftDir,'branch.json')) : null;
   if (cmd === 'status') {
-    const versions = (await listReceipts(dir)).reverse().map(({id,parent,stage,partId,partName,score,missing,createdAt}) =>
-      ({id,parent,stage,partId,partName,score,missing,createdAt}));
-    return {current, ...(branch ? {branch,draftDir} : {}), versions};
+    const policy = await readPolicy(draftDir, run).catch(() => null);
+    const receipts = (await listReceipts(dir)).reverse();
+    const qualityCache = createQualityCache();
+    const creatorPolicies = new Map();
+    const versions = [];
+    for (const r of receipts) {
+      let q = null;
+      if (stages.includes(r.stage) || r.stage === 'assembly' || r.stage === 'final') {
+        try {
+          const creatorId = typeof r.createdBy === 'string' && uuid.test(r.createdBy) ? r.createdBy : '';
+          let creatorPolicy = null;
+          if (!policy && creatorId) {
+            if (creatorPolicies.has(creatorId)) {
+              creatorPolicy = creatorPolicies.get(creatorId);
+            } else {
+              creatorPolicy = await readPolicy(path.join(dir, `refine-${creatorId}`), creatorId).catch(() => null) ||
+                await readPolicy(dir, creatorId).catch(() => null);
+              creatorPolicies.set(creatorId, creatorPolicy);
+            }
+          }
+          const fallbackSettings = !policy && !creatorPolicy && Number.isFinite(r.quality?.target) && stages.includes(r.stage)
+            ? {[r.stage + 'Threshold']: r.quality.target}
+            : undefined;
+          q = await resolveQuality(dir, r, policy || creatorPolicy || fallbackSettings, new Set(), qualityCache);
+        } catch {
+          q = {effectiveScore: null, passed: false, hardVeto: true};
+        }
+      }
+      const hasResolved = Boolean(q);
+      const eff = hasResolved ? (Number.isFinite(q.effectiveScore) ? q.effectiveScore : null) : undefined;
+      versions.push({
+        id: r.id, parent: r.parent, stage: r.stage, partId: r.partId, partName: r.partName,
+        score: hasResolved ? eff : r.score,
+        ...(hasResolved && eff !== r.score ? {scriptScore: r.score, effectiveScore: eff} : {}),
+        missing: r.missing, createdAt: r.createdAt,
+      });
+    }
+    let statusCurrent = current;
+    if (statusCurrent?.id && !receipts.some(r => r.id === statusCurrent.id)) {
+      statusCurrent = null;
+    }
+    if (!statusCurrent && branch?.checkpointId) {
+      const baseRec = receipts.find(r => r.id === branch.checkpointId) ||
+        await readReceipt(dir, branch.checkpointId).catch(() => null);
+      if (baseRec) {
+        statusCurrent = {
+          id: baseRec.id,
+          stage: baseRec.stage,
+          partId: baseRec.partId || '',
+          partName: baseRec.partName || '',
+          viewId: baseRec.viewId || null,
+          fingerprint: baseRec.fingerprint,
+        };
+      }
+    }
+    return {current: statusCurrent, ...(branch ? {branch,draftDir} : {}), versions};
   }
   const role = process.env.MORPHOGEM_AGENT_ROLE;
   if (role==='scheduler' || role==='audit') throw Error('只读会话 / Scheduler and auditor may only read status');
@@ -210,7 +1378,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
       if (e.code!=='ENOENT') throw e;
     }
   }
-  if (cmd === 'select') return select(dir, arg, run);
+  if (cmd === 'select') return withWorkspaceCheckpointLock(dir, () => select(dir, arg, run));
   if (cmd === 'inspect') {
     if (!current) throw Error('Select a checkpoint before inspection');
     const asset = await checkpoint(dir,current.id);
@@ -219,17 +1387,23 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     if (!blender) throw Error('Configure Blender first');
     // Existing immutable checkpoints can be inspected without re-running their Python.
     const folder = await fs.mkdtemp(path.join(dir,'inspection-'));
-    const refs = await references(dir,asset.viewId,asset.partId || '');
-    await save(path.join(folder,'refs.json'),refs);
-    for (const key of angles) {
-      const name = `render_${key}.png`;
-      try { await fs.copyFile(path.join(dir,current.id,name),path.join(folder,name)); }
-      catch (e) { if (e.code !== 'ENOENT') throw e; }
+    try {
+      const refs = await references(dir,asset.viewId,asset.partId || '');
+      await save(path.join(folder,'refs.json'),refs);
+      for (const key of allRenderAngles) {
+        const name = `render_${key}.png`;
+        try { await fs.copyFile(path.join(dir,current.id,name),path.join(folder,name)); }
+        catch (e) { if (e.code !== 'ENOENT') throw e; }
+      }
+      const review = await inspectParts({folder,refs,blender,stage:asset.stage,fbxPath:asset.fbxPath});
+      await save(path.join(folder,'inspection.json'),{checkpointId:current.id,stage:asset.stage,partId:asset.partId,partName:asset.partName,run});
+      await save(path.join(draftDir,'last-inspection.json'),{checkpointId:current.id,id:path.basename(folder),run});
+      return {folder,id:current.id,...review};
+    } catch (err) {
+      const rmErr = await rollbackCheckpointDir(dir, path.basename(folder));
+      attachCleanupErrors(err, rmErr ? [rmErr] : []);
+      throw err;
     }
-    const review = await inspectParts({folder,refs,blender,stage:asset.stage,fbxPath:asset.fbxPath});
-    await save(path.join(folder,'inspection.json'),{checkpointId:current.id,stage:asset.stage,partId:asset.partId,partName:asset.partName,run});
-    await save(path.join(draftDir,'last-inspection.json'),{checkpointId:current.id,id:path.basename(folder),run});
-    return {folder,id:current.id,...review};
   }
   if (!['record','build','coloring','material','assemble','final'].includes(cmd)) throw Error('Expected record, build, coloring, material, assemble, inspect, final, select or status');
   const manifest = cmd === 'record' ? await readManifest(draftDir,arg) : null;
@@ -265,53 +1439,102 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     if (!allowed.includes(stage)) throw Error(`先完成当前版本的前置阶段 / Next required stage: ${progress.remaining[0] || branch.sequence.at(-1)}`);
   }
   if (manifest) {
-    // Record the actual parent; a separate component must not inherit its sibling's chain.
-    const inherit = current && artifactStages.includes(current.stage) && (samePart || !current.partId);
-    const parent = branch ? current.id : manifest.parent ?? manifest.parents?.[0] ?? (inherit ? current.id : null);
-    if (branch && !artifactStages.includes(current.stage)) throw Error('Select the branch source before revising images');
-    if (branch?.partId && stage==='bom') {
-      const original = await artifactCheckpoint(dir,branch.checkpointId);
-      const siblings = parts=>parts.filter(p=>p.id!==branch.partId);
-      if (!manifest.parts?.some(p=>p.id===branch.partId) || JSON.stringify(siblings(manifest.parts))!==JSON.stringify(siblings(original.parts))) {
-        throw Error('A scoped BOM edit must preserve the other component definitions');
+    return withWorkspaceCheckpointLock(dir, async () => {
+      // Refresh live selection under workspace coordination lock so concurrent publications
+      // and rollbacks never interleave or attach a new checkpoint to a rolled-back parent (P1-01).
+      let liveCurrent = await readSelection(draftDir);
+      if (nextJob?.partId && partId !== liveCurrent?.partId) {
+        liveCurrent = await readReceipt(dir, progress.shared);
       }
-    }
-    for (const pid of new Set([parent,...(manifest.parents || [])].filter(Boolean))) {
-      const prior = await readReceipt(dir,pid);
-      if (prior.partId && prior.partId !== partId) throw Error('Unrelated component reference');
-    }
-    const item = await recordArtifact(dir,run,{...manifest,partId,partName},{baseDir:draftDir,parent});
-    return select(dir,item.id,run);
+      const liveSamePart = (liveCurrent?.partId || '') === partId;
+      const livePartName = manifest?.partName || (liveSamePart && liveCurrent?.partName) || nextJob?.partName || branch?.partName || partId;
+      // Record the actual parent; a separate component must not inherit its sibling's chain.
+      const inherit = liveCurrent && artifactStages.includes(liveCurrent.stage) && (liveSamePart || !liveCurrent.partId);
+      const parent = branch ? liveCurrent.id : manifest.parent ?? manifest.parents?.[0] ?? (inherit ? liveCurrent.id : null);
+      if (branch && !artifactStages.includes(liveCurrent.stage)) throw Error('Select the branch source before revising images');
+      if (branch?.partId && stage==='bom') {
+        const original = await artifactCheckpoint(dir,branch.checkpointId);
+        const siblings = parts=>parts.filter(p=>p.id!==branch.partId);
+        if (!manifest.parts?.some(p=>p.id===branch.partId) || JSON.stringify(siblings(manifest.parts))!==JSON.stringify(siblings(original.parts))) {
+          throw Error('A scoped BOM edit must preserve the other component definitions');
+        }
+      }
+      const recordParentIds = [...new Set([parent,...(Array.isArray(manifest.parents) ? manifest.parents : [])].filter(Boolean))];
+      for (const pid of recordParentIds) {
+        if (await isRolledBackCheckpoint(dir, pid)) throw Error(`Parent checkpoint was rolled back: ${pid}`);
+        const prior = await readReceipt(dir,pid);
+        if (prior.partId && prior.partId !== partId) throw Error('Unrelated component reference');
+      }
+      if (recordParentIds.length && recordParentIds.every(p => typeof p === 'string' && uuid.test(p))) {
+        const probe = await findSingleLineageBom(dir, {
+          id: randomUUID(),
+          stage: stage === 'bom' ? 'whole_views' : stage,
+          parent,
+          parents: Array.isArray(manifest.parents) ? manifest.parents : [],
+        });
+        if (!probe.ok) throw Error('Corrupt or over-depth artifact lineage');
+      }
+      const item = await recordArtifact(dir,run,{...manifest,partId,partName:livePartName},{baseDir:draftDir,parent});
+      try {
+        if (['part_views','whole_views'].includes(item.stage)) {
+          const itemRefs = Object.fromEntries(Object.entries(item.images || {}).map(([k, f]) => [k, path.join(dir, item.id, f)]));
+          const gate = await ensureViewGate(dir, item.id, partId, itemRefs);
+          if (gate && !gate.needs_view_repair) await ensureMetricRulers(dir, gate, item.id, partId, liveCurrent);
+        }
+        const selRes = await select(dir, item.id, run, {returnCommitMeta: true});
+        return selRes.asset;
+      } catch (err) {
+        await rollbackCreatedCheckpointsSafely({
+          dir,
+          run,
+          ids: [item.id],
+          viewGateId: ['part_views', 'whole_views'].includes(item.stage) ? item.id : '',
+          err,
+        });
+        throw err;
+      }
+    });
   }
-  const checkSource = async source => {
-    if (!policy) return;
-    const failed = await qualityIssue(dir,source,policy);
-    if (failed) throw Error(qualityMessage(failed,await stageBudget(dir,run,failed.stage,failed.partId,policy)));
+  const checkSource = async (source, initialVisited = new Set()) => {
+    const failed = await qualityIssue(dir,source,policy,initialVisited);
+    if (failed && (policy || failed.corruptAudit)) {
+      const effPolicy = policy || modelSettings();
+      throw Error(qualityMessage(failed,await stageBudget(dir,run,failed.stage,failed.partId,effPolicy)));
+    }
   };
-  const quality = policy && stages.includes(stage) ? await beforeBuild(dir,run,stage,partId,current,policy) : undefined;
+  const quality = policy && stages.includes(stage) ? await beforeBuild(dir,run,stage,partId,current,policy,cmd) : undefined;
   if (cmd === 'final') {
     if (!current || ![...stages,'assembly'].includes(current.stage)) throw Error('Select a completed model before finalizing');
     const source = await checkpoint(dir,current.id);
-    await checkSource(source);
+    await checkSource(source, new Set([randomUUID()]));
     if (expected) verifyJoin(expected,source.components);
     const id = randomUUID(), folder = path.join(dir,id);
     await fs.mkdir(folder);
-    for (const src of [source.fbxPath,source.scriptPath,...source.texturePaths,...source.reviewPaths]) {
-      const dest = source.texturePaths.includes(src) ? path.join(folder,'model.fbm') : folder;
-      await fs.mkdir(dest,{recursive:true});
-      await fs.copyFile(src,path.join(dest,path.basename(src)));
+    try {
+      for (const src of [source.fbxPath,source.scriptPath,...source.texturePaths,...source.reviewPaths]) {
+        const dest = source.texturePaths.includes(src) ? path.join(folder,'model.fbm') : folder;
+        await fs.mkdir(dest,{recursive:true});
+        await fs.copyFile(src,path.join(dest,path.basename(src)));
+      }
+      for (const name of ['model.blend','part_review.json','diagnostics.json','assembly.json',...allRenderAngles.map(v=>`render_${v}.png`)]) {
+        try { await fs.copyFile(path.join(dir,current.id,name),path.join(folder,name)); }
+        catch (e) { if (e.code !== 'ENOENT') throw e; }
+      }
+      const {hashes:resources} = await snapshotResources(folder,source.preview);
+      return await withWorkspaceCheckpointLock(dir, async () => {
+        await verifyCheckpointDependenciesAlive(dir, [current.id, ...(source.components || []).map(c => c.id)]);
+        const receipt = await readReceipt(dir,current.id);
+        const inspection = await readManifest(draftDir,'last-inspection.json').catch(()=>null);
+        const inspectionId = inspection?.checkpointId===current.id && inspection.run===run ? inspection.id : null;
+        await save(path.join(folder,'receipt.json'),{...receipt,id,stage:'final',quality:undefined,auditRequired:undefined,qualityProtocol:undefined,evidenceHashes:undefined,parent:current.id,parents:[current.id],inspectionId,
+          createdAt:new Date().toISOString(),createdBy:run,resources,fingerprint:hash('final:'+source.fingerprint)});
+        const selRes = await select(dir, id, run, {returnCommitMeta: true});
+        return selRes.asset;
+      });
+    } catch (err) {
+      await rollbackCreatedCheckpointsSafely({dir, run, ids: [id], err});
+      throw err;
     }
-    for (const name of ['model.blend','part_review.json','diagnostics.json','assembly.json',...angles.map(v=>`render_${v}.png`)]) {
-      try { await fs.copyFile(path.join(dir,current.id,name),path.join(folder,name)); }
-      catch (e) { if (e.code !== 'ENOENT') throw e; }
-    }
-    const {hashes:resources} = await snapshotResources(folder,source.preview);
-    const receipt = await readReceipt(dir,current.id);
-    const inspection = await readManifest(draftDir,'last-inspection.json').catch(()=>null);
-    const inspectionId = inspection?.checkpointId===current.id && inspection.run===run ? inspection.id : null;
-    await save(path.join(folder,'receipt.json'),{...receipt,id,stage:'final',quality:undefined,parent:current.id,parents:[current.id],inspectionId,
-      createdAt:new Date().toISOString(),createdBy:run,resources,fingerprint:hash('final:'+source.fingerprint)});
-    return select(dir,id,run);
   }
   // A script rebuild starts with an empty Blender scene, not the selected FBX.
   // Never silently substitute procedural paint for a reviewed atlas.
@@ -326,10 +1549,15 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
       throw Error('请先完成部件上色 / Use coloring on the approved clay FBX, or build coloring for authored paint, before material.');
     }
   }
+  if (!policy && stages.includes(stage)) {
+    await verifyStagePrerequisites(dir, run, stage, partId, current, null, cmd);
+  }
   const blender = await findBlender();
   if (!blender) throw Error('Configure Blender in Studio settings first. 请先在设置中配置 Blender。');
   const id = randomUUID(), folder = path.join(dir, id);
+  const autoMirroredIds = [];
   await fs.mkdir(folder);
+  try {
   const file = name => path.join(folder, name);
   const warnings = [];
   let viewId = samePart && current ? (['part_views','whole_views'].includes(current.stage) ? current.id : current.viewId) : null;
@@ -340,20 +1568,90 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   }
   let refs = {};
   try { refs = await references(dir,viewId,partId); } catch (e) { if (viewId) throw e; warnings.push(e.message); }
-  // Scope only the paint operation. Diagnostics must still compare every trusted camera.
+  const {gate, rulers, snapshotDir: gateSnapshotDir, gateKey} = Object.keys(refs).length
+    ? await captureCheckpointViewGateSnapshot({
+        dir, viewId, partId, refs, current, checkpointFolder: folder, policy, cmd, stage,
+      })
+    : {gate: null, rulers: null, snapshotDir: '', gateKey: null};
+  const hasGateViews = Boolean(gate?.views && Object.keys(gate.views).length > 0);
+  if (gate?.warnings?.length) {
+    for (const w of gate.warnings.slice(0, 6)) warnings.push(`ViewGate: ${w}`);
+  }
+  // Scope only the paint operation. Diagnostics still inspect all available views via view_gate.
   const include = cmd === 'coloring' && projectionViews ? projectionViews.split(',').map(v => v.trim()) : null;
   if (include?.some(v => v === 'iso' || !Object.hasOwn(refs,v))) throw Error('Use trusted orthographic camera names from refs.json');
-  const projectable = Object.fromEntries(Object.entries(refs).filter(([v]) => v !== 'iso' && (!include || include.includes(v))));
-  if (cmd === 'coloring' && !Object.keys(projectable).length) throw Error('No orthographic references; paint in build.py and use build coloring instead.');
+  const projectable = Object.fromEntries(Object.entries(refs).flatMap(([v, rawPath]) => {
+    if (v === 'iso' || (include && !include.includes(v))) return [];
+    if (hasGateViews && !include) {
+      const vInfo = gate.views[v];
+      if (!vInfo || vInfo.projection !== 'trusted') return [];
+      return [[v, vInfo.aligned_path || rawPath]];
+    }
+    const vInfo = gate?.views?.[v];
+    if (include && vInfo?.projection === 'rejected') {
+      throw Error(`Reference view "${v}" was rejected by view gate (${vInfo.reason || 'untrusted'}); exclude it or use build coloring.`);
+    }
+    return [[v, vInfo?.aligned_path || rawPath]];
+  }));
+  if (cmd === 'coloring' && !Object.keys(projectable).length) throw Error('No trusted orthographic references for projection; paint in build.py and use build coloring instead.');
   await save(file('refs.json'), refs);
   await save(file('projection.json'), projectable);
   const fbxPath = file('model.fbx');
   let faces, input, components;
   const renderStage = stage === 'assembly' ? 'material' : stage;
   if (cmd === 'assemble') {
-    const config = await assemblyConfig({draftDir,branch,current,name:arg,lineage:progress?.lineage,load:key=>checkpoint(dir,key),expected});
+    let mirrorOverrides = null;
+    if (branch?.partId && Array.isArray(branch?.components) && current?.id && stages.includes(current.stage)) {
+      const currentRec = await readReceipt(dir, current.id);
+      await checkSource(currentRec, new Set([id]));
+      // Resolve current.id's authoritative BOM lineage strictly via findSingleLineageBom (MAX_LINEAGE_NODES = 256).
+      // NEVER fall back to branch.checkpointId when current lineage fails or exceeds depth (REG-P2-05)!
+      const currentBomLineage = await findSingleLineageBom(dir, currentRec);
+      if (!currentBomLineage.ok) {
+        throw Error('Corrupt or cyclic component BOM lineage; cannot synchronize mirrored sibling parts');
+      }
+      const bomRec = currentBomLineage.bom;
+      const activeSharedBase = await findUpstreamSharedBase(dir, current.id, bomRec?.id || '');
+      if (bomRec && !activeSharedBase) {
+        throw Error('Unable to resolve active BOM shared base for mirror synchronization');
+      }
+      const mirrorParentId = activeSharedBase?.id || bomRec?.id || null;
+      const bomParts = Array.isArray(bomRec?.parts) ? bomRec.parts : [];
+      for (const comp of branch.components) {
+        if (comp.partId === branch.partId) continue;
+        const compRec = await readReceipt(dir, comp.id).catch(() => null);
+        let mirrorCarrier = compRec;
+        const seenCarrier = new Set();
+        while (mirrorCarrier && !mirrorCarrier.mirroredFrom &&
+               typeof mirrorCarrier.parent === 'string' && uuid.test(mirrorCarrier.parent) &&
+               !seenCarrier.has(mirrorCarrier.id) && seenCarrier.size < MAX_LINEAGE_NODES) {
+          seenCarrier.add(mirrorCarrier.id);
+          const next = await readReceipt(dir, mirrorCarrier.parent).catch(() => null);
+          if (!next || next.partId !== comp.partId || !stages.includes(next.stage)) break;
+          mirrorCarrier = next;
+        }
+        const oldPrimary = (mirrorCarrier?.mirroredFrom && typeof mirrorCarrier.mirroredFrom === 'string' && uuid.test(mirrorCarrier.mirroredFrom))
+          ? await readReceipt(dir, mirrorCarrier.mirroredFrom).catch(() => null)
+          : null;
+        const bomEntry = bomParts.find(p => p?.id === comp.partId);
+        const mirrorsEditedPart = bomRec
+          ? (bomEntry?.mirrorOf === branch.partId)
+          : (oldPrimary?.partId === branch.partId);
+        if (mirrorsEditedPart) {
+          const axis = bomEntry?.mirrorAxis || compRec?.mirrorAxis || mirrorCarrier?.mirrorAxis || 'x';
+          const synced = await mirrorPartCheckpoint({
+            dir, run, sourceId: current.id, partId: comp.partId,
+            partName: bomEntry?.name || comp.partName || comp.partId,
+            parentId: mirrorParentId, axis, policy,
+          });
+          autoMirroredIds.push(synced.id);
+          (mirrorOverrides ??= Object.create(null))[comp.partId] = synced.id;
+        }
+      }
+    }
+    const config = await assemblyConfig({draftDir,branch,current,name:arg,lineage:progress?.lineage,load:key=>checkpoint(dir,key),expected,mirrorOverrides});
     components = config.components;
-    if (policy) await checkSource({stage:'assembly',components});
+    await checkSource({stage:'assembly',components}, new Set([id]));
     await save(file('assembly-inputs.json'),{parts:config.parts});
     await execute(blender,['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
       '--python',path.join(root,'agent_assembly.py'),'--',file('assembly-inputs.json'),folder]);
@@ -382,13 +1680,18 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   const mode = {build:'render_stage',assemble:'render_stage',coloring:'apply_coloring',material:'apply_material'}[cmd];
   const targets = cmd === 'coloring' && arg ? arg.split(',').map(s => s.trim()).filter(Boolean) : null;
   if (targets && !targets.length) throw Error('Specify exact target names');
-  const views = [...new Set(['front','iso',...Object.keys(refs)])];
-  let renders = {}, score = null, missing = null, projection, review;
+  const views = [...new Set(['front','iso','iso_back','underside',...Object.keys(refs)])];
+  let renders = {}, score = null, missing = null, projection, review, flatExtrusionVeto = false;
+  let referenceHullVeto = false, waiverEvidence, claySubscores;
+  const coloringDiagnostics = {};
+  const projectionFile = cmd === 'coloring' && Object.keys(projectable).length
+    ? await prepareColoringProjection({dir, folder, current, input, projectable, blender, warnings})
+    : file('projection.json');
   const reviewHashes = {};
   try {
     await execute(blender, ['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
       '--python',path.join(root,'lookdev_pipeline.py'),'--','--mode',mode,'--fbx',input,'--stage',renderStage,
-      '--ref_views_json',file('projection.json'),'--views',views.join(','),'--out_dir',folder,
+      '--ref_views_json',projectionFile,'--views',views.join(','),'--out_dir',folder,
       '--out_fbx',fbxPath,'--resolution','512','--samples','12','--agent_snapshot',
       '--tex_size',!targets && faces > 8000 ? '4096' : '2048',
       ...(targets ? ['--agent_parts',JSON.stringify(targets)] : [])]);
@@ -397,39 +1700,94 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     if (cmd !== 'build') throw e;
     warnings.push(`Render: ${e.message}`);
   }
+  // Extract true 3D raycast surface evidence (IDs, normals, depth) BEFORE diagnostics
+  // so clay scoring couples directly to real 3D geometry rather than 2D grayscale shading alone.
+  try {
+    review = await inspectParts({folder,fbxPath,stage:renderStage,refs,blender});
+    for (const name of review.boards) reviewHashes[name] = hash(await fs.readFile(file(name)));
+  } catch (e) { warnings.push(`Part inspection unavailable: ${e.message}`); }
   if (Object.keys(refs).length && Object.keys(renders).length) {
     try {
       await save(file('renders.json'), Object.fromEntries(Object.entries(renders).filter(([v]) => refs[v])));
+      const geoDir = path.join(folder, 'geometry');
+      const hasGeo = await fs.stat(path.join(geoDir, 'parts.json')).then(() => true).catch(() => false);
+      const rulersJson = rulers?.rulersPath || rulers?.paths?.rulers_json || '';
       await execute(await findVisionPython(), [path.join(root,'agent_diagnostics.py'),'--refs',file('refs.json'),
-        '--renders',file('renders.json'),'--stage',renderStage,'--out-dir',folder,...(refs.iso ? ['--held-out','iso'] : [])]);
+        '--renders',file('renders.json'),'--stage',renderStage,'--out-dir',folder,
+        ...(hasGeo ? ['--geometry-dir', geoDir] : []),
+        ...(await isFile(file('coloring_coverage.json')) ? ['--coverage-json', file('coloring_coverage.json')] : []),
+        ...(hasGateViews && gate?.gatePath ? ['--view-gate', gate.gatePath] : []),
+        ...(rulersJson ? ['--rulers-json', rulersJson] : []),
+        ...(refs.iso ? ['--held-out','iso'] : [])]);
       const report = await load(file('diagnostics.json'));
       score = report.score;
+      flatExtrusionVeto = report.flat_extrusion_veto === true;
+      referenceHullVeto = report.reference_hull_veto === true;
+      if (stage === 'coloring') Object.assign(coloringDiagnostics, {
+        coloringVeto: report.coloring_veto === true,
+        coloringVetoReasons: report.coloring_veto_reasons,
+        coloringV2Metrics: report.coloring_v2_metrics,
+      });
+      if (report.waiver_evidence && typeof report.waiver_evidence === 'object') waiverEvidence = report.waiver_evidence;
+      if (renderStage === 'clay' && Array.isArray(report.details)) {
+        const fits = report.details.map(d => d?.geometry_fit_pct).filter(Number.isFinite);
+        const s3d = report.details.map(d => d?.true_3d_structure_pct).filter(Number.isFinite);
+        if (fits.length || s3d.length) {
+          claySubscores = {
+            ...(fits.length ? {geometryFitPct: Math.round((fits.reduce((a,b)=>a+b,0)/fits.length)*10)/10} : {}),
+            ...(s3d.length ? {true3dStructurePct: Math.round((s3d.reduce((a,b)=>a+b,0)/s3d.length)*10)/10} : {}),
+          };
+        }
+      }
       if (report.local_board_path) reviewHashes['local_comparison.png'] = hash(await fs.readFile(file('local_comparison.png')));
       const errors = report.details.map(x => x.missing_edge_pct).filter(Number.isFinite);
       if (errors.length) missing = Math.max(...errors);
       warnings.push(...report.warnings);
     } catch (e) { warnings.push(`Diagnostics: ${e.message}`); }
   } else warnings.push('No matching references: inspect renders manually. No numeric score.');
-  try {
-    review = await inspectParts({folder,fbxPath,stage:renderStage,refs,blender});
-    for (const name of review.boards) reviewHashes[name] = hash(await fs.readFile(file(name)));
-  } catch (e) { warnings.push(`Part inspection unavailable: ${e.message}`); }
+  const qualityProtocol = stage === 'coloring' ? 3 : 2;
+  if (gateSnapshotDir && stage !== 'coloring') {
+    await removeDirSafe(gateSnapshotDir).catch(() => {});
+  }
   const bytes = await fs.readFile(fbxPath);
   checkFBX(bytes);
   const content = renders.iso ? await Promise.all(Object.values(renders).map(pixels)) : [await fs.readFile(file('build.py'))];
   const fingerprint = hash(Buffer.concat([Buffer.from(stage), ...content]));
   const {hashes:resources} = await snapshotResources(folder, Boolean(renders.iso));
+  const evidenceHashes = stages.includes(stage) ? ((await snapshotEvidenceHashes(folder, qualityProtocol)) || {}) : undefined;
+  const auditRequired = Boolean(policy && stages.includes(stage) && renders.iso);
   const parent = retryJob ? progress.asset.parent : cmd === 'assemble' ? (branch ? current.id : components[0].id) : (samePart || !current?.partId ? current?.id || null : null);
   if (quality) {
-    quality.passed = Number.isFinite(score) && score >= quality.target && score <= 100;
-    if (Number.isFinite(score) && score > (quality.bestScore ?? -Infinity)) Object.assign(quality,{bestId:id,bestScore:score});
-    if (!quality.passed) warnings.push(qualityMessage({stage,partId,score},quality));
+    Object.assign(quality, coloringDiagnostics);
+    const hardVeto = flatExtrusionVeto || referenceHullVeto || coloringDiagnostics.coloringVeto === true;
+    quality.passed = !hardVeto && !auditRequired && Number.isFinite(score) && score >= quality.target && score <= 100;
+    if (auditRequired) quality.auditRequired = true;
+    if (flatExtrusionVeto) quality.flatExtrusionVeto = true;
+    if (referenceHullVeto) quality.referenceHullVeto = true;
+    if (waiverEvidence) quality.waiverEvidence = waiverEvidence;
+    if (claySubscores) quality.claySubscores = claySubscores;
+    if (!hardVeto && Number.isFinite(score) && score > (quality.bestScore ?? -Infinity)) Object.assign(quality,{bestId:id,bestScore:score});
+    if (hardVeto || !Number.isFinite(score) || score < quality.target) {
+      warnings.push(qualityMessage({stage,partId,score,flatExtrusionVeto,referenceHullVeto,...coloringDiagnostics},quality));
+    }
   }
   const parents = [...new Set([parent,...(components || []).map(c=>c.id)].filter(Boolean))];
-  await save(file('receipt.json'), {id,parent,parents,partId,partName:partId ? partName : '',components,viewId,
-    stage,faces,score,quality,missing,warnings,resources,review,reviewHashes,projection,createdBy:run,
-    preview:Boolean(renders.iso), sha256:hash(bytes), fingerprint, createdAt:new Date().toISOString()});
-  return select(dir, id, run);
+  return await withWorkspaceCheckpointLock(dir, async () => {
+    await verifyCheckpointDependenciesAlive(dir, [...parents, viewId].filter(Boolean));
+    await save(file('receipt.json'), {id,parent,parents,partId,partName:partId ? partName : '',components,viewId,
+      ...(gateKey ? {gateKey} : {}),
+      stage,faces,score,quality,...coloringDiagnostics,
+      ...(stages.includes(stage) ? {qualityProtocol, ...(auditRequired ? {auditRequired: true} : {})} : {}),
+      ...(evidenceHashes ? {evidenceHashes} : {}),
+      missing,warnings,resources,review,reviewHashes,projection,createdBy:run,
+      ...(referenceHullVeto ? {referenceHullVeto: true} : {}),
+      preview:Boolean(renders.iso), sha256:hash(bytes), fingerprint, createdAt:new Date().toISOString()});
+    return (await select(dir, id, run, {returnCommitMeta: true})).asset;
+  });
+  } catch (err) {
+    await rollbackCreatedCheckpointsSafely({dir, run, ids: [id, ...autoMirroredIds], err});
+    throw err;
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

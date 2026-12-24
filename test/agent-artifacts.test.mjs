@@ -80,6 +80,66 @@ test('enforces the same part ID grammar on BOM and image stages, and a 64-part l
   }
 });
 
+test('supports iso in part_views and validated mirrorOf / mountBase contracts in BOM',async t=>{
+  const {dir,add} = await fixture(t);
+  const symBom = await add({
+    stage:'bom',
+    parts:[
+      {id:'battery_left',name:'左炮台',description:'主建模侧',mountBase:'左侧八角基座'},
+      {id:'battery_right',name:'右炮台',mirrorOf:'battery_left',mirrorAxis:'X'},
+    ],
+  });
+  assert.equal(symBom.parts[0].mountBase,'左侧八角基座');
+  assert.equal(symBom.parts[1].mirrorOf,'battery_left');
+  assert.equal(symBom.parts[1].mirrorAxis,'x');
+  assert.deepEqual(await artifactCheckpoint(dir,symBom.id),symBom);
+
+  const pvIso = await add({...hat,stage:'part_views',images:{front:'nested/图.PNG',iso:'nested/图.PNG'}});
+  assert.equal(pvIso.images.iso,'ref_iso.png');
+  assert.deepEqual(await artifactCheckpoint(dir,pvIso.id),pvIso);
+
+  for (const badParts of [
+    [{id:'a',name:'A',mirrorOf:'a'}],
+    [{id:'a',name:'A',mirrorOf:'missing'}],
+    [{id:'a',name:'A'},{id:'b',name:'B',mirrorOf:'a'},{id:'c',name:'C',mirrorOf:'b'}],
+    [{id:'a',name:'A'},{id:'b',name:'B',mirrorOf:'a',mirrorAxis:'w'}],
+    [{id:'a',name:'A',mirrorAxis:'x'}],
+  ]) {
+    await assert.rejects(add({stage:'bom',parts:badParts}));
+  }
+});
+
+test('supports optional BOM metric dimensions, size, relativeSize and placement while rejecting contradictions',async t=>{
+  const {dir,add} = await fixture(t);
+  const metricBom = await add({
+    stage:'bom',
+    dimensions:[2.4, 2.0, 1.8],
+    units:'m',
+    parts:[
+      {id:'core',name:'主堡',dimensions:[1.6, 1.5, 1.4],size:1.6,relativeSize:0.67,placement:{position:[0,0,0]}},
+      {id:'gun_l',name:'左炮',dimensions:[0.4, 1.2, 0.45],placement:{position:[-0.9,-0.2,0.8],rotation:[0,0,0],scale:[1,1,1]}},
+      {id:'gun_r',name:'右炮',mirrorOf:'gun_l',mirrorAxis:'x'},
+    ],
+  });
+  assert.deepEqual(metricBom.dimensions,[2.4,2.0,1.8]);
+  assert.equal(metricBom.units,'m');
+  assert.deepEqual(metricBom.parts[0].dimensions,[1.6,1.5,1.4]);
+  assert.equal(metricBom.parts[0].size,1.6);
+  assert.deepEqual(await artifactCheckpoint(dir,metricBom.id),metricBom);
+
+  for (const invalid of [
+    {stage:'bom',dimensions:[0,1,1],parts:[{id:'a',name:'A'}]},
+    {stage:'bom',units:'cm',parts:[{id:'a',name:'A'}]},
+    {stage:'whole_views',dimensions:[1,1,1],images:{front:'nested/图.PNG'}},
+    {stage:'bom',parts:[{id:'a',name:'A',dimensions:[1.0,0.5,0.5],size:2.0}]},
+    {stage:'bom',parts:[{id:'a',name:'A',relativeSize:2.5}]},
+    {stage:'bom',parts:[{id:'a',name:'A',placement:{position:[0,0],scale:[1,1,1]}}]},
+    {stage:'bom',parts:[{id:'a',name:'A',dimensions:[1,1,1]},{id:'b',name:'B',mirrorOf:'a',dimensions:[2,1,1]}]},
+  ]) {
+    await assert.rejects(add(invalid));
+  }
+});
+
 test('handles Electron Windows lstat dev=0 without relaxing inode checks', {skip:process.platform !== 'win32'},async t=>{
   const {add,dir} = await fixture(t);
   const lstat = fs.lstat;

@@ -23,6 +23,47 @@ from collections import deque
 from pathlib import Path
 from PIL import Image
 
+ROLES = ('front', 'back', 'left', 'right', 'side', 'top', 'bottom', 'iso')
+
+
+def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left')):
+    if isinstance(layout, str):
+        layout = layout.split(',')
+    layout = [s.strip() for s in layout]
+    if len(layout) != 4 or len(set(layout)) != 4 or not set(layout).issubset(ROLES):
+        raise ValueError('Expected four distinct view roles in quadrant order')
+    sheet = sheet_img_or_path if isinstance(sheet_img_or_path, Image.Image) else Image.open(sheet_img_or_path)
+    gray = sheet.convert('L')
+
+    def seam(im):
+        w, h = im.size
+        mid, radius = w // 2, round(w * .04)
+        if mid <= 5:
+            raise ValueError('Sheet too small for safety margins')
+        # Prefer a narrow dark rule over a broad white gutter. Ignore the
+        # crossing rule and small JPEG artifacts in the consistency test.
+        runs = []
+        for x in range(mid-radius, mid+radius+1):
+            hist = im.crop((x, 0, x+1, h)).histogram()
+            tone = 'white' if sum(hist[240:]) >= .95*h else None
+            if sum(hist[:110]) >= .95*h and max(sum(hist[i:i+18]) for i in range(110)) >= .9*h:
+                tone = 'dark'
+            if tone and runs and runs[-1][2] == tone and runs[-1][1] == x:
+                runs[-1][1] += 1
+            elif tone:
+                runs.append([x, x+1, tone])
+        thin = [r for r in runs if r[1]-r[0] <= max(4, .04*w)]
+        if thin:
+            a, b, _ = min(thin, key=lambda r: (r[2] != 'dark', abs(r[0]+r[1]-2*mid)))
+            return a-4, b+4
+        return mid-4, mid+4
+
+    l, r = seam(gray)
+    t, b = seam(gray.transpose(Image.Transpose.TRANSPOSE))
+    boxes = [(x0, y0, x1, y1) for y0, y1 in ((0, t), (b, sheet.height))
+             for x0, x1 in ((0, l), (r, sheet.width))]
+    return {role: sheet.crop(box) for role, box in zip(layout, boxes)}
+
 
 def remove_white_background_and_pockets(img: Image.Image, punch_pockets: bool = True) -> Image.Image:
     rgba = img.convert('RGBA')
@@ -201,6 +242,7 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
         raise ValueError('Canvas size must be a positive integer.')
     if not 0.0 <= margin < 0.5:
         raise ValueError('Margin must be in the range [0, 0.5).')
+    out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     crops = {}
     raw_sizes = {}
@@ -208,22 +250,24 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
     for key, p in view_paths.items():
         if not p:
             continue
-        cleaned = remove_white_background_and_pockets(Image.open(p), punch_pockets=punch_pockets)
+        source = p if isinstance(p, Image.Image) else Image.open(p)
+        cleaned = remove_white_background_and_pockets(source, punch_pockets=punch_pockets)
         x0, y0, x1, y1 = alpha_bbox(cleaned)
         cropped = cleaned.crop((x0, y0, x1, y1))
         crops[key] = cropped
-        raw_sizes[key] = (x1 - x0, y1 - y0)
+        if key != 'iso':
+            raw_sizes[key] = cropped.size
 
     if not crops:
         raise ValueError('No input views provided.')
 
-    anchor_key = 'front' if 'front' in crops else next((k for k in crops if k not in ('top', 'bottom')), next(iter(crops.keys())))
-    anchor_w, anchor_h = raw_sizes[anchor_key]
+    anchor_key = next((k for k in ROLES if k in raw_sizes), next(iter(raw_sizes), None))
+    anchor_w, anchor_h = raw_sizes.get(anchor_key, (1, 1))
 
     # Step 1: Unified 3D orthographic world-scale normalization:
     # - Horizontal elevation views (front/back/left/right/side) share vertical world height Y (`anchor_h`).
     # - Axial plan views (top/bottom) project onto the horizontal XZ plane (width = X matching `front`,
-    #   height = Z matching `left`/`right`), scaled uniformly on the dominant XZ axis to preserve aspect ratio.
+    #   height = Z matching `left`/`right`). Infer missing dimensions from the plan aspect.
     norm_dims = {}
     if anchor_key not in ('top', 'bottom'):
         for key, (cw, ch) in raw_sizes.items():
@@ -240,7 +284,7 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
             if key not in raw_sizes:
                 continue
             cw, ch = raw_sizes[key]
-            if world_z is not None and world_z > world_x:
+            if world_z is not None and (anchor_key not in ('front', 'back') or world_z > world_x):
                 rel_scale = world_z / max(1, ch)
             else:
                 rel_scale = world_x / max(1, cw)
@@ -252,7 +296,7 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
 
     # Step 2: Fit the widest/tallest normalized extent cleanly inside canvas `size * (1 - 2 * margin)`
     usable = size * (1.0 - 2.0 * margin)
-    max_extent = max(max(nw, nh) for nw, nh in norm_dims.values())
+    max_extent = max((max(pair) for pair in norm_dims.values()), default=1)
     global_fit = usable / max(1.0, max_extent)
 
     # Keep each dimension within the canvas even when rounding a very small usable area.
@@ -261,10 +305,11 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
 
     results = {}
     for key, cropped in crops.items():
-        nw, nh = norm_dims[key]
-        target_w = max(1, min(size, int(round(nw * global_fit))))
-        if key in ('top', 'bottom') and anchor_key not in ('top', 'bottom'):
-            target_h = max(1, min(size, int(round(nh * global_fit))))
+        nw, nh = norm_dims.get(key, cropped.size)
+        fit = usable / max(nw, nh) if key == 'iso' else global_fit
+        target_w = max(1, min(size, int(round(nw * fit))))
+        if key in ('top', 'bottom', 'iso'):
+            target_h = max(1, min(size, int(round(nh * fit))))
             paste_y = (size - target_h) // 2
         else:
             target_h = locked_elev_h
@@ -303,10 +348,13 @@ def main():
                 pass
     parser = argparse.ArgumentParser(description='MorphoGem Orthographic Multi-View Aligner')
     parser.add_argument('--single', default='', help='Single part-design PNG/JPG (outputs <prefix>-design.png)')
-    parser.add_argument('--front', default='', help='Front view PNG/JPG (required unless --single is provided)')
+    parser.add_argument('--sheet-2x2')
+    parser.add_argument('--layout', default='iso,top,front,left')
+    parser.add_argument('--iso')
+    parser.add_argument('--front', default='', help='Front view PNG/JPG')
     parser.add_argument('--left', default='', help='Character-left view PNG/JPG')
     parser.add_argument('--right', default='', help='Character-right / side view PNG/JPG')
-    parser.add_argument('--back', default='', help='Back view PNG/JPG (required unless --single is provided)')
+    parser.add_argument('--back', default='', help='Back view PNG/JPG')
     parser.add_argument('--side', default='', help='Optional 3-view side alias')
     parser.add_argument('--top', default='', help='Optional top orthographic view PNG/JPG (6-view mode)')
     parser.add_argument('--bottom', default='', help='Optional bottom orthographic view PNG/JPG (6-view mode)')
@@ -320,19 +368,10 @@ def main():
     if args.single:
         view_map = {'design': args.single}
     else:
-        if not args.front or not args.back:
-            parser.error('the following arguments are required unless --single is provided: --front, --back')
-        view_map = {'front': args.front, 'back': args.back}
-        if args.left:
-            view_map['left'] = args.left
-        if args.right:
-            view_map['right'] = args.right
-        if args.side and 'side' not in view_map:
-            view_map['side'] = args.side
-        if args.top:
-            view_map['top'] = args.top
-        if args.bottom:
-            view_map['bottom'] = args.bottom
+        if not args.front and not args.sheet_2x2:
+            parser.error('provide --front, --sheet-2x2 or --single')
+        view_map = split_sheet_2x2(args.sheet_2x2, args.layout) if args.sheet_2x2 else {}
+        view_map.update({k: getattr(args, k) for k in ROLES if getattr(args, k)})
 
     summary = align_orthographic_views(
         view_paths=view_map,

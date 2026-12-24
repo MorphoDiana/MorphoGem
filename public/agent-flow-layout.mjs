@@ -73,7 +73,20 @@ export function layout(rows,chosen,choices,parallel) {
   if (bom) scope.add(bom);
   const jobs = base && base.id===parallel?.baseId ? parallel.parts : [];
   const workers = new Map(jobs.map(p=>[p.partId,p]));
-  const isWorker = r=>workers.has(r.partId) && runOf(r)===workers.get(r.partId).runId;
+  const workerAncestry = new Set();
+  for (const job of jobs) {
+    const seeds = rows.filter(r => r.partId === job.partId && scope.has(r) && (
+      runOf(r) === job.runId ||
+      (job.headId && r.id === job.headId) ||
+      (job.seedId && r.id === job.seedId)
+    ));
+    for (const s of seeds) {
+      for (const anc of ancestors(s)) {
+        if (anc.partId === job.partId && scope.has(anc)) workerAncestry.add(anc);
+      }
+    }
+  }
+  const isWorker = r=>workers.has(r.partId) && (runOf(r)===workers.get(r.partId).runId || workerAncestry.has(r));
   const active = jobs.length && [...branch].every(r=>!r.partId || isWorker(r));
   const reachable = new Set(chosen ? descendants(chosen) : []);
   const candidates = rows.filter(r=>{
@@ -111,7 +124,8 @@ export function layout(rows,chosen,choices,parallel) {
   if (active) for (const job of jobs) {
     parts.add(job.partId);
     const matches = candidates.filter(r=>r.partId===job.partId && runOf(r)===job.runId && r.stage!=='inspect');
-    const head = matches.find(r=>r.id===job.headId) || matches.at(-1);
+    const head = matches.find(r=>r.id===job.headId) || matches.at(-1) ||
+      candidates.find(r=>r.partId===job.partId && (r.id===job.headId || r.id===job.seedId));
     progress.push({job,head,base});
   }
   const columns = [...new Set([...order,...present])].filter(stage => present.has(stage));
