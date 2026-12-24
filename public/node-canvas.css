@@ -2844,6 +2844,11 @@ dialog.pmp-dialog[open] {
   font-size: 11px;
   color: #cbd5e1;
 }
+.pmp-light-ctrl[hidden] { display: none; }
+.pmp-light-ctrl { flex-wrap: wrap; }
+.pmp-light-ctrl label { display: inline-flex; align-items: center; gap: 3px; }
+.pmp-light-ctrl output { min-width: 32px; font-variant-numeric: tabular-nums; }
+#vpLight { pointer-events: auto; background: #1a202bee; padding: 5px 9px; border-radius: 6px; }
 .pmp-light-ctrl input[type="range"] {
   width: 88px;
   accent-color: #60a5fa;

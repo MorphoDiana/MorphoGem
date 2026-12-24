@@ -100,13 +100,31 @@ test('NSIS limits mutation to the shared payload and private staging area', () =
   for (const name of ['Projects', 'Exports', 'Mods', 'userdata', 'tools', 'LICENSE', 'custom.json', 'custom.dll']) assert.ok(!payload.includes(name));
   assert.doesNotMatch(payload.join(''), /[*?\\/]/);
   for (const line of (installer + tx + hooks).split('\n')) {
-    if (/^\s*(?:Delete|RMDir)\b/i.test(line)) assert.equal(line.trim(), 'RMDir /r "$mgStage"');
+    if (/^\s*(?:Delete|RMDir)\b/i.test(line)) assert.ok(['RMDir /r "$mgStage"', 'RMDir "$mgRoot"'].includes(line.trim()), line);
   }
   assert.match(tx, /!macroundef uninstallOldVersion/);
   assert.doesNotMatch(hooks, /\bCall uninstallOldVersion|ExecWait/);
   assert.match(tx, /ReadRegStr .* HKCU .* InstallLocation/);
   assert.match(tx, /ReadRegStr .* HKLM .* InstallLocation/);
   assert.match(tx, /mgCheckLocation[\s\S]*CreateDirectoryW[\s\S]*mgPayload mgRequire[\s\S]*mgPayload mgBackup[\s\S]*mgPayload mgPublish/);
+});
+
+test('NSIS validates repair and uninstall targets before moving any payload', () => {
+  const repair = tx.slice(tx.indexOf('!macro mgCheckLocation'), tx.indexOf('!macro mgCheckCollision'));
+  for (const marker of ['${APP_EXECUTABLE_FILENAME}', '${UNINSTALL_FILENAME}', 'resources\\app.asar', 'resources\\app-core\\server.mjs']) {
+    assert.ok(repair.includes(`$mgRoot\\${marker}`), marker);
+  }
+  assert.match(repair, /mgPayload mgCheckCollision/);
+  const transaction = tx.slice(tx.indexOf('!macro mgTransaction'));
+  const preflight = transaction.slice(0, transaction.indexOf('CreateDirectoryW'));
+  assert.match(preflight, /BUILD_UNINSTALLER[\s\S]*ReadRegStr \$0 SHELL_CONTEXT .* InstallLocation\s+StrCmp \$0 "" mgAbort\s+StrCmp \$0 \$mgRoot 0 mgAbort/);
+  assert.match(preflight, /mgPayload mgCheckEntry/);
+  assert.match(tx, /GetFileAttributesW[\s\S]*0x410/);
+  for (const name of ['Projects', 'Exports', 'Mods', 'userdata', 'local', 'Recovery']) {
+    assert.ok(preflight.includes(`!insertmacro mgProtectData ${name}`));
+  }
+  assert.match(transaction, /mgCleanStage mgCleanCommitted\s+!ifdef BUILD_UNINSTALLER\s+#[^\n]*\s+RMDir "\$mgRoot"/);
+  assert.match(transaction, /mgUndo mgRollback[\s\S]*Goto mgDiscard\s+mgDataConflict:[\s\S]*mgDiscard:[\s\S]*mgCleanStage mgCleanDiscarded/);
 });
 
 test('NSIS journals only successful moves, unwinds published files before restoring old files', () => {

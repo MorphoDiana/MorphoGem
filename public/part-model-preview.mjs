@@ -4,6 +4,7 @@
 
 import * as THREE from 'three';
 import {tr} from './i18n.mjs';
+import {mountStudioLight} from './studio-light.mjs';
 import {openImageZoom} from './image-zoom.mjs';
 import {OrbitControls} from './vendor/OrbitControls.js';
 import {GLTFLoader} from './vendor/GLTFLoader.js';
@@ -169,11 +170,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
                 <button type="button" id="pmpAlbedoBtn" class="pmp-tool-btn" hidden></button>
                 <button type="button" id="pmpWireBtn" class="pmp-tool-btn" title="叠加/关闭拓扑线框（快捷键 W）">🕸️ 线框</button>
               </div>
-              <label class="pmp-light-ctrl" title="旋转主光源方向以检查白模倒角与法线起伏">
-                <span>💡 光向</span>
-                <input type="range" id="pmpLightSlider" min="0" max="360" step="1" value="38">
-                <span id="pmpLightAngleVal">38°</span>
-              </label>
+              <div id="pmpLight"></div>
             </div>
             <div class="pmp-cam-bar" id="pmpCamBar">
               <button type="button" class="pmp-cam-btn active" data-cam="orbit" title="自由透视旋转（快捷键 0）">🔄 自由</button>
@@ -195,7 +192,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
 
         <div class="pmp-footer">
           <span id="pmpMeshStats" class="pmp-stats">按需渲染 · 空闲 0% GPU 占用</span>
-          <span class="pmp-kbd-hint">拖拽旋转 · 滚轮缩放 · 右键平移 · 快捷键 1~6 切换正交视角 · C 切换白模/原材质 · W 线框</span>
+          <span class="pmp-kbd-hint">拖拽旋转 · Shift + 拖拽调光 · 滚轮缩放 · 右键平移 · 快捷键 1~6 切换正交视角 · C 切换白模/原材质 · W 线框</span>
         </div>
       </div>
     `;
@@ -219,8 +216,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   const texBtn = dialog.querySelector('#pmpTexBtn');
   const albedoBtn = dialog.querySelector('#pmpAlbedoBtn');
   const wireBtn = dialog.querySelector('#pmpWireBtn');
-  const lightSlider = dialog.querySelector('#pmpLightSlider');
-  const lightAngleVal = dialog.querySelector('#pmpLightAngleVal');
+  const lightHost = dialog.querySelector('#pmpLight');
   const camBar = dialog.querySelector('#pmpCamBar');
   const fitBtn = dialog.querySelector('#pmpFitBtn');
   const canvasHost = dialog.querySelector('#pmpCanvasHost');
@@ -261,6 +257,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
 
   let currentNodeId = '';
   let inspection = null; // Local-only Agent versions never enter the mutable project graph.
+  let inspectionRequest = null;
   let currentMeshNodeId = '';
   let currentCandidateId = '';
   let agentReferences = null;
@@ -271,18 +268,9 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   let shadingMode = 'clay'; // 'clay' | 'textured' | 'albedo'
   let showWireframe = false;
   let activeCamMode = 'orbit'; // 'orbit' | 'front' | 'left' | 'right' | 'back' | 'top' | 'bottom'
-  let lightAzimuthDeg = 38;
   let activePreview = null;
   let activeLocalBox = null;
   let activeStats = null;
-
-  function updateLightPosition() {
-    if (!keyLight || !rimLight) return;
-    const rad = THREE.MathUtils.degToRad(lightAzimuthDeg);
-    const radius = 3.8;
-    keyLight.position.set(Math.sin(rad) * radius, 3.1, Math.cos(rad) * radius);
-    rimLight.position.set(-Math.sin(rad) * radius, 2.0, -Math.cos(rad) * radius);
-  }
 
   function resizeViewport() {
     if (!renderer || !perspCam || !orthoCam || !isOpen) return;
@@ -369,7 +357,10 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
 
       rimLight = new THREE.DirectionalLight(0x93c5fd, 0.55);
       scene.add(rimLight);
-      updateLightPosition();
+      const angle = THREE.MathUtils.degToRad(38);
+      keyLight.position.set(Math.sin(angle)*3.8, 3.1, Math.cos(angle)*3.8);
+      rimLight.position.set(-keyLight.position.x, 2, -keyLight.position.z);
+      mountStudioLight(lightHost, renderer.domElement, keyLight, rimLight, requestRender);
 
       gridHelper = new THREE.GridHelper(2.2, 22, 0x3b82f6, 0x2d3340);
       gridHelper.position.y = -0.5;
@@ -404,6 +395,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   }
 
   function applyShadingToActiveModel() {
+    lightHost.hidden = shadingMode === 'albedo';
     activePreview?.apply(shadingMode, showWireframe, CLAY_MATERIAL);
     albedoBtn.classList.toggle('active', shadingMode === 'albedo');
     clayBtn.classList.toggle('active', shadingMode === 'clay');
@@ -668,15 +660,57 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
 
   function renderCandidateBar(meshNode) {
     const cands = Array.isArray(meshNode?.data?.candidates) ? meshNode.data.candidates : [];
+    if (meshNode?.data?.agentAsset && cands.length) {
+      const current = cands.find(c => c.id === currentCandidateId) || cands[0];
+      const best = cands.reduce((top,c) => c.stage === current.stage && c.partId === current.partId &&
+        Number.isFinite(c.score) && (!top || c.score >= top.score) ? c : top, null);
+      scoreBadgeEl.hidden = !Number.isFinite(current.score);
+      scoreBadgeEl.classList.toggle('is-passed',current === best);
+      scoreBadgeEl.textContent = `${tr('综合分','Overall')} ${current.score ?? '—'}`;
+      candidateBar.replaceChildren();
+      candidateBar.hidden = cands.length < 2;
+      if (candidateBar.hidden) return;
+      const choose = cand => {
+        if (!cand || currentCandidateId === cand.id) return;
+        currentCandidateId = cand.id;
+        currentViews = agentViews(cand);
+        activeViewKey = activeCamMode;
+        titleEl.textContent = `Blender Agent · v${cand.version} · ${cand.stage}`;
+        renderViewsPane();
+        renderCandidateBar(meshNode);
+        loadAndDisplayCurrentCandidate();
+      };
+      const picker = document.createElement('select');
+      picker.className = 'pmp-cand-btn';
+      picker.setAttribute('aria-label',tr('预览版本','Preview version'));
+      for (const c of cands) {
+        const adopted = !inspection && meshNode.data.selectedId === c.id ? tr(' · 已采用',' · Adopted') : '';
+        picker.add(new Option(`V${c.version} · ${STAGE_LABELS[c.stage] || c.stage} · ${c.score ?? '—'}${adopted}`,c.id));
+      }
+      const index = cands.indexOf(current);
+      picker.selectedIndex = index;
+      picker.onchange = () => choose(cands[picker.selectedIndex]);
+      const jump = (text,cand) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'pmp-cand-btn';
+        button.disabled = !cand;
+        button.textContent = text;
+        button.onclick = () => choose(cand);
+        return button;
+      };
+      candidateBar.append(jump(tr('‹ 上一版','‹ Previous'),cands[index-1]),picker,jump(tr('下一版 ›','Next ›'),cands[index+1]));
+      if (best) candidateBar.append(jump(`★ ${tr('综合最高','Best overall')} ${best.score} · V${best.version}`,best));
+      return;
+    }
     if (cands.length <= 1) {
       candidateBar.hidden = true;
       candidateBar.innerHTML = '';
       return;
     }
     candidateBar.hidden = false;
-    const agent = meshNode.data.agentAsset;
     candidateBar.innerHTML = '<span class="pmp-cand-label"></span>';
-    candidateBar.firstElementChild.textContent = agent ? tr('过程版本：', 'Versions:') : tr('候选模型：', 'Candidates:');
+    candidateBar.firstElementChild.textContent = tr('候选模型：', 'Candidates:');
     cands.forEach((cand, idx) => {
       const isViewing = cand.id === currentCandidateId;
       const isSelected = cand.id === (meshNode.data.selectedId || cands[0]?.id);
@@ -684,23 +718,16 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
       btn.type = 'button';
       btn.className = `pmp-cand-btn${isViewing ? ' active' : ''}`;
       btn.textContent = `${isSelected ? '★ ' : ''}候选 ${idx + 1}${cand.stage ? ` (${STAGE_LABELS[cand.stage] || cand.stage})` : ''}`;
-      if (agent) btn.textContent = `${isSelected ? '★ ' : ''}v${cand.version} · ${cand.stage}${cand.score == null ? '' : ` · ${cand.score}`}`;
       btn.onclick = () => {
         if (currentCandidateId === cand.id) return;
         currentCandidateId = cand.id;
-        if (agent) {
-          currentViews = agentViews(cand);
-          activeViewKey = activeCamMode;
-          titleEl.textContent = `Blender Agent · v${cand.version} · ${cand.stage}`;
-          renderViewsPane();
-        }
         renderCandidateBar(meshNode);
         loadAndDisplayCurrentCandidate();
       };
       candidateBar.append(btn);
     });
     // Agent checkpoints are selected by the workspace, not by inspecting an old version.
-    if (!agent && currentCandidateId && currentCandidateId !== meshNode.data.selectedId) {
+    if (currentCandidateId && currentCandidateId !== meshNode.data.selectedId) {
       const pickBtn = document.createElement('button');
       pickBtn.type = 'button';
       pickBtn.className = 'pmp-cand-apply';
@@ -717,6 +744,8 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
 
   async function loadAndDisplayCurrentCandidate() {
     const myToken = ++loadToken;
+    inspectionRequest?.abort();
+    inspectionRequest = null;
     const {project, files} = inspection || hooks.get();
     const graph = ensureNodeGraph(project);
     const meshNode = currentMeshNodeId ? getNode(graph, currentMeshNodeId) : null;
@@ -759,7 +788,10 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     const partLabel = pvNode?.params?.partName || meshNode?.params?.title || '部件';
 
     try {
-      const entry = await loadCandidateForPreview(cand, partLabel, files, myToken);
+      if (inspection) inspectionRequest = new AbortController();
+      const asset = inspection ? await inspection.load(cand, inspectionRequest.signal) : {candidate:cand,files};
+      if (myToken !== loadToken || !isOpen) return;
+      const entry = await loadCandidateForPreview(asset.candidate, partLabel, asset.files, myToken);
       if (!entry || myToken !== loadToken || !isOpen) return;
 
       const {template, localBox, stats} = entry;
@@ -835,7 +867,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   }
 
   function agentViews(candidate) {
-    if (inspection) return inspection.views;
+    if (inspection) return candidate.views;
     const refs = agentReferences?.get(candidate.id);
     if (refs?.length) return refs;
     const doc = candidate.previewImage;
@@ -846,7 +878,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     agentReferences = options.references || null;
     inspection = options.inspection || null;
     if (inspection) {
-      const node={id:nodeId,type:'model_preview',params:{title:'Blender Agent'},data:{agentAsset:{id:nodeId},candidates:[inspection.candidate],selectedId:nodeId}};
+      const node={id:nodeId,type:'model_preview',params:{title:'Blender Agent'},data:{agentAsset:{id:nodeId},candidates:inspection.candidates,selectedId:nodeId}};
       inspection.project={nodeGraph:{version:1,nodes:[node],edges:[]}};
     }
     const ctx = resolvePreviewContext(nodeId);
@@ -948,6 +980,9 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   // --- Wire UI Controls ---
   closeBtn.onclick = close;
   dialog.addEventListener('close', () => {
+    inspectionRequest?.abort();
+    inspectionRequest = null;
+    candidateBar.replaceChildren();
     inspection = null;
     agentReferences = null;
     loadToken++;
@@ -1000,13 +1035,6 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   wireBtn.onclick = () => {
     showWireframe = !showWireframe;
     applyShadingToActiveModel();
-  };
-
-  lightSlider.oninput = () => {
-    lightAzimuthDeg = Number(lightSlider.value) || 0;
-    lightAngleVal.textContent = `${lightAzimuthDeg}°`;
-    updateLightPosition();
-    requestRender();
   };
 
   camBar.querySelectorAll('.pmp-cam-btn[data-cam]').forEach(btn => {

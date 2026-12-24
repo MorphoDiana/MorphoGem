@@ -54,17 +54,37 @@ function trimText(val, maxLen = MAX_TEXT_FIELD_LEN) {
   return s.length > maxLen ? s.slice(-maxLen) : s;
 }
 
-function stopPartProcesses(run) {
-  for (const child of run?.partChildren || []) {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
-    if (process.platform === 'win32') {
-      execFile('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true},err=>{
-        if (err && child.exitCode === null) child.kill();
-      });
-    } else {
-      try { process.kill(-child.pid,'SIGTERM'); } catch { child.kill(); }
-    }
-  }
+// Terminate only live children owned by this run. On Windows the tracked PID
+// may be a command wrapper; killing just that wrapper leaves its workers running.
+const stoppingChildren = new WeakMap();
+function stopRunProcesses(run) {
+  if (!run) return Promise.resolve();
+  run.aborted = true;
+  return Promise.all([run.child, ...(run.partChildren || [])].map(child => {
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    if (stoppingChildren.has(child)) return stoppingChildren.get(child);
+    const stop = new Promise(resolve => {
+      if (process.platform === 'win32') {
+        execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {windowsHide:true, timeout:1500}, err => {
+          if (err && child.exitCode === null && child.signalCode === null) child.kill();
+          resolve();
+        });
+      } else {
+        child.once('exit', resolve);
+        const signal = sig => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          try {
+            if (run.partChildren?.has(child)) process.kill(-child.pid, sig);
+            else child.kill(sig);
+          } catch { child.kill(sig); }
+        };
+        signal('SIGTERM');
+        setTimeout(() => signal('SIGKILL'), 600).unref();
+      }
+    });
+    stoppingChildren.set(child, stop);
+    return stop;
+  }));
 }
 
 function defaultEmptyStageSession(stageId) {
@@ -2169,23 +2189,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     if (!workerRun && !masterRun) return {ok: true, stopped: false};
     const stoppedWorker = workerRun?.stage || null;
     const stoppedMaster = Boolean(masterRun);
-    if (workerRun) {
-      workerRun.aborted = true;
-      const wc = workerRun.child;
-      if (wc && !wc.killed) {
-        try { wc.kill('SIGTERM'); } catch {}
-        setTimeout(() => { try { if (!wc.killed) wc.kill('SIGKILL'); } catch {} }, 600).unref?.();
-      }
-    }
-    if (masterRun) {
-      masterRun.aborted = true;
-      stopPartProcesses(masterRun);
-      const mc = masterRun.child;
-      if (mc && !mc.killed) {
-        try { mc.kill('SIGTERM'); } catch {}
-        setTimeout(() => { try { if (!mc.killed) mc.kill('SIGKILL'); } catch {} }, 600).unref?.();
-      }
-    }
+    void stopRunProcesses(workerRun);
+    void stopRunProcesses(masterRun);
     for (const d of dispatches) {
       if (d.status === 'running') {
         d.status = 'aborted';
@@ -2502,17 +2507,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   }
 
   function close() {
-    for (const runObj of [workerRun, masterRun]) {
-      if (runObj) runObj.aborted = true;
-      stopPartProcesses(runObj);
-      if (runObj?.child && !runObj.child.killed) {
-        try { runObj.child.kill('SIGTERM'); } catch {}
-      }
-    }
+    const stopped = Promise.all([stopRunProcesses(workerRun), stopRunProcesses(masterRun)]);
     for (const client of [...sseClients]) {
       try { client.end(); } catch {}
     }
     sseClients.clear();
+    return stopped;
   }
 
   return {

@@ -612,8 +612,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       const safeBase = ((p.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim().slice(0, 80) || 'character');
 
       // Also persist to active session's project exports/ folder on disk if session.json is present
-      const sessCandidates = [
-        process.env.MORPHOGEM_SESSION_FILE,
+      const sessCandidates = process.env.MORPHOGEM_SESSION_FILE ? [process.env.MORPHOGEM_SESSION_FILE] : [
         process.env.MORPHOGEM_USERDATA_DIR ? path.join(process.env.MORPHOGEM_USERDATA_DIR, 'session.json') : null,
         path.join(root, 'local', 'session.json'),
       ].filter(Boolean);
@@ -669,8 +668,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
         const {fbxBytes, glbBytes, blendBytes, engine, fallbackReason} = await runGraphRigExportBlender(rawKit, assemblyNodeId);
         const safeBase = ((p.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim().slice(0, 80) || 'character');
 
-        const sessCandidates = [
-          process.env.MORPHOGEM_SESSION_FILE,
+        const sessCandidates = process.env.MORPHOGEM_SESSION_FILE ? [process.env.MORPHOGEM_SESSION_FILE] : [
           process.env.MORPHOGEM_USERDATA_DIR ? path.join(process.env.MORPHOGEM_USERDATA_DIR, 'session.json') : null,
           path.join(root, 'local', 'session.json'),
         ].filter(Boolean);

@@ -255,7 +255,10 @@
     </div>
 
     <div class="right">
-      <button id="btnProjects" class="btn" type="button" title="打开安装目录下的 Projects 工程文件夹">项目</button>
+      <div class="btn-group">
+        <button id="btnProjects" class="btn" type="button" title="打开工程资源目录">项目</button>
+        <button id="btnChooseProjects" class="btn" type="button" title="更改工程资源目录（下次启动生效）" aria-label="更改工程资源目录">⚙</button>
+      </div>
       <button id="btnMods" class="btn" type="button" title="打开安装目录下的 Mods 扩展包文件夹">Mods</button>
       <div class="btn-group">
         <button id="btnDownloads" class="btn" type="button" title="打开安装目录下的 Exports 导出文件夹">导出</button>
@@ -383,6 +386,7 @@
     $('blockedPill').onclick = () => window.morphogemDesktop.switchTab('tripo');
     $('savedPill').onclick = () => window.morphogemDesktop.revealLastDownload();
     $('btnProjects').onclick = () => window.morphogemDesktop.openProjectsDir();
+    $('btnChooseProjects').onclick = () => window.morphogemDesktop.chooseProjectsDir();
     $('btnMods').onclick = () => window.morphogemDesktop.openModsDir();
     $('btnDownloads').onclick = () => window.morphogemDesktop.openDownloadsDir();
     $('btnChooseDownloads').onclick = () => window.morphogemDesktop.chooseDownloadsDir();

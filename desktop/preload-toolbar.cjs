@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('morphogemDesktop', {
   switchTab: (tab) => ipcRenderer.invoke('desktop:switch-tab', tab),
   switchWorkspaceMode: (mode) => ipcRenderer.invoke('desktop:switch-workspace-mode', mode),
   openProjectsDir: () => ipcRenderer.invoke('desktop:open-projects'),
+  chooseProjectsDir: () => ipcRenderer.invoke('desktop:choose-projects'),
   openDownloadsDir: () => ipcRenderer.invoke('desktop:open-downloads'),
   chooseDownloadsDir: () => ipcRenderer.invoke('desktop:choose-downloads'),
   openModsDir: () => ipcRenderer.invoke('desktop:open-mods'),

@@ -237,4 +237,35 @@ async function exercise(createAgentFlow) {
   ]};
   flow.update(run2);
   check(step('c6') && step('c6').textContent.includes('1/5') && !step('c6').dataset.staleVersion,'new run auto-follows fresh 1/5 when not editing feedback');
+  change(q('detailVersion'),'c1');
+  check(step('c1') && q('overallBest').textContent.includes('91'),'detail picker and best across runs');
+  q('overallBest').click();
+  check(step('c6') && q('detailVersion').value==='c6','jump directly to overall best');
+  flow.update({...data,key:'inspect-history',selectedId:'new',steps:[
+    {id:'old',stage:'clay',partId:'arm',score:0,sha256:'one',images:['render_iso.png','render_front.png']},
+    {id:'other',stage:'clay',partId:'head',score:98,sha256:'two'},
+    {id:'new',stage:'clay',partId:'arm',score:null,sha256:'three',images:['render_front.png']}
+  ]});
+  q('mesh').click();
+  check(preview.history.map(v=>v.id).join()==='old,new' && preview.selectedId==='new','mesh versions scoped to part');
+  q('output').click();
+  const viewer=document.querySelector('dialog.image-zoom[open]');
+  check(viewer.querySelector('select').value==='new','image starts at selected version');
+  viewer.querySelector('header button').click();
+  check(viewer.querySelector('select').value==='old' && viewer.querySelector('img').src.includes('id=old') && viewer.querySelector('img').src.includes('render_front'),'image best keeps angle and counts zero');
+  check(q('detailVersion').value==='new','image switch does not change selected checkpoint');
+  viewer.close();
+  flow.update({...data,key:'sheet',selectedId:'six',steps:[
+    {id:'four',stage:'part_views',partId:'arm',images:['front','left','right','back']},
+    {id:'six',stage:'part_views',partId:'arm',images:['front','back','left','right','top','bottom','design'].map(k=>`ref_${k}.png`)}
+  ]});
+  step('six').querySelector('[data-af=allViews]').click();
+  const sheet=document.querySelector('dialog.af-sheet[open]');
+  check(sheet.querySelectorAll('img').length===6,'all directions, no unrelated design image');
+  change(sheet.querySelector('select'),'four');
+  check(sheet.querySelectorAll('img').length===4 && step('six'),'sheet changes independently');
+  sheet.querySelector('.af-sheet-grid button').click();
+  const enlarged=document.querySelector('dialog.image-zoom[open]');
+  check(enlarged.querySelector('img').src.includes('id=four'),'zoom from overview');
+  enlarged.close(); sheet.close();
 }

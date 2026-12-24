@@ -1,7 +1,21 @@
 import {tr} from './i18n.mjs';
 
 // Image URLs belong to the project cache. The viewer owns only its dialog and listeners.
-export function openImageZoom(items, index = 0, background = 'checker') {
+export function openImageZoom(items, index = 0, options = {}) {
+  const background = typeof options === 'string' ? options : options?.background;
+  const versions = (options?.versions ?? []).map(version => ({
+    ...version, items: version.items.filter(item => item?.url)
+  }));
+  function useVersion(version) {
+    const current = items[index];
+    items = version.items;
+    const exact = items.findIndex(item => item.url === current?.url && item.label === current.label);
+    const match = exact >= 0 ? exact : items.findIndex(item => current?.label && item.label === current.label);
+    index = match >= 0 ? match : Math.max(0, Math.min(index, items.length - 1));
+  }
+  const selected = versions.find(v => v.items.length && v.id === options.selectedId)
+    ?? versions.find(v => v.items.length);
+  if (selected) useVersion(selected);
   if (!items[index]?.url) return;
   const dialog = document.createElement('dialog');
   dialog.className = 'image-zoom';
@@ -45,6 +59,7 @@ export function openImageZoom(items, index = 0, background = 'checker') {
   function show(offset) {
     index = (index + offset + items.length) % items.length;
     const item = items[index];
+    previous.style.display = next.style.display = items.length > 1 ? '' : 'none';
     drag = null;
     img.hidden = true;
     error.hidden = true;
@@ -69,12 +84,44 @@ export function openImageZoom(items, index = 0, background = 'checker') {
     btn.setAttribute('aria-label', title);
     btn.onclick = action;
     parent.append(btn);
+    return btn;
   }
-  if (items.length > 1) {
-    button(header, '←', tr('上一张', 'Previous'), () => show(-1));
-    button(header, '→', tr('下一张', 'Next'), () => show(1));
+  const previous = button(header, '←', tr('上一张', 'Previous'), () => show(-1));
+  const next = button(header, '→', tr('下一张', 'Next'), () => show(1));
+  if (selected) {
+    const picker = document.createElement('select');
+    picker.className = 'ng-btn';
+    picker.title = tr('切换版本', 'Switch version');
+    picker.setAttribute('aria-label', picker.title);
+    let best = null;
+    for (const version of versions) {
+      const option = document.createElement('option');
+      option.value = version.id;
+      option.disabled = !version.items.length;
+      option.selected = version === selected;
+      option.textContent = option.disabled ? `${version.title} · ${tr('无图片', 'No images')}` :
+        `${version.title}${Number.isFinite(version.score) ? ` · ${version.score}` : ''}`;
+      picker.append(option);
+      if (!option.disabled && Number.isFinite(version.score) && (!best || version.score >= best.score)) {
+        best = version;
+      }
+    }
+    function switchVersion(version) {
+      if (!version?.items.length) return;
+      picker.selectedIndex = versions.indexOf(version);
+      useVersion(version);
+      show(0);
+    }
+    picker.onchange = () => switchVersion(versions[picker.selectedIndex]);
+    header.insertBefore(picker, previous);
+    if (best) {
+      const text = `${tr('综合最高分', 'Best overall')} · ${best.title} (${best.score})`;
+      const shortcut = button(header, text, text, () => switchVersion(best));
+      header.insertBefore(shortcut, previous);
+    }
   }
-  button(header, '×', tr('关闭 (Esc)', 'Close (Esc)'), () => dialog.close());
+  const close = button(header, '×', tr('关闭 (Esc)', 'Close (Esc)'), () => dialog.close());
+  if (selected) close.autofocus = true;
   button(footer, '−', tr('缩小', 'Zoom out'), () => zoom(scale / 1.25));
   button(footer, '+', tr('放大', 'Zoom in'), () => zoom(scale * 1.25));
   button(footer, '1:1', tr('原始像素', 'Actual pixels'), () => zoom(1));
@@ -102,7 +149,7 @@ export function openImageZoom(items, index = 0, background = 'checker') {
   stage.onlostpointercapture = () => { drag = null; };
   dialog.onkeydown = ev => {
     ev.stopPropagation();
-    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.target.tagName === 'SELECT' || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
       if (items.length > 1) show(ev.key === 'ArrowRight' ? 1 : -1);
     } else if (ev.key === '+' || ev.key === '=') zoom(scale * 1.25);

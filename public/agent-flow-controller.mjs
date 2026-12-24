@@ -40,21 +40,34 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSett
   let timer, epoch=0, identity, view, loading=false, queued=false;
   const graph = createAgentFlow(panel,{
     onSettings, onChooseReference,
-    async onPreview({nodeId,candidateId,stage,step,items,references}) {
+    onPreview({nodeId,candidateId,stage,step,references,history,selectedId}) {
       const defaultShading = stage === 'clay' ? 'clay' : 'textured';
-      if (!step) return preview.open(nodeId,{candidateId,defaultShading,references});
-      const {projectId,key}=view;
-      try {
-        const response=await fetch('/api/agy/trace-model?'+new URLSearchParams({projectId,key,id:step.id}));
-        if (!response.ok) throw Error(tr('检查点不存在或网格校验失败','Missing checkpoint or invalid mesh'));
-        const files=new Map(Object.entries(await unzip(await response.arrayBuffer())));
-        const resources=[];
-        for (const [name,bytes] of files) if (name!=='model.fbx') resources.push({filename:name,path:name,sha256:await sha256(bytes)});
-        if (panel.hidden || view?.key!==key || projectId!==hooks.get().project.id) return;
-        const candidate={id:step.id,stage,path:'model.fbx',sha256:step.sha256,resources,version:step.id.slice(0,8)};
-        const views=references.length ? references : items.filter(x=>x.label.startsWith('render_')).map(x=>({...x,key:x.label.slice(7,-4)}));
-        preview.open(step.id,{defaultShading,inspection:{candidate,files,views}});
-      } catch(e) {hooks.toast(e.message);}
+      if (!step && history.length < 2) return preview.open(nodeId,{candidateId,defaultShading,references});
+      const projectId = hooks.get().project.id, key = view?.key;
+      const candidates = history.map(v => ({id:v.id,stage:v.stage,partId:v.partId,version:v.version,score:v.score,
+        views:v.references.length ? v.references : v.items.map(x => ({...x,key:x.label.startsWith('render_') ? x.label.slice(7,-4) : x.label}))}));
+      // Fetch only the revision being inspected. Never register it as an adopted model.
+      async function load(candidate, signal) {
+        const v = history.find(row => row.id === candidate.id);
+        const {project,files} = hooks.get();
+        if (project.id !== projectId || panel.hidden || view?.key !== key) throw Error(tr('工程已切换','Project changed'));
+        if (v.published) {
+          const p = v.id === selectedId && nodeId ? {nodeId,candidateId} : v.published;
+          const node = project.nodeGraph.nodes.find(n => n.id === p.nodeId);
+          const asset = node?.data?.candidates?.find(c => c.id === p.candidateId);
+          if (asset && files.has(asset.path)) return {candidate:asset,files};
+        }
+        const missing = tr('检查点不存在或网格校验失败','Missing checkpoint or invalid mesh');
+        if (!v.step?.sha256) throw Error(missing);
+        const response = await fetch('/api/agy/trace-model?'+new URLSearchParams({projectId,key,id:v.id}), {signal});
+        if (!response.ok) throw Error(missing);
+        const meshFiles = new Map(Object.entries(await unzip(await response.arrayBuffer())));
+        const resources = [];
+        for (const [name,bytes] of meshFiles) if (name !== 'model.fbx') resources.push({filename:name,path:name,sha256:await sha256(bytes)});
+        if (panel.hidden || view?.key !== key || hooks.get().project.id !== projectId) throw Error(tr('工程已切换','Project changed'));
+        return {candidate:{...candidate,path:'model.fbx',sha256:v.step.sha256,resources},files:meshFiles};
+      }
+      preview.open(selectedId,{defaultShading,candidateId:selectedId,inspection:{candidates,load}});
     },
     async onRefine(request) {
       if (!view || view.busy || view.running || view.key !== request.key || hooks.get().project.id !== view.projectId) {

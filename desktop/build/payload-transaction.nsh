@@ -43,12 +43,48 @@
     ${EndIf}
     ${If} $0 == ""
     ${AndIf} $1 == ""
-      !insertmacro mgPayload mgCheckCollision
+      # A lost registry key must not prevent repairing an intact installation.
+      # Neither a generic Electron runtime nor win-unpacked has all four markers.
+      ${IfNot} ${FileExists} "$mgRoot\${APP_EXECUTABLE_FILENAME}"
+      ${OrIfNot} ${FileExists} "$mgRoot\${UNINSTALL_FILENAME}"
+      ${OrIfNot} ${FileExists} "$mgRoot\resources\app.asar"
+      ${OrIfNot} ${FileExists} "$mgRoot\resources\app-core\server.mjs"
+        !insertmacro mgPayload mgCheckCollision
+      ${EndIf}
     ${EndIf}
 !macroend
 
 !macro mgCheckCollision name
   IfFileExists "$mgRoot\${name}" mgAbort
+!macroend
+
+# A folder named like a DLL is not a DLL. Never move a junction or a
+# mismatched entry into a stage that is going to be recursively removed.
+!macro mgCheckEntry name
+  StrCpy $2 "$mgRoot\${name}"
+  System::Call 'kernel32::GetFileAttributesW(w r2)i.r3 ?e'
+  Pop $4
+  ${If} $3 == -1
+    # Only ERROR_FILE_NOT_FOUND is an acceptable missing entry.
+    StrCmp $4 2 0 mgAbort
+  ${Else}
+    IntOp $3 $3 & 0x410 ; FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+    !if "${name}" == "locales"
+      StrCmp $3 16 0 mgAbort
+    !else if "${name}" == "resources"
+      StrCmp $3 16 0 mgAbort
+    !else
+      StrCmp $3 0 0 mgAbort
+    !endif
+  ${EndIf}
+!macroend
+
+# Do not discard data from older or manually relocated workspaces inside the
+# program tree. Require the user to move these folders out before proceeding.
+!macro mgProtectData name
+  IfFileExists "$mgRoot\resources\${name}" mgDataConflict
+  IfFileExists "$mgRoot\resources\app-core\${name}" mgDataConflict
+  IfFileExists "$mgRoot\locales\${name}" mgDataConflict
 !macroend
 
 !macro mgRequire name
@@ -96,17 +132,54 @@ Var mgFailed
     StrCmp $0 "" 0 ${label}
 !macroend
 
+# Retry transient scanner/file locks on both commit and discard. Never sweep
+# other stages: an interrupted rollback may hold the only copy of a file.
+!macro mgCleanStage label
+  StrCpy $1 5
+  ${label}:
+    ClearErrors
+    RMDir /r "$mgStage"
+    IfFileExists "$mgStage" 0 ${label}Done
+    IntOp $1 $1 - 1
+    ${If} $1 > 0
+      Sleep 400
+      Goto ${label}
+    ${EndIf}
+    DetailPrint "Program files still in use: $mgStage"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Program files are busy. Remove this temporary folder after closing MorphoGem: $mgStage" /SD IDOK
+  ${label}Done:
+!macroend
+
 !macro mgTransaction
   StrCpy $mgRoot $INSTDIR
   SetOutPath "$TEMP"
-  !ifndef BUILD_UNINSTALLER
+  !ifdef BUILD_UNINSTALLER
+    # initMultiUser accepts /D even during uninstall. Never let it redirect
+    # customRemoveFiles to an unrelated Electron installation.
+    ReadRegStr $0 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
+    StrCmp $0 "" mgAbort
+    StrCmp $0 $mgRoot 0 mgAbort
+  !else
     !insertmacro mgCheckLocation
+    # installSection normally creates this via SetOutPath. Ensure it exists
+    # before checking children so first install cannot hit ERROR_PATH_NOT_FOUND.
+    ClearErrors
+    CreateDirectory "$mgRoot"
+    IfErrors mgAbort
   !endif
+  !insertmacro mgPayload mgCheckEntry
+  !insertmacro mgProtectData Projects
+  !insertmacro mgProtectData Exports
+  !insertmacro mgProtectData Mods
+  !insertmacro mgProtectData userdata
+  !insertmacro mgProtectData local
+  !insertmacro mgProtectData Recovery
   # Exclusive creation on the same volume. Never reuse or clean a stale backup.
   System::Call 'kernel32::GetCurrentProcessId()i.r0'
   System::Call 'kernel32::GetTickCount()i.r1'
   StrCpy $mgStage "$mgRoot\.morphogem-stage-$0-$1"
-  System::Call 'kernel32::CreateDirectoryW(w "$mgStage", p 0)i.r0'
+  StrCpy $2 $mgStage
+  System::Call 'kernel32::CreateDirectoryW(w r2, p 0)i.r0'
   StrCmp $0 0 mgAbort
   ClearErrors
   CreateDirectory "$mgStage\old"
@@ -125,6 +198,15 @@ Var mgFailed
     IfFileExists "$mgStage\new\resources\app.asar" 0 mgDiscard
     IfFileExists "$mgStage\new\resources\app-core\server.mjs" 0 mgDiscard
   !endif
+  # Extraction can take long enough for the user to reopen the old client.
+  # Recheck before the first move; don't touch its files while it is running.
+  mgCheckBeforeSwap:
+    ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $0
+    ${nsProcess::Unload}
+    ${If} $0 == 0
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Close MorphoGem completely, then retry." /SD IDCANCEL IDRETRY mgCheckBeforeSwap
+      Goto mgDiscard
+    ${EndIf}
   Push ""
   !insertmacro mgPayload mgBackup
   !ifndef BUILD_UNINSTALLER
@@ -133,11 +215,11 @@ Var mgFailed
     !insertmacro mgForget mgCommitNew
   !endif
   !insertmacro mgForget mgCommitOld
-  ClearErrors
-  RMDir /r "$mgStage"
-  ${If} ${Errors}
-    MessageBox MB_OK|MB_ICONEXCLAMATION "Old program files are busy. Remove this backup after closing MorphoGem: $mgStage" /SD IDOK
-  ${EndIf}
+  !insertmacro mgCleanStage mgCleanCommitted
+  !ifdef BUILD_UNINSTALLER
+    # Non-recursive: any user file, even an empty workspace, keeps the root.
+    RMDir "$mgRoot"
+  !endif
   Goto mgDone
 
   !ifndef BUILD_UNINSTALLER
@@ -148,9 +230,14 @@ Var mgFailed
     MessageBox MB_OK|MB_ICONSTOP "Restore incomplete. Previous files are retained in $mgStage\old" /SD IDOK
     Goto mgAbort
   ${EndIf}
+  Goto mgDiscard
+  mgDataConflict:
+    MessageBox MB_OK|MB_ICONSTOP "Move workspace data out of resources or locales before continuing. No files were changed." /SD IDOK
+    SetErrorLevel 2
+    Abort
   mgDiscard:
     SetOutPath "$TEMP"
-    RMDir /r "$mgStage"
+    !insertmacro mgCleanStage mgCleanDiscarded
   mgAbort:
     StrCpy $INSTDIR $mgRoot
     MessageBox MB_OK|MB_ICONSTOP "Cannot replace program files. Check free space, permissions and open files, then retry." /SD IDOK

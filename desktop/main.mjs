@@ -5,6 +5,7 @@ import net from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BaseWindow, WebContentsView, Menu, session, ipcMain, shell, clipboard, dialog, Notification } from 'electron';
 import electronUpdaterPkg from 'electron-updater';
+import { checkProjectDirectory, projectSessionFile } from './project-storage.mjs';
 
 const { autoUpdater } = electronUpdaterPkg;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -97,7 +98,7 @@ if (isSmokeTest) {
   paths.tripoStagingDir = path.join(smokeTmp, 'staging');
   paths.settingsFile = path.join(smokeTmp, 'desktop-settings.json');
 }
-for (const dir of [paths.userDataRoot, paths.chromiumDir, paths.projectsDir, paths.modsDir, paths.localDir, paths.tripoStagingDir]) {
+for (const dir of [paths.userDataRoot, paths.chromiumDir, paths.modsDir, paths.localDir, paths.tripoStagingDir]) {
   fsSync.mkdirSync(dir, { recursive: true });
 }
 
@@ -149,6 +150,29 @@ let userDownloadsDir = desktopSettings.userDownloadsDir
   : paths.defaultUserDownloadsDir;
 fsSync.mkdirSync(userDownloadsDir, { recursive: true });
 
+// Acquire the instance lock before touching temporary files owned by a live instance.
+app.setPath('userData', paths.chromiumDir);
+if (!isSmokeTest && !app.requestSingleInstanceLock()) {
+  app.quit();
+  process.exit(0);
+}
+
+const projectsOverride = process.env.MORPHOGEM_PROJECTS_ROOT;
+const defaultProjectsDir = path.resolve(paths.projectsDir);
+const protectedDirs = [paths.chromiumDir, paths.tripoStagingDir, paths.localDir];
+if (app.isPackaged) protectedDirs.push(process.resourcesPath, path.join(paths.installRoot, 'locales'));
+let projectsError = '';
+if (!isSmokeTest && !projectsOverride && desktopSettings.projectsDir) {
+  try {
+    paths.projectsDir = checkProjectDirectory(desktopSettings.projectsDir, protectedDirs);
+  } catch (error) {
+    projectsError = `${desktopSettings.projectsDir}\n${error.message}`;
+  }
+}
+paths.projectsDir = path.resolve(paths.projectsDir);
+fsSync.mkdirSync(paths.projectsDir, { recursive: true });
+const sessionFile = projectSessionFile(paths.localDir, paths.projectsDir, defaultProjectsDir);
+
 // Clean up any leftover temp files in tripoStagingDir on startup
 try {
   for (const name of fsSync.readdirSync(paths.tripoStagingDir)) {
@@ -158,20 +182,11 @@ try {
   // ignore
 }
 
-// Configure isolated Chromium userData & internal loopback CDP BEFORE app.whenReady()
-app.setPath('userData', paths.chromiumDir);
+// Configure internal loopback CDP BEFORE app.whenReady()
 app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
 app.commandLine.appendSwitch('remote-debugging-port', process.env.MORPHOGEM_INTERNAL_CDP_PORT || '0');
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 app.commandLine.appendSwitch('disable-features', 'FedCm,FedCmAutoSignin,FedCmIdpSigninStatus');
-
-if (!isSmokeTest) {
-  const gotLock = app.requestSingleInstanceLock();
-  if (!gotLock) {
-    app.quit();
-    process.exit(0);
-  }
-}
 
 const TOOLBAR_HEIGHT = 34;
 const TRIPO_START_URL = 'https://studio.tripo3d.ai/workspace/generate';
@@ -1165,6 +1180,29 @@ function registerIpc() {
     await shell.openPath(paths.projectsDir);
     return true;
   });
+  ipcMain.handle('desktop:choose-projects', async () => {
+    const zh = app.getLocale().startsWith('zh');
+    if (projectsOverride) {
+      await dialog.showMessageBox(win, {message: `MORPHOGEM_PROJECTS_ROOT ${zh ? '已指定工程目录' : 'overrides this setting'}: ${paths.projectsDir}`});
+      return;
+    }
+    const res = await dialog.showOpenDialog(win, {
+      title: zh ? '选择工程资源目录' : 'Choose project folder',
+      defaultPath: paths.projectsDir, properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return;
+    try {
+      const projectsDir = checkProjectDirectory(res.filePaths[0], protectedDirs);
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question', message: zh ? '下次启动时使用此工程目录？' : 'Use this project folder on next launch?',
+        detail: `${projectsDir}\n\n` + (zh ? '旧工程不会自动迁移。选择原目录即可切回。' : 'Existing projects will not move. Select the original folder to switch back.'),
+        buttons: zh ? ['保存', '取消'] : ['Save', 'Cancel'], cancelId: 1,
+      });
+      if (response === 0) await saveDesktopSettings({ projectsDir });
+    } catch (error) {
+      await dialog.showMessageBox(win, {type: 'error', message: zh ? '无法设置工程目录' : 'Cannot set project folder', detail: error.message});
+    }
+  });
   ipcMain.handle('desktop:open-mods', async () => {
     await fs.mkdir(paths.modsDir, { recursive: true });
     await shell.openPath(paths.modsDir);
@@ -1372,7 +1410,7 @@ function installClosePrompt(window) {
     try {
       const zh = app.getLocale().startsWith('zh');
       const {response} = await dialog.showMessageBox(window, {
-        type: 'question', title: 'MorphoGem', defaultId: 0, cancelId: 2,
+        type: 'question', title: 'MorphoGem', defaultId: 1, cancelId: 2,
         message: zh ? '如何关闭 MorphoGem？' : 'Close MorphoGem?',
         detail: zh ? '最小化后任务会在后台继续运行，完成时会发送系统通知。完全退出会中断正在运行的任务。' : 'Minimize to keep tasks running and receive a desktop notification when done. Quitting interrupts active tasks.',
         buttons: zh ? ['最小化到任务栏', '完全退出', '取消'] : ['Minimize to taskbar', 'Quit', 'Cancel'],
@@ -1423,7 +1461,12 @@ app.whenReady().then(async () => {
     process.env.MORPHOGEM_PROJECTS_ROOT = paths.projectsDir;
     process.env.MORPHOGEM_MODS_DIR = paths.modsDir;
     process.env.MORPHOGEM_SETTINGS_FILE = paths.settingsFile;
-    process.env.MORPHOGEM_SESSION_FILE = path.join(paths.localDir, 'session.json');
+    process.env.MORPHOGEM_SESSION_FILE = sessionFile;
+    if (projectsError) {
+      await dialog.showMessageBox({type: 'warning', message: app.getLocale().startsWith('zh')
+        ? '工程目录不可用，本次使用默认目录。原设置已保留。'
+        : 'Project folder unavailable. Using the default this time only.', detail: `${projectsError}\n${paths.projectsDir}`});
+    }
     process.env.TRIPO_DOWNLOAD_DIR = paths.tripoStagingDir;
     process.env.TRIPO_AUTO_CLEAN_STAGING = '1';
     process.env.TRIPO_EMBEDDED = '1';
@@ -1460,7 +1503,7 @@ app.whenReady().then(async () => {
       host: '127.0.0.1',
       sessionOptions: {
         directory: paths.projectsDir,
-        stateFile: path.join(paths.localDir, 'session.json'),
+        stateFile: sessionFile,
       },
     });
     uiState.workbenchUrl = workbenchSrv.url;
@@ -1894,6 +1937,17 @@ app.whenReady().then(async () => {
         const frontCamBtn = document.querySelector('#pmpCamBar .pmp-cam-btn[data-cam="front"]');
         frontCamBtn?.click();
         const frontCamActive = Boolean(frontCamBtn?.classList.contains('active'));
+        const lightingOk = ['pmpLight','vpLight'].every(id => {
+          const elevation = document.getElementById(id+'Elevation');
+          const azimuth = document.getElementById(id+'Slider');
+          if (!elevation || !azimuth) return false;
+          const initial = elevation.value;
+          elevation.value = '-90';
+          elevation.dispatchEvent(new Event('input'));
+          const below = elevation.nextElementSibling.value === '-90°';
+          document.querySelector('#'+id+' button').click();
+          return below && elevation.value === initial && elevation.max === '90' && azimuth.max === '360';
+        });
         document.getElementById('pmpCloseBtn')?.click();
         const pmpClosed = Boolean(pmpDlg && !pmpDlg.open);
 
@@ -1921,6 +1975,7 @@ app.whenReady().then(async () => {
           modelCardCanvases,
           pmpOpened,
           hasPmpCanvas: Boolean(pmpCanvas),
+          lightingOk,
           clayDefaultActive,
           texSwitched,
           wireSwitched,
@@ -1945,6 +2000,7 @@ app.whenReady().then(async () => {
             cardCanvasesAfter === cardCanvasesBefore &&
             pmpOpened &&
             pmpCanvas &&
+            lightingOk &&
             clayDefaultActive &&
             texSwitched &&
             wireSwitched &&
@@ -2516,6 +2572,7 @@ async function shutdownServicesFast(timeoutMs = 1200) {
   const server = workbenchSrv?.server;
   await Promise.race([
     Promise.allSettled([
+      workbenchSrv?.agyMgr?.close?.(),
       tripoDaemon?.close?.(),
       server && new Promise(resolve => {
         server.close(() => resolve());
@@ -2527,8 +2584,7 @@ async function shutdownServicesFast(timeoutMs = 1200) {
 }
 
 app.on('before-quit', (e) => {
-  // Never call app.exit(0) here: app.exit() skips Electron's 'will-quit' and 'quit' events,
-  // which breaks electron-updater's quitAndInstall / autoInstallOnAppQuit hooks!
+  // Keep normal quit events for the updater. Only bypass them if shutdown stalls.
   if (cleanupFinished) return;
   if (cleanupStarted) {
     e.preventDefault();
@@ -2536,7 +2592,12 @@ app.on('before-quit', (e) => {
   }
   cleanupStarted = true;
   e.preventDefault();
-  shutdownServicesFast(1200).finally(() => {
+  setTimeout(() => app.exit(isSmokeTest ? 1 : 0), 4500).unref();
+  shutdownServicesFast(2000).finally(() => {
+    // A Tripo login popup or a renderer's beforeunload must not veto a confirmed quit.
+    for (const window of BaseWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.destroy();
+    }
     cleanupFinished = true;
     app.quit();
   });

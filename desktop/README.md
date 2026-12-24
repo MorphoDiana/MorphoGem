@@ -23,6 +23,12 @@ When installed via `MorphoGem-Setup-*.exe`, user data folders live cleanly insid
 
 ---
 
+## Project storage and upgrades
+
+Use **项目 → ⚙** in the desktop toolbar to choose a writable folder. The change takes effect on the next launch. Projects, their `work/` resources and per-project exports stay together. Existing files are not moved: switch back to the original folder, or copy complete project subfolders while the app is closed. Each library remembers its own active project. `MORPHOGEM_PROJECTS_ROOT` overrides the preference. The separate **导出 → ⚙** controls standalone downloads.
+
+Before installing over an existing copy, choose **完全退出 / Quit**, not **最小化到任务栏 / Minimize**. The installer waits for the running application rather than terminating unsaved work.
+
 ## Local Development & Packaging Commands
 
 ```powershell

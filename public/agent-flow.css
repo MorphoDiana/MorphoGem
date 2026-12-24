@@ -121,6 +121,23 @@
 }
 .agent-flow .af-card .af-newer:hover { background: #3f2f17; border-color: #f6ce8e; }
 .af-card[data-stale-version=true] { border-color: #9e773e; }
+.agent-flow .af-card .af-expand-views {
+  position: absolute; right: 5px; bottom: 58px; background: #192638ed;
+  color: #cce2ff; border-color: #6784a7; font-size: 11px; padding: 2px 6px;
+}
+dialog.af-sheet {
+  width: 94vw; height: 92vh; padding: 12px; border: 1px solid #475569;
+  border-radius: 10px; background: #191c23; color: #e1e7ef; overflow: hidden;
+}
+.af-sheet[open] { display: grid; grid-template-rows: auto minmax(0,1fr); gap: 10px; }
+.af-sheet::backdrop { background: #020617dc; }
+.af-sheet header { display: flex; align-items: center; gap: 8px; }
+.af-sheet strong { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.af-sheet :is(button,select) { color: inherit; background: #282e38; padding: 5px 10px; border: 1px solid #465061; border-radius: 5px; cursor: pointer; }
+.af-sheet button:hover { border-color: #83b7ff; }
+.af-sheet-grid { display: grid; gap: 8px; min-height: 0; }
+.af-sheet-grid button { min-height: 0; min-width: 0; display: grid; grid-template-rows: minmax(0,1fr) auto; gap: 4px; cursor: zoom-in; }
+.af-sheet-grid img { width: 100%; height: 100%; object-fit: contain; min-height: 0; background: repeating-conic-gradient(#222833 0 25%, #191e27 0 50%) 0 0 / 24px 24px; }
 .af-jump-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
 .af-jump-row button { flex: 1 1 auto; font-size: 11px; padding: 4px 7px; }
 .agent-flow .af-card[data-af=working] { --stripe: #805a28; border: 1px dashed #f5ba66; }
@@ -162,6 +179,8 @@
 }
 .agent-flow :is(h3,h4,p) { margin: 0 0 6px; }
 .agent-flow h3 { font-size: 14px; }
+.agent-flow .af-best-score { color: #f6d68f; border-color: #77613c; margin-bottom: 6px; }
+.agent-flow [data-af=summary] .af-versions { padding-inline: 0; }
 .agent-flow [data-af=settings][aria-expanded=true] { border-color: #7296c6; background: #394e67; }
 .agent-flow [data-af=settingsPanel] { margin-bottom: 12px; border: 1px solid #50657f; border-radius: 6px; }
 .agent-flow [data-af=settingsPanel] .ng-row2 { grid-template-columns: repeat(2,minmax(0,1fr)); }

@@ -15,6 +15,7 @@ import {
   defaultHeightForPartName,
 } from './node-graph.mjs';
 import {tr} from './i18n.mjs';
+import {mountStudioLight} from './studio-light.mjs';
 
 // Basis conversion between Blender Z-up (x, y, z) and Three.js Y-up (x, z, -y)
 // v_three = B_TO_T * v_blender
@@ -58,6 +59,10 @@ export function initViewport3D(hooks) {
   const backFill = new THREE.DirectionalLight(0x93c5fd, 0.55);
   backFill.position.set(-2.2, 2.2, -3.0);
   scene.add(backFill);
+  const lightHost = document.createElement('div');
+  lightHost.id = 'vpLight';
+  stageWrap.querySelector('.vp-camera-bar').append(lightHost);
+  mountStudioLight(lightHost, renderer.domElement, keyLight, backFill);
 
   // Metric floor grid (2.4m × 2.4m, 10cm subdivisions)
   const grid = new THREE.GridHelper(2.4, 24, 0x38bdf8, 0x1e293b);

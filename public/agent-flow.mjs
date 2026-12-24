@@ -23,13 +23,69 @@ function image({url,label}) {
   img.src = url;
   return img;
 }
-function gallery(items) {
+function zoomHistory(row, rows) {
+  return {selectedId:row.id, versions:rows.filter(v => v.group === row.group).map((v,i) => ({
+    id:v.id, title:`V${i+1}`, score:v.score, items:v.items,
+  }))};
+}
+const isViews = row => ['part_views','whole_views'].includes(row.stage);
+
+function openViewSheet(row, rows) {
+  const history = rows.filter(v => v.group === row.group);
+  const dialog = el('dialog','af-sheet');
+  dialog.setAttribute('aria-label',label(row));
+  const header = el('header');
+  const grid = el('div','af-sheet-grid');
+  const picker = el('select');
+  picker.setAttribute('aria-label',tr('查看版本','View version'));
+  const close = el('button','',tr('关闭','Close'));
+  close.onclick = () => dialog.close();
+  const versions = history.map((v,i) => {
+    const views = modelReferences(v,rows);
+    const items = views.length ? views : v.items;
+    const title = `V${i+1}`;
+    const option = new Option(`${title} · ${items.length} ${tr('张图','images')}${Number.isFinite(v.score) ? ` · ${v.score}` : ''}`,v.id);
+    option.disabled = !items.length;
+    picker.add(option);
+    return {id:v.id,title,score:v.score,items};
+  });
+  const best = versions.reduce((top,v) => v.items.length && Number.isFinite(v.score) && (!top || v.score >= top.score) ? v : top,null);
+  header.append(el('strong','',label(row)),picker);
+  if (best && versions.length > 1) {
+    const jump = el('button','',`★ ${tr('综合最高','Best overall')} ${best.score} · ${best.title}`);
+    jump.onclick = () => show(versions.indexOf(best));
+    header.append(jump);
+  }
+  header.append(close);
+  function show(index) {
+    picker.selectedIndex = index;
+    const {id,items} = versions[index];
+    const cols = items.length === 4 ? 2 : Math.min(items.length,3);
+    grid.style.gridTemplateColumns = `repeat(${cols},minmax(0,1fr))`;
+    grid.style.gridTemplateRows = `repeat(${Math.ceil(items.length/cols)},minmax(0,1fr))`;
+    grid.replaceChildren(...items.map((item,i) => {
+      const button = el('button');
+      button.append(image(item),el('span','',item.label));
+      button.onclick = () => openImageZoom(items,i,{versions,selectedId:id});
+      return button;
+    }));
+  }
+  picker.onchange = () => show(picker.selectedIndex);
+  show(history.indexOf(row));
+  dialog.append(header,grid);
+  dialog.onkeydown = e => e.stopPropagation();
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function gallery(items, history) {
   const grid = el('div','af-gallery');
   items.forEach((item,index) => {
     const button = el('button');
     button.title = item.label;
     button.append(image(item), el('span','',item.label));
-    button.onclick = () => openImageZoom(items,index);
+    button.onclick = () => openImageZoom(items,index,history);
     grid.append(button);
   });
   return grid;
@@ -294,6 +350,12 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
         ['part_design','part_views','whole_views'].includes(r.stage) ? viewCaption : `${tr('评分','Score')} ${r.score ?? '—'}   ${suffix}`;
       const box = card(r,r.step ? 'step' : 'published',title,r.thumbnail,caption,() => select(r));
       if (r.stage==='bom' && !r.thumbnail) box.querySelector('.af-placeholder').textContent = r.step?.parts?.slice(0,4).map(p=>p.name).join('\n') || '—';
+      if (isViews(r) && r.items.length) {
+        const expand = el('button','af-expand-views',tr('⛶ 全部视图','⛶ All views'));
+        expand.dataset.af = 'allViews';
+        expand.onclick = event => { event.stopPropagation(); openViewSheet(r,rows); };
+        box.append(expand);
+      }
       boxes.set(r,box);
       box.dataset.id = r.id;
       box.dataset.stage = r.stage;
@@ -340,7 +402,8 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       const output = {x:right+DX,y:chosen.y};
       edge(chosen,output,true);
       card(output,'output',tr('选中产物','Selected output'),chosen.thumbnail,`${chosen.title} · ${stageName(chosen.stage)}`,
-        chosen.thumbnail && (() => openImageZoom(chosen.items,chosen.items.indexOf(chosen.thumbnail))));
+        chosen.thumbnail && (() => isViews(chosen) ? openViewSheet(chosen,rows) :
+          openImageZoom(chosen.items,chosen.items.indexOf(chosen.thumbnail),zoomHistory(chosen,rows))));
     }
     const statuses = {queued:tr('排队中','Queued'),running:tr('执行中','Running'),completed:tr('已完成','Completed'),failed:tr('失败','Failed')};
     for (const {job,head,base,y} of progress) {
@@ -385,7 +448,38 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       explicitEnd = false;
     }
     if (!r) return;
-    summary.append(el('h3','',`${r.title} · ${label(r)} · ${tr('评分','Score')} ${r.score ?? '—'}`));
+    const history = rows.filter(v => v.group === r.group);
+    const index = history.indexOf(r);
+    const best = history.reduce((top,v) => Number.isFinite(v.score) && (!top || v.score >= top.score) ? v : top, null);
+    summary.append(el('h3','',`V${index+1} · ${label(r)} · ${tr('综合分','Overall')} ${r.score ?? '—'}`));
+    if (history.length > 1) {
+      const bar = el('div','af-versions');
+      const picker = el('select');
+      picker.dataset.af = 'detailVersion';
+      picker.setAttribute('aria-label',tr('查看版本','View version'));
+      history.forEach((v,i) => picker.add(new Option(`V${i+1} / ${history.length} · ${v.score ?? '—'}${best === v ? ' ★' : ''} · ${v.title}`,v.id)));
+      picker.selectedIndex = index;
+      picker.onchange = () => select(history[picker.selectedIndex]);
+      const arrow = delta => {
+        const button = el('button','',delta < 0 ? '‹' : '›');
+        button.title = delta < 0 ? tr('上一版本','Previous version') : tr('下一版本','Next version');
+        button.disabled = !history[index+delta];
+        button.onclick = () => select(history[index+delta]);
+        return button;
+      };
+      bar.append(arrow(-1),picker,arrow(1));
+      summary.append(bar);
+      if (best) {
+        const jump = el('button','af-best-score',`★ ${tr('综合最高','Best overall')} ${best.score} · V${history.indexOf(best)+1}`);
+        jump.dataset.af = 'overallBest';
+        jump.onclick = () => select(best);
+        summary.append(jump);
+      }
+    }
+    // Keep card numbering even if some revisions have no previewable mesh.
+    const meshHistory = () => history.map((v,i) => ({id:v.id,version:i+1,score:v.score,stage:v.stage,partId:v.partId,
+      step:v.step, published:v.published[0], items:v.items, references:modelReferences(v,rows)}))
+      .filter(v => v.published || v.step?.sha256);
     if (!s) summary.append(el('p','af-warning',tr('仅有发布版本，本地检查点不可用，无法从此继续。','Published version only. No local checkpoint to resume from.')));
     else summary.append(el('p','af-muted',[s.id,s.createdAt,s.action].filter(Boolean).join(' · ')));
     if (s?.summary) summary.append(el('p','',s.summary));
@@ -463,7 +557,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
         for (const row of rows) for (const candidate of row.published) {
           if (candidate.nodeId === p.nodeId) references.set(candidate.candidateId,modelReferences(row,rows));
         }
-        onPreview?.({nodeId:p.nodeId,candidateId:p.candidateId,stage:p.stage,references});
+        onPreview?.({nodeId:p.nodeId,candidateId:p.candidateId,stage:p.stage,references,history:meshHistory(),selectedId:r.id});
       };
       summary.append(button);
     }
@@ -471,10 +565,15 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       const inspect = el('button','',tr('预览此版 3D','Preview 3D checkpoint'));
       inspect.dataset.af='mesh';
       inspect.disabled=!onPreview;
-      inspect.onclick=()=>onPreview?.({step:s,stage:r.stage,items:r.items,references:modelReferences(r,rows)});
+      inspect.onclick=()=>onPreview?.({step:s,stage:r.stage,items:r.items,references:modelReferences(r,rows),history:meshHistory(),selectedId:r.id});
       summary.append(inspect);
     }
-    if (r.items.length) summary.append(gallery(r.items));
+    if (isViews(r) && r.items.length) {
+      const expand = el('button','',tr('⛶ 同屏查看全部视图','⛶ Inspect all views'));
+      expand.onclick = () => openViewSheet(r,rows);
+      summary.append(expand);
+    }
+    if (r.items.length) summary.append(gallery(r.items,zoomHistory(r,rows)));
     if (!s) return;
     const names = new Set();
     metrics.append(el('h4','',tr('诊断与指标','Diagnostics')),
