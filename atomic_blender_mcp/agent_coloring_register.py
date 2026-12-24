@@ -162,11 +162,16 @@ def _jacobian(flow):
     return (1 + dx[..., 0])*(1 + dy[..., 1]) - dx[..., 1]*dy[..., 0]
 
 
-def bounded_flow(raw, barrier, limit=22.):
+def bounded_flow(raw, barrier, limit=8.):
     """Inverse warp in pixels. Keep the entire bilinear footprint on one bank."""
     magnitude = np.linalg.norm(raw, axis=2)
     bad = ~np.isfinite(magnitude) | (magnitude > limit)
-    smoothed = cv2.GaussianBlur(np.where(bad[..., None], 0., raw), (0, 0), sigmaX=5.)
+    # A pure shear can bend straight lines while its Jacobian determinant stays 1.
+    # Pin steep gradients to the coarse map and taper nearby motion via clearance.
+    clean = np.where(bad[..., None], 0., raw)
+    dy, dx = np.gradient(clean, axis=(0, 1))
+    bad |= np.sum(dx*dx + dy*dy, axis=2) > .25**2
+    smoothed = cv2.GaussianBlur(np.where(bad[..., None], 0., clean), (0, 0), sigmaX=9.)
     # Locally taper to the coarse transform. Bad motion is not missing paint.
     # Leave slack for diagonal bilinear footprints at part boundaries.
     for attempt in range(17):
@@ -177,7 +182,7 @@ def bounded_flow(raw, barrier, limit=22.):
             speed = np.maximum(np.linalg.norm(smoothed, axis=2), 1.e-6)
         clearance = cv2.distanceTransform((~(barrier | bad)).astype(np.uint8),
                                           cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-        cap = np.clip((clearance - 1.5)*.36, 0., limit)
+        cap = np.clip((clearance - 1.5)*.18, 0., limit)
         flow = smoothed * np.minimum(1., cap / speed)[..., None]
         det = _jacobian(flow)
         unsafe = ~np.isfinite(det) | (det < .55) | (det > 1.85)
@@ -188,6 +193,30 @@ def bounded_flow(raw, barrier, limit=22.):
     else:
         flow.fill(0)
     return flow, bad
+
+
+def _rigid_detail_shift(crease, paint_edges, surface):
+    """Match a displaced detail only when one translation explains both edge maps."""
+    if not crease.any() or not paint_edges.any():
+        return None
+    x, y, w, h = cv2.boundingRect(crease.astype(np.uint8))
+    u, v, pw, ph = cv2.boundingRect(paint_edges.astype(np.uint8))
+    shift = np.array([u - x, v - y], np.float32)
+    size = np.linalg.norm(shift)
+    if not 8 < size <= 16 or abs(w - pw) > 2 or abs(h - ph) > 2:
+        return None
+    moved = cv2.warpAffine(paint_edges.astype(np.uint8), np.float32([[1, 0, x-u], [0, 1, y-v]]),
+                           surface.shape[::-1])
+    kernel = np.ones((5, 5), np.uint8)
+    if not (cv2.dilate(moved, kernel)[crease].all() and
+            cv2.dilate(crease.astype(np.uint8), kernel)[moved > 0].all()):
+        return None
+    # Keep the feature rigid, fading to zero in the unmarked surrounding surface.
+    clearance = cv2.distanceTransform(surface.astype(np.uint8), cv2.DIST_L2, 5)
+    if clearance[crease].min() < size / .35 + 2:
+        return None
+    distance = cv2.distanceTransform((~crease).astype(np.uint8), cv2.DIST_L2, 5)
+    return shift * np.clip(1. - .35 * distance / size, 0., 1.)[..., None]
 
 
 def register_view(rgba, ids, normals, depth, clay=None):
@@ -209,14 +238,18 @@ def register_view(rgba, ids, normals, depth, clay=None):
         clay = cv2.resize(clay, (SIZE, SIZE))
         structure |= valid & (_image_edges(clay) > 0)
         light = cv2.cvtColor(clay, cv2.COLOR_RGB2GRAY)
-    guide = _structure_field(valid, structure, light)
     rgb = coarse[..., :3].astype(np.uint8)
     interior = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8))
-    ref = _structure_field(mask, (interior > 0) & (_image_edges(rgb) > 0),
-                           cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
-    # Geometry -> reference, so remap samples the reference in geometry coordinates.
-    raw = cv2.calcOpticalFlowFarneback(guide, ref, None, .5, 4, 55, 5, 7, 1.5, 0)
-    flow, _ = bounded_flow(raw, barrier)
+    paint_edges = (interior > 0) & (_image_edges(rgb) > 0)
+    flow = None
+    if np.array_equal(mask, valid):
+        flow = _rigid_detail_shift(crease, paint_edges, valid & ~barrier)
+    if flow is None:
+        guide = _structure_field(valid, structure, light)
+        ref = _structure_field(mask, paint_edges, cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+        # Geometry -> reference, so remap samples the reference in geometry coordinates.
+        raw = cv2.calcOpticalFlowFarneback(guide, ref, None, .5, 4, 55, 5, 7, 1.5, 0)
+        flow, _ = bounded_flow(raw, barrier)
     y, x = np.indices(ids.shape, dtype=np.float32)
     warped = cv2.remap(coarse, x + flow[..., 0], y + flow[..., 1], cv2.INTER_LINEAR)
     present = warped[..., 3] >= 128

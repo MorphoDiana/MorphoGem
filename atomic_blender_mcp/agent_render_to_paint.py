@@ -18,9 +18,11 @@ else:
 
 
 ORDER = ('front', 'left', 'top', 'back', 'right', 'iso', 'iso_back', 'side', 'bottom', 'underside')
-HINT = ('Lock the clay silhouette, framing and part count 100%. Paint flat delighted albedo '
-        'without lighting, shadows, highlights or guide ink. Do not add, delete or move any '
-        'structure. Keep the background pure white. ')
+HINT = ('Lock the 3D clay silhouette, framing, structure and part count 100%. '
+        'Preserve the original hand-painted 3D PBR concept art, metal and material '
+        'palette, saturation and fine surface detail. No 2D black outlines, cartoon inking '
+        'or harsh cast shadows. Use soft, even texture lighting suitable for 3D projection '
+        'and a pure white (#FFFFFF) background. ')
 
 
 def camera_for_view(view, bounds):
@@ -82,10 +84,10 @@ def _guide(ids, normals, depth, mask):
     weight = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), 4)
     local = cv2.GaussianBlur(np.where(mask, depth, 0), (0, 0), 4)
     ao = np.clip((depth - local / np.maximum(weight, 1.e-6)) / 12, 0, 1)
-    diffuse = np.clip(.68 * normals[..., 2] + .32 * normals[..., 1], 0, 1)
+    diffuse = np.clip(.72 * normals[..., 2] + .28 * normals[..., 1], 0, 1)
     gray = np.full(ids.shape, 255, np.uint8)
-    gray[mask] = np.clip(151 + 59 * diffuse[mask] - 13 * ao[mask], 138, 210)
-    gray[edges] = 58
+    gray[mask] = np.rint(158 + 58 * diffuse[mask] - 10 * ao[mask])
+    gray[edges] = np.rint(gray[edges] * .84)
     return cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB), edges
 
 
@@ -191,12 +193,18 @@ def _anchor_palette(rgb, reference):
     if not len(pixels):
         return rgb
     lab = lab_pixels(rgb)
-    delta = center(lab_pixels(pixels)) - center(lab)
+    ref_lab = lab_pixels(pixels)
+    delta = center(ref_lab) - center(lab)
     distance = np.linalg.norm(delta)
-    if distance < 10:
+    # Opposing hues can cancel in the mean even when the concept is vivid.
+    chroma = np.linalg.norm(lab[..., 1:], axis=-1).mean()
+    ref_chroma = np.linalg.norm(ref_lab[..., 1:], axis=-1).mean()
+    boost = np.clip(.2 * (ref_chroma - chroma) / max(chroma, 10.), 0., .10)
+    if distance < 10 and boost < .02:
         return rgb
-    # Translate the palette gently without rescaling its color variation.
-    lab += delta * min(.2, 6. / distance)
+    if distance >= 10:
+        lab += delta * min(.2, 6. / distance)
+    lab[..., 1:] *= 1. + boost
     return np.rint(cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)[:, 0] * 255).astype(np.uint8)
 
 
@@ -219,7 +227,7 @@ def _paint_frame(rgba, matrix, target, reference):
 
 
 def pack_r2p_views(geometry_dir, painted_map, source_refs, out_dir, fallback_manifest=None,
-                   min_iou=.92, max_edge_p95=3., palette_lock=True):
+                   min_iou=.92, max_edge_p95=5., palette_lock=True, concept_path=None):
     if not 0 <= min_iou <= 1 or not 0 <= max_edge_p95 < np.inf:
         raise ValueError('Invalid silhouette thresholds')
     geo = Path(geometry_dir)
@@ -228,6 +236,9 @@ def pack_r2p_views(geometry_dir, painted_map, source_refs, out_dir, fallback_man
     paints = _manifest(painted_map, protected)
     refs = _manifest(source_refs, protected)
     fallback = _manifest(fallback_manifest, protected)
+    concept = Path(concept_path).resolve() if concept_path else None
+    if concept:
+        protected.add(concept)
     files = ['r2p_projection.json', 'r2p_report.json']
     for view in paints.keys() & set(ORDER):
         files.extend([f'r2p_{view}.png', f'r2p_{view}_meta.npz'])
@@ -251,11 +262,12 @@ def pack_r2p_views(geometry_dir, painted_map, source_refs, out_dir, fallback_man
                 raise ValueError('Empty aligned foreground')
             iou = float((aligned & target).sum() / (aligned | target).sum())
             p95 = _edge_p95(aligned, target)
-            info.update(iou=iou, edge_p95=p95)
+            effective_max_p95 = max(max_edge_p95, 6.5) if iou >= .96 else max_edge_p95
+            info.update(iou=iou, edge_p95=p95, effective_max_p95=effective_max_p95)
             failures = []
             if iou < min_iou or iou == 0:
                 failures.append('silhouette_iou below threshold')
-            if p95 > max_edge_p95:
+            if p95 > effective_max_p95:
                 failures.append('edge_p95_px above threshold')
             if failures:
                 raise ValueError(', '.join(failures))
@@ -267,10 +279,10 @@ def pack_r2p_views(geometry_dir, painted_map, source_refs, out_dir, fallback_man
             continue
 
         reference = None
-        if palette_lock and refs:
-            ref = refs.get(view) or refs.get('front') or next(iter(refs.values()))
+        if palette_lock and (concept or refs):
+            ref = concept or (refs.get(view) or refs.get('front') or next(iter(refs.values())))['path']
             try:
-                reference = _foreground(ref['path'])
+                reference = _foreground(ref)
             except (OSError, cv2.error) as exc:
                 info['palette_warning'] = str(exc)
         frame = _paint_frame(rgba, matrix, target, reference)
@@ -298,7 +310,7 @@ def main():
     parser.add_argument('--painted-map')
     parser.add_argument('--fallback-manifest')
     parser.add_argument('--min-iou', type=float, default=.92)
-    parser.add_argument('--max-edge-p95', type=float, default=3.)
+    parser.add_argument('--max-edge-p95', type=float, default=5.)
     parser.add_argument('--palette-lock', action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     if args.mode == 'prepare':
@@ -310,7 +322,8 @@ def main():
         if not args.painted_map:
             parser.error('pack requires --painted-map')
         pack_r2p_views(args.geometry_dir, args.painted_map, args.source_refs, args.out_dir,
-                       args.fallback_manifest, args.min_iou, args.max_edge_p95, args.palette_lock)
+                       args.fallback_manifest, args.min_iou, args.max_edge_p95, args.palette_lock,
+                       concept_path=args.concept_path)
 
 
 if __name__ == '__main__':

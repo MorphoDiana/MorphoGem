@@ -1236,32 +1236,50 @@ async function paintGenerator(dir, out, refs) {
     {windowsHide: true, env: {...process.env, MORPHOGEM_IMAGE_ROOT: dir}});
 }
 
+async function findMasterConcept(dir) {
+  const files = await fs.readdir(dir, {withFileTypes: true});
+  const candidates = files.filter(file => file.isFile() && /^\d+-source_image-.*\.(?:png|jpe?g|webp)$/i.test(file.name))
+    .map(file => file.name).sort();
+  for (const name of candidates) {
+    const file = path.join(dir, name);
+    if (await fs.access(file, fsSync.constants.R_OK).then(() => true, () => false)) return file;
+  }
+  return '';
+}
+
 async function renderToPaint({dir, folder, geoDir, refs, entries, registered, views, run, py, generateImage, warnings}) {
   const out = path.join(folder, 'render_to_paint');
   await fs.mkdir(out, {recursive: true});
   const refsFile = path.join(out, 'source_refs.json');
   await save(refsFile, refs);
+  const masterConcept = await findMasterConcept(dir) || refs.iso || '';
+  const conceptArgs = masterConcept ? ['--concept-path', masterConcept] : [];
   const invoke = (mode, args) => run(py, ['-B', path.join(root, 'agent_render_to_paint.py'),
-    '--mode', mode, '--geometry-dir', geoDir, '--out-dir', out, '--source-refs', refsFile, ...args]);
-  await invoke('prepare', ['--views', views.join(','), ...(refs.iso ? ['--concept-path', refs.iso] : [])]);
+    '--mode', mode, '--geometry-dir', geoDir, '--out-dir', out, '--source-refs', refsFile, ...conceptArgs, ...args]);
+  await invoke('prepare', ['--views', views.join(',')]);
   const plan = await load(path.join(out, 'r2p_plan.json'));
   const paintedMap = Object.fromEntries([...Object.keys(entries), ...views].map(v => [v, {path: ''}]));
   const provider = process.env.MORPHOGEM_IMAGE_CLI || 'configured';
-  const generate = generateImage ?? await paintGenerator(dir, out, refs);
+  const generate = generateImage ?? await paintGenerator(dir, out, masterConcept ? {...refs, masterConcept} : refs);
   let anchorPath;
   for (const view of plan.order) {
     if (!views.includes(view)) continue;
     try {
       const guide = plan.views[view];
-      const sources = [...new Set([refs[view], view === 'right' && refs.side, refs.iso, refs.front,
-        ...Object.values(refs)].filter(Boolean))];
-      const references = [guide.guide_path, guide.edges_path, ...(anchorPath ? [anchorPath] : []), ...sources].slice(0, 5);
+      const candidates = view === plan.order[0]
+        ? [guide.guide_path, masterConcept, refs[view], view === 'right' && refs.side, refs.iso, refs.front]
+        : [guide.guide_path, masterConcept || refs.iso, anchorPath, refs[view], view === 'right' && refs.side];
+      const references = [...new Set(candidates.filter(Boolean))].slice(0, 3);
       const manifest = path.join(out, `request_${view}.json`);
       const output = `painted_${view}.png`;
       await save(manifest, {
-        prompt: `Image 1 locks the ${view} camera and silhouette. Image 2 shows structural edges. ` +
-          (anchorPath ? 'Image 3 anchors the palette. ' : '') +
-          `Use remaining references for color only. ${guide.prompt_hint}`,
+        prompt: `Paint a 3D game asset with realistic PBR materials. Image 1 is the clay sculpture locking the ${view} camera and 3D structure. ` +
+          'Preserve its exact silhouette and all parts. Do not add or remove parts. ' +
+          (references[1] ? 'Image 2 is the master concept and palette reference. Match its deep cool palette, saturation, metal wear, material textures and rendering style exactly. Never lighten, wash out or gray the colors. ' : '') +
+          (references[2] ? (references[2] === anchorPath
+            ? 'Image 3 is the finished first view. Keep its palette consistent across views. '
+            : 'Image 3 is a view reference for local color and material placement only. ') : '') +
+          `NO 2D black ink outlines, NO cartoon/comic lineart, NO harsh directional cast shadows. ${guide.prompt_hint}`,
         references, output,
       });
       await generate(provider, manifest);
@@ -1270,7 +1288,8 @@ async function renderToPaint({dir, folder, geoDir, refs, entries, registered, vi
       paintedMap[view] = {path: painted};
       if (view === plan.order[0]) anchorPath = painted;
     } catch (err) {
-      warnings.push(`Render-to-Paint unavailable for ${view}: ${err.code || 'image generation failed'}`);
+      const detail = String(err?.stderr || err?.message || err?.code || 'image generation failed').replace(/\s+/g, ' ').trim().slice(0, 220);
+      warnings.push(`Render-to-Paint unavailable for ${view}: ${detail}`);
     }
   }
   const map = path.join(out, 'painted_map.json');

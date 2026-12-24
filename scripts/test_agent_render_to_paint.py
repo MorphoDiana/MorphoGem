@@ -60,7 +60,7 @@ class RenderToPaintTests(unittest.TestCase):
             self.assertEqual((im.mode, im.size), ('RGB', (512, 512)))
             guide = np.array(im)
         self.assertTrue((guide[~self.mask] == 255).all())
-        self.assertEqual(guide[200, 310, 0], 58)
+        self.assertLess(guide[200, 310, 0], guide[200, 330, 0])
         self.assertLess(guide[90, 200, 0], guide[200, 200, 0])
         for key in ('mask_path', 'edges_path'):
             with Image.open(item[key]) as im:
@@ -68,6 +68,8 @@ class RenderToPaintTests(unittest.TestCase):
                 self.assertEqual(set(np.unique(im)), {0, 255})
                 if key == 'mask_path':
                     np.testing.assert_array_equal(np.array(im) > 0, self.mask)
+                else:
+                    self.assertGreaterEqual(guide[np.array(im) > 0].min(), 100)
         for name, direction in [('iso', [1, -1.6, .9]), ('iso_back', [-1, 1.6, .85]),
                                 ('underside', [1, -1.45, -.85])]:
             cam = r2p.camera_for_view(name, self.bounds)
@@ -98,6 +100,51 @@ class RenderToPaintTests(unittest.TestCase):
         self.assertFalse(meta['rejected_mask'].any())
         self.assertTrue(meta['bleed_guard'][200, 309])
         self.assertFalse(meta['bleed_guard'][200, 310])
+
+    def test_high_iou_local_spikes(self):
+        paints = {}
+        for view, n in [('front', 4), ('left', 6), ('back', 7)]:
+            mask = self.mask.copy()
+            for x in range(125, 380, 25):
+                mask[80-n:80, x:x+14] = True
+            paints[view] = self.paint(view + '.png', mask)
+        result = r2p.pack_r2p_views(self.root, paints, None, self.out)
+        report = self.read('report')
+        self.assertEqual(report['max_edge_p95'], 5.)
+        for view, n in [('front', 4), ('left', 6), ('back', 7)]:
+            info = report['views'][view]
+            self.assertGreaterEqual(info['iou'], .96)
+            self.assertEqual(info['edge_p95'], n)
+            if n > 6.5:
+                self.assertNotIn(view, result)
+                self.assertIn('edge_p95', info['reason'])
+            else:
+                self.assertEqual(info['status'], 'passed')
+                with Image.open(result[view]['path']) as im:
+                    np.testing.assert_array_equal(np.array(im)[..., 3], self.mask * 255)
+
+    def test_pack_concept_priority_and_protection(self):
+        concept = self.paint('concept.png', self.mask, color=(205, 45, 20))
+        before = concept.read_bytes()
+        painted = self.paint('wash.png', self.mask, color=(190, 130, 120))
+        source = self.paint('part.png', self.mask, color=(145, 145, 145))
+        paints, refs = self.root/'paints.json', self.root/'refs.json'
+        paints.write_text(json.dumps({'front': painted.name}))
+        refs.write_text(json.dumps({'front': source.name}))
+        args = ('--mode', 'pack', '--painted-map', paints, '--source-refs', refs,
+                '--concept-path', concept)
+        self.run_cli(*args)
+        self.assertEqual(self.read('report')['max_edge_p95'], 5.)
+        with Image.open(self.out/'r2p_front.png') as im:
+            rgb = im.getpixel((200, 200))[:3]
+        self.assertGreater(np.ptp(rgb), 70)
+        self.assertLess(np.ptp(rgb), 110)
+        (self.out/'r2p_front.png').unlink()
+        (self.out/'r2p_front.png').hardlink_to(concept)
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.run_cli(*args)
+        self.assertIn(b'Refusing to overwrite', error.exception.stderr)
+        self.assertEqual(concept.read_bytes(), before)
 
     def test_gate_before_mask_and_fallback(self):
         displaced = self.paint('shift.png', np.roll(self.mask, 15, axis=1))

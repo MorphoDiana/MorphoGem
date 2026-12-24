@@ -117,9 +117,15 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     ['boundary', 'auto', {reg_iou: 0.94}, {object_count: 4, total_triangles: 2499}, false],
     ['empty-pack', 'r2p', {}, {}, true],
     ['direct', 'direct', {rejected_ratio: 0.1}, complex, false],
+    ['concept', 'r2p', {}, {}, true],
   ]) {
     const folder = path.join(dir, name);
     await fs.mkdir(folder);
+    const concept = name === 'concept' ? path.join(dir, '0-source_image-concept.jpg') : refs.iso;
+    if (name === 'concept') {
+      await fs.writeFile(path.join(dir, '1-source_image-later.png'), 'later');
+      await fs.writeFile(concept, 'original');
+    }
     const projectable = name === 'only-refs' ? {} : {front: refs.front, bottom: refs.bottom};
     const gate = {views: {iso: {projection: 'rejected'}}};
     if (name === 'gate') {
@@ -153,12 +159,12 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
       assert.equal(arg('--out-dir'), out);
       assert.equal(arg('--geometry-dir'), path.join(folder, 'pre_geometry'));
       assert.deepEqual(await read(arg('--source-refs')), refs);
+      assert.equal(arg('--concept-path'), concept);
       calls.push(arg('--mode'));
       if (arg('--mode') === 'prepare') {
         assert.equal(arg('--views'), order.join(','));
-        assert.equal(arg('--concept-path'), refs.iso);
         const views = Object.fromEntries(order.map(v => [v, {
-          guide_path: v + '-guide.png', edges_path: v + '-edges.png', prompt_hint: 'Lock camera',
+          guide_path: v + '-guide.png', edges_path: 'edges_' + v + '.png', prompt_hint: 'Lock camera',
         }]));
         await write(path.join(out, 'r2p_plan.json'), {order, views});
         return;
@@ -186,7 +192,7 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     const generateImage = async (_, file) => {
       const request = await read(file);
       requests.push(request);
-      if (request.output === 'painted_left.png') throw Error('offline');
+      if (request.output === 'painted_left.png') throw Error('ImagePaths maxItems: got 5, want 3');
       await fs.writeFile(path.join(out, request.output), '');
     };
     const result = await prepareColoringProjection({dir, folder, current, input, projectable, refs, gate,
@@ -194,7 +200,7 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     assert.equal(result, expectPaint && name !== 'empty-pack' ? projection : registered, name + JSON.stringify(warnings));
     assert.deepEqual(calls, [...(name === 'only-refs' ? [] : ['register']), ...(expectPaint ? ['geometry', 'prepare', 'pack'] : [])]);
     if (!expectPaint) continue;
-    assert.match(warnings[0], /left/);
+    assert.match(warnings[0], /left: ImagePaths maxItems: got 5, want 3/);
     assert.equal(warnings.length, name === 'empty-pack' ? 2 : 1);
     if (name === 'gate') {
       const packed = await read(result);
@@ -205,10 +211,9 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     assert.equal(requests.length, order.length);
     for (const [i, v] of order.entries()) {
       const images = requests[i].references;
-      assert.equal(images.length, 5);
-      assert.deepEqual(images.slice(0, 2), [v + '-guide.png', v + '-edges.png']);
-      if (i) assert.equal(images[2], path.join(out, 'painted_front.png'));
-      assert.ok(images.slice(i ? 3 : 2).every(p => Object.values(refs).includes(p)));
+      assert.ok(images.length <= 3);
+      assert.ok(!images.some(file => /^edges_.*\.png$/i.test(path.basename(file))));
+      assert.deepEqual(images, [v + '-guide.png', concept, i ? path.join(out, 'painted_front.png') : refs.front]);
     }
   }
 });

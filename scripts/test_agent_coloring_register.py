@@ -54,6 +54,9 @@ class RegistrationTests(unittest.TestCase):
         raw[..., 0] = 18
         raw[275, 340] = 50
         flow, bad = reg.bounded_flow(raw, barrier)
+        self.assertFalse(flow.any())
+        # Exercise the barrier and fold checks independently of the default cap.
+        flow, bad = reg.bounded_flow(raw, barrier, limit=22.)
         self.assertTrue(bad[275, 340])
         self.assertFalse(flow[275, 340].any())
         self.assertFalse(flow[barrier].any())
@@ -63,11 +66,40 @@ class RegistrationTests(unittest.TestCase):
         self.assertGreaterEqual(det.min(), .55)
         self.assertLessEqual(det.max(), 1.85)
         raw[:, 256:, 0] = -18
-        flow, bad = reg.bounded_flow(raw, np.zeros_like(barrier))
+        flow, bad = reg.bounded_flow(raw, np.zeros_like(barrier), limit=22.)
         self.assertTrue(bad[240, 256])
         self.assertFalse(flow[240, 256].any())
         self.assertGreater(flow[240, 100, 0], 15.)
         self.assertGreaterEqual(reg._jacobian(flow).min(), .55)
+
+        # Shear can have unit determinant even at a large gradient below the cap.
+        raw.fill(0)
+        raw[..., 0] = 7 * np.sin(np.arange(512)[:, None] * np.pi / 40)
+        flow, bad = reg.bounded_flow(raw, np.zeros_like(barrier))
+        self.assertTrue(bad[240].all())
+        self.assertFalse(flow[240].any())
+
+    def test_grid_stays_straight_under_perspective_mismatch(self):
+        ink = (240, 220, 50, 255)
+        columns = range(150, 390, 50)
+        for x in columns:
+            self.normals[110:401, x-2:x+3] = [.8, 0, .6]
+            top = 250 + int(.6 * (x - 250))
+            bottom = 250 + int(1.2 * (x - 250))
+            cv2.line(self.rgba, (top, 110), (bottom, 400), ink, 4)
+        for y in range(130, 401, 50):
+            self.normals[y-2:y+3, 125:376] = [.8, 0, .6]
+            cv2.line(self.rgba, (125, y), (375, y), ink, 4)
+        out, _, _ = reg.register_view(self.rgba, self.ids, self.normals, self.depth)
+        rows = np.arange(118, 395)
+        rows = rows[np.abs((rows - 130 + 25) % 50 - 25) >= 10]  # skip intersections
+        for x in columns:
+            line = 250 + (.6 + .6 * (rows - 110) / 290) * (x - 250)
+            cols = np.rint(line).astype(int)[:, None] + np.arange(-13, 14)
+            stripe = out[rows[:, None], cols, 1] > 120
+            self.assertTrue(stripe.any(axis=1).all())
+            centers = (stripe * cols).sum(axis=1) / stripe.sum(axis=1)
+            self.assertLess(np.abs(centers - line).max(), 3.)
 
     def test_coarse_foreground_survives_unsafe_motion(self):
         raw = np.full((512, 512, 2), 50., np.float32)
