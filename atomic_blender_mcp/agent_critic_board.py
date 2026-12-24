@@ -61,6 +61,9 @@ def _closeup(image):
     return boosted
 
 
+ORTHO_LABELS = {'FRONT', 'LEFT', 'BACK', 'TOP', 'RIGHT', 'BOTTOM', 'SIDE'}
+
+
 def _pairs(data):
     base = Path.cwd()
     if isinstance(data, (str, Path)):
@@ -71,11 +74,17 @@ def _pairs(data):
     if isinstance(data, dict):
         data = data.values()
     for pair in data:
+        label = ''
         if isinstance(pair, dict):
+            if pair.get('projection', 'trusted') != 'trusted':
+                continue
             ref, render = pair.get('ref', pair.get('reference')), pair['render']
+            name = pair.get('view') or pair.get('label')
+            if isinstance(name, str) and name.isascii() and name.upper() in ORTHO_LABELS:
+                label = name.upper()
         else:
             ref, render = pair
-        yield base / ref, base / render
+        yield base / ref, base / render, label
 
 
 def build_critic_board(*, render_iso, out_path, proof_code, concept_path=None, render_iso_back=None,
@@ -118,8 +127,10 @@ def build_critic_board(*, render_iso, out_path, proof_code, concept_path=None, r
             image = source.convert('RGBA')
         paste(image, x, y+40, tight=label.startswith('3D'))
     labels = [label for label, _ in panels]
-    for index, (ref, render) in enumerate(pairs):
+    for index, (ref, render, label) in enumerate(pairs):
         y = (rows + index)*600 + 120
+        if label:
+            draw.text((288, y-14), label, anchor='mm', font=font, fill='white')
         with Image.open(ref) as source:
             paste(source.convert('RGBA'), 12, y)
         with Image.open(render) as source:

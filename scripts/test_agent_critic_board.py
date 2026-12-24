@@ -96,6 +96,31 @@ class BoardTests(unittest.TestCase):
                                     out_path=self.out, stage='material', ortho_pairs=pairs)
         self.assertEqual(len(result['panels']), 1)
 
+    def test_blind_row_labels_and_projection_filter(self):
+        pair = dict(ref=self.source.name, render=self.source.name)
+        pairs = self.out.parent/'labels.json'
+
+        def board(entries):
+            pairs.write_text(json.dumps(entries))
+            build_critic_board(render_iso=self.source, proof_code='004289', out_path=self.out,
+                               stage='coloring', ortho_pairs=pairs)
+            with Image.open(self.out) as im:
+                return im.copy()
+
+        legacy = [self.source.name, self.source.name]
+        plain = board([legacy, legacy])
+        unsafe = board([dict(pair, view='TOP 95', score=95), dict(pair, label='LEFT FAIL'),
+                        dict(pair, projection='rejected'), dict(pair, projection='advisory')])
+        self.assertEqual(plain.size, unsafe.size)
+        self.assertEqual(plain.tobytes(), unsafe.tobytes())
+        labeled = board([dict(pair, view='front', score=82), dict(pair, label='TOP')])
+        self.assertEqual(labeled.size, plain.size)
+        for y in (720, 1320):
+            header = (12, y-24, 564, y)
+            self.assertNotEqual(labeled.crop(header).tobytes(), plain.crop(header).tobytes())
+            labeled.paste(plain.crop(header), header)
+        self.assertEqual(labeled.tobytes(), plain.tobytes())
+
     def test_invalid_proof(self):
         for code in (None, 123456, '１２３４５６', '12345', '1234567', '12345a', '123456'+'\n'):
             with self.subTest(code=code), self.assertRaises(ValueError):

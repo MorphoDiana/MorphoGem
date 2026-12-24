@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from atomic_blender_mcp.agent_view_gate import evaluate_view_gate, apply_audit_demotions
+from atomic_blender_mcp.agent_view_gate import _compare, _features, evaluate_view_gate, apply_audit_demotions
 
 
 class GateTests(unittest.TestCase):
@@ -128,6 +128,41 @@ class GateTests(unittest.TestCase):
         self.assertEqual(gate['views']['top']['reason'], 'top_oblique_perspective')
         self.assertEqual(gate['repair_views'], ['top'])
         self.assertEqual(gate['trusted_geometry_views'], ['front', 'left'])
+
+    def test_compressed_facade_at_near_edge_with_perfect_closure(self):
+        front = Image.new('RGB', (192, 120), 'gray')
+        draw = ImageDraw.Draw(front)
+        for x, height, color in [(17, 48, 'cyan'), (66, 63, 'orange'), (148, 57, 'cyan')]:
+            draw.rectangle((x, 34, x+17, 34+height), fill=color, outline='black', width=3)
+        draw.rectangle((102, 51, 129, 119), fill='#292d38')
+        self.images = dict(front=front, left=Image.new('RGB', front.size, 'gray'))
+        for height in (12, 16, 23, 32, 39, 48):
+            with self.subTest(height=height):
+                top = Image.new('RGB', (192, 192), '#595c64')
+                top.paste(front.resize((192, height)), (0, 192-height))
+                self.images['top'] = top
+                gate = self.gate()
+                self.assertEqual(gate['closure_error_pct'], 0)
+                info = gate['views']['top']
+                self.assertEqual(info['reason'], 'top_oblique_perspective')
+                self.assertEqual((info['geometry'], info['projection']), ('rejected', 'rejected'))
+                self.assertEqual(gate['repair_views'], ['top'])
+
+    def test_dense_orthographic_grid_with_high_canny_overlap(self):
+        y, x = np.indices((192, 192))
+
+        def grid(px, py):
+            lines = (x % px < 2) | (y % py < 2)
+            return Image.fromarray(np.where(lines, 50, 165).astype(np.uint8)).convert('RGB')
+
+        front, top = grid(8, 9), grid(9, 8)
+        features = [_features(np.array(im.convert('RGBA'))) for im in (front, top)]
+        self.assertGreater(_compare(*features, None)[1], .70)
+        self.images = dict(front=front, left=Image.new('RGB', front.size, 'gray'), top=top)
+        gate = self.gate()
+        self.assertEqual(gate['closure_error_pct'], 0)
+        self.assertIn('top', gate['trusted_projection_views'])
+        self.assertFalse(gate['needs_view_repair'])
 
     def test_stretch_rotation_and_mirror(self):
         top = self.images['top']

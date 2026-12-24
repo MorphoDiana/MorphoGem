@@ -580,7 +580,7 @@ export async function coloringOrthoPairs({dir, asset, cpDir, verifiedFiles, pars
     for (const ref of candidates) {
       const bytes = await fs.readFile(ref).catch(() => null);
       if (!bytes || createHash('sha256').update(bytes).digest('hex') !== expected) continue;
-      pairs.push({ref, render: path.join(cpDir, renderName)});
+      pairs.push({view, ref, render: path.join(cpDir, renderName)});
       break;
     }
   }

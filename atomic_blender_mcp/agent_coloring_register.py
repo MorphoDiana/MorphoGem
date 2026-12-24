@@ -21,16 +21,29 @@ FACING = dict(front=(0, -1, 0), back=(0, 1, 0), left=(1, 0, 0),
 
 
 def camera_for(view, bounds):
-    facing = FACING[view]
-    up = (0, facing[2], 0) if facing[2] else (0, 0, 1)
-    right = np.cross(up, facing)
-    # Signed coordinate axes make the two opposite bounds sufficient.
-    p = np.array([bounds['min'], bounds['max']], float) @ np.array([right, up, facing]).T
-    cx, cy, _ = p.mean(0)
+    oblique = {'iso': (1, -1.6, .9), 'iso_back': (-1, 1.6, .85),
+               'underside': (1, -1.45, -.85)}
+    if view in oblique:
+        facing = np.array(oblique[view])
+        facing /= np.linalg.norm(facing)
+        right = np.cross((0, 0, 1), facing)
+        right /= np.linalg.norm(right)
+        up = np.cross(facing, right)
+    else:
+        facing = FACING[view]
+        up = (0, facing[2], 0) if facing[2] else (0, 0, 1)
+        right = np.cross(up, facing)
+    corners = list(itertools.product(*zip(bounds['min'], bounds['max'])))
+    p = np.asarray(corners) @ np.array([right, up, facing]).T
+    cx, cy, _ = (p.min(0) + p.max(0)) / 2
     span = max(*np.ptp(p, axis=0)[:2], 1.e-7)
-    return dict(size=SIZE, right=right.tolist(), up=list(up), facing=list(facing),
+    camera = dict(size=SIZE, right=right.tolist(), up=list(up), facing=list(facing),
                 cx=float(cx), cy=float(cy), z_hi=float(p[:, 2].max()),
                 span=float(span), step=float(span / round(SIZE * .84)))
+    if view in oblique:
+        # World bounds alone cannot recover the tight projected vertex bounds.
+        camera['fit_to_vertices'] = True
+    return camera
 
 
 def _core(mask):

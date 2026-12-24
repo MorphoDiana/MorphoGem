@@ -177,11 +177,64 @@ def _occlusion(gate, features):
             _demote(gate, 'back', 'back_janus_clone', 'advisory')
 
 
+def _vertical_edges(features):
+    _, inside, rgb, _, _ = features
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    dx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0))
+    dy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1))
+    return inside & (dx > 60) & (dx > 1.5 * dy)
+
+
+def _profile_corr(a, b):
+    # Allow a pixel of lateral drift, retaining the layout of individual strips.
+    a, b = (np.convolve(x, [.25, .5, .25], 'same') for x in (a, b))
+    a -= a.mean()
+    b -= b.mean()
+    scale = np.linalg.norm(a) * np.linalg.norm(b)
+    return float(a @ b / scale) if scale > 1e-6 else 0.
+
+
+def _narrow_facade(front, top):
+    # Compare the middle/lower wall to the near lip. Repeated roof ribs
+    # visible farther back are not independent evidence of a tilted camera.
+    wall, roof = _vertical_edges(front), _vertical_edges(top)
+    if wall[48:].sum() < 64:
+        return False
+    far_edges, far_color = roof[:144].mean(0), top[4][:144].mean(0)
+    for start in range(144, 181, 2):
+        rows = start + np.arange(48, 192) * (192-start) // 192
+        common = front[1][48:] & top[1][rows]
+        edges = wall[48:] & common
+        near = roof[rows] & common
+        if edges.sum() < 64 or near.sum() < 64:
+            continue
+        profile = edges.mean(0)
+        edge_corr = _profile_corr(profile, near.mean(0))
+        if edge_corr < .5:
+            continue
+        color = front[4][48:] & common
+        color_corr = _profile_corr(color.mean(0), (top[4][rows] & common).mean(0))
+        unique_edges = edge_corr >= .82 and edge_corr > _profile_corr(profile, far_edges) + .2
+        unique_color = color_corr >= .8 and color_corr > _profile_corr(color.mean(0), far_color) + .2
+        if not (unique_edges or unique_color):
+            continue
+        aligned = cv2.dilate(near.astype(np.uint8), np.ones((1, 3), np.uint8))
+        if aligned[edges].mean() < .55:
+            continue
+        # Check actual feature colors, so a large neutral background cannot
+        # hide unrelated stripes with similar spacing.
+        detail = edges | color
+        delta = cv2.absdiff(front[2][48:], top[2][rows])[detail].mean()
+        if delta < 32:
+            return True
+    return False
+
+
 def _oblique_top(front, top, excess_depth):
     # A tilted camera compresses the facade into the near end of the plan.
     # Compare internal details at several foreshortenings, ignoring silhouettes.
     if front[3].sum() < 64 or top[3][96:].sum() < 64:
-        return False
+        return _narrow_facade(front, top)
     for start in range(48, 129, 8):
         rows = np.linspace(start, 191, 192).round().astype(int)
         strip = [channel[rows] for channel in top]
@@ -194,7 +247,7 @@ def _oblique_top(front, top, excess_depth):
         # on a tall part, where height leaks substantially into the plan.
         if excess_depth and corr >= .25 and edges >= .60 and delta < 40:
             return True
-    return False
+    return _narrow_facade(front, top)
 
 
 def _check_geometry(gate, masks, features):

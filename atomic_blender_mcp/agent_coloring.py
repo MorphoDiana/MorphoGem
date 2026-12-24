@@ -368,7 +368,7 @@ def _feather(colors, scores, edges):
     return colors[:, 0] + (colors[:, 1] - colors[:, 0]) * mix[:, None], blend
 
 
-def _projection_views(paths, directions, load, low, high):
+def _projection_views(paths, directions, load, low, high, vertices=None):
     crops = {}
     frames = {}
     for name, entry in paths.items():
@@ -378,10 +378,19 @@ def _projection_views(paths, directions, load, low, high):
         confidence = float(entry.get('weight', 1.0))
         if not math.isfinite(confidence) or confidence <= 0:
             continue
-        if name not in directions or not path or not os.path.isfile(path):
+        camera = entry.get('camera')
+        if (not camera and name not in directions) or not path or not os.path.isfile(path):
             continue
         rgba = load(path)
-        camera = entry.get('camera')
+        if camera and camera.get('fit_to_vertices') and vertices is not None:
+            # Reproduce agent_geometry.project using the full assembly, including
+            # when only a subset of meshes is being painted.
+            basis = np.array([camera[k] for k in ('right', 'up', 'facing')])
+            projected = vertices @ basis.T
+            lo, hi = projected.min(0), projected.max(0)
+            span = max(*(hi - lo)[:2], 1.e-7)
+            camera = dict(camera, cx=(lo[0]+hi[0])/2, cy=(lo[1]+hi[1])/2,
+                          z_hi=hi[2], span=span, step=span/round(camera['size']*.84))
         meta_path = entry.get('meta_npz')
         if camera or meta_path or entry.get('registered'):
             meta = _load_meta(meta_path, rgba.shape[:2]) if meta_path else None
@@ -405,7 +414,7 @@ def _projection_views(paths, directions, load, low, high):
     views = []
     for name, (crop, confidence) in crops.items():
         camera, meta = frames.get(name, (None, None))
-        direction = Vector(camera['facing'] if camera else directions[name][0])
+        direction = Vector(camera['facing']).normalized() if camera else Vector(directions[name][0])
         rgb, mask, clean = _snap_foreground(crop, 3 if name in frames else None)
         if meta:
             # Keep even one-pixel opaque parts. Never propagate a neighbor into
@@ -440,7 +449,7 @@ def project_atlas(meshes, paths, output, size, directions, project, load, save, 
     vertices = np.asarray(vertices, dtype=np.float64)
     low = vertices.min(axis=0)
     high = vertices.max(axis=0)
-    views, synthesized, registered = _projection_views(paths, directions, load, low, high)
+    views, synthesized, registered = _projection_views(paths, directions, load, low, high, vertices)
     extent = high - low
     epsilon = extent.max() * 1.e-6
     extent = np.maximum(extent, 1.e-12)

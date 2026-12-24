@@ -312,6 +312,46 @@ class AgentDiagnosticsTest(unittest.TestCase):
         self.assertEqual(rejected['trust_reason'], 'bottom_occlusion_inversion')
         self.assertIn('bottom', str(report['warnings']))
 
+    def test_coloring_uses_projection_trust_for_score_and_veto(self):
+        def swatch(color):
+            image = Image.new('RGBA', (256, 256))
+            ImageDraw.Draw(image).rectangle((28, 28, 227, 227), fill=color)
+            return self.save(image, color)
+
+        red, green = swatch('red'), swatch('green')
+        coverage = self.root / 'coverage.json'
+        coverage.write_text(json.dumps(dict(valid_coverage_pct=100, unpainted_clay_pct=0)))
+        gate = {'views': {
+            'front': dict(geometry='trusted', projection='trusted', aligned_path=red),
+            'top': dict(geometry='trusted', projection='rejected', aligned_path=green,
+                        reason='top_oblique_perspective'),
+            'left': dict(geometry='trusted', projection='advisory', aligned_path=green,
+                         reason='uncertain')}}
+        refs = dict(front=green, top=green, left=green)
+        renders = dict.fromkeys(refs, red)
+        before = Path(green).read_bytes()
+        report = diagnose(refs, renders, 'coloring', self.root/'filtered', view_gate=gate,
+                          coverage_json=coverage)
+        self.assertEqual([d['view'] for d in report['details']], ['front'], report['warnings'])
+        self.assertEqual(report['score'], 100, report['warnings'])
+        self.assertFalse(report['coloring_veto'])
+        self.assertEqual([(d['view'], d['trust_status'], d['trust_reason'])
+                          for d in report['advisory_details']],
+                         [('left', 'advisory', 'uncertain'), ('top', 'rejected', 'top_oblique_perspective')])
+        self.assertEqual(refs['front'], green)
+        self.assertEqual(Path(green).read_bytes(), before)
+        for stage in ('clay', 'material'):
+            other = diagnose(refs, renders, stage, self.root/stage, view_gate=gate)
+            self.assertEqual({d['view'] for d in other['details']}, set(refs))
+            self.assertFalse(other['advisory_details'])
+
+        gate['views']['front']['projection'] = 'rejected'
+        fallback = diagnose(refs, renders, 'coloring', self.root/'fallback', view_gate=gate,
+                            coverage_json=coverage)
+        self.assertEqual({d['view'] for d in fallback['details']}, set(refs))
+        self.assertTrue(fallback['coloring_veto'])
+        self.assertLess(fallback['score'], report['score'])
+
     def test_missing_detail_localized_independently_of_shape(self):
         refs = {'front': self.detail, 'back': self.detail, 'left': self.flat}
         report = self.run_cli(refs, {'front': self.flat, 'back': self.detail, 'left': self.thin})

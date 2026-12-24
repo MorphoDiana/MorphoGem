@@ -74,7 +74,7 @@ test('Stage B reuses complete clay geometry, exports missing views, and isolates
       await fs.writeFile(path.join(path.dirname(file), request.output), '');
     };
     const result = await prepareColoringProjection({dir, folder, current, input, projectable, warnings,
-      blender: 'blender', visionPython: async () => 'vision', run, generateImage});
+      blender: 'blender', visionPython: async () => 'vision', run, generateImage, coloringMode: 'direct'});
     assert.deepEqual(calls, {
       reuse: ['register'], 'failed-registration': ['geometry', 'register'],
       'no-key': ['geometry', 'register', 'prepare', 'generate'],
@@ -85,6 +85,152 @@ test('Stage B reuses complete clay geometry, exports missing views, and isolates
       path.join(folder, scenario === 'compose' ? 'stage_a' : 'registered_refs', 'registered_projection.json'));
     assert.equal(await fs.readFile(aligned, 'utf8'), 'original');
     assert.equal(await fs.readFile(original, 'utf8'), JSON.stringify(projectable));
+  }
+});
+
+test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B fallback', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-r2p-'));
+  t.after(() => fs.rm(dir, {recursive: true, force: true}));
+  const current = {id: randomUUID(), stage: 'clay'};
+  const geo = path.join(dir, current.id, 'geometry');
+  const input = path.join(dir, current.id, 'model.fbx');
+  await fs.mkdir(geo, {recursive: true});
+  const refs = {};
+  for (const view of ['front', 'bottom', 'side', 'top', 'back', 'iso']) {
+    refs[view] = path.join(dir, view + '.png');
+    await fs.writeFile(refs[view], view);
+  }
+  for (const v of ['front', 'bottom', 'left']) await fs.writeFile(path.join(geo, v + '.npz'), '');
+  const read = async file => JSON.parse(await fs.readFile(file));
+  const write = (file, data) => fs.writeFile(file, JSON.stringify(data));
+  const complex = {object_count: 4, total_triangles: 2500};
+  for (const [name, mode, stats, bounds, expectPaint] of [
+    ['trusted', 'auto', {reg_iou: 0.88}, {}, false],
+    ['forced', 'r2p', {}, {}, true],
+    ['gate', 'auto', {}, {}, true],
+    ['only-refs', 'auto', {}, {}, true],
+    ['ratio', 'auto', {rejected_ratio: 0.08}, {}, true],
+    ['stage-a', 'auto', {stage_a_needed: true}, {}, true],
+    ['low-iou', 'auto', {reg_iou: 0.879}, {}, true],
+    ['triangles', 'auto', {}, complex, true],
+    ['objects', 'auto', {registered_iou: 0.939}, {object_count: 4}, true],
+    ['boundary', 'auto', {reg_iou: 0.94}, {object_count: 4, total_triangles: 2499}, false],
+    ['empty-pack', 'r2p', {}, {}, true],
+    ['direct', 'direct', {rejected_ratio: 0.1}, complex, false],
+  ]) {
+    const folder = path.join(dir, name);
+    await fs.mkdir(folder);
+    const projectable = name === 'only-refs' ? {} : {front: refs.front, bottom: refs.bottom};
+    const gate = {views: {iso: {projection: 'rejected'}}};
+    if (name === 'gate') {
+      gate.views.top = {projection: 'rejected'};
+      refs.left = projectable.left = path.join(dir, 'left.png');
+      await fs.writeFile(refs.left, 'left');
+    } else delete refs.left;
+    await write(path.join(folder, 'projection.json'), projectable);
+    await write(path.join(geo, 'scene_bounds.json'), bounds);
+    const out = path.join(folder, 'render_to_paint');
+    const registered = path.join(folder, 'registered_refs', 'registered_projection.json');
+    const projection = path.join(out, 'r2p_projection.json');
+    const calls = [], requests = [], warnings = [];
+    const order = ['front', 'left', 'top', 'back', ...(refs.left ? [] : ['right'])];
+    const run = async (bin, args) => {
+      const arg = flag => args[args.indexOf(flag) + 1];
+      if (bin === 'blender') {
+        calls.push('geometry');
+        assert.equal(path.basename(arg('--python')), 'agent_geometry.py');
+        assert.deepEqual(args.slice(-3), [input, path.join(folder, 'pre_geometry'), order.join(',')]);
+        return;
+      }
+      if (path.basename(args[1]) === 'agent_coloring_register.py') {
+        calls.push('register');
+        await fs.mkdir(arg('--out-dir'));
+        const entry = v => ({path: refs[v], registered: true, meta_npz: path.join(geo, v + '.npz'), stats});
+        await write(registered, Object.fromEntries(Object.keys(projectable).map(v => [v, entry(v)])));
+        return;
+      }
+      assert.equal(path.basename(args[1]), 'agent_render_to_paint.py');
+      assert.equal(arg('--out-dir'), out);
+      assert.equal(arg('--geometry-dir'), path.join(folder, 'pre_geometry'));
+      assert.deepEqual(await read(arg('--source-refs')), refs);
+      calls.push(arg('--mode'));
+      if (arg('--mode') === 'prepare') {
+        assert.equal(arg('--views'), order.join(','));
+        assert.equal(arg('--concept-path'), refs.iso);
+        const views = Object.fromEntries(order.map(v => [v, {
+          guide_path: v + '-guide.png', edges_path: v + '-edges.png', prompt_hint: 'Lock camera',
+        }]));
+        await write(path.join(out, 'r2p_plan.json'), {order, views});
+        return;
+      }
+      const map = await read(arg('--painted-map'));
+      const packed = {};
+      if (name !== 'only-refs') {
+        assert.equal(arg('--fallback-manifest'), registered);
+        assert.deepEqual(map.bottom, {path: ''});
+        const fallback = await read(arg('--fallback-manifest'));
+        for (const [v, item] of Object.entries(fallback)) {
+          if (map[v].path === '') packed[v] = {...item, source: 'fallback_stage_b'};
+        }
+      } else assert.ok(!args.includes('--fallback-manifest'));
+      for (const v of order) {
+        if (v === 'left') {
+          assert.deepEqual(map.left, {path: ''});
+          continue;
+        }
+        assert.equal(map[v].path, path.join(out, 'painted_' + v + '.png'));
+        packed[v] = {...map[v], registered: true, meta_npz: path.join(geo, 'front.npz')};
+      }
+      await write(projection, name === 'empty-pack' ? {} : packed);
+    };
+    const generateImage = async (_, file) => {
+      const request = await read(file);
+      requests.push(request);
+      if (request.output === 'painted_left.png') throw Error('offline');
+      await fs.writeFile(path.join(out, request.output), '');
+    };
+    const result = await prepareColoringProjection({dir, folder, current, input, projectable, refs, gate,
+      coloringMode: mode, warnings, blender: 'blender', visionPython: async () => 'vision', run, generateImage});
+    assert.equal(result, expectPaint && name !== 'empty-pack' ? projection : registered, name + JSON.stringify(warnings));
+    assert.deepEqual(calls, [...(name === 'only-refs' ? [] : ['register']), ...(expectPaint ? ['geometry', 'prepare', 'pack'] : [])]);
+    if (!expectPaint) continue;
+    assert.match(warnings[0], /left/);
+    assert.equal(warnings.length, name === 'empty-pack' ? 2 : 1);
+    if (name === 'gate') {
+      const packed = await read(result);
+      assert.equal(packed.left.source, 'fallback_stage_b');
+      assert.equal(packed.left.path, refs.left);
+      assert.equal(packed.top.path, path.join(out, 'painted_top.png'));
+    }
+    assert.equal(requests.length, order.length);
+    for (const [i, v] of order.entries()) {
+      const images = requests[i].references;
+      assert.equal(images.length, 5);
+      assert.deepEqual(images.slice(0, 2), [v + '-guide.png', v + '-edges.png']);
+      if (i) assert.equal(images[2], path.join(out, 'painted_front.png'));
+      assert.ok(images.slice(i ? 3 : 2).every(p => Object.values(refs).includes(p)));
+    }
+  }
+});
+
+test('build coloring blocks reference projection even with the explicit build override', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-build-coloring-'));
+  t.after(() => fs.rm(dir, {recursive: true, force: true}));
+  const key = 'MORPHOGEM_ALLOW_BUILD_COLORING', previous = process.env[key];
+  t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  delete process.env[key];
+  const build = () => agentCommand(dir, 'guard', 'build', 'coloring');
+  const draft = path.join(dir, 'build.py');
+  await fs.writeFile(draft, 'pass');
+  await assert.rejects(build(), /first complete clay/);
+  await fs.writeFile(path.join(dir, 'refs.json'), JSON.stringify({front: 'front.png'}));
+  await assert.rejects(build(), /请改用 coloring.*Use coloring/);
+  process.env[key] = '1';
+  await assert.rejects(build(), /first complete clay/);
+  for (const code of ['bake_authored_360_coloring()', 'project_norm_coords_to_view_uv()', 'aligned_refs',
+    'im = bpy.data.images.load("ref.png")\nfor pixel in im.pixels: pass']) {
+    await fs.writeFile(draft, code);
+    await assert.rejects(build(), /Manual projection.*Use coloring/);
   }
 });
 
@@ -112,7 +258,7 @@ test('coloring board pairs only verified renders with matching trusted aligned r
   const verifiedFiles = ['diagnostics.json', 'render_front.png', 'render_left.png'];
   const getPairs = () => coloringOrthoPairs({dir, asset, cpDir, verifiedFiles, parsedDiag});
   const ref = path.join(aligned, 'ref_front.png');
-  assert.deepEqual(await getPairs(), [{ref, render: path.join(cpDir, 'render_front.png')}]);
+  assert.deepEqual(await getPairs(), [{view: 'front', ref, render: path.join(cpDir, 'render_front.png')}]);
   await fs.writeFile(ref, 'changed');
   assert.deepEqual(await getPairs(), []);
 });

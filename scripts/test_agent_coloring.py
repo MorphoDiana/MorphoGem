@@ -311,6 +311,33 @@ def check_registered_cube(folder):
     assert stats['atlas_coverage_pct'] == 100. * stats['projected_texels'] / 128**2
 
 
+def check_oblique_camera(folder):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    # Keep all three visible faces above the .12 projection cosine cutoff.
+    bpy.ops.mesh.primitive_cube_add(rotation=(0, 0, .2))
+    cube = bpy.context.object
+    path = str(folder/'iso.png')
+    pipeline._save_rgb_u8(np.full((512, 512, 3), [30, 110, 180], np.uint8), path)
+    facing = Vector((1, -1.6, .9)).normalized()
+    right = Vector((0, 0, 1)).cross(facing).normalized()
+    up = facing.cross(right).normalized()
+    camera = dict(right=list(right), up=list(up), facing=list(facing), cx=0., cy=0.,
+                  span=10., step=10./430, z_hi=5., size=512, fit_to_vertices=True)
+    paths = {'iso': dict(path=path, camera=camera), 'iso_back': path}
+    vertices = np.array([cube.matrix_world @ v.co for v in cube.data.vertices])
+    views, _, registered = coloring._projection_views(
+        paths, pipeline.ORTHO_VIEW_DIRS, pipeline._load_rgba_u8, vertices.min(0), vertices.max(0), vertices)
+    assert len(views) == 1 and registered == ['iso']
+    assert (views[0][1] - facing).length < 1.e-6
+    x, y, depth = coloring._camera_pixels(vertices, views[0][4])
+    np.testing.assert_allclose([max(np.ptp(x), np.ptp(y)), depth.min()], [430, 430])
+    stats = coloring.project_atlas([cube], paths, str(folder/'iso_atlas.png'), 256,
+                                   pipeline.ORTHO_VIEW_DIRS, None, pipeline._load_rgba_u8,
+                                   pipeline._save_rgb_u8)
+    assert stats['registered_views'] == ['iso'] and stats['used_camera_projection']
+    assert 45 < stats['direct_projected_pct'] < 55, stats
+
+
 if __name__ == '__main__' and bpy is None:
     unittest.main()
 elif __name__ == '__main__':
@@ -320,4 +347,5 @@ elif __name__ == '__main__':
         run(Path(tmp))
         check_clay_cube(Path(tmp))
         check_registered_cube(Path(tmp))
+        check_oblique_camera(Path(tmp))
     print('AGENT_COLOR_OK')

@@ -600,7 +600,15 @@ def diagnose(refs, renders, stage, out_dir, held_out=None, geometry_dir=None, vi
             if row.get('geometry', 'trusted') != 'trusted':
                 continue
             declared_trusted.add(v)
-            ap = _resolve_gate_aligned_path(row.get('aligned_path'))
+        trust_key = 'geometry'
+        if stage == 'coloring':
+            projected = {v for v in declared_trusted if info[v].get('projection') == 'trusted'}
+            # Fall back only for a gate without trusted projections, never for missing renders.
+            if projected:
+                declared_trusted = projected
+                trust_key = 'projection'
+        for v in sorted(declared_trusted):
+            ap = _resolve_gate_aligned_path(info[v].get('aligned_path'))
             if ap is None:
                 raise ValueError(f'Missing aligned_path in view_gate for trusted view {v}')
             if not ap.is_file():
@@ -664,7 +672,7 @@ def diagnose(refs, renders, stage, out_dir, held_out=None, geometry_dir=None, vi
         for detail in check['details']:
             name = detail['view']
             row = info.get(name, {})
-            detail.update(trust_status=row.get('geometry', 'advisory'), trust_reason=row.get('reason', ''))
+            detail.update(trust_status=row.get(trust_key, 'advisory'), trust_reason=row.get('reason', ''))
             result['warnings'].append(f"{name}: {detail['trust_status']} excluded ({detail['trust_reason']})")
     result.update(stage=stage, bbox_space='normalized 512x512 xyxy, top-left, exclusive end')
     if held_out:

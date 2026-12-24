@@ -1209,34 +1209,135 @@ async function readRegisteredViews(manifest, views) {
   return entries;
 }
 
+function shouldRunR2P(mode, gate, entries, bounds) {
+  if (mode === 'direct') return false;
+  if (mode === 'r2p') return true;
+  if (Object.entries(gate?.views ?? {}).some(([v, info]) => v !== 'iso' && info?.projection === 'rejected')) return true;
+  const stats = Object.values(entries).map(entry => entry.stats ?? {});
+  // The registration CLI currently spells reg_iou as registered_iou.
+  const minIoU = Math.min(...stats.map(s => s.reg_iou ?? s.registered_iou ?? 1));
+  return !stats.length || stats.some(s => s.stage_a_needed === true || s.rejected_ratio >= 0.08) ||
+    minIoU < 0.88 || (bounds?.object_count >= 4 && (bounds.total_triangles >= 2500 || minIoU < 0.94));
+}
+
+async function paintGenerator(dir, out, refs) {
+  const imageRoot = process.env.MORPHOGEM_IMAGE_ROOT || process.cwd();
+  const inputs = [out, ...Object.values(refs)];
+  const coversInputs = base => inputs.every(file => {
+    const rel = path.relative(base, file);
+    return !path.isAbsolute(rel) && !rel.startsWith('..');
+  });
+  if (coversInputs(imageRoot)) return (await import('./agent-image.mjs')).generateImage;
+  // Standalone commands can start outside the workspace. Scope the override to
+  // a child process so concurrent workers never inherit another project's root.
+  if (!coversInputs(dir)) throw Error('Image inputs outside the workspace and configured image root');
+  const cli = fileURLToPath(new URL('./agent-image.mjs', import.meta.url));
+  return (id, file) => promisify(execFile)(process.execPath, [cli, id, file],
+    {windowsHide: true, env: {...process.env, MORPHOGEM_IMAGE_ROOT: dir}});
+}
+
+async function renderToPaint({dir, folder, geoDir, refs, entries, registered, views, run, py, generateImage, warnings}) {
+  const out = path.join(folder, 'render_to_paint');
+  await fs.mkdir(out, {recursive: true});
+  const refsFile = path.join(out, 'source_refs.json');
+  await save(refsFile, refs);
+  const invoke = (mode, args) => run(py, ['-B', path.join(root, 'agent_render_to_paint.py'),
+    '--mode', mode, '--geometry-dir', geoDir, '--out-dir', out, '--source-refs', refsFile, ...args]);
+  await invoke('prepare', ['--views', views.join(','), ...(refs.iso ? ['--concept-path', refs.iso] : [])]);
+  const plan = await load(path.join(out, 'r2p_plan.json'));
+  const paintedMap = Object.fromEntries([...Object.keys(entries), ...views].map(v => [v, {path: ''}]));
+  const provider = process.env.MORPHOGEM_IMAGE_CLI || 'configured';
+  const generate = generateImage ?? await paintGenerator(dir, out, refs);
+  let anchorPath;
+  for (const view of plan.order) {
+    if (!views.includes(view)) continue;
+    try {
+      const guide = plan.views[view];
+      const sources = [...new Set([refs[view], view === 'right' && refs.side, refs.iso, refs.front,
+        ...Object.values(refs)].filter(Boolean))];
+      const references = [guide.guide_path, guide.edges_path, ...(anchorPath ? [anchorPath] : []), ...sources].slice(0, 5);
+      const manifest = path.join(out, `request_${view}.json`);
+      const output = `painted_${view}.png`;
+      await save(manifest, {
+        prompt: `Image 1 locks the ${view} camera and silhouette. Image 2 shows structural edges. ` +
+          (anchorPath ? 'Image 3 anchors the palette. ' : '') +
+          `Use remaining references for color only. ${guide.prompt_hint}`,
+        references, output,
+      });
+      await generate(provider, manifest);
+      const painted = path.join(out, output);
+      if (!await isFile(painted)) throw Error('Missing paint');
+      paintedMap[view] = {path: painted};
+      if (view === plan.order[0]) anchorPath = painted;
+    } catch (err) {
+      warnings.push(`Render-to-Paint unavailable for ${view}: ${err.code || 'image generation failed'}`);
+    }
+  }
+  const map = path.join(out, 'painted_map.json');
+  await save(map, paintedMap);
+  await invoke('pack', ['--painted-map', map, ...(registered ? ['--fallback-manifest', registered] : [])]);
+  const projection = path.join(out, 'r2p_projection.json');
+  for (const [view, item] of Object.entries(await load(projection))) {
+    if (Object.hasOwn(paintedMap, view) && item?.registered && await isFile(item.path) && await isFile(item.meta_npz)) {
+      return projection;
+    }
+  }
+  throw Error('No valid painted or registered views');
+}
+
 export async function prepareColoringProjection({
-  dir, folder, current, input, projectable, blender, warnings,
+  dir, folder, current, input, projectable, blender, warnings, gate, refs = projectable,
+  coloringMode = process.env.MORPHOGEM_COLORING_MODE || 'auto',
   run = execute, visionPython = findVisionPython, generateImage,
 }) {
   const original = path.join(folder, 'projection.json');
   const views = Object.keys(projectable);
-  if (!views.length) return original;
+  if (!views.length && (coloringMode === 'direct' || !Object.keys(refs).length)) return original;
   const registeredDir = path.join(folder, 'registered_refs');
   const registered = path.join(registeredDir, 'registered_projection.json');
   let geoDir = path.join(path.dirname(input), 'geometry');
-  let py, clayArgs, entries;
-  try {
-    py = await visionPython();
-    if (!py) throw Error('Vision Python unavailable');
-    const required = ['scene_bounds.json', ...views.map(view => view + '.npz')];
+  let py, clayArgs, entries = {};
+  async function ensureGeometry(names) {
+    const required = ['scene_bounds.json', ...names.map(view => view + '.npz')];
     if (!(await Promise.all(required.map(name => isFile(path.join(geoDir, name))))).every(Boolean)) {
       geoDir = path.join(folder, 'pre_geometry');
       await run(blender, ['--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
-        '--python', path.join(root, 'agent_geometry.py'), '--', input, geoDir, views.join(',')]);
+        '--python', path.join(root, 'agent_geometry.py'), '--', input, geoDir, names.join(',')]);
     }
+  }
+  try {
+    py = await visionPython();
+    if (!py) throw Error('Vision Python unavailable');
+  } catch (err) {
+    warnings.push(`Coloring preparation unavailable, using original projection: ${err.message}`);
+    return original;
+  }
+  if (views.length) try {
+    await ensureGeometry(views);
     clayArgs = await upstreamClayRenders(dir, current);
     await run(py, ['-B', path.join(root, 'agent_coloring_register.py'), '--refs', original,
       '--geometry-dir', geoDir, '--out-dir', registeredDir, ...clayArgs]);
     entries = await readRegisteredViews(registered, views);
   } catch (err) {
-    warnings.push(`Stage B registration unavailable, using original projection: ${err.message}`);
-    return original;
+    warnings.push(`Stage B registration unavailable: ${err.message}`);
   }
+
+  const fallback = Object.keys(entries).length ? registered : null;
+  const bounds = await load(path.join(geoDir, 'scene_bounds.json')).catch(() => null);
+  if (shouldRunR2P(coloringMode, gate, entries, bounds)) {
+    const r2pViews = ['front', 'left', 'top'];
+    if (refs.back) r2pViews.push('back');
+    if (!refs.left && (refs.right || refs.side)) r2pViews.push('right');
+    try {
+      await ensureGeometry(r2pViews);
+      return await renderToPaint({dir, folder, geoDir, refs, entries, registered: fallback,
+        views: r2pViews, run, py, generateImage, warnings});
+    } catch (err) {
+      warnings.push(`Render-to-Paint unavailable, using ${fallback ? 'Stage B' : 'original'} projection: ${err.message}`);
+      return fallback || original;
+    }
+  }
+  if (!fallback) return original;
 
   const needed = views.filter(view => entries[view].stats?.stage_a_needed === true);
   if (!needed.length) return registered;
@@ -1294,6 +1395,24 @@ export async function inspectParts({folder,fbxPath,stage,refs,blender}) {
     .sort((a,b) => b.color_outlier_pct-a.color_outlier_pct);
   const unique = rows => [...new Set(rows.map(r => r.id))].slice(0,6).map(id => rows.find(r => r.id === id));
   return {partCount:parts.length, measured:views.length,boards,geometry:unique(geometry),color:unique(color)};
+}
+
+async function checkedColoringDraft(draftDir) {
+  const draft = await fs.readFile(path.join(draftDir, 'build.py')).catch(err => {
+    if (err.code !== 'ENOENT') throw err;
+    return null;
+  });
+  const code = draft?.toString('utf8') || '';
+  const samplesImages = /bpy\s*\.\s*data\s*\.\s*images\s*\.\s*load\s*\(/i.test(code) &&
+    /\.\s*pixels\b/i.test(code) && /\b(?:for|while)\b/.test(code);
+  if (samplesImages || /bake_authored_360_coloring|project_norm_coords_to_view_uv|aligned_refs/i.test(code)) {
+    throw Error('禁止在 build.py 中手写投影或像素采样，请改用 coloring / Manual projection or pixel sampling is forbidden in build.py. Use coloring.');
+  }
+  if (process.env.MORPHOGEM_ALLOW_BUILD_COLORING !== '1') {
+    throw Error('存在参考图时禁止 build coloring，请改用 coloring / With references, build coloring is blocked. Use coloring.');
+  }
+  if (!draft) throw Error('Missing build.py');
+  return draft;
 }
 
 export async function agentCommand(dir, run, cmd, arg, projectionViews) {
@@ -1495,6 +1614,12 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
       }
     });
   }
+  let viewId = samePart && current ? (['part_views','whole_views'].includes(current.stage) ? current.id : current.viewId) : null;
+  let buildRefs, coloringDraft;
+  if (cmd === 'build' && stage === 'coloring') {
+    buildRefs = await references(dir, viewId, partId);
+    if (Object.keys(buildRefs).length) coloringDraft = await checkedColoringDraft(draftDir);
+  }
   const checkSource = async (source, initialVisited = new Set()) => {
     const failed = await qualityIssue(dir,source,policy,initialVisited);
     if (failed && (policy || failed.corruptAudit)) {
@@ -1542,11 +1667,11 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     if (cmd === 'build' && ['coloring','material','assembly','final'].includes(current.stage)) {
       const prior = await readReceipt(dir,current.id);
       if (Object.keys(prior.resources || {}).some(name => /^T_Albedo_(projected|patch_.*)\.png$/i.test(name))) {
-        throw Error('重建会丢失投影上色，请使用 material / Use material on the selected painted FBX. For intentional repainting start with build coloring.');
+        throw Error('重建会丢失投影上色，请使用 material / Use material on the selected painted FBX. For repainting use coloring.');
       }
     }
     if (partId && (current.stage === 'part_views' || (current.stage === 'clay' && current.viewId))) {
-      throw Error('请先完成部件上色 / Use coloring on the approved clay FBX, or build coloring for authored paint, before material.');
+      throw Error('请先完成部件上色 / Use coloring on the approved clay FBX before material.');
     }
   }
   if (!policy && stages.includes(stage)) {
@@ -1560,14 +1685,13 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   try {
   const file = name => path.join(folder, name);
   const warnings = [];
-  let viewId = samePart && current ? (['part_views','whole_views'].includes(current.stage) ? current.id : current.viewId) : null;
   if (cmd==='assemble' && !viewId) {
     const whole = progress?.lineage.findLast(s=>s.stage==='whole_views');
     viewId = whole?.id || (branch?.assemblyId && (await readReceipt(dir,branch.assemblyId)).viewId);
     if (!viewId && !branch) viewId = (await listReceipts(dir)).findLast(s=>s.stage==='whole_views' && s.createdBy===run)?.id;
   }
   let refs = {};
-  try { refs = await references(dir,viewId,partId); } catch (e) { if (viewId) throw e; warnings.push(e.message); }
+  try { refs = buildRefs ?? await references(dir,viewId,partId); } catch (e) { if (viewId) throw e; warnings.push(e.message); }
   const {gate, rulers, snapshotDir: gateSnapshotDir, gateKey} = Object.keys(refs).length
     ? await captureCheckpointViewGateSnapshot({
         dir, viewId, partId, refs, current, checkpointFolder: folder, policy, cmd, stage,
@@ -1578,6 +1702,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     for (const w of gate.warnings.slice(0, 6)) warnings.push(`ViewGate: ${w}`);
   }
   // Scope only the paint operation. Diagnostics still inspect all available views via view_gate.
+  const coloringMode = process.env.MORPHOGEM_COLORING_MODE || 'auto';
   const include = cmd === 'coloring' && projectionViews ? projectionViews.split(',').map(v => v.trim()) : null;
   if (include?.some(v => v === 'iso' || !Object.hasOwn(refs,v))) throw Error('Use trusted orthographic camera names from refs.json');
   const projectable = Object.fromEntries(Object.entries(refs).flatMap(([v, rawPath]) => {
@@ -1589,11 +1714,14 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     }
     const vInfo = gate?.views?.[v];
     if (include && vInfo?.projection === 'rejected') {
-      throw Error(`Reference view "${v}" was rejected by view gate (${vInfo.reason || 'untrusted'}); exclude it or use build coloring.`);
+      if (coloringMode !== 'direct') return [];
+      throw Error(`Reference view "${v}" was rejected by view gate (${vInfo.reason || 'untrusted'}). Exclude it or use Render-to-Paint.`);
     }
     return [[v, vInfo?.aligned_path || rawPath]];
   }));
-  if (cmd === 'coloring' && !Object.keys(projectable).length) throw Error('No trusted orthographic references for projection; paint in build.py and use build coloring instead.');
+  if (cmd === 'coloring' && !Object.keys(projectable).length && (coloringMode === 'direct' || !Object.keys(refs).length)) {
+    throw Error('No trusted orthographic references for projection. Supply references or enable Render-to-Paint with existing references.');
+  }
   await save(file('refs.json'), refs);
   await save(file('projection.json'), projectable);
   const fbxPath = file('model.fbx');
@@ -1661,7 +1789,9 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     await fs.writeFile(file('build.py'),'# Assembly recipe: use the assemble command with these verified component IDs.\nPARTS = '+JSON.stringify(components)+'\n');
     input = fbxPath;
   } else if (cmd === 'build') {
-    await fs.copyFile(path.join(draftDir, 'build.py'), file('build.py'));
+    // Execute exactly the bytes inspected by the coloring guard.
+    if (coloringDraft) await fs.writeFile(file('build.py'), coloringDraft);
+    else await fs.copyFile(path.join(draftDir, 'build.py'), file('build.py'));
     const result = await runBmeshInBlender({scriptPath:file('build.py'), blendPath:file('model.blend'),
       outFbxPath:fbxPath, clearExisting:true, preferLive:false});
     faces = result.parts.reduce((n, p) => n + p.faces, 0);
@@ -1684,8 +1814,8 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   let renders = {}, score = null, missing = null, projection, review, flatExtrusionVeto = false;
   let referenceHullVeto = false, waiverEvidence, claySubscores;
   const coloringDiagnostics = {};
-  const projectionFile = cmd === 'coloring' && Object.keys(projectable).length
-    ? await prepareColoringProjection({dir, folder, current, input, projectable, blender, warnings})
+  const projectionFile = cmd === 'coloring'
+    ? await prepareColoringProjection({dir, folder, current, input, projectable, blender, warnings, gate, refs, coloringMode})
     : file('projection.json');
   const reviewHashes = {};
   try {
