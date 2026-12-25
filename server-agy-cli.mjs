@@ -1490,7 +1490,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             break;
           }
           if (turn.response.includes(GOAL_WAITING_USER_MARKER)) goalStatus = 'waiting_user';
-          else if (observation.deliverable && !observation.pendingStages.length && !observation.needsReview && turn.response.includes(GOAL_COMPLETE_MARKER)) goalStatus = 'completed';
+          else if (observation.deliverable && !observation.pendingStages.length && !observation.needsReview) goalStatus = 'completed';
           else if (action === 'pause') goalStatus = 'stalled';
           else if (round === clampedMaxRounds) goalStatus = 'max_rounds';
           if (goalStatus === 'completed') {

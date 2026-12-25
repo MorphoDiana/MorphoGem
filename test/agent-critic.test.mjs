@@ -17,6 +17,8 @@ test('coloring V3 changes only rubric weights and requests orthographic checks w
   const prompt = blindCriticPrompt('coloring', {protocol: 3, hasOrthoCloseups: true});
   assert.match(prompt, /"placement" \(40%\)/);
   assert.match(prompt, /orthographic.*seam close-ups.*grooves.*bleeding.*ghosting/);
+  assert.match(prompt, /8-9.*close-up.*minor/);
+  assert.match(prompt, /color bleeding.*severe misalignment.*large unpainted areas.*<=6.*major/);
   assert.doesNotMatch(blindCriticPrompt('coloring'), /seam close-ups/);
   const response = {proof: '012345', rubric: {palette: 9, placement: 8, clean: 8}, defects: [], summary: 'OK'};
   assert.equal(evaluateBlindCriticResponse('coloring', response.proof, response, {protocol: 3}).agentScore, 83);

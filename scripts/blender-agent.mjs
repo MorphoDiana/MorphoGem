@@ -205,9 +205,9 @@ const save = (p, data) => atomicWrite(p, JSON.stringify(data, null, 2));
 const angles = ['front', 'back', 'left', 'right', 'top', 'bottom', 'side', 'iso'];
 const obliqueAngles = ['iso_back', 'underside'];
 const allRenderAngles = [...angles, ...obliqueAngles];
-const execute = async (bin, args) => {
+const execute = async (bin, args, env = process.env) => {
   try {
-    await promisify(execFile)(bin, args, {windowsHide: true, timeout: 360000, maxBuffer: 8 * 1024 * 1024});
+    await promisify(execFile)(bin, args, {env, windowsHide: true, timeout: 360000, maxBuffer: 8 * 1024 * 1024});
   } catch (e) {
     throw Error((e.stderr || e.stdout || e.message).slice(-1800));
   }
@@ -1247,6 +1247,8 @@ async function findMasterConcept(dir) {
   return '';
 }
 
+const auxiliaryViews = new Set(['back', 'iso_back', 'underside']);
+
 async function renderToPaint({dir, folder, geoDir, refs, entries, registered, views, run, py, generateImage, warnings}) {
   const out = path.join(folder, 'render_to_paint');
   await fs.mkdir(out, {recursive: true});
@@ -1258,6 +1260,9 @@ async function renderToPaint({dir, folder, geoDir, refs, entries, registered, vi
     '--mode', mode, '--geometry-dir', geoDir, '--out-dir', out, '--source-refs', refsFile, ...conceptArgs, ...args]);
   await invoke('prepare', ['--views', views.join(',')]);
   const plan = await load(path.join(out, 'r2p_plan.json'));
+  for (const [view, reason] of Object.entries(plan.warnings ?? {})) {
+    warnings.push(`Render-to-Paint guide unavailable for ${view}: ${reason}`);
+  }
   const paintedMap = Object.fromEntries([...Object.keys(entries), ...views].map(v => [v, {path: ''}]));
   const provider = process.env.MORPHOGEM_IMAGE_CLI || 'configured';
   const generate = generateImage ?? await paintGenerator(dir, out, masterConcept ? {...refs, masterConcept} : refs);
@@ -1266,10 +1271,13 @@ async function renderToPaint({dir, folder, geoDir, refs, entries, registered, vi
     if (!views.includes(view)) continue;
     try {
       const guide = plan.views[view];
-      const candidates = view === plan.order[0]
-        ? [guide.guide_path, masterConcept, refs[view], view === 'right' && refs.side, refs.iso, refs.front]
-        : [guide.guide_path, masterConcept || refs.iso, anchorPath, refs[view], view === 'right' && refs.side];
-      const references = [...new Set(candidates.filter(Boolean))].slice(0, 3);
+      const auxiliary = auxiliaryViews.has(view);
+      const local = refs[view] || (view === 'right' && refs.side);
+      const third = auxiliary ? anchorPath : anchorPath || local || refs.front;
+      const references = [...new Set([guide.guide_path, masterConcept, third].filter(Boolean))];
+      const detail = view === 'underside'
+        ? 'Use dark ground-facing base material matching the dominant colors of Images 2 and 3. No front logos, text or bright highlight decals. '
+        : auxiliary ? 'Continue the material finish, surface detailing and rear structure paint scheme from Images 2 and 3. ' : '';
       const manifest = path.join(out, `request_${view}.json`);
       const output = `painted_${view}.png`;
       await save(manifest, {
@@ -1279,14 +1287,14 @@ async function renderToPaint({dir, folder, geoDir, refs, entries, registered, vi
           (references[2] ? (references[2] === anchorPath
             ? 'Image 3 is the finished first view. Keep its palette consistent across views. '
             : 'Image 3 is a view reference for local color and material placement only. ') : '') +
-          `NO 2D black ink outlines, NO cartoon/comic lineart, NO harsh directional cast shadows. ${guide.prompt_hint}`,
+          detail + `NO 2D black ink outlines, NO cartoon/comic lineart, NO harsh directional cast shadows. ${guide.prompt_hint}`,
         references, output,
       });
       await generate(provider, manifest);
       const painted = path.join(out, output);
       if (!await isFile(painted)) throw Error('Missing paint');
       paintedMap[view] = {path: painted};
-      if (view === plan.order[0]) anchorPath = painted;
+      if (!auxiliary) anchorPath ??= painted;
     } catch (err) {
       const detail = String(err?.stderr || err?.message || err?.code || 'image generation failed').replace(/\s+/g, ' ').trim().slice(0, 220);
       warnings.push(`Render-to-Paint unavailable for ${view}: ${detail}`);
@@ -1295,6 +1303,11 @@ async function renderToPaint({dir, folder, geoDir, refs, entries, registered, vi
   const map = path.join(out, 'painted_map.json');
   await save(map, paintedMap);
   await invoke('pack', ['--painted-map', map, ...(registered ? ['--fallback-manifest', registered] : [])]);
+  const report = await load(path.join(out, 'r2p_report.json')).catch(() => null);
+  for (const view of auxiliaryViews) {
+    const info = report?.views?.[view];
+    if (paintedMap[view]?.path && info?.reason) warnings.push(`Render-to-Paint skipped ${view}: ${info.reason}`);
+  }
   const projection = path.join(out, 'r2p_projection.json');
   for (const [view, item] of Object.entries(await load(projection))) {
     if (Object.hasOwn(paintedMap, view) && item?.registered && await isFile(item.path) && await isFile(item.meta_npz)) {
@@ -1344,9 +1357,9 @@ export async function prepareColoringProjection({
   const fallback = Object.keys(entries).length ? registered : null;
   const bounds = await load(path.join(geoDir, 'scene_bounds.json')).catch(() => null);
   if (shouldRunR2P(coloringMode, gate, entries, bounds)) {
-    const r2pViews = ['front', 'left', 'top'];
-    if (refs.back) r2pViews.push('back');
-    if (!refs.left && (refs.right || refs.side)) r2pViews.push('right');
+    const override = process.env.MORPHOGEM_R2P_VIEWS?.split(',').map(v => v.trim()).filter(Boolean);
+    const r2pViews = override?.length ? [...new Set(override)] : ['front', 'left', 'top', 'back', 'iso_back', 'underside'];
+    if (!override?.length && !refs.left && (refs.right || refs.side)) r2pViews.push('right');
     try {
       await ensureGeometry(r2pViews);
       return await renderToPaint({dir, folder, geoDir, refs, entries, registered: fallback,
@@ -1838,12 +1851,17 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     : file('projection.json');
   const reviewHashes = {};
   try {
+    let env;
+    if (cmd === 'coloring') {
+      const python = await findVisionPython().catch(() => null);
+      if (python) env = {...process.env, MORPHOGEM_VISION_PYTHON: python};
+    }
     await execute(blender, ['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
       '--python',path.join(root,'lookdev_pipeline.py'),'--','--mode',mode,'--fbx',input,'--stage',renderStage,
       '--ref_views_json',projectionFile,'--views',views.join(','),'--out_dir',folder,
       '--out_fbx',fbxPath,'--resolution','512','--samples','12','--agent_snapshot',
       '--tex_size',!targets && faces > 8000 ? '4096' : '2048',
-      ...(targets ? ['--agent_parts',JSON.stringify(targets)] : [])]);
+      ...(targets ? ['--agent_parts',JSON.stringify(targets)] : [])], env);
     ({rendered_views:renders,projection} = await load(file('blender_render_manifest.json')));
   } catch (e) {
     if (cmd !== 'build') throw e;

@@ -89,6 +89,12 @@ test('Stage B reuses complete clay geometry, exports missing views, and isolates
 });
 
 test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B fallback', async t => {
+  const override = process.env.MORPHOGEM_R2P_VIEWS;
+  t.after(() => {
+    if (override === undefined) delete process.env.MORPHOGEM_R2P_VIEWS;
+    else process.env.MORPHOGEM_R2P_VIEWS = override;
+  });
+  delete process.env.MORPHOGEM_R2P_VIEWS;
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-r2p-'));
   t.after(() => fs.rm(dir, {recursive: true, force: true}));
   const current = {id: randomUUID(), stage: 'clay'};
@@ -117,6 +123,7 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     ['boundary', 'auto', {reg_iou: 0.94}, {object_count: 4, total_triangles: 2499}, false],
     ['empty-pack', 'r2p', {}, {}, true],
     ['direct', 'direct', {rejected_ratio: 0.1}, complex, false],
+    ['override', 'r2p', {}, {}, true],
     ['concept', 'r2p', {}, {}, true],
   ]) {
     const folder = path.join(dir, name);
@@ -139,7 +146,13 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     const registered = path.join(folder, 'registered_refs', 'registered_projection.json');
     const projection = path.join(out, 'r2p_projection.json');
     const calls = [], requests = [], warnings = [];
-    const order = ['front', 'left', 'top', 'back', ...(refs.left ? [] : ['right'])];
+    const order = ['front', 'left', 'top'];
+    if (name === 'override') process.env.MORPHOGEM_R2P_VIEWS = 'front, left,top';
+    else {
+      delete process.env.MORPHOGEM_R2P_VIEWS;
+      order.push('back', 'iso_back', 'underside');
+      if (!refs.left) order.push('right');
+    }
     const run = async (bin, args) => {
       const arg = flag => args[args.indexOf(flag) + 1];
       if (bin === 'blender') {
@@ -180,11 +193,15 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
         }
       } else assert.ok(!args.includes('--fallback-manifest'));
       for (const v of order) {
-        if (v === 'left') {
-          assert.deepEqual(map.left, {path: ''});
+        if (v === 'left' || (name === 'forced' && v === 'back')) {
+          assert.deepEqual(map[v], {path: ''});
           continue;
         }
         assert.equal(map[v].path, path.join(out, 'painted_' + v + '.png'));
+        if (name === 'forced' && v === 'underside') {
+          await write(path.join(out, 'r2p_report.json'), {views: {underside: {reason: 'low IoU'}}});
+          continue;
+        }
         packed[v] = {...map[v], registered: true, meta_npz: path.join(geo, 'front.npz')};
       }
       await write(projection, name === 'empty-pack' ? {} : packed);
@@ -192,6 +209,7 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     const generateImage = async (_, file) => {
       const request = await read(file);
       requests.push(request);
+      if (name === 'forced' && request.output === 'painted_back.png') throw Error('provider unavailable');
       if (request.output === 'painted_left.png') throw Error('ImagePaths maxItems: got 5, want 3');
       await fs.writeFile(path.join(out, request.output), '');
     };
@@ -201,7 +219,11 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     assert.deepEqual(calls, [...(name === 'only-refs' ? [] : ['register']), ...(expectPaint ? ['geometry', 'prepare', 'pack'] : [])]);
     if (!expectPaint) continue;
     assert.match(warnings[0], /left: ImagePaths maxItems: got 5, want 3/);
-    assert.equal(warnings.length, name === 'empty-pack' ? 2 : 1);
+    assert.equal(warnings.length, name === 'empty-pack' ? 2 : name === 'forced' ? 3 : 1);
+    if (name === 'forced') {
+      assert.match(warnings[1], /back: provider unavailable/);
+      assert.match(warnings[2], /underside: low IoU/);
+    }
     if (name === 'gate') {
       const packed = await read(result);
       assert.equal(packed.left.source, 'fallback_stage_b');
@@ -211,6 +233,8 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     assert.equal(requests.length, order.length);
     for (const [i, v] of order.entries()) {
       const images = requests[i].references;
+      if (v === 'underside') assert.match(requests[i].prompt, /dark ground-facing.*No front logos, text/);
+      if (['back', 'iso_back'].includes(v)) assert.match(requests[i].prompt, /Continue the material finish, surface detailing and rear structure paint scheme from Images 2 and 3/);
       assert.ok(images.length <= 3);
       assert.ok(!images.some(file => /^edges_.*\.png$/i.test(path.basename(file))));
       assert.deepEqual(images, [v + '-guide.png', concept, i ? path.join(out, 'painted_front.png') : refs.front]);

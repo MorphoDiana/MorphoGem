@@ -1,6 +1,9 @@
 """Atlas projection for Blender Agent FBX snapshots (not the node pipeline)."""
 import math
 import os
+from pathlib import Path
+import subprocess
+import tempfile
 
 from collections import deque
 
@@ -45,7 +48,9 @@ def _unwrap(objects, size):
     try:
         bpy.ops.mesh.select_all(action='SELECT')
         # One multi-object packing operation, never one full atlas per object.
-        status = bpy.ops.uv.smart_project(angle_limit=math.radians(58), margin_method='ADD',
+        # ADD scales with the source mesh and can leave distinct islands
+        # touching at pixel resolution. FRACTION measures the final UV atlas.
+        status = bpy.ops.uv.smart_project(angle_limit=math.radians(58), margin_method='FRACTION',
                                           island_margin=max(.002, 3 / size), correct_aspect=False)
         if 'FINISHED' not in status:
             raise RuntimeError('Smart UV projection failed')
@@ -70,37 +75,6 @@ def _texels(uv, size):
         if len(ix):
             p, q = s[iy, ix], t[iy, ix]
             yield row + iy, x0 + ix, np.column_stack((1-p-q, p, q))
-
-
-def _srgb(linear):
-    x = np.clip(linear, 0, 1)
-    return np.where(x <= .0031308, 12.92*x, 1.055*x**(1/2.4)-.055)
-
-
-def _source(obj, slot, cache):
-    # Save the original FBX albedo before changing the active UV. Unobserved
-    # texels should not take the average color of unrelated visible objects.
-    mat = slot.material if slot else None
-    color = tuple(mat.diffuse_color[:3]) if mat else (.5, .5, .5)
-    bsdf = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None) if mat and mat.node_tree else None
-    image = None
-    if bsdf:
-        base = bsdf.inputs['Base Color']
-        color = tuple(base.default_value[:3])
-        if base.is_linked and base.links[0].from_node.type == 'TEX_IMAGE':
-            image = base.links[0].from_node.image
-    uv = pixels = None
-    if image and image.size[0] and obj.data.uv_layers.active:
-        if image not in cache:
-            w, h = image.size
-            buf = np.empty((h, w, 4), np.float32)
-            image.pixels.foreach_get(buf.ravel())
-            # Blender byte images expose normalized storage bytes, not linear RGB.
-            cache[image] = _srgb(buf[..., :3]) if image.is_float else buf[..., :3]
-        pixels = cache[image]
-        uv = np.empty((len(obj.data.loops), 2), np.float32)
-        obj.data.uv_layers.active.data.foreach_get('uv', uv.ravel())
-    return _srgb(np.array(color)), uv, pixels
 
 
 def _bind(objects, path):
@@ -280,18 +254,18 @@ def _height_palette(rgb, nz):
     return np.column_stack([np.interp(np.arange(20), levels, channel) for channel in medians.T])
 
 
-def _transfer_colors(atlas, covered, observed, slots, height, downward):
-    """Positive slot IDs uniquely identify untextured clay (object, material) pairs."""
+def _transfer_colors(atlas, covered, observed, object_ids, height, downward):
+    """NumPy fallback. Transfer from current observations within each object."""
     rgb = atlas.reshape(-1, 3)
-    seen, slot, z, down = (a.ravel() for a in (observed, slots, height, downward))
-    clay = np.flatnonzero(covered & (slots > 0))
+    seen, ids, z, down = (a.ravel() for a in (observed, object_ids, height, downward))
+    active = np.flatnonzero(covered & (object_ids > 0))
     transferred = np.zeros_like(covered, dtype=bool)
-    if not clay.size or not seen.any():
+    if not active.size or not seen.any():
         return transferred
     # Group once so many small parts don't each scan the full atlas.
-    keys = slot[clay]
+    keys = ids[active]
     boundaries = np.cumsum(np.bincount(keys))[1:-1]
-    grouped = clay[np.argsort(keys, kind='stable')]
+    grouped = active[np.argsort(keys, kind='stable')]
     global_palette = None
     for group in np.split(grouped, boundaries):
         visible = seen[group]
@@ -311,7 +285,16 @@ def _transfer_colors(atlas, covered, observed, slots, height, downward):
             target_z = z[missing]
         bands = np.clip((target_z * 20).astype(np.int32), 0, 19)
         colors = palette[bands]
-        colors[down[missing]] *= .78
+        bottom = down[missing]
+        if bottom.any():
+            donors = group[visible]
+            if donors.size:
+                clean = donors[(rgb[donors].max(1) < 232) & (np.ptp(rgb[donors], axis=1) < 150)]
+                if clean.size:
+                    donors = clean
+                lower = donors[z[donors] <= .35]
+                colors[bottom] = np.median(rgb[lower if lower.size else donors], axis=0)
+            colors[bottom] *= .78
         rgb[missing] = np.rint(colors).astype(np.uint8)
         transferred.flat[missing] = True
     return transferred
@@ -426,15 +409,50 @@ def _projection_views(paths, directions, load, low, high, vertices=None):
     return views, synthesized, list(frames)
 
 
+def _complete_atlas(atlas, object_ids, covered, observed, downward, height):
+    """All buffers are top-down here, including the subprocess exchange."""
+    python = os.environ.get('MORPHOGEM_VISION_PYTHON')
+    if python:
+        try:
+            with tempfile.TemporaryDirectory(prefix='mg-color-') as directory:
+                source = Path(directory) / 'source.npz'
+                result = Path(directory) / 'result.npy'
+                np.savez(source, atlas=atlas, object_ids=object_ids, covered=covered,
+                         observed=observed, downward=downward, height=height)
+                script = Path(__file__).with_name('agent_coloring_complete.py')
+                subprocess.run([python, '-B', str(script), str(source), str(result)],
+                               check=True, timeout=180, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                completed = np.load(result, allow_pickle=False)
+                if completed.shape != atlas.shape or completed.dtype != atlas.dtype:
+                    raise ValueError('Invalid completion output')
+                return completed, covered & ~observed
+        except (OSError, ValueError, EOFError, subprocess.SubprocessError) as error:
+            print(f'Warning: Vision atlas completion unavailable, using NumPy: {error}')
+
+    atlas = np.ascontiguousarray(atlas)
+    transferred = _transfer_colors(atlas, covered, observed, object_ids, height, downward)
+    # Copy the nearest occupied neighbor into unused gutters without blending.
+    rows, cols = covered.shape
+    filled = covered.copy()
+    for _ in range(8):
+        previous = filled.copy()
+        for dy, dx in ((1,0), (-1,0), (0,1), (0,-1)):
+            dst = (slice(max(0,dy), rows+min(0,dy)), slice(max(0,dx), cols+min(0,dx)))
+            src = (slice(max(0,-dy), rows-max(0,dy)), slice(max(0,-dx), cols-max(0,dx)))
+            fill = previous[src] & ~filled[dst]
+            atlas[dst][fill] = atlas[src][fill]
+            filled[dst][fill] = True
+    return atlas, transferred
+
+
 def project_atlas(meshes, paths, output, size, directions, project, load, save, targets=None):
 
     scene_objects = [obj for obj in meshes if obj.data.polygons]
     objects = [obj for obj in scene_objects if targets is None or obj.name in targets]
     if not objects or (targets is not None and set(targets) != {o.name for o in objects}):
         raise ValueError('Invalid projection targets: use exact FBX mesh names from part_review.json')
-    cache = {}
-    sources = {obj: [_source(obj, slot, cache) for slot in (list(obj.material_slots) or [None])]
-               for obj in objects}
+    # Only target meshes get a new UV and binding. Their previous paint must
+    # never become a donor for newly occluded areas on a second pass.
     _unwrap(objects, size)
     vertices, triangles, offsets = [], [], {}
     # Even a local correction needs the whole assembly for framing and occlusion.
@@ -458,14 +476,10 @@ def project_atlas(meshes, paths, output, size, directions, project, load, save, 
     observed = np.zeros_like(covered)
     blocked = np.zeros_like(covered)
     blended = np.zeros_like(covered)
-    slots = np.zeros_like(covered, dtype=np.int32)
+    object_ids = np.zeros_like(covered, dtype=np.int32)
     height = np.zeros_like(covered, dtype=np.float32)
     downward = np.zeros_like(covered)
-    clay_ids = {}
-    for obj in objects:
-        for idx, (base, uv_source, _) in enumerate(sources[obj]):
-            if _is_neutral_clay(base, uv_source):
-                clay_ids[obj, idx] = len(clay_ids) + 1
+    for object_id, obj in enumerate(objects, 1):
         mesh = obj.data
         uv = mesh.uv_layers[UV_NAME].data
         normals = obj.matrix_world.to_3x3().inverted_safe().transposed()
@@ -473,8 +487,6 @@ def project_atlas(meshes, paths, output, size, directions, project, load, save, 
             loops = list(tri.loops)
             coords = vertices[np.array(tri.vertices) + offsets[obj]]
             normal = (normals @ tri.normal).normalized()
-            color, old_uv, pixels = sources[obj][tri.material_index]
-            slot_id = clay_ids.get((obj, tri.material_index), 0)
             for y, x, weights in _texels(np.array([uv[i].uv for i in loops]), size):
                 points = weights @ coords
                 normalized = ((points - low) / extent).T
@@ -531,41 +543,27 @@ def project_atlas(meshes, paths, output, size, directions, project, load, save, 
                 seen = scores[:, 0] > 0
                 total, seam = _feather(colors, scores, edges)
                 blended[y, x] = seam
-                if old_uv is not None:
-                    orig = weights @ old_uv[loops]
-                    h, w = pixels.shape[:2]
-                    color = pixels[(orig[:, 1]*h).astype(int) % h, (orig[:, 0]*w).astype(int) % w]
-                total[~seen] = (color[~seen] if old_uv is not None else color) * 255
                 atlas[y, x] = np.rint(total).astype(np.uint8)
                 covered[y, x] = True
                 observed[y, x] = seen
-                slots[y, x] = slot_id
+                object_ids[y, x] = object_id
                 height[y, x] = normalized[2]
                 downward[y, x] = normal.z < -.35
     if not observed.any():
         raise ValueError('No visible Agent atlas texels; check geometry and reference directions')
-    transferred_mask = _transfer_colors(atlas, covered, observed, slots, height, downward)
-    clay = covered & (slots > 0)
-    # Unprojected texels with existing paint retain their original material.
-    unpainted = clay & ~(observed | transferred_mask)
+    atlas, transferred = _complete_atlas(atlas[::-1], object_ids[::-1], covered[::-1], observed[::-1],
+                                         downward[::-1], height[::-1])
     total_covered, direct = int(covered.sum()), int(observed.sum())
+    completed = int(transferred.sum())
+    missing = total_covered - direct - completed
     stats = {'covered_texels': total_covered, 'projected_texels': direct,
              'direct_projected_pct': 100. * direct / max(1, total_covered),
-             'valid_coverage_pct': 100. * float((covered & ~unpainted).sum()) / max(1, total_covered),
-             'unpainted_clay_pct': 100. * int(unpainted.sum()) / max(1, int(clay.sum())),
+             'valid_coverage_pct': 100. * (direct + completed) / total_covered,
+             'unpainted_clay_pct': 100. * missing / total_covered,
              'rejected_bleed_texels': int(blocked.sum()), 'seam_blend_texels': int(blended.sum()),
              'registered_views': registered, 'used_camera_projection': any(v[4] for v in views),
-             'transferred_texels': int(transferred_mask.sum()), 'synthesized_views': synthesized,
+             'transferred_texels': completed, 'synthesized_views': synthesized,
              'objects': [obj.name for obj in objects]}
-    # Extend only into unused gutters. Never average across islands or wrap edges.
-    for _ in range(6):
-        previous = covered.copy()
-        for dy, dx in ((1,0), (-1,0), (0,1), (0,-1)):
-            dst = (slice(max(0,dy), size+min(0,dy)), slice(max(0,dx), size+min(0,dx)))
-            src = (slice(max(0,-dy), size-max(0,dy)), slice(max(0,-dx), size-max(0,dx)))
-            fill = previous[src] & ~covered[dst]
-            atlas[dst][fill] = atlas[src][fill]
-            covered[dst][fill] = True
-    save(atlas[::-1], output)
+    save(atlas, output)
     _bind(objects, output)
     return stats

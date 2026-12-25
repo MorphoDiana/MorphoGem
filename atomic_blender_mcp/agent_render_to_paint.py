@@ -18,6 +18,8 @@ else:
 
 
 ORDER = ('front', 'left', 'top', 'back', 'right', 'iso', 'iso_back', 'side', 'bottom', 'underside')
+AUXILIARY = {'back', 'iso_back', 'underside'}
+WEIGHTS = {'back': .95, 'underside': .82, 'iso_back': .78, 'iso': .78}
 HINT = ('Lock the 3D clay silhouette, framing, structure and part count 100%. '
         'Preserve the original hand-painted 3D PBR concept art, metal and material '
         'palette, saturation and fine surface detail. No 2D black outlines, cartoon inking '
@@ -110,8 +112,14 @@ def prepare_r2p_guides(geometry_dir, out_dir, views, source_refs=None, concept_p
     files = [f'{kind}_{v}.png' for v in order for kind in ('guide', 'mask', 'edges')]
     out = _output_dir(out_dir, protected, files + ['r2p_plan.json'])
     for view in order:
-        buffers = _buffers(geo, view)
-        guide, edges = _guide(*buffers)
+        try:
+            buffers = _buffers(geo, view)
+            guide, edges = _guide(*buffers)
+        except (OSError, ValueError, KeyError, cv2.error) as exc:
+            if view not in AUXILIARY:
+                raise
+            plan.setdefault('warnings', {})[view] = str(exc)
+            continue
         anchor = ('Establish the palette from the references.' if view == order[0]
                   else f'Match the painted {order[0]} palette.')
         item = dict(camera=camera_for_view(view, bounds), prompt_hint=HINT + anchor)
@@ -122,6 +130,7 @@ def prepare_r2p_guides(geometry_dir, out_dir, views, source_refs=None, concept_p
             Image.fromarray(pixels).save(path)
             item[kind + '_path'] = str(path)
         plan['views'][view] = item
+    plan['order'] = list(plan['views'])
     _save_json(out / 'r2p_plan.json', plan)
     return plan
 
@@ -245,12 +254,17 @@ def pack_r2p_views(geometry_dir, painted_map, source_refs, out_dir, fallback_man
     out = _output_dir(out_dir, protected, files)
     projection = {}
     report = dict(views={}, min_iou=min_iou, max_edge_p95=max_edge_p95)
-    for view, entry in paints.items():
+    anchor = None
+    # Registered entries may precede the requested views in the manifest.
+    for view in sorted(paints, key=lambda v: (v in AUXILIARY, ORDER.index(v) if v in ORDER else len(ORDER))):
+        entry = paints[view]
         info = dict(status='skipped', source=None, iou=None, edge_p95=None, shift_px=[0, 0], scale=1.)
         report['views'][view] = info
         try:
             if view not in ORDER:
                 raise ValueError('Unknown geometry view')
+            if not entry['path']:
+                raise ValueError('No painted image')
             ids, normals, depth, target = _buffers(geo, view)
             rgba = _foreground(entry['path'])
             mask = rgba[..., 3] >= 128
@@ -273,26 +287,32 @@ def pack_r2p_views(geometry_dir, painted_map, source_refs, out_dir, fallback_man
                 raise ValueError(', '.join(failures))
         except (OSError, ValueError, KeyError, cv2.error) as exc:
             info['reason'] = str(exc)
-            if view in fallback:
+            if view in fallback and view not in AUXILIARY:
                 projection[view] = dict(fallback[view], source='fallback_stage_b')
                 info.update(status='fallback', source='fallback_stage_b')
             continue
 
         reference = None
-        if palette_lock and (concept or refs):
-            ref = concept or (refs.get(view) or refs.get('front') or next(iter(refs.values())))['path']
-            try:
-                reference = _foreground(ref)
-            except (OSError, cv2.error) as exc:
-                info['palette_warning'] = str(exc)
+        if palette_lock:
+            ref = concept or refs.get(view, {}).get('path')
+            if not ref and anchor is None and refs:
+                ref = (refs.get('front') or next(iter(refs.values())))['path']
+            reference = anchor
+            if ref:
+                try:
+                    reference = _foreground(ref)
+                except (OSError, ValueError, cv2.error) as exc:
+                    info['palette_warning'] = str(exc)
         frame = _paint_frame(rgba, matrix, target, reference)
+        if anchor is None and view in ('front', 'left', 'top', 'right'):
+            anchor = frame
         _, _, guard = geometry_edges(ids, depth, normals)
         png, meta = out / f'r2p_{view}.png', out / f'r2p_{view}_meta.npz'
         Image.fromarray(frame).save(png)
         np.savez_compressed(meta, depth=depth, ids=ids, valid_mask=target,
                             rejected_mask=np.zeros_like(target), bleed_guard=guard)
         projection[view] = dict(path=str(png), meta_npz=str(meta), camera=camera_for_view(view, bounds),
-                                registered=True, weight=entry.get('weight', 1.), source='r2p')
+                                registered=True, weight=WEIGHTS.get(view, 1.), source='r2p')
         info.update(status='passed', source='r2p')
     _save_json(out / 'r2p_projection.json', projection)
     _save_json(out / 'r2p_report.json', report)

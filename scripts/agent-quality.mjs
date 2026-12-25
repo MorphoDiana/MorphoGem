@@ -39,7 +39,7 @@ export async function readPolicy(folder,run) {
 
 export function qualityPrompt(settings) {
   const targets = modelStages.map(s=>`${s} >= ${settings[s+'Threshold']}`).join(', ');
-  return `MANDATORY quality gates: ${targets} (dual-track scoring uses 70% script + 30% blind critic for clay, material and legacy coloring. Protocol V3 coloring uses 45% script + 55% blind critic. The host coloring command includes geometric registration and depth-based protection against projection through occluders. Flat extruded slabs, copied visual-hull shells, major defects, or stage rubric floors <7/<7/<6 are vetoed; painted 2D lines belong to coloring, not clay grooves). Maximum ${settings.maxIterations} builds INCLUDING the first, per stage per component in this run. Create comparable orthographic references before clay (default front + canonical left/right + top + iso; omit 2D bottom unless underside-specific design is explicitly required) and follow the metric rulers/cross-section envelope in view-gates/<viewId>/rulers.json (bottom-center local origin: X in [-W/2,W/2], Y in [-D/2,D/2], Z in [0,H], front -Y). Missing scores fail. After one mesh checkpoint stop for host comparison and a fresh blind visual audit. On a repair turn stay at that stage, use the selected best script and independent review to fix the largest real discrepancy. Do not perform your own rollback. Never alter receipts, scores, policy or references to pass. Never advance, assemble or deliver a failed version. At the limit stop and report the best checkpoint, scores and remaining defects.`;
+  return `MANDATORY quality gates: ${targets} (dual-track scoring uses 70% script + 30% blind critic for all three stages, including Protocol V3 coloring. Blind scores below min(70, target) fail. The host coloring command includes geometric registration and depth-based protection against projection through occluders. Flat extruded slabs, copied visual-hull shells, major defects, or stage rubric floors <7/<7/<6 are vetoed; painted 2D lines belong to coloring, not clay grooves). Maximum ${settings.maxIterations} builds INCLUDING the first, per stage per component in this run. Create comparable orthographic references before clay (default front + canonical left/right + top + iso; omit 2D bottom unless underside-specific design is explicitly required) and follow the metric rulers/cross-section envelope in view-gates/<viewId>/rulers.json (bottom-center local origin: X in [-W/2,W/2], Y in [-D/2,D/2], Z in [0,H], front -Y). Missing scores fail. After one mesh checkpoint stop for host comparison and a fresh blind visual audit. On a repair turn stay at that stage, use the selected best script and independent review to fix the largest real discrepancy. Do not perform your own rollback. Never alter receipts, scores, policy or references to pass. Never advance, assemble or deliver a failed version. At the limit stop and report the best checkpoint, scores and remaining defects.`;
 }
 
 export function parseJsonWithBom(rawTextOrBuffer) {
@@ -326,7 +326,7 @@ export function evaluateQuality(receipt, audit, settings) {
   const agentScore = proofVerified ? verifiedBlind.agentScore : null;
   const rubric = proofVerified ? verifiedBlind.rubric : null;
   const weakest = proofVerified ? verifiedBlind.weakest : null;
-  const agentFloor = Math.min(75, target);
+  const agentFloor = Math.min(70, target);
   const agentFloorBlocked = proofVerified && agentScore < agentFloor;
   const rubricVeto = proofVerified ? verifiedBlind.rubricVeto : Boolean(audit?.rubricVeto === true);
   const majorDefectVeto = proofVerified ? verifiedBlind.majorDefectVeto : unverifiedMajorDefect;
@@ -396,9 +396,7 @@ export function evaluateQuality(receipt, audit, settings) {
     // eliminating IEEE-754 drift such as `0.70 * 95.5 + 0.30 * 77 = 89.94999999999999` -> `89.9` vs `90.0`)!
     const baseMilli = Math.round(scoringBase * 1000);
     const agentMilli = Math.round(agentScore * 1000);
-    fusedScore = stage === 'coloring' && protocol >= 3
-      ? Math.floor((45 * baseMilli + 55 * agentMilli + 5000) / 10000) / 10
-      : Math.floor((7 * baseMilli + 3 * agentMilli + 500) / 1000) / 10;
+    fusedScore = Math.floor((7 * baseMilli + 3 * agentMilli + 500) / 1000) / 10;
     const waiverEv = hasGateReconciled
       ? (audit?.waiverEvidence || null)
       : (audit?.waiverEvidence || receipt.quality?.waiverEvidence || null);

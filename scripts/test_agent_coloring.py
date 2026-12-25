@@ -206,20 +206,26 @@ def run(folder):
     ref[16:48, 8:24] = [255, 255, 0]
     pipeline._save_rgb_u8(ref, str(folder/'ref.png'))
     (folder/'refs.json').write_text(json.dumps({'front':str(folder/'ref.png')}))
-    target = folder/'model.fbx'
-    sys.argv = ['test', '--', '--mode', 'apply_coloring', '--agent_snapshot', '--fbx', str(src),
-                '--out_fbx', str(target), '--out_dir', str(folder), '--tex_size', '256',
-                '--resolution', '128', '--stage', 'coloring', '--views', 'front',
-                '--ref_views_json', str(folder/'refs.json')]
-    pipeline._cli_main()
+    def apply_coloring(out, targets=None):
+        target = out/'model.fbx'
+        sys.argv = ['test', '--', '--mode', 'apply_coloring', '--agent_snapshot', '--fbx', str(src),
+                    '--out_fbx', str(target), '--out_dir', str(out), '--tex_size', '256',
+                    '--resolution', '128', '--stage', 'coloring', '--views', 'front' if targets is None else '',
+                    '--ref_views_json', str(folder/'refs.json')]
+        if targets is not None:
+            sys.argv.extend(['--agent_parts', json.dumps(targets)])
+        pipeline._cli_main()
+        return target
+
+    target = apply_coloring(folder)
     render = pipeline._load_rgba_u8(str(folder/'render_front.png'))
     np.testing.assert_allclose(render[64, 90], [30, 80, 220, 255], atol=2)
     stats = json.loads((folder/'blender_render_manifest.json').read_text())['projection']
     assert json.loads((folder/'coloring_coverage.json').read_text()) == stats
     assert not stats['used_camera_projection']
     assert stats['direct_projected_pct'] == 100. * stats['projected_texels'] / stats['covered_texels']
-    # The unobserved sides of A and B already have valid materials.
-    assert stats['projected_texels'] + stats['transferred_texels'] < stats['covered_texels']
+    # Full recoloring fills even previously painted faces from this projection.
+    assert stats['projected_texels'] + stats['transferred_texels'] == stats['covered_texels']
     assert stats['valid_coverage_pct'] == 100. and stats['unpainted_clay_pct'] == 0., stats
     assert 0 < stats['projected_texels'] < stats['covered_texels']
     assert stats['synthesized_views'] == []
@@ -241,18 +247,29 @@ def run(folder):
         a, b, block = [bpy.data.objects[k] for k in ('A', 'B', 'Block')]
         assert_disjoint_uv([a, b, block])
         front = (0,-1,0)
+        # Sample both halves inside the yellow block's shadow, away from the color boundary.
         colors = [sample(a, front, .4, -.5), sample(a, front, .4, .5), sample(b, front),
-                  sample(a, front, -.5), sample(a, (0,1,0)), sample(block, front),
-                  sample(b, (0,1,0)), sample(a, (0,0,1))]
+                  sample(a, front, -.5, -.25), sample(a, front, -.5, .25), sample(block, front),
+                  sample(a, (0,1,0), z=-.5), sample(b, (0,1,0)), sample(a, (0,0,1))]
         print(source, a.data.uv_layers.active.name, colors, flush=True)
         np.testing.assert_allclose(colors, [[200,50,25], [100,60,150], [30,80,220],
-                                            [0,255,0], [0,255,0], [255,255,0],
-                                            [155,77,38], [255,0,255]], atol=2)
+                                            [200,50,25], [100,60,150], [255,255,0],
+                                            [200,50,25], [30,80,220], [100,60,150]], atol=2)
         assert len(a.material_slots) == 2
         assert a.data.uv_layers.active.name == 'UV_LookDev'
         assert 'Original' in a.data.uv_layers
         if source == 'blend':
             assert any(image.packed_file for image in bpy.data.images if 'T_Albedo' in image.name)
+
+    # Patch A on the original FBX. B must keep its original texture and UVs.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    patch = apply_coloring(folder/'patch', ['A'])
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.fbx(filepath=str(patch))
+    a, b = bpy.data.objects['A'], bpy.data.objects['B']
+    np.testing.assert_allclose(sample(a, front, -.5, -.25), [200, 50, 25], atol=2)
+    np.testing.assert_allclose(sample(b, front), [155, 77, 38], atol=2)
+    assert b.data.uv_layers.active.name == 'Original'
 
 
 def check_clay_cube(folder):

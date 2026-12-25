@@ -6,6 +6,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {
   evaluateQuality,
+  qualityPrompt,
   resolveQuality,
   qualityIssue,
   stageBudget,
@@ -19,11 +20,12 @@ async function tempDir(t) {
   return dir;
 }
 
-test('coloring V3 uses half-up 45/55 fusion, validates protocol and recomputes rubric weights', () => {
+test('coloring V3 uses half-up 70/30 fusion, validates protocol and recomputes rubric weights', () => {
   const receipt = {stage: 'coloring', qualityProtocol: 3, score: 94};
   const audit = {proofVerified: true, agentScore: 83, rubric: {palette: 9, placement: 8, clean: 8}};
-  assert.equal(evaluateQuality(receipt, audit).fusedScore, 88); // 87.95
-  assert.equal(evaluateQuality({...receipt, score: 93.999}, audit).fusedScore, 87.9);
+  assert.match(qualityPrompt(modelSettings({})), /70% script \+ 30% blind critic.*Protocol V3 coloring/);
+  assert.equal(evaluateQuality({...receipt, score: 93.5}, audit).fusedScore, 90.4); // 90.35
+  assert.equal(evaluateQuality({...receipt, score: 93.499}, audit).fusedScore, 90.3);
   assert.equal(evaluateQuality(receipt, {...audit, agentScore: 85}).corruptAudit, true);
   assert.equal(evaluateQuality(receipt, {...audit, qualityProtocol: 2}).corruptAudit, true);
   for (const qualityProtocol of ['3', NaN, Infinity, {}]) {
@@ -36,6 +38,38 @@ test('coloring V3 uses half-up 45/55 fusion, validates protocol and recomputes r
   for (const [stage, rubric] of [['clay', {shape: 9, volume: 8, clean: 8}],
                                  ['material', {response: 9, relief: 8, clean: 8}]]) {
     assert.equal(evaluateQuality({...receipt, stage}, {...audit, agentScore: 85, rubric}).fusedScore, 91.3);
+  }
+});
+
+test('coloring V3 passes at the fused target and still enforces independent floors and vetoes', () => {
+  const settings = modelSettings({coloringThreshold: 90, maxIterations: 15});
+  const check = (score, agentScore, palette, placement, clean, extra = {}) =>
+    evaluateQuality({stage: 'coloring', qualityProtocol: 3, score}, {
+      proofVerified: true, agentScore, rubric: {palette, placement, clean}, ...extra,
+    }, settings);
+  for (const [result, expected] of [
+    [check(92, 86, 9, 8, 9), 90.2],
+    [check(93, 83, 9, 8, 8), 90],
+    [check(92.95, 87, 9, 9, 8), 91.2],
+    [check(97, 74, 7, 8, 7, {vetoReasons: ['agent_floor']}), 90.1],
+    [check(100, 70, 7, 7, 7), 91],
+  ]) {
+    assert.equal(result.fusedScore, expected);
+    assert.equal(result.passed, true);
+    assert.equal(result.agentFloorBlocked, false);
+  }
+  const below = check(92.95, 74, 7, 8, 7);
+  assert.equal(below.agentFloorBlocked, false);
+  assert.equal(below.passed, false);
+  for (const [result, reason] of [
+    [check(100, 67, 7, 7, 6), 'agent_floor'],
+    [check(100, 70, 6, 9, 9), 'blind_rubric_floor'],
+    [check(100, 83, 9, 8, 8, {blindDefects: [{severity: 'major'}]}), 'blind_major_defect'],
+    [check(100, 83, 9, 8, 8, {coloringVeto: true}), 'coloring_veto'],
+    [check(83, 100, 10, 10, 10), 'script_floor'],
+  ]) {
+    assert.equal(result.passed, false);
+    assert.ok(result.vetoReasons.includes(reason), reason);
   }
 });
 

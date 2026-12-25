@@ -322,6 +322,13 @@ async function masterFixture(t,mode) {
       console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'audit',response:'reviewed'}}));
       process.exit(0);
     }
+    if(mode==='no-marker') {
+      await log('revise bom');
+      await fs.writeFile('bom.json',JSON.stringify({stage:'bom',parts:${JSON.stringify(parts)}.slice(0,2)}));
+      await cmd('record','bom.json');
+      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'worker',response:'BOM revised.'}}));
+      process.exit(0);
+    }
     if(id){
       if(process.argv.includes('--conversation') && process.argv[process.argv.indexOf('--conversation')+1]!==id)throw Error('worker inherited unrelated session');
       const current=await readSelection(process.cwd());
@@ -362,6 +369,19 @@ async function masterFixture(t,mode) {
   const run=()=>mgr.runMasterSession({blenderAgent:true,goalMode:true,maxGoalRounds:1,userMessage:'build'});
   return {...data,mgr,run,events};
 }
+
+test('direct goal stops after verified delivery without a completion marker',async t=>{
+  const {mgr,active,job,dir,record,events}=await masterFixture(t,'no-marker');
+  const bom=await record(job.run,dir,{stage:'bom',parts:parts.slice(0,2)});
+  const result=await mgr.runMasterSession({
+    blenderAgent:true,goalMode:true,maxGoalRounds:5,userMessage:'revise BOM',
+    refinement:{projectId:active.id,key:job.key,checkpointId:bom.id,fromStage:'bom',throughStage:'bom'},
+  });
+  assert.equal(result.goalStatus,'completed');
+  assert.equal(result.goalRoundsRan,1);
+  assert.deepEqual(await events(),['revise bom']);
+  assert.notEqual((await readSelection(dir)).id,bom.id);
+});
 
 test('master restores shared views from an unaudited root and dispatches verified seeds directly',async t=>{
   const {job,dir,record,run,events,start}=await masterFixture(t,'resume');

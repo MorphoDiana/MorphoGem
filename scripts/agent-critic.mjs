@@ -71,7 +71,9 @@ export function blindCriticPrompt(stage, {partId = '', sheetFile = 'critic_sheet
       'Prioritize the orthographic comparisons and seam close-ups. Check stripe alignment with grooves, foreground color bleeding onto occluded surfaces, and ghosting across seams.',
     ] : []),
     'Do NOT guess or invent the 6-digit PROOF badge in the top-right corner of the image — transcribe the exact 6 digits (including any leading zeros) as a string.',
-    'Score strictly like a lead 3D art director (9-10 = production-ready; 7-8 = solid with minor flaws; <=6 = clear structural, volumetric, color, or cleanliness defect):',
+    stage === 'coloring'
+      ? 'Score each color criterion independently. Use 10 for flawless work, 8-9 for slight flaws visible only in close-up (minor), and 7 for noticeable but limited imperfections. For obvious color bleeding between parts, severe misalignment, or large unpainted areas, score the affected criterion <=6 and report a major defect.'
+      : 'Score strictly like a lead 3D art director (9-10 = production-ready; 7-8 = solid with minor flaws; <=6 = clear structural, volumetric, color, or cleanliness defect):',
     rubricLines,
     'Return ONLY raw JSON (no markdown fences) matching this exact schema (replace <6_DIGIT_PROOF_FROM_IMAGE> with the actual 6-digit string printed on the badge):',
     `{"proof":"<6_DIGIT_PROOF_FROM_IMAGE>","rubric":{"${k1}":8,"${k2}":8,"${k3}":8},"defects":[{"severity":"minor","area":"...","issue":"...","fix":"..."}],"summary":"concise 1-2 sentence assessment"}`,
