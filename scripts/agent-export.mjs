@@ -8,8 +8,8 @@ import {checkFBX, safePath, unzip, zipStoreBytes} from '../public/mgem-project.m
 import {readAgentTrace, readAgentTraceModel} from '../server-agent-trace.mjs';
 import {atomicWrite, findBlender, generatePreviewGlbFromBuffer} from '../server-blender.mjs';
 
-export const MESH_STAGES = Object.freeze(['clay','coloring','material','assembly','final','lowpoly']);
-export const STAGE_PRIORITY = Object.freeze({final:6,assembly:5,material:4,coloring:3,clay:2,lowpoly:1});
+export const MESH_STAGES = Object.freeze(['clay','coloring','material','tripo_mesh','tripo_retexture','assembly','final','lowpoly']);
+export const STAGE_PRIORITY = Object.freeze({final:8,assembly:7,material:6,tripo_retexture:5,coloring:4,tripo_mesh:3,clay:2,lowpoly:1});
 const uuid = id => typeof id === 'string' && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(id);
 const defaults = ['fbx','glb'];
 const keys = new Set(['type','ids','mode','count','dedupeByPart','stages','partIds','includeVetoed','formats']);

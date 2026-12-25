@@ -10,8 +10,9 @@ import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
 import {projectSettings} from './public/agent-model-settings.mjs';
-import {createBlenderRun,agentWorkspaceKey} from './server-blender-agent.mjs';
-import {parseSchedulerAction,normalizeExportOptions,exportTraceCheckpoints,sendExportDownload} from './scripts/agent-export.mjs';
+import {TripoPausedError} from './scripts/agent-tripo.mjs';
+import {createBlenderRun,agentWorkspaceKey,exportAgentCheckpoints} from './server-blender-agent.mjs';
+import {parseSchedulerAction,normalizeExportOptions,sendExportDownload} from './scripts/agent-export.mjs';
 import {workerInvocation} from './scripts/agent-worker-cli.mjs';
 import {createStudioWorkers} from './scripts/agent-studio-workers.mjs';
 import {deriveLowPoly} from './scripts/agent-model-plan.mjs';
@@ -425,7 +426,7 @@ async function readBodyBuffer(req, maxBytes = 1536 * 1024 * 1024) {
 
 const MAX_DISPATCH_HISTORY = 50;
 
-export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, getServerOrigin = null, onTaskFinished} = {}) {
+export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, getServerOrigin = null, onTaskFinished, callTripo} = {}) {
   const sseClients = new Set();
   let loadedProjectId = '';
   let loadedProjectDir = '';
@@ -1268,8 +1269,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     locale = 'zh-CN',
     model = '',
     effort = '',
-    goalMode = false,
-    maxGoalRounds = 8,
+    goalMode,
+    maxGoalRounds,
     freshWorkers = true,
   }, active) {
     if (!active?.path || !fsSync.existsSync(active.path)) {
@@ -1285,8 +1286,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const validIntent = AGY_STAGE_IDS.includes(intentStage) ? intentStage : null;
     const validTargets = Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : [];
     const trimmedMsg = String(userMessage || '').trim();
-    const isGoal = Boolean(goalMode);
-    const clampedMaxRounds = isGoal ? Math.max(1, Math.min(20, Math.round(Number(maxGoalRounds) || 8))) : 1;
+    const isGoal = blenderAgent === true ? goalMode !== false : Boolean(goalMode);
+    const clampedMaxRounds = isGoal ? Math.max(1, Math.min(20, Math.round(Number(maxGoalRounds) || (blenderAgent === true ? 12 : 8)))) : 1;
     const isFreshWorkers = freshWorkers !== false;
 
     blenderAgent = blenderAgent === true;
@@ -1337,6 +1338,21 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     let goalRoundsRan = 0;
     let goalStatus = isGoal ? 'running' : 'single_turn';
     let previousRoundFeedback = '';
+    delete masterSession.goalStatus;
+    async function completeMaster() {
+      masterSession.status = 'completed';
+      masterSession.goalStatus = goalStatus;
+      if (blenderAgent) masterSession.traceStatus = goalStatus === 'tripo_auth_required' ? 'waiting_user' : goalStatus;
+      const graphSummary = await readGraphSummaryForPath(active.path);
+      if (isGoal) {
+        masterRun.goalMode = false;
+        broadcastEvent('goal-round', {round:goalRoundsRan, maxGoalRounds:clampedMaxRounds, goalStatus, freshWorkers:isFreshWorkers});
+      }
+      await persistSessions();
+      const result = {stage:'master',session:masterSession,dispatches,graphSummary,goalMode:isGoal,goalRoundsRan,goalStatus};
+      broadcastEvent('run-complete',result);
+      return {ok:true,...result};
+    }
 
     try {
       const sysCfg = await readSystemSettings();
@@ -1355,7 +1371,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       const timeoutSec = Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0;
 
       const direct = blenderAgent ? await createBlenderRun({projectPath:active.path, projectDir, appRoot,
-        userMessage:trimmedMsg, locale, refinement, assertCurrent:() => assertRunCurrent(masterRun)}) : null;
+        userMessage:trimmedMsg, locale, refinement, callTripo, assertCurrent:() => assertRunCurrent(masterRun)}) : null;
       if (direct) {
         masterRun.workspaceKey = direct.key;
         masterRun.traceRun = direct.run;
@@ -1629,39 +1645,16 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         }
       }
 
-      masterSession.status = 'completed';
-      if (direct) masterSession.traceStatus = goalStatus;
-      const graphSummary = await readGraphSummaryForPath(active.path);
-      if (isGoal) {
-        masterRun.goalMode = false;
-        broadcastEvent('goal-round', {
-          round: goalRoundsRan,
-          maxGoalRounds: clampedMaxRounds,
-          goalStatus,
-          freshWorkers: isFreshWorkers,
-        });
-      }
-      await persistSessions();
-      broadcastEvent('run-complete', {
-        stage: 'master',
-        session: masterSession,
-        dispatches,
-        graphSummary,
-        goalMode: isGoal,
-        goalRoundsRan,
-        goalStatus,
-      });
-      return {
-        ok: true,
-        stage: 'master',
-        session: masterSession,
-        dispatches,
-        graphSummary,
-        goalMode: isGoal,
-        goalRoundsRan,
-        goalStatus,
-      };
+      return await completeMaster();
     } catch (err) {
+      if (err instanceof TripoPausedError || ['TRIPO_AUTH_REQUIRED','TRIPO_UNAVAILABLE'].includes(err?.code)) {
+        assertRunCurrent(masterRun);
+        goalStatus = 'tripo_auth_required';
+        appendSessionLog('master',{kind:'system',text:locale === 'en'
+          ? 'TRIPO_AUTH_REQUIRED · Open the Tripo workspace, start the local service and sign in. Send “continue” to resume from saved checkpoints.'
+          : 'TRIPO_AUTH_REQUIRED · 请打开 Tripo 工作区，启动本地服务并登录，然后发送“继续”从已保存的检查点续跑。'});
+        return completeMaster();
+      }
       const isAbort = err?.code === 'AGY_ABORTED';
       masterSession.status = isAbort ? 'aborted' : 'error';
       if (blenderAgent) masterSession.traceStatus = masterSession.status;
@@ -2297,7 +2290,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         if (!['disk','download'].includes(delivery)) throw Error('Invalid export delivery');
         const options = normalizeExportOptions(opts);
         const {project} = await unpackProject(await fs.readFile(active.path));
-        const result = await exportTraceCheckpoints({...options,dir,projectDir:path.dirname(active.path),
+        const result = await exportAgentCheckpoints({...options,dir,projectDir:path.dirname(active.path),
           projectName:project.name,liveSettings:projectSettings(project.nodeGraph)});
         if (projectKey(active)!==projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
         if (delivery==='disk') {
@@ -2444,14 +2437,14 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             model: String(req.headers['x-agy-model'] || '').trim(),
             effort: String(req.headers['x-agy-effort'] || '').trim(),
             blenderAgent: req.headers['x-blender-agent'] === '1',
-            goalMode: String(req.headers['x-goal-mode'] || '') === '1',
-            maxGoalRounds: Number(req.headers['x-goal-max-rounds'] || 8) || 8,
+            goalMode: req.headers['x-goal-mode'] == null ? undefined : req.headers['x-goal-mode'] === '1',
+            maxGoalRounds: Number(req.headers['x-goal-max-rounds']) || undefined,
             freshWorkers: String(req.headers['x-fresh-workers'] || '1') !== '0',
           };
         } else {
           const raw = await readBodyBuffer(req, 2 * 1024 * 1024);
           params = JSON.parse(raw.toString('utf8') || '{}');
-          if (params.refinement && (!params.blenderAgent || !params.goalMode || params.refinement.projectId !== sessionMgr.getState().active?.id)) {
+          if (params.refinement && (!params.blenderAgent || params.goalMode === false || params.refinement.projectId !== sessionMgr.getState().active?.id)) {
             throw conflict('Invalid Agent refinement request');
           }
         }

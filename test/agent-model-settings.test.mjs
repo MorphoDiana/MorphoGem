@@ -14,9 +14,14 @@ import {createBlenderRun,agentWorkspaceKey} from '../server-blender-agent.mjs';
 import {startMorphoGemServer} from '../server.mjs';
 
 const gateDefaults={clayThreshold:90,coloringThreshold:90,materialThreshold:90,maxIterations:5};
+const hybridDefaults={hardSurfaceColoring:'tripo',tripoQuality:'high',tripoTextureSize:4096,
+  tripoSmartUv:true,tripoPbr:true,tripoRemoveLighting:false};
+
+// These fixtures explicitly add an agent_settings node to a legacy graph.
+const legacyProject=()=>createNewProject({preset:'standard_split'});
 
 test('stage gates default for new and legacy projects and reject invalid inputs before saving',async()=>{
-  const p=createNewProject();
+  const p=legacyProject();
   const node=createNode('agent_settings');
   p.nodeGraph.nodes.push(node);
   for (const [key,value] of Object.entries(gateDefaults)) {
@@ -36,7 +41,7 @@ test('stage gates default for new and legacy projects and reject invalid inputs 
 });
 
 test('parallel parts default to four for old projects and accept only integers from one to eight',async()=>{
-  const p=createNewProject();
+  const p=legacyProject();
   const node=createNode('agent_settings');
   assert.equal(node.params.concurrency,4);
   delete node.params.concurrency;
@@ -52,11 +57,11 @@ test('parallel parts default to four for old projects and accept only integers f
 test('project settings are opt-in, unique, portable and do not fork the image workspace',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-config-'));
   t.after(()=>fs.rm(dir,{recursive:true,force:true}));
-  const p=createNewProject(), file=path.join(dir,'p.mgem');
+  const p=legacyProject(), file=path.join(dir,'p.mgem');
   const save=async()=>fs.writeFile(file,(await packProject(p)).bytes);
   await save();
   const key=await agentWorkspaceKey(file);
-  assert.deepEqual(projectSettings(p.nodeGraph),{parts:null,concurrency:4,faces:null,lowFaces:null,lowPoly:false,automatic:false,...gateDefaults});
+  assert.deepEqual(projectSettings(p.nodeGraph),{parts:null,concurrency:4,faces:null,lowFaces:null,lowPoly:false,automatic:false,...gateDefaults,...hybridDefaults});
   const gates={clayThreshold:81,coloringThreshold:92,materialThreshold:97,maxIterations:3};
   const node=createNode('agent_settings',0,0,{parts:8,concurrency:1,faces:60000,automatic:true,...gates});
   assert.equal(node.params.automatic,false);
@@ -73,7 +78,7 @@ test('project settings are opt-in, unique, portable and do not fork the image wo
   assert.match(run.prompt(1,2),/60000 high-model polygons/);
   Object.assign(node.params,{lowPoly:true,automatic:true});
   const template=instantiateGraphFromTemplate(serializeGraphAsTemplate(p.nodeGraph));
-  assert.deepEqual(projectSettings(template),{parts:8,concurrency:1,faces:60000,lowFaces:null,lowPoly:false,automatic:false,...gates});
+  assert.deepEqual(projectSettings(template),{parts:8,concurrency:1,faces:60000,lowFaces:null,lowPoly:false,automatic:false,...gates,...hybridDefaults});
   p.nodeGraph.nodes.push(createNode('agent_settings'));
   await assert.rejects(save(),/Only one/);
   for (const bad of [{parts:0},{parts:65},{faces:12.5},{lowFaces:-1},{lowPoly:true,faces:500,lowFaces:501}]) assert.throws(()=>modelSettings(bad));
@@ -92,7 +97,7 @@ test('quad topology is opt-in, strict and preserved through project serializatio
     assert.throws(()=>modelSettings({topology}),{message:'topology: 仅支持 auto 或 quad / Expected auto or quad'});
   }
   await assert.rejects(buildLowPoly(null,null,null,null,'tri'),/Expected auto or quad/);
-  const project=createNewProject();
+  const project=legacyProject();
   project.nodeGraph.nodes.push(createNode('agent_settings',0,0,{topology:'quad'}));
   const saved=projectSettings((await unpackProject((await packProject(project)).bytes)).project.nodeGraph);
   assert.deepEqual(saved,{...modelSettings(),topology:'quad'});
@@ -189,7 +194,7 @@ for (const automatic of [false,true]) test(`real Blender: ${automatic?'automatic
       await new Promise(r=>{app.server.close(r);app.server.closeAllConnections();});
       await fs.rm(root,{recursive:true,force:true,maxRetries:5});
     });
-    const project=createNewProject();
+    const project=legacyProject();
     project.nodeGraph.nodes.push(createNode('agent_settings',0,0,{parts:1,faces:1152,lowPoly:true,automatic,lowFaces:automatic?null:700}));
     const {active}=await app.sessionMgr.saveArchiveBytes((await packProject(project)).bytes);
     const get=async()=> (await unpackProject(await fs.readFile(active.path))).project.nodeGraph;
@@ -239,7 +244,7 @@ test('real Blender: quad high and low survive publication and a triangle sphere 
   {skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
     const root=await fs.mkdtemp(path.join(os.tmpdir(),'mg-quads-'));
     t.after(()=>fs.rm(root,{recursive:true,force:true,maxRetries:5}));
-    const project=createNewProject(), projectPath=path.join(root,'quad.mgem');
+    const project=legacyProject(), projectPath=path.join(root,'quad.mgem');
     const settings=createNode('agent_settings',0,0,{topology:'quad'});
     project.nodeGraph.nodes.push(settings);
     const start=async()=>{

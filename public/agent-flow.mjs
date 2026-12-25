@@ -4,15 +4,21 @@ import {W,H,DX,DY,layout,editable,rangeFor,targetParts,runOf,formatDuration,comp
 
 const roleName = role => ({
   builder:tr('建模中','Building'), audit:tr('独立审核','Auditing'), blind_audit:tr('独立盲审','Blind critic'),
-  scheduler:tr('调度中','Scheduling'), r2p:tr('重绘上色','Render-to-Paint'),
+  scheduler:tr('调度中','Scheduling'), r2p:tr('重绘上色','Render-to-Paint'), tripo:tr('Tripo 云端处理','Tripo Cloud'),
 })[role] || role || '';
 
 const isInspection = s => s && (s.id.startsWith('inspection-') || !s.stage || s.stage === 'inspect');
 const stageName = stage => ({
-  bom:tr('部件清单','BOM'), whole_views:tr('整体视图','Whole views'), part_design:tr('部件设计','Part design'),
+  bom:tr('智能拆件','BOM'), whole_views:tr('整体视图','Whole views'), part_design:tr('部件设计','Part design'),
   part_views:tr('部件视图','Part views'), assembly:tr('装配','Assembly'), final:tr('成品','Final'), lowpoly:tr('低模拓扑','Low-poly'),
-  inspect:tr('检查','Inspection'), clay:tr('白模','Clay'), coloring:tr('上色','Coloring'), material:tr('材质','Material')
+  inspect:tr('检查','Inspection'), clay:tr('Blender 白模','Clay'), coloring:tr('上色','Coloring'), material:tr('材质','Material'),
+  tripo_mesh:tr('Tripo 柔体建模','Tripo Soft Mesh'), tripo_retexture:tr('Tripo 上色','Tripo Retexture'),
 })[stage] || stage;
+const surfaceBadge = st => st === 'organic'
+  ? tr('🫧 柔体·Tripo', '🫧 Soft·Tripo')
+  : st === 'hard_surface'
+    ? tr('⚙️ 硬表面·Blender→Tripo', '⚙️ Hard·Blender→Tripo')
+    : '';
 const label = r => [stageName(r.stage),r.step?.partName || r.partId].filter(Boolean).join(' · ');
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -33,8 +39,8 @@ function zoomHistory(row, rows) {
     id:v.id, title:`V${i+1}`, score:v.score, items:v.items,
   }))};
 }
-const MESH_STAGES = new Set(['clay', 'coloring', 'material', 'assembly', 'final', 'lowpoly']);
-const STAGE_PRIORITY = {final: 6, assembly: 5, material: 4, coloring: 3, clay: 2, lowpoly: 1};
+const MESH_STAGES = new Set(['clay', 'coloring', 'material', 'tripo_mesh', 'tripo_retexture', 'assembly', 'final', 'lowpoly']);
+const STAGE_PRIORITY = {final: 6, assembly: 5, tripo_retexture: 4, tripo_mesh: 4, material: 4, coloring: 3, clay: 2, lowpoly: 1};
 const isViews = row => ['part_views','whole_views'].includes(row.stage);
 const isMeshRow = row => Boolean(row && MESH_STAGES.has(row.stage) && (row.step?.sha256 || row.published?.length));
 const isLocalMeshRow = row => Boolean(row && MESH_STAGES.has(row.stage) && row.step?.sha256 && !row.step?.legacy && !row.step?.reference);
@@ -581,8 +587,11 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
         : vg?.closureErrorPct != null
           ? tr(`${r.items.length} 张图 · 闭合 ${vg.closureErrorPct}%`, `${r.items.length} imgs · Closure ${vg.closureErrorPct}%`)
           : tr(`${r.items.length} 张图`,`${r.items.length} images`);
+      const surfTag = surfaceBadge(r.step?.surfaceType);
       const caption = gate ? `${gate.passed ? '✓' : info.exhausted ? '⏸' : '↻'} ${r.score ?? '—'}/${gate.target}${bestTag}${waivedTag}${vetoTag} · ${attemptText}` : r.step?.reference ? tr('画布输入','Canvas input') : r.stage==='bom' ? tr(`${r.step?.parts?.length || 0} 个部件`,`${r.step?.parts?.length || 0} parts`) :
-        ['part_design','part_views','whole_views'].includes(r.stage) ? viewCaption : `${tr('评分','Score')} ${r.score ?? '—'}   ${suffix}`;
+        ['part_design','part_views','whole_views'].includes(r.stage) ? viewCaption :
+        ['tripo_mesh','tripo_retexture'].includes(r.stage) ? [surfTag || stageName(r.stage), suffix].filter(Boolean).join(' · ') :
+        `${tr('评分','Score')} ${r.score ?? '—'}   ${suffix}`;
       const box = card(r,r.step ? 'step' : 'published',title,r.thumbnail,caption,() => select(r));
       if (r.stage==='bom' && !r.thumbnail) box.querySelector('.af-placeholder').textContent = r.step?.parts?.slice(0,4).map(p=>p.name).join('\n') || '—';
       if (isViews(r) && r.items.length) {
@@ -964,7 +973,10 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
       };
       summary.append(button);
     }
-    if (!r.published.length && s?.sha256 && ['clay','coloring','material','assembly','final','lowpoly'].includes(r.stage)) {
+    if (s?.surfaceType) {
+      summary.append(el('p','af-muted',`${tr('通道分类','Surface route')}: ${surfaceBadge(s.surfaceType)}${s.tripoModelId ? ` · Tripo ${s.tripoModelId.slice(0,8)}` : ''}`));
+    }
+    if (!r.published.length && s?.sha256 && ['clay','coloring','material','tripo_mesh','tripo_retexture','assembly','final','lowpoly'].includes(r.stage)) {
       const inspect = el('button','',tr('预览此版 3D','Preview 3D checkpoint'));
       inspect.dataset.af='mesh';
       inspect.disabled=!onPreview;
@@ -1037,10 +1049,11 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
     if (s.parts?.length) metrics.append(el('h4','',['bom','assembly','final'].includes(s.stage) ? tr('拆件清单','Part list') : hasPartTopo ? tr('部件 · 拓扑','Parts · Topology') : tr('部件 · 三角面','Parts · Triangles')));
     for (const part of s.parts || []) {
       names.add(part.name);
+      const surf = surfaceBadge(part.surfaceType);
       const detail = part.description || (part.faces != null && part.quadPct != null
         ? `${part.faces} ${tr('面','faces')} · ${tr('四边','Quad')} ${part.quadPct}%${part.ngonFaces ? ` · N-gon ${part.ngonFaces}` : ''}`
         : part.triangles);
-      metrics.append(el('p','',[part.name,detail].filter(x=>x!=null).join(' · ')));
+      metrics.append(el('p','',[part.name,surf,detail].filter(x=>x!=null && x!=='').join(' · ')));
     }
     if (feedback.hidden) {
       for (const issue of metrics.querySelectorAll('.af-issue')) issue.disabled = true;

@@ -43,7 +43,7 @@ test('builder prioritizes major blind defects before bounded metric feedback and
 async function fixture(t,settings) {
   const projectDir=await fs.mkdtemp(path.join(os.tmpdir(),'mg parallel '));
   const projectPath=path.join(projectDir,'sample.mgem');
-  const project=createNewProject();
+  const project=createNewProject({preset:'standard_split'});
   if (settings) project.nodeGraph.nodes.push(createNode('agent_settings',0,0,settings));
   await fs.writeFile(projectPath,(await packProject(project)).bytes);
   t.after(()=>fs.rm(projectDir,{recursive:true,force:true,maxRetries:5}));

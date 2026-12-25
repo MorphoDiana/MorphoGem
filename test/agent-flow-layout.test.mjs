@@ -114,3 +114,26 @@ test('formatDuration and computeTraceTimings aggregate per-node, per-group, bran
   assert.equal(info.activeList.length, 1);
   assert.equal(info.activeList[0].partId, 'tower');
 });
+
+test('hybrid layout places organic tripo_mesh and hard-surface clay -> tripo_retexture in parallel lanes', () => {
+  const show = graph([
+    ['bom','bom'],
+    ['whole','whole_views','',['bom']],
+    ['softViews','part_views','hair',['whole']],
+    ['softMesh','tripo_mesh','hair',['softViews']],
+    ['hardViews','part_views','sword',['whole']],
+    ['hardClay','clay','sword',['hardViews']],
+    ['hardTex','tripo_retexture','sword',['hardClay']],
+    ['join','assembly','',['softMesh','hardTex']],
+    ['done','final','',['join']],
+  ]);
+  const res = show('done');
+  assert.deepEqual(res.ids, ['bom','whole','softViews','softMesh','hardViews','hardClay','hardTex','join','done']);
+  const byId = new Map(res.cards.map(c => [c.current.id, c.current]));
+  assert.equal(byId.get('softViews').y === byId.get('softMesh').y, true);
+  assert.equal(byId.get('hardViews').y === byId.get('hardClay').y, true);
+  assert.equal(byId.get('hardClay').y === byId.get('hardTex').y, true);
+  assert.notEqual(byId.get('softMesh').y, byId.get('hardTex').y);
+  assert.ok(byId.get('hardClay').x < byId.get('hardTex').x);
+  assert.ok(byId.get('hardTex').x < byId.get('join').x);
+});

@@ -15,6 +15,8 @@ import {
   attachCleanupErrors,
   checkpoint,
   collectWorkspaceReferencedCheckpoints,
+  executeTripoStageForBranch,
+  meshSourceIssue,
   mirrorPartCheckpoint,
   readOptionalFileSnapshot,
   readSelection,
@@ -23,7 +25,8 @@ import {
   withWorkspaceCheckpointLock,
 } from './blender-agent.mjs';
 import {prepareBranch,refinementProgress} from './agent-refinement.mjs';
-import {listReceipts,MAX_LINEAGE_NODES,modelStages,readManifest,readReceipt,uuid} from './agent-route.mjs';
+import {allMeshStages,listReceipts,MAX_LINEAGE_NODES,modelStages,partStageSequence,readManifest,readReceipt,tripoStages,uuid} from './agent-route.mjs';
+import {TripoPausedError} from './agent-tripo.mjs';
 import {compareQuality,createQualityCache,parseJsonWithBom,qualityIssue,qualityMessage,readAuditRecord,resolveQuality,savePolicy,stageBudget} from './agent-quality.mjs';
 
 // A lane owns its CLI session, draft and selection. Receipts are immutable UUID
@@ -35,9 +38,9 @@ export async function runPartPool(parts,limit,work,assertCurrent,shouldRetry=()=
 async function runPartPoolWithState(parts,limit,work,assertCurrent,shouldRetry,onStatus) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 8) throw Error('Invalid parallelism');
   const queue = [...parts];
-  let cursor = 0;
+  let cursor = 0, tripoPausedError;
   async function lane() {
-    while (cursor < queue.length) {
+    while (!tripoPausedError && cursor < queue.length) {
       assertCurrent();
       const part = queue[cursor++];
       part.status = 'running';
@@ -50,6 +53,11 @@ async function runPartPoolWithState(parts,limit,work,assertCurrent,shouldRetry,o
         part.status = 'failed';
         assertCurrent();
         part.error = String(error.message).slice(0,320);
+        if (error instanceof TripoPausedError || ['TRIPO_AUTH_REQUIRED','TRIPO_UNAVAILABLE'].includes(error.code)) {
+          tripoPausedError ||= error;
+          part.status = 'paused';
+          return;
+        }
         if (shouldRetry(part)) {
           part.status = 'queued';
           queue.push(part);
@@ -64,6 +72,7 @@ async function runPartPoolWithState(parts,limit,work,assertCurrent,shouldRetry,o
   assertCurrent();
   const rejected = results.find(r => r.status === 'rejected');
   if (rejected) throw rejected.reason;
+  if (tripoPausedError) throw tripoPausedError;
 }
 
 async function findBom(dir,base) {
@@ -113,7 +122,7 @@ async function readViewGate(dir, viewId) {
   }
 }
 
-const partStages = ['part_design','part_views',...modelStages];
+const partStages = ['part_design','part_views',...allMeshStages];
 
 // Only follow the active split. A different whole_views revision can share its BOM.
 export async function detectResumableParallelBatch(dir,settings) {
@@ -155,16 +164,20 @@ export async function detectResumableParallelBatch(dir,settings) {
   const plans = new Map(), cache = createQualityCache();
   let started = false;
   for (const [partId,history] of candidates) {
+    const route = partStageSequence(bom.parts.find(p => p.id === partId),settings);
     let best;
     // listReceipts is chronological. Walk newest first for 2D and equal scores.
     for (const {r,lineage} of history.reverse()) {
-      const index = partStages.indexOf(r.stage);
+      const index = route.indexOf(r.stage);
+      if (index < 0 || lineage.some(item => !route.includes(item.stage))) continue;
       if (best && (index < best.index || (index === best.index && !modelStages.includes(r.stage)))) continue;
       const seed = await checkpoint(dir,r.id).catch(()=>null);
       if (!seed) continue;
       started = true;
       let issue = null, q = null, audit = null;
-      if (modelStages.includes(seed.stage)) {
+      if (tripoStages.includes(seed.stage)) {
+        if (await meshSourceIssue(dir,seed,settings).catch(() => true)) continue;
+      } else if (modelStages.includes(seed.stage)) {
         q = await resolveQuality(dir,seed,settings,new Set(),cache);
         if (!q || q.missingRequiredAudit || q.corruptAudit || q.blindCriticUnavailable) continue;
         issue = await qualityIssue(dir,seed,settings,new Set(),cache);
@@ -178,11 +191,11 @@ export async function detectResumableParallelBatch(dir,settings) {
       best = {seed,index,issue,q,lineage,audit};
     }
     if (!best) {
-      plans.set(partId,{seed:base,sequence:[...partStages],lineage:[],alreadyCompleted:false});
+      plans.set(partId,{seed:base,sequence:route,lineage:[],alreadyCompleted:false});
       continue;
     }
     const {seed,index,issue,lineage,audit} = best;
-    const sequence = partStages.slice(index + (issue ? 0 : 1));
+    const sequence = route.slice(index + (issue ? 0 : 1));
     let feedback = '';
     if (issue) {
       const summary = JSON.stringify({defects:audit?.blindDefects,critique:audit?.critique}).slice(0,1800);
@@ -193,7 +206,7 @@ export async function detectResumableParallelBatch(dir,settings) {
   return started ? {base,plans,snapshot} : null;
 }
 
-export async function runParallelParts({dir,draftDir,run,spec,settings,assertCurrent,execute,onState,audited,resume,mirror=mirrorPartCheckpoint}) {
+export async function runParallelParts({dir,draftDir,run,spec,settings,assertCurrent,execute,onState,audited,resume,mirror=mirrorPartCheckpoint,runTripoStage=executeTripoStageForBranch,callTripo}) {
   if (spec && !spec.jobs) return;
   if (spec) resume = null;
   let choice = await readSelection(draftDir);
@@ -205,7 +218,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
   const ids = spec?.partIds || bom?.parts.map(p=>p.id);
   if (!ids || !ids.length || (!spec && ids.length < 2)) return;
   if (spec && bom) {
-    const has3dReplay = spec.sequence.some(s => modelStages.includes(s));
+    const has3dReplay = spec.sequence.some(s => allMeshStages.includes(s));
     const missingRequiredBomPart = bom.parts.some(p => !ids.includes(p.id) && (has3dReplay || !p.mirrorOf));
     const unknownReplayPart = ids.some(id => !bom.parts.some(p => p.id === id));
     if (unknownReplayPart || missingRequiredBomPart) {
@@ -257,7 +270,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
     const continuation = resume?.plans.get(partId);
     const seed = continuation?.seed || base;
     const jobs = spec?.jobs.filter(j=>j.partId===partId);
-    const sequence = jobs?.map(j=>j.stage) || continuation?.sequence || [...partStages];
+    const sequence = jobs?.map(j=>j.stage) || continuation?.sequence || partStageSequence(bomById.get(partId),settings);
     if (!sequence.length) throw Error('Empty part route');
     const plan = {checkpointId:seed.id,partId,partName,parallelPart:true,sequence,jobs};
     let folder = branches.get(runId);
@@ -306,8 +319,12 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
       seen.add(attemptId);
       prevRemaining = verified.remaining.length;
       assertCurrent();
+      const tripoIndex = pending.findIndex(stage => tripoStages.includes(stage));
+      if (tripoIndex === 0) part.activeRole = 'tripo';
       startStage(part,pending[0],current?.id);
-      const result = await execute({part,folder,baseId:base.id,bomId:bom?.id,sequence:pending,total:parts.length,current,feedback});
+      const result = tripoIndex === 0
+        ? await runTripoStage({dir,draftDir:folder,run:runId,stage:pending[0],partId,partName,current,settings,callTripo,assertCurrent})
+        : await execute({part,folder,baseId:base.id,bomId:bom?.id,sequence:tripoIndex < 0 ? pending : pending.slice(0,tripoIndex),total:parts.length,current,feedback});
       assertCurrent();
       current = await readSelection(folder);
       part.headId = current?.id || part.headId;
@@ -338,7 +355,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
     if (!srcId || !parts.some(q => q.partId === srcId)) return false;
     // On a 2D-only replay (e.g. bom -> part_design), there are no 3D mesh stages to mirror.
     if (spec?.jobs) {
-      return spec.jobs.some(j => j.partId === p.partId && modelStages.includes(j.stage));
+      return spec.jobs.some(j => j.partId === p.partId && allMeshStages.includes(j.stage));
     }
     return true;
   };
@@ -730,12 +747,12 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
       const meta = bomById.get(mp.partId);
       const axis = meta?.mirrorAxis || 'x';
       const srcPart = primaryParts.find(p => p.partId === meta.mirrorOf);
-      const mpJobs = spec?.jobs?.filter(j => j.partId === mp.partId && modelStages.includes(j.stage));
+      const mpJobs = spec?.jobs?.filter(j => j.partId === mp.partId && allMeshStages.includes(j.stage));
       const wantedStages = mpJobs?.length ? mpJobs.map(j => j.stage) : null;
-      const allSrcSteps = (lineages.get(srcPart?.partId) || []).filter(r => modelStages.includes(r.stage));
+      const allSrcSteps = (lineages.get(srcPart?.partId) || []).filter(r => allMeshStages.includes(r.stage));
       const srcSteps = wantedStages
         ? wantedStages.map(st => allSrcSteps.find(r => r.stage === st)).filter(Boolean)
-        : resume ? modelStages.map(stage=>allSrcSteps.findLast(s=>s.stage===stage)).filter(Boolean) : allSrcSteps;
+        : resume ? allMeshStages.map(stage=>allSrcSteps.findLast(s=>s.stage===stage)).filter(Boolean) : allSrcSteps;
       if (!srcPart || !srcSteps.length || (wantedStages && srcSteps.length !== wantedStages.length)) {
         mp.status = 'failed';
         mp.error = `Missing primary mirror source or stages: ${meta?.mirrorOf}`;
@@ -877,7 +894,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
       // so the replay cursor aligns 1:1 with the derived 3D mirrored chain.
       if (mirroredParts.length && Array.isArray(spec.jobs)) {
         const mirroredIds = new Set(mirroredParts.map(p => p.partId));
-        spec.jobs = spec.jobs.filter(j => !mirroredIds.has(j.partId) || modelStages.includes(j.stage));
+        spec.jobs = spec.jobs.filter(j => !mirroredIds.has(j.partId) || allMeshStages.includes(j.stage));
         spec.sequence = spec.jobs.map(j => j.stage);
       }
       // The historical replay cursor is serialized in the original route order,

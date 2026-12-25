@@ -4,24 +4,14 @@
   display: none !important;
 }
 
-/* Keep node dispatch shortcuts out of the free-form Blender chat. */
-.blender-agent-mode :is(#ngRequestViews, #ngCtxAiReqBtn, .ng-single-req-btn, .ng-run-local-scorer-btn) {
-  display: none !important;
-}
-
-.blender-agent-mode #ngAgySessionsBtn::after {
-  content: ' · Blender Agent';
-  color: #fbbf24;
-}
-
-.agent-reference { display: none; }
-.blender-agent-mode .agent-reference { display: flex; gap: 4px; }
+/* Always show reference picker inside the unified AI chat bar */
+.agent-reference { display: flex; gap: 4px; }
 .agent-reference [data-preview] { padding: 1px; }
 .agent-reference img { width: 30px; height: 26px; object-fit: contain; }
-.blender-agent-mode #agyFollowupInput { min-width: 0; }
+#agyFollowupInput { min-width: 0; }
 @media (max-width: 420px) {
-  .blender-agent-mode .agy-followup-bar { flex-wrap: wrap; }
-  .blender-agent-mode .agent-reference { flex-basis: 100%; }
+  .agy-followup-bar { flex-wrap: wrap; }
+  .agent-reference { flex-basis: 100%; }
 }
 
 #agyAgentHint {

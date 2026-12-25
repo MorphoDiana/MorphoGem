@@ -17,6 +17,19 @@ import {
 import {tr} from './i18n.mjs';
 import {mountStudioLight} from './studio-light.mjs';
 import {enhancePreviewTextures} from './preview-materials.mjs';
+import {
+  WorldTransformGizmo,
+  normalizePlacementScale,
+  blenderPosToThreeVec,
+} from './transform-gizmo-3d.mjs';
+
+function packPlacementScale(vec3) {
+  const [sx, sy, sz] = normalizePlacementScale(vec3);
+  if (Math.abs(sx - sy) < 1e-4 && Math.abs(sy - sz) < 1e-4) {
+    return Number(sx.toFixed(4));
+  }
+  return [Number(sx.toFixed(4)), Number(sy.toFixed(4)), Number(sz.toFixed(4))];
+}
 
 // Basis conversion between Blender Z-up (x, y, z) and Three.js Y-up (x, z, -y)
 // v_three = B_TO_T * v_blender
@@ -121,6 +134,47 @@ export function initViewport3D(hooks) {
   selectionBox.visible = false;
   scene.add(selectionBox);
 
+  let uniformScaleLock = true;
+  const gizmo = new WorldTransformGizmo({
+    scene,
+    domElement: renderer.domElement,
+    getCamera: () => activeCam,
+    orbitControls: controls,
+    onTransformLive: nextPl => {
+      if (!selectedMeshNodeId || !partGroups.has(selectedMeshNodeId)) return;
+      const {project} = hooks.get();
+      project.placements ??= {};
+      project.placements[selectedMeshNodeId] = {
+        position: [...nextPl.position],
+        rotation: [...nextPl.rotation],
+        scale: packPlacementScale(nextPl.scale),
+      };
+      applyPlacementToScenePart(selectedMeshNodeId);
+      syncTransformInputsFromSelected();
+    },
+    onTransformCommit: () => {
+      hooks.changed();
+    },
+    onTransformCancel: startPl => {
+      if (!selectedMeshNodeId || !partGroups.has(selectedMeshNodeId)) return;
+      const {project} = hooks.get();
+      project.placements ??= {};
+      project.placements[selectedMeshNodeId] = {
+        position: [...startPl.position],
+        rotation: [...startPl.rotation],
+        scale: packPlacementScale(startPl.scale),
+      };
+      applyPlacementToScenePart(selectedMeshNodeId);
+      syncTransformInputsFromSelected();
+    },
+    onModeChange: mode => {
+      for (const btn of stageWrap.querySelectorAll('.vp-cam-btn[data-gizmo]')) {
+        btn.classList.toggle('active', btn.dataset.gizmo === mode);
+      }
+    },
+  });
+  gizmo.setUniformScaleLock(uniformScaleLock);
+
   const gltfLoader = new GLTFLoader();
   const fbxLoader = new FBXLoader();
 
@@ -196,9 +250,9 @@ export function initViewport3D(hooks) {
   function computeBlenderPlacementMatrixThree(placement) {
     const [px, py, pz] = placement?.position || [0, 0, 0];
     const [rx, ry, rz] = placement?.rotation || [0, 0, 0];
-    const sc = Number.isFinite(placement?.scale) ? placement.scale : 1;
+    const [sx, sy, sz] = normalizePlacementScale(placement?.scale);
 
-    // Exact match to Blender: Translation(px, py, pz) @ Euler(rx, ry, rz, 'XYZ') @ Scale(sc)
+    // Exact match to Blender: Translation(px, py, pz) @ Euler(rx, ry, rz, 'XYZ') @ Scale(sx, sy, sz)
     const mTrans = new THREE.Matrix4().makeTranslation(px, py, pz);
     const mRot = new THREE.Matrix4().makeRotationFromEuler(
       new THREE.Euler(
@@ -208,7 +262,7 @@ export function initViewport3D(hooks) {
         'XYZ'
       )
     );
-    const mScale = new THREE.Matrix4().makeScale(sc, sc, sc);
+    const mScale = new THREE.Matrix4().makeScale(sx, sy, sz);
     const mBlender = mTrans.multiply(mRot).multiply(mScale);
     return B_TO_T.clone().multiply(mBlender).multiply(T_TO_B);
   }
@@ -390,46 +444,62 @@ export function initViewport3D(hooks) {
     return box;
   }
 
+  function getSelectedPlacement() {
+    if (!selectedMeshNodeId || !partGroups.has(selectedMeshNodeId)) return null;
+    const {project} = hooks.get();
+    const info = partGroups.get(selectedMeshNodeId);
+    return project.placements?.[selectedMeshNodeId] || {
+      position: defaultPlacementForPartName(info.label),
+      rotation: [0, 0, 0],
+      scale: 1,
+    };
+  }
+
   function refreshSelectionOutline() {
     const entry = selectedMeshNodeId ? partGroups.get(selectedMeshNodeId) : null;
     if (entry && !entry.hidden) {
       computeItemWorldBox(entry, selectionWorldBox);
       selectionBox.visible = !selectionWorldBox.isEmpty();
+      const pl = getSelectedPlacement();
+      if (!gizmo.isDragging && pl) {
+        gizmo.attach(blenderPosToThreeVec(pl.position), pl);
+      }
     } else {
       selectionBox.visible = false;
+      gizmo.detach();
     }
   }
 
   function syncTransformInputsFromSelected() {
-    const {project} = hooks.get();
     const hasSel = selectedMeshNodeId && partGroups.has(selectedMeshNodeId);
     const card = document.querySelector('#vpTransformCard');
     card.style.opacity = hasSel ? '1' : '0.5';
     card.style.pointerEvents = hasSel ? 'auto' : 'none';
     if (!hasSel) {
-      selectedPartTitle.textContent = tr('✥ 选中部件空间微调', '✥ Part Transform');
+      selectedPartTitle.textContent = tr('✥ 选中部件空间变换', '✥ Part Transform');
       return;
     }
     const info = partGroups.get(selectedMeshNodeId);
     selectedPartTitle.textContent = `✥ ${info.label}`;
-    const pl = project.placements?.[selectedMeshNodeId] || {
-      position: defaultPlacementForPartName(info.label),
-      rotation: [0, 0, 0],
-      scale: 1,
+    const pl = getSelectedPlacement();
+    const [sx, sy, sz] = normalizePlacementScale(pl.scale);
+    const setNum = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && document.activeElement !== el) {
+        el.value = String(Number((Number(val) || 0).toFixed(3)));
+      }
     };
-    const setPair = (idBase, val) => {
-      const r = document.getElementById(`${idBase}Range`);
-      const n = document.getElementById(`${idBase}Num`);
-      if (r) r.value = String(val);
-      if (n) n.value = String(Number(val.toFixed(3)));
-    };
-    setPair('tfScale', pl.scale ?? 1);
-    setPair('tfPosX', pl.position?.[0] ?? 0);
-    setPair('tfPosY', pl.position?.[1] ?? 0);
-    setPair('tfPosZ', pl.position?.[2] ?? 0.85);
-    setPair('tfRotX', pl.rotation?.[0] ?? 0);
-    setPair('tfRotY', pl.rotation?.[1] ?? 0);
-    setPair('tfRotZ', pl.rotation?.[2] ?? 0);
+    const zeroSafe = v => (Math.abs(v) < 1e-6 ? 0 : v);
+    // Inspector X/Y/Z align with Unity/Three world axes: X=Blender X, Y=Blender Z (Up), Z=-Blender Y (Front)
+    setNum('tfPosXNum', pl.position?.[0] ?? 0);
+    setNum('tfPosZNum', pl.position?.[2] ?? 0.85);
+    setNum('tfPosYNum', zeroSafe(-(pl.position?.[1] ?? 0)));
+    setNum('tfRotXNum', pl.rotation?.[0] ?? 0);
+    setNum('tfRotZNum', pl.rotation?.[2] ?? 0);
+    setNum('tfRotYNum', zeroSafe(-(pl.rotation?.[1] ?? 0)));
+    setNum('tfScaleXNum', sx);
+    setNum('tfScaleZNum', sz);
+    setNum('tfScaleYNum', sy);
   }
 
   function applyPlacementToScenePart(meshNodeId) {
@@ -612,13 +682,27 @@ export function initViewport3D(hooks) {
     }
   }
 
-  // --- Transform Sliders & Numeric Inputs Binding ---
-  function bindTransformControl(idBase, applyFn) {
-    const rangeEl = document.getElementById(`${idBase}Range`);
-    const numEl = document.getElementById(`${idBase}Num`);
-    const handle = (valStr, source, commitSave) => {
+  // --- Unity-Style Gizmo Mode Toolbar & Numeric Inspector Binding ---
+  stageWrap.querySelectorAll('.vp-cam-btn[data-gizmo]').forEach(btn => {
+    btn.onclick = () => gizmo.setMode(btn.dataset.gizmo);
+  });
+
+  const uniformScaleBtn = document.querySelector('#vpUniformScaleBtn');
+  if (uniformScaleBtn) {
+    uniformScaleBtn.onclick = () => {
+      uniformScaleLock = !uniformScaleLock;
+      uniformScaleBtn.classList.toggle('active', uniformScaleLock);
+      uniformScaleBtn.textContent = uniformScaleLock ? tr('🔗 等比', '🔗 Uniform') : tr('🔓 自由轴', '🔓 Per-Axis');
+      gizmo.setUniformScaleLock(uniformScaleLock);
+    };
+  }
+
+  function bindNumericTransformInput(id, applyFn) {
+    const numEl = document.getElementById(id);
+    if (!numEl) return;
+    const handle = commitSave => {
       if (!selectedMeshNodeId || !partGroups.has(selectedMeshNodeId)) return;
-      const v = Number.parseFloat(valStr);
+      const v = Number.parseFloat(numEl.value);
       if (!Number.isFinite(v)) return;
       const {project} = hooks.get();
       const info = partGroups.get(selectedMeshNodeId);
@@ -629,30 +713,38 @@ export function initViewport3D(hooks) {
         scale: 1,
       };
       applyFn(project.placements[selectedMeshNodeId], v);
-      // Never write back to `rangeEl.value` during its own `input` drag (prevents thumb snapping/jitter)
-      if (source !== 'range' && rangeEl) rangeEl.value = String(v);
-      if (source !== 'num' && numEl) numEl.value = String(Number(v.toFixed(3)));
       applyPlacementToScenePart(selectedMeshNodeId);
-      // Defer disk auto-save until pointer release (`change`) so mid-drag frames stay 100% non-blocking
+      syncTransformInputsFromSelected();
       if (commitSave) hooks.changed();
     };
-    if (rangeEl) {
-      rangeEl.addEventListener('input', e => handle(e.target.value, 'range', false));
-      rangeEl.addEventListener('change', e => handle(e.target.value, 'range', true));
-    }
-    if (numEl) {
-      numEl.addEventListener('input', e => handle(e.target.value, 'num', false));
-      numEl.addEventListener('change', e => handle(e.target.value, 'num', true));
-    }
+    numEl.addEventListener('input', () => handle(false));
+    numEl.addEventListener('change', () => handle(true));
   }
 
-  bindTransformControl('tfScale', (pl, v) => { pl.scale = Math.max(0.02, v); });
-  bindTransformControl('tfPosX', (pl, v) => { pl.position[0] = v; });
-  bindTransformControl('tfPosY', (pl, v) => { pl.position[1] = v; });
-  bindTransformControl('tfPosZ', (pl, v) => { pl.position[2] = v; });
-  bindTransformControl('tfRotX', (pl, v) => { pl.rotation[0] = v; });
-  bindTransformControl('tfRotY', (pl, v) => { pl.rotation[1] = v; });
-  bindTransformControl('tfRotZ', (pl, v) => { pl.rotation[2] = v; });
+  bindNumericTransformInput('tfPosXNum', (pl, v) => { pl.position[0] = v; });
+  bindNumericTransformInput('tfPosZNum', (pl, v) => { pl.position[2] = v; });
+  bindNumericTransformInput('tfPosYNum', (pl, v) => { pl.position[1] = -v; });
+  bindNumericTransformInput('tfRotXNum', (pl, v) => { pl.rotation[0] = v; });
+  bindNumericTransformInput('tfRotZNum', (pl, v) => { pl.rotation[2] = v; });
+  bindNumericTransformInput('tfRotYNum', (pl, v) => { pl.rotation[1] = -v; });
+  bindNumericTransformInput('tfScaleXNum', (pl, v) => {
+    const s = Math.max(0.02, v);
+    if (uniformScaleLock) { pl.scale = packPlacementScale([s, s, s]); return; }
+    const [, by, bz] = normalizePlacementScale(pl.scale);
+    pl.scale = packPlacementScale([s, by, bz]);
+  });
+  bindNumericTransformInput('tfScaleZNum', (pl, v) => {
+    const s = Math.max(0.02, v);
+    if (uniformScaleLock) { pl.scale = packPlacementScale([s, s, s]); return; }
+    const [bx, by] = normalizePlacementScale(pl.scale);
+    pl.scale = packPlacementScale([bx, by, s]);
+  });
+  bindNumericTransformInput('tfScaleYNum', (pl, v) => {
+    const s = Math.max(0.02, v);
+    if (uniformScaleLock) { pl.scale = packPlacementScale([s, s, s]); return; }
+    const [bx, , bz] = normalizePlacementScale(pl.scale);
+    pl.scale = packPlacementScale([bx, s, bz]);
+  });
 
   document.querySelector('#vpResetPartBtn').onclick = () => {
     if (!selectedMeshNodeId || !partGroups.has(selectedMeshNodeId)) return;
@@ -689,7 +781,8 @@ export function initViewport3D(hooks) {
         rotation: [0, 0, 0],
         scale: 1,
       };
-      pl.scale = Number((pl.scale * ratio).toFixed(4));
+      const [sx, sy, sz] = normalizePlacementScale(pl.scale);
+      pl.scale = packPlacementScale([sx * ratio, sy * ratio, sz * ratio]);
       pl.position[0] = Number((pl.position[0] * ratio).toFixed(4));
       pl.position[1] = Number((pl.position[1] * ratio).toFixed(4));
       pl.position[2] = Number(((pl.position[2] - baseMinY) * ratio).toFixed(4));
@@ -879,11 +972,15 @@ export function initViewport3D(hooks) {
     }
   };
 
-  // Click-to-pick part directly in 3D canvas
+  // Capture-phase gizmo grab + click-to-pick part directly in 3D canvas
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
   renderer.domElement.addEventListener('pointerdown', ev => {
     if (ev.button !== 0) return;
+    if (gizmo.handlePointerDown(ev, getSelectedPlacement())) {
+      ev.stopImmediatePropagation();
+      return;
+    }
     const rect = renderer.domElement.getBoundingClientRect();
     pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
     pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
@@ -906,7 +1003,7 @@ export function initViewport3D(hooks) {
         refreshSelectionOutline();
       }
     }
-  });
+  }, {capture: true});
 
   function isRenderLoopAllowed() {
     return (
@@ -922,6 +1019,7 @@ export function initViewport3D(hooks) {
     animateRafId = 0;
     if (!isRenderLoopAllowed()) return;
     controls.update();
+    gizmo.updateScale();
     renderer.render(scene, activeCam);
     if (isRenderLoopAllowed()) {
       animateRafId = requestAnimationFrame(animateFrame);

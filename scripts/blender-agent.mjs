@@ -40,7 +40,8 @@ import {
   validateCommittedGateSchema,
   verifyStagePrerequisites,
 } from './agent-quality.mjs';
-import {artifactStages,modelStages as stages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,partKey,assemblyConfig,readReceipt,readManifest,listReceipts,verifyJoin,uuid} from './agent-route.mjs';
+import {artifactStages,modelStages as stages,allMeshStages,tripoStages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,partKey,assemblyConfig,readReceipt,readManifest,listReceipts,verifyAssemblyMirrorConsistency,verifyJoin,uuid} from './agent-route.mjs';
+import {runTripoSoftPart,runTripoHardRetexture,TripoPausedError} from './agent-tripo.mjs';
 
 const root = fileURLToPath(new URL('../atomic_blender_mcp/', import.meta.url));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -317,7 +318,22 @@ export async function checkpoint(dir, id) {
   const fbxPath = path.join(folder, 'model.fbx');
   const bytes = await fs.readFile(fbxPath);
   checkFBX(bytes);
-  if (record.id !== id || !record.faces || record.sha256 !== hash(bytes)) {
+  const tripo = tripoStages.includes(record.stage);
+  const tripoFinal = record.stage === 'final' && record.tripoModelId && uuid.test(record.parent);
+  if (tripoFinal) {
+    const parent = await readReceipt(dir,record.parent);
+    if (!tripoStages.includes(parent.stage) || parent.sha256 !== record.sha256 ||
+        parent.tripoModelId !== record.tripoModelId || parent.faces !== record.faces) throw Error('Invalid final Tripo source');
+  }
+  if (tripo) {
+    const dependency = record.mirroredFrom || record.viewId;
+    const expected = [...new Set([record.parent,dependency].filter(Boolean))];
+    if (!record.tripoModelId || typeof record.partId !== 'string' || !partKey.test(record.partId) ||
+        !uuid.test(dependency) || (!record.mirroredFrom && !uuid.test(record.parent)) ||
+        expected.some(key => !uuid.test(key) || key === id) || JSON.stringify(record.parents) !== JSON.stringify(expected) ||
+        !(record.faces === null || (Number.isSafeInteger(record.faces) && record.faces > 0))) throw Error('Invalid Tripo checkpoint');
+  }
+  if (record.id !== id || (!record.faces && !((tripo || tripoFinal) && record.faces === null)) || record.sha256 !== hash(bytes)) {
     throw Error('Checkpoint does not match the exported mesh');
   }
   if (Object.hasOwn(record,'topologyStats') &&
@@ -326,6 +342,14 @@ export async function checkpoint(dir, id) {
   }
   const resources = await snapshotResources(folder, record.preview);
   if (JSON.stringify(record.resources) !== JSON.stringify(resources.hashes)) throw Error('Checkpoint script, texture or preview changed');
+  if (tripo && !record.mirroredFrom) {
+    const textureHashes = Object.fromEntries(resources.texturePaths.map(file => {
+      const name = path.basename(file);
+      return [name, resources.hashes[name]];
+    }));
+    if (record.fingerprint !== hash(JSON.stringify({stage:record.stage,sha256:record.sha256,textureHashes})) ||
+        (record.stage === 'tripo_retexture' && !resources.texturePaths.length)) throw Error('Invalid Tripo mesh fingerprint');
+  }
   const reviewPaths = Object.keys(record.reviewHashes || {}).map(name => {
     if (!/^(?:part_review_[1-6]|local_comparison)\.png$/.test(name)) throw Error('Invalid review image name');
     return path.join(folder,name);
@@ -773,6 +797,113 @@ async function references(dir,viewId,partId) {
   return refs;
 }
 
+// Tripo meshes have no Blender score. Validate their actual inputs, including
+// the clay gate, while leaving legacy-only assemblies on the original verifier.
+export async function meshSourceIssue(dir, source, settings, visited = new Set()) {
+  if (source?.stage === 'assembly' && Array.isArray(source.components)) {
+    if (source.components.length > 64) throw Error('Invalid assembly size');
+    const parts = [];
+    for (const c of source.components) parts.push(await readReceipt(dir,c.id));
+    if (parts.some(p => tripoStages.includes(p.stage))) {
+      if (source.parent && !uuid.test(source.parent) || source.parents &&
+          (!Array.isArray(source.parents) || source.parents.some(id => !uuid.test(id) || id === source.id))) {
+        throw Error('Invalid assembly lineage');
+      }
+      const check = await verifyAssemblyMirrorConsistency(source.components,id => readReceipt(dir,id));
+      if (!check.ok) throw Error(check.reason);
+      let issue = null;
+      for (const part of parts) {
+        const asset = await checkpoint(dir,part.id);
+        const failed = await meshSourceIssue(dir,asset,settings,new Set(visited));
+        if (failed?.corruptAudit) return failed;
+        issue ||= failed;
+      }
+      return issue;
+    }
+  }
+  if (!tripoStages.includes(source?.stage)) return qualityIssue(dir,source,settings,visited);
+  if (visited.has(source.id) || visited.size >= MAX_LINEAGE_NODES) throw Error('Invalid Tripo lineage');
+  visited.add(source.id);
+  if (source.mirroredFrom) {
+    const primary = await checkpoint(dir,source.mirroredFrom);
+    if (primary.stage !== source.stage || primary.partId === source.partId || primary.mirroredFrom ||
+        primary.tripoModelId !== source.tripoModelId) throw Error('Invalid mirrored Tripo source');
+    return meshSourceIssue(dir,primary,settings,visited);
+  }
+  const input = await checkpoint(dir,source.parent);
+  const views = await tripoViews(dir,source.stage,source.partId,input);
+  if (views.id !== source.viewId) throw Error('Invalid Tripo view lineage');
+  return input.stage === 'clay' ? qualityIssue(dir,input,settings,visited) : null;
+}
+
+async function tripoViews(dir,stage,partId,input) {
+  const hard = stage === 'tripo_retexture';
+  if (!tripoStages.includes(stage) || !partId || !partKey.test(partId) ||
+      input.partId !== partId || input.stage !== (hard ? 'clay' : 'part_views')) {
+    throw Error('Select the matching part_views or clay checkpoint first');
+  }
+  if (!hard) return input;
+  let cursor = input;
+  const seen = new Set();
+  while (cursor.stage === 'clay') {
+    if (cursor.partId !== partId || seen.has(cursor.id) || seen.size >= MAX_LINEAGE_NODES) throw Error('Invalid clay lineage');
+    seen.add(cursor.id);
+    cursor = await readReceipt(dir,cursor.parent);
+  }
+  if (cursor.stage !== 'part_views' || cursor.partId !== partId || (input.viewId && input.viewId !== cursor.id)) {
+    throw Error('Wrong clay reference scope');
+  }
+  return artifactCheckpoint(dir,cursor.id);
+}
+
+export async function executeTripoStageForBranch({dir,draftDir,run,stage,partId,partName,current,settings,callTripo,assertCurrent}) {
+  if (path.resolve(await branchFolder(dir,run)) !== path.resolve(draftDir) ||
+      (await readSelection(draftDir))?.id !== current?.id) throw Error('Stale Tripo selection');
+  const input = await checkpoint(dir,current?.id);
+  const views = await tripoViews(dir,stage,partId,input);
+  const hard = stage === 'tripo_retexture';
+  if (hard) {
+    const issue = await qualityIssue(dir,input,settings,new Set([randomUUID()]));
+    if (issue) throw Error('Tripo requires approved clay: ' + input.id);
+  }
+  const refs = Object.fromEntries(Object.entries(views.images).map(([angle,name]) => [angle,path.join(dir,views.id,name)]));
+  const blender = process.env.MORPHOGEM_NO_BLENDER === '1' ? null : await findBlender();
+  const renderPreview = blender ? async ({folder,fbxPath}) => {
+    await execute(blender,['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
+      '--python',path.join(root,'lookdev_pipeline.py'),'--','--mode','render_stage','--fbx',fbxPath,
+      '--stage','material','--views','front,iso','--out_dir',folder,
+      '--resolution',auditResolution(),'--samples','12','--agent_snapshot']);
+    return load(path.join(folder,'blender_render_manifest.json'));
+  } : undefined;
+  // Keep remote work out of the workspace lock. Only expose the complete
+  // snapshot once the branch selection and dependencies are still current.
+  const staging = await fs.mkdtemp(path.join(dir,'.tripo-stage-'));
+  let published;
+  try {
+    const generate = hard ? runTripoHardRetexture : runTripoSoftPart;
+    assertCurrent?.();
+    const asset = await generate({dir:staging,draftDir,run,partId,partName,viewId:views.id,refs,
+      sourceClay:hard ? input : undefined,settings:settings ?? {},callTripo,renderPreview});
+    return await withWorkspaceCheckpointLock(dir,async () => {
+      assertCurrent?.();
+      if ((await readSelection(draftDir))?.id !== input.id) throw Error('Stale Tripo selection');
+      await verifyCheckpointDependenciesAlive(dir,asset.parents);
+      const liveInput = await checkpoint(dir,input.id);
+      const liveViews = await tripoViews(dir,stage,partId,liveInput);
+      if (liveInput.sha256 !== input.sha256 || liveViews.fingerprint !== views.fingerprint) throw Error('Tripo inputs changed');
+      assertCurrent?.();
+      await fs.rename(path.join(staging,asset.id),path.join(dir,asset.id));
+      published = asset.id;
+      return (await select(dir,asset.id,run,{returnCommitMeta:true})).asset;
+    });
+  } catch (err) {
+    if (published) await rollbackCreatedCheckpointsSafely({dir,run,ids:[published],err});
+    throw err;
+  } finally {
+    await fs.rm(staging,{recursive:true,force:true});
+  }
+}
+
 async function resolveDesignPath(dir, viewId, partId) {
   if (!viewId || !partId) return '';
   try {
@@ -1160,10 +1291,10 @@ export async function mirrorPartCheckpoint({dir, run, sourceId, partId, partName
   const normAxis = String(axis || 'x').toLowerCase();
   if (!['x', 'y', 'z'].includes(normAxis)) throw Error('Invalid mirrorAxis');
   const source = await checkpoint(dir, sourceId);
-  if (!source.fbxPath || !stages.includes(source.stage)) throw Error('Mirror source must be a verified component mesh');
+  if (!source.fbxPath || !allMeshStages.includes(source.stage)) throw Error('Mirror source must be a verified component mesh');
   const effParentPre = parentId !== undefined ? parentId : (source.parent || null);
   const mirrorSlot = randomUUID();
-  const srcIssue = await qualityIssue(dir, source, policy, new Set([mirrorSlot]));
+  const srcIssue = await meshSourceIssue(dir, source, policy, new Set([mirrorSlot]));
   if (srcIssue && (policy || srcIssue.corruptAudit)) {
     throw Error(qualityMessage(srcIssue, await stageBudget(dir, run, srcIssue.stage, srcIssue.partId, policy || modelSettings())));
   }
@@ -1186,7 +1317,7 @@ export async function mirrorPartCheckpoint({dir, run, sourceId, partId, partName
     try {
       await execute(blender, ['--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
         '--python', path.join(root, 'lookdev_pipeline.py'), '--', '--mode', 'render_stage', '--fbx', fbxPath,
-        '--stage', source.stage, '--views', 'front,iso,iso_back,underside', '--out_dir', folder,
+        '--stage', tripoStages.includes(source.stage) ? 'material' : source.stage, '--views', 'front,iso,iso_back,underside', '--out_dir', folder,
         '--resolution', auditResolution(), '--samples', '12', '--agent_snapshot']);
       ({rendered_views: renders} = await load(file('blender_render_manifest.json')));
     } catch (e) {
@@ -1218,6 +1349,7 @@ export async function mirrorPartCheckpoint({dir, run, sourceId, partId, partName
         id, parent: effParent, parents, partId, partName: partName || partId,
         durationMs: Math.max(0, Date.now() - stepStartedAt),
         mirroredFrom: source.id, mirrorAxis: normAxis, viewId: null,
+        ...(tripoStages.includes(source.stage) && {tripoModelId:source.tripoModelId,surfaceType:source.surfaceType}),
         stage: source.stage, faces: topologyStats?.faces ?? mirrorReport.faces ?? source.faces, topologyStats, score, quality,
         missing: source.missing ?? null, warnings, resources, review: null, reviewHashes: {},
         projection: source.projection || null, createdBy: run, preview: Boolean(renders.iso),
@@ -1553,7 +1685,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     const versions = [];
     for (const r of receipts) {
       let q = null;
-      if (stages.includes(r.stage) || r.stage === 'assembly' || r.stage === 'final') {
+      if (allMeshStages.includes(r.stage) || r.stage === 'assembly' || r.stage === 'final') {
         try {
           const creatorId = typeof r.createdBy === 'string' && uuid.test(r.createdBy) ? r.createdBy : '';
           let creatorPolicy = null;
@@ -1612,7 +1744,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     if (!uuid.test(token)) throw Error('Invalid builder turn');
     const attempt = path.join(draftDir,`attempt-${token}`);
     try {
-      if (['build','coloring','material','assemble'].includes(cmd)) await fs.writeFile(attempt,cmd,{flag:'wx'});
+      if (['build','coloring','material','assemble','tripo-generate','tripo-retexture'].includes(cmd)) await fs.writeFile(attempt,cmd,{flag:'wx'});
       else {
         await fs.stat(attempt);
         throw Error('请等待独立审核 / Stop this turn for independent audit');
@@ -1649,10 +1781,11 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
       throw err;
     }
   }
-  if (!['record','build','coloring','material','assemble','final'].includes(cmd)) throw Error('Expected record, build, coloring, material, assemble, inspect, final, select or status');
+  const tripoStage = cmd === 'tripo-generate' ? 'tripo_mesh' : cmd === 'tripo-retexture' ? 'tripo_retexture' : null;
+  if (!tripoStage && !['record','build','coloring','material','assemble','final'].includes(cmd)) throw Error('Expected record, build, coloring, material, tripo-generate, tripo-retexture, assemble, inspect, final, select or status');
   const manifest = cmd === 'record' ? await readManifest(draftDir,arg) : null;
   if (cmd === 'record' && !artifactStages.includes(manifest?.stage)) throw Error('Invalid artifact stage');
-  const stage = cmd === 'build' ? (arg || 'clay') : cmd === 'assemble' ? 'assembly' : manifest ? manifest.stage : cmd;
+  const stage = cmd === 'build' ? (arg || 'clay') : cmd === 'assemble' ? 'assembly' : manifest ? manifest.stage : tripoStage || cmd;
   if (cmd === 'build' && !stages.includes(stage)) throw Error('Invalid build stage');
   const expected = uuid.test(run) && ['assemble','final'].includes(cmd)
     ? await readManifest(draftDir,`join-${run}.json`).catch(e => { if (e.code !== 'ENOENT') throw e; }) : null;
@@ -1663,7 +1796,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   const retryJob = branch?.jobs && policy && stages.includes(stage) && progress.asset?.stage===stage;
   const nextJob = branch?.jobs?.[progress.lineage.length-(retryJob ? 1 : 0)];
   const whole = ['assembly','final','whole_views','bom'].includes(stage);
-  const requestedPart = manifest?.partId || (cmd === 'build' ? projectionViews : '');
+  const requestedPart = manifest?.partId || (cmd === 'build' ? projectionViews : tripoStage ? arg : '');
   const partId = whole ? '' : requestedPart || nextJob?.partId || branch?.partId || current?.partId || '';
   if (process.env.MORPHOGEM_PART_POOL === run && !expected && !['bom','whole_views'].includes(stage)) {
     const shared = current?.stage === 'whole_views' ? await readReceipt(dir,current.id) : current;
@@ -1739,6 +1872,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
       }
     });
   }
+  if (tripoStage) return executeTripoStageForBranch({dir,draftDir,run,stage,partId,partName,current,settings:policy});
   let viewId = samePart && current ? (['part_views','whole_views'].includes(current.stage) ? current.id : current.viewId) : null;
   let buildRefs, coloringDraft;
   if (cmd === 'build' && stage === 'coloring') {
@@ -1746,7 +1880,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     if (Object.keys(buildRefs).length) coloringDraft = await checkedColoringDraft(draftDir);
   }
   const checkSource = async (source, initialVisited = new Set()) => {
-    const failed = await qualityIssue(dir,source,policy,initialVisited);
+    const failed = await meshSourceIssue(dir,source,policy,initialVisited);
     if (failed && (policy || failed.corruptAudit)) {
       const effPolicy = policy || modelSettings();
       throw Error(qualityMessage(failed,await stageBudget(dir,run,failed.stage,failed.partId,effPolicy)));
@@ -1754,7 +1888,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   };
   const quality = policy && stages.includes(stage) ? await beforeBuild(dir,run,stage,partId,current,policy,cmd) : undefined;
   if (cmd === 'final') {
-    if (!current || ![...stages,'assembly'].includes(current.stage)) throw Error('Select a completed model before finalizing');
+    if (!current || ![...allMeshStages,'assembly'].includes(current.stage)) throw Error('Select a completed model before finalizing');
     const source = await checkpoint(dir,current.id);
     await checkSource(source, new Set([randomUUID()]));
     if (expected) verifyJoin(expected,source.components);
@@ -1855,7 +1989,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   const renderStage = stage === 'assembly' ? 'material' : stage;
   if (cmd === 'assemble') {
     let mirrorOverrides = null;
-    if (branch?.partId && Array.isArray(branch?.components) && current?.id && stages.includes(current.stage)) {
+    if (branch?.partId && Array.isArray(branch?.components) && current?.id && allMeshStages.includes(current.stage)) {
       const currentRec = await readReceipt(dir, current.id);
       await checkSource(currentRec, new Set([id]));
       // Resolve current.id's authoritative BOM lineage strictly via findSingleLineageBom (MAX_LINEAGE_NODES = 256).
@@ -1881,7 +2015,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
                !seenCarrier.has(mirrorCarrier.id) && seenCarrier.size < MAX_LINEAGE_NODES) {
           seenCarrier.add(mirrorCarrier.id);
           const next = await readReceipt(dir, mirrorCarrier.parent).catch(() => null);
-          if (!next || next.partId !== comp.partId || !stages.includes(next.stage)) break;
+          if (!next || next.partId !== comp.partId || !allMeshStages.includes(next.stage)) break;
           mirrorCarrier = next;
         }
         const oldPrimary = (mirrorCarrier?.mirroredFrom && typeof mirrorCarrier.mirroredFrom === 'string' && uuid.test(mirrorCarrier.mirroredFrom))
@@ -2059,5 +2193,5 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   agentCommand(process.env.MORPHOGEM_AGENT_DIR, process.env.MORPHOGEM_AGENT_RUN, ...process.argv.slice(2))
-    .then(data => console.log(JSON.stringify(data))).catch(e => { console.error(e.message); process.exitCode = 1; });
+    .then(data => console.log(JSON.stringify(data))).catch(e => { console.error(e instanceof TripoPausedError ? e.code + ' ' + e.message : e.message); process.exitCode = 1; });
 }

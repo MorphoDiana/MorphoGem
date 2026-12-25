@@ -1,5 +1,6 @@
 export const W = 184, H = 178, DX = W + 52, DY = H + 36;
-const model = ['clay','coloring','material'];
+const legacyModel = ['clay','coloring','material'];
+const model = ['clay','tripo_mesh','coloring','tripo_retexture','material'];
 const order = ['bom','whole_views','part_design','part_views',...model,'assembly','inspect','final'];
 export const editable = r => !!r?.step && !r.step.readOnly && !['inspect','final'].includes(r.stage) && order.includes(r.stage);
 
@@ -33,9 +34,9 @@ export function targetParts(start) {
 
 export function rangeFor(start,rows,partId) {
   if (!editable(start)) return [];
-  const ordinary = model.includes(start.stage) && rows.every(r => !r.step || r.stage === 'inspect' ||
-    (r.step.legacy && r.step.readOnly) || (!r.partId && model.includes(r.stage)));
-  if (ordinary) return model.slice(model.indexOf(start.stage));
+  const ordinary = legacyModel.includes(start.stage) && rows.every(r => !r.step || r.stage === 'inspect' ||
+    (r.step.legacy && r.step.readOnly) || (!r.partId && legacyModel.includes(r.stage)));
+  if (ordinary) return legacyModel.slice(legacyModel.indexOf(start.stage));
   const stages = new Set(descendants(start,start.partId || partId).filter(r => editable(r) || r.stage === 'final').map(row => row.stage));
   if (stages.has('clay') && stages.has('material')) stages.add('coloring');
   return order.slice(order.indexOf(start.stage)).filter(stage => stages.has(stage));

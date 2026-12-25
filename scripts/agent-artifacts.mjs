@@ -159,13 +159,18 @@ function metadata(manifest, parent) {
   const partName = part ? text(manifest.partName,'partName') : '';
   check(Array.isArray(parts) && parts.length <= 64 && (stage === 'bom' ? parts.length > 0 : !parts.length), 'parts');
   const ids = new Set();
-  const bom = parts.map(({id,name,description,mirrorOf,mirrorAxis,mountBase,dimensions:partDims,size,relativeSize,placement}) => {
+  const bom = parts.map(part => {
+    const {id,name,description,mirrorOf,mirrorAxis,mountBase,dimensions:partDims,size,relativeSize,placement} = part;
     checkPartId(id);
     check(!ids.has(id) && (description === undefined || typeof description === 'string'), 'duplicate part or description');
     check(mountBase === undefined || (typeof mountBase === 'string' && mountBase.length <= 240), 'mountBase');
     ids.add(id);
     const item = {id,name:text(name,'part name'),...(description === undefined ? {} : {description}),
       ...(mountBase === undefined ? {} : {mountBase:mountBase.trim()})};
+    if (Object.hasOwn(part, 'surfaceType')) {
+      check(['organic','hard_surface'].includes(part.surfaceType), 'surfaceType must be organic or hard_surface');
+      item.surfaceType = part.surfaceType;
+    }
     if (partDims !== undefined) item.dimensions = checkVec3(partDims, 'part.dimensions', {positive: true});
     if (size !== undefined) {
       check(typeof size === 'number' && Number.isFinite(size) && size > 0 && size <= 10000, 'part.size');
@@ -196,6 +201,8 @@ function metadata(manifest, parent) {
     if (item.mirrorOf) {
       const target = bom.find(p => p.id === item.mirrorOf);
       check(target && !target.mirrorOf, 'mirrorOf must reference a primary BOM part');
+      check(!item.surfaceType || !target.surfaceType || item.surfaceType === target.surfaceType,
+        'mirrorOf surfaceType mismatch');
       if (item.dimensions && target.dimensions) {
         check(item.dimensions.every((d, idx) => Math.abs(d - target.dimensions[idx]) <= Math.max(1e-3, 0.05 * target.dimensions[idx])),
           'mirrorOf dimensions mismatch');

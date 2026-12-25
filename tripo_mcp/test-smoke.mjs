@@ -64,7 +64,7 @@ async function testMgemArchiveAndBilingualPrompts() {
 
   const appRoot = path.resolve(__dirname, '..');
   const files = new Map();
-  const proj = createNewProject({ name: 'MorphoDiana', locale: 'zh-CN' });
+  const proj = createNewProject({ name: 'MorphoDiana', locale: 'zh-CN', preset: 'standard_split' });
 
   // Attach a minimal 1x1 PNG to source_image node and verify .mgem pack/unpack roundtrip
   const png1x1 = Buffer.from(

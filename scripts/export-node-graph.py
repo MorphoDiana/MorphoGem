@@ -12,7 +12,7 @@ import json
 import shutil
 import sys
 import zipfile
-from math import radians
+from math import isfinite, radians
 from pathlib import Path
 import bpy
 from mathutils import Matrix, Vector, Euler
@@ -207,10 +207,15 @@ def run(source_mgem, out_dir, assembly_node_id=''):
             continue
 
         t = (project.get('placements') or {}).get(mn['id'], {'position': [0.0, 0.0, 0.0], 'rotation': [0.0, 0.0, 0.0], 'scale': 1.0})
+        scale = t['scale']
+        axes = scale if isinstance(scale, list) else [scale] * 3
+        if len(axes) != 3 or not all(isfinite(float(v)) for v in axes):
+            raise ValueError('Expected a finite scale or three finite scale components')
+        sx, sy, sz = (max(1e-6, float(v)) for v in axes)
         mat = (
             Matrix.Translation(Vector(t['position']))
             @ Euler([radians(v) for v in t['rotation']], 'XYZ').to_matrix().to_4x4()
-            @ Matrix.Scale(float(t['scale']), 4)
+            @ Matrix.Diagonal((sx, sy, sz, 1.0))
         )
         norm = cand.get('normalization')
         if norm and not norm.get('autoFit') and isinstance(norm.get('offset'), list):

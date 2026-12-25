@@ -1,6 +1,18 @@
 // Project-scoped Blender Agent settings. Null means automatic, not a zero budget.
 export const defaultConcurrency = 4;
 export const topologies = ['auto', 'quad'];
+export const coloringEngines = ['tripo', 'blender'];
+export const tripoQualities = ['high', 'smart'];
+export const tripoTextureSizes = [4096, 8192];
+
+const hybridOptions = {
+  hardSurfaceColoring: coloringEngines,
+  tripoQuality: tripoQualities,
+  tripoTextureSize: tripoTextureSizes,
+  tripoSmartUv: [true, false],
+  tripoPbr: [true, false],
+  tripoRemoveLighting: [false, true],
+};
 export const QUAD_MIN_PCT = 95;
 export const isQuadTopology = s => s?.topology === 'quad';
 
@@ -47,6 +59,13 @@ export function modelSettings(params = {}) {
   if (isQuadTopology(params)) result.topology = 'quad';
   if (result.lowPoly && result.faces && result.lowFaces >= result.faces) {
     throw Error('低模面数须少于高模 / Low-poly target must be below the high-poly target');
+  }
+  for (const [key, choices] of Object.entries(hybridOptions)) {
+    const value = params[key] === undefined ? choices[0] : params[key];
+    if (!choices.includes(value)) {
+      throw Error(`${key}: 仅支持以下值 / Expected one of ${choices.join(', ')}`);
+    }
+    result[key] = value;
   }
   return result;
 }

@@ -29,62 +29,32 @@ function consoleFixture(probe = () => new Promise(noop), hooks = {}) {
   let stream;
   ctx.EventSource = class { constructor() { stream = this; } };
   const src = source('agy-sessions-ui');
-  const ui = vm.runInNewContext(src.slice(src.indexOf('const ALL_TAB_IDS')).replace('export function', 'function') + '\ninitAgySessionsUI(hooks)', ctx);
+  const ui = vm.runInNewContext(src.slice(src.indexOf('export function')).replace('export function', 'function') + '\ninitAgySessionsUI(hooks)', ctx);
   ui.openDrawer('master');
   return {ui, $: ctx.select, emit: payload => stream.onmessage({data: JSON.stringify({stage: 'master', ...payload})})};
 }
 
-test('Blender Agent is opt-in for master chat only and retains the Goal settings', async () => {
+test('unified AI console removes sub-session tabs, Goal controls and mode switcher, and sends hybrid requests directly', async () => {
+  const src = source('agy-sessions-ui');
+  assert.equal(src.includes('id="agyStageTabs"'), false, 'Sub-session tabs must be removed from UI');
+  assert.equal(src.includes('id="agyGoalControlBar"'), false, 'Goal mode controls must be removed from UI');
+  assert.equal(src.includes('id="agyMasterMode"'), false, 'Dual-mode switcher must be removed from UI');
   const calls = [];
-  const {ui, $} = consoleFixture(undefined, {
+  const {ui, $, emit} = consoleFixture(undefined, {
     runAgyMaster: options => calls.push({...options}),
-    runAgyStage: (stage, ids, options) => calls.push({stage, ...options}),
   });
-  const mode = $('#agyMasterMode');
-  const send = async () => {
-    $('#agyFollowupInput').value = '  model  ';
-    await $('#agyFollowupForm').onsubmit({preventDefault: noop});
-  };
-  $('#agyGoalModeToggle').checked = true;
-  $('#agyGoalMaxRoundsSelect').value = '12';
-  $('#agyFreshWorkersToggle').checked = true;
-  await send();
-  assert.deepEqual(calls.pop(), {userMessage: 'model', goalMode: true, maxGoalRounds: 12, freshWorkers: true});
-  mode.value = 'blender';
-  mode.onchange();
-  assert.equal($('#agyGoalControlBar').hidden, false);
-  assert.equal($('#agyGoalMaxRoundsSelect').disabled, false);
-  assert.ok($('#agyFreshWorkersControl').hidden && $('#agyWorkerModelControl').hidden);
-  assert.ok($('#agyQuickDispatchBar').hidden && $('#agyDrawerRunStageBtn').disabled);
-  $('#agyDrawerRunStageBtn').onclick();
-  assert.equal(calls.length, 0);
-  await send();
-  assert.deepEqual(calls.pop(), {userMessage: 'model', blenderAgent: true, goalMode: true, maxGoalRounds: 12});
-  $('#agyGoalModeToggle').checked = false;
-  await send();
-  assert.equal(calls.pop().goalMode, false);
-  ui.setActiveStage('clay');
-  assert.ok($('#agyModeBar').hidden && mode.disabled);
-  await send();
-  assert.deepEqual(calls.pop(), {userMessage: 'model', stage: 'clay'});
-  ui.setActiveStage('master');
-  assert.equal(mode.value, 'blender'); // inspecting a worker does not change workspace
-  ui.syncMasterMode(false);
-  assert.equal(mode.value, 'nodes');
-  assert.equal($('#agyFreshWorkersControl').hidden, false);
-  $('#agyQuickDispatchBar').children[1].onclick();
-  assert.deepEqual(calls.pop(), {intentStage: 'split', goalMode: false, maxGoalRounds: 12, freshWorkers: true});
-  ui.setActiveStage('clay');
-  ui.closeDrawer();
-  ui.syncMasterMode(true);
-  assert.equal(mode.value, 'blender');
-  assert.equal($('#nodeGraphWorkspace').children.find(el => el.id === 'agySessionsDrawer').hidden, true);
-  ui.openDrawer();
-  await send();
-  assert.deepEqual(calls.pop(), {userMessage: 'model', blenderAgent: true, goalMode: false, maxGoalRounds: 12});
+  $('#agyFollowupInput').value = '  build character  ';
+  await $('#agyFollowupForm').onsubmit({preventDefault: noop});
+  assert.deepEqual(calls.pop(), {userMessage: 'build character', blenderAgent: true});
+
+  // Tripo auth pause system message renders actionable Tripo login shortcut button
+  emit({event: 'session-state', session: {stage: 'master', status: 'completed', logs: [{kind: 'error', text: 'TRIPO_AUTH_REQUIRED: please sign in to Tripo'}]}});
+  const log = $('#agyLogViewport');
+  assert.match(log.children[0].children[0].textContent, /TRIPO_AUTH_REQUIRED/);
+  assert.match(log.children[0].children[1].textContent, /Tripo/i);
 });
 
-test('master request isolates Blender headers, skips graph gates for chat and reports actual Goal outcomes', async () => {
+test('master request runs unified hybrid pipeline by default and handles tripo_auth_required pause cleanly', async () => {
   const src = source('studio-app');
   const ctx = browser();
   let headers, toast, goalStatus;
@@ -97,30 +67,33 @@ test('master request isolates Blender headers, skips graph gates for chat and re
     fetch: async (url, options) => {
       if (url !== '/api/agy/master/run') return Response.json({});
       headers = options.headers;
-      return Response.json({goalMode: true, goalRoundsRan: 12, goalStatus});
+      return Response.json({goalMode: true, goalRoundsRan: 4, goalStatus});
     },
   });
   const {runAgyMaster} = vm.runInNewContext(`({${src.slice(src.indexOf('  runAgyMaster: async'), src.indexOf('  runAgyStage: async'))}})`, ctx);
-  const agent = {blenderAgent: true, userMessage: 'model', goalMode: true, maxGoalRounds: 12};
-  for (const [status, expected] of Object.entries({completed: /Completed in 12/, waiting_user: /waiting for your reply/, stalled: /stalled/, max_rounds: /limit of 12/})) {
+  for (const [status, expected] of Object.entries({
+    completed: /Completed in 4|completed in 4/i,
+    waiting_user: /waiting for your reply/i,
+    stalled: /stalled/i,
+    max_rounds: /4 round limit/i,
+    tripo_auth_required: /Tripo sign-in required/i,
+  })) {
     goalStatus = status;
-    await runAgyMaster(agent);
+    await runAgyMaster({userMessage: 'model', blenderAgent: true});
     assert.equal(headers['x-blender-agent'], '1');
     assert.equal(headers['X-Goal-Mode'], '1');
-    assert.equal(headers['X-Goal-Max-Rounds'], '12');
     assert.equal(headers['X-Fresh-Workers'], undefined);
     assert.match(toast, expected);
-    assert.doesNotMatch(toast, /confirmation|node/i);
   }
   for (const overrides of [{blenderAgent: false}, {intentStage: 'split'}, {targetNodeIds: ['part']}]) {
     headers = null;
-    await runAgyMaster({...agent, ...overrides});
+    await runAgyMaster({userMessage: 'model', ...overrides});
     assert.equal(headers['x-blender-agent'], undefined);
     assert.equal(headers['X-Fresh-Workers'], '1');
   }
 });
 
-test('flow feedback starts only a direct Goal branch and never uploads the canvas', async () => {
+test('flow feedback starts a direct refinement branch and never uploads the canvas', async () => {
   const src = source('studio-app');
   const ctx = browser();
   let sent;
@@ -135,10 +108,10 @@ test('flow feedback starts only a direct Goal branch and never uploads the canva
   });
   const {runAgyMaster}=vm.runInNewContext(`({${src.slice(src.indexOf('  runAgyMaster: async'),src.indexOf('  runAgyStage: async'))}})`,ctx);
   const refinement={projectId:'demo',part:'Radar',checkpointId:'id',key:'k',fromStage:'clay',throughStage:'material'};
-  const request={blenderAgent:true,goalMode:true,userMessage:'fix radar',refinement};
+  const request={blenderAgent:true,userMessage:'fix radar',refinement};
   await runAgyMaster(request);
   assert.equal(sent.headers['Content-Type'],'application/json');
-  assert.deepEqual(JSON.parse(sent.body),{...request,locale:'en',maxGoalRounds:8});
+  assert.deepEqual(JSON.parse(sent.body),{...request,goalMode:true,locale:'en',maxGoalRounds:12});
   sent=null;
   ctx.state.project.id='other';
   await assert.rejects(runAgyMaster(request),/Project changed/);
@@ -208,45 +181,19 @@ test('whole-model score action stays in compact mode and routes only complete bl
   }
 });
 
-test('historical dispatch stays read-only even when its logs disappear', async () => {
-  const ctx = browser();
-  const actions = [];
-  ctx.fetch = (url, options) => {
-    if (options?.method === 'POST') actions.push([url,options.body]);
-    return new Promise(noop);
-  };
-  const src = source('agy-sessions-ui');
-  const init = vm.runInNewContext(src.slice(src.indexOf('const ALL_TAB_IDS')).replace('export function', 'function') + '\ninitAgySessionsUI', ctx);
-  const ui = init({runAgyStage: () => actions.push('run'), stopAgyRun: () => actions.push('stop')});
-  // The local configuration endpoint uses POST even for the initial read-only lookup.
-  assert.deepEqual(actions.splice(0), [['/api/ai-config',JSON.stringify({action:'cli-list'})]]);
-  const state = ui.getSessionsState();
-  state.master.logs = [{kind: 'dispatch', stage: 'clay', dispatchId: 'old'}];
-  state.sessions.clay.logs = [{text: 'live'}];
-  state.dispatches.push({id: 'old', stage: 'clay', logs: [{text: 'archived'}]});
-  const $ = ctx.select;
-  ui.openDrawer('master');
-  const log = $('#agyLogViewport');
-  log.children[0].children[0].children[1].onclick();
-  assert.equal(log.children[0].textContent, 'archived');
-  assert.ok($('#agyTurnsBadge').hidden && $('#agyTokensBadge').hidden);
-  state.dispatches = [];
-  ui.openDrawer();
-  assert.match(log.children[0].textContent, /No logs/);
-  $('#agyFollowupInput').value = 'draft';
-  assert.ok($('#agyFollowupInput').disabled);
-  for (const id of ['RunStage', 'Stop', 'Reset']) {
-    const btn = $(`#agyDrawer${id}Btn`);
-    assert.ok(btn.disabled);
-    await btn.onclick();
-  }
-  await $('#agyFollowupForm').onsubmit({preventDefault: noop});
-  assert.deepEqual(actions, []);
-  assert.equal($('#agyFollowupInput').value, 'draft');
-  ui.setActiveStage('clay');
-  assert.equal(log.children[0].textContent, 'live');
-  await $('#agyFollowupForm').onsubmit({preventDefault: noop});
-  assert.deepEqual(actions, ['run']);
+test('unified hybrid default template includes proportion_guide node, source_image, agent_settings and assembly_export', () => {
+  const proj = createNewProject({locale: 'zh-CN'});
+  const g = proj.nodeGraph;
+  assert.equal(g.preset, 'unified_hybrid_pipeline');
+  assert.ok(g.nodes.some(n => n.type === 'source_image'));
+  assert.ok(g.nodes.some(n => n.type === 'proportion_guide'));
+  assert.ok(g.nodes.some(n => n.type === 'agent_settings'));
+  assert.ok(g.nodes.some(n => n.type === 'assembly_export'));
+  const propNode = g.nodes.find(n => n.type === 'proportion_guide');
+  assert.equal(g.proportionSpec.enabled, false);
+  assert.equal(graph.nodeStatus(g, propNode.id).state, 'empty');
+  g.proportionSpec = graph.createProportionSpecFromArchetype('anime_fem_68');
+  assert.equal(graph.nodeStatus(g, propNode.id).state, 'ready');
 });
 
 test('score gauge keeps evaluated stage after auto-advance and refreshes policy in place', () => {

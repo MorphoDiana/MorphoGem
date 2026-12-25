@@ -119,6 +119,11 @@
     <section id="viewport3DWorkspace" class="vp-workspace" aria-label="3D Assembly Viewport">
       <div class="vp-stage-wrap" id="vpCanvasWrap">
         <div class="vp-camera-bar">
+          <div class="vp-cam-group vp-gizmo-group" role="group" aria-label="Transform Gizmo">
+            <button type="button" class="vp-cam-btn active" data-gizmo="translate" data-i18n="gizmoMove" title="世界空间移动 (W) · 按住 Shift 吸附">✥ 移动 (W)</button>
+            <button type="button" class="vp-cam-btn" data-gizmo="rotate" data-i18n="gizmoRotate" title="世界空间旋转 (E) · 按住 Shift 5°吸附">↻ 旋转 (E)</button>
+            <button type="button" class="vp-cam-btn" data-gizmo="scale" data-i18n="gizmoScale" title="缩放：拖拽中心白块等比缩放，拖拽三轴独立缩放 (R)">⤢ 缩放 (R)</button>
+          </div>
           <div class="vp-cam-group">
             <button type="button" class="vp-cam-btn active" data-cam="orbit" data-i18n="camOrbit">自由透视</button>
             <button type="button" class="vp-cam-btn" data-cam="front" data-i18n="camFront">正视</button>
@@ -176,45 +181,34 @@
 
         <div class="vp-card" id="vpTransformCard">
           <div class="vp-card-head">
-            <strong id="vpSelectedPartTitle" data-i18n="vpTransformTitle">✥ 选中部件空间微调</strong>
-            <button type="button" id="vpResetPartBtn" class="ng-btn" data-i18n="vpResetPart">重置</button>
+            <strong id="vpSelectedPartTitle" data-i18n="vpTransformTitle">✥ 选中部件空间变换</strong>
+            <div style="display:flex;gap:4px;align-items:center">
+              <button type="button" id="vpUniformScaleBtn" class="ng-btn active" title="缩放时是否锁定三轴等比缩放" data-i18n="vpUniformLock">🔗 等比</button>
+              <button type="button" id="vpResetPartBtn" class="ng-btn" data-i18n="vpResetPart">重置</button>
+            </div>
           </div>
-          <div class="vp-transform-grid" id="vpTransformControls">
-            <label class="vp-slider-row">
-              <span data-i18n="tfScale">等比缩放</span>
-              <input type="range" id="tfScaleRange" min="0.10" max="2.50" step="0.002" value="1">
-              <input type="number" id="tfScaleNum" min="0.02" max="10" step="0.005" value="1">
-            </label>
-            <label class="vp-slider-row">
-              <span data-i18n="tfPosX">左右 X (m)</span>
-              <input type="range" id="tfPosXRange" min="-1.00" max="1.00" step="0.001" value="0">
-              <input type="number" id="tfPosXNum" min="-10" max="10" step="0.001" value="0">
-            </label>
-            <label class="vp-slider-row">
-              <span data-i18n="tfPosZ">高低 Z (m)</span>
-              <input type="range" id="tfPosZRange" min="-0.30" max="2.20" step="0.001" value="0.85">
-              <input type="number" id="tfPosZNum" min="-10" max="10" step="0.001" value="0.85">
-            </label>
-            <label class="vp-slider-row">
-              <span data-i18n="tfPosY">前后 Y (m)</span>
-              <input type="range" id="tfPosYRange" min="-1.00" max="1.00" step="0.001" value="0">
-              <input type="number" id="tfPosYNum" min="-10" max="10" step="0.001" value="0">
-            </label>
-            <label class="vp-slider-row">
-              <span data-i18n="tfRotX">俯仰 Rx (°)</span>
-              <input type="range" id="tfRotXRange" min="-180" max="180" step="0.5" value="0">
-              <input type="number" id="tfRotXNum" min="-360" max="360" step="0.5" value="0">
-            </label>
-            <label class="vp-slider-row">
-              <span data-i18n="tfRotY">侧倾 Ry (°)</span>
-              <input type="range" id="tfRotYRange" min="-180" max="180" step="0.5" value="0">
-              <input type="number" id="tfRotYNum" min="-360" max="360" step="0.5" value="0">
-            </label>
-            <label class="vp-slider-row">
-              <span data-i18n="tfRotZ">水平旋转 Rz (°)</span>
-              <input type="range" id="tfRotZRange" min="-180" max="180" step="0.5" value="0">
-              <input type="number" id="tfRotZNum" min="-360" max="360" step="0.5" value="0">
-            </label>
+          <div class="vp-gizmo-hint" data-i18n="vpGizmoHint">
+            在 3D 视口内直接拖拽世界空间手柄操作：W 移动 · E 旋转 · R 缩放（Shift 吸附 · Esc 取消）
+          </div>
+          <div class="vp-transform-grid vp-unity-inspector" id="vpTransformControls">
+            <div class="vp-vec3-row">
+              <span class="vp-vec3-label" data-i18n="tfPos">位置 (m)</span>
+              <label class="vp-axis-box axis-x"><span>X</span><input type="number" id="tfPosXNum" min="-20" max="20" step="0.005" value="0"></label>
+              <label class="vp-axis-box axis-y"><span>Y</span><input type="number" id="tfPosZNum" min="-20" max="20" step="0.005" value="0.85" title="世界高度 (Blender Z)"></label>
+              <label class="vp-axis-box axis-z"><span>Z</span><input type="number" id="tfPosYNum" min="-20" max="20" step="0.005" value="0" title="前后景深 (Blender Y)"></label>
+            </div>
+            <div class="vp-vec3-row">
+              <span class="vp-vec3-label" data-i18n="tfRot">旋转 (°)</span>
+              <label class="vp-axis-box axis-x"><span>X</span><input type="number" id="tfRotXNum" min="-360" max="360" step="1" value="0"></label>
+              <label class="vp-axis-box axis-y"><span>Y</span><input type="number" id="tfRotZNum" min="-360" max="360" step="1" value="0" title="水平旋转 (Blender Rz)"></label>
+              <label class="vp-axis-box axis-z"><span>Z</span><input type="number" id="tfRotYNum" min="-360" max="360" step="1" value="0" title="侧倾 (Blender Ry)"></label>
+            </div>
+            <div class="vp-vec3-row">
+              <span class="vp-vec3-label" data-i18n="tfScaleVec">缩放</span>
+              <label class="vp-axis-box axis-x"><span>X</span><input type="number" id="tfScaleXNum" min="0.02" max="20" step="0.01" value="1"></label>
+              <label class="vp-axis-box axis-y"><span>Y</span><input type="number" id="tfScaleZNum" min="0.02" max="20" step="0.01" value="1" title="高度缩放 (Blender Sz)"></label>
+              <label class="vp-axis-box axis-z"><span>Z</span><input type="number" id="tfScaleYNum" min="0.02" max="20" step="0.01" value="1" title="景深缩放 (Blender Sy)"></label>
+            </div>
           </div>
         </div>
 

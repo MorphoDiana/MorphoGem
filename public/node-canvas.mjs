@@ -185,8 +185,8 @@ export function initNodeCanvas(hooks) {
       <div class="ng-toolbar-group">
         <button type="button" id="ngGalleryBtn" class="ng-btn cyan" title="同屏展开全角色所有拆分件与正交多视图效果图总览画廊">🖼️ 效果总览</button>
         <button type="button" id="ngBlenderMcpBtn" class="ng-btn emerald" title="查看本机 agy CLI 与 Blender 本地引擎运行状态">🔧 本地引擎</button>
-        <button type="button" id="ngAgySessionsBtn" class="ng-btn cyan" title="打开软件内 AI 主控会话面板：统一对话调度并按需派发专职子会话制作资源">🧠 AI 主控会话</button>
-        <button type="button" id="ngRequestViews" class="ng-btn primary">🧠 主会话派发：拆分图</button>
+        <button type="button" id="ngAgySessionsBtn" class="ng-btn cyan" title="打开统一 AI 建模助手面板（柔体→Tripo · 硬表面→Blender白模+Tripo上色）">🧠 AI 建模助手</button>
+        <button type="button" id="ngRequestViews" class="ng-btn primary">✨ 启动综合建模</button>
       </div>
     </div>
     <div class="ng-exec-banner" id="ngExecBanner" hidden>
@@ -370,7 +370,7 @@ export function initNodeCanvas(hooks) {
       <button type="button" id="bmcpOpenSettingsBtn" class="ng-btn primary">⚙ 配置 agy CLI 与路径</button>
       <button type="button" id="bmcpOpenSessionsBtn" class="ng-btn">🧠 打开 AI 主控台</button>
     </div>
-    <div style="font-size:11.5px;color:#94a3b8;margin-bottom:6px">全流程由单一「AI 主控会话」统一调度，并按需通过 <code>agy-dispatch-cli.mjs</code> 与 <code>blender-ops-cli.mjs</code> 派发独立子会话制作/评测资源：</div>
+    <div style="font-size:11.5px;color:#94a3b8;margin-bottom:6px">综合流程由统一 AI 助手自动协调本机 BlenderMCP（硬表面白模）与 Tripo Studio（柔体建模与全局上色）：</div>
     <pre id="bmcpJsonPre" style="margin:0;padding:10px;border-radius:8px;background:#070b14;border:1px solid rgba(148,163,184,0.22);color:#a5f3fc;font-size:11px;overflow:auto;max-height:190px"></pre>
     <div class="dialog-actions" style="margin-top:12px;justify-content:flex-end">
       <button type="button" id="bmcpDoneBtn" class="ng-btn">关闭</button>
@@ -1612,18 +1612,19 @@ export function initNodeCanvas(hooks) {
   function refreshTemplateSelect() {
     const sel = $('#ngTemplateSelect');
     if (!sel) return;
-    const activePreset = currentGraph()?.preset || 'standard_split';
+    const activePreset = currentGraph()?.preset || 'unified_hybrid_pipeline';
     sel.replaceChildren();
 
     const grpBuiltin = document.createElement('optgroup');
     grpBuiltin.label = tr('内置标准模板', 'Built-in Templates');
     const builtins = [
-      ['blender_mcp_auto_pipeline', tr('🧊 模板：整机六视图 → 自动拆件审计 → 六视图 → 三阶建模闭环（推荐）', '🧊 Template: Whole-Model 6-Views → Auto-Split Audit → Part 6-Views → 3-Stage Scored Loop (Recommended)')],
-      ['split_refine_pipeline', tr('模板：先拆件细化 → 再多视图（硬表面/精细迭代）', 'Template: Part Split & Refine → Multi-View (Hard-Surface / Iterative)')],
-      ['standard_split', tr('模板：角色标准拆分（裸脸 + 头发 + 身体 · 可选 Tripo）', 'Template: Standard Character Split (Face + Hair + Body · Optional Tripo)')],
-      ['deluxe_composite', tr('模板：豪华多件复合（6 部件 · 可选 Tripo）', 'Template: Deluxe 6-Part Composite (Optional Tripo)')],
-      ['mask_custom_split', tr('模板：Mask 遮罩精准拆件（主立绘 + Mask）', 'Template: Mask-Guided Part Extraction (Concept + Mask)')],
-      ['single_prop', tr('模板：自由单件 / 道具', 'Template: Standalone Prop / Weapon')],
+      ['unified_hybrid_pipeline', tr('✨ 综合流程：智能拆件（柔体→Tripo · 硬表面→Blender白模+Tripo上色 · 推荐）', '✨ Unified Hybrid: Smart Split (Soft→Tripo · Hard→Blender Clay+Tripo · Recommended)')],
+      ['blender_mcp_auto_pipeline', tr('🧊 高级节点：整机六视图 → 自动拆件审计 → 六视图 → 三阶建模闭环', '🧊 Advanced Nodes: Whole 6-Views → Auto-Split Audit → Part 6-Views → Scored Loop')],
+      ['split_refine_pipeline', tr('高级节点：先拆件细化 → 再多视图', 'Advanced Nodes: Part Split & Refine → Multi-View')],
+      ['standard_split', tr('角色标准三件套（裸脸 + 头发 + 身体 · 手动 Tripo）', 'Standard Character Split (Face + Hair + Body · Manual Tripo)')],
+      ['deluxe_composite', tr('豪华多件复合（6 部件 · 手动 Tripo）', 'Deluxe 6-Part Composite (Manual Tripo)')],
+      ['mask_custom_split', tr('Mask 遮罩精准拆件（主立绘 + Mask）', 'Mask-Guided Part Extraction (Concept + Mask)')],
+      ['single_prop', tr('自由单件 / 道具', 'Standalone Prop / Weapon')],
     ];
     for (const [val, text] of builtins) {
       const opt = document.createElement('option');
@@ -1661,7 +1662,7 @@ export function initNodeCanvas(hooks) {
     }
 
     const exists = [...sel.querySelectorAll('option')].some(o => o.value === activePreset);
-    sel.value = exists ? activePreset : 'standard_split';
+    sel.value = exists ? activePreset : 'unified_hybrid_pipeline';
 
     // Sync New Project dialog's template dropdown with Mod templates too!
     const newProjSel = document.querySelector('#newProjectGraphPreset');
@@ -1814,30 +1815,7 @@ export function initNodeCanvas(hooks) {
     }
     if (reqBtn) {
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      const g = currentGraph();
-      const sel = selectAgyStageExecution(g, null);
-      if (sel.awaitConfirm) {
-        const cnt = sel.pendingConfirmNodes?.length || 1;
-        reqBtn.textContent = tr(`✓ 请先确认拆件定稿 (${cnt})`, `✓ Confirm Split Designs (${cnt})`);
-      } else if (sel.stage === 'split') {
-        reqBtn.textContent = tr('🧠 主会话派发：拆分图', '🧠 Dispatch: Split');
-      } else if (sel.stage === 'views') {
-        reqBtn.textContent = tr('🧠 主会话派发：做视图', '🧠 Dispatch: Views');
-      } else if (sel.stage === 'clay') {
-        reqBtn.textContent = sel.subStage === 'clay_assembly'
-          ? tr('🧠 主会话派发：白模拼接', '🧠 Dispatch: Clay Fit')
-          : tr('🧠 主会话派发：做白模', '🧠 Dispatch: Clay');
-      } else if (sel.stage === 'uv_coloring') {
-        reqBtn.textContent = tr('🧠 主会话派发：上色展UV', '🧠 Dispatch: UV & Color');
-      } else if (sel.stage === 'scoring') {
-        reqBtn.textContent = sel.subStage === 'views_audit'
-          ? tr('🧠 主会话派发：多视结构打分', '🧠 Dispatch: Views Audit')
-          : sel.subStage === 'split_audit'
-            ? tr('🧠 主会话派发：拆分结构打分', '🧠 Dispatch: Split Audit')
-            : tr('🧠 主会话派发：打分', '🧠 Dispatch: Scoring');
-      } else {
-        reqBtn.textContent = tr('🧠 AI 主控智能推进', '🧠 Master Auto-Advance');
-      }
+      reqBtn.textContent = tr('✨ 启动综合建模', '✨ Start Hybrid Build');
     }
     syncExecBanner();
   }
@@ -2323,9 +2301,10 @@ export function initNodeCanvas(hooks) {
       });
     }
 
-    // 3. Individual Atomic Nodes (BlenderMCP & Auto-Split prioritized; Tripo demoted to optional)
+    // 3. Individual Atomic Nodes (Unified hybrid flow first)
     const nodeEntries = [
-      ['agent_settings',tr('Agent 建模配置','Agent model settings'),tr('拆件数、高模面数、四边面拓扑与低模配置','Part count, high-poly budget, quad topology and optional low-poly'),'agent configuration faces topology quad 四边面 配置 拓扑 面数 低模 高模'],
+      ['proportion_guide', tr('🧍 人体比例参考（可选）', '🧍 Human Proportion Guide (Optional)'), tr('可视化头身比/肩腰胯比例节点：人形角色启用约束视图，非人形道具/建筑自动跳过', 'Parametric body proportion node for humanoid views; auto-skipped for non-humanoid props/buildings'), 'proportion human ratio mannequin body 头身比 体型 人体 比例'],
+      ['agent_settings',tr('⚙ 综合建模配置','⚙ Unified Model Settings'),tr('拆件数、柔体 Tripo 质量、硬表面上色通道、高模面数、四边面拓扑与低模配置','Part count, Tripo soft-body quality, hard-surface coloring channel, faces, quad topology and low-poly'),'agent configuration faces topology quad tripo 四边面 配置 拓扑 面数 低模 高模 上色'],
       ['auto_split', '🧩 AI 自动拆件规划 (BOM)', '分析主立绘并自动拆出独立部件清单，一键派生下游拆件→确认→六视图→BlenderMCP建模打分链', 'auto split bom parts 自动拆件 规划 拆解清单'],
       ['part_design', '✨ 拆分件与设计细化（含确认门控）', '独立拆出单个部件并支持多轮设计细化（v1/v2…），手动确认定稿后再解锁下游多视图', 'part design split refine confirm hard surface 拆分件 细化 确认 迭代 硬表面 武器 护甲 部件'],
       ['part_views', '✂️ 部件正交六/四视图拆图', '锁定上游细化母版生成正/左/右/背/顶/底正交蓝图（支持 Mask 遮罩边界）', 'part views split mask 拆图 部件 六视图 四视图 遮罩'],
@@ -4924,6 +4903,85 @@ export function initNodeCanvas(hooks) {
   function buildNodeBody(g, node) {
     const body = document.createElement('div');
     body.className = 'ng-body';
+    if (node.type === 'proportion_guide') {
+      const ps = ensureGraphProportionSpec(g);
+      const miniCard = document.createElement('div');
+      miniCard.className = 'ng-prop-mini-card';
+      miniCard.dataset.compactKeep = '1';
+      miniCard.title = tr('点击打开可视化体型比例设计器', 'Click to open Body Proportion Designer');
+
+      const miniCvs = document.createElement('canvas');
+      miniCvs.className = 'ng-prop-mini-canvas';
+      miniCvs.width = 136;
+      miniCvs.height = 136;
+      drawProportionMannequinToCanvas(miniCvs, ps, {size: 136, theme: 'light', showLabels: false});
+
+      const infoCol = document.createElement('div');
+      infoCol.style.cssText = 'display:flex;flex-direction:column;gap:4px;min-width:0;flex:1';
+      const statusTitle = document.createElement('strong');
+      statusTitle.style.cssText = 'font-size:12px;color:#f0fdfa';
+      statusTitle.textContent = ps.enabled
+        ? tr(`${ps.headRatio} 头身 · 已启用`, `${ps.headRatio}H · Active`)
+        : tr('保持原画比例（默认）', 'Keep Source Ratio (Default)');
+      const subText = document.createElement('span');
+      subText.style.cssText = 'font-size:10.5px;color:#94a3b8;line-height:1.35';
+      subText.textContent = ps.enabled
+        ? formatProportionSummary(ps, isEn())
+        : tr('人物可切换头身比约束视图；非人形道具/载具/建筑自动跳过', 'Enable for humanoid ratio guidance; auto-skipped for props/vehicles/buildings');
+      infoCol.append(statusTitle, subText);
+      miniCard.append(miniCvs, infoCol);
+      miniCard.onclick = ev => {
+        ev.stopPropagation();
+        openProportionStudio({autoEnableIfOff: true});
+      };
+      body.append(miniCard);
+
+      const archField = document.createElement('label');
+      archField.className = 'ng-field';
+      archField.innerHTML = `<span>${tr('快速体型预设', 'Proportion Preset')}</span>`;
+      const archSel = document.createElement('select');
+      archSel.className = 'ng-select';
+      archSel.style.width = '100%';
+      for (const preset of PROPORTION_ARCHETYPES) {
+        const opt = document.createElement('option');
+        opt.value = preset.id;
+        opt.textContent = tr(preset.zh, preset.en);
+        archSel.append(opt);
+      }
+      archSel.value = ps.enabled ? (PROPORTION_ARCHETYPES.some(a => a.id === ps.archetype) ? ps.archetype : 'custom') : 'keep';
+      archSel.onchange = ev => {
+        ev.stopPropagation();
+        const val = archSel.value;
+        if (val === 'custom') {
+          openProportionStudio({autoEnableIfOff: true});
+          return;
+        }
+        pushUndo();
+        g.proportionSpec = createProportionSpecFromArchetype(val);
+        ensureGraphProportionSpec(g);
+        hooks.changed();
+        window.dispatchEvent(new CustomEvent('morphogem-ratio-changed', {
+          detail: {ratio: g.proportionSpec.enabled ? g.proportionSpec.headRatio : null, spec: g.proportionSpec},
+        }));
+        render();
+      };
+      archField.append(archSel);
+      body.append(archField);
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'ng-btn cyan';
+      editBtn.dataset.compactKeep = '1';
+      editBtn.style.justifyContent = 'center';
+      editBtn.textContent = tr('🧍 展开精调头身比与肩腰胯…', '🧍 Customize Head/Body Proportions...');
+      editBtn.onclick = ev => {
+        ev.stopPropagation();
+        openProportionStudio({autoEnableIfOff: true});
+      };
+      body.append(editBtn);
+      return body;
+    }
+
     if (node.type === 'agent_settings') {
       body.append(settingsCard(g,node,{
         busy:Boolean(hooks.session?.()?.isRequestingViews?.()), toast:hooks.toast,
@@ -5321,7 +5379,7 @@ export function initNodeCanvas(hooks) {
       reqBomBtn.dataset.allowWhenLocked = '1';
       reqBomBtn.style.justifyContent = 'center';
       reqBomBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      reqBomBtn.textContent = tr('🧠 主会话派发：拆分图 (BOM)', '🧠 Dispatch Split (BOM)');
+      reqBomBtn.textContent = tr('🧠 AI 拆分图 (BOM)', '🧠 AI Split (BOM)');
       reqBomBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'split', targetNodeIds: [node.id]});
 
       const spawnBtn = document.createElement('button');
@@ -5666,9 +5724,9 @@ export function initNodeCanvas(hooks) {
       singleReqBtn.style.justifyContent = 'center';
       singleReqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       singleReqBtn.textContent = hasDesign
-        ? tr('🧠 主会话派发：细化此件', '🧠 Dispatch Part Refine')
-        : tr('🧠 主会话派发：独立拆件', '🧠 Dispatch Part Split');
-      singleReqBtn.title = tr('通知 AI 主控会话派发「拆分图」子会话执行拆件或细化', 'Ask Master AI to dispatch a Split/Refine worker for this node');
+        ? tr('🧠 AI 细化此件', '🧠 AI Refine Part')
+        : tr('🧠 AI 独立拆件', '🧠 AI Split Part');
+      singleReqBtn.title = tr('通知 AI 助手执行该节点的拆件或细化', 'Ask AI assistant to split or refine this node');
       singleReqBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'split', targetNodeIds: [node.id]});
 
       const upBtn = document.createElement('button');
@@ -5763,7 +5821,7 @@ export function initNodeCanvas(hooks) {
         scoreSplitBtn.dataset.allowWhenLocked = '1';
         scoreSplitBtn.style.justifyContent = 'center';
         scoreSplitBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-        scoreSplitBtn.textContent = tr('🎯 主会话派发：拆分结构打分', '🎯 Dispatch Split Audit');
+        scoreSplitBtn.textContent = tr('🎯 AI 拆分结构打分', '🎯 AI Split Audit');
         scoreSplitBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'scoring', targetNodeIds: [node.id]});
         body.append(scoreSplitBtn);
       }
@@ -5790,9 +5848,9 @@ export function initNodeCanvas(hooks) {
         runDownBtn.dataset.allowWhenLocked = '1';
         runDownBtn.style.justifyContent = 'center';
         runDownBtn.disabled = !hasDesign || Boolean(hooks.session?.()?.isRequestingViews?.());
-        runDownBtn.textContent = tr('🧠 满意 · 派发下游做视图', '📐 Approved · Dispatch Views');
+        runDownBtn.textContent = tr('🧠 满意 · 生成下游视图', '📐 Approved · Generate Views');
         runDownBtn.title = hasDesign
-          ? tr('由主控会话派发「做视图」子会话生成下游正交四视图', 'Dispatch Views worker for downstream nodes via Master AI')
+          ? tr('由 AI 助手生成下游正交四视图', 'Generate downstream orthographic 4-views via AI assistant')
           : tr('请先完成拆件/细化后再生成下游四视图', 'Complete split/refinement first');
         runDownBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'views', targetNodeIds: connectedDownViews.map(v => v.id)});
 
@@ -6126,8 +6184,8 @@ export function initNodeCanvas(hooks) {
       singleReqBtn.dataset.allowWhenLocked = '1';
       singleReqBtn.style.justifyContent = 'center';
       singleReqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      singleReqBtn.textContent = tr('🧠 主会话派发：做视图', '🧠 Dispatch Views Worker');
-      singleReqBtn.title = tr('通过 AI 主控会话派发「做视图」独立子会话生成当前节点多视图', 'Dispatch Views worker for this node via Master AI');
+      singleReqBtn.textContent = tr('🧠 AI 生成视图', '🧠 AI Generate Views');
+      singleReqBtn.title = tr('通过 AI 助手生成当前节点的多角度正交视图', 'Generate multi-angle orthographic views for this node via AI assistant');
       singleReqBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'views', targetNodeIds: [node.id]});
 
       const exportNodeBtn = document.createElement('button');
@@ -6226,7 +6284,7 @@ export function initNodeCanvas(hooks) {
           ? tr(`整机评分 · 等待视图 (${loadedViewCount}/${keys.length})`, `Whole-model audit · Waiting (${loadedViewCount}/${keys.length})`)
           : isWholeBlueprint
             ? (vaFresh ? tr('🎯 重新评分：整机正交多视图', '🎯 Re-score whole-model views') : tr('🎯 整机正交多视图评分', '🎯 Score whole-model views'))
-            : tr('🎯 主会话派发：多视结构打分', '🎯 Dispatch Views Audit');
+            : tr('🎯 AI 多视结构打分', '🎯 AI Views Audit');
         scoreViewsBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'scoring', targetNodeIds: [node.id]});
         body.append(scoreViewsBtn);
 
@@ -6483,10 +6541,10 @@ export function initNodeCanvas(hooks) {
       const isUvStage = stage === 'coloring' || stage === 'material';
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       reqBtn.textContent = stage === 'clay_assembly'
-        ? tr('🧠 主会话派发：白模预拼接', '🧠 Dispatch Clay Assembly')
+        ? tr('🧠 AI 白模预拼接', '🧠 AI Clay Assembly')
         : isUvStage
-          ? tr('🧠 主会话派发：上色展UV', '🧠 Dispatch UV & Coloring')
-          : tr('🧠 主会话派发：做白模', '🧠 Dispatch Clay Model');
+          ? tr('🧠 AI 上色展UV', '🧠 AI UV & Coloring')
+          : tr('🧠 AI 生成白模', '🧠 AI Clay Model');
       reqBtn.onclick = () => hooks.runAgyMaster?.({intentStage: isUvStage ? 'uv_coloring' : 'clay', targetNodeIds: [node.id]});
       body.append(reqBtn);
 
@@ -6751,8 +6809,8 @@ export function initNodeCanvas(hooks) {
       loopBtn.dataset.allowWhenLocked = '1';
       loopBtn.style.justifyContent = 'center';
       loopBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      loopBtn.textContent = tr('🧠 主会话派发：打分', '🧠 Dispatch Scoring');
-      loopBtn.title = tr('由 AI 主控会话派发「打分」只读子会话完成定量评分与视觉审计', 'Dispatch Scoring worker for quantitative render & read-only audit via Master AI');
+      loopBtn.textContent = tr('🎯 AI 视觉打分', '🎯 AI Visual Score');
+      loopBtn.title = tr('执行定量渲染打分与独立视觉审计', 'Run quantitative render scoring & independent visual audit');
       loopBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'scoring', targetNodeIds: [node.id]});
       btnRow.append(localBtn, loopBtn);
       body.append(btnRow);
@@ -6764,8 +6822,8 @@ export function initNodeCanvas(hooks) {
       autoLoopBtn.dataset.compactKeep = '1';
       autoLoopBtn.style.justifyContent = 'center';
       autoLoopBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      autoLoopBtn.textContent = tr('🎯 Goal 自动闭环达标 (每次新会话)', '🎯 Goal Auto-Loop (Fresh Sessions)');
-      autoLoopBtn.title = tr('主控与建模/打分会话循环迭代：每次建模、上色与打分均以全新净会话运行直至达到分数阈值', 'Run autonomous modeling <-> scoring closed-loop using brand-new isolated sessions per iteration until threshold passes');
+      autoLoopBtn.textContent = tr('🔄 自动迭代直至达标', '🔄 Auto-Iterate Until Passed');
+      autoLoopBtn.title = tr('自动建模与独立打分迭代直至达到分数阈值', 'Run autonomous modeling <-> scoring iterations until threshold passes');
       autoLoopBtn.onclick = () => void hooks.runAgyClosedLoop?.(node.id);
       body.append(autoLoopBtn);
 
@@ -7333,7 +7391,7 @@ export function initNodeCanvas(hooks) {
       aiFitBtn.dataset.allowWhenLocked = '1';
       aiFitBtn.style.justifyContent = 'center';
       aiFitBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      aiFitBtn.textContent = tr('🧠 主会话派发：白模拼接', '🧠 Dispatch Clay Assembly');
+      aiFitBtn.textContent = tr('🧠 AI 白模拼接', '🧠 AI Clay Assembly');
       aiFitBtn.onclick = () => hooks.runAgyMaster?.({intentStage: 'clay', targetNodeIds: [node.id]});
       body.append(aiFitBtn);
 
@@ -8666,19 +8724,20 @@ export function initNodeCanvas(hooks) {
   if (agySessBtn) agySessBtn.onclick = () => hooks.toggleAgyDrawer?.();
   $('#ngRequestViews').onclick = () => {
     const g = currentGraph();
-    const sel = selectAgyStageExecution(g, null);
-    if (sel.awaitConfirm && sel.pendingConfirmNodes?.length) {
-      selectedNodeIds.clear();
-      for (const pn of sel.pendingConfirmNodes) selectedNodeIds.add(pn.id);
-      updateSelectionVisuals();
-      fitCanvas(true);
-      hooks.toast(tr(
-        `⏳ 还有 ${sel.pendingConfirmNodes.length} 个拆分件等待确认定稿！请先检视细化图并点击卡片上的「✓ 确认此拆分件定稿」以解锁下游多视图。`,
-        `⏳ ${sel.pendingConfirmNodes.length} split part(s) awaiting confirmation! Click "Confirm Part Design" on the highlighted node(s) to unlock multi-views.`
-      ), 5200);
+    const src = g.nodes.find(n => n.type === 'source_image');
+    if (!src?.data?.image?.sha256) {
+      hooks.openAgyDrawer?.('master');
+      hooks.toast(tr('请先上传主立绘，然后在右侧 AI 助手中输入建模需求即可启动综合流程！', 'Upload concept art first, then enter your build request in the AI Assistant drawer!'), 4800);
       return;
     }
-    hooks.requestGraphViews(null);
+    hooks.openAgyDrawer?.('master');
+    hooks.runAgyMaster?.({
+      userMessage: tr(
+        '请根据当前主立绘自动拆件并完成 3D 建模（柔体四视图直连 Tripo，硬表面走 BlenderMCP 出白模后送 Tripo 上色），并将全部部件汇入合并模型视口。',
+        'Decompose the source concept art and build all 3D parts (soft/organic views to Tripo; hard-surface BlenderMCP clay then Tripo retexture) and publish all parts to the 3D Assembly Viewport.'
+      ),
+      blenderAgent: true,
+    });
   };
   $('#ngExecViewPrompt').onclick = () => hooks.session?.()?.reopenPromptDialog?.();
   $('#ngExecCancel').onclick = () => void unlockSpecificNodes([]);

@@ -171,7 +171,7 @@ export async function unzip(input, {maxBytes = 1536 * 1024 * 1024, maxEntries = 
   return out;
 }
 
-export function createNewProject({name = '', locale = 'zh-CN', preset = 'outfit_hair_body'} = {}) {
+export function createNewProject({name = '', locale = 'zh-CN', preset = 'unified_hybrid_pipeline'} = {}) {
   const normLoc = normalizeLocale(locale);
   const now = new Date().toISOString();
   const project = {

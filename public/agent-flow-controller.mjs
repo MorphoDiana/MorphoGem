@@ -155,7 +155,7 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSett
     },
   });
   function label() {
-    button.textContent = panel.hidden ? tr('◇ Agent 流程','◇ Agent flow') : tr('← 返回节点图','← Back to graph');
+    button.textContent = panel.hidden ? tr('◇ 执行进度图','◇ Progress flow') : tr('← 返回节点画布','← Back to canvas');
     button.setAttribute('aria-pressed',String(!panel.hidden));
   }
   function publish(data) {

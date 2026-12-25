@@ -11,6 +11,7 @@ import {
   resolveQuality,
   validateCommittedGateSchema,
 } from './scripts/agent-quality.mjs';
+import {allMeshStages,tripoStages} from './scripts/agent-route.mjs';
 import {isRolledBackCheckpoint,readRolledBackSet} from './scripts/agent-artifacts.mjs';
 import {modelSettings,normalizeTopologyStats,topologies} from './public/agent-model-settings.mjs';
 
@@ -29,6 +30,8 @@ const list = x => Array.isArray(x) ? x : [];
 const number = x => Number.isFinite(x) ? x : null;
 // CLI warnings can contain full paths from Blender/Python exceptions.
 const text = x => typeof x === 'string' ? x.slice(0,256).replace(/(?:[a-z]:[\\/]|\\\\|(?<!\w)\/)[^\r\n]*/gi,'[path]') : '';
+
+const meshStages = [...allMeshStages,'assembly','final','lowpoly'];
 
 async function directory(dir) {
   return (await fs.lstat(dir).catch(()=>null))?.isDirectory(); // no junctions or symlinks
@@ -277,7 +280,7 @@ async function details(dir, step, livePolicy = null, qualityCache = null) {
   if (mirroredFrom) base.mirroredFrom = mirroredFrom;
   if (topologies.includes(rawReceipt?.topology)) base.topology = rawReceipt.topology;
   let stats = normalizeTopologyStats(rawReceipt?.topologyStats);
-  if (!stats && ['clay','coloring','material','assembly','final','lowpoly','inspect'].includes(step.stage)) {
+  if (!stats && (meshStages.includes(step.stage) || step.stage === 'inspect')) {
     const geometry = path.join(dir,'geometry');
     if (await directory(geometry)) stats = normalizeTopologyStats((await json(geometry,'scene_bounds.json')).value);
   }
@@ -324,6 +327,11 @@ async function details(dir, step, livePolicy = null, qualityCache = null) {
       let q = null;
       try {
         q = await resolveQuality(rootDir, qualityInput, effSettings, new Set(), qualityCache);
+        if (q?.corruptAudit && ['invalid_assembly_components','invalid_final_source'].includes(q.vetoReasons?.[0])) {
+          const {checkHybridSource} = await import('./server-blender-agent.mjs');
+          const hybrid = await checkHybridSource(rootDir,qualityInput,effSettings,q.vetoReasons[0]);
+          if (hybrid && !hybrid.issue) q = null;
+        }
       } catch {
         q = {
           stage: step.stage,
@@ -463,8 +471,10 @@ export async function readAgentTrace(dir, liveSettings = null) {
     const event = events.get(creator ? `${id}:${creator}` : id);
     const createdAt = typeof r.createdAt === 'string' && Number.isFinite(Date.parse(r.createdAt)) ?
       new Date(r.createdAt).toISOString() : mtime.toISOString();
-    const bom = list(r.parts || r.components).slice(0,64).map(p=>({id:text(p?.partId || p?.id),name:text(p?.partName || p?.name),description:text(p?.description)}));
+    const bom = list(r.parts || r.components).slice(0,64).map(p=>({id:text(p?.partId || p?.id),name:text(p?.partName || p?.name),description:text(p?.description),...(p?.surfaceType && {surfaceType:text(p.surfaceType)})}));
     steps.push({id,parent:uuid(r.parent) ? r.parent : null,parents:list(r.parents).filter(uuid).slice(0,65),stage:text(r.stage),createdAt,
+      ...(r.surfaceType && {surfaceType:text(r.surfaceType)}),
+      ...(r.tripoModelId && {tripoModelId:text(r.tripoModelId)}),
       partId:text(r.partId),partName:text(r.partName),viewId:uuid(r.viewId) ? r.viewId : null,
       mirroredFrom:uuid(r.mirroredFrom) ? r.mirroredFrom : null,
       hasRawMirror:r.mirroredFrom !== undefined && r.mirroredFrom !== null && r.mirroredFrom !== '',
@@ -475,7 +485,7 @@ export async function readAgentTrace(dir, liveSettings = null) {
       flatExtrusionVeto:r.flatExtrusionVeto===true || r.quality?.flatExtrusionVeto===true,
       referenceHullVeto:r.referenceHullVeto===true || r.quality?.referenceHullVeto===true,
       rawQuality:r.quality && typeof r.quality === 'object' ? r.quality : undefined,
-      summary:text(r.summary),bom,readOnly:inspection || r.stage==='final' || r.stage==='lowpoly' || Boolean(uuid(r.mirroredFrom)),
+      summary:text(r.summary),bom,readOnly:inspection || tripoStages.includes(r.stage) || r.stage==='final' || r.stage==='lowpoly' || Boolean(uuid(r.mirroredFrom)),
       inspectionId:r.stage==='final' && INSPECTION.test(r.inspectionId||'') ? r.inspectionId : undefined,
       quality:r.quality && ['clay','coloring','material'].includes(r.stage) ? {
         target:number(r.quality.target),attempt:number(r.quality.attempt),limit:number(r.quality.limit),
@@ -567,7 +577,7 @@ export async function readAgentTraceModel(dir,id) {
   const folder = path.join(dir,id);
   if (!await directory(folder)) throw Error('Missing checkpoint');
   const {value:record} = await json(folder,'receipt.json');
-  if (record?.id !== id || !['clay','coloring','material','assembly','final','lowpoly'].includes(record.stage)) throw Error('Not a mesh checkpoint');
+  if (record?.id !== id || !meshStages.includes(record.stage)) throw Error('Not a mesh checkpoint');
   const entries = Object.create(null);
   let remaining = 384*MB;
   async function add(file,name,digest) {

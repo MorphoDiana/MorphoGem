@@ -72,15 +72,16 @@ const UI_STRINGS = {
   ],
   vpBackCanvas: ['← 返回节点蓝图画布', '← Back to Node Graph Canvas'],
   vpPartsTitle: ['🧩 已接入的 3D 部件', '🧩 Connected 3D Parts'],
-  vpTransformTitle: ['✥ 选中部件空间微调', '✥ Part Transform'],
+  vpTransformTitle: ['✥ 选中部件空间变换', '✥ Part Transform'],
+  vpUniformLock: ['🔗 等比', '🔗 Uniform'],
+  vpGizmoHint: ['在 3D 视口内直接拖拽世界空间手柄操作：W 移动 · E 旋转 · R 缩放（Shift 吸附 · Esc 取消）', 'Drag world-space handles directly in 3D: W Move · E Rotate · R Scale (Shift snap · Esc cancel)'],
+  gizmoMove: ['✥ 移动 (W)', '✥ Move (W)'],
+  gizmoRotate: ['↻ 旋转 (E)', '↻ Rotate (E)'],
+  gizmoScale: ['⤢ 缩放 (R)', '⤢ Scale (R)'],
   vpResetPart: ['重置', 'Reset'],
-  tfScale: ['等比缩放', 'Scale'],
-  tfPosX: ['左右 X (m)', 'Pos X (m)'],
-  tfPosZ: ['高低 Z (m)', 'Height Z (m)'],
-  tfPosY: ['前后 Y (m)', 'Depth Y (m)'],
-  tfRotX: ['俯仰 Rx (°)', 'Pitch Rx (°)'],
-  tfRotY: ['侧倾 Ry (°)', 'Roll Ry (°)'],
-  tfRotZ: ['旋转 Rz (°)', 'Yaw Rz (°)'],
+  tfPos: ['位置 (m)', 'Position'],
+  tfRot: ['旋转 (°)', 'Rotation'],
+  tfScaleVec: ['缩放', 'Scale'],
   vpExportTitle: ['📦 整体身高与合并导出', '📦 Total Height & Merge Export'],
   vpTargetHeightLabel: ['目标总身高 (m)', 'Target Total Height (m)'],
   vpApplyHeightBtn: ['校准总高与贴地', 'Fit Height & Ground'],
@@ -543,8 +544,6 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
       canvasCtrl.refreshOpenPreview?.();
       if (addedNodeCount > 0 || totalMerged > 0) {
         requestAnimationFrame(() => canvasCtrl.resolveOverlaps?.({fit: addedNodeCount > 0}));
-      }
-      if (mergedBlenderCount > 0 || mergedMeshCount > 0) {
         void viewportCtrl.sync();
       }
 
@@ -816,7 +815,7 @@ const hooks = {
     if (savingPromise || saveTimer || hasUnsavedLocalEdits) await flushSaveNow();
     requireCurrentProject(token);
     if (!message.trim()) throw Error(tr('请填写改进意见','Enter feedback'));
-    return hooks.runAgyMaster({userMessage:message,blenderAgent:true,goalMode:true,refinement});
+    return hooks.runAgyMaster({userMessage:message,blenderAgent:true,refinement});
   },
   toggleAgyDrawer: (stageId = null) => agyUiCtrl?.toggleDrawer?.(stageId),
   syncViewportMeshes: () => {
@@ -856,7 +855,7 @@ const hooks = {
       updateLockStateFromRequest(null);
       if (promptDlg.open) promptDlg.close();
       void agyUiCtrl?.refreshSessions?.();
-      showToast(tr('⏹ 已停止当前主控与子会话并解除节点锁定', '⏹ Stopped active agy sessions & unlocked'));
+      showToast(tr('⏹ 已停止当前 AI 任务并解除节点锁定', '⏹ Stopped active AI task & unlocked'));
     },
     unlockNodes: async (nodeIds = []) => {
       try {
@@ -883,7 +882,7 @@ const hooks = {
     await fetch('/api/session/cancel', {method: 'POST'}).catch(() => {});
     updateLockStateFromRequest(null);
     void agyUiCtrl?.refreshSessions?.();
-    showToast(tr('⏹ 已停止当前主控与派发子会话并解除锁定', '⏹ Stopped agy master/worker runs & unlocked'));
+    showToast(tr('⏹ 已停止当前 AI 任务并解除锁定', '⏹ Stopped active AI run & unlocked'));
   },
   runAgyMaster: async ({
     intentStage = null,
@@ -967,18 +966,14 @@ const hooks = {
         }
       }
 
-      const uiGoal = agyUiCtrl?.getGoalOptions?.() || {goalMode: true, maxGoalRounds: 8, freshWorkers: true};
-      const useBlenderAgent = blenderAgent === true && trimmedMsg !== '' && intentStage == null && targetNodeIds == null;
-      const effGoalMode = typeof goalMode === 'boolean' ? goalMode : Boolean(uiGoal.goalMode);
-      const effMaxRounds = Number(maxGoalRounds || uiGoal.maxGoalRounds || 8) || 8;
-      const effFreshWorkers = typeof freshWorkers === 'boolean' ? freshWorkers : (uiGoal.freshWorkers !== false);
+      const useBlenderAgent = blenderAgent !== false && trimmedMsg !== '' && intentStage == null && targetNodeIds == null;
+      const effGoalMode = typeof goalMode === 'boolean' ? goalMode : true;
+      const effMaxRounds = Number(maxGoalRounds || 12) || 12;
+      const effFreshWorkers = typeof freshWorkers === 'boolean' ? freshWorkers : true;
 
-      if (useBlenderAgent) canvasCtrl?.showAgentFlow?.(true);
-      if (refinement) agyUiCtrl?.openBlenderAgent?.();
-      else agyUiCtrl?.openDrawer?.('master');
-      setSaveBadge('saving', effGoalMode
-        ? tr('主控 Goal 闭环调度中…', 'Master Goal loop running...')
-        : tr('主控会话正在调度…', 'Master orchestrating...'));
+      if (refinement) canvasCtrl?.showAgentFlow?.(true);
+      agyUiCtrl?.openDrawer?.('master');
+      setSaveBadge('saving', tr('综合建模流程执行中…', 'Hybrid pipeline running...'));
       let packed;
       if (!refinement) {
         pruneUnusedGraphDocuments(state.project, state.files);
@@ -1026,29 +1021,22 @@ const hooks = {
       updateLockStateFromRequest(null);
       await agyUiCtrl?.refreshSessions?.();
       setSaveBadge('saved');
-      if (useBlenderAgent) {
-        const rounds = data.goalRoundsRan || 1;
-        const statuses = {
-          completed: tr(`已完成，共 ${rounds} 轮`, `Completed in ${rounds} round(s)`),
-          waiting_user: tr('已暂停，等待你的回复', 'Paused, waiting for your reply'),
-          stalled: tr('进展停滞，已暂停。请查看会话反馈', 'Progress stalled. Check the conversation for details.'),
-          max_rounds: tr(`已达到 ${rounds} 轮上限`, `Reached the limit of ${rounds} round(s)`),
-          single_turn: tr('本轮已结束', 'Turn finished'),
-          aborted: tr('已停止', 'Stopped'),
-          error: tr('执行失败', 'Run failed'),
-        };
-        const status = data.goalStatus || (data.goalMode ? 'unknown' : 'single_turn');
-        showToast(`Blender Agent · ${statuses[status] || tr(`状态：${status}`, `Status: ${status}`)}`, 4600);
+      const rounds = data.goalRoundsRan || 1;
+      const status = data.goalStatus || 'completed';
+      if (status === 'tripo_auth_required') {
+        showToast(tr('🔑 Tripo 未登录或需要验证，已暂停当前流程。请切至顶部「Tripo」工作区登录后继续，或在配置中切回本地 Blender 上色。', '🔑 Tripo sign-in required; paused. Sign in on the Tripo tab to resume, or switch to local Blender coloring in settings.'), 7500);
         return;
       }
-      const goalToast = data.goalMode
-        ? (data.goalStatus === 'completed'
-            ? tr(`🎯 Goal 模式已在第 ${data.goalRoundsRan || 1} 轮达标完成！`, `🎯 Goal Mode completed in ${data.goalRoundsRan || 1} round(s)!`)
-            : data.goalStatus === 'waiting_user'
-              ? tr('⏸ Goal 模式已暂停：请按主控提示在画布确认或回复指令后继续', '⏸ Goal Mode paused: confirmation or input needed')
-              : tr(`ℹ Goal 模式已完成 ${data.goalRoundsRan || 1} 轮推进（状态：${data.goalStatus || 'done'}）`, `ℹ Goal Mode finished ${data.goalRoundsRan || 1} round(s) (${data.goalStatus})`))
-        : tr('✓ 主控会话本轮调度与总结已完成！', '✓ Master Studio orchestration complete!');
-      showToast(goalToast, 4600);
+      const statuses = {
+        completed: tr(`✓ 综合流程已完成（共 ${rounds} 轮），部件已同步至「合并模型」视口`, `✓ Pipeline completed in ${rounds} round(s); parts synced to 3D Assembly`),
+        waiting_user: tr('⏸ 已暂停，等待你的回复或确认', '⏸ Paused, waiting for your reply'),
+        stalled: tr('⚠ 进展停滞已暂停，请查看对话详情', '⚠ Progress stalled; check conversation details'),
+        max_rounds: tr(`ℹ 已达到 ${rounds} 轮上限，可在对话中继续推进`, `ℹ Reached ${rounds} round limit; continue in chat`),
+        single_turn: tr('✓ 本轮已完成', '✓ Turn finished'),
+        aborted: tr('⏹ 已停止', '⏹ Stopped'),
+        error: tr('✖ 执行失败', '✖ Run failed'),
+      };
+      showToast(statuses[status] || tr(`✓ 执行完成（状态：${status}）`, `✓ Finished (${status})`), 5000);
     } catch (err) {
       setSaveBadge('idle');
       const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);

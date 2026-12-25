@@ -107,9 +107,9 @@ test('save-manifest updates placements without re-uploading binaries and rejects
 
 test('unlock-nodes unlocks a single stuck node while keeping remaining target nodes locked, then clears request when last target unlocks', async t => {
   const call = await fixture(t);
-  const p = createNewProject({name: 'UnlockGranular'});
+  const p = createNewProject({name: 'UnlockGranular', preset: 'standard_split'});
   const partNodes = p.nodeGraph.nodes.filter(n => n.type === 'part_views');
-  assert.ok(partNodes.length >= 2, 'default template must have at least 2 part_views nodes');
+  assert.ok(partNodes.length >= 2, 'standard_split must have at least 2 part_views nodes');
   const [n1, n2] = partNodes;
 
   const packed = await packProject(p);
@@ -140,12 +140,17 @@ test('external CLI write-back updates active sha256, pushes SSE event, and prote
   const {server, url} = await startMorphoGemServer({port: 0, sessionOptions: {
     directory: path.join(tmp, 'Projects'), stateFile: path.join(tmp, 'session.json'),
   }});
+  const sseAbort = new AbortController();
   t.after(async () => {
-    await new Promise(resolve => server.close(resolve));
+    sseAbort.abort();
+    await new Promise(resolve => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    });
     await fs.rm(tmp, {recursive: true, force: true});
   });
 
-  const proj = createNewProject({name: 'ExternalAgentSync'});
+  const proj = createNewProject({name: 'ExternalAgentSync', preset: 'standard_split'});
   const files = new Map();
   const initialPacked = await packProject(proj, files);
   const saveRes = await fetch(`${url}/api/session/save`, {method: 'PUT', body: initialPacked.bytes});
@@ -156,7 +161,6 @@ test('external CLI write-back updates active sha256, pushes SSE event, and prote
   assert.ok(initialSha && mgemPath);
 
   // Connect to live SSE stream and read initial snapshot
-  const sseAbort = new AbortController();
   const sseRes = await fetch(`${url}/api/session/events`, {signal: sseAbort.signal});
   assert.equal(sseRes.status, 200);
   const reader = sseRes.body.getReader();
@@ -243,6 +247,5 @@ test('external CLI write-back updates active sha256, pushes SSE event, and prote
   assert.equal(diskPv.data.views.front?.sha256, viewDoc.sha256);
   assert.ok(verifiedOnDisk.files.has(viewDoc.path));
 
-  sseAbort.abort();
   await reader.cancel().catch(() => {});
 });

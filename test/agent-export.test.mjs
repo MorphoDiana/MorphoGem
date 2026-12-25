@@ -10,7 +10,7 @@ import {createBlenderRun} from '../server-blender-agent.mjs';
 import {createAgySessionManager} from '../server-agy-cli.mjs';
 import {handleNodeGraphRequest} from '../server-node-graph.mjs';
 import {agentCommand} from '../scripts/blender-agent.mjs';
-import {exportTraceCheckpoints,exportSingleMeshArchive,parseSchedulerAction,
+import {exportTraceCheckpoints,exportSingleMeshArchive,normalizeExportOptions,parseSchedulerAction,
   summarizeExportableCheckpoints,selectCheckpointsForExport} from '../scripts/agent-export.mjs';
 
 const hash = b=>createHash('sha256').update(b).digest('hex');
@@ -75,6 +75,23 @@ test('scheduler reads only the last action and validates every field',()=>{
     '<!-- MORPHOGEM_ACTION {"type":"export_checkpoints","__proto__":{"dir":"x"}} -->']) {
     assert.equal(parseSchedulerAction(text),null);
   }
+});
+
+test('top_n prefers Tripo checkpoints on tied scores and exports one model per part',async t=>{
+  const stages = ['tripo_mesh','tripo_retexture'];
+  assert.deepEqual(normalizeExportOptions({stages}).stages,stages);
+  const {dir,projectDir,add} = await fixture(t);
+  const retextured = await add('a',80,{stage:'tripo_retexture'},true);
+  const generated = await add('b',80,{stage:'tripo_mesh'});
+  await add('a',80,{stage:'coloring'});
+  await add('a',80);
+  await add('b',80);
+
+  const {items,zipEntries} = await exportTraceCheckpoints({dir,projectDir,mode:'top_n',
+    count:2,dedupeByPart:true,formats:['fbx']});
+  assert.deepEqual(items.map(item=>item.checkpointId),[retextured,generated]);
+  for (const item of items) assert.deepEqual(zipEntries[item.fbxFile],mesh);
+  assert.deepEqual(zipEntries[items[0].textureFiles[0]],texture);
 });
 
 test('ranking, per-part backfill, veto, rollback and verified read-only export',async t=>{

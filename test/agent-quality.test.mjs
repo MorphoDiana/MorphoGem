@@ -1566,7 +1566,7 @@ test('review #10 regressions: sole signed BOM anti-downgrade (NEW-P1-01), final 
   // 2) REG-P1-01 & REG-P2-10: Real finishTurn() blocks final component spoofing, final FBX substitution, and missing prereq without throwing!
   const projDir = await tempDir(t);
   const projectPath = path.join(projDir, 'r10-gate.mgem');
-  const project = createNewProject({preset: 'blender_mcp_auto_pipeline'});
+  const project = createNewProject({preset: 'standard_split'});
   project.nodeGraph.nodes.push(createNode('agent_settings', 0, 0, {parts: 2}));
   const files = new Map();
   const srcNode = project.nodeGraph.nodes.find(n => n.type === 'source_image');
@@ -1715,7 +1715,7 @@ test('review #11 regressions: forged model components (REG-P1-01-A), missing par
 
   const projDir = await tempDir(t);
   const projectPath = path.join(projDir, 'r11-gate.mgem');
-  const project = createNewProject({preset: 'blender_mcp_auto_pipeline'});
+  const project = createNewProject({preset: 'standard_split'});
   project.nodeGraph.nodes.push(createNode('agent_settings', 0, 0, {parts: 2}));
   const files = new Map();
   const srcNode = project.nodeGraph.nodes.find(n => n.type === 'source_image');
@@ -1909,7 +1909,7 @@ test('review #12 regressions: indirect assembly disk integrity (P1-01), post-ass
 
   const projDir = await tempDir(t);
   const projectPath = path.join(projDir, 'r12-gate.mgem');
-  const project = createNewProject({preset: 'blender_mcp_auto_pipeline'});
+  const project = createNewProject({preset: 'standard_split'});
   project.nodeGraph.nodes.push(createNode('agent_settings', 0, 0, {parts: 2}));
   const files = new Map();
   const srcNode = project.nodeGraph.nodes.find(n => n.type === 'source_image');
@@ -2055,7 +2055,7 @@ test('review #13 regressions: unqualified assembly coloring block (P2-01-A), mis
 
   const projDir = await tempDir(t);
   const projectPath = path.join(projDir, 'r13-gate.mgem');
-  const project = createNewProject({preset: 'blender_mcp_auto_pipeline'});
+  const project = createNewProject({preset: 'standard_split'});
   project.nodeGraph.nodes.push(createNode('agent_settings', 0, 0, {parts: 2}));
   const files = new Map();
   const srcNode = project.nodeGraph.nodes.find(n => n.type === 'source_image');
@@ -2379,7 +2379,7 @@ test('review #15 regressions: upstream mirror/primary load failure fail-closed (
 
   const projDir = await tempDir(t);
   const projectPath = path.join(projDir, 'r15-gate.mgem');
-  const project = createNewProject({preset: 'blender_mcp_auto_pipeline'});
+  const project = createNewProject({preset: 'standard_split'});
   project.nodeGraph.nodes.push(createNode('agent_settings', 0, 0, {parts: 2}));
   const files = new Map();
   const srcNode = project.nodeGraph.nodes.find(n => n.type === 'source_image');
@@ -2560,7 +2560,7 @@ test('review #16 regressions: upstream disk integrity when both FBX and sha256 a
   const makeRun = async (partsCount = 1) => {
     const projDir = await tempDir(t);
     const projectPath = path.join(projDir, `r16-${partsCount}.mgem`);
-    const project = createNewProject({preset: 'blender_mcp_auto_pipeline'});
+    const project = createNewProject({preset: 'standard_split'});
     if (partsCount > 1) project.nodeGraph.nodes.push(createNode('agent_settings', 0, 0, {parts: partsCount}));
     const files = new Map();
     const srcNode = project.nodeGraph.nodes.find(n => n.type === 'source_image');
@@ -2850,7 +2850,7 @@ test('review #17 regressions: stripped-field corrupt checkpoint itself excluded 
   //    qualityIssue, AND finishTurn() .mgem publication!
   const projDir = await tempDir(t);
   const projectPath = path.join(projDir, 'r17-64parts.mgem');
-  const project = createNewProject({preset: 'blender_mcp_auto_pipeline'});
+  const project = createNewProject({preset: 'standard_split'});
   project.nodeGraph.nodes.push(createNode('agent_settings', 0, 0, {parts: 64}));
   const files = new Map();
   const srcNode = project.nodeGraph.nodes.find(n => n.type === 'source_image');
@@ -2969,7 +2969,7 @@ test('review #18 regressions: refine-<run>/quality-<run>.json branch policy form
   //    identically in BOTH `[longParent, shortParent]` AND `[shortParent, longParent]` parent orders!
   const sharedRoot = await tempDir(t);
   const sharedProjectPath = path.join(sharedRoot, 'r18-diamond.mgem');
-  const tplProject = createNewProject({preset: 'blender_mcp_auto_pipeline'});
+  const tplProject = createNewProject({preset: 'standard_split'});
   tplProject.nodeGraph.nodes.push(createNode('agent_settings', 0, 0, {parts: 2}));
   const tplFiles = new Map();
   const tplSrc = tplProject.nodeGraph.nodes.find(n => n.type === 'source_image');
@@ -7822,7 +7822,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
         //    whereas genuine `corruptAudit` still forces `action: 'pause'` and `retryQuality: false`!
         const proj49 = await tempDir(t);
         const projPath49 = path.join(proj49, 'r49-p108.mgem');
-        const project49 = createNewProject({preset: 'blender_mcp_auto_pipeline'});
+        const project49 = createNewProject({preset: 'standard_split'});
         project49.nodeGraph.nodes.push(createNode('agent_settings', 0, 0, {parts: 1, maxIterations: 3}));
         const files49 = new Map();
         const srcNode49 = project49.nodeGraph.nodes.find(n => n.type === 'source_image');

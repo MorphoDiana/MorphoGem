@@ -225,8 +225,16 @@ export const NODE_SPECS = Object.freeze({
     inputs: [],
     outputs: [{id: 'ratio', label: '头身比例', kind: 'ratio'}],
   },
+  proportion_guide: {
+    type: 'proportion_guide',
+    category: 'input',
+    badge: '人体比例',
+    defaultTitle: '人体比例参考（可选）',
+    inputs: [],
+    outputs: [{id: 'ratio', label: '体型比例标尺', kind: 'ratio'}],
+  },
   agent_settings: {
-    type:'agent_settings', category:'input', badge:'Blender Agent', defaultTitle:'Agent 建模配置', inputs:[], outputs:[],
+    type:'agent_settings', category:'input', badge:'综合配置', defaultTitle:'综合建模配置', inputs:[], outputs:[],
   },
   auto_split: {
     type: 'auto_split',
@@ -430,6 +438,12 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       ),
     };
     base.data = {image: null}; // { path, filename, mime, sha256, width, height }
+  } else if (type === 'proportion_guide') {
+    base.params = {
+      title: overrides.title || spec.defaultTitle,
+      note: overrides.note || '',
+    };
+    base.data = {};
   } else if (type === 'agent_settings') {
     base.params = {title:spec.defaultTitle,...modelSettings(overrides)};
   } else if (type === 'auto_split') {
@@ -679,7 +693,8 @@ export function estimateNodeSize(node, {compact = false} = {}) {
           ? 330
           : 316;
 
-  if (type === 'agent_settings') return {width, height: 560};
+  if (type === 'agent_settings') return {width: 326, height: 640};
+  if (type === 'proportion_guide') return {width: 296, height: (compact || node?.params?.collapsed) ? 248 : 405};
   const isCompact = Boolean(compact || node?.params?.collapsed);
   if (isCompact) {
     if (type === 'source_image' || type === 'style_ref' || type === 'ratio_ref' || type === 'mask_ref') {
@@ -795,7 +810,7 @@ export function autoLayoutNodeGraph(graph, {measuredSizes = null, compact = fals
   const visited = new Set();
 
   // 1. Left Reference Column (`x = 50`)
-  const refOrder = ['source_image', 'mask_ref', 'style_ref', 'ratio_ref'];
+  const refOrder = ['source_image', 'proportion_guide', 'agent_settings', 'mask_ref', 'style_ref', 'ratio_ref'];
   const refNodes = nodes
     .filter(n => refOrder.includes(n.type))
     .sort((a, b) => (refOrder.indexOf(a.type) - refOrder.indexOf(b.type)) || (a.y - b.y));
@@ -1071,12 +1086,35 @@ export function autoLayoutNodeGraph(graph, {measuredSizes = null, compact = fals
   return graph;
 }
 
-export function createTemplateGraph(preset = 'standard_split') {
+export function createTemplateGraph(preset = 'unified_hybrid_pipeline') {
   const nodes = [];
   const edges = [];
   const connect = (fromNode, fromPort, toNode, toPort) => {
     edges.push({id: uid('edge'), fromNode, fromPort, toNode, toPort});
   };
+
+  if (preset === 'unified_hybrid_pipeline') {
+    const src = createNode('source_image', 50, 50);
+    const prop = createNode('proportion_guide', 50, 390);
+    const cfg = createNode('agent_settings', 390, 50);
+    const assembly = createNode('assembly_export', 780, 120, {
+      materialMode: 'pbr',
+      targetHeight: 1.65,
+    });
+    nodes.push(src, prop, cfg, assembly);
+    const graph = {
+      version: 1,
+      preset,
+      headBodyRatio: 'keep',
+      customHeadBodyRatio: 6.8,
+      proportionSpec: createProportionSpecFromArchetype('keep'),
+      activeWorkspace: 'canvas',
+      viewport: {panX: 30, panY: 24, zoom: 0.78},
+      nodes,
+      edges,
+    };
+    return autoLayoutNodeGraph(graph);
+  }
 
   const src = createNode('source_image', 50, 90);
   const maskNode = preset === 'mask_custom_split' ? createNode('mask_ref', 50, 350) : null;
@@ -1386,6 +1424,7 @@ export function createTemplateGraph(preset = 'standard_split') {
 }
 
 const VALID_TEMPLATE_PRESETS = new Set([
+  'unified_hybrid_pipeline',
   'standard_split',
   'deluxe_composite',
   'mask_custom_split',
@@ -1402,7 +1441,7 @@ export function ensureNodeGraph(p, explicitPreset = '') {
         ? 'single_prop'
         : p?.workflow?.subjectMode === 'composite'
           ? 'deluxe_composite'
-          : 'standard_split';
+          : 'unified_hybrid_pipeline';
     p.nodeGraph = createTemplateGraph(mode);
   }
   ensureGraphProportionSpec(p.nodeGraph);
@@ -2499,8 +2538,15 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
 export function nodeStatus(graph, nodeId) {
   const node = getNode(graph, nodeId);
   if (!node) return {state: 'empty', label: '未知'};
+  if (node.type === 'proportion_guide') {
+    const ps = ensureGraphProportionSpec(graph);
+    return ps.enabled
+      ? {state: 'ready', label: `${ps.headRatio} 头身已启用`}
+      : {state: 'empty', label: '保持原画比例（非人形自动跳过）'};
+  }
   if (node.type === 'agent_settings') {
-    const base = node.params.lowPoly ? '高模 + 低模' : '仅高模';
+    const colorMode = node.params.hardSurfaceColoring === 'blender' ? '本地上色' : 'Tripo上色';
+    const base = node.params.lowPoly ? `${colorMode} · 高+低模` : colorMode;
     return {state:'ready', label:node.params.topology === 'quad' ? `四边面 · ${base}` : base};
   }
 

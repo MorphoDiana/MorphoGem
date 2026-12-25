@@ -7,7 +7,23 @@ export {isRolledBackCheckpoint, readRolledBackSet};
 
 export const artifactStages = ['bom','whole_views','part_design','part_views'];
 export const modelStages = ['clay','coloring','material'];
-export const orderedStages = [...artifactStages,...modelStages,'assembly','final'];
+export const tripoStages = ['tripo_mesh','tripo_retexture'];
+export const allMeshStages = [...modelStages,...tripoStages];
+export const orderedStages = [...artifactStages,...allMeshStages,'assembly','final'];
+
+// Mirror lineage must follow only the prerequisites of the selected mesh branch.
+function meshSequence(stage) {
+  if (stage === 'tripo_mesh') return ['tripo_mesh'];
+  if (stage === 'tripo_retexture') return ['clay','tripo_retexture'];
+  return modelStages;
+}
+
+export function partStageSequence(part, settings = {}) {
+  const end = part?.surfaceType === 'organic' ? 'tripo_mesh'
+    : part?.surfaceType === 'hard_surface' && settings?.hardSurfaceColoring !== 'blender'
+      ? 'tripo_retexture' : 'material';
+  return ['part_design','part_views',...meshSequence(end)];
+}
 export const MAX_LINEAGE_NODES = 256;
 export const MAX_TOTAL_LINEAGE_NODES = MAX_LINEAGE_NODES * 64;
 export const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -222,7 +238,7 @@ export async function resolveRoute(dir,spec,base) {
     else if (ids.length) spec.partIds = ids;
   }
   spec.partName ||= downstream.find(r=>r.partId && r.partId===spec.partId)?.partName || '';
-  const ordinary = !spec.partId && modelStages.includes(base.stage) && modelStages.includes(end);
+  const ordinary = !spec.partId && meshSequence(end).includes(base.stage) && allMeshStages.includes(end);
   if (!ordinary && !downstream.some(r=>r.stage === end)) throw Error('此版本没有对应下游记录 / No downstream version for that stage');
   if (!ordinary) {
     const used = new Set(downstream.map(r=>r.stage));
@@ -288,28 +304,29 @@ export async function verifyAssemblyMirrorConsistency(components, loadReceipt) {
   async function getActiveStageMap(headId) {
     if (activeStagesCache.has(headId)) return activeStagesCache.get(headId);
     const head = await Promise.resolve(loadReceipt(headId)).catch(() => null);
-    if (!head || !modelStages.includes(head.stage) || typeof head.partId !== 'string' || !partKey.test(head.partId)) {
+    if (!head || !allMeshStages.includes(head.stage) || typeof head.partId !== 'string' || !partKey.test(head.partId)) {
       activeStagesCache.set(headId, null);
       return null;
     }
     const map = new Map();
     const seen = new Set();
-    let index = modelStages.indexOf(head.stage);
+    const stages = meshSequence(head.stage);
+    let index = stages.indexOf(head.stage);
     let r = head;
     let terminatedAtMirror = false;
     while (index >= 0 && r && seen.size < MAX_LINEAGE_NODES) {
       if (typeof r.id !== 'string' || !uuid.test(r.id) || seen.has(r.id) ||
-          r.partId !== head.partId || !modelStages.includes(r.stage)) {
+          r.partId !== head.partId || !stages.includes(r.stage)) {
         activeStagesCache.set(headId, null);
         return null;
       }
       seen.add(r.id);
       const rHasMirror = r.mirroredFrom !== undefined && r.mirroredFrom !== null && r.mirroredFrom !== '';
-      if (r.stage === modelStages[index]) {
+      if (r.stage === stages[index]) {
         map.set(r.stage, r.id);
         if (rHasMirror) { terminatedAtMirror = true; break; }
         if (--index < 0) break;
-      } else if (r.stage === modelStages[index + 1]) {
+      } else if (r.stage === stages[index + 1]) {
         if (rHasMirror) { terminatedAtMirror = true; break; }
       } else {
         activeStagesCache.set(headId, null);
@@ -329,19 +346,20 @@ export async function verifyAssemblyMirrorConsistency(components, loadReceipt) {
 
   for (const comp of components) {
     const head = await Promise.resolve(loadReceipt(comp.id)).catch(() => null);
-    if (!head || !modelStages.includes(head.stage) || head.partId !== comp.partId) {
+    if (!head || !allMeshStages.includes(head.stage) || head.partId !== comp.partId) {
       return {ok: false, reason: 'invalid_assembly_components', failedPart: head};
     }
     const seen = new Set();
-    let index = modelStages.indexOf(head.stage);
+    const stages = meshSequence(head.stage);
+    let index = stages.indexOf(head.stage);
     let r = head;
     let terminatedAtMirror = false;
     while (index >= 0 && r && seen.size < MAX_LINEAGE_NODES) {
       if (typeof r.id !== 'string' || !uuid.test(r.id) || seen.has(r.id) ||
-          r.partId !== head.partId || !modelStages.includes(r.stage)) {
+          r.partId !== head.partId || !stages.includes(r.stage)) {
         return {ok: false, reason: 'invalid_assembly_components', failedPart: head};
       }
-      if (r !== head && r.stage !== modelStages[index] && r.stage !== modelStages[index + 1]) {
+      if (r !== head && r.stage !== stages[index] && r.stage !== stages[index + 1]) {
         return {ok: false, reason: 'invalid_assembly_components', failedPart: head};
       }
       seen.add(r.id);
@@ -367,7 +385,7 @@ export async function verifyAssemblyMirrorConsistency(components, loadReceipt) {
         terminatedAtMirror = true;
         break;
       }
-      if (r.stage === modelStages[index]) {
+      if (r.stage === stages[index]) {
         if (--index < 0) break;
       }
       r = (typeof r.parent === 'string' && uuid.test(r.parent))
@@ -397,7 +415,7 @@ export async function assemblyConfig({draftDir,branch,current,name,load,lineage=
     if (manifest) throw Error('Use assemble without a manifest to preserve existing placements');
     parts = old.map(p=>{
       if (!branch.partIds.includes(p.partId)) return p;
-      const replacement = lineage.findLast(r=>r.partId===p.partId && modelStages.includes(r.stage));
+      const replacement = lineage.findLast(r=>r.partId===p.partId && allMeshStages.includes(r.stage));
       if (!replacement) throw Error(`Missing new component: ${p.partId}`);
       return {...p,id:replacement.id};
     });
@@ -406,7 +424,7 @@ export async function assemblyConfig({draftDir,branch,current,name,load,lineage=
   const components = [], inputs = [], seen = new Set(), loadedById = new Map();
   for (const p of parts) {
     const asset = await load(p.id);
-    if (!modelStages.includes(asset.stage) || !asset.partId || seen.has(asset.partId) || (p.partId && p.partId!==asset.partId)) throw Error('Assembly requires unique, verified part models');
+    if (!allMeshStages.includes(asset.stage) || !asset.partId || seen.has(asset.partId) || (p.partId && p.partId!==asset.partId)) throw Error('Assembly requires unique, verified part models');
     seen.add(asset.partId);
     loadedById.set(asset.id, asset);
     const position = p.position ?? [0,0,0], rotation = p.rotation ?? [0,0,0], scale = p.scale ?? 1;
