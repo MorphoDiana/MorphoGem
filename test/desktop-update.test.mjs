@@ -114,11 +114,13 @@ test('both NSIS process checks pass the root as data and fail closed on probe er
   assert.match(tx, /mgCheckProcesses mgWait mgCancel/);
   assert.match(tx, /mgCheckProcesses mgCheckBeforeSwap mgDiscard\s+Push ""\s+!insertmacro mgPayload mgBackup/);
   assert.match(tx, /SetEnvironmentVariableW\(w "MG_INSTALL_ROOT", w r2\)[\s\S]*StrCmp \$3 0 \$\{label\}Fallback/);
+  assert.match(tx, /GetCurrentProcessId\(\)i\.r4[\s\S]*SetEnvironmentVariableW\(w "MG_INSTALLER_PID", w r4\)/);
+  assert.match(tx, /Pop \$1[\s\S]*SetEnvironmentVariableW\(w "MG_INSTALLER_PID", p 0\)/);
   const command = tx.match(/nsExec::ExecToStack [^`]+`([^`]+)`/)[1];
   assert.match(command, /powershell\.exe" -NoProfile -NonInteractive -WindowStyle Hidden/);
   assert.match(command, /\$\$env:MG_INSTALL_ROOT/);
   assert.doesNotMatch(command, /\$mgRoot|\$INSTDIR/);
-  assert.match(command, /Get-CimInstance Win32_Process/);
+  assert.match(command, /\$\$ProgressPreference = 'SilentlyContinue'[\s\S]*Get-CimInstance Win32_Process/);
   assert.match(command, /tries = 32[\s\S]*8000[\s\S]*Start-Sleep -Milliseconds 250/);
   assert.match(command, /2500[\s\S]*MCP_LOCKED/);
   assert.match(tx, /Pop \$0\s+Pop \$1[\s\S]*StrCmp \$0 0 0 \$\{label\}Fallback[\s\S]*nsProcess::FindProcess[\s\S]*StrCmp \$0 603/);
@@ -131,14 +133,17 @@ test('PowerShell protects GUI and sibling installs, stopping only verified MCP w
   // Exercise the embedded command with synthetic CIM rows and no real process handles.
   const probe = tx.match(/-Command "([^`]+)"`/)[1].replace(/\\\r?\n/g, ' ').replaceAll('$$', '$')
     .replace('[Diagnostics.Process]::GetProcessById($id)', '$fake')
-    .replace('$release.ElapsedMilliseconds -ge 2500', '!$script:gone');
+    .replace('$release = [Diagnostics.Stopwatch]::StartNew()', '$release = $script:timer');
   assert.doesNotMatch(probe, /GetProcessById|Stop-Process|taskkill/i);
   const script = String.raw`
-    function Start-Sleep($Milliseconds) {}
-    function Get-CimInstance { if ($script:gone) { return $other }; return $script:rows }
+    function Start-Sleep($Milliseconds) { $script:timer.ElapsedMilliseconds += $Milliseconds }
+    function Get-CimInstance {
+      if ($ProgressPreference -ne 'SilentlyContinue') { throw 'Unexpected progress output enabled' }
+      return $script:rows
+    }
     function Check($sample) {
       $script:rows = $sample
-      $script:gone = $false
+      $script:timer = @{ElapsedMilliseconds=0}
       & { ${probe} }
       [Console]::WriteLine()
     }
@@ -149,14 +154,33 @@ test('PowerShell protects GUI and sibling installs, stopping only verified MCP w
     $mcp = @{ExecutablePath=$app; CommandLine=$line; ProcessId=2}
     $gui = @{ExecutablePath=$app; ProcessId=3}
     $fake = [pscustomobject]@{Handle=1; StartTime=[DateTime]::Now.AddMinutes(-1)}
+    # Suppress module loading progress in the fixture, then reset before testing the probe.
+    $ProgressPreference = 'SilentlyContinue'
     $fake | Add-Member ScriptMethod Dispose {}
-    $fake | Add-Member ScriptMethod Kill { [Console]::Write('kill' + $id + ' '); $script:gone=$true }
+    $fake | Add-Member ScriptMethod Kill {
+      [Console]::Write('kill' + $id + ' ')
+      $script:rows = $other
+      if ($id -eq 2) {
+        # One stale row plus a fresh worker started by the IDE.
+        $script:rows = @($mcp, @{ExecutablePath=$app; CommandLine=$line; ProcessId=4})
+      }
+    }
+    $ProgressPreference = 'Continue'
     Check $other
+    $setup = 'MorphoGem-Setup-2.6.0-beta.1.exe'
+    foreach ($file in @("_src\MorphoGem\desktop\dist\$setup", $setup, 'Projects\tool.exe',
+                       'Exports\tool.exe', 'tools\helper.exe', 'resources-old\helper.exe')) {
+      Check @{ExecutablePath=$base+'\'+$file; CommandLine=$line; ProcessId=5}
+    }
+    Check @(@{ExecutablePath=$app; ProcessId=$PID},
+            @{ExecutablePath=$base+'\Uninstall MorphoGem.exe'; ProcessId=6})
+    Check $gui
+    Check @{ExecutablePath=$base+'\Uninstall MorphoGem.exe'; ProcessId=7}
+    Check @{ExecutablePath=$base+'\resources\app-core\helper.exe'; ProcessId=8}
+    Check @{ExecutablePath=$base+'\LOCALES\helper.exe'; ProcessId=9}
+    Check @{Name='MorphoGem.exe'; ProcessId=10}
     Check @($mcp, $gui)
     $gui.CommandLine = $line + ' --type=renderer'
-    Check $gui
-    $gui.ExecutablePath = $base + '\tools\helper.exe'
-    $gui.CommandLine = $line
     Check $gui
     Check @($other, $mcp)
     $fake.StartTime = [DateTime]::Now.AddMinutes(1)
@@ -164,8 +188,12 @@ test('PowerShell protects GUI and sibling installs, stopping only verified MCP w
   `;
   const output = execFileSync('powershell.exe', ['-NoProfile','-NonInteractive','-EncodedCommand',
     Buffer.from(script, 'utf16le').toString('base64')],
-    {encoding:'utf8', timeout:15000, env:{...process.env, MG_INSTALL_ROOT:"D:\\My MG's $& (1)\\"}});
-  assert.deepEqual(output.trim().split(/\r?\n/), ['OK','GUI_RUNNING','GUI_RUNNING','GUI_RUNNING','kill2 OK','MCP_LOCKED']);
+    {encoding:'utf8', timeout:15000, env:{...process.env, MG_INSTALL_ROOT:"D:\\My MG's $& (1)\\", MG_INSTALLER_PID:'6'}});
+  assert.deepEqual(output.trim().split(/\r?\n/), [
+    'OK', ...Array(6).fill('OK'), 'OK', // sibling, unmanaged files, probe and installer
+    ...Array(7).fill('GUI_RUNNING'), // managed paths, missing path, mixed snapshot and renderer
+    'kill2 kill4 OK', 'MCP_LOCKED',
+  ]);
 });
 
 test('NSIS validates repair and uninstall targets before moving any payload', () => {

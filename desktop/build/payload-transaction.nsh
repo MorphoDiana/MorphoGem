@@ -39,14 +39,22 @@
     StrCpy $2 $mgRoot
     System::Call 'kernel32::SetEnvironmentVariableW(w "MG_INSTALL_ROOT", w r2)i.r3'
     StrCmp $3 0 ${label}Fallback
+    System::Call 'kernel32::GetCurrentProcessId()i.r4'
+    System::Call 'kernel32::SetEnvironmentVariableW(w "MG_INSTALLER_PID", w r4)i.r3'
+    StrCpy $0 1
+    StrCmp $3 0 ${label}Cleanup
     nsExec::ExecToStack /TIMEOUT=15000 `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command " \
+      $$ProgressPreference = 'SilentlyContinue'; \
       $$ErrorActionPreference = 'Stop'; \
+      $$selfPid = [int]$$env:MG_INSTALLER_PID; \
       $$root = [IO.Path]::GetFullPath($$env:MG_INSTALL_ROOT).TrimEnd('\') + '\'; \
       $$exe = $$root + 'MorphoGem.exe'; \
+      $$uninst = $$root + 'Uninstall MorphoGem.exe'; \
       $$cmd = '^\s*\x22?' + [regex]::Escape($$exe) + '\x22?\s+\x22?' + [regex]::Escape($$root + 'resources\app-core\') + 'tripo_mcp[\\/]server\.mjs\x22?\s*$$'; \
       $$clock = [Diagnostics.Stopwatch]::StartNew(); \
       $$tries = 32; \
-      $$stopping = $$false; \
+      $$release = $$null; \
+      $$killed = [Collections.Generic.HashSet[int]]::new(); \
       while ($$true) { \
         $$before = [DateTime]::UtcNow; \
         $$rows = @(Get-CimInstance Win32_Process -Property Name,ExecutablePath,CommandLine,ProcessId); \
@@ -54,12 +62,15 @@
         $$gui = $$false; \
         $$workers = @(); \
         foreach ($$row in $$rows) { \
+          if ($$row.ProcessId -eq $$PID -or $$row.ProcessId -eq $$selfPid) { continue }; \
           $$path = $$row.ExecutablePath; \
           if (!$$path) { \
             if ($$row.Name -eq 'MorphoGem.exe') { $$gui = $$true; break }; \
             continue \
           }; \
-          if (!$$path.StartsWith($$root, [StringComparison]::OrdinalIgnoreCase)) { continue }; \
+          if ($$path -ne $$exe -and $$path -ne $$uninst -and \
+              !$$path.StartsWith($$root + 'resources\', [StringComparison]::OrdinalIgnoreCase) -and \
+              !$$path.StartsWith($$root + 'locales\', [StringComparison]::OrdinalIgnoreCase)) { continue }; \
           $$line = $$row.CommandLine; \
           if ($$path -ne $$exe -or !$$line -or $$line -match '--type=' -or $$line -notmatch $$cmd) { \
             $$gui = $$true; break \
@@ -71,23 +82,26 @@
           Start-Sleep -Milliseconds 250; continue \
         }; \
         if (!$$workers.Count) { [Console]::Write('OK'); break }; \
-        if (!$$stopping) { \
-          $$stopping = $$true; \
-          $$release = [Diagnostics.Stopwatch]::StartNew(); \
-          foreach ($$id in $$workers) { \
-            $$proc = $$null; \
-            try { \
-              $$proc = [Diagnostics.Process]::GetProcessById($$id); \
-              $$null = $$proc.Handle; \
-              if ($$proc.StartTime.ToUniversalTime() -le $$before) { $$proc.Kill() } \
-            } catch { } finally { if ($$proc) { $$proc.Dispose() } } \
-          } \
+        if (!$$release) { $$release = [Diagnostics.Stopwatch]::StartNew() }; \
+        foreach ($$id in $$workers) { \
+          if ($$release.ElapsedMilliseconds -ge 2500) { break }; \
+          if ($$killed.Contains($$id)) { continue }; \
+          $$proc = $$null; \
+          try { \
+            $$proc = [Diagnostics.Process]::GetProcessById($$id); \
+            $$null = $$proc.Handle; \
+            if ($$proc.StartTime.ToUniversalTime() -le $$before -and $$release.ElapsedMilliseconds -lt 2500) { \
+              $$proc.Kill(); $$null = $$killed.Add($$id) \
+            } \
+          } catch { } finally { if ($$proc) { $$proc.Dispose() } } \
         }; \
         if ($$release.ElapsedMilliseconds -ge 2500) { [Console]::Write('MCP_LOCKED'); break }; \
         Start-Sleep -Milliseconds 100 \
       }"`
     Pop $0
     Pop $1
+  ${label}Cleanup:
+    System::Call 'kernel32::SetEnvironmentVariableW(w "MG_INSTALLER_PID", p 0)'
     System::Call 'kernel32::SetEnvironmentVariableW(w "MG_INSTALL_ROOT", p 0)'
     StrCmp $0 0 0 ${label}Fallback
     StrCmp $1 "OK" ${label}Ready
