@@ -13,6 +13,19 @@ from agent_coloring_complete import complete_atlas
 
 
 class CompletionTests(unittest.TestCase):
+    def test_large_atlas_gutter_uses_nearest_island_without_blending(self):
+        ids = np.zeros((6, 4096), np.int32)
+        ids[:, 20:22], ids[:, 25:27] = 1, 2
+        rgb = np.zeros((*ids.shape, 3), np.uint8)
+        rgb[ids == 1], rgb[ids == 2] = [245, 1, 9], [8, 13, 219]
+        seen = ids > 0
+        result = complete_atlas(rgb, ids, seen, seen, ~seen, ids.astype(np.float32))
+        np.testing.assert_array_equal(result[seen], rgb[seen])
+        np.testing.assert_array_equal(result[:, 22], rgb[:, 21])
+        np.testing.assert_array_equal(result[:, 24], rgb[:, 25])
+        np.testing.assert_array_equal(result[:, 4], rgb[:, 20])
+        self.assertFalse(result[:, 3].any())
+
     def setUp(self):
         self.ids = np.zeros((96, 144), np.int32)
         self.seen = np.zeros_like(self.ids, bool)

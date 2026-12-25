@@ -454,9 +454,20 @@ def _compute_surface_shading_map(
         1.0,
     )
 
+    # Gradients and tensors lose the sign of a ridge. Compare each softened
+    # center to its wider surround, allowing small lighting differences.
+    def signed_relief(gray):
+        gray = gray.astype(np.float32) / 255.
+        return cv2.GaussianBlur(gray, (0, 0), 1.2) - cv2.GaussianBlur(gray, (0, 0), 5.)
+
+    ref_relief = signed_relief(ref_gray)
+    ren_relief = signed_relief(ren_gray)
+    opposite = np.where(ref_relief * ren_relief < 0, np.minimum(np.abs(ref_relief), np.abs(ren_relief)), 0.)
+    false_pit = np.where(np.abs(ref_relief) < .015, -ren_relief, 0.)
+    polarity_err = np.clip((np.maximum(opposite, false_pit) - .025) / .10, 0., 1.)
     surf_err_map = np.where(
         inner,
-        np.clip(0.25 * ssim_err + 0.35 * grad_mag_err_acc + 0.40 * tensor_err, 0.0, 1.0),
+        np.clip(0.25 * ssim_err + 0.35 * grad_mag_err_acc + 0.40 * tensor_err + .20 * polarity_err, 0.0, 1.0),
         0.0,
     )
     surface_shading_pct = round(max(0.0, 1.0 - float(surf_err_map[inner].mean())) * 100.0, 1)

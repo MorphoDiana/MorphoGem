@@ -228,6 +228,7 @@ test('six sibling replays overlap four at a time; retry only two failed parts an
   const base=await record(replay.run,draft,plan);
   let active=0,peak=0;
   const calls=new Map(),folders=new Set();
+  const states=[];
   const batch=await replay.fanOut(async ({env,folder,partId})=>{
     folders.add(folder);
     calls.set(partId,(calls.get(partId)||0)+1);
@@ -240,8 +241,21 @@ test('six sibling replays overlap four at a time; retry only two failed parts an
       const r=await record(env.MORPHOGEM_AGENT_RUN,folder,design(part));
       assert.equal(r.parent,base.id);
     } finally {active--;}
-  },()=>{});
+  },state=>states.push({...state.parts.find(p=>p.partId==='p1')}));
   assert.equal(peak,4);
+  const running=states.find(p=>p.status==='running' && p.activeStage==='part_design');
+  assert.equal(running.headId,base.id);
+  assert.ok(Date.parse(running.startedAt)<=Date.parse(running.stageStartedAt));
+  const queued=states.find(p=>p.status==='queued' && p.startedAt);
+  assert.equal(queued.finishedAt,undefined);
+  const done=states.at(-1);
+  assert.equal(done.status,'completed');
+  assert.equal(done.headId,batch.parts.find(p=>p.partId==='p1').headId);
+  assert.ok(Date.parse(done.finishedAt)>=Date.parse(running.stageStartedAt));
+  for (const part of [queued,done]) {
+    assert.equal(part.startedAt,running.startedAt);
+    for (const field of ['activeStage','activeRole','stageStartedAt']) assert.ok(!(field in part));
+  }
   assert.equal(folders.size,6);
   assert.deepEqual(parts.map(p=>calls.get(p.id)),[1,2,1,1,2,1]);
   assert.equal(batch.assemble,false);

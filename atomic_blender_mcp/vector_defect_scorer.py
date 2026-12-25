@@ -96,21 +96,31 @@ def _prepare_pair_rgb_mask(
 
 
 def _regional_color(ref, render, mask):
-    """Bidirectional local ΔE plus regional Lab moments on the common interior."""
+    """Return regional Lab similarity and retained interior gradient energy."""
     if not mask.any():
-        return 0.
+        return 0., 0.
+
+    def energy(lab):
+        # Smooth pixel noise slightly, retaining edges in luminance and chroma.
+        smooth = cv2.GaussianBlur(lab, (3, 3), .8)
+        gx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, scale=.125)
+        gy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, scale=.125)
+        return float((gx * gx + gy * gy)[mask].sum(axis=1).mean())
+
+    reference_energy = energy(ref)
+    sharpness = 100. if reference_energy < .01 else 100 * min(1., energy(render) / reference_energy)
 
     def pool(image, n):
         return cv2.resize(image, (n, n), interpolation=cv2.INTER_AREA)
 
-    # A pooled pixel spans 4px. Search up to 20px without matching the matte.
+    # A pooled pixel spans 4px. Search up to 8px without matching the matte.
     valid = pool(mask.astype(np.float32), 128) >= .99
     a, b = pool(ref, 128), pool(render, 128)
     forward = np.full(valid.shape, np.inf, np.float32)
     backward = forward.copy()
-    for dy in range(-5, 6):
-        for dx in range(-5, 6):
-            if dx*dx + dy*dy > 25:
+    for dy in range(-2, 3):
+        for dx in range(-2, 3):
+            if dx*dx + dy*dy > 4:
                 continue
             p = np.s_[max(0, -dy):128-max(0, dy), max(0, -dx):128-max(0, dx)]
             q = np.s_[max(0, dy):128-max(0, -dy), max(0, dx):128-max(0, -dx)]
@@ -136,7 +146,7 @@ def _regional_color(ref, render, mask):
             return mean, np.sqrt(np.maximum(0, second - mean**2))
         shifts = [np.linalg.norm(x-y, axis=2) for x, y in zip(moments(ref), moments(render))]
         regional.append(np.average(.7 * shifts[0] + .3 * shifts[1], weights=area))
-    return float(np.clip(100 - 1.5 * local - .7 * np.mean(regional), 0, 100))
+    return float(np.clip(100 - 1.5 * local - .7 * np.mean(regional), 0, 100)), sharpness
 
 
 def _bleed_samples(lab, depth, interior, jump, axis):
@@ -178,6 +188,7 @@ def _surface_color(lab, mask, geometry, ref, ref_mask):
     leaked = samples = 0
     for axis in (0, 1):
         pair = interior & np.roll(interior, 1, axis)
+        pair.swapaxes(0, axis)[0] = False  # Opposite image borders are not neighbors.
         jump = pair & (np.abs(depth - np.roll(depth, 1, axis)) > depth_jump)
         bend = pair & (np.linalg.norm(normals - np.roll(normals, 1, axis), axis=2) > .3)
         folds |= jump | bend
@@ -189,9 +200,12 @@ def _surface_color(lab, mask, geometry, ref, ref_mask):
     band = cv2.dilate(bevel.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
     common = interior & (cv2.erode(ref_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
     edges, render_rate = _twin_rate(lab, interior, band & common, dist)
-    _, ref_rate = _twin_rate(ref, interior, band & common, dist)
+    ref_edges, ref_rate = _twin_rate(ref, common, band & common, dist)
     close = edges & (dist <= 20)
-    alignment = np.clip((12 - dist[close]) / 10, 0, 1).mean() if close.any() else 1.
+    if close.any():
+        alignment = np.clip((12 - dist[close]) / 10, 0, 1).mean()
+    else:
+        alignment = 0. if (ref_edges & (dist <= 20)).any() else 1.
     return dict(struct_align_pct=100 * float(alignment),
                 bleed_rate_pct=100 * leaked / max(1, samples),
                 ghosting_rate_pct=max(0., render_rate - ref_rate))
@@ -205,10 +219,12 @@ def _twin_rate(lab, interior, band, dist):
         grad = lab - np.roll(lab, 1, axis)
         strength = np.linalg.norm(grad, axis=2)
         edge = interior & np.roll(interior, 1, axis) & (strength > 12)
+        edge.swapaxes(0, axis)[0] = False
         edges |= edge
         direction = grad / np.maximum(1, strength[..., None])
         for shift in range(3, 11):
             pair = edge & band & np.roll(edge & band, shift, axis)
+            pair.swapaxes(0, axis)[:shift] = False
             pair &= (dist > 2) | np.roll(dist > 2, shift, axis)
             if pair.any():
                 parallel = (direction[pair] * np.roll(direction, shift, axis)[pair]).sum(1)
@@ -225,7 +241,8 @@ def _color_view(ref_rgb, ref_mask, rgba, geometry):
         inner = common
     ref, render = [cv2.cvtColor(rgb.astype(np.float32) / 255, cv2.COLOR_RGB2LAB)
                    for rgb in (ref_rgb, rgba[..., :3])]
-    result = dict(reg_col_pct=_regional_color(ref, render, inner))
+    regional, sharpness = _regional_color(ref, render, inner)
+    result = dict(reg_col_pct=regional, sharpness_pct=sharpness)
     if inner.any():
         a, b = ref[inner], render[inner]
         bias = np.linalg.norm((a - b).mean(0))
@@ -250,12 +267,22 @@ def _coloring_v2(views, coverage, legacy):
     valid = coverage.get('valid_coverage_pct', 100 - gray)
     direct = coverage.get('direct_projected_pct')
     metrics = dict(reg_col_pct=mean('reg_col_pct'), struct_align_pct=mean('struct_align_pct', 100.),
+                   sharpness_pct=mean('sharpness_pct', 100.), direct_projected_pct=direct,
                    cleanliness_pct=100 - min(100., bleed + ghost),
                    coverage_pct=min(valid, 100 - gray), unpainted_clay_pct=gray,
                    bleed_rate_pct=bleed, ghosting_rate_pct=ghost, global_delta_e=mean('global_delta_e'))
     score = sum(metrics[k] * w for k, w in [('reg_col_pct', .35), ('struct_align_pct', .25),
                                             ('cleanliness_pct', .25), ('coverage_pct', .15)])
     reasons = []
+    warnings = []
+    if direct is not None and direct < 20.:
+        warnings.append(f'low_direct_projection: direct_projected_pct {direct:.2f}% < 20%')
+        score -= .5 * (20. - direct)
+        if direct < 12.:
+            reasons.append('low_direct_projection')
+    if metrics['sharpness_pct'] < 45.:
+        score -= 6. * (1. - metrics['sharpness_pct'] / 45.)
+    score = max(0., score)
     if (gray >= 35 or valid <= 55 or mean('unpainted_clay_pct') >= 55
             or (direct is not None and direct < 3.0)):
         reasons.append('unpainted_clay')
@@ -265,7 +292,8 @@ def _coloring_v2(views, coverage, legacy):
     if bleed >= 48:
         reasons.append('occlusion_bleed')
     return dict(legacy_coloring_score=legacy, coloring_v2_score=round(min(62., score) if reasons else score, 2),
-                coloring_v2_metrics={k: round(v, 3) for k, v in metrics.items()},
+                coloring_v2_metrics={k: round(v, 3) if v is not None else None for k, v in metrics.items()},
+                warnings=warnings,
                 coloring_veto=bool(reasons), coloring_veto_reasons=reasons)
 
 
@@ -725,6 +753,7 @@ def evaluate_model_stage(
         coverage=coverage,
     )
     mean_sc = raw.get("mean_scores", {})
+    warnings.extend(raw.get('warnings', []))
     score = raw.get('coloring_v2_score', round(float(mean_sc.get("overall_pct", 0.0)), 1))
     defects = list(raw.get("ranked_defect_checklist") or [])[:8]
     return {

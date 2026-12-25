@@ -567,6 +567,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const run = {key: projectKey(active), child: null, aborted: false, stage: params.stage || kind, loopMode: kind === 'loop'};
     if (master) {
       run.blenderAgent = params.blenderAgent === true;
+      run.startedAt = new Date().toISOString();
+      run.activeNodes = new Map();
       masterRun = run;
     } else workerRun = run;
     try {
@@ -583,6 +585,18 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       if (master) masterRun = null;
       else workerRun = null;
     }
+  }
+
+  function trackActiveNode(run, node, part) {
+    const key = node.partId || '__main__';
+    // Each invocation owns a fresh object, so late cleanup cannot remove a newer turn.
+    run.activeNodes.set(key,node);
+    if (part) part.activeRole = node.role;
+    return () => {
+      if (run.activeNodes.get(key) !== node) return;
+      run.activeNodes.delete(key);
+      if (part) delete part.activeRole;
+    };
   }
 
   const runMasterSession = (params = {}) => withRunSlot('master', params, executeMaster);
@@ -1364,9 +1378,17 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
           log(`${partId || (locale==='en'?'Whole':'整模')} · ${worker.id} ${worker.model} · ${action}`);
           const effort = worker.id==='antigravity' ? resolveEffectiveAgyModelConfig(sysCfg,'worker').effort : '';
           const startedAt = new Date().toISOString();
+          const isBlind = env.MORPHOGEM_BLIND_CRITIC === '1';
+          const role = isBlind ? 'blind_audit' : (env.MORPHOGEM_AGENT_ROLE || 'builder');
+          const part = masterRun.parallel?.parts.find(p=>p.partId===partId);
+          const clearNode = trackActiveNode(masterRun,{
+            partId:partId || '',partName:part?.partName || '',
+            stage:part?.activeStage || (masterRun.parallel && !partId ? 'assembly' : ''),
+            role,startedAt,branchStartedAt:part?.startedAt || masterRun.startedAt,
+            runId:env.MORPHOGEM_AGENT_RUN || direct?.run || '',headId:part?.headId || masterRun.traceBase || '',
+          },part);
           try {
             const res = await runSingleAgyTurn({...common,agent:worker,model:worker.model,effort,prompt,convId:audit?'':convId,partDraft:folder,extraEnv:env});
-            const isBlind = env.MORPHOGEM_BLIND_CRITIC === '1';
             const safeTail = isBlind
               ? '[blind_critic_redacted]'
               : String(res?.response || '')
@@ -1374,21 +1396,22 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
                   .replace(/("proof"\s*:\s*")\s*\d{6}\s*(")/g, '$1[REDACTED]$2')
                   .slice(-400);
             await fs.appendFile(path.join(direct.env.MORPHOGEM_AGENT_DIR,'part-dispatches.jsonl'),JSON.stringify({
-              ts:startedAt,doneAt:new Date().toISOString(),partId:partId||'',role:isBlind?'blind_audit':(env.MORPHOGEM_AGENT_ROLE||'builder'),
+              ts:startedAt,doneAt:new Date().toISOString(),partId:partId||'',role,
               cli:worker.id,model:worker.model,conversationId:res?.conversationId||'',ok:true,
               tail:safeTail,
             })+'\n').catch(()=>{});
             return res;
           } catch (err) {
-            const isBlind = env.MORPHOGEM_BLIND_CRITIC === '1';
             const safeError = isBlind
               ? String(err?.code || 'BLIND_CRITIC_FAILED').slice(0, 64)
               : String(err?.message||err).slice(0,600);
             await fs.appendFile(path.join(direct.env.MORPHOGEM_AGENT_DIR,'part-dispatches.jsonl'),JSON.stringify({
-              ts:startedAt,doneAt:new Date().toISOString(),partId:partId||'',role:isBlind?'blind_audit':(env.MORPHOGEM_AGENT_ROLE||'builder'),
+              ts:startedAt,doneAt:new Date().toISOString(),partId:partId||'',role,
               cli:worker.id,model:worker.model,ok:false,error:safeError,
             })+'\n').catch(()=>{});
             throw err;
+          } finally {
+            clearNode();
           }
         }});
       // A node refinement already has an explicit, host-validated route.
@@ -1441,8 +1464,16 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
         let turn;
         if (!direct || !plan) {
-          turn = await runSingleAgyTurn({...common,prompt,convId:masterSession.conversationId,
-            extraEnv:direct ? {...direct.env,MORPHOGEM_AGENT_ROLE:'scheduler'} : {MORPHOGEM_FRESH_WORKERS:isFreshWorkers ? '1' : '0'}});
+          const clearNode = direct && trackActiveNode(masterRun,{
+            partId:'',partName:'',stage:'scheduler',role:'scheduler',startedAt:new Date().toISOString(),
+            branchStartedAt:masterRun.startedAt,runId:direct.run || '',headId:masterRun.traceBase || '',
+          });
+          try {
+            turn = await runSingleAgyTurn({...common,prompt,convId:masterSession.conversationId,
+              extraEnv:direct ? {...direct.env,MORPHOGEM_AGENT_ROLE:'scheduler'} : {MORPHOGEM_FRESH_WORKERS:isFreshWorkers ? '1' : '0'}});
+          } finally {
+            clearNode?.();
+          }
           masterSession.turnCount += 1;
           if (direct && turn.response.includes('MORPHOGEM_DISPATCH') && !turn.response.includes(GOAL_WAITING_USER_MARKER)) plan = turn.response;
         }
@@ -2266,9 +2297,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         const live = masterRun?.blenderAgent && masterRun.key === projectKey(active) && (!masterRun.workspaceKey || masterRun.workspaceKey === key);
         const last = loadedProjectKey === projectKey(active) && masterSession.traceKey === key ? masterSession.traceStatus : null;
         sendJson(200,{...history,key,projectId:active.id,busy:isRunning(),running:Boolean(live),
+          serverNow:Date.now(),startedAt:live ? (masterRun.startedAt || null) : null,
+          activeNodes:live && masterRun.activeNodes ? Array.from(masterRun.activeNodes.values()) : [],
           status:live ? 'running' : last === 'running' ? 'aborted' : last || 'idle',
           round:live ? masterRun.goalRound : 0,maxRounds:live ? masterRun.maxGoalRounds : 0,activity:live ? masterRun.activity : '',
-          parallel:live && masterRun.parallel ? {...masterRun.parallel,parts:masterRun.parallel.parts.map(({partId,partName,runId,status,headId,seedId})=>({partId,partName,runId,status,headId,...(seedId ? {seedId} : {})}))} : null,
+          parallel:live && masterRun.parallel ? {...masterRun.parallel,parts:masterRun.parallel.parts.map(({
+            partId,partName,runId,status,headId,seedId,startedAt,finishedAt,activeStage,activeRole,stageStartedAt,
+          })=>({partId,partName,runId,status,headId,...(seedId ? {seedId} : {}),startedAt,finishedAt,activeStage,activeRole,stageStartedAt}))} : null,
           runId:live ? masterRun.traceRun : '',baseId:live ? masterRun.traceBase : ''});
         return true;
       }

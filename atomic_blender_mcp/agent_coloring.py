@@ -51,7 +51,7 @@ def _unwrap(objects, size):
         # ADD scales with the source mesh and can leave distinct islands
         # touching at pixel resolution. FRACTION measures the final UV atlas.
         status = bpy.ops.uv.smart_project(angle_limit=math.radians(58), margin_method='FRACTION',
-                                          island_margin=max(.002, 3 / size), correct_aspect=False)
+                                          island_margin=max(.0008, 2 / size), correct_aspect=False)
         if 'FINISHED' not in status:
             raise RuntimeError('Smart UV projection failed')
     finally:
@@ -80,6 +80,7 @@ def _texels(uv, size):
 def _bind(objects, path):
     image = bpy.data.images.load(os.path.abspath(path), check_existing=False)
     image.colorspace_settings.name = 'sRGB'
+    image['mg_projected_atlas'] = True
     # Keep polygon slot assignments and per-material surface parameters.
     replacements = {}
     for obj in objects:
@@ -212,7 +213,26 @@ def _mirror_side(crops, directions):
     return [target]
 
 
-def _snap_foreground(crop, max_radius=None):
+def _is_x_symmetric(vertices):
+    """Compare occupied voxels around the assembly's mid-X plane, ignoring vertex density."""
+    points = np.asarray(vertices, dtype=np.float64)
+    if not points.size or not np.isfinite(points).all():
+        return False
+    span = np.ptp(points, axis=0)
+    xyz = np.rint((points - points.min(0)) * 64 / np.maximum(span, 1.e-12)).astype(int)
+    occupied = np.zeros((65, 65, 65), bool)
+    occupied[tuple(xyz.T)] = True
+    # Allow one voxel of tessellation/rounding error without wrapping the bounds.
+    near = occupied.copy()
+    for axis in range(3):
+        layer = np.moveaxis(near, axis, 0)
+        prev = layer.copy()
+        layer[1:] |= prev[:-1]
+        layer[:-1] |= prev[1:]
+    return span[0] < 1.e-12 or np.count_nonzero(occupied & near[::-1]) >= .95 * occupied.sum()
+
+
+def _snap_foreground(crop, max_radius=None, meta=None):
     """Shrink the opaque core, then propagate only its RGB one pixel per round."""
     alpha = crop[..., 3]
     h, w = alpha.shape
@@ -225,6 +245,8 @@ def _snap_foreground(crop, max_radius=None):
         clean = alpha >= 200
     rgb = crop[..., :3].copy()
     mask = clean.copy()
+    if meta:
+        mask = (alpha >= 245) & meta['valid_mask'] & ~meta['rejected_mask']
     radius = min(24, max(2, math.ceil(max(h, w) * .04)))
     if max_radius is not None:
         radius = min(radius, max(0, int(max_radius)))
@@ -236,6 +258,9 @@ def _snap_foreground(crop, max_radius=None):
         previous = mask.copy()
         for dst, src in edges:
             fill = previous[src] & ~mask[dst]
+            if meta:
+                fill &= (meta['ids'][src] == meta['ids'][dst]) & ~meta['rejected_mask'][dst]
+                fill &= meta['valid_mask'][dst] & (np.abs(meta['depth'][src] - meta['depth'][dst]) <= 3.)
             if fill.any():
                 rgb[dst][fill] = rgb[src][fill]
                 mask[dst][fill] = True
@@ -332,13 +357,38 @@ def _load_meta(path, shape):
     return meta
 
 
-def _geometry_blocked(meta, hit, depth, cosine):
+def _geometry_blocked(meta, hit, depth, cosine, expected_id=None):
     blocked = meta['rejected_mask'][hit] | ~meta['valid_mask'][hit] | (meta['ids'][hit] <= 0)
+    if expected_id is not None:
+        blocked |= meta['ids'][hit] != expected_id
     if depth is not None:
         delta = depth - meta['depth'][hit]
         tol = max(4.5, 2.5 / max(cosine, .15))
         blocked |= ~np.isfinite(delta) | (delta > tol)
     return blocked
+
+
+def _sample_bilinear(rgb, snap_mask, px, py, hit, meta=None):
+    """Interpolate around a prevalidated nearest hit, renormalizing safe taps."""
+    h, w = snap_mask.shape
+    px, py = np.clip(px, 0, w-1), np.clip(py, 0, h-1)
+    x, y = px.astype(int), py.astype(int)
+    fx, fy = px-x, py-y
+    total = np.zeros((len(x), 3))
+    weight = np.zeros(len(x))
+    if meta:
+        owner, depth = meta['ids'][hit], meta['depth'][hit]
+    for row, wy in ((y, 1-fy), (np.minimum(y+1, h-1), fy)):
+        for col, wx in ((x, 1-fx), (np.minimum(x+1, w-1), fx)):
+            tap = row, col
+            safe = snap_mask[tap]
+            if meta:
+                safe &= meta['valid_mask'][tap] & ~meta['rejected_mask'][tap]
+                safe &= (meta['ids'][tap] == owner) & (np.abs(meta['depth'][tap] - depth) <= 3.)
+            t = wx * wy * safe
+            total += rgb[tap] * t[:, None]
+            weight += t
+    return np.divide(total, weight[:, None], out=rgb[hit].astype(float), where=weight[:, None] > 0)
 
 
 def _feather(colors, scores, edges):
@@ -387,7 +437,10 @@ def _projection_views(paths, directions, load, low, high, vertices=None):
             crops[name] = crop, confidence
     if not crops:
         raise ValueError('No usable orthographic foreground for Agent coloring')
-    synthesized = _mirror_side(crops, directions)
+    one_side = ('left' in crops) != ('right' in crops or 'side' in crops)
+    synthesized = []
+    if one_side and (vertices is None or _is_x_symmetric(vertices)):
+        synthesized = _mirror_side(crops, directions)
     for target in synthesized:
         source = 'left' if target == 'right' else ('right' if 'right' in crops else 'side')
         if source in frames:
@@ -398,13 +451,7 @@ def _projection_views(paths, directions, load, low, high, vertices=None):
     for name, (crop, confidence) in crops.items():
         camera, meta = frames.get(name, (None, None))
         direction = Vector(camera['facing']).normalized() if camera else Vector(directions[name][0])
-        rgb, mask, clean = _snap_foreground(crop, 3 if name in frames else None)
-        if meta:
-            # Keep even one-pixel opaque parts. Never propagate a neighbor into
-            # an opaque pixel across an ID/depth discontinuity.
-            opaque = crop[..., 3] >= 245
-            rgb[opaque] = crop[opaque, :3]
-            mask |= opaque
+        rgb, mask, clean = _snap_foreground(crop, 3 if name in frames else None, meta)
         views.append((name, direction, (rgb, mask, clean), confidence, camera, meta))
     return views, synthesized, list(frames)
 
@@ -434,7 +481,7 @@ def _complete_atlas(atlas, object_ids, covered, observed, downward, height):
     # Copy the nearest occupied neighbor into unused gutters without blending.
     rows, cols = covered.shape
     filled = covered.copy()
-    for _ in range(8):
+    for _ in range(max(8, (max(rows, cols) + 255) // 256)):
         previous = filled.copy()
         for dy, dx in ((1,0), (-1,0), (0,1), (0,-1)):
             dst = (slice(max(0,dy), rows+min(0,dy)), slice(max(0,dx), cols+min(0,dx)))
@@ -445,15 +492,108 @@ def _complete_atlas(atlas, object_ids, covered, observed, downward, height):
     return atlas, transferred
 
 
-def project_atlas(meshes, paths, output, size, directions, project, load, save, targets=None):
+def _shared_atlas(objects):
+    """Find a single directly linked Base Color image in the LookDev UV space."""
+    image = None
+    for obj in objects:
+        if UV_NAME not in obj.data.uv_layers or not obj.material_slots:
+            return None
+        for slot in obj.material_slots:
+            mat = slot.material
+            if not mat or not mat.use_nodes:
+                return None
+            shader = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+            if not shader or not shader.inputs['Base Color'].is_linked:
+                return None
+            tex = shader.inputs['Base Color'].links[0].from_node
+            if tex.type != 'TEX_IMAGE' or not tex.image or (image and tex.image != image):
+                return None
+            image = tex.image
+    # FBX drops custom properties on images but preserves the pipeline filename.
+    if (image and (image.get('mg_projected_atlas') or
+                   Path(image.filepath).name.startswith(('T_Albedo_projected', 'T_Albedo_patch_')))
+            and image.size[0] == image.size[1] > 0 and image.channels == 4):
+        return image
 
-    scene_objects = [obj for obj in meshes if obj.data.polygons]
+
+def _can_reuse_uv(scene_objects, objects, size):
+    """Validate in the same pixel-center convention as projection, before editing any mesh."""
+    targets = set(objects)
+    if any(UV_NAME not in obj.data.uv_layers for obj in objects):
+        return False
+    occupied = np.zeros((size, size), np.int32)
+    ordered = [*objects, *(o for o in scene_objects if o not in targets)]
+    for index, obj in enumerate(ordered, 1):
+        mesh = obj.data
+        layer = mesh.uv_layers.get(UV_NAME)
+        if not layer:
+            continue
+        mesh.calc_loop_triangles()
+        uv = np.empty((len(layer.data), 2), np.float32)
+        layer.data.foreach_get('uv', uv.ravel())
+        if not np.isfinite(uv).all() or uv.min() < -1.e-6 or uv.max() > 1.000001:
+            return False
+        target = obj in targets
+        touched = False
+        for tri in mesh.loop_triangles:
+            coords = uv[list(tri.loops)].astype(float)
+            a, b, c = coords
+            if target and abs(np.linalg.det([b-a, c-a])) < 1.e-12:
+                return False
+            for y, x, weights in _texels(coords, size):
+                # Adjacent triangles of one surface may share edge centers.
+                owners = occupied[y, x]
+                conflict = owners != 0
+                if conflict.any() and ((owners[conflict] != index).any() or
+                                       (weights[conflict] > 1.e-7).all(axis=1).any()):
+                    return False
+                if target:
+                    occupied[y, x] = index
+                    touched = True
+        if target and not touched:
+            return False
+    return True
+
+
+def _merge_atlas(image, atlas, mask):
+    # Read the actual datablock (also works with packed images). Only target
+    # centers are writable; neither old paint nor other islands feed completion.
+    pixels = np.empty((*mask.shape, 4), np.float32)
+    image.pixels.foreach_get(pixels.ravel())
+    rgb = pixels[::-1, :, :3]
+    np.multiply(rgb, 255, out=rgb)
+    np.rint(rgb, out=rgb)
+    base = rgb.clip(0, 255, out=rgb).astype(np.uint8)
+    base[mask] = atlas[mask]
+    return base
+
+
+def project_atlas(meshes, paths, output, size, directions, project, load, save, targets=None,
+                  shared_output=None):
+
+    renderable = (ob for ob in bpy.context.scene.objects
+                  if ob.type == 'MESH' and ob.data.polygons and not ob.hide_render)
+    scene_ids = {ob: index for index, ob in enumerate(renderable, 1)}
+    scene_objects = [obj for obj in meshes if obj in scene_ids]
     objects = [obj for obj in scene_objects if targets is None or obj.name in targets]
     if not objects or (targets is not None and set(targets) != {o.name for o in objects}):
         raise ValueError('Invalid projection targets: use exact FBX mesh names from part_review.json')
-    # Only target meshes get a new UV and binding. Their previous paint must
-    # never become a donor for newly occluded areas on a second pass.
-    _unwrap(objects, size)
+    shared = _shared_atlas(scene_objects) if targets is not None else None
+    base = shared or (_shared_atlas(objects) if targets is not None else None)
+    atlas_size = base.size[0] if base else size
+    reused = targets is not None and _can_reuse_uv(scene_objects, objects, atlas_size)
+    if reused:
+        size = atlas_size
+        if shared and shared_output:
+            output = shared_output
+        for obj in objects:
+            if obj.data.users > 1:
+                obj.data = obj.data.copy()
+            layers = obj.data.uv_layers
+            layers.active = layers[UV_NAME]
+            layers.active.active_render = True
+    else:
+        _unwrap(objects, size)
     vertices, triangles, offsets = [], [], {}
     # Even a local correction needs the whole assembly for framing and occlusion.
     for obj in scene_objects:
@@ -468,6 +608,8 @@ def project_atlas(meshes, paths, output, size, directions, project, load, save, 
     low = vertices.min(axis=0)
     high = vertices.max(axis=0)
     views, synthesized, registered = _projection_views(paths, directions, load, low, high, vertices)
+    max_ids = {name: int(meta['ids'].max()) for name, *_, meta in views
+               if meta and name not in synthesized}
     extent = high - low
     epsilon = extent.max() * 1.e-6
     extent = np.maximum(extent, 1.e-12)
@@ -480,6 +622,7 @@ def project_atlas(meshes, paths, output, size, directions, project, load, save, 
     height = np.zeros_like(covered, dtype=np.float32)
     downward = np.zeros_like(covered)
     for object_id, obj in enumerate(objects, 1):
+        scene_id = scene_ids[obj]
         mesh = obj.data
         uv = mesh.uv_layers[UV_NAME].data
         normals = obj.matrix_world.to_3x3().inverted_safe().transposed()
@@ -502,13 +645,13 @@ def project_atlas(meshes, paths, output, size, directions, project, load, save, 
                     if camera:
                         px, py, depth = _camera_pixels(points, camera)
                         inside = (px >= -.5) & (px < w-.5) & (py >= -.5) & (py < h-.5)
-                        row = np.rint(py).astype(int).clip(0, h-1)
-                        col = np.rint(px).astype(int).clip(0, w-1)
                     else:
                         u, v = project(*normalized, name)
-                        row = np.rint(np.clip(v, 0, 1)*(h-1)).astype(int)
-                        col = np.rint(np.clip(u, 0, 1)*(w-1)).astype(int)
+                        px, py = np.clip(u, 0, 1)*(w-1), np.clip(v, 0, 1)*(h-1)
                         inside = np.ones(len(x), bool)
+                    # The nearest pixel anchors visibility and ownership only.
+                    row = (py + .5).astype(int).clip(0, h-1)
+                    col = (px + .5).astype(int).clip(0, w-1)
                     # Offset along the actual camera ray, not the normal. Even a
                     # thin blocker counts; the tolerance scales with the asset.
                     valid = np.flatnonzero(inside if meta else inside & snap_mask[row, col])
@@ -517,7 +660,9 @@ def project_atlas(meshes, paths, output, size, directions, project, load, save, 
                     ids = valid[visible]
                     hit = row[ids], col[ids]
                     if meta:
-                        reject = _geometry_blocked(meta, hit, depth[ids] if depth is not None else None, cosine)
+                        expected = scene_id if scene_id <= max_ids.get(name, 0) else None
+                        reject = _geometry_blocked(meta, hit, depth[ids] if depth is not None else None,
+                                                   cosine, expected_id=expected)
                         rejected = ids[reject]
                         blocked[y[rejected], x[rejected]] = True
                         ids = ids[~reject & snap_mask[hit]]
@@ -536,7 +681,7 @@ def project_atlas(meshes, paths, output, size, directions, project, load, save, 
                     rank = ids, (~first).astype(int)
                     hit = row[ids], col[ids]
                     scores[rank] = factor
-                    colors[rank] = snap_rgb[hit]
+                    colors[rank] = _sample_bilinear(snap_rgb, snap_mask, px[ids], py[ids], hit, meta)
                     edges[rank] = ~clean[hit]
                     if meta:
                         edges[rank] |= meta['edge'][hit] | meta['bleed_guard'][hit]
@@ -563,7 +708,18 @@ def project_atlas(meshes, paths, output, size, directions, project, load, save, 
              'rejected_bleed_texels': int(blocked.sum()), 'seam_blend_texels': int(blended.sum()),
              'registered_views': registered, 'used_camera_projection': any(v[4] for v in views),
              'transferred_texels': completed, 'synthesized_views': synthesized,
+             'reused_uv': reused, 'shared_atlas': reused and shared is not None,
              'objects': [obj.name for obj in objects]}
+    if reused and base:
+        atlas = _merge_atlas(base, atlas, covered[::-1])
     save(atlas, output)
-    _bind(objects, output)
+    if reused and shared:
+        # Keep every material slot and image link intact, including on non-targets.
+        if shared.packed_file:
+            shared.unpack(method='REMOVE')
+        shared.filepath_raw = os.path.abspath(output)
+        shared.reload()
+        shared['mg_projected_atlas'] = True
+    else:
+        _bind(objects, output)
     return stats

@@ -19,6 +19,36 @@ async function workspace(t) {
   return {root,dir,write};
 }
 
+test('trace prefers receipt timings and otherwise uses the latest valid dispatch for the same part',async t=>{
+  const {dir,write}=await workspace(t);
+  await fs.mkdir(dir);
+  assert.deepEqual(await readAgentTrace(dir),{selectedId:'',steps:[]});
+  const at=ms=>new Date(Date.UTC(2026,0,1)+ms).toISOString();
+  const dispatch=(partId,start,end)=>JSON.stringify({partId,role:'builder',ts:at(start),doneAt:at(end)});
+  await write('part-dispatches.jsonl',[
+    dispatch('old',0,9000),'x'.repeat(1024*1024),'{broken',
+    dispatch('a',2000,4000),dispatch('a',0,3500),dispatch('b',3000,12000),
+    dispatch('a',3100,3100),dispatch('a',3200,3200+4*3600000+1),dispatch('',100,600),
+  ].join('\n'));
+  const cases=[
+    ['a',3500,12.6,13],['a',3500,0,0],['a',3500,-1,2000],['a',9000,undefined,2000],
+    ['a',9001,undefined,undefined],['b',3500,undefined,9000],['old',3500,undefined,undefined],
+    ['',500,undefined,500],
+  ];
+  const expected=new Map();
+  for (const [partId,ms,durationMs,result] of cases) {
+    const id=randomUUID();
+    await write(`${id}/receipt.json`,{id,stage:'part_design',partId,createdAt:at(ms),durationMs});
+    expected.set(id,result);
+  }
+  const {steps}=await readAgentTrace(dir);
+  assert.equal(steps.length,expected.size);
+  for (const step of steps) {
+    assert.equal(Object.hasOwn(step,'durationMs'),expected.get(step.id)!==undefined);
+    assert.equal(step.durationMs,expected.get(step.id));
+  }
+});
+
 test('orders completed receipts, including unpublished builds; preserves actual stages and progress',async t=>{
   const {dir,write} = await workspace(t);
   assert.deepEqual(await readAgentTrace(dir),{selectedId:'',steps:[]});

@@ -205,9 +205,10 @@ const save = (p, data) => atomicWrite(p, JSON.stringify(data, null, 2));
 const angles = ['front', 'back', 'left', 'right', 'top', 'bottom', 'side', 'iso'];
 const obliqueAngles = ['iso_back', 'underside'];
 const allRenderAngles = [...angles, ...obliqueAngles];
+const auditResolution = () => process.env.MORPHOGEM_AUDIT_RESOLUTION || '1024';
 const execute = async (bin, args, env = process.env) => {
   try {
-    await promisify(execFile)(bin, args, {env, windowsHide: true, timeout: 360000, maxBuffer: 8 * 1024 * 1024});
+    return await promisify(execFile)(bin, args, {env, windowsHide: true, timeout: 360000, maxBuffer: 8 * 1024 * 1024});
   } catch (e) {
     throw Error((e.stderr || e.stdout || e.message).slice(-1800));
   }
@@ -215,6 +216,7 @@ const execute = async (bin, args, env = process.env) => {
 
 // Derived output: never change selected.json or execute the high model's build script.
 export async function buildLowPoly(dir,source,target,run) {
+  const stepStartedAt = Date.now();
   const blender = await findBlender();
   if (!blender) throw Error('请先配置 Blender / Configure Blender first');
   const id = randomUUID(), folder = path.join(dir,id);
@@ -241,7 +243,7 @@ export async function buildLowPoly(dir,source,target,run) {
     const fbxPath = file('model.fbx'), bytes = await fs.readFile(fbxPath);
     checkFBX(bytes);
     await execute(blender,[...args,path.join(root,'lookdev_pipeline.py'),'--','--mode','render_stage','--agent_snapshot',
-      '--stage','material','--fbx',fbxPath,'--views','front,iso','--out_dir',folder,'--resolution','512','--samples','12']);
+      '--stage','material','--fbx',fbxPath,'--views','front,iso','--out_dir',folder,'--resolution',auditResolution(),'--samples','12']);
     const scriptPath = file('build.py');
     await fs.writeFile(scriptPath,`# Derived using agent_lowpoly.py from ${source.id} (${source.sha256})\n# Target: ${target ?? 'auto'}; polygons: ${sourceFaces} -> ${faces}\n`);
     const {hashes:resources,texturePaths} = await snapshotResources(folder,true);
@@ -249,7 +251,7 @@ export async function buildLowPoly(dir,source,target,run) {
       targetFaces:report.targetFaces,automaticBudget:report.auto,createdBy:run,createdAt:new Date().toISOString(),preview:true,resources,sha256:hash(bytes),
       fingerprint:hash(Buffer.concat([Buffer.from('lowpoly'),bytes])),score:null,
       warnings:report.targetMet ? [] : [`保形优先 / Protected detail: ${sourceFaces} → ${faces} polygons`]};
-    await save(file('receipt.json'),receipt);
+    await save(file('receipt.json'),{...receipt, durationMs: Math.max(0, Date.now() - stepStartedAt)});
     return {...receipt,fbxPath,texturePaths,scriptPath,previewPath:file('render_front.png')};
   } catch (err) {
     const rmErr = await rollbackCheckpointDir(dir, id);
@@ -1107,6 +1109,7 @@ export async function captureCheckpointViewGateSnapshot({
 }
 
 export async function mirrorPartCheckpoint({dir, run, sourceId, partId, partName, parentId = undefined, axis = 'x', policy = null}) {
+  const stepStartedAt = Date.now();
   if (!partKey.test(partId)) throw Error('Invalid mirrored partId');
   const normAxis = String(axis || 'x').toLowerCase();
   if (!['x', 'y', 'z'].includes(normAxis)) throw Error('Invalid mirrorAxis');
@@ -1138,7 +1141,7 @@ export async function mirrorPartCheckpoint({dir, run, sourceId, partId, partName
       await execute(blender, ['--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
         '--python', path.join(root, 'lookdev_pipeline.py'), '--', '--mode', 'render_stage', '--fbx', fbxPath,
         '--stage', source.stage, '--views', 'front,iso,iso_back,underside', '--out_dir', folder,
-        '--resolution', '512', '--samples', '12', '--agent_snapshot']);
+        '--resolution', auditResolution(), '--samples', '12', '--agent_snapshot']);
       ({rendered_views: renders} = await load(file('blender_render_manifest.json')));
     } catch (e) {
       warnings.push(`Render: ${e.message}`);
@@ -1166,6 +1169,7 @@ export async function mirrorPartCheckpoint({dir, run, sourceId, partId, partName
       await verifyCheckpointDependenciesAlive(dir, parents);
       await save(file('receipt.json'), {
         id, parent: effParent, parents, partId, partName: partName || partId,
+        durationMs: Math.max(0, Date.now() - stepStartedAt),
         mirroredFrom: source.id, mirrorAxis: normAxis, viewId: null,
         stage: source.stage, faces: mirrorReport.faces || source.faces, score, quality,
         missing: source.missing ?? null, warnings, resources, review: null, reviewHashes: {},
@@ -1257,6 +1261,7 @@ async function findMasterConcept(dir) {
 }
 
 const auxiliaryViews = new Set(['back', 'iso_back', 'underside']);
+const primaryViews = new Set(['front', 'left', 'top', 'right']);
 
 async function renderToPaint({dir, folder, geoDir, refs, entries, registered, views, run, py, generateImage, warnings}) {
   const out = path.join(folder, 'render_to_paint');
@@ -1289,7 +1294,7 @@ async function renderToPaint({dir, folder, geoDir, refs, entries, registered, vi
         : auxiliary ? 'Continue the material finish, surface detailing and rear structure paint scheme from Images 2 and 3. ' : '';
       const manifest = path.join(out, `request_${view}.json`);
       const output = `painted_${view}.png`;
-      await save(manifest, {
+      const request = {
         prompt: `Paint a 3D game asset with realistic PBR materials. Image 1 is the clay sculpture locking the ${view} camera and 3D structure. ` +
           'Preserve its exact silhouette and all parts. Do not add or remove parts. ' +
           (references[1] ? 'Image 2 is the master concept and palette reference. Match its deep cool palette, saturation, metal wear, material textures and rendering style exactly. Never lighten, wash out or gray the colors. ' : '') +
@@ -1298,12 +1303,28 @@ async function renderToPaint({dir, folder, geoDir, refs, entries, registered, vi
             : 'Image 3 is a view reference for local color and material placement only. ') : '') +
           detail + `NO 2D black ink outlines, NO cartoon/comic lineart, NO harsh directional cast shadows. ${guide.prompt_hint}`,
         references, output,
-      });
-      await generate(provider, manifest);
+      };
       const painted = path.join(out, output);
-      if (!await isFile(painted)) throw Error('Missing paint');
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt) {
+          await fs.unlink(painted);
+          request.references = [guide.guide_path, masterConcept, anchorPath].filter(Boolean);
+          request.prompt = `Repaint ONLY the visible clay surfaces of Image 1 (${view}). Lock the camera, framing, silhouette, holes and every part boundary pixel-for-pixel. Never move, reshape, add or remove geometry. Use other images only for palette and materials. No outlines or cast shadows. ${guide.prompt_hint}`;
+        }
+        await save(manifest, request);
+        await generate(provider, manifest);
+        if (!await isFile(painted)) throw Error('Missing paint');
+        try {
+          const result = await invoke('validate', ['--view', view, '--painted-path', painted]);
+          const check = JSON.parse(result?.stdout ?? result);
+          if (check.ok === true) break;
+          throw Error(check.reason || 'paint did not match the clay guide');
+        } catch (err) {
+          if (attempt) throw Error(`validation failed after retry: ${err.message}`);
+        }
+      }
       paintedMap[view] = {path: painted};
-      if (!auxiliary) anchorPath ??= painted;
+      if (primaryViews.has(view)) anchorPath ??= painted;
     } catch (err) {
       const detail = String(err?.stderr || err?.message || err?.code || 'image generation failed').replace(/\s+/g, ' ').trim().slice(0, 220);
       warnings.push(`Render-to-Paint unavailable for ${view}: ${detail}`);
@@ -1318,7 +1339,18 @@ async function renderToPaint({dir, folder, geoDir, refs, entries, registered, vi
     if (paintedMap[view]?.path && info?.reason) warnings.push(`Render-to-Paint skipped ${view}: ${info.reason}`);
   }
   const projection = path.join(out, 'r2p_projection.json');
-  for (const [view, item] of Object.entries(await load(projection))) {
+  const packed = await load(projection);
+  for (const view of primaryViews) {
+    const info = report?.views?.[view];
+    const item = packed[view];
+    const reason = info?.reason || item?.reason || 'no accepted paint';
+    if (info?.source === 'fallback_stage_b' || info?.status === 'fallback' || item?.source === 'fallback_stage_b') {
+      warnings.push(`Render-to-Paint primary view ${view} fell back to Stage B (${reason})`);
+    } else if (info?.status === 'skipped' || item?.status === 'skipped') {
+      warnings.push(`Render-to-Paint primary view ${view} skipped (${reason})`);
+    }
+  }
+  for (const [view, item] of Object.entries(packed)) {
     if (Object.hasOwn(paintedMap, view) && item?.registered && await isFile(item.path) && await isFile(item.meta_npz)) {
       return projection;
     }
@@ -1366,9 +1398,13 @@ export async function prepareColoringProjection({
   const fallback = Object.keys(entries).length ? registered : null;
   const bounds = await load(path.join(geoDir, 'scene_bounds.json')).catch(() => null);
   if (shouldRunR2P(coloringMode, gate, entries, bounds)) {
-    const override = process.env.MORPHOGEM_R2P_VIEWS?.split(',').map(v => v.trim()).filter(Boolean);
-    const r2pViews = override?.length ? [...new Set(override)] : ['front', 'left', 'top', 'back', 'iso_back', 'underside'];
-    if (!override?.length && !refs.left && (refs.right || refs.side)) r2pViews.push('right');
+    let override = process.env.MORPHOGEM_R2P_VIEWS?.split(',').map(v => v.trim()).filter(Boolean);
+    if (override?.length && process.env.MORPHOGEM_AGENT_ROLE === 'builder') {
+      warnings.push('Builder cannot override MORPHOGEM_R2P_VIEWS; using default Render-to-Paint views');
+      override = null;
+    }
+    const r2pViews = override?.length ? [...new Set(override)] : ['front', 'left', 'top', 'back', 'iso', 'iso_back', 'underside'];
+    if (!override?.length && (refs.right || (!refs.left && refs.side))) r2pViews.push('right');
     try {
       await ensureGeometry(r2pViews);
       return await renderToPaint({dir, folder, geoDir, refs, entries, registered: fallback,
@@ -1457,6 +1493,7 @@ async function checkedColoringDraft(draftDir) {
 }
 
 export async function agentCommand(dir, run, cmd, arg, projectionViews) {
+  const stepStartedAt = Date.now();
   if (!dir || !run) throw Error('Blender Agent workspace and run are required');
   const draftDir = await branchFolder(dir,run);
   let current = await readSelection(draftDir);
@@ -1693,6 +1730,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
         const inspection = await readManifest(draftDir,'last-inspection.json').catch(()=>null);
         const inspectionId = inspection?.checkpointId===current.id && inspection.run===run ? inspection.id : null;
         await save(path.join(folder,'receipt.json'),{...receipt,id,stage:'final',quality:undefined,auditRequired:undefined,qualityProtocol:undefined,evidenceHashes:undefined,parent:current.id,parents:[current.id],inspectionId,
+          durationMs: Math.max(0, Date.now() - stepStartedAt),
           createdAt:new Date().toISOString(),createdBy:run,resources,fingerprint:hash('final:'+source.fingerprint)});
         const selRes = await select(dir, id, run, {returnCommitMeta: true});
         return selRes.asset;
@@ -1868,7 +1906,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     await execute(blender, ['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
       '--python',path.join(root,'lookdev_pipeline.py'),'--','--mode',mode,'--fbx',input,'--stage',renderStage,
       '--ref_views_json',projectionFile,'--views',views.join(','),'--out_dir',folder,
-      '--out_fbx',fbxPath,'--resolution','512','--samples','12','--agent_snapshot',
+      '--out_fbx',fbxPath,'--resolution',auditResolution(),'--samples','12','--agent_snapshot',
       '--tex_size',!targets && faces > 8000 ? '4096' : '2048',
       ...(targets ? ['--agent_parts',JSON.stringify(targets)] : [])], env);
     ({rendered_views:renders,projection} = await load(file('blender_render_manifest.json')));
@@ -1951,6 +1989,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   return await withWorkspaceCheckpointLock(dir, async () => {
     await verifyCheckpointDependenciesAlive(dir, [...parents, viewId].filter(Boolean));
     await save(file('receipt.json'), {id,parent,parents,partId,partName:partId ? partName : '',components,viewId,
+      durationMs: Math.max(0, Date.now() - stepStartedAt),
       ...(gateKey ? {gateKey} : {}),
       stage,faces,score,quality,...coloringDiagnostics,
       ...(stages.includes(stage) ? {qualityProtocol, ...(auditRequired ? {auditRequired: true} : {})} : {}),

@@ -133,11 +133,21 @@ export async function startTripoRpcDaemon({
 
   async function close() {
     if (idleTimer) clearTimeout(idleTimer);
+    const closed = new Promise(resolve => srv.close(resolve));
+    srv.closeIdleConnections?.();
+    srv.closeAllConnections?.();
     for (const f of allStateFiles) {
       try { await fs.rm(f, { force: true }); } catch { /* ignore */ }
     }
-    await controller.disconnect();
-    await new Promise(resolve => srv.close(() => resolve()));
+    let timer;
+    try {
+      await Promise.race([
+        controller.disconnect(),
+        new Promise(resolve => { timer = setTimeout(resolve, 500); }),
+      ]);
+    } catch { /* The browser may already have exited. */ }
+    finally { clearTimeout(timer); }
+    await closed;
     onSelfStop?.();
   }
 

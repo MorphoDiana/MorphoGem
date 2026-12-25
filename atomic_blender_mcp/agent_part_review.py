@@ -17,9 +17,6 @@ if __package__ in (None, ''):
 from atomic_blender_mcp.strict_structure_scorer import _load_rgba_and_gray
 
 
-SIZE = 512
-
-
 def breaks(ids, normal, depth):
     result = np.zeros(ids.shape, dtype=bool)
     for axis in (0, 1):
@@ -45,7 +42,7 @@ def analyze(data, ref, render, stage, view):
     clay[ids == 0] = (236,238,244)
     if ref is None or render is None:
         return [], (None, clay, None, None)
-    a,b = [_load_rgba_and_gray(file,(SIZE,SIZE),normalize_bbox=True) for file in (ref,render)]
+    a,b = [_load_rgba_and_gray(file,ids.shape[::-1],normalize_bbox=True) for file in (ref,render)]
     common = a[1] & b[1] & (ids > 0)
     interior = cv2.erode(common.astype('uint8'),np.ones((7,7),'uint8')).astype(bool)
     contours = cv2.Canny(cv2.GaussianBlur(a[0],(5,5),1),40,95).astype(bool) & interior
@@ -93,8 +90,10 @@ def board(rows, frames, out):
             text += f"   dE>=12: {row['color_outlier_pct']}%"
         draw.text((8,y),text.encode('ascii','replace').decode(),fill='white')
         x1,y1,x2,y2 = row['bbox']
-        side = min(SIZE,max(56,x2-x1+18,y2-y1+18))
-        left,top = [min(SIZE-side,max(0,(a+b-side)//2)) for a,b in [(x1,x2),(y1,y2)]]
+        size = frames[row['view']][1].shape[0]
+        margin = round(18 * size / 512)
+        side = min(size,max(round(56 * size / 512),x2-x1+margin,y2-y1+margin))
+        left,top = [min(size-side,max(0,(a+b-side)//2)) for a,b in [(x1,x2),(y1,y2)]]
         for col, arr in enumerate(frames[row['view']]):
             crop = Image.fromarray(arr[top:top+side,left:left+side])
             image.paste(crop.resize((width-4,width-4),Image.Resampling.LANCZOS),(col*width+2,y+24))

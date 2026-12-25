@@ -134,19 +134,42 @@ async function json(dir, name, limit = 256 * 1024) {
   } catch { return {}; } // missing, oversized or not finished yet
 }
 
-async function progress(dir) {
-  const events = new Map(), rounds = new Map();
-  const log = await readFile(path.join(dir,'progress.jsonl'),MB,true).catch(()=>null);
-  if (!log) return events;
+async function logTail(dir,name) {
+  const log = await readFile(path.join(dir,name),MB,true).catch(()=>null);
+  if (!log) return {lines:[],truncated:false};
   const lines = log.data.toString('utf8').split('\n');
   if (log.truncated) lines.shift();
+  return {lines,truncated:log.truncated};
+}
+
+async function dispatchIntervals(dir) {
+  const {lines} = await logTail(dir,'part-dispatches.jsonl');
+  const byPart = new Map();
+  for (const line of lines) {
+    let row;
+    try { row = parseJsonWithBom(line); } catch { continue; }
+    if (typeof row?.ts !== 'string' || typeof row.doneAt !== 'string' || typeof row.partId !== 'string') continue;
+    const tsMs = Date.parse(row.ts), doneMs = Date.parse(row.doneAt);
+    const elapsed = doneMs - tsMs;
+    if (!Number.isFinite(elapsed) || elapsed <= 0 || elapsed > 4*60*60*1000) continue;
+    const partId = text(row.partId);
+    if (!byPart.has(partId)) byPart.set(partId,[]);
+    byPart.get(partId).push({tsMs,doneMs,partId,role:text(row.role)});
+  }
+  for (const intervals of byPart.values()) intervals.sort((a,b)=>b.tsMs-a.tsMs);
+  return byPart;
+}
+
+async function progress(dir) {
+  const events = new Map(), rounds = new Map();
+  const {lines,truncated} = await logTail(dir,'progress.jsonl');
   let partialRun;
   for (const line of lines) {
     let row;
     try { row = parseJsonWithBom(line); } catch { continue; }
     const run = text(row?.run);
     if (!run) continue;
-    if (log.truncated) partialRun ??= run;
+    if (truncated) partialRun ??= run;
     // Turns without a selected asset count too. Don't invent an ordinal for a partial run.
     const round = (rounds.get(run) || 0) + 1;
     rounds.set(run,round);
@@ -405,7 +428,8 @@ export async function readAgentTrace(dir, liveSettings = null) {
     ? (rolledBack ? rolledBack.has(rawSelectedId) : await isRolledBackCheckpoint(dir, rawSelectedId))
     : false;
   const selectedId = selectedRolledBack ? '' : rawSelectedId;
-  const events = await progress(dir), steps = [];
+  const [events,dispatches] = await Promise.all([progress(dir),dispatchIntervals(dir)]);
+  const steps = [];
   const entries = await fs.opendir(dir).catch(()=>null);
   if (!entries) return {selectedId: '', steps};
   for await (const entry of entries) {
@@ -476,6 +500,14 @@ export async function readAgentTrace(dir, liveSettings = null) {
   steps.length=0;
   steps.push(...retained.reverse());
   for (const step of steps) {
+    const duration = step.rawReceipt?.durationMs;
+    if (Number.isFinite(duration) && duration >= 0) {
+      step.durationMs = Math.round(duration);
+    } else {
+      const stepMs = Date.parse(step.createdAt);
+      const match = dispatches.get(step.partId)?.find(d=>d.tsMs <= stepMs && stepMs <= d.doneMs + 5000);
+      if (match) step.durationMs = Math.round(match.doneMs - match.tsMs);
+    }
     if (!step.inspectionId) continue;
     const linked=steps.find(s=>s.id===step.inspectionId && s.stage==='inspect' && s.parent===step.parent);
     if (linked) { step.qualityParent = step.parent; step.parent=linked.id; step.parents=[linked.id]; }

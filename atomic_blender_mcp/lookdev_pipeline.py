@@ -467,7 +467,7 @@ def apply_dual_scale_stylized_pbr(
     return upgraded
 
 
-def ensure_compact_uv_lookdev(mesh_objs: Sequence[bpy.types.Object], island_margin: float = 0.002) -> None:
+def ensure_compact_uv_lookdev(mesh_objs: Sequence[bpy.types.Object], island_margin: float = 0.001) -> None:
     """Create compact `UV_LookDev` Smart UV map (`angle_limit=58 deg`, `island_margin=0.002`)."""
     bpy.ops.object.select_all(action="DESELECT")
     for obj in mesh_objs:
@@ -599,7 +599,7 @@ def project_multiview_albedo_texture(
     if not loaded_views:
         return None
 
-    ensure_compact_uv_lookdev(mesh_objs, island_margin=0.002)
+    ensure_compact_uv_lookdev(mesh_objs)
     vmin, vmax, center, max_dim = compute_meshes_world_bounds(mesh_objs)
     dims = vmax - vmin
 
@@ -964,13 +964,17 @@ def _cli_main() -> None:
             finally:
                 sys.path.pop(0)
             targets = json.loads(args.agent_parts) if args.agent_parts else None
+            shared_out = tex_out
             if targets is not None:
                 # Distinct basename from any atlas still bound to untouched components.
                 from uuid import uuid4
                 tex_out = os.path.join(args.out_dir, 'T_Albedo_patch_' + uuid4().hex[:12] + '.png')
             result["projection"] = project_atlas(meshes, ref_map, tex_out, args.tex_size,
                                                  ORTHO_VIEW_DIRS, project_norm_coords_to_view_uv,
-                                                 _load_rgba_u8, _save_rgb_u8, targets=targets)
+                                                 _load_rgba_u8, _save_rgb_u8, targets=targets,
+                                                 shared_output=shared_out)
+            if result["projection"]["shared_atlas"]:
+                tex_out = shared_out
             result["albedo_texture"] = os.path.abspath(tex_out)
         else:
             result["projection"] = {}

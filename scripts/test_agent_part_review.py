@@ -13,6 +13,11 @@ from atomic_blender_mcp.agent_part_review import breaks, review
 
 class PartReviewTest(unittest.TestCase):
     def test_texture_cannot_supply_depth_or_color_leak_to_other_objects(self):
+        for factor in (1, 2):
+            with self.subTest(size=512 * factor):
+                self.check_review(factor)
+
+    def check_review(self, factor):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             geo = folder/'geometry'
@@ -28,6 +33,8 @@ class PartReviewTest(unittest.TestCase):
             depth[:,128:] += 20
             self.assertTrue(breaks(ids,normals,depth)[128,128])
             depth.fill(1)
+            if factor != 1:
+                ids, normals, depth = [a.repeat(factor, 0).repeat(factor, 1) for a in (ids, normals, depth)]
             for view in ('front','iso'):
                 np.savez(geo/f'{view}.npz',ids=ids,normals=normals,depth=depth)
             image = Image.new('RGBA',(512,512))
@@ -42,6 +49,7 @@ class PartReviewTest(unittest.TestCase):
             result = review(folder,'coloring')
             self.assertEqual([r['view'] for r in result['views']],['front','front'])
             left,right = result['views']
+            self.assertEqual(right['bbox'], [v * factor for v in (256, 41, 471, 471)])
             self.assertEqual(left['name'],'Left')
             self.assertGreater(left['review_edge_pct'],95)
             self.assertEqual(left['color_outlier_pct'],0)

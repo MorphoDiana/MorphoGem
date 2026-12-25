@@ -30,6 +30,8 @@ from atomic_blender_mcp.lookdev_pipeline import (
     project_norm_coords_to_view_uv,
 )
 from atomic_blender_mcp.part_solver import OrthoZBufferRasterizer, _euler_xyz_matrix
+from atomic_blender_mcp.strict_structure_scorer import _compute_surface_shading_map
+from atomic_blender_mcp.vector_defect_scorer import _color_view, _coloring_v2
 
 
 def _draw_hard_surface_shield(
@@ -94,6 +96,38 @@ def _draw_hard_surface_shield(
 
 
 class TestBlenderScorerPipeline(unittest.TestCase):
+    def test_signed_relief_on_narrow_features(self):
+        flat = np.full((128, 256), 128, np.uint8)
+        ridge, pit = flat.copy(), flat.copy()
+        ridge[:, 126:131], pit[:, 126:131] = 230, 26
+        mask = np.ones_like(flat, bool)
+        def score(ref, render):
+            return _compute_surface_shading_map(ref, render, mask, mask, mask)[0]
+        # Narrow enough that percentile normalization alone discards the feature.
+        self.assertLess(score(ridge, pit), score(ridge, ridge))
+        self.assertLess(score(flat, pit), score(flat, flat))
+
+    def test_blurred_paint_loses_sharpness_and_fold_alignment(self):
+        ids = np.ones((128, 128), np.int32)
+        normals = np.zeros((*ids.shape, 3), np.float32)
+        normals[..., 2] = 1
+        depth = np.full(ids.shape, 10., np.float32)
+        depth[:, 64:] += 20
+        solid = np.full((*ids.shape, 3), 65, np.uint8)
+        stripe = solid.copy()
+        stripe[:, 64:] = 190
+        def view(ref, render):
+            rgba = cv2.cvtColor(render, cv2.COLOR_RGB2RGBA)
+            return _color_view(ref, ids > 0, rgba, (ids, normals, depth))
+        self.assertEqual(view(solid, solid)['struct_align_pct'], 100.)
+        self.assertEqual(view(stripe, stripe)['sharpness_pct'], 100.)
+        blurred = view(stripe, cv2.GaussianBlur(stripe, (0, 0), 7.))
+        self.assertEqual(blurred['struct_align_pct'], 0.)
+        self.assertLess(blurred['sharpness_pct'], 45.)
+        def score(row):
+            return _coloring_v2([row], {}, 100.)['coloring_v2_score']
+        self.assertLess(score(blurred), score(dict(blurred, sharpness_pct=45.)))
+
     def test_projection_white_studio_holes_and_color_border(self):
         from atomic_blender_mcp.agent_coloring import _prepare_projection_rgba
         for value in (255, 124):
@@ -136,7 +170,10 @@ def load(path):
 out = str(folder/'atlas.png')
 project_atlas([cube], paths, out, 128, directions, lambda x,y,z,v: (x, 1-z), load, _save_rgb_u8)
 pixels = _load_rgba_u8(out)[..., :3]
-assert (np.abs(pixels.astype(int) - [60, 70, 150]).max(axis=2) < 2).sum() > 500
+# A 3:1 confidence ratio and conflicting colors must select the dominant
+# observation. Feathering is reserved for similar colors with close scores.
+assert (np.abs(pixels.astype(int) - [20, 80, 180]).max(axis=2) < 2).sum() > 500
+assert not (np.abs(pixels.astype(int) - [60, 70, 150]).max(axis=2) < 2).any()
 """
             proc = subprocess.run([blender, '-b', '--factory-startup', '--disable-autoexec',
                                    '--python-exit-code', '1', '--python-expr', code, '--',

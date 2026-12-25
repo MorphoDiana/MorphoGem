@@ -153,3 +153,166 @@ export function layout(rows,chosen,choices,parallel) {
   const right = Math.max(columns.length*DX,progress.length ? base.x+DX : 0);
   return {source,cards,edges,progress,right,height:centre*2+H};
 }
+
+const MAX_INFERRED_STEP_MS = 2 * 3600 * 1000;
+
+function parseTimeMs(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && val) {
+    const ms = Date.parse(val);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
+export function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return ms === 0 ? '0s' : '<1s';
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = n => String(n).padStart(2, '0');
+  if (h > 0) return `${h}h ${pad(m)}m ${pad(s)}s`;
+  if (m > 0) return `${m}m ${pad(s)}s`;
+  return `${s}s`;
+}
+
+export function computeTraceTimings(rows, parallel, {running = false, startedAt = null, activeNodes = null, nowMs = Date.now()} = {}) {
+  const stepMs = new Map();
+  const groupMs = new Map();
+  const dated = [];
+  for (const r of rows || []) {
+    if (!r?.step || r.step.reference || r.step.legacy) continue;
+    const t = parseTimeMs(r.step.createdAt);
+    dated.push({r, t, run: runOf(r) || '', partId: r.partId || ''});
+  }
+  dated.sort((a, b) => ((a.t ?? 0) - (b.t ?? 0)));
+  const prevByScope = new Map();
+  for (const item of dated) {
+    const {r, t, run, partId} = item;
+    let dur = (typeof r.step.durationMs === 'number' && Number.isFinite(r.step.durationMs) && r.step.durationMs >= 0)
+      ? r.step.durationMs
+      : null;
+    const scopeKey = `${run}\0${partId}`;
+    if (dur === null && t !== null) {
+      let prevT = prevByScope.get(scopeKey) ?? null;
+      if (prevT === null && Array.isArray(r.parents)) {
+        for (const p of r.parents) {
+          const pt = parseTimeMs(p?.step?.createdAt);
+          if (pt !== null && pt <= t && (prevT === null || pt > prevT)) prevT = pt;
+        }
+      }
+      if (prevT !== null) {
+        const delta = t - prevT;
+        if (delta > 0 && delta <= MAX_INFERRED_STEP_MS) dur = delta;
+      }
+    }
+    if (t !== null) prevByScope.set(scopeKey, t);
+    if (dur !== null) {
+      stepMs.set(r.id, dur);
+      const gk = r.group || JSON.stringify([r.stage, r.partId || '']);
+      groupMs.set(gk, (groupMs.get(gk) || 0) + dur);
+    }
+  }
+
+  const branches = new Map();
+  const ensureBranch = (key, partName = '') => {
+    let b = branches.get(key);
+    if (!b) {
+      b = {
+        partId: key === '__main__' ? '' : key,
+        partName: partName || (key === '__main__' ? '' : key),
+        completedMs: 0,
+        lastStepMs: null,
+        status: 'idle',
+        startedAtMs: null,
+        finishedAtMs: null,
+        stageSinceMs: null,
+        activeStage: '',
+        activeRole: '',
+        headId: '',
+      };
+      branches.set(key, b);
+    } else if (partName && (!b.partName || b.partName === b.partId)) {
+      b.partName = partName;
+    }
+    return b;
+  };
+
+  for (const item of dated) {
+    const key = item.partId || '__main__';
+    const b = ensureBranch(key, item.r.step?.partName || item.partId);
+    const d = stepMs.get(item.r.id);
+    if (d != null) b.completedMs += d;
+    if (item.t !== null && (b.lastStepMs === null || item.t > b.lastStepMs)) b.lastStepMs = item.t;
+  }
+
+  const runStartMs = parseTimeMs(startedAt);
+  const liveMap = new Map();
+  if (Array.isArray(activeNodes)) {
+    for (const n of activeNodes) {
+      if (!n || typeof n !== 'object') continue;
+      liveMap.set(n.partId || '__main__', n);
+    }
+  }
+
+  const jobs = Array.isArray(parallel?.parts) ? parallel.parts : [];
+  for (const job of jobs) {
+    const key = job.partId || '__main__';
+    const b = ensureBranch(key, job.partName || job.partId);
+    b.status = job.status || b.status;
+    b.headId = job.headId || b.headId;
+    const jStart = parseTimeMs(job.startedAt);
+    const jDone = parseTimeMs(job.finishedAt);
+    const jStageStart = parseTimeMs(job.stageStartedAt);
+    if (jStart !== null) b.startedAtMs = jStart;
+    if (jDone !== null) b.finishedAtMs = jDone;
+    if (job.activeStage) b.activeStage = job.activeStage;
+    if (job.activeRole) b.activeRole = job.activeRole;
+    if (jStageStart !== null) b.stageSinceMs = jStageStart;
+    if (jStart !== null && jDone !== null && jDone >= jStart) {
+      b.completedMs = Math.max(b.completedMs, jDone - jStart);
+    }
+    if (job.status === 'running') {
+      if (b.stageSinceMs === null) b.stageSinceMs = b.lastStepMs ?? b.startedAtMs ?? runStartMs;
+      if (b.startedAtMs === null) b.startedAtMs = runStartMs ?? b.lastStepMs;
+    }
+  }
+
+  for (const [key, node] of liveMap) {
+    const b = ensureBranch(key, node.partName || node.partId || '');
+    b.status = 'running';
+    if (node.stage) b.activeStage = node.stage;
+    if (node.role) b.activeRole = node.role;
+    const ns = parseTimeMs(node.startedAt);
+    const bs = parseTimeMs(node.branchStartedAt);
+    if (ns !== null) b.stageSinceMs = ns;
+    if (bs !== null && b.startedAtMs === null) b.startedAtMs = bs;
+    if (b.stageSinceMs === null) b.stageSinceMs = b.lastStepMs ?? b.startedAtMs ?? runStartMs;
+  }
+
+  if (running && !jobs.length && !liveMap.size) {
+    const main = ensureBranch('__main__');
+    main.status = 'running';
+    if (main.startedAtMs === null) main.startedAtMs = runStartMs ?? main.lastStepMs ?? nowMs;
+    if (main.stageSinceMs === null) main.stageSinceMs = main.lastStepMs ?? main.startedAtMs;
+  }
+
+  const activeList = [];
+  for (const b of branches.values()) {
+    if (b.status !== 'running') continue;
+    activeList.push({
+      partId: b.partId,
+      partName: b.partName,
+      stage: b.activeStage,
+      role: b.activeRole,
+      startedAtMs: b.startedAtMs,
+      stageSinceMs: b.stageSinceMs,
+      completedMs: b.completedMs,
+      headId: b.headId,
+    });
+  }
+
+  return {stepMs, groupMs, branches, activeList, runStartMs};
+}

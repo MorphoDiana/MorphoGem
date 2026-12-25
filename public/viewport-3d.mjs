@@ -16,6 +16,7 @@ import {
 } from './node-graph.mjs';
 import {tr} from './i18n.mjs';
 import {mountStudioLight} from './studio-light.mjs';
+import {enhancePreviewTextures} from './preview-materials.mjs';
 
 // Basis conversion between Blender Z-up (x, y, z) and Three.js Y-up (x, z, -y)
 // v_three = B_TO_T * v_blender
@@ -350,6 +351,7 @@ export function initViewport3D(hooks) {
     }
     normWrapper.add(rawObj);
     normWrapper.updateMatrixWorld(true);
+    enhancePreviewTextures(normWrapper, renderer.capabilities?.getMaxAnisotropy?.() || 8);
     const localBox = new THREE.Box3().setFromObject(normWrapper);
     modelCache.set(cand.sha256, {template: normWrapper, localBox});
     return {obj: normWrapper.clone(true), localBox: localBox.clone()};

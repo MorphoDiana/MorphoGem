@@ -29,6 +29,10 @@ import {compareQuality,createQualityCache,parseJsonWithBom,qualityIssue,qualityM
 // A lane owns its CLI session, draft and selection. Receipts are immutable UUID
 // folders shared for inspection only. Never advance the master cursor from a lane.
 export async function runPartPool(parts,limit,work,assertCurrent,shouldRetry=()=>false) {
+  return runPartPoolWithState(parts,limit,work,assertCurrent,shouldRetry);
+}
+
+async function runPartPoolWithState(parts,limit,work,assertCurrent,shouldRetry,onStatus) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 8) throw Error('Invalid parallelism');
   const queue = [...parts];
   let cursor = 0;
@@ -37,6 +41,7 @@ export async function runPartPool(parts,limit,work,assertCurrent,shouldRetry=()=
       assertCurrent();
       const part = queue[cursor++];
       part.status = 'running';
+      onStatus?.(part);
       try {
         await work(part);
         assertCurrent();
@@ -49,6 +54,8 @@ export async function runPartPool(parts,limit,work,assertCurrent,shouldRetry=()=
           part.status = 'queued';
           queue.push(part);
         }
+      } finally {
+        onStatus?.(part);
       }
     }
   }
@@ -223,6 +230,25 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
   const parts = ids.map(partId => ({partId,partName:bom?.parts.find(p=>p.id===partId)?.name ||
     spec?.jobs.find(j=>j.partId===partId)?.partName || partId,runId:randomUUID(),status:'queued',headId:''}));
   const batch = {baseId:base.id,limit,parts};
+  const reportStatus = part => {
+    if (part.status === 'running') {
+      part.startedAt ??= new Date().toISOString();
+      delete part.finishedAt;
+    } else {
+      if (part.status === 'queued') delete part.finishedAt;
+      else part.finishedAt = new Date().toISOString();
+      delete part.activeStage;
+      delete part.activeRole;
+      delete part.stageStartedAt;
+    }
+    onState(batch);
+  };
+  const startStage = (part,stage,headId) => {
+    part.activeStage = stage || '';
+    part.stageStartedAt = new Date().toISOString();
+    part.headId = headId || part.headId;
+    onState(batch);
+  };
   const branches = new Map();
   const paths = new Map();
   const lineages = new Map();
@@ -280,9 +306,12 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
       seen.add(attemptId);
       prevRemaining = verified.remaining.length;
       assertCurrent();
+      startStage(part,pending[0],current?.id);
       const result = await execute({part,folder,baseId:base.id,bomId:bom?.id,sequence:pending,total:parts.length,current,feedback});
       assertCurrent();
       current = await readSelection(folder);
+      part.headId = current?.id || part.headId;
+      onState(batch);
       // The host can restore an older selection after a regression. Count the
       // actual attempt, not the restored checkpoint, when detecting stalls.
       attemptId = result?.attemptId || current.id;
@@ -424,11 +453,11 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
     }
   }
   onState(batch);
-  await runPartPool(primaryParts.filter(p=>p.status!=='completed'),limit,processPart,assertCurrent,p => {
+  await runPartPoolWithState(primaryParts.filter(p=>p.status!=='completed'),limit,processPart,assertCurrent,p => {
     if (p.exhausted || p.retried) return false;
     p.retried = true;
     return true;
-  });
+  },reportStatus);
   const failedPrimary = primaryParts.filter(p=>p.status!=='completed');
   if (failedPrimary.length) throw Error('部件未完成，已阻止拼装 / Assembly blocked: '+failedPrimary.map(p=>`${p.partId}: ${p.error}`).join('; ').slice(0,1600));
 
@@ -685,6 +714,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
     if (rec.part.status === 'completed') {
       rec.part.status = 'failed';
       rec.part.error = rec.part.error || 'Rolled back after batch failure';
+      reportStatus(rec.part);
     }
   };
 
@@ -695,6 +725,8 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
   try {
     for (const mp of mirroredParts) {
       assertCurrent();
+      mp.status = 'running';
+      reportStatus(mp);
       const meta = bomById.get(mp.partId);
       const axis = meta?.mirrorAxis || 'x';
       const srcPart = primaryParts.find(p => p.partId === meta.mirrorOf);
@@ -707,10 +739,9 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
       if (!srcPart || !srcSteps.length || (wantedStages && srcSteps.length !== wantedStages.length)) {
         mp.status = 'failed';
         mp.error = `Missing primary mirror source or stages: ${meta?.mirrorOf}`;
+        reportStatus(mp);
         continue;
       }
-      mp.status = 'running';
-      onState(batch);
       const mirroredChain = [];
       let mirrorBranchFolder = '';
       let snapMirrorSelected = null;
@@ -728,6 +759,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
         let parentId = base.id;
         for (const step of srcSteps) {
           assertCurrent();
+          startStage(mp,step.stage,parentId);
           const mirrored = await mirror({
             dir, run: mp.runId, sourceId: step.id, partId: mp.partId,
             partName: mp.partName, parentId, axis, policy: settings,
@@ -766,7 +798,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
         paths.set(mp.partId,mirroredChain.map(r=>r.id));
         mp.headId = lastMirrored.id;
         mp.status = 'completed';
-        onState(batch);
+        reportStatus(mp);
       } catch (err) {
         if (Array.isArray(err?.cleanupErrors)) pendingCleanupErrors.push(...err.cleanupErrors);
         await rollbackMirrorRecord({
@@ -783,7 +815,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
         }, pendingCleanupErrors);
         mp.status = 'failed';
         mp.error = String(err?.message || err).slice(0,320);
-        onState(batch);
+        reportStatus(mp);
       }
     }
     const failed = parts.filter(p=>p.status!=='completed');

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../public/vendor/three.module.js';
-import {clonePreviewModel, previewCacheKey, withPreviewTextures} from '../public/preview-materials.mjs';
+import {clonePreviewModel, enhancePreviewTextures, previewCacheKey, withPreviewTextures} from '../public/preview-materials.mjs';
 
 test('Three serializes userData materials but fresh and cached previews restore live materials', () => {
   const original = new THREE.MeshPhongMaterial({color: 0x884422});
@@ -91,4 +91,21 @@ test('FBX loading manager redraws on late image completion and releases blob URL
   manager.itemEnd(url);
   assert.ok(renders > before);
   await assert.rejects(fetch(url));
+});
+
+test('enhancePreviewTextures enables clamped max anisotropy and trilinear filtering across material slots', () => {
+  const albedo = new THREE.Texture();
+  const normal = new THREE.Texture();
+  const matA = new THREE.MeshStandardMaterial({map: albedo, normalMap: normal});
+  const matB = new THREE.MeshStandardMaterial({map: albedo});
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(), [matA, matB]);
+  const root = new THREE.Group().add(mesh);
+  const count = enhancePreviewTextures(root, 32);
+  assert.equal(count, 2);
+  for (const tex of [albedo, normal]) {
+    assert.equal(tex.anisotropy, 16);
+    assert.equal(tex.generateMipmaps, true);
+    assert.equal(tex.minFilter, THREE.LinearMipmapLinearFilter);
+    assert.equal(tex.magFilter, THREE.LinearFilter);
+  }
 });

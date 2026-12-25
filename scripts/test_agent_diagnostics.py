@@ -11,7 +11,9 @@ from PIL import Image, ImageDraw
 
 CLI = Path(__file__).resolve().parents[1] / 'atomic_blender_mcp' / 'agent_diagnostics.py'
 sys.path.insert(0, str(CLI.parents[1]))
-from atomic_blender_mcp.agent_diagnostics import _repair_deltas, _waiver_evidence, diagnose
+from atomic_blender_mcp.agent_diagnostics import (
+    _metric_check, _repair_deltas, _surface_evidence, _waiver_evidence, diagnose,
+)
 from atomic_blender_mcp.vector_defect_scorer import _coloring_v2
 
 
@@ -95,6 +97,7 @@ class AgentDiagnosticsTest(unittest.TestCase):
         self.assertGreater(bleed['score'], gray['score'])
         self.assertLess(good['legacy_coloring_score'], skew['legacy_coloring_score'])
         self.assertGreater(good['coloring_v2_metrics']['reg_col_pct'], 95)
+        self.assertEqual(gray['coloring_v2_metrics']['struct_align_pct'], 0.)
         self.assertGreater(good['coloring_v2_metrics']['struct_align_pct'],
                            skew['coloring_v2_metrics']['struct_align_pct'])
         self.assertFalse(good['coloring_veto'] or skew['coloring_veto'])
@@ -130,6 +133,44 @@ class AgentDiagnosticsTest(unittest.TestCase):
         self.assertEqual(reasons(view_gray=55), ['unpainted_clay'])
         self.assertEqual(reasons(bleed=48), ['occlusion_bleed'])
 
+    def test_direct_projection_penalty_and_veto(self):
+        for direct in (2.99, 3., 11.99, 12., 19., 20.):
+            row = _coloring_v2([dict(reg_col_pct=100.)], dict(direct_projected_pct=direct), 100.)
+            self.assertEqual(row['coloring_v2_metrics']['direct_projected_pct'], direct)
+            self.assertEqual('low_direct_projection' in ' '.join(row['warnings']), direct < 20)
+            self.assertEqual(row['coloring_v2_score'] < 100, direct < 20)
+            self.assertEqual('low_direct_projection' in row['coloring_veto_reasons'], direct < 12)
+            self.assertEqual(row['coloring_veto'], direct < 12)
+            self.assertEqual('unpainted_clay' in row['coloring_veto_reasons'], direct < 3)
+
+    def test_coplanar_object_ids_do_not_create_relief(self):
+        ids = np.ones((128, 128), np.int32)
+        depth = np.full(ids.shape, 100., np.float32)
+        normals = np.zeros((*ids.shape, 3), np.float32)
+        normals[..., 2] = 1.
+        flat = _surface_evidence(ids, normals, depth)
+        ids += np.arange(128) // 4
+        split = _surface_evidence(ids, normals, depth)
+        self.assertEqual(split['metrics'], flat['metrics'])
+        self.assertEqual(split['volume'], 0.)
+        self.assertTrue(split['flat'])
+        depth[:, 64:] += 8
+        self.assertGreater(_surface_evidence(ids, normals, depth)['metrics']['step_or_seam_pct'], 0.)
+
+    def test_geometry_warning_and_cap_boundaries(self):
+        for buried, flipped, triangles, names, cap in [
+                (14.99, 4.99, 200000, [], False), (15., 5., 200001, ['screen'], False),
+                (25., 0., 50, [], True), (0., 15., 50, [], True)]:
+            scene = dict(buried_parts=names, buried_face_pct=buried,
+                         flipped_normal_pct=flipped, total_triangles=triangles)
+            (self.root / 'scene_bounds.json').write_text(json.dumps(scene))
+            row = dict(score=99., warnings=[])
+            _metric_check(row, [], None, self.root)
+            for key, warn in zip(scene, (bool(names), buried >= 15, flipped >= 5, triangles > 200000)):
+                self.assertEqual(row['metric_check'][key], scene[key])
+                self.assertEqual(key in ' '.join(row['warnings']), warn)
+            self.assertEqual(row['score'], 62. if cap else 99.)
+
     def test_coloring_coverage_cli_discovery_and_bias(self):
         def solid(name, color):
             image = Image.new('RGBA', (256, 256))
@@ -158,6 +199,7 @@ class AgentDiagnosticsTest(unittest.TestCase):
                                                 direct_projected_pct=direct)))
             result = self.run_cli(red, red, 'coloring', coverage=override)
             self.assertEqual('unpainted_clay' in result['coloring_veto_reasons'], veto)
+            self.assertIn('low_direct_projection', ' '.join(result['warnings']))
 
     def test_metric_repair_without_scoring_changes(self):
         scene = dict(size=[4.25, 1.9, 3], bottom_center_offset=[1.2, -.5, .95])

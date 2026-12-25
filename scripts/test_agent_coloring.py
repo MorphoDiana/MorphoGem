@@ -10,6 +10,14 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'atomic_blender_mcp'))
 import agent_coloring as coloring
 
+# On Windows Python ships a regular Lib/test package which shadows the repo's
+# namespace directory when unittest loads both modules by dotted name.
+if __name__ == 'scripts.test_agent_coloring':
+    import test
+    local_tests = str(Path(__file__).resolve().parents[1] / 'test')
+    if local_tests not in test.__path__:
+        test.__path__.append(local_tests)
+
 bpy = coloring.bpy
 if bpy is not None:
     from mathutils import Vector
@@ -17,6 +25,41 @@ if bpy is not None:
 
 
 class ColoringTests(unittest.TestCase):
+    def test_bilinear_respects_geometry_and_masks(self):
+        rgb = np.repeat(np.array([[0, 100], [60, 160]], np.uint8)[..., None], 3, axis=2)
+        mask = np.ones((2, 2), bool)
+        meta = dict(ids=np.ones((2, 2), int), depth=np.zeros((2, 2)),
+                    valid_mask=mask.copy(), rejected_mask=~mask)
+        px = np.array([0., .25, .4])
+        py = np.full_like(px, .25)
+        hit = (np.zeros(3, int), np.zeros(3, int))
+
+        def samples():
+            return coloring._sample_bilinear(rgb, mask, px, py, hit, meta)[:, 0]
+
+        meta['depth'][:, 1] = 3.
+        np.testing.assert_allclose(samples(), [15, 40, 55])
+        for field, value in [('ids', 2), ('depth', 3.01), ('rejected_mask', True)]:
+            old = meta[field].copy()
+            meta[field][:, 1] = value
+            np.testing.assert_allclose(samples(), 15)
+            meta[field] = old
+        mask[:, 1] = False
+        np.testing.assert_allclose(samples(), 15)
+        mask[1] = False
+        np.testing.assert_array_equal(samples(), 0)
+
+    def test_expected_id_isolation(self):
+        meta = dict(ids=np.array([1, 2]), valid_mask=np.ones(2, bool), rejected_mask=np.zeros(2, bool))
+        self.assertFalse(coloring._geometry_blocked(meta, slice(None), None, 1.).any())
+        np.testing.assert_array_equal(coloring._geometry_blocked(meta, slice(None), None, 1., expected_id=2),
+                                      [True, False])
+
+    def test_x_symmetry(self):
+        cube = np.indices((2, 2, 2)).reshape(3, -1).T + [8, 2, 3]
+        self.assertTrue(coloring._is_x_symmetric(cube))
+        self.assertFalse(coloring._is_x_symmetric(np.vstack((cube, [8, 2, 5]))))
+
     def test_snap_registered_radius(self):
         crop = np.zeros((512, 512, 4), np.uint8)
         crop[40:480, 100:400] = [80, 60, 10, 255]
@@ -206,9 +249,9 @@ def run(folder):
     ref[16:48, 8:24] = [255, 255, 0]
     pipeline._save_rgb_u8(ref, str(folder/'ref.png'))
     (folder/'refs.json').write_text(json.dumps({'front':str(folder/'ref.png')}))
-    def apply_coloring(out, targets=None):
+    def apply_coloring(out, targets=None, source_fbx=src):
         target = out/'model.fbx'
-        sys.argv = ['test', '--', '--mode', 'apply_coloring', '--agent_snapshot', '--fbx', str(src),
+        sys.argv = ['test', '--', '--mode', 'apply_coloring', '--agent_snapshot', '--fbx', str(source_fbx),
                     '--out_fbx', str(target), '--out_dir', str(out), '--tex_size', '256',
                     '--resolution', '128', '--stage', 'coloring', '--views', 'front' if targets is None else '',
                     '--ref_views_json', str(folder/'refs.json')]
@@ -270,6 +313,23 @@ def run(folder):
     np.testing.assert_allclose(sample(a, front, -.5, -.25), [200, 50, 25], atol=2)
     np.testing.assert_allclose(sample(b, front), [155, 77, 38], atol=2)
     assert b.data.uv_layers.active.name == 'Original'
+    assert not json.loads((patch.parent/'coloring_coverage.json').read_text())['reused_uv']
+
+    # Repaint the previously unified FBX, then verify the exported atlas and bindings.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    pipeline._save_rgb_u8(np.full_like(ref, [40, 145, 70]), str(folder/'ref.png'))
+    out = folder/'repaint'
+    updated = apply_coloring(out, ['A'], target)
+    manifest = json.loads((out/'blender_render_manifest.json').read_text())
+    assert manifest['projection']['reused_uv'] and manifest['projection']['shared_atlas'], manifest['projection']
+    assert Path(manifest['albedo_texture']) == out/'T_Albedo_projected.png'
+    assert not list(out.glob('T_Albedo_patch_*.png'))
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.fbx(filepath=str(updated))
+    a, b, block = [bpy.data.objects[k] for k in ('A', 'B', 'Block')]
+    assert coloring._shared_atlas([a, b, block])
+    np.testing.assert_allclose(sample(a, front, .4, -.5), [40, 145, 70], atol=2)
+    np.testing.assert_allclose(sample(b, front), [30, 80, 220], atol=2)
 
 
 def check_clay_cube(folder):
@@ -286,6 +346,11 @@ def check_clay_cube(folder):
         pipeline.ORTHO_VIEW_DIRS, pipeline.project_norm_coords_to_view_uv,
         pipeline._load_rgba_u8, pipeline._save_rgb_u8)
     assert stats['synthesized_views'] == ['right']
+    vertices = np.array([tuple(v.co) for v in cube.data.vertices] + [(1., 1., 3.)])
+    _, mirrored, _ = coloring._projection_views({'left': path}, pipeline.ORTHO_VIEW_DIRS,
+                                                pipeline._load_rgba_u8, vertices.min(0),
+                                                vertices.max(0), vertices)
+    assert mirrored == []
     assert stats['projected_texels'] + stats['transferred_texels'] == stats['covered_texels']
     assert .45 < stats['projected_texels'] / stats['covered_texels'] < .55
     for normal in [(1, 0, 0), (-1, 0, 0), (0, 1, 0)]:

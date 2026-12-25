@@ -160,12 +160,14 @@ def _surface_evidence(ids, normals, depth):
             bends |= turn | np.roll(turn, -span, axis=axis)
             if span == 1:
                 sharp |= turn
+                # Depth steps count independently. A remaining ID boundary
+                # only counts if the normals turn across that same pair.
+                seams |= turn & (ids != np.roll(ids, 1, axis))
         adj = mask & np.roll(mask, 1, axis=axis)
         slope = np.maximum(.15, np.minimum(nz, np.roll(nz, 1, axis)))
         steps |= adj & (np.abs(depth - np.roll(depth, 1, axis)) * slope > 1.2)
-        seams |= adj & (ids != np.roll(ids, 1, axis))
     grooves = np.abs(cv2.Laplacian(depth, cv2.CV_32F)) > 1.2
-    creases = inner & (bends | grooves | steps | seams)
+    creases = inner & (bends | grooves | steps)
     # Sharp jumps away from steps and part boundaries suggest faceting.
     supported = cv2.dilate((steps | seams).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     facet_density = float((sharp & ~supported)[inner].mean())
@@ -480,6 +482,23 @@ def _metric_check(result, details, rulers, geometry_dir):
     rulers = rulers or {}
     outside = float(np.mean([d['hull_outside_pct'] for d in details])) if details else None
     check = result['metric_check'] = dict(hull_outside_pct=outside, reference_hull_violation=False)
+    for key in ('buried_parts', 'buried_face_pct', 'flipped_normal_pct', 'total_triangles'):
+        if key in scene:
+            check[key] = scene[key]
+    if check.get('buried_parts'):
+        warnings.append(f"buried_parts: {check['buried_parts']}. Cut openings or remove hidden components.")
+    buried = check.get('buried_face_pct', 0)
+    flipped = check.get('flipped_normal_pct', 0)
+    if buried >= 15:
+        warnings.append(f'buried_face_pct {buried:.2f}% >= 15%: inspect geometry inside solid shells.')
+    if flipped >= 5:
+        warnings.append(f'flipped_normal_pct {flipped:.2f}% >= 5%: check winding and outward normals.')
+    if check.get('total_triangles', 0) > 200000:
+        warnings.append(f"total_triangles {check['total_triangles']} > 200000: reduce excessive subdivision.")
+    if buried >= 25 or flipped >= 15:
+        warnings.append('Severe buried geometry or reversed normals: score capped at 62.')
+        if result.get('score') is not None:
+            result['score'] = min(62., result['score'])
     if outside is not None and outside > 8.0:
         warnings.append(f'advisory: hull_outside_pct {outside:.2f}% exceeds 8%')
 

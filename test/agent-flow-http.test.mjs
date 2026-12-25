@@ -116,6 +116,15 @@ test('HTTP flow inspection is read-only, busy jobs reject edits, and refinement 
   let live;
   for(let i=0;i<60;i++){live=await trace();if(live.activity)break;await delay(40);}
   assert.equal(live.busy,true);assert.equal(live.running,true);assert.equal(live.baseId,base);
+  assert.ok(Number.isFinite(live.serverNow));
+  assert.ok(Number.isFinite(Date.parse(live.startedAt)));
+  assert.equal(live.activeNodes.length,1);
+  const [node]=live.activeNodes;
+  assert.equal(node.role,'builder');
+  assert.equal(node.branchStartedAt,live.startedAt);
+  assert.equal(node.headId,base);
+  assert.ok(Date.parse(live.startedAt)<=Date.parse(node.startedAt));
+  assert.ok(Date.parse(node.startedAt)<=live.serverNow);
   assert.match(live.activity,/edit_file/);
   assert.equal((await start()).status,409);
   await fs.writeFile(path.join(workspace,'release'),'');
@@ -125,6 +134,8 @@ test('HTTP flow inspection is read-only, busy jobs reject edits, and refinement 
   assert.deepEqual(data.dispatches,[]);
   assert.equal((await fs.readFile(path.join(workspace,'audits'),'utf8')).trim().split('\n').length,6);
   const after=await trace();assert.equal(after.steps.length,9);assert.equal(after.running,false);
+  assert.equal(after.startedAt,null);
+  assert.deepEqual(after.activeNodes,[]);
   assert.equal(after.steps.filter(s=>s.audit?.rolledBack).length,2);
   const rotated=after.steps.find(s=>s.audit?.rotate);
   assert.equal(rotated.audit.bestId,await fs.readFile(path.join(workspace,'first-id'),'utf8'));

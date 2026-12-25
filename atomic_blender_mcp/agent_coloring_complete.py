@@ -142,9 +142,12 @@ def _object_boxes(ids):
 
 
 def _gutter(atlas, covered):
+    # Preserve the eight-pixel apron on small maps and scale for higher mip
+    # counts. Nearest source labels partition tight gaps without mixing RGB.
+    width = max(8, (max(covered.shape) + 255) // 256)
     distance, labels = cv2.distanceTransformWithLabels(
         (~covered).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
-    gutter = (~covered) & (distance <= 8)
+    gutter = (~covered) & (distance <= width)
     atlas[gutter] = atlas[covered][labels[gutter]-1]
 
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {layout, targetParts} from '../public/agent-flow-layout.mjs';
+import {layout, targetParts, formatDuration, computeTraceTimings} from '../public/agent-flow-layout.mjs';
 
 function graph(steps) {
   const rows = steps.map(([id,stage,partId='',parents=[],run])=>({
@@ -77,4 +77,40 @@ test('resumed parallel run retains prior part_views/seed lineage and attaches li
   assert.deepEqual(live.ids,['bom','whole','aDes','aViews','aClayNew','bDes','bViews','bMat']);
   assert.equal(live.progress[0].head.id,'aClayNew');
   assert.equal(live.progress[1].head.id,'bMat');
+});
+
+test('formatDuration and computeTraceTimings aggregate per-node, per-group, branch totals and live active nodes', () => {
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(500), '<1s');
+  assert.equal(formatDuration(45000), '45s');
+  assert.equal(formatDuration(125000), '2m 05s');
+  assert.equal(formatDuration(3665000), '1h 01m 05s');
+
+  const t0 = Date.parse('2026-12-25T10:00:00Z');
+  const rows = [
+    {id:'bom', stage:'bom', partId:'', group:'["bom",""]', parents:[], step:{createdAt:'2026-12-25T10:00:00Z', durationMs:15000, run:'m'}},
+    {id:'a1', stage:'clay', partId:'tower', group:'["clay","tower"]', parents:[], step:{createdAt:'2026-12-25T10:02:00Z', partName:'Tower', run:'rA'}},
+    {id:'a2', stage:'clay', partId:'tower', group:'["clay","tower"]', parents:[], step:{createdAt:'2026-12-25T10:05:30Z', partName:'Tower', run:'rA'}},
+    {id:'b1', stage:'clay', partId:'gun', group:'["clay","gun"]', parents:[], step:{createdAt:'2026-12-25T10:03:00Z', durationMs:90000, partName:'Gun', run:'rB'}},
+  ];
+  rows[1].parents = [rows[0]];
+  rows[2].parents = [rows[1]];
+  rows[3].parents = [rows[0]];
+  const parallel = {
+    baseId:'bom', limit:2,
+    parts:[
+      {partId:'tower', partName:'Tower', runId:'rA', status:'running', headId:'a2', startedAt:'2026-12-25T10:00:00Z', activeStage:'coloring', activeRole:'audit', stageStartedAt:'2026-12-25T10:05:30Z'},
+      {partId:'gun', partName:'Gun', runId:'rB', status:'completed', headId:'b1', startedAt:'2026-12-25T10:00:00Z', finishedAt:'2026-12-25T10:03:00Z'},
+    ],
+  };
+  const info = computeTraceTimings(rows, parallel, {running:true, startedAt:'2026-12-25T10:00:00Z', nowMs:t0 + 400000});
+  assert.equal(info.stepMs.get('bom'), 15000);
+  assert.equal(info.stepMs.get('a1'), 120000);
+  assert.equal(info.stepMs.get('a2'), 210000);
+  assert.equal(info.groupMs.get('["clay","tower"]'), 330000);
+  assert.equal(info.branches.get('gun').completedMs, 180000);
+  assert.equal(info.branches.get('tower').activeStage, 'coloring');
+  assert.equal(info.branches.get('tower').activeRole, 'audit');
+  assert.equal(info.activeList.length, 1);
+  assert.equal(info.activeList[0].partId, 'tower');
 });

@@ -2027,6 +2027,8 @@ test('review #12 regressions: indirect assembly disk integrity (P1-01), post-ass
   await agentCommand(wsDir, rId, 'select', chainHead.id);
   const realLongFinal = await agentCommand(wsDir, rId, 'final');
   assert.equal(realLongFinal.stage, 'final');
+  const finalReceipt = JSON.parse(await fs.readFile(path.join(wsDir, realLongFinal.id, 'receipt.json'), 'utf8'));
+  assert.ok(Number.isInteger(finalReceipt.durationMs) && finalReceipt.durationMs >= 0);
   const resLong = await blRun.finishTurn();
   assert.equal(resLong.deliverable, true);
   assert.equal((await readCandidates()).length, 1);
@@ -3848,6 +3850,10 @@ test('review #22 regressions: post-assembly build coloring/material script rebui
   const mirrorBudgetOk = await stageBudget(ws2, branchRun, 'clay', 'wing_r', s90);
   assert.equal(mirrorBudgetOk.attempt, 1);
   assert.ok(mirrorBudgetOk.bestId);
+  for (const id of [okAsm.id, mirrorBudgetOk.bestId]) {
+    const receipt = JSON.parse(await fs.readFile(path.join(ws2, id, 'receipt.json'), 'utf8'));
+    assert.ok(Number.isInteger(receipt.durationMs) && receipt.durationMs >= 0);
+  }
 
   // 3) Review #23 regressions:
   //    3a) P2-03-R-B: Transient EBUSY on `fs.rm(assemblyFolder)` during `assemble` rollback retries and deletes BOTH

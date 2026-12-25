@@ -15,12 +15,12 @@ else:
     from agent_coloring import _prepare_projection_rgba
 
 
-SIZE = 512
+SIZE = 1024
 FACING = dict(front=(0, -1, 0), back=(0, 1, 0), left=(1, 0, 0),
               right=(-1, 0, 0), side=(-1, 0, 0), top=(0, 0, 1), bottom=(0, 0, -1))
 
 
-def camera_for(view, bounds):
+def camera_for(view, bounds, size=SIZE):
     oblique = {'iso': (1, -1.6, .9), 'iso_back': (-1, 1.6, .85),
                'underside': (1, -1.45, -.85)}
     if view in oblique:
@@ -37,9 +37,9 @@ def camera_for(view, bounds):
     p = np.asarray(corners) @ np.array([right, up, facing]).T
     cx, cy, _ = (p.min(0) + p.max(0)) / 2
     span = max(*np.ptp(p, axis=0)[:2], 1.e-7)
-    camera = dict(size=SIZE, right=right.tolist(), up=list(up), facing=list(facing),
+    camera = dict(size=size, right=right.tolist(), up=list(up), facing=list(facing),
                 cx=float(cx), cy=float(cy), z_hi=float(p[:, 2].max()),
-                span=float(span), step=float(span / round(SIZE * .84)))
+                span=float(span), step=float(span / round(size * .84)))
     if view in oblique:
         # World bounds alone cannot recover the tight projected vertex bounds.
         camera['fit_to_vertices'] = True
@@ -81,15 +81,19 @@ def coarse_transform(source, target):
         tx, ty = (np.array([x, y]) - scale*center + .5)*factor - .5
         return np.array([[scale*factor, 0, tx], [0, scale*factor, ty]])
 
-    for size, ds, delta in [(128, .08, 16), (256, .04, 8), (256, .02, 4),
-                            (512, .01, 2), (512, .005, 1), (512, .0025, .5)]:
-        factor = size / SIZE
+    resolution = target.shape[0]
+    scale = resolution / 512.
+    for level, ds, delta in [(128, .08, 16), (256, .04, 8), (256, .02, 4),
+                             (512, .01, 2), (512, .005, 1), (512, .0025, .5)]:
+        size = round(level * scale)
+        factor = size / resolution
+        delta *= scale
         goal = cv2.resize(dst, (size, size), interpolation=cv2.INTER_NEAREST_EXACT)
         edge = _edge(goal).astype(bool)
         dist = cv2.distanceTransform((~edge).astype(np.uint8), cv2.DIST_L2, 3)
         score = -math.inf
         origin = best
-        offsets = (0, -1, 1, -2, 2) if size == 128 else (0, -1, 1)
+        offsets = (0, -1, 1, -2, 2) if level == 128 else (0, -1, 1)
         for shift in itertools.product(offsets, repeat=3):
             params = origin + np.array(shift) * [ds*initial, delta, delta]
             warped = cv2.warpAffine(src, affine(params, factor), (size, size), flags=cv2.INTER_NEAREST)
@@ -97,8 +101,9 @@ def coarse_transform(source, target):
             if not rim.any() or not edge.any():
                 continue
             reverse = cv2.distanceTransform((~rim).astype(np.uint8), cv2.DIST_L2, 3)
-            chamfer = (dist[rim].clip(max=12*factor).mean() +
-                       reverse[edge].clip(max=12*factor).mean()) / (2*factor)
+            units = factor * scale
+            chamfer = (dist[rim].clip(max=12*units).mean() +
+                       reverse[edge].clip(max=12*units).mean()) / (2*units)
             value = _iou(warped, goal) - .008*chamfer
             if value > score:
                 best, score = params, value
@@ -109,7 +114,8 @@ def geometry_edges(ids, depth, normals):
     """Separate motion barriers from shading creases and mark only the far bank."""
     valid = (ids > 0) & np.isfinite(depth)
     depth_span = float(np.ptp(depth[valid])) if valid.any() else 0.
-    depth_jump = max(10., .04 * depth_span)
+    scale = ids.shape[0] / 512.
+    depth_jump = max(10. * scale, .04 * depth_span)
     barrier = np.zeros_like(valid)
     crease = np.zeros_like(valid)
     far = np.zeros_like(valid)
@@ -130,9 +136,9 @@ def geometry_edges(ids, depth, normals):
         crease[b] |= fold
         far[a] |= jump & (diff < 0)
         far[b] |= jump & (diff > 0)
-    # Grow two pixels along the background surface, never onto the nearer occluder.
+    # Grow along the background surface, never onto the nearer occluder.
     guard = far.copy()
-    for _ in range(2):
+    for _ in range(max(1, round(2 * scale))):
         grown = guard.copy()
         for a, b, continuous in links:
             grown[a] |= guard[b] & continuous
@@ -143,17 +149,20 @@ def geometry_edges(ids, depth, normals):
 
 def _image_edges(rgb):
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    return cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 1), 28, 75)
+    scale = rgb.shape[0] / 512.
+    kernel = (2 * max(1, round(2 * scale)) + 1,) * 2
+    return cv2.Canny(cv2.GaussianBlur(gray, kernel, scale), 28, 75)
 
 
 def _structure_field(mask, edges, gray):
+    scale = mask.shape[0] / 512.
     edges = edges | (_edge(mask.astype(np.uint8)) > 0)
     distance = cv2.distanceTransform((~edges).astype(np.uint8), cv2.DIST_L2, 5)
-    heat = np.maximum(0., 1. - distance / 18.)
-    heat = .65 * cv2.GaussianBlur(heat, (0, 0), 1.5) + .35 * cv2.GaussianBlur(heat, (0, 0), 5.)
+    heat = np.maximum(0., 1. - distance / (18. * scale))
+    heat = .65 * cv2.GaussianBlur(heat, (0, 0), 1.5*scale) + .35 * cv2.GaussianBlur(heat, (0, 0), 5.*scale)
     # Keep local luminance structure without matching absolute paint to clay.
-    light = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 2.)
-    detail = light - cv2.GaussianBlur(light, (0, 0), 10.)
+    light = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 2.*scale)
+    detail = light - cv2.GaussianBlur(light, (0, 0), 10.*scale)
     return np.clip(40. * mask + 205. * heat + .25 * detail, 0, 255).astype(np.uint8)
 
 
@@ -164,6 +173,8 @@ def _jacobian(flow):
 
 def bounded_flow(raw, barrier, limit=8.):
     """Inverse warp in pixels. Keep the entire bilinear footprint on one bank."""
+    scale = raw.shape[0] / 512.
+    limit *= scale
     magnitude = np.linalg.norm(raw, axis=2)
     bad = ~np.isfinite(magnitude) | (magnitude > limit)
     # A pure shear can bend straight lines while its Jacobian determinant stays 1.
@@ -171,18 +182,18 @@ def bounded_flow(raw, barrier, limit=8.):
     clean = np.where(bad[..., None], 0., raw)
     dy, dx = np.gradient(clean, axis=(0, 1))
     bad |= np.sum(dx*dx + dy*dy, axis=2) > .25**2
-    smoothed = cv2.GaussianBlur(np.where(bad[..., None], 0., clean), (0, 0), sigmaX=9.)
+    smoothed = cv2.GaussianBlur(np.where(bad[..., None], 0., clean), (0, 0), sigmaX=9.*scale)
     # Locally taper to the coarse transform. Bad motion is not missing paint.
     # Leave slack for diagonal bilinear footprints at part boundaries.
     for attempt in range(17):
         if attempt == 1:
             # Retry steep motion at a broader scale before rejecting a coherent stripe.
-            smoothed = cv2.GaussianBlur(smoothed, (0, 0), sigmaX=10.)
+            smoothed = cv2.GaussianBlur(smoothed, (0, 0), sigmaX=10.*scale)
         if attempt <= 1:
             speed = np.maximum(np.linalg.norm(smoothed, axis=2), 1.e-6)
         clearance = cv2.distanceTransform((~(barrier | bad)).astype(np.uint8),
                                           cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-        cap = np.clip((clearance - 1.5)*.18, 0., limit)
+        cap = np.clip((clearance - max(1., 1.5*scale))*.18, 0., limit)
         flow = smoothed * np.minimum(1., cap / speed)[..., None]
         det = _jacobian(flow)
         unsafe = ~np.isfinite(det) | (det < .55) | (det > 1.85)
@@ -202,26 +213,34 @@ def _rigid_detail_shift(crease, paint_edges, surface):
     x, y, w, h = cv2.boundingRect(crease.astype(np.uint8))
     u, v, pw, ph = cv2.boundingRect(paint_edges.astype(np.uint8))
     shift = np.array([u - x, v - y], np.float32)
-    size = np.linalg.norm(shift)
-    if not 8 < size <= 16 or abs(w - pw) > 2 or abs(h - ph) > 2:
+    scale = surface.shape[0] / 512.
+    distance_px = np.linalg.norm(shift)
+    if not 8*scale < distance_px <= 16*scale or max(abs(w - pw), abs(h - ph)) > 2*scale:
         return None
     moved = cv2.warpAffine(paint_edges.astype(np.uint8), np.float32([[1, 0, x-u], [0, 1, y-v]]),
                            surface.shape[::-1])
-    kernel = np.ones((5, 5), np.uint8)
+    kernel = np.ones((2 * max(1, round(2 * scale)) + 1,) * 2, np.uint8)
     if not (cv2.dilate(moved, kernel)[crease].all() and
             cv2.dilate(crease.astype(np.uint8), kernel)[moved > 0].all()):
         return None
     # Keep the feature rigid, fading to zero in the unmarked surrounding surface.
     clearance = cv2.distanceTransform(surface.astype(np.uint8), cv2.DIST_L2, 5)
-    if clearance[crease].min() < size / .35 + 2:
+    if clearance[crease].min() < distance_px / .35 + 2*scale:
         return None
     distance = cv2.distanceTransform((~crease).astype(np.uint8), cv2.DIST_L2, 5)
-    return shift * np.clip(1. - .35 * distance / size, 0., 1.)[..., None]
+    return shift * np.clip(1. - .35 * distance / distance_px, 0., 1.)[..., None]
+
+
+def buffer_size(ids, normals, depth):
+    if (ids.ndim != 2 or ids.shape[0] != ids.shape[1] or ids.shape[0] < 64 or
+            depth.shape != ids.shape or normals.shape != (*ids.shape, 3)):
+        raise ValueError('Expected matching square agent_geometry buffers of size >= 64')
+    return ids.shape[0]
 
 
 def register_view(rgba, ids, normals, depth, clay=None):
-    if ids.shape != (SIZE, SIZE) or depth.shape != ids.shape or normals.shape != (*ids.shape, 3):
-        raise ValueError('Expected 512x512 agent_geometry buffers')
+    size = buffer_size(ids, normals, depth)
+    scale = size / 512.
     valid = ids > 0
     rgba = _prepare_projection_rgba(rgba).copy()
     rgba[rgba[..., 3] < 200] = 0
@@ -229,17 +248,18 @@ def register_view(rgba, ids, normals, depth, clay=None):
     premul = rgba.astype(np.float32)
     premul[..., :3] *= premul[..., 3:] / 255.
     transform = coarse_transform(rgba[..., 3] > 0, valid)
-    coarse = cv2.warpAffine(premul, transform, (SIZE, SIZE))
+    coarse = cv2.warpAffine(premul, transform, (size, size))
     mask = coarse[..., 3] >= 128
     barrier, crease, guard = geometry_edges(ids, depth, normals)
     structure = crease | barrier
     light = np.abs(normals[..., 2]) * 255.
     if clay is not None:
-        clay = cv2.resize(clay, (SIZE, SIZE))
+        clay = cv2.resize(clay, (size, size))
         structure |= valid & (_image_edges(clay) > 0)
         light = cv2.cvtColor(clay, cv2.COLOR_RGB2GRAY)
     rgb = coarse[..., :3].astype(np.uint8)
-    interior = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8))
+    kernel = np.ones((2 * max(1, round(2 * scale)) + 1,) * 2, np.uint8)
+    interior = cv2.erode(mask.astype(np.uint8), kernel)
     paint_edges = (interior > 0) & (_image_edges(rgb) > 0)
     flow = None
     if np.array_equal(mask, valid):
@@ -248,7 +268,8 @@ def register_view(rgba, ids, normals, depth, clay=None):
         guide = _structure_field(valid, structure, light)
         ref = _structure_field(mask, paint_edges, cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
         # Geometry -> reference, so remap samples the reference in geometry coordinates.
-        raw = cv2.calcOpticalFlowFarneback(guide, ref, None, .5, 4, 55, 5, 7, 1.5, 0)
+        window = round(55 * scale) | 1
+        raw = cv2.calcOpticalFlowFarneback(guide, ref, None, .5, 4, window, 5, 7, 1.5, 0)
         flow, _ = bounded_flow(raw, barrier)
     y, x = np.indices(ids.shape, dtype=np.float32)
     warped = cv2.remap(coarse, x + flow[..., 0], y + flow[..., 1], cv2.INTER_LINEAR)
@@ -314,7 +335,7 @@ def register_projection(refs, geometry_dir, out_dir, clay_renders=None):
         np.savez_compressed(archive, **meta)
         stats['source_ref'] = str(src)
         result[view] = dict(path=str(png), meta_npz=str(archive), registered=True,
-                            weight=weight, camera=camera_for(view, bounds), stats=stats)
+                            weight=weight, camera=camera_for(view, bounds, pixels.shape[0]), stats=stats)
     if not result:
         raise ValueError('No trusted orthographic views')
     (out / 'registered_projection.json').write_text(

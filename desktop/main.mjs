@@ -2592,8 +2592,20 @@ app.on('before-quit', (e) => {
   }
   cleanupStarted = true;
   e.preventDefault();
-  setTimeout(() => app.exit(isSmokeTest ? 1 : 0), 4500).unref();
+  setTimeout(() => app.exit(isSmokeTest ? 1 : 0), 3500).unref();
+  for (const window of BaseWindow.getAllWindows()) {
+    if (!window.isDestroyed() && typeof window.hide === 'function') window.hide();
+  }
   shutdownServicesFast(2000).finally(() => {
+    // BaseWindow does not own the lifetime of its child web contents.
+    for (const view of [
+      typeof workbenchView !== 'undefined' && workbenchView,
+      typeof toolbarView !== 'undefined' && toolbarView,
+      typeof tripoView !== 'undefined' && tripoView,
+    ]) {
+      const contents = view?.webContents;
+      if (contents && !contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+    }
     // A Tripo login popup or a renderer's beforeunload must not veto a confirmed quit.
     for (const window of BaseWindow.getAllWindows()) {
       if (!window.isDestroyed()) window.destroy();

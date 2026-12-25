@@ -143,9 +143,13 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     const gate = {views: {iso: {projection: 'rejected'}}};
     if (name === 'gate') {
       gate.views.top = {projection: 'rejected'};
+      refs.right = refs.side;
       refs.left = projectable.left = path.join(dir, 'left.png');
       await fs.writeFile(refs.left, 'left');
-    } else delete refs.left;
+    } else {
+      delete refs.left;
+      delete refs.right;
+    }
     await write(path.join(folder, 'projection.json'), projectable);
     await write(path.join(geo, 'scene_bounds.json'), bounds);
     const out = path.join(folder, 'render_to_paint');
@@ -156,8 +160,8 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     if (name === 'override') process.env.MORPHOGEM_R2P_VIEWS = 'front, left,top';
     else {
       delete process.env.MORPHOGEM_R2P_VIEWS;
-      order.push('back', 'iso_back', 'underside');
-      if (!refs.left) order.push('right');
+      if (name === 'builder') process.env.MORPHOGEM_R2P_VIEWS = 'front';
+      order.push('back', 'iso', 'iso_back', 'underside', 'right');
     }
     const run = async (bin, args) => {
       const arg = flag => args[args.indexOf(flag) + 1];
@@ -179,6 +183,14 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
       assert.equal(arg('--geometry-dir'), path.join(folder, 'pre_geometry'));
       assert.deepEqual(await read(arg('--source-refs')), refs);
       assert.equal(arg('--concept-path'), concept);
+      if (arg('--mode') === 'validate') {
+        const v = arg('--view');
+        assert.equal(arg('--painted-path'), path.join(out, 'painted_' + v + '.png'));
+        assert.equal(requests.at(-1).output, path.basename(arg('--painted-path')));
+        calls.push('validate-' + v);
+        const reject = name === 'forced' && (v === 'front' || (v === 'top' && !requests.at(-1).prompt.includes('pixel-for-pixel')));
+        return {stdout: JSON.stringify({ok: !reject, reason: reject ? 'low IoU' : null})};
+      }
       calls.push(arg('--mode'));
       if (arg('--mode') === 'prepare') {
         assert.equal(arg('--views'), order.join(','));
@@ -199,13 +211,15 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
         }
       } else assert.ok(!args.includes('--fallback-manifest'));
       for (const v of order) {
-        if (v === 'left' || (name === 'forced' && v === 'back')) {
+        if (v === 'left' || (name === 'forced' && ['front', 'back'].includes(v))) {
           assert.deepEqual(map[v], {path: ''});
           continue;
         }
         assert.equal(map[v].path, path.join(out, 'painted_' + v + '.png'));
         if (name === 'forced' && v === 'underside') {
-          await write(path.join(out, 'r2p_report.json'), {views: {underside: {reason: 'low IoU'}}});
+          await write(path.join(out, 'r2p_report.json'), {views: {
+            underside: {reason: 'low IoU'}, left: {status: 'skipped', reason: 'missing paint'},
+          }});
           continue;
         }
         packed[v] = {...map[v], registered: true, meta_npz: path.join(geo, 'front.npz')};
@@ -225,18 +239,33 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     }
     const result = await prepareColoringProjection({dir, folder, current, input, projectable, refs, gate,
       coloringMode: mode, warnings, blender: 'blender', visionPython: async () => 'vision', run, generateImage});
-    if (name === 'builder') assert.match(warnings.shift() ?? '', /Builder cannot bypass Render-to-Paint with direct mode.*using auto/);
+    if (name === 'builder') {
+      assert.match(warnings.shift() ?? '', /Builder cannot bypass Render-to-Paint with direct mode.*using auto/);
+      assert.match(warnings.shift() ?? '', /Builder cannot override MORPHOGEM_R2P_VIEWS/);
+    }
     if (name === 'host') assert.deepEqual(warnings, []);
     assert.equal(result, expectPaint && name !== 'empty-pack' ? projection : registered, name + JSON.stringify(warnings));
-    assert.deepEqual(calls, [...(name === 'only-refs' ? [] : ['register']), ...(expectPaint ? ['geometry', 'prepare', 'pack'] : [])]);
+    const validated = name === 'forced' ? ['front', 'front', 'top', 'top', 'iso', 'iso_back', 'underside', 'right']
+      : order.filter(v => v !== 'left');
+    assert.deepEqual(calls, [...(name === 'only-refs' ? [] : ['register']),
+      ...(expectPaint ? ['geometry', 'prepare', ...validated.map(v => 'validate-' + v), 'pack'] : [])]);
     if (!expectPaint) continue;
-    assert.match(warnings[0], /left: ImagePaths maxItems: got 5, want 3/);
-    assert.equal(warnings.length, name === 'empty-pack' ? 2 : name === 'forced' ? 3 : 1);
+    assert.match(warnings.join('\n'), /left: ImagePaths maxItems: got 5, want 3/);
     if (name === 'forced') {
-      assert.match(warnings[1], /back: provider unavailable/);
-      assert.match(warnings[2], /underside: low IoU/);
+      assert.match(warnings[0], /front: validation failed after retry: low IoU/);
+      assert.match(warnings[2], /back: provider unavailable/);
+      assert.match(warnings[3], /underside: low IoU/);
+      assert.match(warnings[4], /primary view front fell back to Stage B/);
+      assert.match(warnings[5], /primary view left skipped.*missing paint/);
+      assert.deepEqual(requests[1].references, ['front-guide.png', concept]);
+      assert.deepEqual(requests[3].references, ['top-guide.png', concept, refs.top]);
+      assert.deepEqual(requests[4].references, ['top-guide.png', concept]);
+      for (const request of requests.slice(5)) assert.equal(request.references[2], path.join(out, 'painted_top.png'));
+      continue;
     }
+    assert.equal(warnings.length, ['empty-pack', 'gate'].includes(name) ? 2 : 1);
     if (name === 'gate') {
+      assert.match(warnings[1], /primary view left fell back to Stage B/);
       const packed = await read(result);
       assert.equal(packed.left.source, 'fallback_stage_b');
       assert.equal(packed.left.path, refs.left);

@@ -3,16 +3,14 @@
 Run under background Blender. No build scripts, lights, material maps or source
 images are used to infer the geometry. Unit face normals are in camera space.
 """
+import argparse
 import json
 import sys
 from pathlib import Path
 
-import bpy
 import numpy as np
-from mathutils import Vector
-from mathutils.bvhtree import BVHTree
 
-SIZE = 512
+SIZE = 1024
 # camera position direction, camera up. Match lookdev_pipeline.py.
 CAMERAS = {
     'front': ((0, -1, 0), (0, 0, 1)), 'back': ((0, 1, 0), (0, 0, 1)),
@@ -26,6 +24,9 @@ CAMERAS['side'] = CAMERAS['right']
 
 
 def scene_meshes(fbx, out=None):
+    import bpy
+    from mathutils.bvhtree import BVHTree
+
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.fbx(filepath=str(fbx), use_image_search=False, use_anim=False)
     bpy.context.view_layer.update()
@@ -77,7 +78,9 @@ def scene_meshes(fbx, out=None):
     return BVHTree.FromPolygons(vertices, triangles, all_triangles=True), points, owners, parts
 
 
-def project(tree, points, owners, view):
+def project(tree, points, owners, view, size=SIZE):
+    from mathutils import Vector
+
     facing, up = map(Vector, CAMERAS[view])
     facing.normalize()
     right = up.cross(facing).normalized()
@@ -87,33 +90,73 @@ def project(tree, points, owners, view):
     cx, cy, _ = (lo+hi)/2
     span = max(hi[0]-lo[0], hi[1]-lo[1], 1e-7)
     # Same tight, aspect-preserving registration as the 2D diagnostic.
-    step = span / round(SIZE*.84)
+    step = span / round(size*.84)
     start = right*float(cx) + up*float(cy) + facing*float(hi[2]+span)
-    depth = np.zeros((SIZE, SIZE), np.float32)
-    normal = np.zeros((SIZE, SIZE, 3), np.float32)
-    ids = np.zeros((SIZE, SIZE), np.int32)
+    depth = np.zeros((size, size), np.float32)
+    normal = np.zeros((size, size, 3), np.float32)
+    ids = np.zeros((size, size), np.int32)
+    # The camera is centered on the projected bounds. Round outwards for grazing rays.
+    x0, y0 = np.maximum(0, np.floor(size/2 - (hi[:2]-lo[:2])/(2*step)).astype(int))
     ray = -facing
-    for y in range(SIZE):
-        origin = start + up*((SIZE/2-y-.5)*step)
-        for x in range(SIZE):
-            _, n, i, d = tree.ray_cast(origin + right*((x+.5-SIZE/2)*step), ray)
+    for y in range(y0, size-y0):
+        origin = start + up*((size/2-y-.5)*step)
+        for x in range(x0, size-x0):
+            _, n, i, d = tree.ray_cast(origin + right*((x+.5-size/2)*step), ray)
             if i is None:
                 continue
             ids[y,x] = owners[i]
-            if n.dot(facing) < 0:
-                n.negate()
             normal[y,x] = (n.dot(right), n.dot(up), n.dot(facing))
             depth[y,x] = d / step
     return ids, normal, depth
 
 
-if __name__ == '__main__':
-    src, dest, names = sys.argv[sys.argv.index('--')+1:]
-    out = Path(dest)
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('src')
+    parser.add_argument('dest')
+    parser.add_argument('names')
+    parser.add_argument('resolution', nargs='?', type=int)
+    parser.add_argument('--size', type=int)
+    args = parser.parse_args(argv)
+    size = args.size if args.size is not None else args.resolution
+    if size is None:
+        size = SIZE
+    if size < 64:
+        parser.error('size must be at least 64')
+    out = Path(args.dest)
     out.mkdir(parents=True, exist_ok=True)
-    bvh, pts, owners, parts = scene_meshes(Path(src).resolve(), out)
-    for name in names.split(','):
-        if name in CAMERAS:
-            ids, normals, depth = project(bvh, pts, owners, name)
-            np.savez_compressed(out / f'{name}.npz', ids=ids, normals=normals, depth=depth)
+    bvh, pts, owners, parts = scene_meshes(Path(args.src).resolve(), out)
+    bounds_path = out / 'scene_bounds.json'
+    bounds = json.loads(bounds_path.read_text(encoding='utf8'))
+    for part in parts:
+        part.update(visible_px=0, visible_views=[])
+    backfaces = hits = 0
+    for name in dict.fromkeys(args.names.split(',')):
+        if name not in CAMERAS:
+            continue
+        ids, normals, depth = project(bvh, pts, owners, name, size)
+        counts = np.bincount(ids.ravel(), minlength=len(parts)+1)
+        for part in parts:
+            count = int(counts[part['id']])
+            if count:
+                part['visible_px'] += count
+                part['visible_views'].append(name)
+        hits += int(counts[1:].sum())
+        # Preserve face-forward buffers for shading, with reversible winding evidence.
+        backface_mask = normals[..., 2] < 0
+        backfaces += int(backface_mask.sum())
+        normals[backface_mask] *= -1
+        np.savez_compressed(out / f'{name}.npz', ids=ids, normals=normals, depth=depth,
+                            backface_mask=backface_mask)
+    for part in parts:
+        part['buried'] = part['visible_px'] < 16 and part['triangles'] >= 12
+    buried = [p for p in parts if p['buried']]
+    bounds.update(buried_parts=[p['name'] for p in buried],
+                  buried_face_pct=round(100 * sum(p['triangles'] for p in buried) / bounds['total_triangles'], 5),
+                  backface_hit_px=backfaces, flipped_normal_pct=round(100 * backfaces / max(1, hits), 5))
+    bounds_path.write_text(json.dumps(bounds, allow_nan=False), encoding='utf8')
     (out / 'parts.json').write_text(json.dumps(parts,ensure_ascii=False,allow_nan=False),encoding='utf8')
+
+
+if __name__ == '__main__':
+    main(sys.argv[sys.argv.index('--')+1:])

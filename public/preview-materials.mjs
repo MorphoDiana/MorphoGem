@@ -1,5 +1,34 @@
 import * as THREE from './vendor/three.module.js';
 
+const TEXTURE_SLOTS = [
+  'map', 'emissiveMap', 'normalMap', 'roughnessMap',
+  'metalnessMap', 'aoMap', 'bumpMap', 'specularMap', 'alphaMap',
+];
+
+export function enhancePreviewTextures(root, maxAnisotropy = 8) {
+  if (!root || typeof root.traverse !== 'function') return 0;
+  const aniso = Math.max(1, Math.min(16, Math.floor(Number(maxAnisotropy) || 1)));
+  const seen = new Set();
+  root.traverse(obj => {
+    if (!obj?.isMesh || !obj.material) return;
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const mat of mats) {
+      if (!mat) continue;
+      for (const slot of TEXTURE_SLOTS) {
+        const tex = mat[slot];
+        if (!tex || !tex.isTexture || seen.has(tex)) continue;
+        seen.add(tex);
+        if ((tex.anisotropy || 1) < aniso) tex.anisotropy = aniso;
+        tex.generateMipmaps = true;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.needsUpdate = true;
+      }
+    }
+  });
+  return seen.size;
+}
+
 function resourceName(resource) {
   return (resource.filename || resource.path).split(/[\\/]/).pop().toLowerCase();
 }

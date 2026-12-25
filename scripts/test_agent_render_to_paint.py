@@ -14,6 +14,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'atomic_blender_mcp
 import agent_coloring as coloring
 import agent_render_to_paint as r2p
 
+# On Windows the stdlib test package can shadow the repository's test/ namespace
+# when both suites are named in a single python -m unittest invocation.
+if __name__ == 'scripts.test_agent_render_to_paint':
+    import test
+    local_tests = str(Path(__file__).resolve().parents[1] / 'test')
+    if local_tests not in test.__path__:
+        test.__path__.append(local_tests)
+
 
 class RenderToPaintTests(unittest.TestCase):
     def setUp(self):
@@ -55,6 +63,7 @@ class RenderToPaintTests(unittest.TestCase):
         plan = self.read('plan')
         self.assertEqual(plan['order'], ['front', 'left', 'back', 'iso'])
         item = plan['views']['iso']
+        self.assertEqual(item['camera']['size'], 512)
         self.assertIn('100%', item['prompt_hint'])
         with Image.open(item['guide_path']) as im:
             self.assertEqual((im.mode, im.size), ('RGB', (512, 512)))
@@ -72,12 +81,70 @@ class RenderToPaintTests(unittest.TestCase):
                     self.assertGreaterEqual(guide[np.array(im) > 0].min(), 100)
         for name, direction in [('iso', [1, -1.6, .9]), ('iso_back', [-1, 1.6, .85]),
                                 ('underside', [1, -1.45, -.85])]:
-            cam = r2p.camera_for_view(name, self.bounds)
+            cam = r2p.camera_for_view(name, self.bounds, size=512)
             basis = np.array([cam[k] for k in ('right', 'up', 'facing')])
             np.testing.assert_allclose(basis @ basis.T, np.eye(3), atol=1.e-7)
             np.testing.assert_allclose(basis[2], direction / np.linalg.norm(direction))
             self.assertAlmostEqual(cam['span'] / cam['step'], 430)
             self.assertTrue(cam['fit_to_vertices'])
+
+    def test_native_guides_and_high_resolution_paint(self):
+        ids = self.ids.repeat(2, 0).repeat(2, 1)
+        normals = np.zeros((*ids.shape, 3), np.float32)
+        normals[:, :512] = [-.8, 0, .6]
+        normals[:, 512:] = [.8, 0, .6]
+        depth = np.choose(ids, [0., 940., 860.]).astype(np.float32)
+        np.savez(self.root/'front.npz', ids=ids, normals=normals, depth=depth)
+        plan = r2p.prepare_r2p_guides(self.root, self.out, ['front'])
+        item = plan['views']['front']
+        self.assertEqual(item['camera'], r2p.camera_for_view('front', self.bounds))
+        self.assertEqual(item['camera']['size'], 1024)
+        with Image.open(item['guide_path']) as image:
+            guide = np.array(image)[..., 0]
+        self.assertEqual(guide.shape, ids.shape)
+        self.assertTrue(((guide[ids > 0] >= 92) & (guide[ids > 0] <= 236)).all())
+        self.assertGreater(int(guide[450, 400]) - int(guide[450, 560]), 50)
+        self.assertLess(guide[450, 618], guide[450, 560])
+        moved = np.roll(ids > 0, (12, -16), (0, 1))
+        path = self.paint('large.png', moved.repeat(2, 0).repeat(2, 1))
+        result = r2p.validate_r2p_view(self.root, 'front', path)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['shift_px'], [16, -12])
+        self.assertEqual(result['effective_max_p95'], 13.)
+        entry = r2p.pack_r2p_views(self.root, {'front': path}, None, self.out)['front']
+        self.assertEqual(entry['camera'], item['camera'])
+        with Image.open(entry['path']) as image:
+            self.assertEqual(image.size, (1024, 1024))
+            meta = coloring._load_meta(entry['meta_npz'], image.size)
+        np.testing.assert_array_equal(meta['ids'], ids)
+        self.assertEqual(self.read('report')['views']['front']['iou'], result['iou'])
+
+    def test_filled_hole_is_not_direct_paint(self):
+        mask = self.mask.copy()
+        mask[190:197, 307:315] = False  # Straddles the ID and depth boundary.
+        path = self.paint('hole.png', mask)
+        entry = r2p.pack_r2p_views(self.root, {'front': path}, None, self.out)['front']
+        missing = self.mask & ~mask
+        meta = coloring._load_meta(entry['meta_npz'], mask.shape)
+        np.testing.assert_array_equal(meta['rejected_mask'], missing)
+        with Image.open(entry['path']) as image:
+            self.assertTrue((np.array(image)[missing] == [180, 50, 30, 255]).all())
+        info = self.read('report')['views']['front']
+        self.assertAlmostEqual(info['filled_missing_pct'], 100 * missing.sum() / self.mask.sum())
+
+    def test_validate_cli_rejects_before_packing(self):
+        mask = self.mask.copy()
+        mask[:, 300:] = False
+        path = self.paint('bad.png', mask)
+        result = subprocess.run([sys.executable, r2p.__file__, '--geometry-dir', self.root,
+                                 '--mode', 'validate', '--view', 'front', '--painted-path', path],
+                                check=True, capture_output=True)
+        info = json.loads(result.stdout)
+        self.assertFalse(info['ok'])
+        self.assertIn('silhouette_iou', info['reason'])
+        self.assertLess(info['iou'], .92)
+        self.assertGreater(info['edge_p95'], 5.)
+        self.assertFalse(self.out.exists())
 
     def test_cli_pack_translation_resize_and_metadata(self):
         moved = np.roll(self.mask, (6, -8), (0, 1))

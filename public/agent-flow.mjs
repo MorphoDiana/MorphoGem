@@ -1,6 +1,11 @@
 import {tr, getLocale, onLocaleChange} from './i18n.mjs';
 import {openImageZoom} from './image-zoom.mjs';
-import {W,H,DX,DY,layout,editable,rangeFor,targetParts,runOf} from './agent-flow-layout.mjs';
+import {W,H,DX,DY,layout,editable,rangeFor,targetParts,runOf,formatDuration,computeTraceTimings} from './agent-flow-layout.mjs';
+
+const roleName = role => ({
+  builder:tr('建模中','Building'), audit:tr('独立审核','Auditing'), blind_audit:tr('独立盲审','Blind critic'),
+  scheduler:tr('调度中','Scheduling'), r2p:tr('重绘上色','Render-to-Paint'),
+})[role] || role || '';
 
 const isInspection = s => s && (s.id.startsWith('inspection-') || !s.stage || s.stage === 'inspect');
 const stageName = stage => ({
@@ -168,6 +173,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       <button type="button" data-af="fit"></button><button type="button" data-af="latest"></button>
       <button type="button" data-af="toggle"></button>
     </div>
+    <div class="af-live-bar" data-af="liveBar" hidden></div>
     <div class="af-body">
       <div data-af="viewport"><div data-af="world"></div><div data-af="empty"></div></div>
       <aside data-af="details">
@@ -189,6 +195,40 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
   const ui = Object.fromEntries([...container.querySelectorAll('[data-af]')].map(n => [n.dataset.af,n]));
   let data, identity, signature, rows = [], selected, pinned, bounds, pending, lastRunKey = '';
   let x = 0, y = 0, scale = 1, drag, needsFit = false, explicitEnd = false, manualView = false;
+  let timings = null, clockOffsetMs = 0, tickTimer = 0;
+  const nowSynced = () => Date.now() + clockOffsetMs;
+  function stopLiveTick() {
+    if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
+  }
+  function tickLiveTimers() {
+    const now = nowSynced();
+    const nodes = container.querySelectorAll('[data-af-since]');
+    if (!nodes.length) { stopLiveTick(); return; }
+    for (const node of nodes) {
+      const since = Number(node.dataset.afSince);
+      const base = Number(node.dataset.afBase || 0);
+      const prefix = node.dataset.afPrefix || '';
+      if (!Number.isFinite(since)) continue;
+      const elapsed = Math.max(0, base + Math.max(0, now - since));
+      node.textContent = prefix + formatDuration(elapsed);
+    }
+  }
+  function syncLiveTick() {
+    const hasLive = Boolean(container.querySelector('[data-af-since]'));
+    if (hasLive) {
+      tickLiveTimers();
+      if (!tickTimer) tickTimer = setInterval(tickLiveTimers, 1000);
+    } else {
+      stopLiveTick();
+    }
+  }
+  function makeLiveSpan(className, prefix, sinceMs, baseMs = 0) {
+    const span = el('span', className, prefix + formatDuration(Math.max(0, baseMs + Math.max(0, nowSynced() - sinceMs))));
+    span.dataset.afSince = String(sinceMs);
+    span.dataset.afBase = String(baseMs);
+    span.dataset.afPrefix = prefix;
+    return span;
+  }
   const {viewport,world,details} = ui;
   const choices = new Map();
   const current = () => rows.find(r => r.id === selected);
@@ -249,14 +289,18 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
   viewport.onlostpointercapture = () => { drag = null; };
   ui.fit.onclick = () => { manualView = false; fit(); };
   ui.latest.onclick = () => focusVersion(latest());
+  function focusPos(pos) {
+    if (!pos) return;
+    scale = Math.min(1,viewport.clientWidth/(W+32),viewport.clientHeight/(H+32)) || 1;
+    x = viewport.clientWidth/2-(pos.x+W/2)*scale;
+    y = viewport.clientHeight/2-(pos.y+H/2)*scale;
+    transform();
+  }
   function focusVersion(r) {
     if (!r) return;
     select(r);
     if (container.clientWidth <= 650) toggle(true);
-    scale = Math.min(1,viewport.clientWidth/(W+32),viewport.clientHeight/(H+32)) || 1;
-    x = viewport.clientWidth/2-(r.x+W/2)*scale;
-    y = viewport.clientHeight/2-(r.y+H/2)*scale;
-    transform();
+    focusPos(r);
   }
   function toggle(hidden) {
     details.hidden = hidden;
@@ -291,12 +335,18 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
   function draw(reset) {
     const chosen = current();
     const {source,right,height,cards,edges,progress} = layout(rows,chosen,choices,data.parallel);
+    timings = computeTraceTimings(rows, data.parallel, {
+      running: Boolean(data.running),
+      startedAt: data.startedAt,
+      activeNodes: data.activeNodes,
+      nowMs: nowSynced(),
+    });
     bounds = {width:right+W+(chosen || data.running ? DX : 0),height};
     const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
     svg.setAttribute('width',bounds.width);
     svg.setAttribute('height',height);
     world.replaceChildren(svg);
-    function edge(a,b,active) {
+    function edge(a,b,active,runningEdge = false) {
       const path = document.createElementNS(svg.namespaceURI,'path');
       const sx = a.x+W, sy = a.y+H/2, ey = b.y+H/2;
       if (b.x-a.x !== DX) {
@@ -309,6 +359,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       path.dataset.from = a.id ?? 'input';
       path.dataset.to = b.id ?? 'output';
       if (active) path.classList.add('af-active');
+      if (runningEdge) path.classList.add('af-running-edge');
       svg.append(path);
     }
     function card(pos,kind,title,thumb,caption,click) {
@@ -360,6 +411,16 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       box.dataset.id = r.id;
       box.dataset.stage = r.stage;
       if (r.partId) box.dataset.partId = r.partId;
+      const nodeMs = timings.stepMs.get(r.id);
+      const totalGroupMs = timings.groupMs.get(r.group);
+      if (nodeMs != null || totalGroupMs != null) {
+        const durText = history.length > 1 && totalGroupMs != null && totalGroupMs > (nodeMs || 0)
+          ? `⏱ ${nodeMs != null ? formatDuration(nodeMs) : '—'} · ${tr('共','∑')}${formatDuration(totalGroupMs)}`
+          : `⏱ ${formatDuration(nodeMs ?? totalGroupMs)}`;
+        const durPill = el('span','af-duration',durText);
+        durPill.title = tr('本版耗时 / 该节点全部重试累计耗时','Version duration / cumulative node duration');
+        box.append(durPill);
+      }
       const controls = el('div','af-versions');
       controls.onclick = e => e.stopPropagation();
       const picker = el('select');
@@ -405,18 +466,73 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
         chosen.thumbnail && (() => isViews(chosen) ? openViewSheet(chosen,rows) :
           openImageZoom(chosen.items,chosen.items.indexOf(chosen.thumbnail),zoomHistory(chosen,rows))));
     }
-    const statuses = {queued:tr('排队中','Queued'),running:tr('执行中','Running'),completed:tr('已完成','Completed'),failed:tr('失败','Failed')};
+    const statuses = {queued:tr('排队中','Queued'),running:tr('工作中','Working'),completed:tr('已完成','Completed'),failed:tr('失败','Failed')};
+    const activeFocusTargets = new Map();
+    const laneMeta = new Map();
+    for (const {current:r} of cards) {
+      const key = r.partId || '__main__';
+      const cur = laneMeta.get(key);
+      if (!cur || r.x < cur.minX) laneMeta.set(key, {minX: r.x, y: r.y, name: r.step?.partName || r.partId || tr('整机主干','Whole asset')});
+    }
     for (const {job,head,base,y} of progress) {
-      const text = statuses[job.status];
+      const key = job.partId || '__main__';
+      const branchInfo = timings.branches.get(key);
+      const stageTag = job.activeStage ? stageName(job.activeStage) : '';
+      const roleTag = job.activeRole ? roleName(job.activeRole) : '';
+      const workLabel = job.status === 'running'
+        ? [stageTag, roleTag || statuses.running].filter(Boolean).join(' · ')
+        : statuses[job.status];
       let box = boxes.get(head);
-      if (box) box.append(el('span','af-job',text));
-      else if (!head) {
+      const needsNextStageCard = Boolean(job.status === 'running' && head && job.activeStage && job.activeStage !== head.stage);
+      if (box) {
+        const pill = el('span','af-job');
+        if (job.status === 'running') {
+          pill.append(el('i','af-dot'));
+          const since = branchInfo?.stageSinceMs ?? branchInfo?.startedAtMs;
+          if (since != null && !needsNextStageCard) {
+            pill.append(makeLiveSpan('af-job-live', `${workLabel} `, since, 0));
+          } else {
+            pill.append(document.createTextNode(needsNextStageCard ? `${tr('推进至','Next: ')}${stageTag}` : workLabel));
+          }
+          if (!needsNextStageCard) {
+            box.dataset.working = 'true';
+            activeFocusTargets.set(key, {pos: head, row: head});
+          }
+        } else {
+          pill.textContent = workLabel;
+        }
+        box.append(pill);
+        if (!needsNextStageCard) box.dataset.status = job.status;
+      } else if (!head) {
         const pos = {id:`worker:${job.runId}`,x:base.x+DX,y};
-        edge(base,pos,job.status==='running');
-        box = card(pos,'worker',job.partName || job.partId,null,text);
+        edge(base,pos,job.status==='running',job.status==='running');
+        box = card(pos,'worker',job.partName || job.partId,null,workLabel);
         box.dataset.partId = job.partId;
+        box.dataset.status = job.status;
+        if (job.status === 'running') {
+          box.dataset.working = 'true';
+          const since = branchInfo?.stageSinceMs ?? branchInfo?.startedAtMs;
+          if (since != null) box.querySelector('.af-placeholder').replaceChildren(makeLiveSpan('af-live-clock', '⏱ ', since, 0));
+          activeFocusTargets.set(key, {pos, row: null});
+        }
+        if (!laneMeta.has(key)) laneMeta.set(key, {minX: pos.x, y, name: job.partName || job.partId});
       } else continue;
-      box.dataset.status = job.status;
+      if (needsNextStageCard) {
+        const nextPos = {id:`worker-stage:${job.runId}`, x:head.x+DX, y};
+        const occupied = Array.from(world.querySelectorAll('.af-card'));
+        while (occupied.some(n => parseInt(n.style.left,10) === nextPos.x && Math.abs(parseInt(n.style.top,10)-nextPos.y)<DY)) nextPos.x += DX;
+        bounds.width = Math.max(bounds.width, nextPos.x+W+DX);
+        svg.setAttribute('width', bounds.width);
+        edge(head, nextPos, true, true);
+        const liveCard = card(nextPos,'worker',`${stageTag} · ${job.partName || job.partId}`,null,roleTag || tr('执行中','Running'));
+        liveCard.dataset.partId = job.partId;
+        liveCard.dataset.stage = job.activeStage;
+        liveCard.dataset.status = 'running';
+        liveCard.dataset.working = 'true';
+        const since = branchInfo?.stageSinceMs ?? branchInfo?.startedAtMs;
+        if (since != null) liveCard.querySelector('.af-placeholder').replaceChildren(makeLiveSpan('af-live-clock', '⏱ ', since, 0));
+        activeFocusTargets.set(key, {pos: nextPos, row: null});
+      }
     }
     if (data.running && !data.parallel?.parts?.length) {
       const visible = [...boxes.keys()];
@@ -426,14 +542,88 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       const occupied = Array.from(world.querySelectorAll('.af-card'));
       while (occupied.some(n => parseInt(n.style.left,10) === live.x && Math.abs(parseInt(n.style.top,10)-live.y)<DY)) live.y += DY;
       bounds.height = Math.max(bounds.height, live.y+H);
+      bounds.width = Math.max(bounds.width, live.x+W+40);
+      svg.setAttribute('width',bounds.width);
       svg.setAttribute('height',bounds.height);
-      edge(origin,live,true);
-      const node = card(live,'working',tr('Agent 执行中','Agent working'),null, data.activity || tr('等待产物','Awaiting build'));
-      node.querySelector('.af-placeholder').textContent = data.round ? `${tr('第','Round ')}${data.round}${tr(' 轮','')}` : '…';
+      edge(origin,live,true,true);
+      const mainInfo = timings.branches.get('__main__');
+      const liveTitle = mainInfo?.activeStage
+        ? `${stageName(mainInfo.activeStage)} · ${roleName(mainInfo.activeRole) || tr('执行中','Working')}`
+        : tr('Agent 执行中','Agent working');
+      const node = card(live,'working',liveTitle,null, data.activity || tr('等待产物','Awaiting build'));
+      node.dataset.working = 'true';
+      const placeholder = node.querySelector('.af-placeholder');
+      placeholder.replaceChildren();
+      if (data.round) placeholder.append(el('div','af-live-round',`${tr('第','Round ')}${data.round}${tr(' 轮','')}`));
+      const since = mainInfo?.stageSinceMs ?? mainInfo?.startedAtMs ?? timings.runStartMs;
+      if (since != null) placeholder.append(makeLiveSpan('af-live-clock', '⏱ ', since, 0));
+      else if (!data.round) placeholder.textContent = '…';
+      activeFocusTargets.set('__main__', {pos: live, row: null});
+    }
+    // Render compact branch summary & elapsed-time header bars in each lane's top gutter.
+    for (const [key, meta] of laneMeta) {
+      if (key === '__main__' && laneMeta.size > 1) continue;
+      const b = timings.branches.get(key);
+      if (!b || (!b.completedMs && b.status !== 'running' && b.status !== 'queued')) continue;
+      const bar = el('div','af-lane-bar');
+      bar.dataset.af = 'laneTimer';
+      bar.dataset.partId = b.partId;
+      bar.dataset.status = b.status;
+      bar.style.left = `${meta.minX}px`;
+      bar.style.top = `${meta.y - 26}px`;
+      bar.append(el('i','af-dot'), el('strong','',b.partName || meta.name));
+      if (b.status === 'running') {
+        const activeText = [b.activeStage ? stageName(b.activeStage) : '', roleName(b.activeRole)].filter(Boolean).join('·');
+        if (activeText) bar.append(el('span','af-lane-stage',activeText));
+        if (b.startedAtMs != null) {
+          bar.append(makeLiveSpan('af-lane-time', `${tr('分支已用','Branch')} `, b.startedAtMs, 0));
+        } else if (b.stageSinceMs != null) {
+          bar.append(makeLiveSpan('af-lane-time', `${tr('分支已用','Branch')} `, b.stageSinceMs, b.completedMs));
+        }
+      } else if (b.completedMs > 0) {
+        bar.append(el('span','af-lane-time',`${tr('分支总用时','Branch total')} ${formatDuration(b.completedMs)}`));
+      } else if (b.status === 'queued') {
+        bar.append(el('span','af-lane-time',tr('排队等待中','Queued')));
+      }
+      world.append(bar);
+    }
+    // Render clickable top-bar live working banner so users immediately know which nodes are working.
+    const activeItems = timings.activeList;
+    ui.liveBar.replaceChildren();
+    ui.liveBar.hidden = !data.running && !activeItems.length;
+    if (!ui.liveBar.hidden) {
+      const lead = el('span','af-live-lead');
+      lead.append(el('i','af-dot'), document.createTextNode(tr('正在工作：','Working now:')));
+      ui.liveBar.append(lead);
+      if (timings.runStartMs != null) {
+        ui.liveBar.append(makeLiveSpan('af-live-total', `${tr('总用时','Total')} `, timings.runStartMs, 0));
+      }
+      const list = activeItems.length ? activeItems : [{partId:'', partName:tr('主控/整模','Master / Whole'), stage:'', role:'', stageSinceMs:timings.runStartMs, startedAtMs:timings.runStartMs}];
+      for (const item of list) {
+        const key = item.partId || '__main__';
+        const chip = el('button','af-live-chip');
+        chip.dataset.af = 'workingChip';
+        chip.dataset.partId = item.partId;
+        chip.append(el('i','af-dot'));
+        const namePart = item.partName || (item.partId ? item.partId : tr('主控流程','Main flow'));
+        const stagePart = item.stage ? ` · ${stageName(item.stage)}` : '';
+        const rolePart = item.role ? ` (${roleName(item.role)})` : '';
+        chip.append(el('span','',`${namePart}${stagePart}${rolePart}`));
+        const since = item.stageSinceMs ?? item.startedAtMs;
+        if (since != null) chip.append(makeLiveSpan('af-chip-time', ' ', since, 0));
+        chip.title = tr('点击定位到该正在工作的节点','Click to focus this running node');
+        chip.onclick = () => {
+          const target = activeFocusTargets.get(key);
+          if (target?.row) focusVersion(target.row);
+          else if (target?.pos) focusPos(target.pos);
+        };
+        ui.liveBar.append(chip);
+      }
     }
     ui.latest.disabled = !rows.length;
     ui.empty.hidden = !!rows.length;
     showDetails(chosen,reset);
+    syncLiveTick();
   }
 
   function showDetails(r,reset) {
@@ -482,6 +672,27 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       .filter(v => v.published || v.step?.sha256);
     if (!s) summary.append(el('p','af-warning',tr('仅有发布版本，本地检查点不可用，无法从此继续。','Published version only. No local checkpoint to resume from.')));
     else summary.append(el('p','af-muted',[s.id,s.createdAt,s.action].filter(Boolean).join(' · ')));
+    if (timings) {
+      const nodeMs = timings.stepMs.get(r.id);
+      const groupTotalMs = timings.groupMs.get(r.group);
+      const branch = timings.branches.get(r.partId || '__main__');
+      const parts = [];
+      if (nodeMs != null) parts.push(`${tr('本版','Version')} ${formatDuration(nodeMs)}`);
+      if (groupTotalMs != null && history.length > 1) parts.push(`${tr('节点累计','Node total')} ${formatDuration(groupTotalMs)}`);
+      if (branch?.completedMs > 0) parts.push(`${tr('分支已累计','Branch')} ${formatDuration(branch.completedMs)}`);
+      if (parts.length || branch?.status === 'running') {
+        const line = el('p','af-timing-line');
+        line.append(document.createTextNode(`⏱ ${parts.join(' · ')}`));
+        if (branch?.status === 'running') {
+          const since = branch.stageSinceMs ?? branch.startedAtMs;
+          if (since != null) {
+            if (parts.length) line.append(document.createTextNode(' · '));
+            line.append(makeLiveSpan('af-timing-live', `${tr('正在进行','Running')} `, since, 0));
+          }
+        }
+        summary.append(line);
+      }
+    }
     if (s?.summary) summary.append(el('p','',s.summary));
     if (s?.quality) {
       const info = budgetOf(r);
@@ -674,7 +885,9 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
   };
 
   function clear(keepSettings = false) {
-    data = identity = signature = selected = bounds = pending = drag = null;
+    stopLiveTick();
+    data = identity = signature = selected = bounds = pending = drag = timings = null;
+    clockOffsetMs = 0;
     lastRunKey = '';
     choices.clear();
     if (!keepSettings) {
@@ -683,6 +896,8 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
     }
     rows = []; pinned = needsFit = manualView = false;
     world.replaceChildren();
+    ui.liveBar.replaceChildren();
+    ui.liveBar.hidden = true;
     ui.route.textContent = '';
     ui.parts.replaceChildren();
     ui.targetPart.replaceChildren();
@@ -699,6 +914,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
     if (identity !== id) clear(!data || data.projectId === next.projectId);
     identity = id;
     data = next;
+    clockOffsetMs = typeof next.serverNow === 'number' && Number.isFinite(next.serverNow) ? next.serverNow - Date.now() : 0;
     syncSettings();
     const statuses = {idle:tr('Agent 流程','Agent flow'),completed:tr('已完成','Completed'),waiting_user:tr('等待回复','Waiting for input'),
       max_rounds:tr('已达轮数上限','Round limit'),stalled:tr('已暂停','Paused'),aborted:tr('已停止','Stopped'),
@@ -717,10 +933,11 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       pinned = false;
     }
     if (nextRunKey) lastRunKey = nextRunKey;
-    const nextSignature = JSON.stringify([getLocale(),data.steps,data.published,data.selectedId,data.sourceUrl,data.sourceName,data.running,data.runId,data.baseId,data.round,data.parallel]);
+    const nextSignature = JSON.stringify([getLocale(),data.steps,data.published,data.selectedId,data.sourceUrl,data.sourceName,data.running,data.runId,data.baseId,data.round,data.startedAt,data.activeNodes,data.parallel]);
     if (nextSignature === signature) {
       const caption=world.querySelector('[data-af="working"] span:last-child');
       if (caption) caption.textContent=data.activity || tr('等待产物','Awaiting build');
+      syncLiveTick();
       refreshForm(); return;
     }
     signature = nextSignature;

@@ -9,7 +9,7 @@ import {openImageZoom} from './image-zoom.mjs';
 import {OrbitControls} from './vendor/OrbitControls.js';
 import {GLTFLoader} from './vendor/GLTFLoader.js';
 import {FBXLoader} from './vendor/FBXLoader.js';
-import {clonePreviewModel, previewCacheKey, withPreviewTextures} from './preview-materials.mjs';
+import {clonePreviewModel, enhancePreviewTextures, previewCacheKey, withPreviewTextures} from './preview-materials.mjs';
 import {
   ensureNodeGraph,
   getNode,
@@ -534,6 +534,8 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
     }
     normWrapper.add(rawObj);
     normWrapper.updateMatrixWorld(true);
+    const maxAniso = renderer?.capabilities?.getMaxAnisotropy?.() || 8;
+    enhancePreviewTextures(normWrapper, maxAniso);
 
     const stats = collectMeshStats(normWrapper);
     const localBox = new THREE.Box3().setFromObject(normWrapper);

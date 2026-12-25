@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import vm from 'node:vm';
 
@@ -109,6 +110,64 @@ test('NSIS limits mutation to the shared payload and private staging area', () =
   assert.match(tx, /mgCheckLocation[\s\S]*CreateDirectoryW[\s\S]*mgPayload mgRequire[\s\S]*mgPayload mgBackup[\s\S]*mgPayload mgPublish/);
 });
 
+test('both NSIS process checks pass the root as data and fail closed on probe errors', () => {
+  assert.match(tx, /mgCheckProcesses mgWait mgCancel/);
+  assert.match(tx, /mgCheckProcesses mgCheckBeforeSwap mgDiscard\s+Push ""\s+!insertmacro mgPayload mgBackup/);
+  assert.match(tx, /SetEnvironmentVariableW\(w "MG_INSTALL_ROOT", w r2\)[\s\S]*StrCmp \$3 0 \$\{label\}Fallback/);
+  const command = tx.match(/nsExec::ExecToStack [^`]+`([^`]+)`/)[1];
+  assert.match(command, /powershell\.exe" -NoProfile -NonInteractive -WindowStyle Hidden/);
+  assert.match(command, /\$\$env:MG_INSTALL_ROOT/);
+  assert.doesNotMatch(command, /\$mgRoot|\$INSTDIR/);
+  assert.match(command, /Get-CimInstance Win32_Process/);
+  assert.match(command, /tries = 32[\s\S]*8000[\s\S]*Start-Sleep -Milliseconds 250/);
+  assert.match(command, /2500[\s\S]*MCP_LOCKED/);
+  assert.match(tx, /Pop \$0\s+Pop \$1[\s\S]*StrCmp \$0 0 0 \$\{label\}Fallback[\s\S]*nsProcess::FindProcess[\s\S]*StrCmp \$0 603/);
+  assert.doesNotMatch(tx, /nsProcess::KillProcess|Stop-Process|taskkill/i);
+});
+
+test('PowerShell protects GUI and sibling installs, stopping only verified MCP workers', {
+  skip: process.platform !== 'win32',
+}, () => {
+  // Exercise the embedded command with synthetic CIM rows and no real process handles.
+  const probe = tx.match(/-Command "([^`]+)"`/)[1].replace(/\\\r?\n/g, ' ').replaceAll('$$', '$')
+    .replace('[Diagnostics.Process]::GetProcessById($id)', '$fake')
+    .replace('$release.ElapsedMilliseconds -ge 2500', '!$script:gone');
+  assert.doesNotMatch(probe, /GetProcessById|Stop-Process|taskkill/i);
+  const script = String.raw`
+    function Start-Sleep($Milliseconds) {}
+    function Get-CimInstance { if ($script:gone) { return $other }; return $script:rows }
+    function Check($sample) {
+      $script:rows = $sample
+      $script:gone = $false
+      & { ${probe} }
+      [Console]::WriteLine()
+    }
+    $base = $env:MG_INSTALL_ROOT.TrimEnd('\')
+    $app = $base + '\MorphoGem.exe'
+    $line = '"{0}" "{1}\resources\app-core\tripo_mcp\server.mjs"' -f $app,$base
+    $other = @{ExecutablePath=$base+'-test\MorphoGem.exe'; ProcessId=1}
+    $mcp = @{ExecutablePath=$app; CommandLine=$line; ProcessId=2}
+    $gui = @{ExecutablePath=$app; ProcessId=3}
+    $fake = [pscustomobject]@{Handle=1; StartTime=[DateTime]::Now.AddMinutes(-1)}
+    $fake | Add-Member ScriptMethod Dispose {}
+    $fake | Add-Member ScriptMethod Kill { [Console]::Write('kill' + $id + ' '); $script:gone=$true }
+    Check $other
+    Check @($mcp, $gui)
+    $gui.CommandLine = $line + ' --type=renderer'
+    Check $gui
+    $gui.ExecutablePath = $base + '\tools\helper.exe'
+    $gui.CommandLine = $line
+    Check $gui
+    Check @($other, $mcp)
+    $fake.StartTime = [DateTime]::Now.AddMinutes(1)
+    Check $mcp
+  `;
+  const output = execFileSync('powershell.exe', ['-NoProfile','-NonInteractive','-EncodedCommand',
+    Buffer.from(script, 'utf16le').toString('base64')],
+    {encoding:'utf8', timeout:15000, env:{...process.env, MG_INSTALL_ROOT:"D:\\My MG's $& (1)\\"}});
+  assert.deepEqual(output.trim().split(/\r?\n/), ['OK','GUI_RUNNING','GUI_RUNNING','GUI_RUNNING','kill2 OK','MCP_LOCKED']);
+});
+
 test('NSIS validates repair and uninstall targets before moving any payload', () => {
   const repair = tx.slice(tx.indexOf('!macro mgCheckLocation'), tx.indexOf('!macro mgCheckCollision'));
   for (const marker of ['${APP_EXECUTABLE_FILENAME}', '${UNINSTALL_FILENAME}', 'resources\\app.asar', 'resources\\app-core\\server.mjs']) {
@@ -117,7 +176,12 @@ test('NSIS validates repair and uninstall targets before moving any payload', ()
   assert.match(repair, /mgPayload mgCheckCollision/);
   const transaction = tx.slice(tx.indexOf('!macro mgTransaction'));
   const preflight = transaction.slice(0, transaction.indexOf('CreateDirectoryW'));
-  assert.match(preflight, /BUILD_UNINSTALLER[\s\S]*ReadRegStr \$0 SHELL_CONTEXT .* InstallLocation\s+StrCmp \$0 "" mgAbort\s+StrCmp \$0 \$mgRoot 0 mgAbort/);
+  assert.match(preflight, /mgTrimPath \$mgRoot[\s\S]*BUILD_UNINSTALLER[\s\S]*ReadRegStr \$0 SHELL_CONTEXT .* InstallLocation\s+!insertmacro mgTrimPath \$0\s+StrCmp \$0 "" mgAbort\s+StrCmp \$0 \$mgRoot 0 mgAbort/);
+  assert.match(tx, /!macro mgTrimPath[\s\S]*\$2 <= 3[\s\S]*\$\{ExitDo\}/);
+  for (const reg of ['$0', '$1']) {
+    assert.ok(repair.includes(`mgTrimPath ${reg}`));
+    assert.ok(repair.includes(`${reg} != $mgRoot`));
+  }
   assert.match(preflight, /mgPayload mgCheckEntry/);
   assert.match(tx, /GetFileAttributesW[\s\S]*0x410/);
   for (const name of ['Projects', 'Exports', 'Mods', 'userdata', 'local', 'Recovery']) {
@@ -128,8 +192,18 @@ test('NSIS validates repair and uninstall targets before moving any payload', ()
 });
 
 test('NSIS journals only successful moves, unwinds published files before restoring old files', () => {
-  assert.match(tx, /IfErrors mgRollback\s+Push "\$\{name\}"/);
-  assert.match(tx, /IfErrors mgUnpublish\s+Push "\$\{name\}"/);
+  const rename = tx.match(/!macro mgRename[^]*?!macroend/)[0];
+  assert.match(rename, /StrCpy \$1 12\s+\$\{Do\}\s+StrCpy \$mgFailItem "\$\{name\}"\s+ClearErrors\s+Rename/);
+  assert.match(rename, /\$\{IfNot\} \$\{Errors\}\s+\$\{ExitDo\}[^]*\$1 == 0[^]*SetErrors\s+\$\{ExitDo\}[^]*IntOp \$1 \$1 - 1\s+Sleep 250\s+\$\{Loop\}/);
+  assert.doesNotMatch(rename, /\bPush\b/);
+  assert.match(tx, /!macro mgBackup name[^]*?mgRename "\$\{name\}" "\$mgRoot" "\$mgStage\\old"\s+IfErrors mgRollback\s+Push "\$\{name\}"/);
+  assert.match(tx, /!macro mgPublish name\s+!insertmacro mgRename "\$\{name\}" "\$mgStage\\new" "\$mgRoot"\s+IfErrors mgUnpublish\s+Push "\$\{name\}"/);
+  assert.match(tx, /mgAbort:[^]*\$mgFailItem != ""[^]*MessageBox .*\$mgFailItem/);
+  const swap = tx.slice(tx.indexOf('!insertmacro extractEmbeddedAppPackage'), tx.indexOf('mgDone:'));
+  assert.match(swap, /SetOutPath "\$TEMP"[^]*mgPayload mgBackup[^]*mgPayload mgPublish[^]*mgCleanStage mgCleanCommitted/);
+  assert.doesNotMatch(swap, /SetOutPath "(?!\$TEMP")/);
+  assert.match(tx, /mgDone:\s+!ifndef BUILD_UNINSTALLER\s+SetOutPath "\$mgRoot"/);
+  assert.match(tx, /!macro mgCleanStage label\s+StrCpy \$1 8[^]*Sleep 300/);
   assert.match(tx, /mgUndo mgUnpublish "\$mgRoot" "\$mgStage\\new"[\s\S]*mgUndo mgRollback "\$mgStage\\old" "\$mgRoot"/);
   assert.match(tx, /\$mgFailed != 0[\s\S]*Goto mgAbort[\s\S]*mgDiscard:[\s\S]*mgAbort:[\s\S]*SetErrorLevel 2\s+Abort/);
 });
