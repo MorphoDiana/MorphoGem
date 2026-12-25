@@ -302,9 +302,10 @@ async function details(dir, step, livePolicy = null, qualityCache = null) {
         };
       }
       if (q) {
-        if (Number.isFinite(q.effectiveScore)) {
-          if (step.score != null && q.effectiveScore !== step.score) base.scriptScore = step.score;
-          base.score = q.effectiveScore;
+        const score = !q.missingRequiredAudit && Number.isFinite(q.effectiveScore) ? q.effectiveScore : null;
+        if (score !== null) {
+          if (step.score != null && score !== step.score) base.scriptScore = step.score;
+          base.score = score;
         } else if (q.hardVeto || q.missingRequiredAudit) {
           if (step.score != null) base.scriptScore = step.score;
           base.score = null;
@@ -314,7 +315,7 @@ async function details(dir, step, livePolicy = null, qualityCache = null) {
             ...base.quality,
             target: q.target,
             passed: q.passed,
-            bestScore: Number.isFinite(q.effectiveScore) ? q.effectiveScore : null,
+            bestScore: score,
             _resolvedQuality: q,
             ...(q.qualitySource === 'dual_track' || q.qualitySource === 'inherited_mirror' ? {
               qualitySource: q.qualitySource,
@@ -491,14 +492,15 @@ export async function readAgentTrace(dir, liveSettings = null) {
     const rq = s.quality._resolvedQuality;
     delete s.quality._resolvedQuality;
     const key = runKey(s);
-    const cand = {id: s.id, score: s.score, scriptScore: s.scriptScore ?? s.score, resolvedQuality: rq};
-    const prev = runBests.get(key);
-    const nextBest = (!prev || compareQuality(cand, prev) > 0) ? cand : prev;
-    runBests.set(key, nextBest);
+    // compareQuality can rank a pending script score above an audited score below target.
+    if (!rq.missingRequiredAudit) {
+      const cand = {id: s.id, score: s.score, scriptScore: s.scriptScore ?? s.score, resolvedQuality: rq};
+      const prev = runBests.get(key);
+      if (!prev || compareQuality(cand, prev) > 0) runBests.set(key, cand);
+    }
     if (!s.run) continue;
-    s.quality.bestScore = Number.isFinite(nextBest.resolvedQuality?.effectiveScore)
-      ? nextBest.resolvedQuality.effectiveScore
-      : null;
+    const bestScore = runBests.get(key)?.resolvedQuality.effectiveScore;
+    s.quality.bestScore = Number.isFinite(bestScore) ? bestScore : null;
   }
   for (const s of steps) {
     if (!s.quality) continue;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {readAgentTrace,readAgentTraceImage} from '../server-agent-trace.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64');
@@ -68,6 +68,38 @@ test('trace reports total attempts and winning checkpoint after selection rollba
   assert.deepEqual(group.map(s=>s.id),[first,best,last]);
   assert.deepEqual(group.map(({quality:q})=>[q.attempt,q.limit,q.bestScore,q.runAttempts,q.bestId]),
     [[1,5,60,3,best],[2,5,82,3,best],[3,5,82,3,best]]);
+});
+
+test('pending blind audits keep script scores without winning the run',async t=>{
+  const {dir,write}=await workspace(t);
+  const run=randomUUID();
+  const mesh=Buffer.alloc(80), script='# build';
+  mesh.write('Kaydara FBX Binary  \0');
+  mesh.writeUInt32LE(7400,23);
+  const hash=data=>createHash('sha256').update(data).digest('hex');
+  async function build(attempt,score) {
+    const id=randomUUID();
+    await write(`${id}/model.fbx`,mesh);
+    await write(`${id}/build.py`,script);
+    await write(`${id}/receipt.json`,{id,stage:'clay',partId:'fin',createdBy:run,score,auditRequired:true,
+      faces:6,sha256:hash(mesh),resources:{'build.py':hash(script)},
+      createdAt:`2026-01-0${attempt}`,quality:{target:90,attempt,limit:5,bestScore:score}});
+    return id;
+  }
+  const first=await build(1,98);
+  const [pending]=(await readAgentTrace(dir)).steps;
+  assert.deepEqual([pending.score,pending.scriptScore,pending.quality.bestScore,pending.quality.bestId],
+    [null,98,null,null]);
+
+  // An audited version below target must still outrank higher pending scores.
+  const audited=await build(2,80);
+  await write(`audit-${audited}.json`,{id:audited,bestId:audited,proofVerified:true,agentScore:100,
+    rubric:{shape:10,volume:10,clean:10},critique:'ok'});
+  const last=await build(3,99);
+  const {steps}=await readAgentTrace(dir);
+  assert.deepEqual(steps.map(s=>[s.id,s.score,s.scriptScore,s.quality.bestScore,s.quality.bestId]),[
+    [first,null,98,null,audited],[audited,86,80,86,audited],[last,null,99,86,audited],
+  ]);
 });
 
 test('independent inspection has no guessed stage or parent and uses inspectParts thresholds',async t=>{

@@ -1209,6 +1209,15 @@ async function readRegisteredViews(manifest, views) {
   return entries;
 }
 
+function resolveColoringMode(role, cmd, warnings) {
+  const mode = process.env.MORPHOGEM_COLORING_MODE || 'auto';
+  if (role === 'builder' && cmd === 'coloring' && mode === 'direct') {
+    warnings.push('Builder cannot bypass Render-to-Paint with direct mode; using auto');
+    return 'auto';
+  }
+  return mode;
+}
+
 function shouldRunR2P(mode, gate, entries, bounds) {
   if (mode === 'direct') return false;
   if (mode === 'r2p') return true;
@@ -1319,7 +1328,7 @@ async function renderToPaint({dir, folder, geoDir, refs, entries, registered, vi
 
 export async function prepareColoringProjection({
   dir, folder, current, input, projectable, blender, warnings, gate, refs = projectable,
-  coloringMode = process.env.MORPHOGEM_COLORING_MODE || 'auto',
+  coloringMode = resolveColoringMode(process.env.MORPHOGEM_AGENT_ROLE, 'coloring', warnings),
   run = execute, visionPython = findVisionPython, generateImage,
 }) {
   const original = path.join(folder, 'projection.json');
@@ -1734,7 +1743,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     for (const w of gate.warnings.slice(0, 6)) warnings.push(`ViewGate: ${w}`);
   }
   // Scope only the paint operation. Diagnostics still inspect all available views via view_gate.
-  const coloringMode = process.env.MORPHOGEM_COLORING_MODE || 'auto';
+  const coloringMode = resolveColoringMode(role, cmd, warnings);
   const include = cmd === 'coloring' && projectionViews ? projectionViews.split(',').map(v => v.trim()) : null;
   if (include?.some(v => v === 'iso' || !Object.hasOwn(refs,v))) throw Error('Use trusted orthographic camera names from refs.json');
   const projectable = Object.fromEntries(Object.entries(refs).flatMap(([v, rawPath]) => {

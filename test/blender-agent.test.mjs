@@ -110,6 +110,10 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
   const read = async file => JSON.parse(await fs.readFile(file));
   const write = (file, data) => fs.writeFile(file, JSON.stringify(data));
   const complex = {object_count: 4, total_triangles: 2500};
+  for (const key of ['MORPHOGEM_AGENT_ROLE', 'MORPHOGEM_COLORING_MODE']) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
   for (const [name, mode, stats, bounds, expectPaint] of [
     ['trusted', 'auto', {reg_iou: 0.88}, {}, false],
     ['forced', 'r2p', {}, {}, true],
@@ -124,6 +128,8 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
     ['empty-pack', 'r2p', {}, {}, true],
     ['direct', 'direct', {rejected_ratio: 0.1}, complex, false],
     ['override', 'r2p', {}, {}, true],
+    ['builder', undefined, {rejected_ratio: 0.1}, complex, true],
+    ['host', undefined, {rejected_ratio: 0.1}, complex, false],
     ['concept', 'r2p', {}, {}, true],
   ]) {
     const folder = path.join(dir, name);
@@ -213,8 +219,14 @@ test('Render-to-Paint uses locked cameras, palette anchor and per-view Stage B f
       if (request.output === 'painted_left.png') throw Error('ImagePaths maxItems: got 5, want 3');
       await fs.writeFile(path.join(out, request.output), '');
     };
+    if (mode === undefined) {
+      process.env.MORPHOGEM_AGENT_ROLE = name;
+      process.env.MORPHOGEM_COLORING_MODE = 'direct';
+    }
     const result = await prepareColoringProjection({dir, folder, current, input, projectable, refs, gate,
       coloringMode: mode, warnings, blender: 'blender', visionPython: async () => 'vision', run, generateImage});
+    if (name === 'builder') assert.match(warnings.shift() ?? '', /Builder cannot bypass Render-to-Paint with direct mode.*using auto/);
+    if (name === 'host') assert.deepEqual(warnings, []);
     assert.equal(result, expectPaint && name !== 'empty-pack' ? projection : registered, name + JSON.stringify(warnings));
     assert.deepEqual(calls, [...(name === 'only-refs' ? [] : ['register']), ...(expectPaint ? ['geometry', 'prepare', 'pack'] : [])]);
     if (!expectPaint) continue;

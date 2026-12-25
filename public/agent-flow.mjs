@@ -486,10 +486,11 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
     if (s?.quality) {
       const info = budgetOf(r);
       const {target,attempt,limit,passed,bestScore,agentScore,waiverApplied} = s.quality;
-      const status = passed ? (waiverApplied ? tr('微透视豁免达标','Passed via waiver') : tr('已达标','Passed')) : info.exhausted ? tr('未达标，已暂停','Limit reached · paused') : tr('未达标，需重试','Retry required');
+      const pendingAudit = Boolean(agentScore == null && s.audit?.vetoReasons?.includes('missing_required_audit'));
+      const status = passed ? (waiverApplied ? tr('微透视豁免达标','Passed via waiver') : tr('已达标','Passed')) : pendingAudit ? tr('待盲审','Pending audit') : info.exhausted ? tr('未达标，已暂停','Limit reached · paused') : tr('未达标，需重试','Retry required');
       const trackInfo = agentScore != null
         ? ` · ${tr('脚本','Script')} ${s.scriptScore ?? r.score ?? '—'} + ${tr('盲审','Blind')} ${agentScore}`
-        : '';
+        : (pendingAudit && s.scriptScore != null ? ` · ${tr('脚本','Script')} ${s.scriptScore} (${tr('待盲审','Pending audit')})` : '');
       const budgetInfo = info.historical
         ? tr(`本版第 ${attempt} 次（本轮累计已用 ${info.runAttempts}/${limit}）`,`Attempt #${attempt} (${info.runAttempts}/${limit} used this run)`)
         : `${tr('尝试','Try')} ${attempt}/${limit}`;
