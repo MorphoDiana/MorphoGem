@@ -229,6 +229,7 @@ export function initNodeCanvas(hooks) {
       <button type="button" class="ng-ctx-btn" data-ctx="add-node" id="ngCtxAddNodeBtn"><span>➕ 添加节点 / 分支…</span><span class="ng-kbd">Shift+A</span></button>
       <div class="ng-ctx-sep" id="ngCtxAiSep"></div>
       <button type="button" class="ng-ctx-btn" data-ctx="preview-part-model" id="ngCtxPreviewModelBtn" hidden><span>🗿 展开预览：视图 + 3D 白模</span></button>
+      <button type="button" class="ng-ctx-btn" data-ctx="export-part-model" id="ngCtxExportModelBtn" hidden><span>⬇ 导出此节点 3D 模型 (FBX + GLB)</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="ai-request" id="ngCtxAiReqBtn" hidden><span>✨ 复制选中节点 AI 指令</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="confirm-designs" id="ngCtxConfirmDesignsBtn" hidden><span>✓ 批量确认选中拆件定稿</span></button>
       <button type="button" class="ng-ctx-btn" data-ctx="confirm-clay-assembly" id="ngCtxConfirmClayAsmBtn" hidden><span>✓ 确认白模拼接 · 进入分件上色</span></button>
@@ -2629,6 +2630,7 @@ export function initNodeCanvas(hooks) {
 
     const addBtn = ctxMenuEl.querySelector('#ngCtxAddNodeBtn');
     const previewModelBtn = ctxMenuEl.querySelector('#ngCtxPreviewModelBtn');
+    const exportModelBtn = ctxMenuEl.querySelector('#ngCtxExportModelBtn');
     const aiReqBtn = ctxMenuEl.querySelector('#ngCtxAiReqBtn');
     const confirmBtn = ctxMenuEl.querySelector('#ngCtxConfirmDesignsBtn');
     const confirmClayAsmBtn = ctxMenuEl.querySelector('#ngCtxConfirmClayAsmBtn');
@@ -2648,6 +2650,11 @@ export function initNodeCanvas(hooks) {
     const dangerSep = ctxMenuEl.querySelector('#ngCtxDangerSep');
 
     const previewTargetNode = selNodes.find(n => isMeshNodeType(n.type)) || null;
+    const exportTargetNode = selNodes.find(n => {
+      if (!isMeshNodeType(n.type) && n.type !== 'model_scorer') return false;
+      const m = n.data?.candidates?.length ? n : resolveUpstreamMeshNode(g, n.id);
+      return Boolean(m?.data?.candidates?.length);
+    }) || null;
 
     if (addBtn) {
       addBtn.querySelector('span').textContent = tr('➕ 添加节点 / 分支…', '➕ Add Node / Branch...');
@@ -2655,6 +2662,10 @@ export function initNodeCanvas(hooks) {
     if (previewModelBtn) {
       previewModelBtn.hidden = !previewTargetNode;
       previewModelBtn.querySelector('span').textContent = tr('🗿 展开预览：视图 + 3D 白模', '🗿 Preview Views + 3D Clay');
+    }
+    if (exportModelBtn) {
+      exportModelBtn.hidden = !exportTargetNode || !hooks.exportNodeCandidate;
+      exportModelBtn.querySelector('span').textContent = tr('⬇ 导出此节点 3D 模型 (FBX + GLB)', '⬇ Export Node 3D Model (FBX + GLB)');
     }
     if (aiReqBtn) {
       aiReqBtn.hidden = aiTargetIds.length === 0;
@@ -2685,7 +2696,7 @@ export function initNodeCanvas(hooks) {
         : tr('📤 导出此节点视图 (.zip)', '📤 Export Node Views (.zip)');
     }
     if (aiSep) {
-      aiSep.hidden = !(previewTargetNode || aiTargetIds.length > 0 || unconfirmedDesigns.length > 0 || clayAsmConfirmTargets.length > 0 || hasLocked || hasViewNode);
+      aiSep.hidden = !(previewTargetNode || exportTargetNode || aiTargetIds.length > 0 || unconfirmedDesigns.length > 0 || clayAsmConfirmTargets.length > 0 || hasLocked || hasViewNode);
     }
     if (saveBranchBtn) {
       saveBranchBtn.hidden = !hasSel;
@@ -2746,6 +2757,14 @@ export function initNodeCanvas(hooks) {
       const g = currentGraph();
       const target = [...selectedNodeIds].map(id => getNode(g, id)).find(n => n && isMeshNodeType(n.type));
       if (target) partModelPreview?.open(target.id);
+    } else if (act === 'export-part-model') {
+      const g = currentGraph();
+      const target = [...selectedNodeIds].map(id => getNode(g, id)).find(n => {
+        if (!n || (!isMeshNodeType(n.type) && n.type !== 'model_scorer')) return false;
+        const m = n.data?.candidates?.length ? n : resolveUpstreamMeshNode(g, n.id);
+        return Boolean(m?.data?.candidates?.length);
+      });
+      if (target) void hooks.exportNodeCandidate?.({nodeId: target.id, formats: ['fbx', 'glb']});
     } else if (act === 'ai-request') {
       const g = currentGraph();
       const ids = [...selectedNodeIds].filter(id => {
@@ -4878,6 +4897,30 @@ export function initNodeCanvas(hooks) {
     return maskBox;
   }
 
+  function createNodeExportRow(targetNodeId) {
+    const row = document.createElement('div');
+    row.className = 'ng-node-export-row';
+    row.dataset.compactKeep = '1';
+    for (const [text, fmts, cls] of [
+      ['⬇ FBX', ['fbx'], 'subtle'],
+      ['⬇ GLB', ['glb'], 'subtle'],
+      ['⬇ FBX+GLB', ['fbx', 'glb'], 'emerald'],
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `ng-btn ${cls} ng-export-node-mesh-btn`;
+      btn.dataset.allowWhenLocked = '1';
+      btn.textContent = text;
+      btn.title = tr(`直接导出当前节点模型 (${fmts.join('+').toUpperCase()}，未达标也可导出)`, `Export this node model (${fmts.join('+').toUpperCase()}, works even if unpassed)`);
+      btn.onclick = ev => {
+        ev.stopPropagation();
+        void hooks.exportNodeCandidate?.({nodeId: targetNodeId, formats: fmts});
+      };
+      row.append(btn);
+    }
+    return row;
+  }
+
   function buildNodeBody(g, node) {
     const body = document.createElement('div');
     body.className = 'ng-body';
@@ -6392,6 +6435,10 @@ export function initNodeCanvas(hooks) {
       previewBtn.onclick = () => partModelPreview?.open(node.id);
       body.append(previewBtn);
 
+      if (cands.length && hooks.exportNodeCandidate) {
+        body.append(createNodeExportRow(node.id));
+      }
+
       if (stage === 'clay_assembly') {
         const fitRow = document.createElement('div');
         fitRow.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:5px';
@@ -6682,6 +6729,10 @@ export function initNodeCanvas(hooks) {
       previewBtn.onclick = () => partModelPreview?.open(node.id);
       body.append(previewBtn);
 
+      if (upModel?.data?.candidates?.length && hooks.exportNodeCandidate) {
+        body.append(createNodeExportRow(upModel.id));
+      }
+
       const btnRow = document.createElement('div');
       btnRow.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:5px';
       btnRow.dataset.compactKeep = '1';
@@ -6919,6 +6970,10 @@ export function initNodeCanvas(hooks) {
       previewBtn.onclick = () => partModelPreview?.open(node.id);
       body.append(previewBtn);
 
+      if (hasMeshCands && hooks.exportNodeCandidate) {
+        body.append(createNodeExportRow(node.id));
+      }
+
       const runBtn = document.createElement('button');
       runBtn.type = 'button';
       runBtn.className = 'ng-btn emerald';
@@ -7029,6 +7084,10 @@ export function initNodeCanvas(hooks) {
       previewBtn.title = tr('组装前单件检视：同屏展开参考视图与白模/上色贴图', 'Inspect views & 3D clay/textured model before assembly');
       previewBtn.onclick = () => partModelPreview?.open(node.id, {defaultShading: hasRetexCands ? 'textured' : 'clay'});
       body.append(previewBtn);
+
+      if ((hasRetexCands || upReady) && hooks.exportNodeCandidate) {
+        body.append(createNodeExportRow(hasRetexCands ? node.id : upMesh.id));
+      }
 
       const runBtn = document.createElement('button');
       runBtn.type = 'button';
@@ -7153,6 +7212,9 @@ export function initNodeCanvas(hooks) {
         defaultShading: node.params?.defaultShading || 'clay',
       });
       body.append(openBtn);
+      if (cands.length && hooks.exportNodeCandidate) {
+        body.append(createNodeExportRow(upMesh?.id || node.id));
+      }
       return body;
     }
 

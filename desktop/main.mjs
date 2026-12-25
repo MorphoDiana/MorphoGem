@@ -1789,7 +1789,7 @@ app.whenReady().then(async () => {
         settings();
         settings();
         const ok = !flow.hidden && field('parts').value === '8' && field('faces').value === '60000' && field('concurrency').value === '2' &&
-          field('automatic').checked && field('lowFaces').offsetWidth > 0 && flow.querySelector('[data-af=settingsPanel] select').disabled;
+          field('automatic').checked && field('lowFaces').offsetWidth > 0 && flow.querySelector('[data-af=settingsPanel] select[data-high-select]').disabled;
         field('lowPoly').click();
         if (!ok || field('automatic').checked || field('lowFaces').offsetWidth !== 0) return false;
         document.getElementById('ngAgySessionsBtn').click();

@@ -10,6 +10,7 @@ import {
   packProject,
   unpackProject,
   validateProject,
+  zipStoreBytes,
 } from './mgem-project.mjs';
 import {
   GRAPH_VIEWS_4,
@@ -21,6 +22,7 @@ import {
   collectReferencedGraphPaths,
   pruneUnusedGraphDocuments,
   resolveDownstreamScorerNode,
+  resolveUpstreamMeshNode,
   resolveUpstreamViewsNode,
   selectAi2DTargets,
   selectAiPipelineTargets,
@@ -156,6 +158,22 @@ function triggerDownload(blob, filename) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function parseDownloadFilename(res, fallbackName) {
+  const cd = res.headers.get('content-disposition') || '';
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(cd);
+  if (utf8Match?.[1]) {
+    try { return decodeURIComponent(utf8Match[1].trim()); } catch {}
+  }
+  const plainMatch = /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(cd);
+  return plainMatch?.[1]?.trim() || fallbackName;
+}
+
+function isGlbPayload(bytes, filePath = '') {
+  if (/\.glb$/i.test(String(filePath || ''))) return true;
+  return Boolean(bytes && bytes.byteLength >= 4 &&
+    bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46);
 }
 
 function setSaveBadge(mode, customText = '') {
@@ -1416,6 +1434,72 @@ const hooks = {
       showToast(tr(`✓ 已成功导出合并资产包 ${safeName}-assets.zip！`, `✓ Exported merged package ${safeName}-assets.zip!`));
     } catch (err) {
       showToast(err.message || String(err), 5200);
+    }
+  },
+  exportNodeCandidate: async ({nodeId, candidateId = '', formats = ['fbx', 'glb'], label = ''} = {}) => {
+    try {
+      const g = ensureNodeGraph(state.project);
+      const targetNode = getNode(g, nodeId);
+      const meshNode = targetNode?.data?.candidates?.length ? targetNode : resolveUpstreamMeshNode(g, nodeId);
+      const cands = Array.isArray(meshNode?.data?.candidates) ? meshNode.data.candidates : [];
+      if (!meshNode || !cands.length) {
+        throw Error(tr('当前节点尚未生成可导出的 3D 模型', 'No generated 3D mesh candidate on this node yet'));
+      }
+      const cand = (candidateId && cands.find(c => c.id === candidateId))
+        || cands.find(c => c.id === meshNode.data?.selectedId)
+        || cands[0];
+      const meshBytes = cand?.path ? state.files.get(cand.path) : null;
+      if (!meshBytes || !meshBytes.byteLength) {
+        throw Error(tr('找不到该版本的本地模型数据，请重新加载工程', 'Local mesh binary missing for this candidate'));
+      }
+      const cleanFormats = [...new Set((Array.isArray(formats) ? formats : ['fbx', 'glb']).filter(f => f === 'fbx' || f === 'glb'))];
+      if (!cleanFormats.length) throw Error(tr('请至少选择 FBX 或 GLB 格式', 'Choose at least FBX or GLB'));
+      const fmtLabel = cleanFormats.map(f => f.toUpperCase()).join(' + ');
+      showToast(tr(`⏳ 正在导出节点模型 (${fmtLabel})…`, `⏳ Exporting node model (${fmtLabel})…`), 12000);
+
+      const glbSrc = isGlbPayload(meshBytes, cand.path);
+      const entries = Object.create(null);
+      entries[glbSrc ? 'model.glb' : 'model.fbx'] = meshBytes instanceof Uint8Array ? meshBytes : new Uint8Array(meshBytes);
+      const seenTex = new Set();
+      for (const r of cand.resources || []) {
+        const rawBytes = r?.path ? state.files.get(r.path) : null;
+        if (!rawBytes || !rawBytes.byteLength) continue;
+        const base = String(r.filename || r.path).split(/[\\/]/).pop();
+        if (!base || !/\.(png|jpe?g|webp|tga)$/i.test(base) || seenTex.has(base.toLowerCase())) continue;
+        seenTex.add(base.toLowerCase());
+        entries[base] = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+      }
+      const pvNode = resolveUpstreamViewsNode(g, meshNode.id);
+      const baseTitle = label || cand.partName || cand.partId || pvNode?.params?.partName || meshNode.params?.partName || meshNode.params?.title || state.project.name || 'model';
+      const stageTag = cand.stage || meshNode.params?.stage || '';
+      const stem = [baseTitle, stageTag, cand.version ? `v${cand.version}` : ''].filter(Boolean).join('_');
+      const archiveBytes = zipStoreBytes(entries);
+      const headers = {
+        'Content-Type': 'application/zip',
+        'X-Export-Name': encodeURIComponent(stem),
+        'X-Export-Formats': cleanFormats.join(','),
+        ...(state.project?.id ? {'X-Project-Id': state.project.id} : {}),
+        ...(cand.sha256 ? {'X-Export-Sha256': cand.sha256} : {}),
+      };
+      const res = await fetch('/api/node-graph/export-node', {method: 'POST', headers, body: archiveBytes});
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw Error(err.error || `Export failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const filename = parseDownloadFilename(res, `${stem}.${cleanFormats.length === 1 ? cleanFormats[0] : 'zip'}`);
+      const exportDir = decodeURIComponent(res.headers.get('x-export-dir') || '');
+      triggerDownload(blob, filename);
+      showToast(
+        exportDir
+          ? tr(`✓ 已导出 ${filename}（同步保存至 ${exportDir}）`, `✓ Exported ${filename} (saved to ${exportDir})`)
+          : tr(`✓ 已导出 ${filename}`, `✓ Exported ${filename}`),
+        4800
+      );
+      return {filename, exportDir, count: Number(res.headers.get('x-export-count') || 1)};
+    } catch (err) {
+      showToast(err?.message || String(err), 5200);
+      throw err;
     }
   },
   isRigExporting: () => rigExportInFlight,

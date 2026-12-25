@@ -33,7 +33,40 @@ function zoomHistory(row, rows) {
     id:v.id, title:`V${i+1}`, score:v.score, items:v.items,
   }))};
 }
+const MESH_STAGES = new Set(['clay', 'coloring', 'material', 'assembly', 'final', 'lowpoly']);
+const STAGE_PRIORITY = {final: 6, assembly: 5, material: 4, coloring: 3, clay: 2, lowpoly: 1};
 const isViews = row => ['part_views','whole_views'].includes(row.stage);
+const isMeshRow = row => Boolean(row && MESH_STAGES.has(row.stage) && (row.step?.sha256 || row.published?.length));
+const isLocalMeshRow = row => Boolean(row && MESH_STAGES.has(row.stage) && row.step?.sha256 && !row.step?.legacy && !row.step?.reference);
+const scoreValue = row => Number.isFinite(row?.score) ? row.score : (Number.isFinite(row?.step?.scriptScore) ? row.step.scriptScore : null);
+
+function rankExportRows(allRows, {count = 4, dedupeByPart = true, includeVetoed = true} = {}) {
+  const candidates = allRows.filter(r => isLocalMeshRow(r) && (includeVetoed || !r.step?.audit?.hardVeto));
+  const sorted = [...candidates].sort((a, b) => {
+    const vetoDiff = Number(Boolean(a.step?.audit?.hardVeto)) - Number(Boolean(b.step?.audit?.hardVeto));
+    if (vetoDiff) return vetoDiff;
+    const av = scoreValue(a), bv = scoreValue(b);
+    const hasDiff = Number(bv != null) - Number(av != null);
+    if (hasDiff) return hasDiff;
+    if (av != null && bv != null && bv !== av) return bv - av;
+    const effDiff = Number(Number.isFinite(b.score)) - Number(Number.isFinite(a.score));
+    if (effDiff) return effDiff;
+    const stDiff = (STAGE_PRIORITY[b.stage] || 0) - (STAGE_PRIORITY[a.stage] || 0);
+    if (stDiff) return stDiff;
+    return String(b.step?.createdAt || '').localeCompare(String(a.step?.createdAt || '')) || a.id.localeCompare(b.id);
+  });
+  if (!dedupeByPart) return sorted.slice(0, count);
+  const seen = new Set();
+  const best = sorted.filter(r => {
+    const key = r.partId || '__whole__';
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, count);
+  if (best.length >= count) return best;
+  const picked = new Set(best);
+  return best.concat(sorted.filter(r => !picked.has(r)).slice(0, count - best.length));
+}
 
 function openViewSheet(row, rows) {
   const history = rows.filter(v => v.group === row.group);
@@ -154,7 +187,7 @@ export function modelReferences(row,rows) {
   });
 }
 
-export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChooseReference} = {}) {
+export function createAgentFlow(container,{onRefine,onPreview,onExport,onSettings,onChooseReference} = {}) {
   let link = document.querySelector('link[data-agent-flow]');
   if (!link) {
     link = el('link');
@@ -170,6 +203,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       <strong data-af="status"></strong><progress data-af="progress"></progress><span data-af="round"></span>
       <span data-af="activity" aria-live="polite"></span>
       <button type="button" id="ngModelSettings" data-af="settings"></button>
+      <button type="button" data-af="exportTop"></button>
       <button type="button" data-af="fit"></button><button type="button" data-af="latest"></button>
       <button type="button" data-af="toggle"></button>
     </div>
@@ -193,7 +227,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       </aside>
     </div>`;
   const ui = Object.fromEntries([...container.querySelectorAll('[data-af]')].map(n => [n.dataset.af,n]));
-  let data, identity, signature, rows = [], selected, pinned, bounds, pending, lastRunKey = '';
+  let data, identity, signature, rows = [], selected, pinned, bounds, pending, exporting = false, lastRunKey = '';
   let x = 0, y = 0, scale = 1, drag, needsFit = false, explicitEnd = false, manualView = false;
   let timings = null, clockOffsetMs = 0, tickTimer = 0;
   const nowSynced = () => Date.now() + clockOffsetMs;
@@ -310,8 +344,158 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
   }
   ui.toggle.onclick = () => toggle(!details.hidden);
   ui.settings.hidden = !onSettings;
-  const labelSettings = () => { ui.settings.textContent = tr('建模配置','Model settings'); };
+  ui.exportTop.hidden = !onExport;
+  const labelSettings = () => {
+    ui.settings.textContent = tr('建模配置','Model settings');
+    ui.exportTop.textContent = tr('⬇ 导出最高分…','⬇ Export top…');
+    ui.exportTop.title = tr('直接导出最高分 FBX / GLB（未达标或并行批次未完成也可导出）','Export top-scoring FBX / GLB checkpoints even if unpassed or batch unfinished');
+  };
   labelSettings();
+  async function runRowExport(r, formats, noticeEl = null) {
+    if (!onExport || !r || !isMeshRow(r) || exporting) return;
+    exporting = true;
+    ui.exportTop.disabled = true;
+    const fmtText = formats.map(f => f.toUpperCase()).join(' + ');
+    if (noticeEl) noticeEl.textContent = tr(`⏳ 正在导出 ${fmtText}…`, `⏳ Exporting ${fmtText}…`);
+    try {
+      const req = isLocalMeshRow(r)
+        ? {mode: 'ids', ids: [r.id], formats, key: data?.key, projectId: data?.projectId}
+        : {mode: 'published', published: r.published[0], formats};
+      const out = await onExport(req);
+      if (noticeEl) {
+        noticeEl.textContent = out?.exportDir
+          ? tr(`✓ 已导出 ${out.filename || fmtText} · ${out.exportDir}`, `✓ Exported ${out.filename || fmtText} · ${out.exportDir}`)
+          : tr(`✓ 已导出 ${out?.filename || fmtText}`, `✓ Exported ${out?.filename || fmtText}`);
+      }
+    } catch (err) {
+      if (noticeEl) noticeEl.textContent = err?.message || String(err);
+    } finally {
+      exporting = false;
+      ui.exportTop.disabled = !rows.some(isLocalMeshRow);
+    }
+  }
+  function openTopExportDialog() {
+    if (!onExport || !rows.some(isLocalMeshRow)) return;
+    const localRows = rows.filter(isLocalMeshRow);
+    const uniqueParts = new Set(localRows.map(r => r.partId || '__whole__')).size;
+    const dialog = el('dialog', 'af-export-dlg');
+    dialog.setAttribute('aria-label', tr('导出最高分模型', 'Export top-scoring models'));
+    const header = el('header');
+    const closeBtn = el('button', '', tr('关闭', 'Close'));
+    closeBtn.onclick = () => dialog.close();
+    header.append(el('strong', '', tr('⬇ 导出最高分模型（未达标也可导出）', '⬇ Export top-scoring models (unpassed included)')), closeBtn);
+
+    const grid = el('div', 'af-exp-grid');
+    const countWrap = el('label', 'af-exp-inline');
+    countWrap.append(document.createTextNode(tr('导出数量 (1-32):', 'Count (1-32):')));
+    const countInput = el('input');
+    countInput.type = 'number';
+    countInput.min = '1';
+    countInput.max = '32';
+    countInput.value = String(Math.min(4, localRows.length));
+    countWrap.append(countInput);
+
+    const presets = el('div', 'af-exp-presets');
+    for (const [labelTxt, val] of [[tr('前 1 个', 'Top 1'), 1], [tr('前 4 个', 'Top 4'), 4], [tr('前 8 个', 'Top 8'), 8], [tr(`全部部件 (${uniqueParts})`, `All parts (${uniqueParts})`), Math.min(32, Math.max(1, uniqueParts))]]) {
+      const b = el('button', '', labelTxt);
+      b.onclick = () => { countInput.value = String(Math.min(32, Math.max(1, val))); renderPreview(); };
+      presets.append(b);
+    }
+    grid.append(countWrap, presets);
+
+    const checks = el('div', 'af-exp-checks');
+    const mkCheck = (txt, checked) => {
+      const l = el('label', 'af-exp-inline');
+      const inp = el('input');
+      inp.type = 'checkbox';
+      inp.checked = checked;
+      l.append(inp, document.createTextNode(txt));
+      return {label: l, input: inp};
+    };
+    const fbxChk = mkCheck('FBX', true);
+    const glbChk = mkCheck('GLB', true);
+    const dedupeChk = mkCheck(tr('按部件去重（每件取最佳）', 'Best per part first'), true);
+    const vetoChk = mkCheck(tr('包含未达标 / 被否决版本', 'Include unpassed / vetoed'), true);
+    checks.append(fbxChk.label, glbChk.label, dedupeChk.label, vetoChk.label);
+
+    const listEl = el('div', 'af-exp-list');
+    const footer = el('footer');
+    const statusEl = el('span', 'af-exp-status', '');
+    const submitBtn = el('button', 'af-exp-submit', tr('开始导出', 'Export now'));
+    footer.append(statusEl, submitBtn);
+
+    function currentFormats() {
+      return [fbxChk.input.checked && 'fbx', glbChk.input.checked && 'glb'].filter(Boolean);
+    }
+    function renderPreview() {
+      const n = Math.max(1, Math.min(32, Math.round(Number(countInput.value) || 4)));
+      const formats = currentFormats();
+      const picked = rankExportRows(rows, {count: n, dedupeByPart: dedupeChk.input.checked, includeVetoed: vetoChk.input.checked});
+      listEl.replaceChildren();
+      if (!picked.length) {
+        listEl.append(el('div', 'af-exp-item', tr('没有符合条件的 3D 检查点', 'No matching 3D checkpoints')));
+      } else {
+        picked.forEach((r, idx) => {
+          const item = el('div', 'af-exp-item');
+          const sc = scoreValue(r);
+          const scText = sc == null ? tr('未评分', 'Unscored') : `${sc}${Number.isFinite(r.score) ? '' : tr(' (脚本)', ' (script)')}`;
+          item.append(el('span', '', `#${idx + 1} · ${label(r)} · ${r.id.slice(0, 8)}`));
+          const tags = el('span', 'af-exp-tags');
+          tags.append(el('span', 'af-exp-tag', scText));
+          if (r.step?.quality?.passed) tags.append(el('span', 'af-exp-tag ok', tr('达标', 'Passed')));
+          else tags.append(el('span', 'af-exp-tag warn', tr('未达标', 'Unpassed')));
+          if (r.step?.audit?.hardVeto) tags.append(el('span', 'af-exp-tag veto', tr('否决', 'Veto')));
+          item.append(tags);
+          listEl.append(item);
+        });
+      }
+      submitBtn.disabled = exporting || !picked.length || !formats.length;
+      submitBtn.textContent = formats.length
+        ? tr(`导出 ${picked.length} 个模型 (${formats.map(f => f.toUpperCase()).join(' + ')})`, `Export ${picked.length} (${formats.map(f => f.toUpperCase()).join(' + ')})`)
+        : tr('请至少勾选一种格式', 'Select at least one format');
+    }
+
+    for (const inp of [countInput, fbxChk.input, glbChk.input, dedupeChk.input, vetoChk.input]) {
+      inp.oninput = inp.onchange = renderPreview;
+    }
+    submitBtn.onclick = async () => {
+      const formats = currentFormats();
+      const count = Math.max(1, Math.min(32, Math.round(Number(countInput.value) || 4)));
+      if (!formats.length || exporting) return;
+      exporting = true;
+      submitBtn.disabled = true;
+      statusEl.textContent = tr('⏳ 正在打包并转换模型，请稍候…', '⏳ Packaging & converting models…');
+      try {
+        const out = await onExport({
+          mode: 'top_n',
+          count,
+          dedupeByPart: dedupeChk.input.checked,
+          includeVetoed: vetoChk.input.checked,
+          formats,
+          key: data?.key,
+          projectId: data?.projectId,
+        });
+        statusEl.textContent = out?.exportDir
+          ? tr(`✓ 已导出 ${out.count || count} 个模型 → ${out.exportDir}`, `✓ Exported ${out.count || count} → ${out.exportDir}`)
+          : tr('✓ 导出完成', '✓ Export complete');
+        setTimeout(() => dialog.close(), 700);
+      } catch (err) {
+        statusEl.textContent = err?.message || String(err);
+      } finally {
+        exporting = false;
+        ui.exportTop.disabled = !rows.some(isLocalMeshRow);
+        renderPreview();
+      }
+    };
+
+    renderPreview();
+    dialog.append(header, grid, checks, listEl, footer);
+    dialog.onkeydown = e => e.stopPropagation();
+    dialog.onclose = () => dialog.remove();
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+  ui.exportTop.onclick = openTopExportDialog;
   function syncSettings() {
     const open = !ui.settingsPanel.hidden;
     ui.settings.setAttribute('aria-expanded',String(open && !details.hidden));
@@ -406,6 +590,12 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
         expand.dataset.af = 'allViews';
         expand.onclick = event => { event.stopPropagation(); openViewSheet(r,rows); };
         box.append(expand);
+      } else if (onExport && isMeshRow(r)) {
+        const expBtn = el('button','af-card-export',tr('⬇ 导出','⬇ Export'));
+        expBtn.dataset.af = 'cardExport';
+        expBtn.title = tr('直接导出当前版本（FBX + GLB，不达标也可导出）','Export this version (FBX + GLB, works even if unpassed)');
+        expBtn.onclick = event => { event.stopPropagation(); void runRowExport(r, ['fbx', 'glb']); };
+        box.append(expBtn);
       }
       boxes.set(r,box);
       box.dataset.id = r.id;
@@ -621,6 +811,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       }
     }
     ui.latest.disabled = !rows.length;
+    ui.exportTop.disabled = !onExport || exporting || !rows.some(isLocalMeshRow);
     ui.empty.hidden = !!rows.length;
     showDetails(chosen,reset);
     syncLiveTick();
@@ -780,6 +971,25 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
       inspect.onclick=()=>onPreview?.({step:s,stage:r.stage,items:r.items,references:modelReferences(r,rows),history:meshHistory(),selectedId:r.id});
       summary.append(inspect);
     }
+    if (onExport && isMeshRow(r)) {
+      const expBox = el('div','af-export-box');
+      expBox.append(el('div','af-export-head',tr('导出当前节点版本（未达标也可直接导出）','Export this checkpoint (works even if unpassed)')));
+      const expRow = el('div','af-export-row');
+      const expNotice = el('div','af-export-notice','');
+      expNotice.dataset.af = 'exportNotice';
+      for (const [afKey, txt, fmts] of [
+        ['exportFbx', '⬇ FBX', ['fbx']],
+        ['exportGlb', '⬇ GLB', ['glb']],
+        ['exportBoth', '⬇ FBX+GLB', ['fbx', 'glb']],
+      ]) {
+        const b = el('button','',txt);
+        b.dataset.af = afKey;
+        b.onclick = () => void runRowExport(r, fmts, expNotice);
+        expRow.append(b);
+      }
+      expBox.append(expRow, expNotice);
+      summary.append(expBox);
+    }
     if (isViews(r) && r.items.length) {
       const expand = el('button','',tr('⛶ 同屏查看全部视图','⛶ Inspect all views'));
       expand.onclick = () => openViewSheet(r,rows);
@@ -917,7 +1127,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
     showDetails(null,true);
     ui.status.textContent = ui.activity.textContent = ui.round.textContent = ui.empty.textContent = '';
     ui.activity.title = '';
-    ui.latest.disabled = ui.progress.hidden = true;
+    ui.latest.disabled = ui.exportTop.disabled = ui.progress.hidden = true;
   }
   function update(next) {
     const id = JSON.stringify([next.projectId,next.key]);

@@ -2644,6 +2644,38 @@ dialog.pmp-dialog[open] {
   gap: 6px;
   flex-shrink: 0;
 }
+.pmp-export-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 4px;
+  border-right: 1px solid #3c4250;
+}
+.pmp-exp-btn {
+  background: #1c3128;
+  border-color: #3b725b;
+  color: #b7f5d8;
+}
+.pmp-exp-btn:not(:disabled):hover {
+  background: #254236;
+  border-color: #6bd3a6;
+}
+.pmp-exp-primary {
+  background: #22533f;
+  border-color: #4ea882;
+  color: #ecfdf5;
+  font-weight: 600;
+}
+.ng-node-export-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+.ng-node-export-row .ng-btn {
+  justify-content: center;
+  padding: 4px 5px;
+  font-size: 11px;
+}
 .pmp-sm-btn {
   padding: 4px 10px;
   font-size: 11.5px;

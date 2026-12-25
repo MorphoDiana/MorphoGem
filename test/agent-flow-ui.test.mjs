@@ -44,8 +44,12 @@ async function exercise(createAgentFlow) {
     q(field).value = value;
     q(field).dispatchEvent(new Event('input',{bubbles:true}));
   };
-  let args,preview;
-  const flow = createAgentFlow(root,{onRefine:a => { args=a; },onPreview:a => { preview=a; }});
+  let args,preview,exported;
+  const flow = createAgentFlow(root,{
+    onRefine:a => { args=a; },
+    onPreview:a => { preview=a; },
+    onExport:async a => { exported=a; return {filename:'out.zip',exportDir:'/tmp/exports',count:a.ids?.length || a.count || 1}; },
+  });
   const data = {key:'k &',projectId:'p',selectedId:'a',steps:[
     {id:'a',stage:'clay',parts:[{name:'<svg onload=1>'}],images:['geometry/iso.png']},
     {id:'b',stage:'coloring',parent:'a'}, {id:'c',stage:'material',parent:'a'},
@@ -279,4 +283,24 @@ async function exercise(createAgentFlow) {
   step('qhigh').click();
   const warnPill = q('metrics').querySelector('.af-topo');
   check(warnPill?.dataset.state==='warn' && q('metrics').textContent.includes('Hull') && q('metrics').textContent.includes('90%'),'non-quad warn badge and per-part readout');
+
+  // Verify direct node export (even when unpassed/vetoed) and top-N export dialog.
+  flow.update({...data,key:'export-ui',selectedId:'u1',steps:[
+    {id:'u1',stage:'clay',partId:'p1',partName:'Part 1',score:72,sha256:'h1',quality:{target:90,attempt:2,limit:5,passed:false},audit:{hardVeto:true,critique:'veto'}},
+    {id:'u2',stage:'material',partId:'p2',partName:'Part 2',score:84,sha256:'h2',quality:{target:90,attempt:1,limit:5,passed:false}}
+  ]});
+  check(!q('exportTop').disabled,'exportTop enabled for unpassed mesh checkpoints');
+  step('u1').querySelector('[data-af=cardExport]').click();
+  await Promise.resolve();
+  check(exported?.mode==='ids' && exported.ids[0]==='u1' && exported.formats.join()==='fbx,glb','card quick export on unpassed/vetoed node');
+  q('exportGlb').click();
+  await Promise.resolve();
+  check(exported?.mode==='ids' && exported.ids[0]==='u1' && exported.formats.join()==='glb','detail GLB export');
+  q('exportTop').click();
+  const expDlg = document.querySelector('dialog.af-export-dlg[open]');
+  check(expDlg && expDlg.querySelectorAll('.af-exp-item').length===2,'top export dialog previews unpassed checkpoints');
+  expDlg.querySelector('.af-exp-submit').click();
+  await Promise.resolve();
+  check(exported?.mode==='top_n' && exported.includeVetoed===true && exported.formats.join()==='fbx,glb','top export dialog submits batch request');
+  expDlg.close();
 }

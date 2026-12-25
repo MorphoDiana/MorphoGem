@@ -140,6 +140,11 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
             <span id="pmpScoreBadge" class="pmp-badge pmp-badge-score" hidden></span>
           </div>
           <div class="pmp-header-actions">
+            <div id="pmpExportGroup" class="pmp-export-group" hidden>
+              <button type="button" id="pmpExportFbxBtn" class="pmp-sm-btn pmp-exp-btn" title="直接导出当前版本 FBX（未达标也可导出）">⬇ FBX</button>
+              <button type="button" id="pmpExportGlbBtn" class="pmp-sm-btn pmp-exp-btn" title="直接导出当前版本 GLB（未达标也可导出）">⬇ GLB</button>
+              <button type="button" id="pmpExportBothBtn" class="pmp-sm-btn pmp-exp-btn pmp-exp-primary" title="同时导出当前版本 FBX + GLB（未达标也可导出）">⬇ FBX+GLB</button>
+            </div>
             <button type="button" id="pmpGoAssemblyBtn" class="ng-btn-secondary pmp-sm-btn" title="切换到 3D 合体组装视口">🧊 去合体视口</button>
             <button type="button" id="pmpCloseBtn" class="ng-btn-secondary pmp-sm-btn">✕ 关闭</button>
           </div>
@@ -204,6 +209,10 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   const stageBadgeEl = dialog.querySelector('#pmpStageBadge');
   const scoreBadgeEl = dialog.querySelector('#pmpScoreBadge');
   const goAssemblyBtn = dialog.querySelector('#pmpGoAssemblyBtn');
+  const exportGroupEl = dialog.querySelector('#pmpExportGroup');
+  const exportFbxBtn = dialog.querySelector('#pmpExportFbxBtn');
+  const exportGlbBtn = dialog.querySelector('#pmpExportGlbBtn');
+  const exportBothBtn = dialog.querySelector('#pmpExportBothBtn');
   const closeBtn = dialog.querySelector('#pmpCloseBtn');
 
   const viewSingleModeBtn = dialog.querySelector('#pmpViewSingleModeBtn');
@@ -258,6 +267,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   let currentNodeId = '';
   let inspection = null; // Local-only Agent versions never enter the mutable project graph.
   let inspectionRequest = null;
+  let exportingCurrent = false;
   let currentMeshNodeId = '';
   let currentCandidateId = '';
   let agentReferences = null;
@@ -953,6 +963,7 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
 
     renderViewsPane();
     renderCandidateBar(ctx.meshNode);
+    syncExportControls(cands.length > 0);
 
     isOpen = true;
     if (!dialog.open) {
@@ -999,6 +1010,43 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
   dialog.addEventListener('click', ev => {
     if (ev.target === dialog) close();
   });
+
+  function syncExportControls(hasCandidate) {
+    if (!exportGroupEl) return;
+    const canExport = Boolean(hasCandidate && (inspection?.onExport || hooks?.exportNodeCandidate));
+    exportGroupEl.hidden = !canExport;
+    for (const btn of [exportFbxBtn, exportGlbBtn, exportBothBtn]) {
+      if (btn) btn.disabled = !canExport || exportingCurrent;
+    }
+  }
+
+  async function handlePreviewExport(formats) {
+    if (exportingCurrent || !currentCandidateId) return;
+    exportingCurrent = true;
+    syncExportControls(true);
+    try {
+      if (inspection?.onExport) {
+        await inspection.onExport({candidateId: currentCandidateId, formats});
+      } else if (hooks?.exportNodeCandidate) {
+        await hooks.exportNodeCandidate({
+          nodeId: currentMeshNodeId || currentNodeId,
+          candidateId: currentCandidateId,
+          formats,
+        });
+      }
+    } catch {
+      // toast already shown by controller
+    } finally {
+      exportingCurrent = false;
+      const ctx = currentNodeId ? resolvePreviewContext(currentNodeId) : null;
+      const hasCand = Boolean(ctx?.meshNode?.data?.candidates?.length);
+      syncExportControls(hasCand);
+    }
+  }
+
+  exportFbxBtn?.addEventListener('click', () => void handlePreviewExport(['fbx']));
+  exportGlbBtn?.addEventListener('click', () => void handlePreviewExport(['glb']));
+  exportBothBtn?.addEventListener('click', () => void handlePreviewExport(['fbx', 'glb']));
 
   goAssemblyBtn.onclick = () => {
     close();

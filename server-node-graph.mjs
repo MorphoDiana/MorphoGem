@@ -7,6 +7,7 @@ import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {findBlender, findBundledPython, sameOrigin, atomicWrite} from './server-blender.mjs';
 import {unpackProject, packProject, zipStore} from './public/mgem-project.mjs';
+import {exportSingleMeshArchive,sendExportDownload} from './scripts/agent-export.mjs';
 import {
   GRAPH_VIEWS_4,
   ensureNodeGraph,
@@ -597,6 +598,28 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       } finally {
         await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
       }
+    }
+
+    if (pathname === '/api/node-graph/export-node' && req.method === 'POST') {
+      if (req.headers['content-type']?.split(';')[0].trim().toLowerCase()!=='application/zip') {
+        sendJson(415,{error:'Expected application/zip'});
+        return true;
+      }
+      const archiveBytes = await readBodyBuffer(req);
+      const name = decodeURIComponent(req.headers['x-export-name'] || 'model');
+      const formats = (req.headers['x-export-formats'] ?? 'fbx,glb').split(',').map(f=>f.trim().toLowerCase());
+      const projectId = req.headers['x-project-id'];
+      let projectDir = '';
+      if (projectId) {
+        const sessionFile = process.env.MORPHOGEM_SESSION_FILE ||
+          path.join(process.env.MORPHOGEM_USERDATA_DIR || path.join(root,'local'),'session.json');
+        const active = await fs.readFile(sessionFile,'utf8').then(data=>JSON.parse(data).active).catch(()=>null);
+        if (active?.id===projectId && active.path) projectDir = path.dirname(active.path);
+      }
+      const result = await exportSingleMeshArchive({archiveBytes,name,formats,projectDir,
+        sha256:req.headers['x-export-sha256']});
+      sendExportDownload(res,result);
+      return true;
     }
 
     // 2. Merge & export all connected custom parts from an Assembly node as a ZIP (FBX + GLB + Blend)

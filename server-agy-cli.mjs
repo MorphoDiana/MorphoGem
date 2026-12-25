@@ -11,6 +11,7 @@ import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs'
 import {unpackProject} from './public/mgem-project.mjs';
 import {projectSettings} from './public/agent-model-settings.mjs';
 import {createBlenderRun,agentWorkspaceKey} from './server-blender-agent.mjs';
+import {parseSchedulerAction,normalizeExportOptions,exportTraceCheckpoints,sendExportDownload} from './scripts/agent-export.mjs';
 import {workerInvocation} from './scripts/agent-worker-cli.mjs';
 import {createStudioWorkers} from './scripts/agent-studio-workers.mjs';
 import {deriveLowPoly} from './scripts/agent-model-plan.mjs';
@@ -1443,7 +1444,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         if (!direct) await exportInputsForProject(active.path, inputsDir);
 
         const latestProj = direct ? null : (await unpackProject(await fs.readFile(active.path))).project;
-        const prompt = direct ? direct.schedulerPrompt(round, clampedMaxRounds) : buildMasterSessionPrompt({
+        const exportSummary = direct && !plan ? await direct.getExportSummary() : null;
+        const prompt = direct ? direct.schedulerPrompt(round, clampedMaxRounds,exportSummary) : buildMasterSessionPrompt({
           appRoot,
           project: latestProj,
           projectPath: active.path,
@@ -1475,7 +1477,22 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
             clearNode?.();
           }
           masterSession.turnCount += 1;
-          if (direct && turn.response.includes('MORPHOGEM_DISPATCH') && !turn.response.includes(GOAL_WAITING_USER_MARKER)) plan = turn.response;
+          if (direct && !plan) {
+            if (turn.response.includes(GOAL_WAITING_USER_MARKER)) {
+              goalStatus = 'waiting_user';
+              break;
+            }
+            const action = parseSchedulerAction(turn.response);
+            if (action) {
+              const {summaryText} = await direct.executeHostAction(action);
+              log(summaryText);
+              masterSession.lastResponse = summaryText;
+              broadcastEvent('text-delta',{stage:'master',text:'\n'+summaryText});
+              goalStatus = 'completed';
+              break;
+            }
+            if (turn.response.includes('MORPHOGEM_DISPATCH')) plan = turn.response;
+          }
         }
         let attempt;
         const dispatch = async () => {
@@ -2271,6 +2288,24 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     }
 
     try {
+      if (pathname === '/api/agy/trace-export' && req.method === 'POST') {
+        const {projectId,key,delivery='download',...opts} = JSON.parse((await readBodyBuffer(req,65536)).toString('utf8'));
+        const active = sessionMgr.getState().active;
+        if (!active?.path || !projectId || projectId!==active.id) throw conflict('Active project mismatch');
+        const {dir,key:liveKey} = await traceWorkspace(active);
+        if (key!==liveKey) throw conflict('Stale workspace');
+        if (!['disk','download'].includes(delivery)) throw Error('Invalid export delivery');
+        const options = normalizeExportOptions(opts);
+        const {project} = await unpackProject(await fs.readFile(active.path));
+        const result = await exportTraceCheckpoints({...options,dir,projectDir:path.dirname(active.path),
+          projectName:project.name,liveSettings:projectSettings(project.nodeGraph)});
+        if (projectKey(active)!==projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
+        if (delivery==='disk') {
+          const {exportDir,batchName,count,formats,items} = result;
+          sendJson(200,{ok:true,exportDir,batchName,count,formats,items});
+        } else sendExportDownload(res,result);
+        return true;
+      }
       if (['/api/agy/trace','/api/agy/trace-image','/api/agy/trace-model'].includes(pathname) && req.method === 'GET') {
         const params = new URL(req.url,'http://localhost').searchParams;
         const active = sessionMgr.getState().active;

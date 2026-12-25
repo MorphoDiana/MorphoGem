@@ -33,13 +33,82 @@ export function referenceInputs(graph,fileUrl) {
   return rows;
 }
 
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function responseFilename(res, fallback) {
+  const cd = res.headers.get('content-disposition') || '';
+  const utf8 = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(cd);
+  if (utf8?.[1]) {
+    try { return decodeURIComponent(utf8[1].trim()); } catch {}
+  }
+  const plain = /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(cd);
+  return plain?.[1]?.trim() || fallback;
+}
+
 // Trace polling is read-only. Explicit project edits go through the canvas callbacks.
 export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSettings, onChooseReference}) {
   const panel = root.querySelector('#ngAgentFlow');
   const button = root.querySelector('#ngAgentFlowBtn');
   let timer, epoch=0, identity, view, loading=false, queued=false;
+  async function exportTrace(request) {
+    if (request?.mode === 'published' && request.published) {
+      return hooks.exportNodeCandidate?.({
+        nodeId: request.published.nodeId,
+        candidateId: request.published.candidateId,
+        formats: request.formats || ['fbx', 'glb'],
+      });
+    }
+    const projectId = request?.projectId || view?.projectId || hooks.get().project.id;
+    const key = request?.key || view?.key;
+    if (!projectId || !key) throw Error(tr('当前工作区尚未就绪，请先刷新', 'Workspace not ready; refresh first'));
+    const formats = Array.isArray(request?.formats) && request.formats.length ? request.formats : ['fbx', 'glb'];
+    const payload = {projectId, key, delivery: 'download', formats};
+    if (request?.mode === 'ids' && Array.isArray(request.ids) && request.ids.length) {
+      payload.mode = 'ids';
+      payload.ids = request.ids;
+    } else {
+      payload.mode = 'top_n';
+      payload.count = Number.isInteger(request?.count) ? request.count : 4;
+      payload.dedupeByPart = request?.dedupeByPart !== false;
+      payload.includeVetoed = request?.includeVetoed !== false;
+    }
+    hooks.toast?.(tr(`⏳ 正在导出 ${formats.map(f => f.toUpperCase()).join(' + ')}…`, `⏳ Exporting ${formats.map(f => f.toUpperCase()).join(' + ')}…`), 12000);
+    const res = await fetch('/api/agy/trace-export', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      const msg = err.error || `Export failed (${res.status})`;
+      hooks.toast?.(msg, 5200);
+      throw Error(msg);
+    }
+    const blob = await res.blob();
+    const filename = responseFilename(res, `agent-export.${formats.length === 1 && payload.ids?.length === 1 ? formats[0] : 'zip'}`);
+    const exportDir = decodeURIComponent(res.headers.get('x-export-dir') || '');
+    const count = Number(res.headers.get('x-export-count') || 1);
+    downloadBlob(blob, filename);
+    hooks.toast?.(
+      exportDir
+        ? tr(`✓ 已导出 ${count} 个模型：${filename}（同步保存至 ${exportDir}）`, `✓ Exported ${count} model(s): ${filename} (${exportDir})`)
+        : tr(`✓ 已导出 ${filename}`, `✓ Exported ${filename}`),
+      5000
+    );
+    return {filename, exportDir, count};
+  }
   const graph = createAgentFlow(panel,{
     onSettings, onChooseReference,
+    onExport: exportTrace,
     onPreview({nodeId,candidateId,stage,step,references,history,selectedId}) {
       const defaultShading = stage === 'clay' ? 'clay' : 'textured';
       if (!step && history.length < 2) return preview.open(nodeId,{candidateId,defaultShading,references});
@@ -67,7 +136,14 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSett
         if (panel.hidden || view?.key !== key || hooks.get().project.id !== projectId) throw Error(tr('工程已切换','Project changed'));
         return {candidate:{...candidate,path:'model.fbx',sha256:v.step.sha256,resources},files:meshFiles};
       }
-      preview.open(selectedId,{defaultShading,candidateId:selectedId,inspection:{candidates,load}});
+      async function onPreviewExport({candidateId: targetId, formats}) {
+        const v = history.find(row => row.id === targetId) || history.find(row => row.id === selectedId);
+        if (!v) throw Error(tr('未找到可导出的模型版本', 'Exportable version not found'));
+        if (v.step?.sha256) return exportTrace({mode: 'ids', ids: [v.id], formats, projectId, key});
+        if (v.published) return exportTrace({mode: 'published', published: v.published, formats});
+        throw Error(tr('当前版本没有可导出的 3D 网格', 'No exportable 3D mesh for this version'));
+      }
+      preview.open(selectedId,{defaultShading,candidateId:selectedId,inspection:{candidates,load,onExport:onPreviewExport}});
     },
     async onRefine(request) {
       if (!view || view.busy || view.running || view.key !== request.key || hooks.get().project.id !== view.projectId) {

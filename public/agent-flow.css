@@ -260,10 +260,115 @@
 }
 .agent-flow .af-card .af-newer:hover { background: #3f2f17; border-color: #f6ce8e; }
 .af-card[data-stale-version=true] { border-color: #9e773e; }
-.agent-flow .af-card .af-expand-views {
+.agent-flow .af-card .af-expand-views,
+.agent-flow .af-card .af-card-export {
   position: absolute; right: 5px; bottom: 58px; background: #192638ed;
   color: #cce2ff; border-color: #6784a7; font-size: 11px; padding: 2px 6px;
 }
+.agent-flow .af-card .af-card-export {
+  background: #172b24ed;
+  border-color: #468a6d;
+  color: #a9f2d0;
+}
+.agent-flow .af-card .af-card-export:hover {
+  background: #203d33;
+  border-color: #7ee3b6;
+}
+.agent-flow [data-af=exportTop] {
+  background: #1f3a30;
+  border-color: #45856a;
+  color: #baf5d8;
+}
+.agent-flow [data-af=exportTop]:not(:disabled):hover {
+  background: #284b3e;
+  border-color: #72cfa6;
+}
+.af-export-box {
+  margin: 8px 0 10px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid #3c594d;
+  background: #1d2824;
+}
+.af-export-head {
+  font-size: 11px;
+  color: #9de8c4;
+  margin-bottom: 6px;
+}
+.af-export-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+.agent-flow .af-export-row button {
+  padding: 4px 6px;
+  font-size: 11.5px;
+  background: #253b32;
+  border-color: #467863;
+  color: #d7faea;
+}
+.agent-flow .af-export-row button:not(:disabled):hover {
+  background: #2f4d41;
+  border-color: #79d8ad;
+}
+.af-export-notice:not(:empty) {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #b7d7c8;
+  word-break: break-all;
+}
+dialog.af-export-dlg {
+  width: min(520px, 94vw);
+  max-height: 88vh;
+  padding: 14px;
+  border: 1px solid #475569;
+  border-radius: 10px;
+  background: #1b1f27;
+  color: #e2e8f0;
+  font: 12.5px/1.45 Inter, 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
+}
+.af-export-dlg[open] { display: flex; flex-direction: column; gap: 10px; }
+.af-export-dlg::backdrop { background: #020617cc; }
+.af-export-dlg header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.af-export-dlg header strong { font-size: 14px; color: #aef2d2; }
+.af-export-dlg .af-exp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: center; }
+.af-export-dlg .af-exp-presets { display: flex; flex-wrap: wrap; gap: 5px; }
+.af-export-dlg .af-exp-checks { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.af-export-dlg label.af-exp-inline { display: inline-flex; align-items: center; gap: 5px; margin: 0; cursor: pointer; }
+.af-export-dlg input[type=checkbox] { width: auto; margin: 0; accent-color: #4ea884; }
+.af-export-dlg input[type=number] { width: 88px; padding: 4px 8px; border-radius: 5px; border: 1px solid #4b5563; background: #11151b; color: inherit; }
+.af-export-dlg button { border: 1px solid #4b5563; border-radius: 5px; background: #2c3340; color: inherit; padding: 5px 10px; cursor: pointer; font: inherit; }
+.af-export-dlg button:not(:disabled):hover { border-color: #7cc4fa; background: #364050; }
+.af-export-dlg button.af-exp-submit { background: #22664d; border-color: #48a982; color: #ecfdf5; font-weight: 600; }
+.af-export-dlg button.af-exp-submit:not(:disabled):hover { background: #2b7d5f; }
+.af-export-dlg .af-exp-list {
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  background: #13171e;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.af-export-dlg .af-exp-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: #1d232e;
+  font-size: 11.5px;
+}
+.af-export-dlg .af-exp-tags { display: inline-flex; gap: 4px; flex-shrink: 0; }
+.af-export-dlg .af-exp-tag { padding: 1px 5px; border-radius: 4px; font-size: 10.5px; background: #2b3444; color: #cbd5e1; }
+.af-export-dlg .af-exp-tag.warn { background: #3b2d17; color: #f6ce8e; }
+.af-export-dlg .af-exp-tag.veto { background: #421d1d; color: #fca5a5; }
+.af-export-dlg .af-exp-tag.ok { background: #17382b; color: #86efac; }
+.af-export-dlg footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.af-export-dlg .af-exp-status { font-size: 11.5px; color: #f6ce8e; flex: 1; min-width: 0; }
 dialog.af-sheet {
   width: 94vw; height: 92vh; padding: 12px; border: 1px solid #475569;
   border-radius: 10px; background: #191c23; color: #e1e7ef; overflow: hidden;
