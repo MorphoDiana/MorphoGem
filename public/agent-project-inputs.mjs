@@ -34,6 +34,7 @@ export function inlineSettings({getGraph,busy,pushUndo,changed,preview,generate,
         if (!existing && graph.nodes.length >= 192) throw Error(tr('画布节点已达上限','Canvas is full'));
         pushUndo();
         if (!existing) graph.nodes.push(node);
+        if (!('topology' in settings)) delete node.params.topology;
         Object.assign(node.params,settings);
         lastNode = existing = node;
         signature = key();

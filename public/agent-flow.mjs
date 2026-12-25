@@ -790,6 +790,14 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
     const names = new Set();
     metrics.append(el('h4','',tr('诊断与指标','Diagnostics')),
       el('p','',`${tr('面数','Faces')} ${s.faces ?? '—'} · ${tr('缺失边线','Missing edges')} ${s.missing == null ? '—' : s.missing+'%'}`));
+    if (s.topologyStats) {
+      const t = s.topologyStats;
+      const quadOk = t.ngonFaces === 0 && t.quadFaces >= t.faces * .95;
+      const modeTag = s.stage === 'lowpoly' && s.topology === 'quad' ? `${tr('四边低模','Quad low-poly')} · ` : '';
+      const topoLine = el('p','af-topo',`${modeTag}${tr('四边面','Quads')} ${t.quadPct}% · ${tr('四边','Q')} ${t.quadFaces} / ${tr('三角','T')} ${t.triFaces} / N-gon ${t.ngonFaces}`);
+      topoLine.dataset.state = quadOk ? 'ok' : 'warn';
+      metrics.append(topoLine);
+    }
     for (const warning of s.warnings || []) metrics.append(el('p','af-warning',warning));
     for (const [list,key,label] of [[s.geometry,'review_edge_pct',tr('边线待查','Review edges')],[s.color,'color_outlier_pct',tr('颜色偏差','Color outliers')]]) {
       for (const issue of list || []) {
@@ -815,10 +823,14 @@ export function createAgentFlow(container,{onRefine,onPreview,onSettings,onChoos
         : JSON.stringify(p);
       metrics.append(el('h4','',tr('投影与上色覆盖','Projection & color fill')),el('p','af-muted',projText));
     }
-    if (s.parts?.length) metrics.append(el('h4','',['bom','assembly','final'].includes(s.stage) ? tr('拆件清单','Part list') : tr('部件 · 三角面','Parts · Triangles')));
+    const hasPartTopo = (s.parts || []).some(p => p.faces != null && p.quadPct != null);
+    if (s.parts?.length) metrics.append(el('h4','',['bom','assembly','final'].includes(s.stage) ? tr('拆件清单','Part list') : hasPartTopo ? tr('部件 · 拓扑','Parts · Topology') : tr('部件 · 三角面','Parts · Triangles')));
     for (const part of s.parts || []) {
       names.add(part.name);
-      metrics.append(el('p','',[part.name,part.description || part.triangles].filter(x=>x!=null).join(' · ')));
+      const detail = part.description || (part.faces != null && part.quadPct != null
+        ? `${part.faces} ${tr('面','faces')} · ${tr('四边','Quad')} ${part.quadPct}%${part.ngonFaces ? ` · N-gon ${part.ngonFaces}` : ''}`
+        : part.triangles);
+      metrics.append(el('p','',[part.name,detail].filter(x=>x!=null).join(' · ')));
     }
     if (feedback.hidden) {
       for (const issue of metrics.querySelectorAll('.af-issue')) issue.disabled = true;

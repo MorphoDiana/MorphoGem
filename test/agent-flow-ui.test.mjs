@@ -268,4 +268,15 @@ async function exercise(createAgentFlow) {
   const enlarged=document.querySelector('dialog.image-zoom[open]');
   check(enlarged.querySelector('img').src.includes('id=four'),'zoom from overview');
   enlarged.close(); sheet.close();
+
+  // Verify quad topology pill and per-part topology readout in Diagnostics panel.
+  flow.update({...data,key:'topo-ui',selectedId:'qlow',steps:[
+    {id:'qhigh',stage:'clay',faces:100,topologyStats:{faces:100,quadFaces:90,triFaces:8,ngonFaces:2,quadPct:90},parts:[{name:'Hull',faces:100,quadPct:90,ngonFaces:2}]},
+    {id:'qlow',stage:'lowpoly',parent:'qhigh',faces:64,topology:'quad',topologyStats:{faces:64,quadFaces:64,triFaces:0,ngonFaces:0,quadPct:100}}
+  ]});
+  const lowPill = q('metrics').querySelector('.af-topo');
+  check(lowPill?.dataset.state==='ok' && lowPill.textContent.includes('100%'),'quad lowpoly ok badge');
+  step('qhigh').click();
+  const warnPill = q('metrics').querySelector('.af-topo');
+  check(warnPill?.dataset.state==='warn' && q('metrics').textContent.includes('Hull') && q('metrics').textContent.includes('90%'),'non-quad warn badge and per-part readout');
 }

@@ -1,11 +1,15 @@
-"""Static textured FBX simplification: -P agent_lowpoly.py -- source.fbx emptyDir faces|auto."""
+"""Static FBX simplification: -P agent_lowpoly.py -- source.fbx emptyDir faces|auto [auto|quad]."""
 import json
+import math
 from pathlib import Path
 import sys
 
 import bmesh
 import bpy
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_geometry import polygon_counts, topology_report
 
 
 def textures(output):
@@ -56,36 +60,41 @@ def affine_pair(a, b, layers):
     return True
 
 
-def prepare(obj, budget):
+def label_shells(bm):
     # Mark each edge-connected shell on faces, so losing even a small shell
     # inside a much larger mesh cannot pass the final geometry checks.
+    labels = np.zeros(len(bm.faces), dtype=np.int32)
+    shells = 0
+    for seed in bm.faces:
+        if labels[seed.index]:
+            continue
+        shells += 1
+        labels[seed.index] = shells
+        stack = [seed]
+        small = []
+        while stack:
+            face = stack.pop()
+            if len(small) <= 12:
+                small.append(face)
+            for edge in face.edges:
+                for other in edge.link_faces:
+                    if not labels[other.index]:
+                        labels[other.index] = shells
+                        stack.append(other)
+        if len(small) <= 12:
+            for face in small:
+                for vert in face.verts:
+                    vert.tag = True
+    return labels, shells
+
+
+def prepare(obj, budget):
     mesh = obj.data
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
         uv = list(bm.loops.layers.uv.values())
-        labels = np.zeros(len(bm.faces), dtype=np.int32)
-        shells = 0
-        for seed in bm.faces:
-            if labels[seed.index]:
-                continue
-            shells += 1
-            labels[seed.index] = shells
-            stack = [seed]
-            small = []
-            while stack:
-                face = stack.pop()
-                if len(small) <= 12:
-                    small.append(face)
-                for edge in face.edges:
-                    for other in edge.link_faces:
-                        if not labels[other.index]:
-                            labels[other.index] = shells
-                            stack.append(other)
-            if len(small) <= 12:
-                for face in small:
-                    for vert in face.verts:
-                        vert.tag = True
+        labels, shells = label_shells(bm)
         planar, used = [], set()
         for edge in bm.edges:
             # Flat-shaded FBX often marks every edge sharp. Use the actual
@@ -246,7 +255,239 @@ def simplify(objects, source_faces, target, automatic):
     return count
 
 
-def main(source, output, target):
+def compatible(edge, layers):
+    if not edge.is_contiguous or edge.seam or not edge.smooth:
+        return False
+    a, b = edge.link_loops
+    return (a.face.material_index == b.face.material_index
+            and a.face.normal.dot(b.face.normal) > .94
+            and all(a[uv].uv == b.link_loop_next[uv].uv and b[uv].uv == a.link_loop_next[uv].uv
+                    for uv in layers))
+
+
+def convex(points, normal):
+    return all((p - points[i-1]).cross(points[(i+1) % 4] - p).dot(normal) > 0
+               for i, p in enumerate(points))
+
+
+def join_planar(bm, layers):
+    # Constrain the operator itself: selecting faces alone would also let it
+    # join across a different diagonal between two selected pairs.
+    blocked = []
+    for edge in bm.edges:
+        if not edge.is_contiguous or edge.seam or any(len(f.verts) != 3 for f in edge.link_faces):
+            continue
+        a, b = edge.link_loops
+        points = [a.vert.co, b.link_loop_prev.vert.co, b.vert.co, a.link_loop_prev.vert.co]
+        if not (compatible(edge, layers) and convex(points, a.face.normal) and affine_pair(a, b, layers)):
+            edge.seam = True
+            blocked.append(edge)
+    bmesh.ops.join_triangles(
+        bm, faces=[f for f in bm.faces if len(f.verts) == 3],
+        cmp_seam=True, cmp_sharp=True, cmp_uvs=True, cmp_vcols=False, cmp_materials=True,
+        angle_face_threshold=.001, angle_shape_threshold=math.pi)
+    for edge in blocked:
+        if edge.is_valid:
+            edge.seam = False
+
+
+def strip_cost(edge, layers):
+    if not compatible(edge, layers) or any(len(f.verts) != 4 for f in edge.link_faces):
+        return None
+    a, b = edge.link_loops
+    # After removing both endpoints of this edge the four outer corners
+    # must still form a convex quad with the original winding.
+    corners = [b.link_loop_next.link_loop_next, b.link_loop_prev,
+               a.link_loop_next.link_loop_next, a.link_loop_prev]
+    if not convex([l.vert.co for l in corners], a.face.normal + b.face.normal):
+        return None
+    if layers and (a.face.normal - b.face.normal).length <= 1e-5 and not affine_pair(a, b, layers):
+        return None
+    for uv in layers:
+        # The discarded UV samples must lie on the new two UV edges.
+        for mid, left, right in ((a, corners[3], corners[0]), (b, corners[1], corners[2])):
+            x, y = left[uv].uv - mid[uv].uv, right[uv].uv - mid[uv].uv
+            if x.dot(y) > 1e-10 or abs(x.cross(y)) > 1e-6 * (x.length + y.length):
+                return None
+    return edge.calc_face_angle()
+
+
+def strips(bm, layers, key, protected):
+    # Follow opposite edges at regular vertices in both directions. Only
+    # complete loops or boundary-to-boundary strips can lose both endpoints
+    # of every dissolved edge without leaving a pentagon or T-junction.
+    label = bm.faces.layers.int[key]
+    visited = set()
+    options = []
+    for seed in bm.edges:
+        if seed in visited or not seed.is_contiguous or seed.link_faces[0][label] in protected:
+            continue
+        stack, chain, faces = [seed], [], set()
+        cost, valid = 0., True
+        while stack:
+            edge = stack.pop()
+            if edge in visited:
+                continue
+            visited.add(edge)
+            chain.append(edge)
+            angle = strip_cost(edge, layers)
+            if angle is None or any(f in faces for f in edge.link_faces):
+                valid = False
+            else:
+                cost = max(cost, angle)
+            faces.update(edge.link_faces)
+            for v in edge.verts:
+                if v.is_boundary and len(v.link_edges) == 3 and v.is_manifold:
+                    continue
+                if not v.is_manifold or len(v.link_edges) != 4:
+                    valid = False
+                    continue
+                opposite = [e for e in v.link_edges if not any(f in edge.link_faces for f in e.link_faces)]
+                if len(opposite) != 1:
+                    valid = False
+                else:
+                    stack.append(opposite[0])
+        if valid:
+            options.append((cost, chain, faces))
+    return sorted(options, key=lambda item: item[0])
+
+
+def dissolve_strips(bm, goal, key, protected):
+    layers = list(bm.loops.layers.uv.values())
+    while len(bm.faces) > goal:
+        remaining = len(bm.faces) - goal
+        batch, used = [], set()
+        for _, chain, faces in strips(bm, layers, key, protected):
+            if len(chain) >= 2 * remaining or not used.isdisjoint(faces):
+                continue
+            batch.extend(chain)
+            used.update(faces)
+            remaining -= len(chain)
+            if remaining <= 0:
+                break
+        if not batch:
+            break
+        before = len(bm.faces)
+        bmesh.ops.dissolve_edges(bm, edges=batch, use_verts=True)
+        bm.normal_update()
+        if len(bm.faces) != before - len(batch) or any(len(f.verts) > 4 for f in bm.faces):
+            return False
+    return True
+
+
+def quad_candidates(obj, goal):
+    original = obj.data
+    bm = bmesh.new()
+    bm.from_mesh(original)
+    labels, shells = label_shells(bm)
+    attr = original.attributes.new('_lowpoly_shell', 'INT', 'FACE')
+    key = attr.name
+    attr.data.foreach_set('value', labels)
+    baseline = geometry(original, key, shells)
+    protected = set(np.flatnonzero(np.bincount(labels) <= 12)) - {0}
+    layer = bm.faces.layers.int.new(key)
+    for f in bm.faces:
+        f[layer] = int(labels[f.index])
+    # Blender synthesizes all-sharp edges from flat FBX split normals even
+    # where no edge smoothing flags were authored. Keep local sharp markings.
+    if original.has_custom_normals and not any(e.smooth for e in bm.edges):
+        for e in bm.edges:
+            if e.is_contiguous and e.calc_face_angle() < math.radians(20):
+                e.smooth = True
+    layers = list(bm.loops.layers.uv.values())
+    if any(len(f.verts) == 3 for f in bm.faces):
+        join_planar(bm, layers)
+        bm.normal_update()
+    # UNSUBDIV has no boundary mask. Only use it on unrestricted quad grids.
+    unrestricted = (not protected and all(len(f.verts) == 4 for f in bm.faces)
+                    and all(compatible(e, layers) for e in bm.edges))
+    base = original.copy()
+    bm.to_mesh(base)
+    bm.free()
+    base.update()
+    choices = [original]
+
+    def consider(mesh):
+        counts = polygon_counts(mesh)
+        if (counts['faces'] <= len(original.polygons) and not counts['ngon_faces']
+                and safe(original, mesh, key, shells, baseline)):
+            choices.append(mesh)
+            return True
+        bpy.data.meshes.remove(mesh)
+        return False
+
+    if not consider(base):
+        return key, choices
+    if unrestricted and len(base.polygons) > goal:
+        obj.data = base
+        mod = obj.modifiers.new('Quad grid', 'DECIMATE')
+        mod.decimate_type = 'UNSUBDIV'
+        try:
+            for i in range(1, 7):
+                mod.iterations = i
+                graph = bpy.context.evaluated_depsgraph_get()
+                evaluated = obj.evaluated_get(graph)
+                if len(evaluated.data.polygons) >= len(base.polygons):
+                    continue
+                mesh = bpy.data.meshes.new_from_object(evaluated, preserve_all_data_layers=True, depsgraph=graph)
+                consider(mesh)
+        finally:
+            obj.modifiers.remove(mod)
+            obj.data = original
+    for mesh in sorted(choices[1:], key=lambda m: len(m.polygons)):
+        if len(mesh.polygons) <= goal or any(len(c.polygons) == goal for c in choices):
+            continue
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(mesh)
+            if (dissolve_strips(bm, goal, key, protected) and len(bm.faces) < len(mesh.polygons)):
+                trial = mesh.copy()
+                bm.to_mesh(trial)
+                trial.update()
+                consider(trial)
+        finally:
+            bm.free()
+    return key, choices
+
+
+def validate_quad(stats, source_faces, target, automatic):
+    count = stats['faces']
+    if stats['ngonFaces'] or stats['quadFaces'] < .95 * count:
+        raise ValueError(f'Unsafe quad topology: {stats}')
+    if count >= source_faces or (not automatic and abs(count - target) > target * .05):
+        raise ValueError(f'Cannot safely reach {target} quad polygons; closest: {count}')
+
+
+def simplify_quad(objects, source_faces, target, automatic):
+    # Reserve small objects first, then apportion the remaining budget.
+    remaining, budget = source_faces, target
+    for obj in sorted(objects, key=lambda o: len(o.data.polygons)):
+        if obj.data.users > 1:
+            obj.data = obj.data.copy()
+        size = len(obj.data.polygons)
+        goal = max(1, round(size * budget / remaining))
+        key, choices = quad_candidates(obj, goal)
+
+        def rank(mesh):
+            counts = polygon_counts(mesh)
+            return (counts['ngon_faces'], max(0, .95 * counts['faces'] - counts['quad_faces']),
+                    abs(counts['faces'] - goal))
+
+        best = min(choices, key=rank)
+        remaining -= size
+        budget -= len(best.polygons)
+        obj.data = best
+        for mesh in choices:
+            if mesh != best and not mesh.users:
+                bpy.data.meshes.remove(mesh)
+        best.attributes.remove(best.attributes[key])
+    bpy.context.view_layer.update()
+    validate_quad(topology_report(objects), source_faces, target, automatic)
+
+
+def main(source, output, target, topology='auto'):
+    if topology not in ('auto', 'quad'):
+        raise ValueError('Expected auto or quad topology')
     source, output = Path(source).resolve(), Path(output).resolve()
     if not source.is_file() or source.suffix.lower() != '.fbx':
         raise ValueError('Expected an existing FBX file')
@@ -266,16 +507,31 @@ def main(source, output, target):
     target = max(1, round(source_faces * .4)) if automatic else int(target)
     if target >= source_faces:
         raise ValueError(f'Target must be below source polygon count ({source_faces})')
-    faces = simplify(objects, source_faces, target, automatic)
+    if topology == 'quad':
+        simplify_quad(objects, source_faces, target, automatic)
+    else:
+        simplify(objects, source_faces, target, automatic)
     textures(output)
     if 'FINISHED' not in bpy.ops.export_scene.fbx(
             filepath=str(output / 'model.fbx'), object_types={'EMPTY', 'MESH'},
             axis_forward='-Y', axis_up='Z', apply_unit_scale=True, bake_anim=False,
-            path_mode='COPY', embed_textures=True):
+            path_mode='COPY', embed_textures=True, use_triangles=False):
         raise RuntimeError('FBX export failed')
-    report = {'faces': faces, 'sourceFaces': source_faces, 'targetFaces': target,
-              'meshCount': len(objects), 'method': 'DECIMATE_COLLAPSE', 'auto': automatic,
-              'targetMet': abs(faces - target) <= target * .05}
+    mesh_count = len(objects)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    if 'FINISHED' not in bpy.ops.import_scene.fbx(filepath=str(output / 'model.fbx'),
+                                                 use_anim=False, use_image_search=False):
+        raise RuntimeError('FBX verification import failed')
+    report = topology_report(bpy.context.scene.objects)
+    if topology == 'quad':
+        try:
+            validate_quad(report, source_faces, target, automatic)
+        except ValueError:
+            (output / 'model.fbx').unlink()
+            raise
+    report.update(sourceFaces=source_faces, targetFaces=target, topology=topology,
+                  meshCount=mesh_count, method='QUAD_RETOPO' if topology == 'quad' else 'DECIMATE_COLLAPSE',
+                  auto=automatic, targetMet=abs(report['faces'] - target) <= target * .05)
     (output / 'lowpoly.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
 
 

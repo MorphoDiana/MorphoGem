@@ -67,10 +67,20 @@ async function exercise() {
   check(low().checked && q('[data-af=settingsPanel] input[name=automatic]').checked,'low-poly options survive reopening');
   low().click();
   check(!nodes('agent_settings')[0].params.automatic && !q('[data-af=settingsPanel] input[name=lowFaces]').offsetWidth,'low-poly reset');
+  const topo = () => q('[data-af=settingsPanel] select[name=topology]');
+  check(topo()?.value === 'auto','topology defaults to auto');
+  topo().value = 'quad';
+  topo().dispatchEvent(new Event('change'));
+  check(nodes('agent_settings')[0].params.topology === 'quad' && q('[data-af=settingsPanel] [data-quad-hint]').textContent.includes('95%'),'switch to quad');
+  topo().value = 'auto';
+  topo().dispatchEvent(new Event('change'));
+  check(!('topology' in nodes('agent_settings')[0].params),'switch back to auto clears topology');
+  topo().value = 'quad';
+  topo().dispatchEvent(new Event('change'));
   await tick(); // Drain the trace refreshes queued by the checkbox changes.
   running=true;
   await canvas.refreshAgentFlow();
-  check(parts().disabled,'busy');
+  check(parts().disabled && topo().disabled,'busy');
   running=false;
   await canvas.refreshAgentFlow();
   setLocale('en');
@@ -107,7 +117,8 @@ async function exercise() {
   check(commits===2 && nodes('source_image').length===1,'replace without duplication');
   const saved=await unpackProject((await packProject(project,files)).bytes);
   const image=saved.project.nodeGraph.nodes.find(n=>n.type==='source_image').data.image;
-  check(saved.files.has(image.path) && saved.project.nodeGraph.nodes.find(n=>n.type==='agent_settings').params.parts===8,'archive roundtrip');
+  const savedSettings=saved.project.nodeGraph.nodes.find(n=>n.type==='agent_settings').params;
+  check(saved.files.has(image.path) && savedSettings.parts===8 && savedSettings.topology==='quad','archive roundtrip');
   project=createNewProject();
   project.nodeGraph.nodes=[];
   project.nodeGraph.edges=[];

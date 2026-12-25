@@ -12,7 +12,7 @@ import {
   validateCommittedGateSchema,
 } from './scripts/agent-quality.mjs';
 import {isRolledBackCheckpoint,readRolledBackSet} from './scripts/agent-artifacts.mjs';
-import {modelSettings} from './public/agent-model-settings.mjs';
+import {modelSettings,normalizeTopologyStats,topologies} from './public/agent-model-settings.mjs';
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const INSPECTION = /^inspection-[a-zA-Z0-9_-]{1,48}$/;
@@ -267,9 +267,21 @@ async function readStepRunPolicy(rootDir, runId) {
 async function details(dir, step, livePolicy = null, qualityCache = null) {
   const rootDir = path.dirname(dir);
   const {value:report} = await json(dir,'part_review.json',4*MB);
-  const parts = step.bom?.length ? step.bom : list(report?.parts).slice(0,128).map(p=>({name:text(p?.name),triangles:number(p?.triangles)}));
+  const parts = step.bom?.length ? step.bom : list(report?.parts).slice(0,128).map(p=>({
+    name:text(p?.name),triangles:number(p?.triangles),
+    ...(Number.isSafeInteger(p?.faces) && p.faces >= 0 && {faces:p.faces}),
+    ...(Number.isFinite(p?.quad_pct) && p.quad_pct >= 0 && p.quad_pct <= 100 && {quadPct:p.quad_pct}),
+    ...(Number.isSafeInteger(p?.ngon_faces) && p.ngon_faces >= 0 && {ngonFaces:p.ngon_faces}),
+  }));
   const {review,bom,mirroredFrom,auditRequired,qualityProtocol,preview,rawQuality,rawReceipt,hasRawMirror,flatExtrusionVeto,referenceHullVeto,qualityParent,...base} = step;
   if (mirroredFrom) base.mirroredFrom = mirroredFrom;
+  if (topologies.includes(rawReceipt?.topology)) base.topology = rawReceipt.topology;
+  let stats = normalizeTopologyStats(rawReceipt?.topologyStats);
+  if (!stats && ['clay','coloring','material','assembly','final','lowpoly','inspect'].includes(step.stage)) {
+    const geometry = path.join(dir,'geometry');
+    if (await directory(geometry)) stats = normalizeTopologyStats((await json(geometry,'scene_bounds.json')).value);
+  }
+  if (stats) base.topologyStats = stats;
   const stepImages = await imageNames(dir);
   if (['clay','coloring','material','assembly','final'].includes(step.stage)) {
     const ownAudit = (await json(rootDir,`audit-${step.id}.json`,64*1024)).value;

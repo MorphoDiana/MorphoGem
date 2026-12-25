@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -12,13 +13,40 @@ except ModuleNotFoundError:
     raise unittest.SkipTest('Requires Blender Python (bpy)')
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'atomic_blender_mcp' / 'agent_lowpoly.py'
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(SCRIPT.parent))
+import bmesh
+from blender_atomic_ops import add_quad_sphere
+from agent_lowpoly import join_planar
 
 
-def fixture(folder, embed):
+def quad_ball():
+    bm = bmesh.new()
+    add_quad_sphere(bm, radius=1, cuts=15)
+    bm.normal_update()
+    uv = bm.loops.layers.uv.new('UVMap')
+    for face in bm.faces:
+        face.smooth = True
+        axis = max(range(3), key=lambda i: abs(face.normal[i]))
+        for loop in face.loops:
+            p = loop.vert.co
+            loop[uv].uv = tuple(.5 + .5 * p[i] / abs(p[axis]) for i in range(3) if i != axis)
+    mesh = bpy.data.meshes.new('QuadBall')
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new('QuadBall', mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def fixture(folder, embed, quad=False):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     folder.mkdir()
-    bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24)
-    ball = bpy.context.object
+    if quad:
+        ball = quad_ball()
+    else:
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24)
+        ball = bpy.context.object
     ball.name = 'Body'
     image = bpy.data.images.new('red.png', width=8, height=8)
     image.generated_color = (1, 0, 0, 1)
@@ -39,7 +67,8 @@ def fixture(folder, embed):
     ball.select_set(True)
     bpy.context.view_layer.objects.active = ball
     bpy.ops.object.join()
-    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, location=(-3, 0, 0))
+    if not quad:
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, location=(-3, 0, 0))
     bpy.ops.mesh.primitive_cube_add(size=.2, location=(0, 3, 0))
     source = folder / 'model.fbx'
     bpy.ops.export_scene.fbx(filepath=str(source), path_mode='COPY', embed_textures=embed, bake_anim=False)
@@ -47,13 +76,108 @@ def fixture(folder, embed):
     return source
 
 
-def run_cli(source, out, target):
+def run_cli(source, out, target, *args):
     return subprocess.run([bpy.app.binary_path, '-b', '--factory-startup', '--disable-autoexec',
-                           '--python-exit-code', '1', '-P', str(SCRIPT), '--', str(source), str(out), str(target)],
+                           '--python-exit-code', '1', '-P', str(SCRIPT), '--', str(source), str(out), str(target), *args],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
 
 
 class LowpolyTest(unittest.TestCase):
+    def check_topology(self, report, topology):
+        sizes = [p.loop_total for o in bpy.context.scene.objects if o.type == 'MESH' for p in o.data.polygons]
+        self.assertEqual(report['topology'], topology)
+        self.assertEqual(report['faces'], len(sizes))
+        self.assertEqual(report['triFaces'], sizes.count(3))
+        self.assertEqual(report['quadFaces'], sizes.count(4))
+        self.assertEqual(report['ngonFaces'], sum(n > 4 for n in sizes))
+        self.assertEqual(report['quadPct'], round(100 * sizes.count(4) / len(sizes), 2))
+        if topology == 'quad':
+            self.assertEqual(report['method'], 'QUAD_RETOPO')
+            self.assertEqual(report['ngonFaces'], 0)
+            self.assertGreaterEqual(report['quadPct'], 95.)
+            self.assertLess(report['faces'], report['sourceFaces'])
+
+    def run_quad(self, source, out, target):
+        proc = run_cli(source, out, target, 'quad')
+        self.assertEqual(proc.returncode, 0, proc.stdout.decode(errors='replace')[-1200:])
+        report = json.loads((out / 'lowpoly.json').read_text())
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.import_scene.fbx(filepath=str(out / 'model.fbx'), use_image_search=False)
+        self.check_topology(report, 'quad')
+        if target != 'auto':
+            self.assertLessEqual(abs(report['faces'] - target), .05 * target)
+        return report
+
+    def test_quad_sphere(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            ball = quad_ball()
+            ball.data.uv_layers.remove(ball.data.uv_layers[0])
+            source = Path(tmp) / 'ball.fbx'
+            bpy.ops.export_scene.fbx(filepath=str(source), bake_anim=False)
+            for target in (700, 950, 'auto'):
+                with self.subTest(target=target):
+                    self.run_quad(source, Path(tmp) / str(target), target)
+            for target, mode in ((10, 'quad'), (700, 'invalid')):
+                out = Path(tmp) / mode
+                proc = run_cli(source, out, target, mode)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(b'ValueError', proc.stdout)
+                self.assertFalse((out / 'lowpoly.json').exists())
+
+    def test_quad_textures_and_shells(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = fixture(Path(tmp) / 'in', True, quad=True)
+            for target in (700, 950):
+                with self.subTest(target=target):
+                    self.run_quad(source, Path(tmp) / str(target), target)
+                    body = bpy.data.objects['Body'].data
+                    self.assertEqual(len(body.uv_layers), 1)
+                    self.assertEqual(sum(p.center.x > 1.5 for p in body.polygons), 6)
+                    self.assertEqual({p.material_index for p in body.polygons if p.center.x < 1.5}, {0, 1})
+                    self.assertEqual(sorted(len(o.data.polygons) for o in bpy.data.objects if o.type == 'MESH')[0], 6)
+                    for mat in body.materials:
+                        if mat:
+                            self.assertTrue(next(n.image for n in mat.node_tree.nodes if n.type == 'TEX_IMAGE').packed_file)
+
+    def test_quad_plane(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            bpy.ops.mesh.primitive_grid_add(x_subdivisions=16, y_subdivisions=16)
+            obj = bpy.context.object
+            obj.modifiers.new('Triangles', 'TRIANGULATE')
+            source = Path(tmp) / 'plane.fbx'
+            bpy.ops.export_scene.fbx(filepath=str(source), bake_anim=False)
+            report = self.run_quad(source, Path(tmp) / 'out', len(obj.data.polygons))
+            self.assertEqual(report['quadFaces'] * 2, report['sourceFaces'])
+
+    def test_quad_join_barriers(self):
+        for barrier in ('seam', 'sharp', 'uv', 'material', 'normal', 'concave'):
+            with self.subTest(barrier=barrier):
+                bm = bmesh.new()
+                pts = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+                verts = [bm.verts.new(p) for p in pts]
+                bm.faces.new(verts[:3])
+                other = bm.faces.new((verts[0], verts[2], verts[3]))
+                edge = bm.edges.get((verts[0], verts[2]))
+                edge.seam = barrier == 'seam'
+                edge.smooth = barrier != 'sharp'
+                other.material_index = int(barrier == 'material')
+                if barrier == 'normal':
+                    verts[3].co.z = .01
+                if barrier == 'concave':
+                    verts[2].co = (.25, .25, 0)
+                uv = bm.loops.layers.uv.new()
+                for face in bm.faces:
+                    for loop in face.loops:
+                        loop[uv].uv = loop.vert.co.xy
+                        if barrier == 'uv' and loop.vert == verts[3]:
+                            loop[uv].uv.x += .25
+                bm.normal_update()
+                join_planar(bm, [uv])
+                self.assertEqual(len(bm.faces), 2)
+                bm.free()
+
     def test_roundtrip(self):
         for embed, target in ((True, 950), (False, 950), (True, 'auto')):
             with self.subTest(embed=embed, target=target), tempfile.TemporaryDirectory() as tmp:
@@ -78,6 +202,7 @@ class LowpolyTest(unittest.TestCase):
                 bpy.ops.wm.read_factory_settings(use_empty=True)
                 bpy.ops.import_scene.fbx(filepath=str(out / 'model.fbx'), use_image_search=False)
                 meshes = [o.data for o in bpy.data.objects if o.type == 'MESH']
+                self.check_topology(report, 'auto')
                 self.assertEqual(len(meshes), 3)
                 self.assertEqual(sum(len(m.polygons) for m in meshes), report['faces'])
                 body = bpy.data.objects['Body'].data

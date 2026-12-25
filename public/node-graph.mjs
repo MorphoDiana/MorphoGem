@@ -679,7 +679,7 @@ export function estimateNodeSize(node, {compact = false} = {}) {
           ? 330
           : 316;
 
-  if (type === 'agent_settings') return {width, height: 500};
+  if (type === 'agent_settings') return {width, height: 560};
   const isCompact = Boolean(compact || node?.params?.collapsed);
   if (isCompact) {
     if (type === 'source_image' || type === 'style_ref' || type === 'ratio_ref' || type === 'mask_ref') {
@@ -2499,7 +2499,10 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
 export function nodeStatus(graph, nodeId) {
   const node = getNode(graph, nodeId);
   if (!node) return {state: 'empty', label: '未知'};
-  if (node.type === 'agent_settings') return {state:'ready', label:node.params.lowPoly ? '高模 + 低模' : '仅高模'};
+  if (node.type === 'agent_settings') {
+    const base = node.params.lowPoly ? '高模 + 低模' : '仅高模';
+    return {state:'ready', label:node.params.topology === 'quad' ? `四边面 · ${base}` : base};
+  }
 
   if (node.type === 'source_image' || node.type === 'mask_ref' || node.type === 'style_ref' || node.type === 'ratio_ref') {
     return node.data?.image?.sha256

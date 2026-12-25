@@ -45,6 +45,8 @@ Agent 仍自主选择建模策略。复杂对象可要求「按真实结构列 B
 
 ## 实现和验证
 
+- **四边面拓扑（Quad 模式）**：在「Agent 建模配置」中将「网格拓扑」切换为**四边面 Quad** 后，高模构建提示词与 `blender_atomic_ops.py`（`cap_ring_quads`、`quad_caps=True`、`add_quad_sphere`、`quadrangulate_bmesh`）均按四边面布线约束执行；所有检查点自动记录基于导出 FBX 回读的 `topologyStats`（总面数、四边面、三角面、N-gon 及四边面占比），并在 Agent 流程面板的诊断区展示。`quad` 模式下整模交付要求 `≥95%` 四边面且 `0` 个 N-gon；开启低模拓扑时，同步启用保形四边减面分支（`QUAD_RETOPO`）并回读校验导出 FBX。默认为「自动」，完全兼容旧工程。
+
 主控为子进程设置 `MORPHOGEM_AGENT_DIR` 和 `MORPHOGEM_AGENT_RUN`。`node scripts/blender-agent.mjs` 支持 `build [clay|coloring|material]`、`coloring`、`material`、`status`、`select <版本ID>`。使用后台 Blender，不连接正在编辑的 Blender 场景。`material` 将程序化材质保留在 `.blend`，FBX 使用可导出的底色或贴图，并非完整着色器烘焙。仅运行可信脚本；独立目录不是操作系统沙箱。
 
 - `npm --prefix tripo_mcp ci` 后运行 `npm test`。

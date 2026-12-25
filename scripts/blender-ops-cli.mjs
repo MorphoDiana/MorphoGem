@@ -179,9 +179,10 @@ export async function runBmeshInBlender({
     '}',
     `exec(${JSON.stringify(userCode)}, _ns)`,
     `os.makedirs(os.path.dirname(${JSON.stringify(absFbx)}), exist_ok=True)`,
-    `bpy.ops.export_scene.fbx(filepath=${JSON.stringify(absFbx)}, use_selection=False, path_mode="COPY", embed_textures=False)`,
-    '_parts = [{"name": o.name, "vertices": len(o.data.vertices), "faces": len(o.data.polygons)} for o in bpy.data.objects if o.type == "MESH"]',
-    `RESULT = {"ok": os.path.isfile(${JSON.stringify(absFbx)}), "fbxPath": ${JSON.stringify(absFbx)}, "blendPath": ${JSON.stringify(absBlend)}, "parts": _parts}`,
+    `bpy.ops.export_scene.fbx(filepath=${JSON.stringify(absFbx)}, use_selection=False, use_triangles=False, path_mode="COPY", embed_textures=False)`,
+    'from atomic_blender_mcp.agent_geometry import topology_report',
+    '_parts = [{"name": o.name, "vertices": len(o.data.vertices), **topology_report([o])} for o in bpy.data.objects if o.type == "MESH"]',
+    `RESULT = {"ok": os.path.isfile(${JSON.stringify(absFbx)}), "fbxPath": ${JSON.stringify(absFbx)}, "blendPath": ${JSON.stringify(absBlend)}, "parts": _parts, "topology": topology_report(bpy.data.objects)}`,
   ].join('\n');
 
   if (preferLive && await pingLiveBridge()) {

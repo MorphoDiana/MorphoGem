@@ -23,6 +23,28 @@ CAMERAS = {
 CAMERAS['side'] = CAMERAS['right']
 
 
+def polygon_counts(mesh):
+    sizes = np.empty(len(mesh.polygons), np.int32)
+    mesh.polygons.foreach_get('loop_total', sizes)
+    return dict(faces=len(sizes), quad_faces=int(np.count_nonzero(sizes == 4)),
+                tri_faces=int(np.count_nonzero(sizes == 3)), ngon_faces=int(np.count_nonzero(sizes > 4)))
+
+
+def quad_pct(counts):
+    return round(100 * counts['quad_faces'] / counts['faces'], 2) if counts['faces'] else 0.0
+
+
+def topology_report(objects):
+    counts = [polygon_counts(o.data) for o in objects if o.type == 'MESH']
+    totals = sum_counts(counts)
+    return dict(faces=totals['faces'], quadFaces=totals['quad_faces'], triFaces=totals['tri_faces'],
+                ngonFaces=totals['ngon_faces'], quadPct=quad_pct(totals))
+
+
+def sum_counts(parts):
+    return {k: sum(p[k] for p in parts) for k in ('faces', 'quad_faces', 'tri_faces', 'ngon_faces')}
+
+
 def scene_meshes(fbx, out=None):
     import bpy
     from mathutils.bvhtree import BVHTree
@@ -58,7 +80,9 @@ def scene_meshes(fbx, out=None):
         vertices.extend(xyz.tolist())
         idx = len(parts)+1
         owners.extend([idx]*len(mesh.loop_triangles))
+        counts = polygon_counts(mesh)
         parts.append({'id':idx, 'name':ob.name, 'triangles':len(mesh.loop_triangles),
+                      **counts, 'quad_pct':quad_pct(counts),
                       'center':((xyz.min(0)+xyz.max(0))*.5).round(5).tolist(),
                       'size':np.ptp(xyz, axis=0).round(5).tolist(), 'uv':bool(mesh.uv_layers),
                       'materials':[m.name for m in mesh.materials if m]})
@@ -74,6 +98,9 @@ def scene_meshes(fbx, out=None):
                       object_count=len(parts), object_names=[p['name'] for p in parts],
                       has_reference_hull_object=has_reference,
                       axis_aligned_area_pct=round(100 * aligned_area / total_area, 5) if total_area else 0.)
+        counts = sum_counts(parts)
+        bounds.update(counts, quad_pct=quad_pct(counts))
+        bounds['total_faces'] = bounds.pop('faces')
         (out / 'scene_bounds.json').write_text(json.dumps(bounds, allow_nan=False), encoding='utf8')
     return BVHTree.FromPolygons(vertices, triangles, all_triangles=True), points, owners, parts
 

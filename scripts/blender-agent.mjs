@@ -21,7 +21,7 @@ import {checkFBX} from '../public/mgem-project.mjs';
 import {runBmeshInBlender} from './blender-ops-cli.mjs';
 import {branchFolder, refinementProgress} from './agent-refinement.mjs';
 import {artifactCheckpoint,isRolledBackCheckpoint,recordArtifact,ROLLED_BACK_DIR} from './agent-artifacts.mjs';
-import {modelSettings} from '../public/agent-model-settings.mjs';
+import {isQuadTopology,modelSettings,normalizeTopologyStats,QUAD_MIN_PCT,topologies,validTopologyCounts} from '../public/agent-model-settings.mjs';
 import {
   beforeBuild,
   checkpointEvidenceNames,
@@ -214,8 +214,42 @@ const execute = async (bin, args, env = process.env) => {
   }
 };
 
+export function quadIssue(stats, expectedFaces) {
+  if (!validTopologyCounts(stats) || (expectedFaces !== undefined && stats.faces !== expectedFaces)) {
+    return '缺少有效拓扑统计 / Missing or invalid topologyStats. Rebuild and check the exported FBX.';
+  }
+  const {faces,quadFaces,ngonFaces} = stats;
+  if (ngonFaces > 0) return `存在 ${ngonFaces} 个 N-gon / Remove all ${ngonFaces} N-gons.`;
+  if (quadFaces < faces * (QUAD_MIN_PCT / 100)) {
+    const pct = Math.floor(10000 * quadFaces / faces) / 100;
+    return `四边面占比 ${pct}% (${quadFaces}/${faces}) / Expected ≥${QUAD_MIN_PCT}% quads.`;
+  }
+  return '';
+}
+
+async function meshTopology(folder, fallback, policy, warnings) {
+  // The FBX round trip can change face counts when Blender applies modifiers.
+  let raw;
+  try { raw = await load(path.join(folder,'geometry','scene_bounds.json')); }
+  catch (e) {
+    if (e.code === 'ENOENT') raw = fallback;
+    else warnings.push(`Topology inspection unavailable: ${e.message}`);
+  }
+  const stats = normalizeTopologyStats(raw);
+  const issue = isQuadTopology(policy) && quadIssue(stats);
+  if (issue && !warnings.includes(issue)) warnings.push(issue);
+  return stats;
+}
+
+function checkLowTopology(stats,faces,topology) {
+  if (!validTopologyCounts(stats) || stats.faces !== faces) throw Error('Invalid low-poly topology');
+  const issue = topology === 'quad' && quadIssue(stats,faces);
+  if (issue) throw Error(issue);
+}
+
 // Derived output: never change selected.json or execute the high model's build script.
-export async function buildLowPoly(dir,source,target,run) {
+export async function buildLowPoly(dir,source,target,run,topology = 'auto') {
+  if (!topologies.includes(topology)) throw Error('topology: 仅支持 auto 或 quad / Expected auto or quad');
   const stepStartedAt = Date.now();
   const blender = await findBlender();
   if (!blender) throw Error('请先配置 Blender / Configure Blender first');
@@ -235,11 +269,16 @@ export async function buildLowPoly(dir,source,target,run) {
       await fs.copyFile(texture,dest);
       if (hash(await fs.readFile(dest)) !== source.resources[path.basename(texture)]) throw Error('High model texture changed');
     }
-    await execute(blender,[...args,path.join(root,'agent_lowpoly.py'),'--',copy,folder,String(target ?? 'auto')]);
+    await execute(blender,[...args,path.join(root,'agent_lowpoly.py'),'--',copy,folder,String(target ?? 'auto'),topology]);
     const report = await load(file('lowpoly.json'));
     const {faces,sourceFaces} = report;
     if (!Number.isInteger(faces) || !Number.isInteger(sourceFaces) || faces < 1 || faces >= sourceFaces ||
         (target && Math.abs(faces-target) > target*.05)) throw Error('低模面数校验失败 / Invalid low-poly result');
+    checkLowTopology(report,faces,topology);
+    const reportStats = normalizeTopologyStats(report);
+    if (report.topology !== topology || !reportStats || reportStats.quadPct !== report.quadPct) {
+      throw Error('低模拓扑校验失败 / Invalid low-poly topology');
+    }
     const fbxPath = file('model.fbx'), bytes = await fs.readFile(fbxPath);
     checkFBX(bytes);
     await execute(blender,[...args,path.join(root,'lookdev_pipeline.py'),'--','--mode','render_stage','--agent_snapshot',
@@ -247,10 +286,13 @@ export async function buildLowPoly(dir,source,target,run) {
     const scriptPath = file('build.py');
     await fs.writeFile(scriptPath,`# Derived using agent_lowpoly.py from ${source.id} (${source.sha256})\n# Target: ${target ?? 'auto'}; polygons: ${sourceFaces} -> ${faces}\n`);
     const {hashes:resources,texturePaths} = await snapshotResources(folder,true);
+    const warnings = report.targetMet ? [] : [`保形优先 / Protected detail: ${sourceFaces} → ${faces} polygons`];
+    const topologyStats = await meshTopology(folder,reportStats,null,warnings);
+    checkLowTopology(topologyStats,faces,topology);
     const receipt = {id,stage:'lowpoly',parent:source.id,parents:[source.id],sourceHash:source.sha256,faces,sourceFaces,
       targetFaces:report.targetFaces,automaticBudget:report.auto,createdBy:run,createdAt:new Date().toISOString(),preview:true,resources,sha256:hash(bytes),
       fingerprint:hash(Buffer.concat([Buffer.from('lowpoly'),bytes])),score:null,
-      warnings:report.targetMet ? [] : [`保形优先 / Protected detail: ${sourceFaces} → ${faces} polygons`]};
+      topology,topologyStats,warnings};
     await save(file('receipt.json'),{...receipt, durationMs: Math.max(0, Date.now() - stepStartedAt)});
     return {...receipt,fbxPath,texturePaths,scriptPath,previewPath:file('render_front.png')};
   } catch (err) {
@@ -277,6 +319,10 @@ export async function checkpoint(dir, id) {
   checkFBX(bytes);
   if (record.id !== id || !record.faces || record.sha256 !== hash(bytes)) {
     throw Error('Checkpoint does not match the exported mesh');
+  }
+  if (Object.hasOwn(record,'topologyStats') &&
+      (!validTopologyCounts(record.topologyStats) || record.topologyStats.faces !== record.faces)) {
+    throw Error('Invalid checkpoint topologyStats');
   }
   const resources = await snapshotResources(folder, record.preview);
   if (JSON.stringify(record.resources) !== JSON.stringify(resources.hashes)) throw Error('Checkpoint script, texture or preview changed');
@@ -1165,13 +1211,14 @@ export async function mirrorPartCheckpoint({dir, run, sourceId, partId, partName
     } : undefined;
     const effParent = parentId !== undefined ? parentId : (source.parent || null);
     const parents = [...new Set([effParent, source.id].filter(Boolean))];
+    const topologyStats = await meshTopology(folder,mirrorReport.topology,policy,warnings);
     return await withWorkspaceCheckpointLock(dir, async () => {
       await verifyCheckpointDependenciesAlive(dir, parents);
       await save(file('receipt.json'), {
         id, parent: effParent, parents, partId, partName: partName || partId,
         durationMs: Math.max(0, Date.now() - stepStartedAt),
         mirroredFrom: source.id, mirrorAxis: normAxis, viewId: null,
-        stage: source.stage, faces: mirrorReport.faces || source.faces, score, quality,
+        stage: source.stage, faces: topologyStats?.faces ?? mirrorReport.faces ?? source.faces, topologyStats, score, quality,
         missing: source.missing ?? null, warnings, resources, review: null, reviewHashes: {},
         projection: source.projection || null, createdBy: run, preview: Boolean(renders.iso),
         sha256: hash(bytes), fingerprint, createdAt: new Date().toISOString(),
@@ -1804,7 +1851,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   await save(file('refs.json'), refs);
   await save(file('projection.json'), projectable);
   const fbxPath = file('model.fbx');
-  let faces, input, components;
+  let faces, input, components, stageTopology;
   const renderStage = stage === 'assembly' ? 'material' : stage;
   if (cmd === 'assemble') {
     let mirrorOverrides = null;
@@ -1864,6 +1911,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
       '--python',path.join(root,'agent_assembly.py'),'--',file('assembly-inputs.json'),folder]);
     const report = await load(file('assembly.json'));
     faces = report.faces;
+    stageTopology = report.topology;
     warnings.push(...report.warnings);
     await fs.writeFile(file('build.py'),'# Assembly recipe: use the assemble command with these verified component IDs.\nPARTS = '+JSON.stringify(components)+'\n');
     input = fbxPath;
@@ -1874,6 +1922,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     const result = await runBmeshInBlender({scriptPath:file('build.py'), blendPath:file('model.blend'),
       outFbxPath:fbxPath, clearExisting:true, preferLive:false});
     faces = result.parts.reduce((n, p) => n + p.faces, 0);
+    stageTopology = result.topology;
     if (!faces) throw Error('The script produced no mesh faces');
     input = fbxPath;
   } else {
@@ -1882,6 +1931,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     if (!source.fbxPath) throw Error('Build a component mesh first');
     await fs.copyFile(source.scriptPath, file('build.py'));
     faces = source.faces;
+    stageTopology = source.topologyStats;
     // Paint/material passes retain the assembly; a fresh build does not.
     components = source.components;
     input = source.fbxPath;
@@ -1920,6 +1970,8 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     review = await inspectParts({folder,fbxPath,stage:renderStage,refs,blender});
     for (const name of review.boards) reviewHashes[name] = hash(await fs.readFile(file(name)));
   } catch (e) { warnings.push(`Part inspection unavailable: ${e.message}`); }
+  const topologyStats = await meshTopology(folder,stageTopology,policy,warnings);
+  faces = topologyStats?.faces ?? faces;
   if (Object.keys(refs).length && Object.keys(renders).length) {
     try {
       await save(file('renders.json'), Object.fromEntries(Object.entries(renders).filter(([v]) => refs[v])));
@@ -1991,7 +2043,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     await save(file('receipt.json'), {id,parent,parents,partId,partName:partId ? partName : '',components,viewId,
       durationMs: Math.max(0, Date.now() - stepStartedAt),
       ...(gateKey ? {gateKey} : {}),
-      stage,faces,score,quality,...coloringDiagnostics,
+      stage,faces,topologyStats,score,quality,...coloringDiagnostics,
       ...(stages.includes(stage) ? {qualityProtocol, ...(auditRequired ? {auditRequired: true} : {})} : {}),
       ...(evidenceHashes ? {evidenceHashes} : {}),
       missing,warnings,resources,review,reviewHashes,projection,createdBy:run,

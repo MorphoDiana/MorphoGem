@@ -19,6 +19,26 @@ async function workspace(t) {
   return {root,dir,write};
 }
 
+test('trace prefers receipt topology, falls back to legacy FBX bounds and keeps part triangles',async t=>{
+  const {dir,write}=await workspace(t);
+  const id=randomUUID(), legacy=randomUUID();
+  const stats={faces:100,quadFaces:95,triFaces:5,ngonFaces:0,quadPct:95};
+  const bounds={total_faces:20,quad_faces:18,tri_faces:1,ngon_faces:1,quad_pct:90};
+  await write(`${id}/receipt.json`,{id,stage:'lowpoly',faces:100,topology:'quad',topologyStats:{...stats,extra:'ignored'}});
+  await write(`${legacy}/receipt.json`,{id:legacy,stage:'final',faces:20});
+  for (const key of [id,legacy]) await write(`${key}/geometry/scene_bounds.json`,bounds);
+  await write(`${legacy}/part_review.json`,{parts:[
+    {name:'Head',triangles:38,faces:20,quad_pct:90,ngon_faces:1},
+    {name:'Old',triangles:12,faces:-1,quad_pct:102,ngon_faces:'bad'},
+  ]});
+  const {steps}=await readAgentTrace(dir);
+  const low=steps.find(s=>s.id===id), high=steps.find(s=>s.id===legacy);
+  assert.equal(low.topology,'quad');
+  assert.deepEqual(low.topologyStats,stats);
+  assert.deepEqual(high.topologyStats,{faces:20,quadFaces:18,triFaces:1,ngonFaces:1,quadPct:90});
+  assert.deepEqual(high.parts,[{name:'Head',triangles:38,faces:20,quadPct:90,ngonFaces:1},{name:'Old',triangles:12}]);
+});
+
 test('trace prefers receipt timings and otherwise uses the latest valid dispatch for the same part',async t=>{
   const {dir,write}=await workspace(t);
   await fs.mkdir(dir);

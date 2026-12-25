@@ -744,6 +744,86 @@ def cap_ring_tris(bm: bmesh.types.BMesh, ring: list, center_pt: Vector, mat_idx:
         bm.faces.new(tri).material_index = mat_idx
 
 
+def cap_ring_quads(bm, ring, center_pt, mat_idx, flip=False):
+    """Zip opposite sides of an ordered ring, leaving one triangle for odd n."""
+    n = len(ring)
+    if n < 3:
+        raise ValueError("A cap requires at least three vertices")
+    if n <= 4:
+        bm.faces.new(ring[::-1] if flip else ring).material_index = mat_idx
+        return
+    # Try different starting chords for rings with straight runs. Test the
+    # winding of each corner before creating any faces.
+    center = Vector(center_pt)
+    offsets = [v.co - center for v in ring]
+    normal = sum((offsets[i-1].cross(p) for i, p in enumerate(offsets)), Vector())
+    for start in range(n):
+        row = list(ring[start:]) + list(ring[:start])
+        spans = []
+        lo, hi = 0, n - 1
+        while hi - lo > 3:
+            spans.append((row[lo], row[lo+1], row[hi-1], row[hi]))
+            lo += 1
+            hi -= 1
+        spans.append(row[lo:hi+1])
+        if all((v.co - face[i-1].co).cross(face[(i+1) % len(face)].co - v.co).dot(normal) > 0
+               for face in spans for i, v in enumerate(face)):
+            break
+    else:
+        # Straight runs (e.g. a subdivided rectangle) can make every end
+        # chord degenerate. Inside a star-shaped even ring, fit a circular
+        # inner rim strictly inside every edge and bridge radial neighbours.
+        if n < 6 or n % 2:
+            raise ValueError("Cannot span ring with non-degenerate convex faces")
+        axis = normal.normalized()
+        radial = [p - axis * p.dot(axis) for p in offsets]
+        distances = [radial[i-1].cross(p).dot(axis) / max((p - radial[i-1]).length, 1e-30)
+                     for i, p in enumerate(radial)]
+        radius = min(distances) * .5
+        if radius <= 0:
+            raise ValueError("Cap center must be inside the ring kernel")
+        inner = [bm.verts.new(center + p.normalized() * radius) for p in radial]
+        spans = [(ring[i-1], ring[i], inner[i], inner[i-1]) for i in range(n)]
+        spans.extend((inner[i], inner[i+1], inner[n-2-i], inner[n-1-i]) for i in range(n//2 - 1))
+    for face in spans:
+        bm.faces.new(face[::-1] if flip else face).material_index = mat_idx
+
+
+def add_quad_sphere(bm, center=(0, 0, 0), radius=0.5, cuts=2, mat_idx=0, transform=None):
+    """Project only the new subdivided cube onto a sphere."""
+    steps = cuts + 1
+    if steps < 1 or radius <= 0:
+        raise ValueError("Expected nonnegative cuts and positive radius")
+    verts = {}
+    origin = Vector(center)
+    # Integer lattice keys weld adjacent cube panels exactly, including corners.
+    for axis in range(3):
+        for side in (-steps, steps):
+            grid = {}
+            for i in range(steps + 1):
+                for j in range(steps + 1):
+                    key = (side, 2*i - steps, 2*j - steps)
+                    key = key[axis:] + key[:axis]
+                    if key not in verts:
+                        p = origin + Vector(key).normalized() * radius
+                        verts[key] = bm.verts.new(transform @ p if transform is not None else p)
+                    grid[i, j] = verts[key]
+                    if i and j:
+                        face = (grid[i-1, j-1], grid[i, j-1], grid[i, j], grid[i-1, j])
+                        bm.faces.new(face if side > 0 else face[::-1]).material_index = mat_idx
+
+
+def quadrangulate_bmesh(bm, max_face_angle_deg=40.0, max_shape_angle_deg=40.0,
+                       respect_seams=True, respect_sharp=True, respect_uvs=True, respect_materials=True):
+    bm.normal_update()
+    return bmesh.ops.join_triangles(
+        bm, faces=[f for f in bm.faces if len(f.verts) == 3],
+        cmp_seam=respect_seams, cmp_sharp=respect_sharp, cmp_uvs=respect_uvs,
+        cmp_vcols=False, cmp_materials=respect_materials,
+        angle_face_threshold=math.radians(max_face_angle_deg),
+        angle_shape_threshold=math.radians(max_shape_angle_deg))["faces"]
+
+
 def add_lofted_rings(
     bm: bmesh.types.BMesh,
     rings_pts: List[List[Vector]],
@@ -753,6 +833,7 @@ def add_lofted_rings(
     cap_start_mat: Optional[int] = None,
     cap_end_mat: Optional[int] = None,
     transform: Optional[Matrix] = None,
+    quad_caps: bool = False,
 ) -> None:
     rings = []
     for pts in rings_pts:
@@ -772,14 +853,15 @@ def add_lofted_rings(
             j = (i + 1) % n
             bm.faces.new((r0[i], r0[j], r1[j], r1[i])).material_index = m_i
 
+    cap = cap_ring_quads if quad_caps else cap_ring_tris
     if cap_start:
         c0 = sum((v.co for v in rings[0]), Vector((0, 0, 0))) / n
         ms = cap_start_mat if cap_start_mat is not None else (mat_indices[0] if isinstance(mat_indices, (list, tuple)) else int(mat_indices))
-        cap_ring_tris(bm, rings[0], c0, ms, flip=True)
+        cap(bm, rings[0], c0, ms, flip=True)
     if cap_end:
         c1 = sum((v.co for v in rings[-1]), Vector((0, 0, 0))) / n
         me = cap_end_mat if cap_end_mat is not None else (mat_indices[-1] if isinstance(mat_indices, (list, tuple)) else int(mat_indices))
-        cap_ring_tris(bm, rings[-1], c1, me, flip=False)
+        cap(bm, rings[-1], c1, me, flip=False)
 
 
 def add_lathe(
@@ -791,6 +873,7 @@ def add_lathe(
     cap_start: bool = True,
     cap_end: bool = True,
     transform: Optional[Matrix] = None,
+    quad_caps: bool = False,
 ) -> None:
     """Watertight revolution solid around X, Y, or Z axis.
     `profile`: list of `(axis_coord, radius, mat_idx)` ordered along increasing axis.
@@ -816,7 +899,8 @@ def add_lathe(
             mats.append(m_idx)
 
     add_lofted_rings(bm, rings, mats, cap_start=cap_start, cap_end=cap_end,
-                     cap_start_mat=profile[0][2], cap_end_mat=profile[-1][2], transform=transform)
+                     cap_start_mat=profile[0][2], cap_end_mat=profile[-1][2], transform=transform,
+                     quad_caps=quad_caps)
 
 
 def add_hollow_lathe_z(
@@ -890,6 +974,7 @@ def add_swept_pipe(
     cap_ends: bool = True,
     collar_mat: Optional[int] = None,
     transform: Optional[Matrix] = None,
+    quad_caps: bool = False,
 ) -> None:
     """Smooth parallel-transport swept circular pipe with optional end mounting collars."""
     pts = [Vector(p) for p in points]
@@ -929,7 +1014,8 @@ def add_swept_pipe(
             ring.append(p)
         rings.append(ring)
 
-    add_lofted_rings(bm, rings, mat_idx, cap_start=cap_ends, cap_end=cap_ends, transform=transform)
+    add_lofted_rings(bm, rings, mat_idx, cap_start=cap_ends, cap_end=cap_ends, transform=transform,
+                     quad_caps=quad_caps)
 
     if collar_mat is not None and n_pts >= 2:
         # Add small flange collars near both ends
@@ -937,7 +1023,8 @@ def add_swept_pipe(
             c_r = rad_list[end_i] * 1.28
             c_h = rad_list[end_i] * 0.70
             c_pts = [pts[end_i] - dir_vec * (c_h * 0.4), pts[end_i] + dir_vec * (c_h * 0.4)]
-            add_swept_pipe(bm, c_pts, c_r, segs=segs, mat_idx=collar_mat, cap_ends=True, collar_mat=None, transform=transform)
+            add_swept_pipe(bm, c_pts, c_r, segs=segs, mat_idx=collar_mat, cap_ends=True,
+                           collar_mat=None, transform=transform, quad_caps=quad_caps)
 
 
 def add_beveled_box(

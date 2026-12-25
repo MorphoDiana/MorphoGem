@@ -482,9 +482,12 @@ def _metric_check(result, details, rulers, geometry_dir):
     rulers = rulers or {}
     outside = float(np.mean([d['hull_outside_pct'] for d in details])) if details else None
     check = result['metric_check'] = dict(hull_outside_pct=outside, reference_hull_violation=False)
-    for key in ('buried_parts', 'buried_face_pct', 'flipped_normal_pct', 'total_triangles'):
+    for key in ('buried_parts', 'buried_face_pct', 'flipped_normal_pct', 'total_triangles',
+                'total_faces', 'quad_faces', 'tri_faces', 'ngon_faces', 'quad_pct'):
         if key in scene:
             check[key] = scene[key]
+    if check.get('ngon_faces', 0) > 0:
+        warnings.append(f"advisory: ngon_faces {check['ngon_faces']}. Inspect and split N-gons.")
     if check.get('buried_parts'):
         warnings.append(f"buried_parts: {check['buried_parts']}. Cut openings or remove hidden components.")
     buried = check.get('buried_face_pct', 0)

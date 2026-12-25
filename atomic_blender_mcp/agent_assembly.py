@@ -7,6 +7,9 @@ import sys
 import bpy
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_geometry import topology_report
+
 
 def read_parts(config, output):
     if not config.is_absolute() or not output.is_absolute():
@@ -139,6 +142,7 @@ def main(config, output):
     parts = [import_part(part, i, warnings) for i, part in enumerate(sources)]
     check_fit(parts, warnings)
     report = {'faces': sum(p['faces'] for p in parts), 'parts': parts, 'warnings': warnings}
+    report['topology'] = topology_report(bpy.context.scene.objects)
     output.mkdir(parents=True, exist_ok=True)
     bpy.context.preferences.filepaths.save_version = 0
     if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(filepath=str(output / 'model.blend'), relative_remap=False):
@@ -146,7 +150,7 @@ def main(config, output):
     if 'FINISHED' not in bpy.ops.export_scene.fbx(
             filepath=str(output / 'model.fbx'), object_types={'EMPTY', 'MESH', 'ARMATURE'},
             axis_forward='-Y', axis_up='Z', apply_unit_scale=True, bake_anim=False,
-            add_leaf_bones=False, path_mode='COPY', embed_textures=True):
+            add_leaf_bones=False, path_mode='COPY', embed_textures=True, use_triangles=False):
         raise RuntimeError('Could not export assembly FBX')
     (output / 'assembly.json').write_text(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
 

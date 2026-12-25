@@ -2324,7 +2324,7 @@ export function initNodeCanvas(hooks) {
 
     // 3. Individual Atomic Nodes (BlenderMCP & Auto-Split prioritized; Tripo demoted to optional)
     const nodeEntries = [
-      ['agent_settings',tr('Agent 建模配置','Agent model settings'),tr('拆件数、高模面数与可选低模拓扑','Part count, high-poly budget and optional low-poly topology'),'agent configuration faces topology 配置 拓扑 面数 低模 高模'],
+      ['agent_settings',tr('Agent 建模配置','Agent model settings'),tr('拆件数、高模面数、四边面拓扑与低模配置','Part count, high-poly budget, quad topology and optional low-poly'),'agent configuration faces topology quad 四边面 配置 拓扑 面数 低模 高模'],
       ['auto_split', '🧩 AI 自动拆件规划 (BOM)', '分析主立绘并自动拆出独立部件清单，一键派生下游拆件→确认→六视图→BlenderMCP建模打分链', 'auto split bom parts 自动拆件 规划 拆解清单'],
       ['part_design', '✨ 拆分件与设计细化（含确认门控）', '独立拆出单个部件并支持多轮设计细化（v1/v2…），手动确认定稿后再解锁下游多视图', 'part design split refine confirm hard surface 拆分件 细化 确认 迭代 硬表面 武器 护甲 部件'],
       ['part_views', '✂️ 部件正交六/四视图拆图', '锁定上游细化母版生成正/左/右/背/顶/底正交蓝图（支持 Mask 遮罩边界）', 'part views split mask 拆图 部件 六视图 四视图 遮罩'],
@@ -4886,6 +4886,7 @@ export function initNodeCanvas(hooks) {
         busy:Boolean(hooks.session?.()?.isRequestingViews?.()), toast:hooks.toast,
         change(settings) {
           pushUndo();
+          if (!('topology' in settings)) delete node.params.topology;
           Object.assign(node.params,settings);
           hooks.changed();
           updateStatusesOnly();

@@ -183,6 +183,19 @@
 .af-lane-bar[data-status=running] .af-lane-time { color: #ffd080; }
 .af-timing-line { color: #b8d3f2; font-size: 11.5px; }
 .af-timing-live { color: #ffd080; font-weight: 600; }
+.af-topo {
+  display: inline-block;
+  margin: 4px 0 6px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid #48566b;
+  background: #232a35;
+  color: #cfe3ff;
+}
+.af-topo[data-state=ok] { border-color: #3f7a60; background: #1a2d25; color: #9cf0c8; }
+.af-topo[data-state=warn] { border-color: #a87b39; background: #2f2515; color: #ffd694; }
 .agent-flow .af-card {
   --stripe: #464646;
   position: absolute;

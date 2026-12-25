@@ -8,6 +8,9 @@ import bmesh
 import bpy
 from mathutils import Matrix, Vector
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_geometry import topology_report
+
 
 def _textures(source, dest):
     dest.mkdir(parents=True, exist_ok=True)
@@ -84,8 +87,9 @@ def mirror(source, out, axis='x'):
     bpy.ops.wm.save_as_mainfile(filepath=str(out / 'model.blend'), relative_remap=False)
     bpy.ops.export_scene.fbx(filepath=str(out / 'model.fbx'), axis_forward='-Y', axis_up='Z',
                              apply_unit_scale=True, bake_anim=False, add_leaf_bones=False,
-                             path_mode='COPY')
+                             path_mode='COPY', use_triangles=False)
     report = dict(ok=True, axis=axis, faces=sum(p['faces'] for p in parts), parts=parts)
+    report['topology'] = topology_report(objects)
     (out / 'mirror.json').write_text(json.dumps(report, indent=2), encoding='utf8')
 
 
