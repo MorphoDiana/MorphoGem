@@ -121,18 +121,261 @@ def is_light_layer(arr: np.ndarray) -> bool:
     return float(np.median(arr[:, :, :3][opaque].min(axis=1))) > 225.0
 
 
+def _dict_list(value: object) -> list[dict]:
+    """Return only dict entries from a list-like field; non-lists degrade to an empty list."""
+    if not isinstance(value, list):
+        return []
+    return [x for x in value if isinstance(x, dict)]
+
+
+def _num(value: object, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return num if np.isfinite(num) else default
+
+
 def default_opacity_factor(layer: dict, params: dict[str, dict]) -> float:
     """Product of layer opacity bindings evaluated at parameter defaults (clamped linear)."""
     factor = 1.0
-    for bd in layer.get("bindings", []):
-        if bd.get("property") != "opacity" or bd.get("param") not in params:
+    bindings = layer.get("bindings", [])
+    if not isinstance(bindings, list):
+        return factor
+    for bd in bindings:
+        if not isinstance(bd, dict) or bd.get("property") != "opacity" or bd.get("param") not in params:
             continue
-        val = float(params[bd["param"]]["default"])
-        i0, i1 = bd["inputRange"]
-        o0, o1 = bd["outputRange"]
+        val = _num(params[bd["param"]].get("default"), 0.0)
+        in_rng, out_rng = bd.get("inputRange"), bd.get("outputRange")
+        if not (isinstance(in_rng, list) and len(in_rng) == 2 and isinstance(out_rng, list) and len(out_rng) == 2):
+            continue
+        try:
+            i0, i1 = float(in_rng[0]), float(in_rng[1])
+            o0, o1 = float(out_rng[0]), float(out_rng[1])
+        except (TypeError, ValueError, OverflowError):
+            continue
         t = 0.0 if i1 == i0 else min(1.0, max(0.0, (val - i0) / (i1 - i0)))
         factor *= min(1.0, max(0.0, o0 + (o1 - o0) * t))
     return factor
+
+
+def _asset_available(char_dir: Path, rel: object) -> bool:
+    """True when a declared asset path is present inside `char_dir` (or a built-in procedural asset)."""
+    if not isinstance(rel, str) or not rel.strip():
+        return False
+    if rel.startswith("procedural://"):
+        return True
+    target = _safe_child(char_dir, rel)
+    return target is not None and target.is_file()
+
+
+def build_capability_report(
+    char_dir: Path,
+    rig: dict,
+    images: dict[str, np.ndarray],
+    params: dict[str, dict],
+) -> dict:
+    """Summarize real rig capabilities and graceful fallbacks without changing the 11-check score."""
+    char_dir = Path(char_dir)
+    layers = _dict_list(rig.get("layers"))
+    ids = [str(l.get("id", "")) for l in layers]
+    ids_lower = [i.lower() for i in ids]
+
+    def _has(patterns: tuple[str, ...]) -> list[str]:
+        found: list[str] = []
+        for lid, low in zip(ids, ids_lower):
+            if any(re.search(p, low) for p in patterns):
+                found.append(lid)
+        return found
+
+    # ---- eyeBlink ----
+    closed_layers = _has((r"^eye_.*closed", r"^closed_eye", r"^eyelid.*closed"))
+    eyelid_layers = _has((r"eyelid",))
+    if closed_layers:
+        blink_mode = "dedicated_closed_art"
+        blink_detail = f"{len(closed_layers)} dedicated closed-eye art layer(s) available."
+    elif eyelid_layers:
+        blink_mode = "eyelid_curtain"
+        blink_detail = f"{len(eyelid_layers)} eyelid curtain layer(s) cover the eyes when blinking."
+    else:
+        blink_mode = "squash_fallback"
+        blink_detail = "No dedicated closed-eye art or eyelid curtain; blink relies on squash scaling."
+
+    # ---- mouth ----
+    mouth_layers = _has((r"mouth", r"lip", r"viseme", r"tongue", r"teeth", r"tooth", r"jaw", r"cavity"))
+    has_cavity = bool(_has((r"cavity", r"mouth[_-]?(inner|interior|back)", r"throat")))
+    has_tongue = bool(_has((r"tongue",)))
+    has_teeth = bool(_has((r"teeth", r"tooth")))
+    viseme_layers = [
+        lid
+        for lid, low in zip(ids, ids_lower)
+        if re.search(r"viseme", low)
+        or re.search(r"mouth.*(open|closed|smile|a|i|u|e|o|shape|frown|grin)$", low)
+    ]
+    if has_cavity and has_tongue:
+        mouth_mode = "separate_cavity_and_tongue"
+        mouth_detail = "Mouth cavity and tongue are separate drawable layers."
+    elif len(set(viseme_layers)) >= 2 or len(mouth_layers) >= 2:
+        mouth_mode = "viseme_layers"
+        mouth_detail = "Multiple mouth / viseme layers are declaratively available."
+    else:
+        mouth_mode = "single_mouth_scale"
+        mouth_detail = "Single mouth layer animated by scale / arcBend bindings."
+    mouth_layers_out = list(dict.fromkeys(mouth_layers + viseme_layers))
+
+    # ---- headTurnMorph ----
+    hv_views: list[str] = []
+    hv_detail = "No multiViewHead optical-flow head morph declared."
+    mv_rel = rig.get("multiViewHead")
+    if mv_rel:
+        mv_path = _safe_child(char_dir, mv_rel)
+        if mv_path is None or not mv_path.is_file():
+            hv_detail = f"multiViewHead path is missing or outside the character directory: {mv_rel!r}."
+        else:
+            try:
+                hv_meta = json.loads(mv_path.read_text(encoding="utf-8"))
+                raw_views = hv_meta.get("views") if isinstance(hv_meta, dict) else None
+                if isinstance(raw_views, dict):
+                    hv_views = [k for k in ("left", "right", "up", "down") if k in raw_views]
+                hv_detail = (
+                    f"multiViewHead provides optical-flow views: {', '.join(hv_views)}."
+                    if hv_views
+                    else "multiViewHead declares no cardinal optical-flow views."
+                )
+            except (OSError, json.JSONDecodeError, AttributeError) as exc:
+                hv_detail = f"multiViewHead could not be parsed: {exc}."
+    has_all4 = all(k in hv_views for k in ("left", "right", "up", "down"))
+    if has_all4:
+        hv_mode = "4way_optical_flow"
+    elif len(hv_views) >= 1:
+        # Front view + at least one optical-flow view = 2-way morph (e.g. front<->left).
+        hv_mode = "2way_optical_flow"
+    else:
+        hv_mode = "affine_25d_only"
+
+    # ---- lighting25d ----
+    lighting = rig.get("lighting") if isinstance(rig.get("lighting"), dict) else {}
+    has_normal = _asset_available(char_dir, lighting.get("normalMap"))
+    has_specular = _asset_available(char_dir, lighting.get("specularMask"))
+    depth_keys = ("depthMap", "depthMapBase", "depthMapGuard", "depthMapSoft")
+    has_depth = any(_asset_available(char_dir, lighting.get(k)) for k in depth_keys)
+    lighting_out = {
+        "hasNormalMap": bool(has_normal),
+        "hasSpecularMask": bool(has_specular),
+        "hasDepthMap": bool(has_depth),
+    }
+
+    # ---- symmetry ----
+    side_pairs: dict[str, dict[str, list[str]]] = {}
+    for lid, low in zip(ids, ids_lower):
+        m_tail = re.match(r"^(.*)_(l|r)$", low)
+        m_mid = re.match(r"^(.*)_(l|r)_(.*)$", low)
+        if m_tail:
+            base_key, side, suffix = m_tail.group(1), m_tail.group(2), ""
+        elif m_mid:
+            base_key, side, suffix = m_mid.group(1) + ("_" + m_mid.group(3) if m_mid.group(3) else ""), m_mid.group(2), m_mid.group(3)
+        else:
+            continue
+        entry = side_pairs.setdefault(base_key, {"l": [], "r": []})
+        entry[side].append(lid)
+    paired_parts: list[str] = []
+    unpaired_parts: list[str] = []
+    for base_key in sorted(side_pairs):
+        entry = side_pairs[base_key]
+        if entry["l"] and entry["r"]:
+            paired_parts.append(base_key)
+        elif entry["l"]:
+            unpaired_parts.extend(entry["l"])
+        elif entry["r"]:
+            unpaired_parts.extend(entry["r"])
+    # Required common pairs count as missing when neither side exists only if the rig has the part on neither side?
+    # We only flag asymmetric presence (one side exists without its mirror), which is the actionable defect.
+    all_paired = bool(paired_parts) and not unpaired_parts
+    symmetry_out = {
+        "pairedParts": paired_parts,
+        "unpairedParts": unpaired_parts,
+        "allSymmetricPaired": all_paired,
+    }
+
+    # ---- gesturesAndPoses ----
+    forearm_layers = _has((r"forearm",))
+    guard_layers = [str(l.get("id", "")) for l in layers if l.get("stanceGroup") in ("guard", "relaxed")]
+    hand_layers = _has((r"hand", r"gesture", r"fist", r"palm", r"finger", r"peace", r"wave", r"point"))
+    has_forearm_swap = len(forearm_layers) >= 2 or any(
+        re.search(r"forearm.*(swap|alt|guard|variant|flex|b$)", x) for x in ids_lower
+    )
+    has_variant_toggle = bool(rig.get("variantToggle")) or any(l.get("stanceGroup") == "guard" for l in layers)
+    has_hand_gestures = bool(hand_layers)
+    gesture_ids = list(dict.fromkeys(forearm_layers + guard_layers + hand_layers))
+    gestures_out = {
+        "hasForearmSwap": bool(has_forearm_swap),
+        "hasVariantToggle": bool(has_variant_toggle),
+        "hasHandGestureLayers": bool(has_hand_gestures),
+        "layerIds": gesture_ids,
+    }
+
+    # ---- summary ----
+    highlights: list[str] = []
+    limitations: list[str] = []
+    supported = 0
+    fallback = 0
+
+    def _tally(supported_flag: bool, ok_text: str, fallback_text: str) -> None:
+        nonlocal supported, fallback
+        if supported_flag:
+            supported += 1
+            highlights.append(ok_text)
+        else:
+            fallback += 1
+            limitations.append(fallback_text)
+
+    _tally(blink_mode != "squash_fallback", f"Eye blink: {blink_detail}", f"Eye blink: {blink_detail}")
+    _tally(mouth_mode != "single_mouth_scale", f"Mouth: {mouth_detail}", f"Mouth: {mouth_detail}")
+    _tally(hv_mode != "affine_25d_only", f"Head turn morph: {hv_detail}", f"Head turn morph: {hv_detail}")
+    _tally(
+        has_normal,
+        "2.5D lighting: normal map present" + (" + specular mask" if has_specular else "") + (" + depth map" if has_depth else ""),
+        "2.5D lighting: no normal map; lighting disabled (flat shading).",
+    )
+    _tally(all_paired, f"Symmetry: {len(paired_parts)} paired left/right part(s).", f"Symmetry: unpaired part(s): {', '.join(unpaired_parts) or 'none detected'}.")
+    _tally(
+        has_variant_toggle or has_hand_gestures or has_forearm_swap,
+        "Gestures & poses: " + ", ".join(gesture_ids[:8]),
+        "Gestures & poses: no variant toggle, forearm swap or hand gesture layers.",
+    )
+
+    return {
+        "eyeBlink": {
+            "mode": blink_mode,
+            "closedLayers": closed_layers,
+            "eyelidLayers": eyelid_layers,
+            "detail": blink_detail,
+        },
+        "mouth": {
+            "mode": mouth_mode,
+            "layers": mouth_layers_out,
+            "hasCavity": has_cavity,
+            "hasTongue": has_tongue,
+            "hasTeeth": has_teeth,
+            "detail": mouth_detail,
+        },
+        "headTurnMorph": {
+            "available": hv_mode != "affine_25d_only",
+            "mode": hv_mode,
+            "views": hv_views,
+            "hasAll4Cardinal": bool(has_all4),
+            "detail": hv_detail,
+        },
+        "lighting25d": lighting_out,
+        "symmetry": symmetry_out,
+        "gesturesAndPoses": gestures_out,
+        "summary": {
+            "supportedCount": supported,
+            "fallbackCount": fallback,
+            "highlights": highlights,
+            "limitations": limitations,
+        },
+    }
 
 
 def _load_base_for_composite(path: Path) -> tuple[np.ndarray, np.ndarray | None]:
@@ -148,21 +391,425 @@ def _load_base_for_composite(path: Path) -> tuple[np.ndarray, np.ndarray | None]
         return np.asarray(im.convert("RGB"), dtype=np.float32), None
 
 
-def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
-    rig = json.loads((char_dir / "rig.json").read_text(encoding="utf-8"))
-    old_manifest: dict = {}
-    manifest_path = char_dir / "manifest.json"
-    if manifest_path.exists():
+HAIR_OVERLAY_RE = re.compile(
+    r"^(hair_front|hair_back|front_hair|back_hair|bangs|ahoge|hair_side_|side_hair_)", re.IGNORECASE
+)
+ROTATION_UNITS = {"deg", "degree", "degrees", "rad", "radian", "radians"}
+TORSO_BONE_RE = re.compile(r"torso|body|chest", re.IGNORECASE)
+ARM_CHILD_RE = re.compile(r"arm|sleeve|cardigan|coat|jacket|shoulder", re.IGNORECASE)
+DIAGONAL_PAIRS = (("left", "up"), ("left", "down"), ("right", "up"), ("right", "down"))
+
+
+def _valid_region(region: object) -> dict | None:
+    if not isinstance(region, dict):
+        return None
+    vals = {}
+    for key in ("x", "y", "width", "height"):
         try:
-            old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+            v = float(region[key])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not np.isfinite(v):
+            return None
+        vals[key] = v
+    if vals["width"] <= 0 or vals["height"] <= 0:
+        return None
+    return vals
+
+
+def _regions_close(a: dict | None, b: dict | None, tol: float = 2.0) -> bool:
+    if a is None or b is None:
+        return False
+    return all(abs(float(a[k]) - float(b[k])) <= tol for k in ("x", "y", "width", "height"))
+
+
+def _grid_min_jacobian(flow: object, cols: int, rows: int, bw: float, bh: float) -> float | None:
+    """Minimum normalized triangle Jacobian determinant on a `(cols+1)*(rows+1)` sampled flow grid."""
+    try:
+        cols, rows = int(cols), int(rows)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if cols < 1 or rows < 1 or bw <= 0 or bh <= 0:
+        return None
+    need = (cols + 1) * (rows + 1) * 2
+    if not isinstance(flow, list) or len(flow) != need:
+        return None
+    try:
+        f = np.asarray(flow, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if f.ndim != 1 or not np.isfinite(f).all():
+        return None
+    f = f.reshape(rows + 1, cols + 1, 2)
+    dx = float(bw) / cols
+    dy = float(bh) / rows
+    xs = np.arange(cols + 1, dtype=np.float64)[None, :] * dx + f[:, :, 0]
+    ys = np.arange(rows + 1, dtype=np.float64)[:, None] * dy + f[:, :, 1]
+    x00, x10, x01, x11 = xs[:-1, :-1], xs[:-1, 1:], xs[1:, :-1], xs[1:, 1:]
+    y00, y10, y01, y11 = ys[:-1, :-1], ys[:-1, 1:], ys[1:, :-1], ys[1:, 1:]
+    unit = max(1e-9, dx * dy)
+    d1 = ((x10 - x00) * (y01 - y00) - (y10 - y00) * (x01 - x00)) / unit
+    d2 = ((x11 - x10) * (y01 - y10) - (y11 - y10) * (x01 - x10)) / unit
+    if not np.isfinite(d1).all() or not np.isfinite(d2).all():
+        return None
+    return round(float(min(float(d1.min()), float(d2.min()))), 4)
+
+
+def _layer_union_bbox(bone_layers: list[dict]) -> dict | None:
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for l in bone_layers:
+        b = l.get("bbox")
+        if not isinstance(b, dict):
+            continue
+        try:
+            x, y, w, h = float(b["x"]), float(b["y"]), float(b["width"]), float(b["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(np.isfinite(v) for v in (x, y, w, h)) or w <= 0 or h <= 0:
+            continue
+        xs0.append(x)
+        ys0.append(y)
+        xs1.append(x + w)
+        ys1.append(y + h)
+    if not xs0:
+        return None
+    return {"x": min(xs0), "y": min(ys0), "width": max(xs1) - min(xs0), "height": max(ys1) - min(ys0)}
+
+
+def build_stability_diagnostics(char_dir: Path, rig: dict) -> dict:
+    """Package-3 stability & anti-footgun diagnostics (does NOT alter the 11-check score).
+
+    Four checks:
+      1. rotationUnitAmbiguity  — rotation bindings without explicit unit whose magnitude <= 1.6
+      2. headMorphOverlayHair   — head_morph.json overlayLayers containing hair-type layers
+      3. headMorphJacobian      — head_morph.json view / 50-50 diagonal mesh min Jacobian det <= 0
+      4. childPerspectiveSync   — arm/sleeve/coat children under torso without perspective sync
+    """
+    char_dir = Path(char_dir)
+    warnings: list[dict] = []
+    all_bones = [b for b in _dict_list(rig.get("bones")) if isinstance(b.get("id"), str) and b["id"]]
+    all_layers = [l for l in _dict_list(rig.get("layers")) if isinstance(l.get("id"), str) and l["id"]]
+
+    # ---- 1. rotationUnitAmbiguity ----
+    rot_hits: list[dict] = []
+    for owner_type, owners in (("bone", all_bones), ("layer", all_layers)):
+        for owner in owners:
+            bindings = owner.get("bindings")
+            if not isinstance(bindings, list):
+                continue
+            for bd in bindings:
+                if not isinstance(bd, dict) or bd.get("property") != "rotation":
+                    continue
+                out = bd.get("outputRange")
+                if not (isinstance(out, list) and len(out) == 2):
+                    continue
+                try:
+                    o0, o1 = float(out[0]), float(out[1])
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not (np.isfinite(o0) and np.isfinite(o1)):
+                    continue
+                mag = max(abs(o0), abs(o1))
+                raw_unit = bd.get("unit")
+                unit_norm = raw_unit.strip().lower() if isinstance(raw_unit, str) else ""
+                if unit_norm in ROTATION_UNITS:
+                    continue
+                if mag <= 1.6:
+                    hit = {
+                        "ownerType": owner_type,
+                        "ownerId": owner["id"],
+                        "param": str(bd.get("param", "")),
+                        "outputRange": [o0, o1],
+                        "magnitude": round(mag, 4),
+                    }
+                    rot_hits.append(hit)
+                    warnings.append({
+                        "rule": "rotationUnitAmbiguity",
+                        "severity": "warning",
+                        "subject": f"{owner_type}:{owner['id']}",
+                        "detail": (
+                            f"rotation binding {hit['param']} outputRange={out} has magnitude {mag:.3f} <= 1.6 "
+                            "without an explicit unit; engine will treat it as radians. Add unit: \"deg\"."
+                        ),
+                    })
+
+    # ---- shared head_morph.json load ----
+    hm = None
+    hm_rel = rig.get("multiViewHead")
+    hm_checked = False
+    if isinstance(hm_rel, str) and hm_rel.strip():
+        hm_path = _safe_child(char_dir, hm_rel)
+        if hm_path is not None and hm_path.is_file():
+            try:
+                parsed = json.loads(hm_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    hm = parsed
+                    hm_checked = True
+            except (OSError, json.JSONDecodeError):
+                hm = None
+
+    # ---- 2. headMorphOverlayHair ----
+    hair_overlays: list[str] = []
+    if hm is not None:
+        overlay_list = hm.get("overlayLayers")
+        if isinstance(overlay_list, list):
+            for lid in overlay_list:
+                if isinstance(lid, str) and HAIR_OVERLAY_RE.search(lid):
+                    hair_overlays.append(lid)
+                    warnings.append({
+                        "rule": "headMorphOverlayHair",
+                        "severity": "warning",
+                        "subject": f"head_morph.overlayLayers:{lid}",
+                        "detail": (
+                            f"hair-type layer '{lid}' is in overlayLayers: overrides native 3D spherical "
+                            "hair-crown morph and may shear from bare-head optical-flow extrapolation."
+                        ),
+                    })
+
+    # ---- 3. headMorphJacobian ----
+    per_view: dict[str, float | None] = {}
+    diagonals_out: dict[str, float | None] = {}
+    inverted_views: list[str] = []
+    inverted_diags: list[str] = []
+    jac_checked = False
+    invalid_views = []
+    if hm is not None:
+        grid = hm.get("meshGrid")
+        bbox = hm.get("bbox")
+        cols = rows = None
+        if isinstance(grid, list) and len(grid) == 2:
+            try:
+                cols, rows = int(grid[0]), int(grid[1])
+            except (TypeError, ValueError, OverflowError):
+                cols = rows = None
+        bw = bh = None
+        if isinstance(bbox, dict):
+            try:
+                bw, bh = float(bbox.get("width")), float(bbox.get("height"))
+            except (TypeError, ValueError, OverflowError):
+                bw = bh = None
+        views = hm.get("views") if isinstance(hm.get("views"), dict) else {}
+        flows: dict[str, list] = {}
+        if cols and rows and cols > 0 and rows > 0 and bw and bh and bw > 0 and bh > 0 and np.isfinite([bw, bh]).all():
+            for vname, vdata in views.items():
+                flow = vdata.get("fwdFlow") if isinstance(vdata, dict) else None
+                det = _grid_min_jacobian(flow, cols, rows, bw, bh)
+                if det is None:
+                    invalid_views.append(str(vname))
+                    continue
+                per_view[str(vname)] = det
+                flows[str(vname)] = flow
+                if det <= 0:
+                    inverted_views.append(str(vname))
+                    warnings.append({
+                        "rule": "headMorphJacobian",
+                        "severity": "blocking",
+                        "subject": f"head_morph.views.{vname}",
+                        "detail": f"view '{vname}' mesh has inverted/folded quads: minJacobianDet={det} <= 0.",
+                    })
+            for vh, vv in DIAGONAL_PAIRS:
+                if vh in flows and vv in flows and len(flows[vh]) == len(flows[vv]):
+                    blended = [0.5 * float(a) + 0.5 * float(b) for a, b in zip(flows[vh], flows[vv])]
+                    det_d = _grid_min_jacobian(blended, cols, rows, bw, bh)
+                    if det_d is None:
+                        continue
+                    key = f"{vh}+{vv}"
+                    diagonals_out[key] = det_d
+                    if det_d <= 0:
+                        inverted_diags.append(key)
+                        warnings.append({
+                            "rule": "headMorphJacobian",
+                            "severity": "blocking",
+                            "subject": f"head_morph.diagonals.{key}",
+                            "detail": f"50/50 diagonal '{key}' mesh has inverted/folded quads: minJacobianDet={det_d} <= 0.",
+                        })
+
+    jac_checked = bool(per_view)
+    if isinstance(hm_rel, str) and hm_rel.strip() and (not jac_checked or invalid_views):
+        warnings.append({
+            "rule": "headMorphJacobian", "severity": "blocking", "subject": hm_rel,
+            "detail": "Missing or invalid head grid / flow data: " + ", ".join(invalid_views),
+        })
+
+    # ---- 4. childPerspectiveSync ----
+    cps_issues: list[dict] = []
+    bone_by_id = {b["id"]: b for b in all_bones}
+    layers_by_bone: dict[str, list[dict]] = {}
+    for l in all_layers:
+        bid = l.get("boneId")
+        if isinstance(bid, str) and bid:
+            layers_by_bone.setdefault(bid, []).append(l)
+
+    def _has_prop(owner: dict, props: tuple[str, ...]) -> bool:
+        bindings = owner.get("bindings")
+        if not isinstance(bindings, list):
+            return False
+        return any(isinstance(bd, dict) and bd.get("property") in props for bd in bindings)
+
+    def _bone_effective_region(bone: dict) -> dict | None:
+        reg = _valid_region(bone.get("region"))
+        if reg is not None:
+            return reg
+        return _layer_union_bbox(layers_by_bone.get(bone["id"], []))
+
+    for torso in all_bones:
+        if not TORSO_BONE_RE.search(torso["id"]):
+            continue
+        if not _has_prop(torso, ("perspectiveX", "perspectiveY")):
+            continue
+        torso_layers = layers_by_bone.get(torso["id"], [])
+        torso_depths: list[float] = []
+        for tl in torso_layers:
+            try:
+                torso_depths.append(float(tl.get("depth", 0.0)))
+            except (TypeError, ValueError, OverflowError):
+                torso_depths.append(0.0)
+        parent_region = _bone_effective_region(torso)
+        for child in all_bones:
+            if child.get("parentId") != torso["id"]:
+                continue
+            child_layers = layers_by_bone.get(child["id"], [])
+            is_arm_like = bool(ARM_CHILD_RE.search(child["id"])) or any(
+                ARM_CHILD_RE.search(str(cl.get("id", ""))) for cl in child_layers
+            )
+            if not is_arm_like:
+                continue
+            if _has_prop(child, ("perspectiveX", "perspectiveY")) or child.get("inheritPerspective") is True:
+                continue
+            child_region = _valid_region(child.get("region"))
+            region_ok = False
+            if child_region is not None:
+                if _regions_close(child_region, _valid_region(torso.get("region"))) or _regions_close(
+                    child_region, parent_region
+                ):
+                    region_ok = True
+            child_depths: list[float] = []
+            for cl in child_layers:
+                try:
+                    child_depths.append(float(cl.get("depth", 0.0)))
+                except (TypeError, ValueError, OverflowError):
+                    child_depths.append(0.0)
+            depth_diff = 0.0
+            if child_depths and torso_depths:
+                depth_diff = max(abs(a - b) for a in child_depths for b in torso_depths)
+            depth_ok = depth_diff <= 0.08
+            if region_ok and depth_ok:
+                continue
+            issue = {
+                "torsoBone": torso["id"],
+                "childBone": child["id"],
+                "regionConsistent": bool(region_ok),
+                "depthMaxDiff": round(float(depth_diff), 4),
+                "hasPerspectiveBinding": False,
+                "inheritPerspective": False,
+            }
+            cps_issues.append(issue)
+            warnings.append({
+                "rule": "childPerspectiveSync",
+                "severity": "warning",
+                "subject": f"bone:{child['id']}",
+                "detail": (
+                    f"child bone '{child['id']}' under torso '{torso['id']}' drives arm/sleeve art without "
+                    f"perspectiveX/Y bindings or inheritPerspective:true, and its region/depth is out of sync "
+                    f"(regionConsistent={region_ok}, depthMaxDiff={depth_diff:.3f})."
+                ),
+            })
+
+    has_blocking = any(w["severity"] == "blocking" for w in warnings)
+    return {
+        "warningCount": len(warnings),
+        "hasBlockingIssue": has_blocking,
+        "warnings": warnings,
+        "rotationUnitAmbiguity": {
+            "ok": not rot_hits,
+            "count": len(rot_hits),
+            "hits": rot_hits,
+        },
+        "headMorphOverlayHair": {
+            "ok": not hair_overlays,
+            "checked": bool(hm_checked),
+            "path": hm_rel if isinstance(hm_rel, str) else None,
+            "hairLayers": hair_overlays,
+        },
+        "headMorphJacobian": {
+            "ok": bool(jac_checked and not invalid_views and not inverted_views and not inverted_diags),
+            "invalidViews": invalid_views,
+            "checked": bool(jac_checked),
+            "perView": per_view,
+            "diagonals": diagonals_out,
+            "invertedViews": inverted_views,
+            "invertedDiagonals": inverted_diags,
+        },
+        "childPerspectiveSync": {
+            "ok": not cps_issues,
+            "count": len(cps_issues),
+            "issues": cps_issues,
+        },
+    }
+
+
+def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
+    char_dir = Path(char_dir)
+    rig_path = _safe_child(char_dir, "rig.json")
+    if rig_path is None or not rig_path.is_file():
+        raise FileNotFoundError(f"rig.json not found in {char_dir}")
+    try:
+        rig = json.loads(rig_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"rig.json is not valid JSON: {exc}") from None
+    if not isinstance(rig, dict):
+        raise ValueError("rig.json must contain a JSON object")
+    for req in ("characterId", "canvas"):
+        if req not in rig:
+            raise ValueError(f"rig.json is missing required field: {req}")
+    if not isinstance(rig.get("canvas"), dict) or "width" not in rig["canvas"] or "height" not in rig["canvas"]:
+        raise ValueError("rig.json canvas must contain width and height")
+    old_manifest: dict = {}
+    manifest_path = _safe_child(char_dir, "manifest.json")
+    if manifest_path is None or (char_dir / "manifest.json").is_symlink():
+        raise ValueError("Unsafe manifest.json path")
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            old_manifest = loaded if isinstance(loaded, dict) else {}
+        except (OSError, json.JSONDecodeError):
             old_manifest = {}
 
     char_id = rig["characterId"]
-    cw, ch = int(rig["canvas"]["width"]), int(rig["canvas"]["height"])
-    layers: list[dict] = rig.get("layers", [])
-    bones: list[dict] = rig.get("bones", [])
-    params = {p["id"]: p for p in rig.get("parameters", [])}
+    if not isinstance(char_id, str) or not char_id.strip():
+        raise ValueError("rig.json characterId must be a non-empty string")
+    if "/" in char_id or "\\" in char_id or ".." in char_id or ":" in char_id:
+        raise ValueError("rig.json characterId must not contain path separators or traversal")
+    try:
+        cw, ch = int(rig["canvas"]["width"]), int(rig["canvas"]["height"])
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("rig.json canvas width/height must be integers") from None
+    if cw <= 0 or ch <= 0:
+        raise ValueError("rig.json canvas width/height must be positive")
+    # Defensive normalization: malformed layer/bone/param containers degrade to empty lists
+    # instead of raising AttributeError/TypeError deep inside the 11 individual checks.
+    layers: list[dict] = _dict_list(rig.get("layers"))
+    bones: list[dict] = _dict_list(rig.get("bones"))
+    raw_params = _dict_list(rig.get("parameters"))
+    params = {p["id"]: p for p in raw_params if isinstance(p.get("id"), str) and p["id"]}
+    # Drop layers/bones lacking the minimum identity fields so later checks can report them cleanly.
+    valid_layers: list[dict] = []
+    for l in layers:
+        if not isinstance(l.get("id"), str) or not l["id"]:
+            continue
+        bbox = l.get("bbox")
+        if not isinstance(bbox, dict):
+            continue
+        try:
+            for key in ("x", "y", "width", "height"):
+                float(bbox[key])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not isinstance(l.get("zIndex", 0), (int, float)):
+            l = {**l, "zIndex": 0}
+        valid_layers.append(l)
+    layers = valid_layers
+    bones = [b for b in bones if isinstance(b.get("id"), str) and b["id"]]
     checks: list[dict] = []
 
     # ---- 1 & 2. Per-layer image pass (canvas_alignment, rgba_alpha, edge, cavities) ----
@@ -176,23 +823,28 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
     for layer in layers:
         p = _safe_child(char_dir, layer.get("src"))
         if p is None:
-            dim_err.append(f"invalid-path:{layer['id']}")
+            dim_err.append(f"unsafe-src:{layer.get('id')}")
             continue
         if not p.is_file():
             dim_err.append(f"missing:{layer['id']}")
             continue
-        with Image.open(p) as im:
-            if im.mode != "RGBA" or p.suffix.lower() != ".png":
-                rgba_err.append(
-                    f"{layer['id']}({im.mode}{'' if p.suffix.lower() == '.png' else ',' + p.suffix})"
-                )
-            arr = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+        try:
+            with Image.open(p) as im:
+                if im.mode != "RGBA" or p.suffix.lower() != ".png":
+                    rgba_err.append(
+                        f"{layer['id']}({im.mode}{'' if p.suffix.lower() == '.png' else ',' + p.suffix})"
+                    )
+                arr = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+        except Exception as exc:  # corrupt/truncated PNG: report per-check, never crash
+            dim_err.append(f"unreadable:{layer['id']}({type(exc).__name__})")
+            continue
         images[layer["id"]] = arr
         h, w = arr.shape[:2]
         b = layer["bbox"]
-        if w != int(round(b["width"])) or h != int(round(b["height"])):
+        if w != int(round(float(b["width"]))) or h != int(round(float(b["height"]))):
             dim_err.append(f"{layer['id']}:{w}x{h}!={b['width']}x{b['height']}")
-        if b["x"] < -20 or b["y"] < -20 or b["x"] + w > cw + 20 or b["y"] + h > ch + 20:
+        bx, by = float(b["x"]), float(b["y"])
+        if bx < -20 or by < -20 or bx + w > cw + 20 or by + h > ch + 20:
             dim_err.append(f"out-of-canvas:{layer['id']}")
 
         light = is_light_layer(arr) or layer["id"] in allow_white
@@ -280,36 +932,78 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
         if not (isinstance(l.get("meshGrid"), list) and len(l["meshGrid"]) == 2 and min(l["meshGrid"]) >= 1):
             errs.append(f"layer {l['id']} invalid meshGrid")
     for owner in list(bones) + list(layers):
-        for bd in owner.get("bindings", []):
+        owner_bindings = owner.get("bindings", [])
+        if not isinstance(owner_bindings, list):
+            errs.append(f"{owner['id']}: bindings must be a list")
+            continue
+        for bd in owner_bindings:
+            if not isinstance(bd, dict):
+                errs.append(f"{owner['id']}: binding entry is not an object")
+                continue
             if bd.get("param") not in params:
                 errs.append(f"{owner['id']}: binding param {bd.get('param')} undeclared")
             if bd.get("property") not in BINDING_PROPS:
                 errs.append(f"{owner['id']}: unknown property {bd.get('property')}")
-            if len(bd.get("inputRange", [])) != 2 or len(bd.get("outputRange", [])) != 2:
+            in_rng, out_rng = bd.get("inputRange"), bd.get("outputRange")
+            if not (isinstance(in_rng, list) and len(in_rng) == 2 and isinstance(out_rng, list) and len(out_rng) == 2):
                 errs.append(f"{owner['id']}: ranges must have 2 values")
     for p in params.values():
         if p.get("group") not in PARAM_GROUPS:
             errs.append(f"param {p['id']} group {p.get('group')} not in {sorted(PARAM_GROUPS)}")
-        if not (p["min"] <= p["default"] <= p["max"]):
+        try:
+            pmin, pdef, pmax = float(p["min"]), float(p["default"]), float(p["max"])
+        except (KeyError, TypeError, ValueError):
+            errs.append(f"param {p['id']} requires numeric min/default/max")
+            continue
+        if not (pmin <= pdef <= pmax):
             errs.append(f"param {p['id']} default outside [min,max]")
-    for ph in rig.get("physics", []):
-        for ip in ph.get("inputParams", []):
-            if ip["param"] not in params:
-                errs.append(f"physics {ph['id']}: input {ip['param']} undeclared")
+    physics = _dict_list(rig.get("physics"))
+    for ph in physics:
+        ins = ph.get("inputParams", [])
+        if not isinstance(ins, list):
+            errs.append(f"physics {ph.get('id')}: inputParams must be a list")
+            continue
+        for ip in ins:
+            if not isinstance(ip, dict) or ip.get("param") not in params:
+                errs.append(f"physics {ph.get('id')}: input {ip.get('param') if isinstance(ip, dict) else ip} undeclared")
         if ph.get("outputParam") not in params:
-            errs.append(f"physics {ph['id']}: output {ph.get('outputParam')} undeclared")
-    outputs = {ph.get("outputParam") for ph in rig.get("physics", [])}
-    for ph in rig.get("physics", []):
-        for ip in ph.get("inputParams", []):
-            if ip["param"] in outputs:
-                errs.append(f"physics {ph['id']}: input {ip['param']} is another rule's output (feedback loop)")
-    for e in rig.get("expressions", []):
-        errs.extend(f"expression {e['id']}: param {k} undeclared" for k in e.get("params", {}) if k not in params)
-    for m in rig.get("motions", []):
-        for kf in m.get("keyframes", []):
-            errs.extend(f"motion {m['id']}: param {k} undeclared" for k in kf.get("params", {}) if k not in params)
-    action_ids = {m["id"] for m in rig.get("motions", [])} | {e["id"] for e in rig.get("expressions", [])}
-    for q in rig.get("quickActionIds", []) or []:
+            errs.append(f"physics {ph.get('id')}: output {ph.get('outputParam')} undeclared")
+    outputs = {ph.get("outputParam") for ph in physics}
+    for ph in physics:
+        ins = ph.get("inputParams", [])
+        if not isinstance(ins, list):
+            continue
+        for ip in ins:
+            if isinstance(ip, dict) and ip.get("param") in outputs:
+                errs.append(f"physics {ph.get('id')}: input {ip['param']} is another rule's output (feedback loop)")
+    expressions = _dict_list(rig.get("expressions"))
+    motions = _dict_list(rig.get("motions"))
+    for e in expressions:
+        eparams = e.get("params", {})
+        if not isinstance(eparams, dict):
+            errs.append(f"expression {e.get('id')}: params must be an object")
+            continue
+        errs.extend(f"expression {e.get('id')}: param {k} undeclared" for k in eparams if k not in params)
+    for m in motions:
+        kfs = m.get("keyframes", [])
+        if not isinstance(kfs, list):
+            errs.append(f"motion {m.get('id')}: keyframes must be a list")
+            continue
+        for kf in kfs:
+            if not isinstance(kf, dict):
+                errs.append(f"motion {m.get('id')}: keyframe must be an object")
+                continue
+            kparams = kf.get("params", {})
+            if not isinstance(kparams, dict):
+                errs.append(f"motion {m.get('id')}: keyframe params must be an object")
+                continue
+            errs.extend(f"motion {m.get('id')}: param {k} undeclared" for k in kparams if k not in params)
+    action_ids = {m.get("id") for m in motions} | {e.get("id") for e in expressions}
+    quick_ids = rig.get("quickActionIds")
+    if quick_ids is not None and not isinstance(quick_ids, list):
+        errs.append("quickActionIds must be a list")
+        quick_ids = []
+    for q in quick_ids or []:
         if q not in action_ids:
             errs.append(f"quickActionIds: {q} is not a motion/expression id")
     has_b = any(l.get("stanceGroup") == "guard" for l in layers)
@@ -402,107 +1096,118 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
                     "seamless_composite",
                     "Seamless Default Re-Composite",
                     False,
-                    f"Base image path escapes character directory: {base_rel!r}.",
+                    f"Base image path rejected (outside character directory): {base_rel!r}.",
                 )
             )
-            base = None
         else:
             base, base_alpha = _load_base_for_composite(base_path)
-        if base is not None and base.shape[:2] != (ch, cw):
-            checks.append(
-                make_check(
-                    "seamless_composite",
-                    "Seamless Default Re-Composite",
-                    False,
-                    f"Base image {base.shape[1]}x{base.shape[0]} != canvas {cw}x{ch}.",
+            if base.shape[:2] != (ch, cw):
+                checks.append(
+                    make_check(
+                        "seamless_composite",
+                        "Seamless Default Re-Composite",
+                        False,
+                        f"Base image {base.shape[1]}x{base.shape[0]} != canvas {cw}x{ch}.",
+                    )
                 )
-            )
-        elif base is not None:
-            comp_rgb = np.full((ch, cw, 3), 255.0, dtype=np.float32)
-            comp_a = np.zeros((ch, cw), dtype=np.float32)
-            canvas_alpha: dict[str, np.ndarray] = {}
+            else:
+                comp_rgb = np.full((ch, cw, 3), 255.0, dtype=np.float32)
+                comp_a = np.zeros((ch, cw), dtype=np.float32)
+                canvas_alpha: dict[str, np.ndarray] = {}
 
-            def place(lid: str) -> tuple[np.ndarray, np.ndarray] | None:
-                ldef = by_id[lid]
-                arr = images.get(lid)
-                if arr is None:
-                    return None
-                a_full = np.zeros((ch, cw), dtype=np.float32)
-                rgb_full = np.zeros((ch, cw, 3), dtype=np.float32)
-                x0, y0 = int(round(ldef["bbox"]["x"])), int(round(ldef["bbox"]["y"]))
-                lh, lw = arr.shape[:2]
-                sx0, sy0 = max(0, x0), max(0, y0)
-                sx1, sy1 = min(cw, x0 + lw), min(ch, y0 + lh)
-                if sx1 <= sx0 or sy1 <= sy0:
-                    return None
-                sub = arr[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0].astype(np.float32)
-                a_full[sy0:sy1, sx0:sx1] = sub[:, :, 3] / 255.0
-                rgb_full[sy0:sy1, sx0:sx1] = sub[:, :, :3]
-                return rgb_full, a_full
+                def place(lid: str) -> tuple[np.ndarray, np.ndarray] | None:
+                    ldef = by_id[lid]
+                    arr = images.get(lid)
+                    if arr is None:
+                        return None
+                    a_full = np.zeros((ch, cw), dtype=np.float32)
+                    rgb_full = np.zeros((ch, cw, 3), dtype=np.float32)
+                    x0, y0 = int(round(ldef["bbox"]["x"])), int(round(ldef["bbox"]["y"]))
+                    lh, lw = arr.shape[:2]
+                    sx0, sy0 = max(0, x0), max(0, y0)
+                    sx1, sy1 = min(cw, x0 + lw), min(ch, y0 + lh)
+                    if sx1 <= sx0 or sy1 <= sy0:
+                        return None
+                    sub = arr[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0].astype(np.float32)
+                    a_full[sy0:sy1, sx0:sx1] = sub[:, :, 3] / 255.0
+                    rgb_full[sy0:sy1, sx0:sx1] = sub[:, :, :3]
+                    return rgb_full, a_full
 
-            clip_targets = {l["clipTo"] for l in clipped}
-            for l in sorted(layers, key=lambda x: x["zIndex"]):
-                visible = l.get("defaultVisible", True) and l.get("stanceGroup") != "guard"
-                if not visible and l["id"] not in clip_targets:
-                    continue
-                placed = place(l["id"])
-                if placed is None:
-                    continue
-                rgb_l, a_l = placed
-                if l["id"] in clip_targets:
-                    canvas_alpha[l["id"]] = a_l
-                if not visible:
-                    continue
-                a = a_l * float(l.get("defaultOpacity", 1.0)) * default_opacity_factor(l, params)
-                if not a.any():
-                    continue
-                if l.get("clipTo") and l["clipTo"] in canvas_alpha:
-                    a = a * canvas_alpha[l["clipTo"]]
-                mode = l.get("blendMode", "normal")
-                if mode == "multiply":
-                    src = comp_rgb * rgb_l / 255.0
-                elif mode == "screen":
-                    src = 255.0 - (255.0 - comp_rgb) * (255.0 - rgb_l) / 255.0
-                else:
-                    src = rgb_l
-                comp_rgb = src * a[:, :, None] + comp_rgb * (1.0 - a[:, :, None])
-                comp_a = a + comp_a * (1.0 - a)
+                clip_targets = {l["clipTo"] for l in clipped}
+                for l in sorted(layers, key=lambda x: x["zIndex"]):
+                    visible = l.get("defaultVisible", True) and l.get("stanceGroup") != "guard"
+                    if not visible and l["id"] not in clip_targets:
+                        continue
+                    placed = place(l["id"])
+                    if placed is None:
+                        continue
+                    rgb_l, a_l = placed
+                    if l["id"] in clip_targets:
+                        canvas_alpha[l["id"]] = a_l
+                    if not visible:
+                        continue
+                    a = a_l * float(l.get("defaultOpacity", 1.0)) * default_opacity_factor(l, params)
+                    if not a.any():
+                        continue
+                    if l.get("clipTo") and l["clipTo"] in canvas_alpha:
+                        a = a * canvas_alpha[l["clipTo"]]
+                    mode = l.get("blendMode", "normal")
+                    if mode == "multiply":
+                        src = comp_rgb * rgb_l / 255.0
+                    elif mode == "screen":
+                        src = 255.0 - (255.0 - comp_rgb) * (255.0 - rgb_l) / 255.0
+                    else:
+                        src = rgb_l
+                    comp_rgb = src * a[:, :, None] + comp_rgb * (1.0 - a[:, :, None])
+                    comp_a = a + comp_a * (1.0 - a)
 
-            fg = (base_alpha >= 200) if base_alpha is not None else (base.min(axis=2) < 236.0)
-            if cv2 is not None:
-                fg = cv2.erode(fg.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-            n_fg = int(fg.sum())
-            holes = float(((comp_a < 0.5) & fg).sum()) / max(1, n_fg)
-            mae = float(np.abs(comp_rgb - base).mean(axis=2)[fg].mean()) if n_fg else 0.0
-            ok_comp = holes < 0.005 and mae < 14.0
-            checks.append(
-                make_check(
-                    "seamless_composite",
-                    "Seamless Default Re-Composite",
-                    ok_comp,
-                    f"vs {base_rel}: coverage holes {holes * 100:.2f}% (< 0.5%), MAE {mae:.2f} (< 14).",
+                fg = (base_alpha >= 200) if base_alpha is not None else (base.min(axis=2) < 236.0)
+                if cv2 is not None:
+                    fg = cv2.erode(fg.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+                n_fg = int(fg.sum())
+                holes = float(((comp_a < 0.5) & fg).sum()) / max(1, n_fg)
+                mae = float(np.abs(comp_rgb - base).mean(axis=2)[fg].mean()) if n_fg else 0.0
+                ok_comp = holes < 0.005 and mae < 14.0
+                checks.append(
+                    make_check(
+                        "seamless_composite",
+                        "Seamless Default Re-Composite",
+                        ok_comp,
+                        f"vs {base_rel}: coverage holes {holes * 100:.2f}% (< 0.5%), MAE {mae:.2f} (< 14).",
+                    )
                 )
-            )
-            if not ok_comp or holes > 0:
-                recomp_path = _safe_child(char_dir, f"export/{char_id}-recomposite-check.png")
-                if recomp_path is not None and not recomp_path.is_symlink():
+                if not ok_comp or holes > 0:
                     preview = np.clip(comp_rgb, 0, 255).astype(np.uint8)
-                    recomp_path.parent.mkdir(parents=True, exist_ok=True)
-                    Image.fromarray(preview).save(str(recomp_path), format="PNG")
+                    preview_rel = f"export/{char_id}-recomposite-check.png"
+                    preview_path = _safe_child(char_dir, preview_rel)
+                    if preview_path is None or (char_dir / preview_rel).is_symlink():
+                        raise ValueError("Unsafe composite preview path")
+                    preview_path.parent.mkdir(parents=True, exist_ok=True)
+                    Image.fromarray(preview).save(str(preview_path), format="PNG")
 
     # ---- 9. Motion coverage ----
-    motions = rig.get("motions", [])
     idle_loops = [m for m in motions if m.get("loop") and m.get("category") == "idle"]
     loop_err: list[str] = []
     for m in motions:
-        kfs = sorted(m.get("keyframes", []), key=lambda k: k["time"])
+        raw_kfs = m.get("keyframes", [])
+        if not isinstance(raw_kfs, list):
+            loop_err.append(f"{m.get('id')}(keyframes invalid)")
+            continue
+        kfs = sorted(
+            [k for k in raw_kfs if isinstance(k, dict)], key=lambda k: _num(k.get("time"), 0.0)
+        )
+        if any(_num(k.get("time"), -1.0) < 0 for k in kfs):
+            loop_err.append(f"{m.get('id')}(time<0)")
         if m.get("loop") and len(kfs) >= 2:
-            a, b = kfs[0]["params"], kfs[-1]["params"]
-            if set(a) != set(b) or any(abs(a[k] - b[k]) > 1e-6 for k in a):
-                loop_err.append(m["id"])
-        if any(k["time"] < 0 or k["time"] > m.get("duration", 0) + 1e-6 for k in kfs):
-            loop_err.append(f"{m['id']}(time>duration)")
-    n_expr = len(rig.get("expressions", []))
+            a, b = kfs[0].get("params") or {}, kfs[-1].get("params") or {}
+            if not isinstance(a, dict) or not isinstance(b, dict):
+                loop_err.append(str(m.get("id")))
+            elif set(a) != set(b) or any(abs(_num(a[k]) - _num(b[k])) > 1e-6 for k in a):
+                loop_err.append(str(m.get("id")))
+        duration = _num(m.get("duration"), 0.0)
+        if any(_num(k.get("time"), -1.0) > duration + 1e-6 for k in kfs):
+            loop_err.append(f"{m.get('id')}(time>duration)")
+    n_expr = len(expressions)
     mot_ok = bool(idle_loops) and n_expr >= 1 and not loop_err
     checks.append(
         make_check(
@@ -521,42 +1226,75 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
     if mv:
         opt_found.append("multiViewHead")
         mp = _safe_child(char_dir, mv)
-        if mp is None or not mp.is_file():
-            opt_err.append(f"{mv} missing or invalid path")
+        if mp is None:
+            opt_err.append(f"{mv} rejected (outside character directory)")
+        elif not mp.is_file():
+            opt_err.append(f"{mv} missing")
         else:
-            hm = json.loads(mp.read_text(encoding="utf-8"))
-            cols, rows = hm.get("meshGrid", [0, 0])
-            need = (cols + 1) * (rows + 1) * 2
-            if hm.get("boneId") not in bone_map:
-                opt_err.append(f"head_morph boneId {hm.get('boneId')} unknown")
-            front_p = _safe_child(char_dir, hm.get("frontSrc", ""))
-            if front_p is None or not front_p.is_file():
-                opt_err.append("head_morph frontSrc missing or invalid path")
-            for vk, v in (hm.get("views") or {}).items():
-                if vk not in VIEW_KEYS:
-                    opt_err.append(f"unknown view key {vk}")
-                vp = _safe_child(char_dir, v.get("src", ""))
-                if vp is None or not vp.is_file():
-                    opt_err.append(f"view {vk} src missing or invalid path")
-                for fk in ("fwdFlow", "revFlow"):
-                    if len(v.get(fk, [])) != need:
-                        opt_err.append(f"view {vk} {fk} len {len(v.get(fk, []))} != {need}")
-            baked = set(hm.get("bakedLayers", []))
-            overlay = set(hm.get("overlayLayers", []))
-            unknown = (baked | overlay) - set(layer_ids)
-            if unknown:
-                opt_err.append(f"head_morph unknown layer ids: {', '.join(sorted(unknown)[:4])}")
-            if baked & overlay:
-                opt_err.append("bakedLayers and overlayLayers overlap")
+            try:
+                hm = json.loads(mp.read_text(encoding="utf-8"))
+                if not isinstance(hm, dict):
+                    raise ValueError("head_morph must be a JSON object")
+            except (OSError, ValueError) as exc:
+                hm = None
+                opt_err.append(f"head_morph unreadable: {exc}")
+            if hm is not None:
+                grid = hm.get("meshGrid", [0, 0])
+                if isinstance(grid, list) and len(grid) == 2 and all(isinstance(x, (int, float)) for x in grid):
+                    need = int((grid[0] + 1) * (grid[1] + 1) * 2)
+                else:
+                    need = 0
+                    opt_err.append("head_morph meshGrid must be [cols, rows]")
+                if hm.get("boneId") not in bone_map:
+                    opt_err.append(f"head_morph boneId {hm.get('boneId')} unknown")
+                front_p = _safe_child(char_dir, hm.get("frontSrc", ""))
+                if front_p is None or not front_p.is_file():
+                    opt_err.append("head_morph frontSrc missing")
+                raw_views = hm.get("views") or {}
+                if not isinstance(raw_views, dict):
+                    opt_err.append("head_morph views must be an object")
+                    raw_views = {}
+                for vk, v in raw_views.items():
+                    if vk not in VIEW_KEYS:
+                        opt_err.append(f"unknown view key {vk}")
+                    view_p = _safe_child(char_dir, (v or {}).get("src", "")) if isinstance(v, dict) else None
+                    if view_p is None or not view_p.is_file():
+                        opt_err.append(f"view {vk} src missing")
+                    if not isinstance(v, dict):
+                        v = {}
+                    for fk in ("fwdFlow", "revFlow"):
+                        flow = v.get(fk, [])
+                        if not isinstance(flow, list) or len(flow) != need:
+                            opt_err.append(
+                                f"view {vk} {fk} len {len(flow) if isinstance(flow, list) else 'invalid'} != {need}"
+                            )
+                baked_list = hm.get("bakedLayers", [])
+                overlay_list = hm.get("overlayLayers", [])
+                if not isinstance(baked_list, list) or not isinstance(overlay_list, list):
+                    opt_err.append("head_morph bakedLayers/overlayLayers must be lists")
+                    baked_list = baked_list if isinstance(baked_list, list) else []
+                    overlay_list = overlay_list if isinstance(overlay_list, list) else []
+                baked = set(map(str, baked_list))
+                overlay = set(map(str, overlay_list))
+                unknown = (baked | overlay) - set(layer_ids)
+                if unknown:
+                    opt_err.append(f"head_morph unknown layer ids: {', '.join(sorted(unknown)[:4])}")
+                if baked & overlay:
+                    opt_err.append("bakedLayers and overlayLayers overlap")
 
     lighting = rig.get("lighting") or {}
+    if not isinstance(lighting, dict):
+        opt_err.append("lighting must be an object")
+        lighting = {}
     for key, rel in lighting.items():
         if not rel:
             continue
         opt_found.append(f"lighting.{key}")
         lp = _safe_child(char_dir, rel)
-        if lp is None or not lp.is_file():
-            opt_err.append(f"{rel} missing or invalid path")
+        if lp is None:
+            opt_err.append(f"{rel} rejected (outside character directory)")
+        elif not lp.is_file():
+            opt_err.append(f"{rel} missing")
         else:
             with Image.open(lp) as li:
                 if li.size != (cw, ch):
@@ -566,9 +1304,11 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
 
     if rig.get("backdropImage"):
         opt_found.append("backdropImage")
-        bp = _safe_child(char_dir, rig["backdropImage"])
-        if bp is None or not bp.is_file():
-            opt_err.append(f"{rig['backdropImage']} missing or invalid path")
+        bd = _safe_child(char_dir, rig["backdropImage"])
+        if bd is None:
+            opt_err.append(f"{rig['backdropImage']} rejected (outside character directory)")
+        elif not bd.is_file():
+            opt_err.append(f"{rig['backdropImage']} missing")
 
     checks.append(
         make_check(
@@ -635,19 +1375,20 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
     score = int(round(100.0 * passed / max(1, len(checks))))
 
     morphology = old_manifest.get("morphology")
-    session = char_dir / ".kinetic2d" / "session.json"
-    if session.exists():
+    session = _safe_child(char_dir, ".kinetic2d/session.json")
+    if session is not None and session.is_file():
         try:
             morphology = json.loads(session.read_text(encoding="utf-8")).get("morphology", morphology)
         except json.JSONDecodeError:
             pass
 
     ref_cands = [old_manifest.get("referenceImage", "")]
-    if (char_dir / "reference").is_dir():
+    ref_dir = _safe_child(char_dir, "reference")
+    if ref_dir is not None and ref_dir.is_dir():
         ref_cands.extend(
             f"reference/{p.name}"
-            for p in sorted((char_dir / "reference").iterdir())
-            if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+            for p in sorted(ref_dir.iterdir())
+            if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
         )
     ref = first_existing(char_dir, ref_cands)
     base_rel_final = base_rel or ref or (layers[0]["src"] if layers else "")
@@ -657,6 +1398,8 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
         "status": "ready" if score >= 85 else "needs_attention",
         "checks": checks,
     }
+    capability_report = build_capability_report(char_dir, rig, images, params)
+    stability_diagnostics = build_stability_diagnostics(char_dir, rig)
     manifest = {
         "characterId": char_id,
         "name": rig.get("name", char_id),
@@ -668,6 +1411,8 @@ def audit(char_dir: Path, min_groups: int, allow_white: set[str]) -> dict:
         "rigFile": "rig.json",
         **({"morphology": morphology} if morphology else {}),
         "psdExport": psd_meta,
+        "capabilityReport": capability_report,
+        "stabilityDiagnostics": stability_diagnostics,
         "cubismAudit": audit_summary,
         "audit": audit_summary,
     }
@@ -686,6 +1431,11 @@ def main() -> int:
     ap.add_argument("--allow-white", default="", help="Comma-separated layer ids that are intentionally white")
     ap.add_argument("--no-write", action="store_true", help="Do not write manifest.json")
     ap.add_argument("--strict", action="store_true", help="Exit 1 unless the audit score is 100")
+    ap.add_argument(
+        "--strict-stability",
+        action="store_true",
+        help="Exit 1 when stabilityDiagnostics reports warningCount > 0 or hasBlockingIssue",
+    )
     ap.add_argument("--json", action="store_true", help="Print only manifest JSON to stdout (suppress stderr summary)")
     ap.add_argument("--json-only", action="store_true", help="Alias for --json")
     args = ap.parse_args()
@@ -696,19 +1446,39 @@ def main() -> int:
         return 1
 
     allow = {s.strip() for s in args.allow_white.split(",") if s.strip()}
-    manifest = audit(args.character_dir, args.min_groups, allow)
+    try:
+        manifest = audit(args.character_dir, args.min_groups, allow)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(json.dumps({"ok": False, "error": f"audit failed: {exc}"}, ensure_ascii=False))
+        return 1
     if not args.no_write:
-        (args.character_dir / "manifest.json").write_text(
-            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        try:
+            (args.character_dir / "manifest.json").write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+        except OSError as exc:
+            print(json.dumps({"ok": False, "error": f"failed to write manifest.json: {exc}"}, ensure_ascii=False))
+            return 1
 
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
     a = manifest["cubismAudit"]
+    sd = manifest.get("stabilityDiagnostics") or {}
     if not (args.json or args.json_only):
         print(f"\nCubism audit: {a['score']}/100 ({a['status']})", file=sys.stderr)
         for c in a["checks"]:
             print(f"  [{'PASS' if c['passed'] else 'FAIL'}] {c['id']}: {c['detail']}", file=sys.stderr)
-    return 1 if args.strict and a["score"] < 100 else 0
+        if sd.get("warningCount", 0) or sd.get("hasBlockingIssue"):
+            print(
+                f"\nStability diagnostics: {sd.get('warningCount', 0)} warning(s), "
+                f"blocking={bool(sd.get('hasBlockingIssue'))}",
+                file=sys.stderr,
+            )
+            for w in sd.get("warnings", [])[:10]:
+                print(f"  [{w.get('severity', 'warning')}] {w.get('rule')}: {w.get('detail')}", file=sys.stderr)
+    stability_fail = bool(args.strict_stability) and (
+        int(sd.get("warningCount", 0) or 0) > 0 or bool(sd.get("hasBlockingIssue"))
+    )
+    return 1 if (args.strict and a["score"] < 100) or stability_fail else 0
 
 
 if __name__ == "__main__":

@@ -1,16 +1,16 @@
-// MorphoGem PR10 PSD2Live portable asset selection, plugin integrity, ZIP64 & pipeline stream tests (zero network)
+// MorphoGem PSD2Live portable asset selection & bundled plugin integrity unit tests (zero network)
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import {Writable} from 'node:stream';
+import {Readable} from 'node:stream';
+import {createHash} from 'node:crypto';
 
 import {
   encodeVtsSummary,
-  extractArchiveSafely,
-  promoteStagedPsd2LiveInstall,
+  handleNodeGraphRequest,
   streamPsd2LiveAsset,
   listZipEntryNamesFromFile,
   getExpectedPsd2LiveAssetSuffix,
@@ -27,19 +27,17 @@ function buildMinimalZip(entries) {
   for (const e of entries) {
     const nameBuf = Buffer.from(e.name, 'utf8');
     const rawData = Buffer.isBuffer(e.data) ? e.data : Buffer.from(e.data || '', 'utf8');
-    const method = e.method ?? 8;
-    const compData = method === 8 ? zlib.deflateRawSync(rawData) : rawData;
+    const compData = zlib.deflateRawSync(rawData);
     const crc = zlib.crc32(rawData) >>> 0;
-    const declaredUncomp = e.spoofUncompSize ?? rawData.length;
 
     const lh = Buffer.alloc(30);
     lh.writeUInt32LE(0x04034b50, 0);
     lh.writeUInt16LE(20, 4);
     lh.writeUInt16LE(0, 6);
-    lh.writeUInt16LE(method, 8);
+    lh.writeUInt16LE(8, 8);
     lh.writeUInt32LE(crc, 14);
     lh.writeUInt32LE(compData.length, 18);
-    lh.writeUInt32LE(declaredUncomp, 22);
+    lh.writeUInt32LE(rawData.length, 22);
     lh.writeUInt16LE(nameBuf.length, 26);
     lh.writeUInt16LE(0, 28);
     localParts.push(lh, nameBuf, compData);
@@ -49,10 +47,10 @@ function buildMinimalZip(entries) {
     cd.writeUInt16LE((3 << 8) | 20, 4);
     cd.writeUInt16LE(20, 6);
     cd.writeUInt16LE(0, 8);
-    cd.writeUInt16LE(method, 10);
+    cd.writeUInt16LE(8, 10);
     cd.writeUInt32LE(crc, 16);
     cd.writeUInt32LE(compData.length, 20);
-    cd.writeUInt32LE(declaredUncomp, 24);
+    cd.writeUInt32LE(rawData.length, 24);
     cd.writeUInt16LE(nameBuf.length, 28);
     cd.writeUInt16LE(0, 30);
     cd.writeUInt16LE(0, 32);
@@ -124,8 +122,8 @@ test('verifyPsd2LiveInstallIntegrity rejects broken headless JAR missing algorit
     await fs.mkdir(appDir, {recursive: true});
     const brokenJar = buildMinimalZip([
       {name: 'META-INF/MANIFEST.MF', data: 'Manifest-Version: 1.0\n'},
-      {name: 'algorithm-plugins/body-arms/plugin.json', data: '{"id":"body-arms"}'},
-      {name: 'algorithm-plugins/head-face/plugin.json', data: '{"id":"head-face"}'},
+      {name: 'algorithm-plugins/body-arms/plugin.json', data: '{"id":"body-arms","files":{"runtime.jar":"abc"}}'},
+      {name: 'algorithm-plugins/head-face/plugin.json', data: '{"id":"head-face","files":{"runtime.jar":"def"}}'},
     ]);
     await fs.writeFile(path.join(appDir, 'psd2live-headless.jar'), brokenJar);
 
@@ -140,19 +138,23 @@ test('verifyPsd2LiveInstallIntegrity rejects broken headless JAR missing algorit
   }
 });
 
-test('verifyPsd2LiveInstallIntegrity accepts healthy multi-JAR, disk-unpacked, modular jpackage worker, and native-only layouts', async () => {
+test('verifyPsd2LiveInstallIntegrity accepts healthy single-JAR, multi-JAR, and disk-unpacked portable layouts', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-p2l-ok-'));
   try {
-    // 1) Multi-JAR portable layout
+    // 1) Multi-JAR portable layout (plugin.json in core jar, runtime.jar in sibling jar)
     const multiDir = path.join(tmp, 'multi');
     await fs.mkdir(path.join(multiDir, 'PSD2Live', 'app'), {recursive: true});
     await fs.writeFile(
       path.join(multiDir, 'PSD2Live', 'app', 'core.jar'),
-      buildMinimalZip([{name: 'algorithm-plugins/body-arms/plugin.json', data: '{"id":"body-arms"}'}])
+      buildMinimalZip([
+        {name: 'algorithm-plugins/body-arms/plugin.json', data: '{"id":"body-arms"}'},
+      ])
     );
     await fs.writeFile(
       path.join(multiDir, 'PSD2Live', 'app', 'plugins.jar'),
-      buildMinimalZip([{name: 'algorithm-plugins/body-arms/runtime.jar', data: 'PK-mock-nested-jar'}])
+      buildMinimalZip([
+        {name: 'algorithm-plugins/body-arms/runtime.jar', data: 'PK-mock-nested-jar'},
+      ])
     );
     const multiRes = await verifyPsd2LiveInstallIntegrity(multiDir);
     assert.equal(multiRes.ok, true);
@@ -167,15 +169,12 @@ test('verifyPsd2LiveInstallIntegrity accepts healthy multi-JAR, disk-unpacked, m
       path.join(diskDir, 'app', 'main.jar'),
       buildMinimalZip([{name: 'algorithm-plugins/body-arms/plugin.json', data: '{"id":"body-arms"}'}])
     );
-    await fs.writeFile(
-      path.join(diskDir, 'algorithm-plugins', 'body-arms', 'runtime.jar'),
-      buildMinimalZip([{name: 'Worker.class', data: 'bytecode'}])
-    );
+    await fs.writeFile(path.join(diskDir, 'algorithm-plugins', 'body-arms', 'runtime.jar'), buildMinimalZip([{name: 'Worker.class'}]));
     const diskRes = await verifyPsd2LiveInstallIntegrity(diskDir);
     assert.equal(diskRes.ok, true);
     assert.equal(diskRes.runtimeJarCount, 1);
 
-    // 3) Modular jpackage portable layout (app/algorithm-worker-*.jar + psd2live-*.jar)
+    // 3) Modular jpackage portable layout (app/algorithm-worker-*.jar + psd2live-*.jar with plugin.json, no nested runtime.jar)
     const jpkgDir = path.join(tmp, 'jpackage-portable');
     await fs.mkdir(path.join(jpkgDir, 'app'), {recursive: true});
     await fs.writeFile(path.join(jpkgDir, 'PSD2Live.exe'), 'MZ-mock');
@@ -192,7 +191,7 @@ test('verifyPsd2LiveInstallIntegrity accepts healthy multi-JAR, disk-unpacked, m
     assert.equal(jpkgRes.hasStandaloneWorkerJar, true);
     assert.equal(jpkgRes.pluginManifestCount, 1);
 
-    // 4) Minimal native binary with no JARs
+    // 4) Minimal native/mock binary install with no JARs -> no false positive
     const nativeDir = path.join(tmp, 'native');
     await fs.mkdir(nativeDir, {recursive: true});
     await fs.writeFile(path.join(nativeDir, 'PSD2Live.exe'), 'MZ-mock');
@@ -204,88 +203,65 @@ test('verifyPsd2LiveInstallIntegrity accepts healthy multi-JAR, disk-unpacked, m
   }
 });
 
-test('verifyPsd2LiveInstallIntegrity rejects misplaced/sources worker JARs and corrupt main psd2live JAR', async () => {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-p2l-edge-'));
-  try {
-    // Worker in unrelated directory cannot satisfy headless manifest dir
-    const splitDir = path.join(tmp, 'misplaced-worker');
-    await fs.mkdir(path.join(splitDir, 'app'), {recursive: true});
-    await fs.mkdir(path.join(splitDir, 'other'), {recursive: true});
-    await fs.writeFile(
-      path.join(splitDir, 'app', 'psd2live-headless.jar'),
-      buildMinimalZip([{name: 'algorithm-plugins/body-arms/plugin.json', data: '{"id":"body-arms"}'}])
-    );
-    await fs.writeFile(
-      path.join(splitDir, 'other', 'algorithm-worker-1.0.jar'),
-      buildMinimalZip([{name: 'META-INF/MANIFEST.MF', data: 'Manifest-Version: 1.0\n'}])
-    );
-    const splitRes = await verifyPsd2LiveInstallIntegrity(splitDir);
-    assert.equal(splitRes.ok, false);
-    assert.equal(splitRes.hasStandaloneWorkerJar, false);
-
-    // Sources JAR does not count as executable worker
-    const srcDir = path.join(tmp, 'sources-worker');
-    await fs.mkdir(path.join(srcDir, 'app'), {recursive: true});
-    await fs.writeFile(
-      path.join(srcDir, 'app', 'psd2live-3.15.0.jar'),
-      buildMinimalZip([{name: 'algorithm-plugins/body-arms/plugin.json', data: '{"id":"body-arms"}'}])
-    );
-    await fs.writeFile(
-      path.join(srcDir, 'app', 'algorithm-worker-1.0-sources.jar'),
-      buildMinimalZip([{name: 'META-INF/MANIFEST.MF', data: 'Manifest-Version: 1.0\n'}])
-    );
-    const srcRes = await verifyPsd2LiveInstallIntegrity(srcDir);
-    assert.equal(srcRes.ok, false);
-
-    // Corrupt main psd2live JAR fails integrity
-    const corruptDir = path.join(tmp, 'corrupt-main');
-    await fs.mkdir(path.join(corruptDir, 'app'), {recursive: true});
-    await fs.writeFile(path.join(corruptDir, 'app', 'psd2live-3.15.0.jar'), 'not-a-zip');
-    const corruptRes = await verifyPsd2LiveInstallIntegrity(corruptDir);
-    assert.equal(corruptRes.ok, false);
-    assert.match(corruptRes.reason || '', /损坏|上限/);
-  } finally {
-    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
-  }
-});
-
 test('probeLocalPsd2LiveStatus flags broken managed headless install as needsRepair=true and healthy portable as installed=true', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-p2l-probe-'));
   const prevManaged = process.env.MORPHOGEM_PSD2LIVE_DIR;
   const prevBin = process.env.PSD2LIVE_BIN;
   try {
     delete process.env.PSD2LIVE_BIN;
-    process.env.MORPHOGEM_PSD2LIVE_DIR = tmp;
 
-    const binName = process.platform === 'win32' ? 'PSD2Live.exe' : 'psd2live';
-    const binPath = path.join(tmp, binName);
-    await fs.mkdir(path.join(tmp, 'app'), {recursive: true});
-    await fs.writeFile(binPath, 'mock-bin');
+    // 1) Broken headless managed install
+    const brokenDir = path.join(tmp, 'broken-managed');
+    await fs.mkdir(path.join(brokenDir, 'PSD2Live-headless', 'bin'), {recursive: true});
+    await fs.mkdir(path.join(brokenDir, 'PSD2Live-headless', 'app'), {recursive: true});
+    const brokenBin = path.join(
+      brokenDir,
+      'PSD2Live-headless',
+      'bin',
+      process.platform === 'win32' ? 'psd2live-headless.bat' : 'psd2live-headless'
+    );
+    await fs.writeFile(brokenBin, '@echo off\r\n');
     await fs.writeFile(
-      path.join(tmp, 'app', 'psd2live-headless.jar'),
-      buildMinimalZip([{name: 'algorithm-plugins/body-arms/plugin.json', data: '{"id":"body-arms"}'}])
+      path.join(brokenDir, 'PSD2Live-headless', 'app', 'psd2live-headless.jar'),
+      buildMinimalZip([{name: 'algorithm-plugins/body-arms/plugin.json', data: '{}'}])
     );
     await fs.writeFile(
-      path.join(tmp, 'install-meta.json'),
-      JSON.stringify({version: 'v3.15.0', sha256Verified: true, binPath}),
-      'utf8'
+      path.join(brokenDir, 'install-meta.json'),
+      JSON.stringify({version: 'v3.15.0', assetName: 'PSD2Live-3.15.0-windows-x64-headless.zip', sha256Verified: true, binPath: brokenBin})
     );
 
+    process.env.MORPHOGEM_PSD2LIVE_DIR = brokenDir;
     const brokenStatus = await probeLocalPsd2LiveStatus();
+    assert.equal(brokenStatus.ok, true);
     assert.equal(brokenStatus.installed, false);
     assert.equal(brokenStatus.needsRepair, true);
+    assert.equal(brokenStatus.binPath, null);
     assert.match(brokenStatus.brokenReason || '', /runtime\.jar/);
 
-    // Upgrade in-place with modular worker JAR -> installed=true, needsRepair=false
+    // 2) Healthy portable managed install
+    const healthyDir = path.join(tmp, 'healthy-managed');
+    await fs.mkdir(path.join(healthyDir, 'PSD2Live', 'app'), {recursive: true});
+    const healthyBin = path.join(healthyDir, 'PSD2Live', process.platform === 'win32' ? 'PSD2Live.exe' : 'PSD2Live');
+    await fs.writeFile(healthyBin, 'mock-exe');
     await fs.writeFile(
-      path.join(tmp, 'app', 'algorithm-worker-3.15.0.jar'),
-      buildMinimalZip([{name: 'META-INF/MANIFEST.MF', data: 'Manifest-Version: 1.0\n'}])
+      path.join(healthyDir, 'PSD2Live', 'app', 'psd2live.jar'),
+      buildMinimalZip([
+        {name: 'algorithm-plugins/body-arms/plugin.json', data: '{}'},
+        {name: 'algorithm-plugins/body-arms/runtime.jar', data: 'mock-runtime-jar'},
+      ])
     );
+    await fs.writeFile(
+      path.join(healthyDir, 'install-meta.json'),
+      JSON.stringify({version: 'v3.15.0', assetName: 'PSD2Live-3.15.0-windows-x64-portable.zip', sha256Verified: true, binPath: healthyBin})
+    );
+
+    process.env.MORPHOGEM_PSD2LIVE_DIR = healthyDir;
     const healthyStatus = await probeLocalPsd2LiveStatus();
+    assert.equal(healthyStatus.ok, true);
     assert.equal(healthyStatus.installed, true);
     assert.equal(healthyStatus.needsRepair, false);
     assert.equal(healthyStatus.brokenReason, null);
-    assert.equal(healthyStatus.binPath, binPath);
+    assert.equal(path.resolve(healthyStatus.binPath), path.resolve(healthyBin));
   } finally {
     if (prevManaged === undefined) delete process.env.MORPHOGEM_PSD2LIVE_DIR;
     else process.env.MORPHOGEM_PSD2LIVE_DIR = prevManaged;
@@ -295,149 +271,303 @@ test('probeLocalPsd2LiveStatus flags broken managed headless install as needsRep
   }
 });
 
-test('listZipEntryNamesFromFile rejects malformed, truncated, and oversized ZIP64 metadata safely', async () => {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-zip64-'));
-  try {
-    const validPath = path.join(tmp, 'ok.zip');
-    await fs.writeFile(validPath, buildMinimalZip([{name: 'a/b.txt', data: 'ok'}]));
-    assert.deepEqual(await listZipEntryNamesFromFile(validPath), ['a/b.txt']);
-
-    // Truncated <22 byte file
-    const shortPath = path.join(tmp, 'short.zip');
-    await fs.writeFile(shortPath, Buffer.from('PK\x05\x06tiny'));
-    assert.equal(await listZipEntryNamesFromFile(shortPath), null);
-
-    // Oversized CD size claim (>16 MiB)
-    const bogusEocd = Buffer.alloc(22);
-    bogusEocd.writeUInt32LE(0x06054b50, 0);
-    bogusEocd.writeUInt16LE(1, 8);
-    bogusEocd.writeUInt16LE(1, 10);
-    bogusEocd.writeUInt32LE(32 * 1024 * 1024, 12);
-    bogusEocd.writeUInt32LE(0, 16);
-    const bogusPath = path.join(tmp, 'bogus.zip');
-    await fs.writeFile(bogusPath, bogusEocd);
-    assert.equal(await listZipEntryNamesFromFile(bogusPath), null);
-
-    // Zero-length entry name in central directory
-    const badNameZip = buildMinimalZip([{name: 'x', data: '1'}]);
-    const cdStart = badNameZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
-    badNameZip.writeUInt16LE(0, cdStart + 28); // nameLen = 0
-    const badNamePath = path.join(tmp, 'badname.zip');
-    await fs.writeFile(badNamePath, badNameZip);
-    assert.equal(await listZipEntryNamesFromFile(badNamePath), null);
-  } finally {
-    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
-  }
-});
-
-test('extractArchiveSafely rejects mismatched declared vs inflated size and inconsistent entry count', async () => {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-zip-strict-'));
-  try {
-    const mismatchZip = path.join(tmp, 'mismatch.zip');
-    await fs.writeFile(
-      mismatchZip,
-      buildMinimalZip([{name: 'a.txt', data: 'hello world', spoofUncompSize: 3, method: 8}])
-    );
-    await assert.rejects(
-      () => extractArchiveSafely(mismatchZip, path.join(tmp, 'out1')),
-      /解压长度与目录声明不一致/
-    );
-
-    // Mismatched totalEntries in EOCD
-    const badCountBuf = buildMinimalZip([{name: 'a.txt', data: 'ok'}]);
-    const eocdOff = badCountBuf.length - 22;
-    badCountBuf.writeUInt16LE(2, eocdOff + 10);
-    const badCountZip = path.join(tmp, 'badcount.zip');
-    await fs.writeFile(badCountZip, badCountBuf);
-    await assert.rejects(
-      () => extractArchiveSafely(badCountZip, path.join(tmp, 'out2')),
-      /条目数量不一致/
-    );
-  } finally {
-    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
-  }
-});
-
-test('streamPsd2LiveAsset propagates write-stream disk error during backpressure, aborts fetch, and enforces size cap', async () => {
-  // 1) Disk write error during backpressure rejects cleanly and aborts controller
-  const writer = new Writable({
-    highWaterMark: 1,
-    write(_chunk, _enc, callback) {
-      callback(new Error('ENOSPC: disk full'));
-    },
-  });
-  const abortCtrl = new AbortController();
-  await assert.rejects(
-    () => streamPsd2LiveAsset(new Response('mock-archive-payload').body, writer, abortCtrl, () => {}),
-    /ENOSPC: disk full/
-  );
-  assert.equal(abortCtrl.signal.aborted, true);
-
-  // 2) Exceeding maxBytes rejects cleanly and aborts controller
-  const sink = new Writable({
-    write(_chunk, _enc, cb) {
-      cb();
-    },
-  });
-  const capAbort = new AbortController();
-  await assert.rejects(
-    () => streamPsd2LiveAsset(new Response('0123456789abcdef_extra').body, sink, capAbort, () => {}, {maxBytes: 16}),
-    /超出安全下载上限/
-  );
-  assert.equal(capAbort.signal.aborted, true);
-
-  // 3) Happy path returns exact byte count
-  const chunks = [];
-  const okWriter = new Writable({
-    write(chunk, _enc, cb) {
-      chunks.push(Buffer.from(chunk));
-      cb();
-    },
-  });
-  const okAbort = new AbortController();
-  const total = await streamPsd2LiveAsset(new Response('hello-psd2live').body, okWriter, okAbort, () => {});
-  assert.equal(total, 14);
-  assert.equal(Buffer.concat(chunks).toString('utf8'), 'hello-psd2live');
-  assert.equal(okAbort.signal.aborted, false);
-});
-
-test('promoteStagedPsd2LiveInstall preserves prior installation on failed promotion and encodeVtsSummary caps header size', async () => {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-rollback-'));
-  try {
-    const managedDir = path.join(tmp, 'managed');
-    await fs.mkdir(managedDir, {recursive: true});
-    await fs.writeFile(path.join(managedDir, 'old-ok.txt'), 'keep-old');
-
-    const badStage = path.join(tmp, 'stage-no-bin');
-    await fs.mkdir(badStage, {recursive: true});
-    await fs.writeFile(path.join(badStage, 'README.txt'), 'missing executable');
-
-    await assert.rejects(
-      () =>
-        promoteStagedPsd2LiveInstall({
-          stageDir: badStage,
-          managedDir,
-          metaBuilder: async b => ({sha256Verified: true, binPath: b}),
-        }),
-      /未找到/
-    );
-    assert.equal(await fs.readFile(path.join(managedDir, 'old-ok.txt'), 'utf8'), 'keep-old');
-  } finally {
-    await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
-  }
-
-  // Oversized localized warnings must truncate cleanly within 8192 bytes
-  const bigSummary = {
-    compiledMoc3: false,
-    mode: 'auto',
-    layerCount: 12,
-    psdFilename: 'char-psd2live.psd',
-    compileError: 'Missing runtime.jar',
-    warnings: Array.from({length: 20}, () => '中文警告信息'.repeat(40)),
+test('JAR directory reader handles long ZIP64 comments and rejects partial or inconsistent metadata', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-zip64-'));
+  t.after(() => fs.rm(dir, {recursive: true, force: true}));
+  const file = path.join(dir, 'probe.jar');
+  const read = async buf => {
+    await fs.writeFile(file, buf);
+    return listZipEntryNamesFromFile(file);
   };
-  const encoded = encodeVtsSummary(bigSummary);
-  assert.ok(encoded.length <= 8192, `expected <= 8192, got ${encoded.length}`);
+  const zip = buildMinimalZip([{name: 'a'}, {name: 'b'}]);
+  const eocd = zip.length - 22;
+  const cd = zip.readUInt32LE(eocd + 16);
+  const z = Buffer.alloc(76);
+  z.writeUInt32LE(0x06064b50);
+  for (const [pos, value] of [[4, 44], [24, 2], [32, 2], [40, eocd - cd], [48, cd], [64, eocd]]) {
+    z.writeBigUInt64LE(BigInt(value), pos);
+  }
+  z.writeUInt32LE(0x07064b50, 56);
+  z.writeUInt32LE(1, 72);
+  const end = Buffer.from(zip.subarray(eocd));
+  end.fill(255, 8);
+  const zip64 = Buffer.concat([zip.subarray(0, eocd), z, end, Buffer.alloc(65535)]);
+  assert.deepEqual(await read(zip64), ['a', 'b']);
+  assert.equal(await listZipEntryNamesFromFile(file, {maxEntries: 1}), null);
+  for (const pos of [4, 24, 32, 40, 48, 64]) {
+    const bad = Buffer.from(zip64);
+    bad.writeBigUInt64LE(2n ** 63n, eocd + pos);
+    assert.equal(await read(bad), null);
+  }
+  assert.equal(await read(zip.subarray(0, -1)), null);
+  for (const [pos, value] of [[cd + 28, 0], [cd + 30, 65535], [cd + 32, 65535], [cd + 34, 1]]) {
+    const bad = Buffer.from(zip);
+    bad.writeUInt16LE(value, pos);
+    assert.equal(await read(bad), null);
+  }
+  const huge = Buffer.from(zip);
+  huge.writeUInt32LE(0xfffffffe, eocd + 12);
+  assert.equal(await read(huge), null);
+  for (const pos of [cd + 47, cd + 47 + 28, eocd + 4, eocd + 10, eocd + 12, eocd + 16, eocd + 20]) {
+    const bad = Buffer.from(zip);
+    bad.writeUInt16LE(65535, pos);
+    assert.equal(await read(bad), null);
+  }
+});
+
+test('partial plugins, corrupt main JAR and misplaced or unreadable workers cannot pass integrity', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-missing-'));
+  t.after(() => fs.rm(dir, {recursive: true, force: true}));
+  const main = path.join(dir, 'psd2live-headless.jar');
+  await fs.writeFile(main, 'bad');
+  assert.equal((await verifyPsd2LiveInstallIntegrity(dir)).ok, false);
+  await fs.writeFile(main, buildMinimalZip(['body-arms/plugin.json', 'body-arms/runtime.jar', 'head-face/plugin.json']
+    .map(name => ({name: 'algorithm-plugins/' + name, data: 'mock'}))));
+  await fs.mkdir(path.join(dir, 'unrelated'));
+  const worker = 'algorithm-worker-4.jar';
+  await fs.writeFile(path.join(dir, worker), 'broken');
+  await fs.writeFile(path.join(dir, 'unrelated', worker), buildMinimalZip([{name: 'Worker.class'}]));
+  assert.equal((await verifyPsd2LiveInstallIntegrity(dir)).missingBundledRuntimeJars, true);
+  await fs.writeFile(path.join(dir, worker), buildMinimalZip([{name: 'Worker.class'}]));
+  assert.equal((await verifyPsd2LiveInstallIntegrity(dir)).ok, true);
+});
+
+test('large localized VTS warnings retain the failure cause within the response header budget', () => {
+  const summary = {compiledMoc3: false, compileError: '失败', warnings: Array(6).fill('错'.repeat(300))};
+  const encoded = encodeVtsSummary(summary);
+  assert.ok(encoded.length <= 8192);
   const decoded = JSON.parse(decodeURIComponent(encoded));
   assert.equal(decoded.truncated, true);
-  assert.equal(decoded.compileError, 'Missing runtime.jar');
+  assert.equal(decoded.compileError, summary.compileError);
+  assert.equal(decoded.compiledMoc3, false);
+});
+
+const apiRoot = 'https://api.github.com/repos/tsunehimatoi/psd2live/releases/';
+const downloadRoot = 'https://github.com/tsunehimatoi/psd2live/releases/download/v3.15.0/';
+const launcher = process.platform === 'win32' ? 'PSD2Live.exe' : 'psd2live';
+const archiveName = 'PSD2Live-3.15.0-portable.zip';
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const pluginJar = buildMinimalZip([{name: 'algorithm-plugins/face/plugin.json', data: '{}'}]);
+const goodZip = buildMinimalZip([
+  {name: launcher, data: 'offline launcher'},
+  {name: 'app/psd2live.jar', data: pluginJar},
+  {name: 'app/algorithm-worker-1.jar', data: buildMinimalZip([{name: 'Worker.class'}])},
+]);
+
+async function installFixture(t) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-import-'));
+  const managed = path.join(root, 'managed');
+  const old = process.env.MORPHOGEM_PSD2LIVE_DIR;
+  t.after(async () => {
+    if (old === undefined) delete process.env.MORPHOGEM_PSD2LIVE_DIR;
+    else process.env.MORPHOGEM_PSD2LIVE_DIR = old;
+    await fs.rm(root, {recursive: true, force: true});
+  });
+  process.env.MORPHOGEM_PSD2LIVE_DIR = managed;
+  t.mock.method(os, 'tmpdir', () => root);
+  const meta = path.join(managed, 'install-meta.json');
+  await fs.mkdir(managed);
+  await fs.writeFile(meta, 'old metadata');
+  await fs.writeFile(path.join(managed, launcher), 'old launcher');
+  const mock = {name: archiveName, bytes: goodZip, calls: [], managed, meta, root};
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    mock.calls.push(url);
+    if (url === apiRoot + 'tags/v3.15.0' || url === apiRoot + 'latest') {
+      assert.equal(init.redirect, 'error');
+      return Response.json({
+        tag_name: 'v3.15.0', html_url: 'https://github.com/tsunehimatoi/psd2live/releases/tag/v3.15.0',
+        assets: [mock.name, 'SHA256SUMS.txt'].map(name => ({
+          name, browser_download_url: (mock.badUrl ? 'https://example.invalid/' : downloadRoot) + name,
+        })),
+      });
+    }
+    if (url === downloadRoot + 'SHA256SUMS.txt') {
+      if (mock.offline) throw Error('network unavailable');
+      return new Response(mock.sums ?? (sha(mock.bytes) + '  ' + mock.name + '\n'));
+    }
+    if (mock.online && url === downloadRoot + mock.name) return new Response(mock.bytes);
+    throw Error('Unexpected network request ' + url);
+  });
+  mock.checkOld = async () => {
+    assert.deepEqual(await fs.readdir(root), ['managed']);
+    assert.equal(await fs.readFile(meta, 'utf8'), 'old metadata');
+    assert.equal(await fs.readFile(path.join(managed, launcher), 'utf8'), 'old launcher');
+  };
+  return mock;
+}
+
+async function installRequest({name = archiveName, bytes = goodZip, headers, endpoint = 'install-local', body} = {}) {
+  const req = body || Readable.from([bytes.subarray(0, 5), bytes.subarray(5)]);
+  req.method = endpoint === 'progress' ? 'GET' : 'POST';
+  req.headers = {host: 'localhost:8912', 'x-archive-name': name, ...headers};
+  const res = {
+    setHeader() {},
+    writeHead(code) { this.code = code; },
+    end(json) { this.data = JSON.parse(json); },
+  };
+  assert.equal(await handleNodeGraphRequest(req, res, '/api/node-graph/live2d/psd2live/' + endpoint), true);
+  return res;
+}
+
+test('local ZIP streams into verified staging, promotes, reports bytes and never downloads the archive', async t => {
+  const mock = await installFixture(t);
+  const {code, data} = await installRequest();
+  assert.equal(code, 200, data.error);
+  assert.equal(data.sha256Verified, true);
+  assert.equal(data.source, 'local');
+  assert.equal(data.sizeBytes, goodZip.length);
+  assert.equal(JSON.parse(await fs.readFile(mock.meta, 'utf8')).sha256, sha(goodZip));
+  assert.equal(await fs.readFile(data.binPath, 'utf8'), 'offline launcher');
+  assert.deepEqual(mock.calls, [apiRoot + 'tags/v3.15.0', downloadRoot + 'SHA256SUMS.txt']);
+  assert.deepEqual(await fs.readdir(mock.root), ['managed']);
+  const progress = (await installRequest({endpoint: 'progress'})).data;
+  assert.equal(progress.state, 'done');
+  assert.equal(progress.percent, 100);
+  assert.equal(progress.downloadedBytes, goodZip.length);
+});
+
+test('local verification fails closed on hash, unavailable sums, wrong name, duplicate entries or untrusted URLs', async t => {
+  const mock = await installFixture(t);
+  for (const sums of ['0'.repeat(64) + '  ' + archiveName, sha(goodZip) + '  other.zip',
+      sha(goodZip) + '  x/' + archiveName, (sha(goodZip) + '  ' + archiveName + '\n').repeat(2)]) {
+    mock.sums = sums;
+    assert.match((await installRequest()).data.error, /SHA/);
+    await mock.checkOld();
+  }
+  mock.offline = true;
+  mock.name = 'PSD2Live-portable.zip';
+  assert.match((await installRequest({name: mock.name})).data.error, /network unavailable/);
+  assert.ok(mock.calls.includes(apiRoot + 'latest'));
+  mock.badUrl = true;
+  assert.match((await installRequest({name: mock.name})).data.error, /官方/);
+  await mock.checkOld();
+});
+
+test('verified but broken headless, traversal and promotion failures preserve the previous install', async t => {
+  const mock = await installFixture(t);
+  for (const [entry, pattern] of [
+    [{name: 'psd2live-headless.jar', data: pluginJar}, /runtime\.jar/],
+    [{name: '../bad', data: 'bad'}, /路径|穿越/],
+    [{name: 'readme', data: 'missing launcher'}, /启动程序/],
+  ]) {
+    mock.bytes = buildMinimalZip([entry]);
+    assert.match((await installRequest(mock)).data.error, pattern);
+    assert.equal((await installRequest({endpoint: 'progress'})).data.state, 'error');
+    await mock.checkOld();
+  }
+});
+
+test('upload rejects unsafe names, disallowed origins, oversized or truncated streams without fetching', async t => {
+  const mock = await installFixture(t);
+  for (const name of ['', '../a.zip', 'a\\b.zip', 'a.zip:bad.zip', 'a.zip\n', 'CON.tgz', 'a%2fb.zip', 'x.rar']) {
+    assert.equal((await installRequest({name})).code, 400);
+  }
+  assert.equal((await installRequest({headers: {origin: 'https://example.invalid'}})).code, 403);
+  assert.equal((await installRequest({headers: {'content-length': '536870913'}})).code, 413);
+  assert.equal((await installRequest({headers: {'content-length': '1000'}})).code, 400);
+  const {Writable} = await import('node:stream');
+  const writer = new Writable({write(chunk, enc, cb) { cb(); }});
+  await assert.rejects(streamPsd2LiveAsset(Readable.from([Buffer.alloc(1), {byteLength: 536870912}]),
+    writer, null, () => {}), {status: 413});
+  assert.deepEqual(mock.calls, []);
+  await mock.checkOld();
+});
+
+function buildLauncherTarGz() {
+  const header = Buffer.alloc(512);
+  header.write(launcher);
+  header.write('0000755\0', 100);
+  header.write('00000000001\0', 124);
+  header.fill(32, 148, 156);
+  header[156] = 48;
+  header.write(header.reduce((a, b) => a + b, 0).toString(8).padStart(6, '0') + '\0 ', 148);
+  return zlib.gzipSync(Buffer.concat([header, Buffer.from('x'), Buffer.alloc(1535)]));
+}
+
+test('online installer uses the same verified byte count for install metadata', async t => {
+  const mock = await installFixture(t);
+  const suffix = getExpectedPsd2LiveAssetSuffix();
+  mock.name = 'PSD2Live-3.15.0-' + suffix.replace(/^-/, '');
+  mock.online = true;
+  if (!suffix.endsWith('.zip')) {
+    mock.bytes = buildLauncherTarGz();
+  }
+  const {code, data} = await installRequest({endpoint: 'install'});
+  assert.equal(code, 200, data.error);
+  assert.equal(data.source, 'download');
+  assert.equal(JSON.parse(await fs.readFile(mock.meta, 'utf8')).sizeBytes, mock.bytes.length);
+  assert.deepEqual(mock.calls, [apiRoot + 'latest', downloadRoot + 'SHA256SUMS.txt', downloadRoot + mock.name]);
+});
+
+test('viewport posts the original archive and requires a verified installation before export', async t => {
+  const {requestPsd2LiveInstall} = await import('../public/viewport-2d.mjs');
+  const file = new File([goodZip], archiveName);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({url, init});
+    return Response.json({ok: true, installed: true, sha256Verified: calls.length === 1});
+  });
+  await requestPsd2LiveInstall(file);
+  assert.equal(calls[0].url, '/api/node-graph/live2d/psd2live/install-local');
+  assert.equal(calls[0].init.headers['X-Archive-Name'], file.name);
+  assert.equal(calls[0].init.body, file);
+  assert.equal(calls[0].init.method, 'POST');
+  await assert.rejects(requestPsd2LiveInstall(file), /SHA-256/);
+  await assert.rejects(requestPsd2LiveInstall(new File([goodZip], '../x.zip')));
+  await assert.rejects(requestPsd2LiveInstall(new File([], archiveName)));
+  assert.equal(calls.length, 2);
+});
+
+test('official local tar.gz and tgz names use the same extraction and hash gate', async t => {
+  const mock = await installFixture(t);
+  mock.bytes = buildLauncherTarGz();
+  for (const ext of ['.tar.gz', '.tgz']) {
+    mock.name = 'PSD2Live-3.15.0' + ext;
+    const {code, data} = await installRequest(mock);
+    assert.equal(code, 200, data.error);
+    assert.equal(data.sha256, sha(mock.bytes));
+    assert.equal(await fs.readFile(data.binPath, 'utf8'), 'x');
+  }
+  assert.deepEqual(await fs.readdir(mock.root), ['managed']);
+});
+
+test('an interrupted upload releases the installer lock and never replaces old metadata', async t => {
+  const mock = await installFixture(t);
+  let ready;
+  const started = new Promise(resolve => { ready = resolve; });
+  const body = new Readable({read() { ready(); }});
+  const pending = installRequest({body});
+  await started;
+  assert.equal((await installRequest()).code, 409);
+  assert.equal((await installRequest({endpoint: 'progress'})).data.state, 'uploading');
+  body.destroy(Error('connection lost'));
+  assert.match((await pending).data.error, /connection lost/);
+  assert.deepEqual(mock.calls, []);
+  await mock.checkOld();
+  assert.equal((await installRequest()).code, 200);
+});
+
+test('disk manifests require a worker in the actual package, including Linux lib/app', async t => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-p2l-layout-'));
+  t.after(() => fs.rm(tmp, {recursive: true, force: true}));
+  const dir = path.join(tmp, 'algorithm-plugins', 'face');
+  await fs.mkdir(dir, {recursive: true});
+  await fs.writeFile(path.join(dir, 'plugin.json'), '{}');
+  for (const sub of ['unrelated', 'lib/app']) {
+    const workerDir = path.join(tmp, sub);
+    await fs.mkdir(workerDir, {recursive: true});
+    await fs.writeFile(path.join(workerDir, 'algorithm-worker-3.jar'), buildMinimalZip([{name: 'Worker.class'}]));
+    assert.equal((await verifyPsd2LiveInstallIntegrity(tmp)).ok, sub === 'lib/app');
+  }
+});
+
+test('verified archives with forged central-directory counts or lengths are rejected', async t => {
+  const mock = await installFixture(t);
+  const cd = goodZip.readUInt32LE(goodZip.length - 6);
+  for (const pos of [goodZip.length - 12, cd + 24, cd + 28]) {
+    mock.bytes = Buffer.from(goodZip);
+    mock.bytes.writeUInt16LE(0, pos);
+    assert.match((await installRequest(mock)).data.error, /ZIP/);
+    await mock.checkOld();
+  }
 });

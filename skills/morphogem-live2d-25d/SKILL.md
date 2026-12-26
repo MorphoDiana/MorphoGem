@@ -33,12 +33,12 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 | `doctor.py` | 环境自检（Python ≥ 3.10、Pillow、NumPy、OpenCV、psd-tools、SciPy 状态与能力矩阵 JSON） |
 | `align_check.py` | FFT 相位相关平移漂移（`< 1.0px`）与锚区 MAE（`< 3.0`）校验，可选输出对比图与 `align_report.json` |
 | `slice_layers.py` | 支持「纯白底 0px 泛洪抠图 + 原生 RGBA 直通（自动拦截假棋盘格）」双模式；支持 `splitSide` 17→36 左右自动切分、`purifySclera` 眼白净化、`diffFrom`+`diffRoi` 锁外部 ECC 差分提取、去空腔与 `--update-rig` |
-| `build_morph.py` | 从多视角图（最多 9 视角，支持 AI 图与 MorphoGem 3D 视口渲染）构建 `multiview/head_morph.json`（TPS+DIS 或纯 DIS 光流） |
+| `build_morph.py` | 从多视角图（最多 9 视角，支持 AI 图与 MorphoGem 3D 视口渲染）构建 `multiview/head_morph.json`（TPS+DIS、`--tps-only` 纯 TPS 或纯 DIS 光流），并输出网格雅可比 `minJacobianDet` / `maxLaplacianPx` 与 50/50 对角组合 `diagonals` 自检 |
 | `build_lighting.py` | 生成单位化 `normal_map.png`（轮廓外严格 `(128,128,255)`）、`specular_mask.png`、校准 `depth_base.png`（轮廓外严格为 0） |
 | `pack_cubism_psd.py` | 支持 `--preset standard`（Cubism 分组 PSD）与 `--preset psd2live`（扁平规范英文层名 + `--all-visible` + 隐藏层警告），自动读回校验 |
-| `export_psd2live.py` | 一键打包 PSD2Live 规范 PSD，自动检测本机 `psd2live` CLI 编译 `.moc3`/`.cmo3`/`.model3.json`/`.physics3.json` 进 VTube Studio（无 CLI 时优雅输出 PSD + 安装/命令指引） |
-| `audit_rig.py` | 11 项 0..100 自动打分审计器，生成/更新 `manifest.json`（同时写入 `cubismAudit` 与 `audit`），支持 `--strict --json` |
-| `qa_render_studio.mjs` | 零 npm 依赖无头 Edge/Chrome CDP 动态验收：输出 3×3 极限转头九宫格、全快捷表情网格、3D 亚克力拆层图、轮廓裁剪网格图与 `qa_report.json` |
+| `export_psd2live.py` | 一键打包 PSD2Live 规范 PSD，通过受信任的外部 CLI 编译 `.moc3` 与 `.model3.json`，缺少编译器或编译失败时输出 PSD 和操作说明 |
+| `audit_rig.py` | 11 项 0..100 自动打分审计器，生成/更新 `manifest.json`（同时写入 `cubismAudit`、`audit` 与 `stabilityDiagnostics` 4 大防呆体检），支持 `--strict --strict-stability --json` |
+| `qa_render_studio.mjs` | 零 npm 依赖无头 Edge/Chrome CDP 动态验收：输出 3×3 极限转头九宫格、全快捷表情网格、6 姿态互动压测板 `qa_stress_grid.png`、3D 亚克力拆层图、轮廓裁剪网格图与 `qa_report.json` |
 
 ---
 
@@ -127,10 +127,13 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
      --character-dir "<charDir>" --bbox X,Y,W,H \
      --views front=generated/base_neutral.png,left=generated/view_left.png,right=generated/view_right.png \
      --landmarks "<charDir>/multiview/landmarks.json" \
-     --baked face_base,hair_front --overlay eye_l_white,eye_l_iris,eye_r_white,eye_r_iris,mouth_closed \
-     --update-rig
+     --baked face_base \
+     --overlay nose,eye_l_white,eye_l_iris,eye_r_white,eye_r_iris,mouth_closed \
+     --tps-only --update-rig
    ```
-   > 若使用 MorphoGem 3D 视口渲染的透明多视角图，可直接传 `--bbox auto --front ... --left ... --right ...`。
+   > 若使用 MorphoGem 3D 视口渲染的透明多视角图，可直接传 `--bbox auto --front ... --left ... --right ...`；仅当多视角渲染图本身已包含前发时，才把 `hair_front` 一并加入 `--baked`。
+   > 严禁把 `hair_front` / `ahoge` 等头发类图层放入 `--overlay`（`build_morph.py` 会告警）：光头多视角流程中头发不放 `--baked` 也不放 `--overlay`，直接走引擎原生 3D 球面发冠变形 + 弹簧物理，`--overlay` 仅放独立 `nose` 与五官贴片。
+   > 存在 TPS 网格折叠风险（`minJacobianDet <= 0`）时优先加 `--tps-only` 跳过 DIS 残差叠加，并检查 stdout JSON 的 `diagonals` 字段。
 3. （可选，开启打光/景深时）归一化法线与深度图：
    ```bash
    python "<MorphoGemRoot>/scripts/live2d/build_lighting.py" \
@@ -142,14 +145,19 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
    python "<MorphoGemRoot>/scripts/live2d/pack_cubism_psd.py" --character-dir "<charDir>"
    # 可选：直出 VTube Studio (.moc3 / .model3.json / .physics3.json) 或 PSD2Live 规范扁平 PSD
    python "<MorphoGemRoot>/scripts/live2d/export_psd2live.py" \
-     --character-dir "<charDir>" --out-dir "<charDir>/export/vts_bundle" --all-visible
+     --character-dir "<charDir>" --out-dir "<charDir>/export/vts_bundle"
    ```
-   > Web 工作台同样提供一键接口 `POST /api/node-graph/live2d/export-vts`（头 `x-node-id`、`x-vts-mode: auto|psd-only`）。
-5. 执行 11 项严格审计，直到拿到 **100/100**：
+   - 工作台按平台选择默认官方归档。Windows 使用不含 FFmpeg 的 portable ZIP（约 115 MB），Linux 使用对应架构的完整 tar.gz（约 121 MB），macOS 使用 headless tar.gz。PSD2Live 是用户按需安装的独立外部工具，GPL-3.0 源码和二进制均不入仓、不随安装包分发。
+   - 在安装或升级修复弹窗中，可从 GitHub Releases 在线下载，或选择「📂 导入本地官方压缩包」。保留官方原文件名，支持 `.zip`、`.tar.gz`、`.tgz`，上限 512 MiB。两种方式都必须联网获取官方 `SHA256SUMS.txt`。本地导入按文件名中的版本查询，无法识别版本时查询 latest。网络不可达、缺少对应条目、摘要不一致均中止。校验通过后才安全解压、检查插件、替换受管安装并自动编译。
+   - 为避免 VTS 半眯时睫毛与眼皮挤成折皱，每眼拆成上主睫毛 `eye_*_lash`、独立下睫毛 `eye_*_lower_lash`、独立双眼皮折线 `eye_*_crease` 三层，`*` 取 `r` 或 `l`。右眼对应 `eyelash_r`、`eyelash lower_r`、`eyelash lid_r`。眼睑阴影可独立为 `eye_*_lid_shadow`。
+   - 仅当最终映射名为 `mouth open`、`mouth close`、`tongue`、`tooth-t`、`tooth-b`、`eye close_r` 或 `eye close_l` 时，才把不超过 0.01 的默认不透明度提升至绑定峰值（无有效峰值时为 255）。隐藏腮红与特效保留原不透明度。显式指定 `psd2liveName` 的层不会被辅助层过滤。只有确认要展开隐藏层时才使用 `--all-visible`。
+   - 首选 `export --target vtube-studio`，预期生成 `.moc3`、`.model3.json` 和 `.vtube.json`。未生成有效 `.moc3` 且退出码为 2 或出现命令用法提示时，自动回退到旧 CLI，可能需要手动配置面捕。已有 `.vtube.json` 的受支持通道强制开启 `ClampInput` 与 `ClampOutput`，保留反向映射。头部 X/Y/Z 分别限 ±30/20/25，身体各轴 ±10，视线 ±0.85，双眼开合和张嘴 0～1。
+   - 默认省略可编辑的 `.cmo3`。需要时在上面的 Python 命令末尾追加 `--include-cmo3`，新版 VTS 编译成功后会额外调用 `export --target cmo3`。若已有模型，则保留旧目录。核对 `vts_export_report.json` 中的 `vtsDir`、`compiledMoc3`、`hasEditableCmo3`、`generatedFiles` 和 `warnings`。
+5. 执行 11 项严格审计并启用稳定性防呆门禁，直到拿到 **100/100** 且 `stabilityDiagnostics.warningCount == 0`：
    ```bash
-   python "<MorphoGemRoot>/scripts/live2d/audit_rig.py" --character-dir "<charDir>" --strict --json
+   python "<MorphoGemRoot>/scripts/live2d/audit_rig.py" --character-dir "<charDir>" --strict --strict-stability --json
    ```
-   若任一项未通过，按返回 JSON 中该项的 `detail` 与 `references/live2d-16-terms.md` 修复并重新打包/审计。
+   `--strict-stability` 在 4 类防呆告警（隐式弧度 `rotation`、头发进 `head_morph.overlayLayers`、光流网格雅可比倒置、躯干下手臂子骨骼未同步透视）任一命中时返回非零退出码。若任一项未通过，按返回 JSON 中该项的 `detail` 与 `references/live2d-16-terms.md` 修复并重新打包/审计。
 
 ### Step 4 · 写回 `.mgem` 并执行 CDP 9 宫格动态验收（必过关）
 
@@ -171,7 +179,7 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
    node "<MorphoGemRoot>/scripts/live2d/qa_render_studio.mjs" \
      --project "<path>" --out "<charDir>/export/qa"
    ```
-   核验返回退出码 `0`、`qa_report.json` 中 `runtimeExceptions` 与 `consoleErrors` 均为 `[]`，并读图复核 `qa_turn_9grid.png`（3×3 极限转头）、`qa_expressions_grid.png`（全快捷表情）、`qa_exploded_cel.png`（3D 亚克力拆层）与 `qa_live_mesh.png`（轮廓裁剪网格）无穿帮/撕裂/重影。
+   核验返回退出码 `0`、`qa_report.json` 中 `runtimeExceptions` 与 `consoleErrors` 均为 `[]`，并读图复核 `qa_turn_9grid.png`（3×3 极限转头）、`qa_expressions_grid.png`（全快捷表情）、`qa_stress_grid.png`（6 姿态互动压测板：对角转头近景 / 极限眼动 / 转身抬臂双袖入镜）、`qa_exploded_cel.png`（3D 亚克力拆层）与 `qa_live_mesh.png`（轮廓裁剪网格）无穿帮/撕裂/重影。
 4. 验收通过后立即完成会话并释放节点锁：
    ```bash
    node "<MorphoGemRoot>/scripts/mgem-session.mjs" complete <origin> <requestId>
@@ -189,3 +197,16 @@ description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角
 - **默认姿态出现接缝**：底层（`face_base`、`torso`）需由 `underlayer_*` 向内多补 15~30px，确保 `seamless_composite` 通过。
 - **眼球越出眼白**：确认虹膜层声明 `"clipTo": "eye_l_white"` / `"eye_r_white"` 且眼白层 `zIndex` 更小。
 - **循环待机跳帧 / 物理发散**：`loop: true` 首尾关键帧严格一致；`damping ≈ (0.5~0.7) * 2 * sqrt(stiffness)`，禁止物理反馈环。
+
+---
+
+## Production Quality & Anti-Footgun Rules（实战硬规范）
+
+> 以下 6 条来自真实 4K 角色全链路踩坑沉淀，配合 `audit_rig.py --strict-stability` 与 `qa_stress_grid.png` 自动拦截。
+
+1. **消除对角双鼻**：独立 `nose` 图层放进 `--overlay`（随头部光流平移），同时在 5 视角裸头底图（`front` / `left` / `right` / `up` / `down`）上把原画鼻子擦净并补肤，否则极限对角转头会出现重影双鼻。
+2. **头发严禁进 `--overlay`**：`hair_front` / `hair_back` / `ahoge` / `bangs` 等头发类图层严禁放进 `overlayLayers`（`build_morph.py` 与 `audit_rig.py` 均会告警）。采用光头多视角底图时，头发层同时留空于 `--baked` 与 `--overlay` 之外，由引擎原生 3D 球面发冠（`isFrontHair`）+ 弹簧物理独立驱动；仅当多视角底图本身已烘焙头发时才放进 `--baked`。若有锁骨垂发，禁止横切中段，应保留完整发束避免断层。
+3. **虹膜与睫毛分离提取**：虹膜用独立圆形/椭圆掩码提取（不沾眼白）；睫毛/眉毛/闭眼线用 `k2d_imaging.extract_dark_stroke_alpha(rgb, skin_ref, roi, dark_only=True)` 定向提取——`lum_diff <= min_lum_diff` 的纯白眼白像素被数学置 `0.0`，杜绝眼白内圈白边与眼角粘连。
+4. **手臂/袖子透视同步**：挂在 `torso` 下的手臂/袖子/外套骨骼设置 `inheritPerspective: true`（或显式共享与躯干一致的 `region` + 自身 `perspectiveX`/`perspectiveY` 绑定 + 图层 `depth` 差 `<= 0.08`，推荐 `<= 0.04`）；枢轴放在领口转折点，袖子沿袖口斜向深处做淡出，避免抬臂时肩膀断层或袖口穿帮。
+5. **小角度旋转显式声明单位**：所有小角度 `rotation` 绑定（`|outputRange| <= 1.6`）一律写 `unit: "deg"`，绕开引擎 `magnitude <= 1.6 ? v : v * DEG` 的弧度/角度隐式阈值陷阱（例如 `outputRange: [0, 1.2]` 不写 `unit` 会被当成 1.2 弧度）。
+6. **原生 4K 未遮挡区直拼 + 头光流收敛**：未遮挡区优先直拼原生 RGBA（避免二次重采样糊边）；多视角锚点避开耳朵/下颌轮廓等高噪声区；`landmarks` + SciPy 可用时优先 `--tps-only` 跳过 DIS 残差撕裂；最终必须核验 `qa_stress_grid.png`（6 姿态互动压测板）与 `qa_report.json` 的 `meshInversions` 无异常。

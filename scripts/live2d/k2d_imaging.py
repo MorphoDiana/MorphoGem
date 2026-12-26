@@ -471,6 +471,255 @@ def purify_sclera(
     return np.dstack([cleaned_rgb, alpha_u8.copy()])
 
 
+def _rgb_luma(rgb_f: np.ndarray) -> np.ndarray:
+    return 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+
+
+def _as_mask_2d(mask: np.ndarray, shape: tuple[int, int], name: str) -> np.ndarray:
+    if not isinstance(mask, np.ndarray):
+        raise ValueError(f"{name} must be a numpy ndarray")
+    m = mask
+    if m.ndim == 3 and m.shape[2] == 1:
+        m = m[:, :, 0]
+    if m.ndim == 2 and m.shape == (int(shape[0]), int(shape[1])):
+        if m.dtype == bool:
+            return m.astype(np.float32)
+        if np.issubdtype(m.dtype, np.floating):
+            return np.clip(m.astype(np.float32), 0.0, 1.0)
+        return np.clip(m.astype(np.float32) / 255.0, 0.0, 1.0)
+    raise ValueError(f"{name} shape {mask.shape} does not match image shape {shape}")
+
+
+def norm_conv_skin_fill(
+    rgba: np.ndarray,
+    hole_mask: np.ndarray,
+    *,
+    sigmas: tuple[float, ...] = (28.0, 14.0, 7.0),
+    border_erode: int = 9,
+    min_lum: float = 142.0,
+    min_r: float = 158.0,
+    min_rb: float = 14.0,
+    feather_sigma: float = 4.0,
+) -> np.ndarray:
+    """Fill skin holes with multi-scale normalized convolution of warm-skin pixels.
+
+    1. Erodes the foreground silhouette (`alpha >= 0.5`) inward by `border_erode` px so dark
+       outer head contours can never contaminate the warm-skin source mask or get erased.
+    2. Builds a warm-skin source mask (inside the eroded foreground, outside `hole_mask`, bright
+       enough `min_lum`, warm enough `min_r` / `min_rb = R - B`) so hair/outlines/eyes never bleed.
+    3. Fills the entire interior `hole_mask` by multi-scale normalized Gaussian convolution
+       (`sigmas` from coarse to fine) with soft feathered blending, then returns straight RGBA
+       with `bleed_transparent_rgb`.
+    """
+    if not isinstance(rgba, np.ndarray) or rgba.ndim != 3 or rgba.shape[2] != 4:
+        raise ValueError(f"norm_conv_skin_fill expects HxWx4 RGBA array, got {getattr(rgba, 'shape', None)}")
+    h, w = rgba.shape[:2]
+    hole_f = _as_mask_2d(hole_mask, (h, w), "hole_mask")
+    hole_bin = hole_f > 0.5
+
+    out_rgb = rgba[:, :, :3].astype(np.float32).copy()
+    alpha_in = rgba[:, :, 3].astype(np.uint8).copy()
+    if not bool(hole_bin.any()):
+        return bleed_transparent_rgb(rgba.copy())
+
+    rgb_f = out_rgb
+    lum = _rgb_luma(rgb_f)
+    r_ch = rgb_f[:, :, 0]
+    rb = rgb_f[:, :, 0] - rgb_f[:, :, 2]
+    alpha_f = alpha_in.astype(np.float32) / 255.0
+    not_hole = ~hole_bin
+
+    # Protect dark outer silhouette contours by eroding the combined foreground silhouette inward.
+    fg_union = (alpha_f >= 0.5) | hole_bin
+    erode_r = max(0, int(border_erode))
+    if erode_r > 0 and bool((~fg_union).any()):
+        k_src = 2 * erode_r + 1
+        fg_in = cv2.erode(fg_union.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_src, k_src))) > 0
+        if int((fg_in & not_hole).sum()) < 8:
+            fg_in = fg_union
+        safe_r = max(2, erode_r // 2)
+        k_safe = 2 * safe_r + 1
+        fg_safe = cv2.erode(fg_union.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_safe, k_safe))) > 0
+        core_mask = hole_bin & fg_safe
+        if not bool(core_mask.any()):
+            core_mask = hole_bin
+    else:
+        fg_in = fg_union
+        core_mask = hole_bin
+
+    def _warm_mask(mul_lum: float, mul_r: float, mul_rb: float) -> np.ndarray:
+        return (
+            fg_in
+            & not_hole
+            & (alpha_f >= 0.5)
+            & (lum >= float(min_lum) * mul_lum)
+            & (r_ch >= float(min_r) * mul_r)
+            & (rb >= float(min_rb) * mul_rb)
+        )
+
+    valid = _warm_mask(1.0, 1.0, 1.0)
+    if int(valid.sum()) < 8:
+        valid = _warm_mask(0.75, 0.75, 0.5)
+    if int(valid.sum()) < 8:
+        valid = fg_in & not_hole & (alpha_f >= 0.5)
+    if int(valid.sum()) < 8:
+        valid = not_hole & (alpha_f >= 0.5)
+    if not bool(valid.any()):
+        out = rgba.copy()
+        out[:, :, :3][core_mask] = out_rgb[core_mask].astype(np.uint8)
+        return bleed_transparent_rgb(out)
+
+    valid_f = valid.astype(np.float32)
+    valid3 = valid_f[:, :, None]
+    # Feathered blend confined strictly inside hole_f (protects surrounding contours outside the hole).
+    soft = cv2.GaussianBlur(
+        core_mask.astype(np.float32),
+        (0, 0),
+        max(0.1, float(feather_sigma)),
+    )
+    soft = np.clip(soft, 0.0, 1.0) * hole_f
+    soft = np.where(core_mask, np.maximum(soft, 0.92), soft)
+
+    sig_list = [float(s) for s in sigmas if float(s) > 0.0]
+    if not sig_list:
+        sig_list = [28.0, 14.0, 7.0]
+
+    accum = np.zeros_like(rgb_f)
+    wsum = np.zeros((h, w), dtype=np.float32)
+    # Coarse-to-fine normalized convolution: large scales fill broad holes smoothly, finer scales
+    # restore local skin shading where confidence is already high.
+    for sigma in sorted(sig_list, reverse=True):
+        num = cv2.GaussianBlur(rgb_f * valid3, (0, 0), sigma)
+        den = cv2.GaussianBlur(valid_f, (0, 0), sigma)
+        est = num / np.maximum(den[:, :, None], 1e-5)
+        if sigma == max(sig_list):
+            conf = np.clip(den / 0.02, 0.0, 1.0)
+        else:
+            conf = np.clip(den / 0.12, 0.0, 1.0) * 0.65
+        take = conf * (1.0 - wsum)
+        accum += est * take[:, :, None]
+        wsum += take
+
+    # Global fallback for deep hole interiors with near-zero Gaussian support.
+    mean_color = rgb_f[valid].mean(axis=0).reshape(1, 1, 3)
+    need_fallback = wsum < 1e-3
+    if bool(need_fallback.any()):
+        accum = np.where(need_fallback[:, :, None], mean_color, accum)
+        wsum = np.where(need_fallback, 1.0, wsum)
+    fill_rgb = np.clip(accum / np.maximum(wsum[:, :, None], 1e-5), 0.0, 255.0)
+
+    blend_w = np.clip(soft, 0.0, 1.0)[:, :, None]
+    blended_rgb = out_rgb * (1.0 - blend_w) + fill_rgb * blend_w
+    blended_rgb = np.clip(np.round(blended_rgb), 0, 255).astype(np.uint8)
+
+    # Filled holes become opaque skin; untouched pixels keep their original alpha.
+    alpha_out = np.maximum(alpha_f, np.clip(soft * 1.15, 0.0, 1.0))
+    alpha_out = np.where(core_mask & (alpha_out >= 0.35), 1.0, alpha_out)
+    alpha_u8 = np.clip(np.round(alpha_out * 255.0), 0, 255).astype(np.uint8)
+    return bleed_transparent_rgb(np.dstack([blended_rgb, alpha_u8]))
+
+
+def extract_dark_stroke_alpha(
+    rgb: np.ndarray,
+    skin_ref: np.ndarray,
+    roi_mask: np.ndarray,
+    *,
+    lo: float = 18.0,
+    hi: float = 56.0,
+    dark_only: bool = True,
+    min_lum_diff: float = 4.0,
+) -> np.ndarray:
+    """Extract a directional alpha mask for dark strokes (eyelashes / brows / closed-eye lines).
+
+    `lum_diff = ref_lum - pixel_lum`. Pixels brighter than (or within `min_lum_diff` of) the
+    skin reference — such as pure-white sclera rims — are forced to exactly `0.0` when
+    `dark_only=True`, mathematically eliminating white fringes on the inner sclera edge.
+    Returns float32 alpha in [0.0, 1.0] with the same HxW as `rgb`.
+    """
+    if not isinstance(rgb, np.ndarray) or rgb.ndim != 3 or rgb.shape[2] not in (3, 4):
+        raise ValueError(f"extract_dark_stroke_alpha expects HxWx3 RGB array, got {getattr(rgb, 'shape', None)}")
+    if not isinstance(skin_ref, np.ndarray) or skin_ref.shape[:2] != rgb.shape[:2]:
+        raise ValueError(
+            f"skin_ref shape {getattr(skin_ref, 'shape', None)} must match rgb {rgb.shape[:2]}"
+        )
+    h, w = rgb.shape[:2]
+    rgb_f = rgb[:, :, :3].astype(np.float32)
+    ref_f = skin_ref[:, :, :3].astype(np.float32)
+    lum = _rgb_luma(rgb_f)
+    ref_lum = _rgb_luma(ref_f)
+    lum_diff = ref_lum - lum
+    span = max(1e-3, float(hi) - float(lo))
+    alpha = np.clip((lum_diff - float(lo)) / span, 0.0, 1.0)
+    if dark_only:
+        alpha = np.where(lum_diff <= float(min_lum_diff), 0.0, alpha)
+    roi_f = _as_mask_2d(roi_mask, (h, w), "roi_mask")
+    return np.clip(alpha * roi_f, 0.0, 1.0).astype(np.float32)
+
+
+def clean_trapped_white_slits(
+    rgba: np.ndarray,
+    rgb_src: np.ndarray | None = None,
+    *,
+    y_min: int = 0,
+    lum_thresh: float = 208.0,
+    max_chroma: int = 20,
+) -> np.ndarray:
+    """Remove small neutral-white slits trapped between hair strands (plus their 1px white rim).
+
+    Pixels at `y < y_min` are never touched, preserving crown/top-of-head highlights.
+    Detection uses `rgb_src` (if provided) or the RGBA RGB channels, and the returned straight
+    RGBA is passed through `bleed_transparent_rgb` for halo-free compositing.
+    """
+    if not isinstance(rgba, np.ndarray) or rgba.ndim != 3 or rgba.shape[2] != 4:
+        raise ValueError(f"clean_trapped_white_slits expects HxWx4 RGBA array, got {getattr(rgba, 'shape', None)}")
+    h, w = rgba.shape[:2]
+    out = rgba.copy()
+    if rgb_src is not None:
+        if not isinstance(rgb_src, np.ndarray) or rgb_src.shape[:2] != (h, w):
+            raise ValueError(f"rgb_src shape {getattr(rgb_src, 'shape', None)} must match rgba {rgba.shape[:2]}")
+        src_f = rgb_src[:, :, :3].astype(np.float32)
+    else:
+        src_f = out[:, :, :3].astype(np.float32)
+
+    alpha_u8 = out[:, :, 3]
+    lum = _rgb_luma(src_f)
+    chroma = src_f.max(axis=2) - src_f.min(axis=2)
+    yy = np.arange(h, dtype=np.int32)[:, None]
+    eligible = yy >= int(y_min)
+    active = alpha_u8 > 0
+
+    neutral_white = eligible & active & (lum >= float(lum_thresh)) & (chroma <= float(max_chroma))
+    if not bool(neutral_white.any()):
+        return bleed_transparent_rgb(out)
+
+    # Identify small trapped white components ("slits" between strands / tiny enclosed gaps).
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(
+        neutral_white.astype(np.uint8), connectivity=8
+    )
+    # Adaptive small-area cap: small relative to the image, but always allows tiny slits.
+    max_area = max(96, int(round(h * w * 0.004)))
+    slit_mask = np.zeros((h, w), dtype=np.uint8)
+    for i in range(1, n_cc):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        comp_w = int(stats[i, cv2.CC_STAT_WIDTH])
+        comp_h = int(stats[i, cv2.CC_STAT_HEIGHT])
+        # Small or elongated-thin (slit-like) neutral white pockets.
+        is_slit = area <= max_area or (min(comp_w, comp_h) <= 3 and area <= max_area * 3)
+        if is_slit:
+            slit_mask[labels == i] = 1
+
+    clear_mask = slit_mask.copy()
+    if int(clear_mask.sum()) > 0:
+        # Also clear the 1px adjacent white anti-aliased rim around the slit.
+        grown = cv2.dilate(slit_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        rim = (grown > 0) & (slit_mask == 0) & eligible & active
+        rim &= (lum >= float(lum_thresh) - 20.0) & (chroma <= float(max_chroma) + 8.0)
+        clear_mask[rim] = 1
+
+    out[:, :, 3][clear_mask > 0] = 0
+    return bleed_transparent_rgb(out)
+
+
 def split_left_right(
     rgba: np.ndarray,
     center_x: int | float | None = None,

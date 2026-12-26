@@ -12,8 +12,8 @@ Workflow:
      (Pass `--allow-system-discovery` to explicitly opt into scanning `PATH` / standard
      system installation directories.)
   3. If `psd2live` is found and `--psd-only` is NOT set, executes:
-       `psd2live --input <psd> --output <out_dir>/vts`
-     and parses any generated `*.psd2live.json` report + summarizes `.moc3`, `.cmo3`,
+       `psd2live export <psd> --target vtube-studio --output <out_dir>/vts --name <id>`
+     and, only with --include-cmo3, requests a separate editable project. It parses any generated `*.psd2live.json` report + summarizes `.moc3`, `.cmo3`,
      `.model3.json`, and `.physics3.json` artifacts.
   4. If `psd2live` is not installed (or `--psd-only` is passed), still succeeds with
      `<characterId>-psd2live.psd` + `README_VTS_PSD2LIVE.txt` containing the open-source
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -52,8 +53,11 @@ def _configure_stdio_utf8() -> None:
 
 
 def _safe_stem(raw: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f\s]+', "_", str(raw or "character")).strip("_")
-    return cleaned[:80] or "character"
+    # One portable filename component, also used in the copyable README shell command.
+    cleaned = re.sub(r"[^\w.-]+", "_", str(raw or ""))[:80].strip("_.-")
+    if re.match(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", cleaned, re.I):
+        cleaned = "_" + cleaned[:79]
+    return cleaned or "character"
 
 
 def get_managed_psd2live_dir() -> Path:
@@ -241,9 +245,37 @@ def _assert_safe_cmd_batch_arg(value: str, label: str) -> str:
     return value
 
 
-def build_psd2live_command(bin_path: Path, psd_path: Path, vts_dir: Path) -> list[str]:
-    """Build a platform-safe subprocess argv list for `.exe`, `.bat`/`.cmd`, `.jar`, or Unix binaries."""
+def build_psd2live_command(
+    bin_path: Path,
+    psd_path: Path,
+    vts_dir: Path,
+    *,
+    target: str = "vtube-studio",
+    model_name: str | None = None,
+) -> list[str]:
+    """Build a platform-safe subprocess argv list for `.exe`, `.bat`/`.cmd`, `.jar`, or Unix binaries.
+
+    Defaults to PSD2Live's `export <psd> --target vtube-studio` workflow so the resulting folder
+    includes `.vtube.json` (parameter bindings, safe range clamps & hotkeys) and `.icon.png`.
+    Pass `target="legacy"` to invoke the older `--input <psd> --output <dir>` CLI flags.
+    """
     low = bin_path.name.lower()
+    target = target.strip().lower()
+    if target not in {"vtube-studio", "cmo3", "legacy"}:
+        raise ValueError("Unsupported PSD2Live target")
+
+    if target != "legacy" and model_name is not None:
+        if not re.fullmatch(r"\w[\w.-]{0,79}", model_name) or model_name.endswith("."):
+            raise ValueError("Unsafe model_name for PSD2Live export")
+
+    def _cli_args(psd_arg: str, vts_arg: str, name_arg: str | None) -> list[str]:
+        if target != "legacy":
+            args = ["export", psd_arg, "--target", target, "--output", vts_arg]
+            if name_arg:
+                args.extend(["--name", name_arg])
+            return args
+        return ["--input", psd_arg, "--output", vts_arg]
+
     if low.endswith(".jar"):
         # Prefer bundled JRE next to the jar if present, else system java
         bundled_java = None
@@ -256,18 +288,21 @@ def build_psd2live_command(bin_path: Path, psd_path: Path, vts_dir: Path) -> lis
                 bundled_java = str(cand)
                 break
         java_exe = bundled_java or shutil.which("java") or "java"
-        return [java_exe, "-jar", str(bin_path), "--input", str(psd_path), "--output", str(vts_dir)]
+        return [java_exe, "-jar", str(bin_path), *_cli_args(str(psd_path), str(vts_dir), model_name)]
     if os.name == "nt" and (low.endswith(".bat") or low.endswith(".cmd")):
         safe_bin = _assert_safe_cmd_batch_arg(str(bin_path), "bin_path")
         safe_psd = _assert_safe_cmd_batch_arg(str(psd_path), "psd_path")
         safe_vts = _assert_safe_cmd_batch_arg(str(vts_dir), "vts_dir")
+        safe_name = _assert_safe_cmd_batch_arg(str(model_name), "model_name") if model_name else None
         # `/d` disables AutoRun registry hooks; `/s` + `call` preserves separate quoted paths containing spaces.
-        return ["cmd.exe", "/d", "/s", "/c", "call", safe_bin, "--input", safe_psd, "--output", safe_vts]
-    return [str(bin_path), "--input", str(psd_path), "--output", str(vts_dir)]
+        return ["cmd.exe", "/d", "/s", "/c", "call", safe_bin, *_cli_args(safe_psd, safe_vts, safe_name)]
+    return [str(bin_path), *_cli_args(str(psd_path), str(vts_dir), model_name)]
 
 
 def _build_readme_text(psd_filename: str, char_id: str, hidden_warning: str = "") -> str:
-    cli_cmd = f'psd2live --input "{psd_filename}" --output "./vts"'
+    safe_id = _safe_stem(char_id)
+    cli_cmd = f'psd2live export "{psd_filename}" --target vtube-studio --output "./vts" --name "{safe_id}"'
+    cmo_cmd = f'psd2live export "{psd_filename}" --target cmo3 --output "./vts" --name "{safe_id}"'
     lines = [
         f"MorphoGem -> VTube Studio (PSD2Live) 导出说明 / Export Guide ({char_id})",
         "=" * 72,
@@ -277,7 +312,7 @@ def _build_readme_text(psd_filename: str, char_id: str, hidden_warning: str = ""
         "",
         "【一键编译为 VTube Studio 可直接导入的 .moc3 / .model3.json】",
         f"1. 下载并安装开源工具 PSD2Live：{PSD2LIVE_RELEASES_URL}",
-        "   （或将其加入系统 PATH / 设置环境变量 PSD2LIVE_BIN 指向 psd2live.exe，",
+        "   （或设置环境变量 PSD2LIVE_BIN 指向 psd2live.exe，",
         "    下次在 MorphoGem 点击导出时将自动原地编译出 .moc3 并直接打包进 ZIP！）",
         "",
         "2. 在当前解压目录打开终端，运行这一行命令：",
@@ -288,9 +323,13 @@ def _build_readme_text(psd_filename: str, char_id: str, hidden_warning: str = ""
         "   重启或刷新 VTube Studio 即可开播使用！",
         "",
         "------------------------------------------------------------------------",
+        "默认只导出运行时模型。需要可编辑 .cmo3 工程时，给 export_psd2live.py 加 --include-cmo3，或另行执行",
+        f"   {cmo_cmd}",
         "English Quick Start:",
         f"1. Download open-source PSD2Live: {PSD2LIVE_RELEASES_URL}",
         f"2. Run one command in this folder: {cli_cmd}",
+        "   The runtime omits editable .cmo3 files by default. Use --include-cmo3 with export_psd2live.py",
+        f"   or request an editable project separately with {cmo_cmd}",
         "3. Copy the generated `vts/` folder into VTube Studio's `Live2DModels/` directory.",
         "",
     ]
@@ -305,12 +344,86 @@ def _build_readme_text(psd_filename: str, char_id: str, hidden_warning: str = ""
     return "\n".join(lines)
 
 
+_VTS_OUTPUT_SAFETY_LIMITS: dict[str, tuple[float, float]] = {
+    "ParamEyeLOpen": (0.0, 1.0),
+    "ParamEyeROpen": (0.0, 1.0),
+    "ParamMouthOpenY": (0.0, 1.0),
+    "ParamAngleX": (-30.0, 30.0),
+    "ParamAngleY": (-20.0, 20.0),
+    "ParamAngleZ": (-25.0, 25.0),
+    "ParamBodyAngleX": (-10.0, 10.0),
+    "ParamBodyAngleY": (-10.0, 10.0),
+    "ParamBodyAngleZ": (-10.0, 10.0),
+    "ParamEyeBallX": (-0.85, 0.85),
+    "ParamEyeBallY": (-0.85, 0.85),
+    "ParamEyeBallLX": (-0.85, 0.85),
+    "ParamEyeBallLY": (-0.85, 0.85),
+    "ParamEyeBallRX": (-0.85, 0.85),
+    "ParamEyeBallRY": (-0.85, 0.85),
+}
+
+
+def _harden_vtube_json_clamps(vts_dir: Path) -> list[str]:
+    """Enforce ClampInput/ClampOutput and safe head/eye output limits in exported *.vtube.json files.
+
+    Prevents live webcam/iPhone face tracking from extrapolating past safe deformation bounds
+    (e.g. ParamAngleX > 30 or noisy gaze > 0.85) when `ClampOutput` defaults to false.
+    """
+    updated: list[str] = []
+    if not vts_dir.exists():
+        return updated
+    for vj_path in sorted(vts_dir.rglob("*")):
+        if not vj_path.name.lower().endswith(".vtube.json"):
+            continue
+        if not vj_path.is_file() or vj_path.is_symlink():
+            continue
+        try:
+            data = json.loads(vj_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        params = data.get("ParameterSettings")
+        if not isinstance(params, list):
+            continue
+        changed = False
+        for ps in params:
+            if not isinstance(ps, dict):
+                continue
+            out_id = str(ps.get("OutputLive2D") or "").strip()
+            limits = _VTS_OUTPUT_SAFETY_LIMITS.get(out_id)
+            if limits is None and out_id.startswith("ParamEyeBall"):
+                limits = (-0.85, 0.85)
+            if limits is not None:
+                lo_lim, hi_lim = limits
+                for key in ("ClampInput", "ClampOutput"):
+                    if ps.get(key) is not True:
+                        ps[key] = True
+                        changed = True
+                # Saturating each endpoint independently preserves inverted mappings.
+                for key, fallback in (("OutputRangeLower", lo_lim), ("OutputRangeUpper", hi_lim)):
+                    raw = ps.get(key)
+                    try:
+                        num = float(raw) if not isinstance(raw, bool) else fallback
+                    except (TypeError, ValueError, OverflowError):
+                        num = fallback
+                    bounded = min(hi_lim, max(lo_lim, num)) if math.isfinite(num) else fallback
+                    if type(raw) not in (int, float) or raw != bounded:
+                        ps[key] = bounded
+                        changed = True
+        if changed:
+            vj_path.write_text(json.dumps(data, indent=4, ensure_ascii=False) + "\n", encoding="utf-8")
+            updated.append(vj_path.relative_to(vts_dir).as_posix())
+    return updated
+
+
 def _collect_vts_artifacts(vts_dir: Path) -> tuple[dict, dict | None, list[str]]:
     artifacts: dict[str, list[str]] = {
         "moc3": [],
         "cmo3": [],
         "model3": [],
         "physics3": [],
+        "vtube": [],
         "reports": [],
         "all": [],
     }
@@ -334,7 +447,9 @@ def _collect_vts_artifacts(vts_dir: Path) -> tuple[dict, dict | None, list[str]]
             artifacts["model3"].append(rel)
         elif low.endswith(".physics3.json"):
             artifacts["physics3"].append(rel)
-        elif low.endswith(".psd2live.json"):
+        elif low.endswith(".vtube.json"):
+            artifacts["vtube"].append(rel)
+        elif low.endswith(".psd2live.json") or low.endswith(".vtube-studio.report.json"):
             artifacts["reports"].append(rel)
             if parsed_report is None:
                 try:
@@ -380,12 +495,23 @@ def _summarize_psd2live_failure(returncode: int, stderr: str, stdout: str) -> st
     return f"psd2live exited with code {returncode}: {picked}"
 
 
+def _legacy_cli_required(proc: subprocess.CompletedProcess) -> bool:
+    message = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+    return proc.returncode == 2 or bool(re.search(
+        r"\bunknown\s+command\b|\bunrecognized\b|\busage\s*:"
+        r"|(?:unknown|unexpected|unsupported|invalid|no such|unmatched)"
+        r"[^\r\n]{0,80}(?:\bexport\b|--target\b|vtube-studio|--name\b)"
+        r"|(?:required|missing)[^\r\n]{0,60}--input\b", message, re.I,
+    ))
+
+
 def export_psd2live(
     character_dir: Path,
     out_dir: Path,
     *,
     psd2live_bin: str | Path | None = None,
     psd_only: bool = False,
+    include_cmo3: bool = False,
     all_visible: bool = False,
     allow_system_discovery: bool = False,
 ) -> dict:
@@ -428,31 +554,68 @@ def export_psd2live(
         "cmo3": [],
         "model3": [],
         "physics3": [],
+        "vtube": [],
         "reports": [],
         "all": [],
     }
     psd2live_report: dict | None = None
     readme_path: Path | None = None
-    cli_cmd = f'psd2live --input "{psd_filename}" --output "./vts"'
+    cli_cmd = f'psd2live export "{psd_filename}" --target vtube-studio --output "./vts" --name "{safe_id}"'
 
     if detected_bin is not None:
         try:
             if vts_dir.is_symlink() or (vts_dir.exists() and (not vts_dir.is_dir() or any(vts_dir.iterdir()))):
-                # Repeated CLI exports must not reuse or overwrite an older model directory.
+                # Repeated CLI exports must not reuse or overwrite an older model.
                 vts_dir = Path(tempfile.mkdtemp(prefix="vts-", dir=out_dir))
                 warnings.append(f"Previous VTS files preserved. New output: {vts_dir.name}/")
             vts_dir.mkdir(parents=True, exist_ok=True)
 
-            proc = subprocess.run(
-                build_psd2live_command(detected_bin, psd_path, vts_dir),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=300,
-            )
+            def run_target(target: str) -> subprocess.CompletedProcess:
+                argv = build_psd2live_command(
+                    detected_bin, psd_path, vts_dir, target=target,
+                    model_name=None if target == "legacy" else safe_id,
+                )
+                return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                                      errors="replace", timeout=300)
+
+            proc = run_target("vtube-studio")
             artifacts, psd2live_report, rep_warns = _collect_vts_artifacts(vts_dir)
             warnings.extend(rep_warns)
+            legacy = not artifacts["moc3"] and _legacy_cli_required(proc)
+            if legacy:
+                # A partial model3 from the failed modern invocation cannot validate a legacy moc3.
+                warnings.append("Legacy PSD2Live CLI fallback. VTube Studio bindings may need manual setup.")
+                for rel in artifacts["model3"]:
+                    (vts_dir / rel).unlink()
+                proc = run_target("legacy")
+                artifacts, psd2live_report, rep_warns = _collect_vts_artifacts(vts_dir)
+                warnings.extend(rep_warns)
+
+            runtime_ok = proc.returncode == 0 and bool(artifacts["moc3"] and artifacts["model3"])
+            keep_editable = include_cmo3 and runtime_ok
+            if include_cmo3 and runtime_ok and not legacy:
+                try:
+                    editable = run_target("cmo3")
+                    if editable.returncode != 0:
+                        keep_editable = False
+                        warnings.append("Optional .cmo3 export failed: " + _summarize_psd2live_failure(
+                            editable.returncode, editable.stderr or "", editable.stdout or ""))
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    keep_editable = False
+                    warnings.append(f"Optional .cmo3 export failed: {exc}")
+                artifacts, _, _ = _collect_vts_artifacts(vts_dir)
+            # Only this run's fresh output is eligible. Some older binaries always emit .cmo3.
+            if not keep_editable:
+                for rel in list(artifacts["all"]):
+                    if rel.lower().endswith(".cmo3"):
+                        try:
+                            (vts_dir / rel).unlink()
+                        except OSError as exc:
+                            warnings.append(f"Could not remove stray .cmo3 file {rel}: {exc}")
+                        artifacts["all"].remove(rel)
+                artifacts["cmo3"].clear()
+            elif runtime_ok and not artifacts["cmo3"]:
+                warnings.append("No editable .cmo3 generated. Use a PSD2Live version supporting export --target cmo3.")
 
             # Also check if psd2live emitted *.psd2live.json next to psd_path in out_dir
             if psd2live_report is None:
@@ -467,6 +630,7 @@ def export_psd2live(
                         pass
 
             if proc.returncode == 0 and artifacts["moc3"] and artifacts["model3"]:
+                _harden_vtube_json_clamps(vts_dir)
                 compiled_moc3 = True
             elif proc.returncode == 0:
                 compile_error = "Incomplete PSD2Live output: expected non-empty .moc3 and .model3.json"
@@ -474,17 +638,6 @@ def export_psd2live(
             else:
                 compile_error = _summarize_psd2live_failure(proc.returncode, proc.stderr or "", proc.stdout or "")
                 warnings.append(compile_error)
-
-            # On failed/incomplete runs, remove any stray .cmo3 created in this run's fresh output dir.
-            if not compiled_moc3:
-                for rel in list(artifacts["all"]):
-                    if rel.lower().endswith(".cmo3"):
-                        try:
-                            (vts_dir / rel).unlink()
-                        except OSError:
-                            pass
-                        artifacts["all"].remove(rel)
-                artifacts["cmo3"].clear()
         except Exception as exc:
             compile_error = f"psd2live execution failed: {exc}"
             warnings.append(compile_error)
@@ -516,7 +669,7 @@ def export_psd2live(
         "compiledMoc3": compiled_moc3,
         "hasEditableCmo3": bool(compiled_moc3 and artifacts["cmo3"]),
         "compileError": compile_error,
-        "psdOnly": bool(psd_only or not compiled_moc3),
+        "psdOnly": not compiled_moc3,
         "psd2liveBin": str(detected_bin) if detected_bin else None,
         "psdPath": str(psd_path),
         "psdFilename": psd_filename,
@@ -546,6 +699,8 @@ def main() -> int:
     ap.add_argument("--character-dir", type=Path, default=None, help="Character folder containing rig.json")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory for PSD, report, and vts/")
     ap.add_argument("--check-status", action="store_true", help="Only report local PSD2Live detection status as JSON")
+    ap.add_argument("--include-cmo3", action="store_true",
+                    help="Also request an editable Cubism project after successful VTube Studio export")
     ap.add_argument("--psd2live-bin", type=Path, default=None, help="Explicit path to psd2live executable")
     ap.add_argument(
         "--psd-only",
@@ -600,6 +755,7 @@ def main() -> int:
             args.out_dir,
             psd2live_bin=args.psd2live_bin,
             psd_only=args.psd_only,
+            include_cmo3=args.include_cmo3,
             all_visible=args.all_visible,
             allow_system_discovery=args.allow_system_discovery,
         )

@@ -21,7 +21,7 @@ import fsSync from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -39,6 +39,9 @@ Options:
   --project <file>     Load a local .mgem project file into the session before QA
   --out <dir>          Output directory for QA PNGs and qa_report.json (default: ./qa_live2d_out)
   --demo               Force loading the built-in 2.5D demo avatar via window.__morphoLive2D.loadDemo()
+  --regression-cases <dir>  Replay every *.json bad-frame regression case inside <dir>
+  --fail-on-inversion  Exit non-zero when extreme-pose mesh triangle inversions are detected
+  MGEM_QA_OFFLINE_DEMO=1  Use local CDP pipes and read-only in-process requests for --demo only
   --browser <path>     Explicit Edge/Chrome executable path (or set env CDP_BROWSER)
   --width <px>         Browser viewport width (default: 1280)
   --height <px>        Browser viewport height (default: 900)
@@ -53,6 +56,8 @@ function parseArgs(argv) {
     project: '',
     out: '',
     demo: false,
+    regressionCases: '',
+    failOnInversion: false,
     browser: '',
     width: 1280,
     height: 900,
@@ -65,6 +70,10 @@ function parseArgs(argv) {
       opts.help = true;
     } else if (a === '--demo') {
       opts.demo = true;
+    } else if (a === '--fail-on-inversion') {
+      opts.failOnInversion = true;
+    } else if (a === '--regression-cases' && argv[i + 1]) {
+      opts.regressionCases = argv[++i];
     } else if (a === '--url' && argv[i + 1]) {
       opts.url = argv[++i];
     } else if (a === '--project' && argv[i + 1]) {
@@ -171,41 +180,96 @@ class CdpClient {
       });
     });
 
-    this.ws.addEventListener('message', ev => {
-      let msg;
-      try {
-        msg = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8'));
-      } catch {
-        return;
-      }
-      if (msg.id && this.pending.has(msg.id)) {
-        const entry = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        if (msg.error) {
-          entry.reject(Error(`CDP ${entry.method} error: ${msg.error.message || JSON.stringify(msg.error)}`));
-        } else {
-          entry.resolve(msg.result || {});
-        }
-        return;
-      }
-      if (msg.method) {
-        const cbs = this.listeners.get(msg.method);
-        if (cbs) {
-          for (const cb of cbs) {
-            try { cb(msg.params || {}); } catch {}
-          }
-        }
-      }
-    });
+    this.ws.addEventListener('message', ev => this.receive(ev.data));
+    this.ws.addEventListener('close', () => this.disconnected());
+  }
 
-    this.ws.addEventListener('close', () => {
-      for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.reject(Error('CDP WebSocket closed unexpectedly'));
+  receive(data) {
+    let msg;
+    try {
+      msg = JSON.parse(typeof data === 'string' ? data : Buffer.from(data).toString('utf8'));
+    } catch {
+      return;
+    }
+    if (msg.id && this.pending.has(msg.id)) {
+      const entry = this.pending.get(msg.id);
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) {
+        entry.reject(Error(`CDP ${entry.method} error: ${msg.error.message || JSON.stringify(msg.error)}`));
+      } else {
+        entry.resolve(msg.result || {});
       }
-      this.pending.clear();
+      return;
+    }
+    if (msg.method) {
+      const cbs = this.listeners.get(msg.method);
+      if (cbs) {
+        for (const cb of cbs) {
+          try { cb(msg.params || {}); } catch {}
+        }
+      }
+    }
+  }
+
+  disconnected() {
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(Error('CDP WebSocket closed unexpectedly'));
+    }
+    this.pending.clear();
+  }
+
+  async connectPipe(browser, server, baseUrl) {
+    const [, , , input, output] = browser.stdio;
+    let pending = '';
+    output.setEncoding('utf8');
+    output.on('data', chunk => {
+      const messages = (pending + chunk).split('\0');
+      pending = messages.pop();
+      for (const msg of messages) this.receive(msg);
     });
+    input.on('error', () => this.disconnected());
+    output.on('error', () => this.disconnected());
+    output.on('close', () => {
+      if (this.ws) this.ws.readyState = WebSocket.CLOSED;
+      this.disconnected();
+    });
+    this.ws = {
+      readyState: WebSocket.OPEN,
+      send: raw => input.write(raw + '\0'),
+      close: () => input.end(),
+    };
+    const {targetInfos} = await this.send('Target.getTargets');
+    const page = targetInfos.find(t => t.type === 'page');
+    if (!page) throw Error('Missing Chromium page target');
+    const {sessionId} = await this.send('Target.attachToTarget', {targetId: page.targetId, flatten: true});
+    this.sessionId = sessionId;
+
+    // Run the real local server handlers in process for the built-in demo.
+    // No external requests or write methods are allowed on this transport.
+    this.on('Fetch.requestPaused', ({requestId, request}) => {
+      const url = new URL(request.url);
+      if (url.origin !== new URL(baseUrl).origin || request.method !== 'GET') {
+        this.send('Fetch.failRequest', {requestId, errorReason: 'BlockedByClient'}).catch(() => {});
+        return;
+      }
+      const req = {url: url.pathname + url.search, method: 'GET', headers: {host: url.host}};
+      let responseCode = 200;
+      let responseHeaders = [];
+      server.emit('request', req, {
+        writeHead(code, headers = {}) {
+          responseCode = code;
+          responseHeaders = Object.entries(headers).map(([name, value]) => ({name, value: String(value)}));
+        },
+        end: bytes => {
+          const body = Buffer.from(bytes || '').toString('base64');
+          return this.send('Fetch.fulfillRequest', {requestId, responseCode, responseHeaders, body})
+            .catch(() => {});
+        },
+      });
+    });
+    await this.send('Fetch.enable', {patterns: [{urlPattern: '*'}]});
   }
 
   on(eventName, handler) {
@@ -225,7 +289,8 @@ class CdpClient {
         reject(Error(`CDP timeout (${timeoutMs}ms) calling ${method}`));
       }, timeoutMs);
       this.pending.set(id, {resolve, reject, timer, method});
-      this.ws.send(JSON.stringify({id, method, params}));
+      const sessionId = method === 'Browser.close' ? undefined : this.sessionId;
+      this.ws.send(JSON.stringify({id, method, params, sessionId}));
     });
   }
 
@@ -371,6 +436,8 @@ async function applyLive2DPose(
     lighting = undefined,
     castShadows = undefined,
     flipX = undefined,
+    seeThrough = undefined,
+    debugChannel = undefined,
   } = {}
 ) {
   await cdp.evalJs(`(async () => {
@@ -387,6 +454,8 @@ async function applyLive2DPose(
       ...(lighting !== undefined ? {lighting} : {}),
       ...(castShadows !== undefined ? {castShadows} : {}),
       ...(flipX !== undefined ? {flipX} : {}),
+      ...(seeThrough !== undefined ? {seeThrough} : {}),
+      ...(debugChannel !== undefined ? {debugChannel} : {}),
     })};
 
     if (typeof api.setDeterministic === 'function') {
@@ -486,6 +555,246 @@ async function composeGridInBrowser(cdp, {title, cols, rows, cellW, cellH, tiles
   return decodePngDataUrl(dataUrl);
 }
 
+async function collectMeshInversions(cdp, poseLabel) {
+  const raw = await cdp.evalJs(`(() => {
+    const api = window.__morphoLive2D || {};
+    if (typeof api.getMeshInversions !== 'function') {
+      return { available: false, totalTriangles: 0, invertedCount: 0, perLayer: [] };
+    }
+    try {
+      const r = api.getMeshInversions() || {};
+      return {
+        available: true,
+        totalTriangles: Math.max(0, Number(r.totalTriangles) || 0),
+        invertedCount: Math.max(0, Number(r.invertedCount) || 0),
+        perLayer: Array.isArray(r.perLayer) ? r.perLayer : [],
+      };
+    } catch (err) {
+      return { available: false, error: String(err && err.message || err), totalTriangles: 0, invertedCount: 0, perLayer: [] };
+    }
+  })()`).catch(() => ({available: false, totalTriangles: 0, invertedCount: 0, perLayer: []}));
+
+  const perLayer = Array.isArray(raw?.perLayer) ? raw.perLayer : [];
+  const offenders = perLayer
+    .filter(l => l && (Number(l.inverted) || 0) > 0)
+    .map(l => ({
+      layerId: String(l.layerId ?? ''),
+      total: Math.max(0, Number(l.total) || 0),
+      inverted: Math.max(0, Number(l.inverted) || 0),
+    }))
+    .sort((a, b) => b.inverted - a.inverted)
+    .slice(0, 8);
+  return {
+    pose: String(poseLabel),
+    totalTriangles: Math.max(0, Number(raw?.totalTriangles) || 0),
+    invertedCount: Math.max(0, Number(raw?.invertedCount) || 0),
+    worstLayers: offenders,
+    available: Boolean(raw?.available),
+  };
+}
+
+export function summarizeMeshInversions(perPose, failOnInversion) {
+  const poses = Array.isArray(perPose) ? perPose : [];
+  let totalTrianglesChecked = 0;
+  let totalInvertedTriangles = 0;
+  let maxInvertedInPose = 0;
+  let worstPose = null;
+  for (const p of poses) {
+    totalTrianglesChecked += p.totalTriangles;
+    totalInvertedTriangles += p.invertedCount;
+    if (p.invertedCount > maxInvertedInPose) {
+      maxInvertedInPose = p.invertedCount;
+      worstPose = p.pose;
+    }
+  }
+  const checked = poses.filter(p => p.available && p.totalTriangles > 0);
+  return {
+    totalCheckedPoses: checked.length,
+    failed: Boolean(failOnInversion && (!checked.length || checked.length !== poses.length || totalInvertedTriangles > 0)),
+    totalTrianglesChecked,
+    totalInvertedTriangles,
+    maxInvertedInPose,
+    worstPose,
+    failOnInversion: Boolean(failOnInversion),
+    perPose: poses,
+  };
+}
+
+/** Resolve `candidate` and require it to stay strictly inside `baseDir`. */
+function isInsideDir(baseDir, candidate) {
+  const base = path.resolve(baseDir);
+  const target = path.resolve(candidate);
+  const rel = path.relative(base, target);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Load every `*.json` regression case from `dir`, rejecting symlinks/traversal outside `dir`.
+ * Returns `{ cases: [{ file, name, params, ... } | { file, name, error }], errors: [] }`.
+ */
+async function loadRegressionCases(dir) {
+  const baseDir = path.resolve(dir);
+  const out = { cases: [], errors: [] };
+  let entries;
+  try {
+    entries = await fs.readdir(baseDir, {withFileTypes: true});
+  } catch (err) {
+    out.errors.push(`regression case directory unreadable: ${err?.message || err}`);
+    return out;
+  }
+  const names = entries
+    .map(e => e.name)
+    .filter(n => n.toLowerCase().endsWith('.json'))
+    .sort((a, b) => a.localeCompare(b));
+  for (const name of names) {
+    const candidate = path.join(baseDir, name);
+    if (!isInsideDir(baseDir, candidate)) {
+      out.cases.push({file: name, name, error: 'regression case path escapes case directory'});
+      continue;
+    }
+    let stat;
+    try {
+      stat = await fs.stat(candidate);
+      const real = await fs.realpath(candidate);
+      if (!isInsideDir(baseDir, real)) {
+        out.cases.push({file: name, name, error: 'regression case symlink escapes case directory'});
+        continue;
+      }
+    } catch (err) {
+      out.cases.push({file: name, name, error: `cannot stat regression case: ${err?.message || err}`});
+      continue;
+    }
+    if (!stat.isFile()) {
+      out.cases.push({file: name, name, error: 'regression case is not a regular file'});
+      continue;
+    }
+    let parsed;
+    try {
+      const rawText = await fs.readFile(candidate, 'utf8');
+      // Windows editors/PowerShell often emit a UTF-8 BOM; strip it before parsing.
+      parsed = JSON.parse(rawText.replace(/^\uFEFF/, ''));
+    } catch (err) {
+      out.cases.push({file: name, name, error: `invalid JSON: ${err?.message || err}`});
+      continue;
+    }
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    list.forEach((item, idx) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        out.cases.push({file: name, name: `${name}#${idx + 1}`, error: 'regression case must be a JSON object'});
+        return;
+      }
+      out.cases.push({...item, file: name, name: String(item.name || name.replace(/\.json$/i, ''))});
+    });
+  }
+  return out;
+}
+
+export async function runRegressionCases(cdp, loadedCases) {
+  const results = [];
+  for (const c of loadedCases) {
+    const name = String(c.name || c.file || 'case');
+    if (c.error) {
+      results.push({
+        name,
+        file: c.file || null,
+        passed: false,
+        error: c.error,
+        expectLayers: [],
+        forbidLayers: [],
+        missingLayers: [],
+        forbiddenHitLayers: [],
+        hits: [],
+      });
+      continue;
+    }
+    const params = c.params && typeof c.params === 'object' && !Array.isArray(c.params) ? c.params : {};
+    const viewMode = typeof c.viewMode === 'string' && c.viewMode ? c.viewMode : 'stage';
+    const expressionId = c.expressionId === undefined ? null : c.expressionId;
+    const minAlphaRaw = c.minAlpha === undefined || c.minAlpha === null ? NaN : Number(c.minAlpha);
+    const minAlpha = Number.isFinite(minAlphaRaw) ? Math.max(0, minAlphaRaw) : 0.05;
+    const point = Array.isArray(c.point) && c.point.length === 2 ? [Number(c.point[0]), Number(c.point[1])] : null;
+    const expectLayers = Array.isArray(c.expectLayers) ? c.expectLayers.map(String) : [];
+    const forbidLayers = Array.isArray(c.forbidLayers) ? c.forbidLayers.map(String) : [];
+    if (!point || !Number.isFinite(point[0]) || !Number.isFinite(point[1])) {
+      results.push({
+        name,
+        file: c.file || null,
+        passed: false,
+        error: 'regression case requires a numeric "point": [x, y]',
+        expectLayers,
+        forbidLayers,
+        missingLayers: expectLayers,
+        forbiddenHitLayers: [],
+        hits: [],
+      });
+      continue;
+    }
+    try {
+      await applyLive2DPose(cdp, {
+        params,
+        viewMode,
+        expressionId,
+        ...(c.seeThrough !== undefined ? {seeThrough: Boolean(c.seeThrough)} : {}),
+        ...(typeof c.debugChannel === 'string' ? {debugChannel: c.debugChannel} : {}),
+        ...(c.flipX !== undefined ? {flipX: Boolean(c.flipX)} : {}),
+      });
+      const hitsRaw = await cdp.evalJs(`(() => {
+        const api = window.__morphoLive2D || {};
+        if (typeof api.pickLayersAtPoint !== 'function') throw Error('Layer picker unavailable');
+        return api.pickLayersAtPoint(${point[0]}, ${point[1]});
+      })()`);
+      if (!Array.isArray(hitsRaw)) throw Error('Invalid layer picker result');
+      const hits = hitsRaw
+        .map(h => ({
+          layerId: String(h?.layerId ?? ''),
+          name: String(h?.name ?? h?.layerId ?? ''),
+          zIndex: Number(h?.zIndex) || 0,
+          alpha: Number(h?.alpha) || 0,
+        }))
+        .filter(h => h.layerId && h.alpha >= minAlpha);
+      const hitIds = new Set(hits.map(h => h.layerId));
+      const missingLayers = expectLayers.filter(id => !hitIds.has(id));
+      const forbiddenHitLayers = forbidLayers.filter(id => hitIds.has(id));
+      const passed = missingLayers.length === 0 && forbiddenHitLayers.length === 0;
+      results.push({
+        name,
+        file: c.file || null,
+        passed,
+        point,
+        minAlpha,
+        expressionId,
+        viewMode,
+        expectLayers,
+        forbidLayers,
+        missingLayers,
+        forbiddenHitLayers,
+        hits,
+        ...(passed ? {} : {error: 'layer hit assertions failed'}),
+      });
+    } catch (err) {
+      results.push({
+        name,
+        file: c.file || null,
+        passed: false,
+        error: err?.message || String(err),
+        point,
+        expectLayers,
+        forbidLayers,
+        missingLayers: expectLayers,
+        forbiddenHitLayers: [],
+        hits: [],
+      });
+    }
+  }
+  const passed = results.filter(r => r.passed).length;
+  return {
+    total: results.length,
+    passed,
+    failed: results.length - passed,
+    results,
+  };
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
@@ -555,12 +864,16 @@ async function main() {
     }
 
     // 3. Launch headless Edge/Chrome with SwiftShader WebGL2 & remote debugging
-    const cdpPort = await getFreePort();
+    const offlineDemo = opts.demo && !opts.url && !opts.project && process.env.MGEM_QA_OFFLINE_DEMO === '1';
+    const cdpPort = offlineDemo ? null : await getFreePort();
     userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-qa-cdp-'));
     const launchArgs = [
-      `--remote-debugging-port=${cdpPort}`,
+      offlineDemo ? '--remote-debugging-pipe' : `--remote-debugging-port=${cdpPort}`,
       `--user-data-dir=${userDataDir}`,
       '--headless=new',
+      // Some Windows test hosts cannot launch a separate software GPU process.
+      ...(offlineDemo
+        ? ['--in-process-gpu', '--single-process', '--disable-background-networking', '--js-flags=--jitless'] : []),
       '--enable-webgl',
       '--use-gl=angle',
       '--use-angle=swiftshader',
@@ -575,12 +888,24 @@ async function main() {
     ];
     browserProc = spawn(browserExe, launchArgs, {
       windowsHide: true,
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: offlineDemo ? ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'ignore', 'pipe'],
     });
+    // Drain stderr so an unread pipe can never block the browser, and keep a spawn 'error'
+    // listener attached so ENOENT/EACCES surfaces as a rejected launch instead of crashing Node.
+    if (browserProc.stderr) browserProc.stderr.resume();
+    const spawnFailure = new Promise((_, reject) => {
+      browserProc.once('error', err => reject(Error(`Failed to launch browser (${browserExe}): ${err?.message || err}`)));
+    });
+    spawnFailure.catch(() => {});
 
-    const wsUrl = await waitForCdpTarget(cdpPort, 15000);
-    cdp = new CdpClient(wsUrl);
-    await cdp.connect(10000);
+    if (offlineDemo) {
+      cdp = new CdpClient(null);
+      await Promise.race([cdp.connectPipe(browserProc, tempServer, baseUrl), spawnFailure]);
+    } else {
+      const wsUrl = await Promise.race([waitForCdpTarget(cdpPort, 15000), spawnFailure]);
+      cdp = new CdpClient(wsUrl);
+      await cdp.connect(10000);
+    }
 
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
@@ -700,6 +1025,7 @@ async function main() {
     const turnAnglesX = [-26, 0, 26];
     const turnAnglesY = [18, 0, -18];
     const turnTiles = [];
+    const meshInversionPoses = [];
     for (const ay of turnAnglesY) {
       for (const ax of turnAnglesX) {
         const az = ax < 0 ? -6 : ax > 0 ? 6 : 0;
@@ -720,6 +1046,9 @@ async function main() {
           panY: closeupCam.panY,
           expressionId: null,
         });
+        meshInversionPoses.push(
+          await collectMeshInversions(cdp, `turn:AngleX=${ax},AngleY=${ay},AngleZ=${az}`)
+        );
         const frameUrl = await captureStageFrameDataUrl(cdp);
         const label = `X:${ax >= 0 ? '+' : ''}${ax}°  Y:${ay >= 0 ? '+' : ''}${ay}°  Z:${az >= 0 ? '+' : ''}${az}°`;
         turnTiles.push({label, dataUrl: frameUrl});
@@ -769,6 +1098,9 @@ async function main() {
           panY: closeupCam.panY,
           expressionId: expr.id,
         });
+        meshInversionPoses.push(
+          await collectMeshInversions(cdp, `expression:${expr.id}`)
+        );
         const frameUrl = await captureStageFrameDataUrl(cdp);
         exprTiles.push({label: `${expr.name} (${expr.id})`, dataUrl: frameUrl});
       }
@@ -783,6 +1115,7 @@ async function main() {
         panY: closeupCam.panY,
         expressionId: null,
       });
+      meshInversionPoses.push(await collectMeshInversions(cdp, 'expression:neutral'));
       const frameUrl = await captureStageFrameDataUrl(cdp);
       exprTiles.push({label: 'Neutral (no expressions declared)', dataUrl: frameUrl});
     }
@@ -799,6 +1132,83 @@ async function main() {
       tiles: exprTiles,
     });
     await fs.writeFile(exprGridPath, exprGridBuf);
+
+    // 6b. Capture 6-pose interactive stress grid (3x2) -> qa_stress_grid.png
+    // Covers diagonal mid-turn close-ups, eye-gaze extremes, and torso+arm shoulder framing.
+    const bodyCam = await cdp.evalJs(`(() => {
+      const s = window.__morphoLive2D?.getRigSummary?.();
+      const cw = s?.canvas?.width || 1024;
+      const ch = s?.canvas?.height || 1024;
+      const hr = s?.headRegion;
+      if (hr && hr.height > 10) {
+        const targetSpan = Math.max(hr.height * 4.4, hr.width * 4.6);
+        const zoom = Math.min(2.2, Math.max(0.92, (ch * 1.12) / targetSpan));
+        const bodyCx = hr.x + hr.width * 0.5;
+        const bodyCy = Math.min(ch * 0.55, hr.y + hr.height * 1.55);
+        return { zoom, panX: bodyCx - cw * 0.5, panY: bodyCy - ch * 0.5 };
+      }
+      return { zoom: 0.92, panX: 0, panY: 0 };
+    })()`).catch(() => ({zoom: 0.92, panX: 0, panY: 0}));
+    const stressPoses = [
+      {
+        label: 'Diag Mid R-Up',
+        params: {ParamAngleX: 15, ParamAngleY: 10, ParamAngleZ: 3, ParamEyeLOpen: 1, ParamEyeROpen: 1, ParamMouthOpenY: 0},
+        cam: closeupCam,
+      },
+      {
+        label: 'Diag Mid L-Up',
+        params: {ParamAngleX: -15, ParamAngleY: 10, ParamAngleZ: -3, ParamEyeLOpen: 1, ParamEyeROpen: 1, ParamMouthOpenY: 0},
+        cam: closeupCam,
+      },
+      {
+        label: 'Gaze Right',
+        params: {ParamAngleX: 12, ParamAngleY: 0, ParamAngleZ: 2, ParamEyeBallX: 0.9, ParamEyeLOpen: 1, ParamEyeROpen: 1},
+        cam: closeupCam,
+      },
+      {
+        label: 'Gaze Left',
+        params: {ParamAngleX: -12, ParamAngleY: 0, ParamAngleZ: -2, ParamEyeBallX: -0.9, ParamEyeLOpen: 1, ParamEyeROpen: 1},
+        cam: closeupCam,
+      },
+      {
+        label: 'Body L + Arm Out',
+        params: {ParamAngleX: -24, ParamBodyAngleX: -10, ParamBodyAngleY: 4, ParamArmLA: -1, ParamArmRA: -1, ParamEyeLOpen: 1, ParamEyeROpen: 1},
+        cam: bodyCam,
+      },
+      {
+        label: 'Body R + Arm Out',
+        params: {ParamAngleX: 24, ParamBodyAngleX: 10, ParamBodyAngleY: 4, ParamArmLA: -1, ParamArmRA: -1, ParamEyeLOpen: 1, ParamEyeROpen: 1},
+        cam: bodyCam,
+      },
+    ];
+    const stressTiles = [];
+    for (const sp of stressPoses) {
+      await applyLive2DPose(cdp, {
+        params: sp.params,
+        viewMode: 'stage',
+        lighting: true,
+        castShadows: true,
+        zoom: sp.cam.zoom,
+        panX: sp.cam.panX,
+        panY: sp.cam.panY,
+        expressionId: null,
+      });
+      meshInversionPoses.push(
+        await collectMeshInversions(cdp, `stress:${sp.label}:AngleX=${sp.params.ParamAngleX}`)
+      );
+      const frameUrl = await captureStageFrameDataUrl(cdp);
+      stressTiles.push({label: sp.label, dataUrl: frameUrl});
+    }
+    const stressGridPath = path.join(outDir, 'qa_stress_grid.png');
+    const stressGridBuf = await composeGridInBrowser(cdp, {
+      title: `MorphoGem 2.5D QA — 6-Pose Interactive Stress Grid`,
+      cols: 3,
+      rows: 2,
+      cellW: 360,
+      cellH: 400,
+      tiles: stressTiles,
+    });
+    await fs.writeFile(stressGridPath, stressGridBuf);
 
     // 7. Capture viewMode: 'exploded' (3D acrylic cel-film depth peel, full-body framing)
     await applyLive2DPose(cdp, {
@@ -827,7 +1237,26 @@ async function main() {
     const meshUrl = await captureStageFrameDataUrl(cdp);
     await fs.writeFile(meshPath, decodePngDataUrl(meshUrl));
 
-    // 9. Collect hook console errors & build final QA report
+    // 9. Replay bad-frame regression cases (optional)
+    let regressionCases = null;
+    if (opts.regressionCases) {
+      const loaded = await loadRegressionCases(opts.regressionCases);
+      const run = await runRegressionCases(cdp, loaded.cases);
+      regressionCases = {
+        dir: path.resolve(opts.regressionCases),
+        total: run.total,
+        passed: run.passed,
+        failed: run.failed,
+        loadErrors: loaded.errors,
+        results: run.results,
+      };
+    }
+
+    const meshInversions = summarizeMeshInversions(meshInversionPoses, opts.failOnInversion);
+    const regressionFailed = Boolean(regressionCases && (regressionCases.failed > 0 || regressionCases.loadErrors.length > 0));
+    const inversionFailed = meshInversions.failed;
+
+    // 10. Collect hook console errors & build final QA report
     const hookConsoleErrors = await cdp.evalJs(`(() => {
       const api = window.__morphoLive2D;
       if (api && typeof api.getConsoleErrors === 'function') {
@@ -855,9 +1284,11 @@ async function main() {
 
     const allConsoleErrors = [...new Set([...cdpConsoleErrors, ...hookConsoleErrors])];
     const hasErrors = runtimeExceptions.length > 0 || allConsoleErrors.length > 0;
+    const reportOk = !hasErrors && !regressionFailed && !inversionFailed;
 
     const report = {
-      ok: !hasErrors,
+      ok: reportOk,
+      offlineDemo,
       startedAt,
       finishedAt: new Date().toISOString(),
       url: baseUrl,
@@ -868,10 +1299,13 @@ async function main() {
       outputs: {
         turn9Grid: turnGridPath,
         expressionsGrid: exprGridPath,
+        stressGrid: stressGridPath,
         explodedCel: explodedPath,
         liveMesh: meshPath,
       },
       expressionsCaptured: exprTiles.length,
+      meshInversions,
+      regressionCases,
       runtimeExceptions,
       consoleErrors: allConsoleErrors,
     };
@@ -879,7 +1313,7 @@ async function main() {
     const reportPath = path.join(outDir, 'qa_report.json');
     await fs.writeFile(reportPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
     console.log(JSON.stringify({...report, reportPath}, null, 2));
-    return hasErrors ? 2 : 0;
+    return !reportOk ? 2 : 0;
   } catch (err) {
     const failReport = {
       ok: false,
@@ -897,10 +1331,42 @@ async function main() {
     console.log(JSON.stringify(failReport, null, 2));
     return 2;
   } finally {
-    if (cdp) await cdp.close().catch(() => {});
-    if (browserProc && !browserProc.killed) {
-      try { browserProc.kill(); } catch {}
+    // 1) Ask the browser to shut down cleanly over CDP (bounded 3000ms), then close the socket.
+    if (cdp) {
+      try {
+        await Promise.race([
+          cdp.send('Browser.close', {}, 3000).catch(() => {}),
+          sleep(3000),
+        ]);
+      } catch {}
+      await cdp.close().catch(() => {});
     }
+    // 2) Wait briefly, then kill any surviving browser process tree (Windows: taskkill /T /F /PID).
+    await sleep(350);
+    const procAlive = () => {
+      if (!browserProc || !browserProc.pid) return false;
+      if (browserProc.exitCode !== null || browserProc.signalCode !== null) return false;
+      try {
+        process.kill(browserProc.pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (procAlive()) {
+      if (process.platform === 'win32') {
+        try {
+          spawnSync('taskkill', ['/T', '/F', '/PID', String(browserProc.pid)], {
+            windowsHide: true,
+            stdio: 'ignore',
+            timeout: 8000,
+          });
+        } catch {}
+      } else {
+        try { browserProc.kill('SIGKILL'); } catch {}
+      }
+    }
+    await sleep(150);
     if (tempServer) {
       await new Promise(resolve => tempServer.close(() => resolve()));
     }
@@ -913,6 +1379,6 @@ async function main() {
   }
 }
 
-main().then(code => {
-  process.exit(code);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().then(code => process.exit(code));
+}

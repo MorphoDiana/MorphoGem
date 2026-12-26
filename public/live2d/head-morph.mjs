@@ -23,6 +23,11 @@ export function validateHeadMorphData(data) {
     throw new Error('Invalid head_morph.json: missing bbox or meshGrid');
   }
   const [cols, rows] = data.meshGrid;
+  const { x, y, width, height } = data.bbox;
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0 ||
+      ![cols, rows].every(n => Number.isSafeInteger(n) && n > 0)) {
+    throw new Error('Invalid head_morph.json: invalid bbox or meshGrid');
+  }
   const expectedLen = (cols + 1) * (rows + 1) * 2;
   if (!data.views || typeof data.views !== 'object') {
     throw new Error('Invalid head_morph.json: missing views');
@@ -36,6 +41,9 @@ export function validateHeadMorphData(data) {
     }
     if (view.revFlow && (!Array.isArray(view.revFlow) || view.revFlow.length !== expectedLen)) {
       throw new Error(`Invalid head_morph.json: view "${name}" revFlow does not match ${cols}x${rows} grid`);
+    }
+    if (!view.fwdFlow.every(Number.isFinite) || (view.revFlow && !view.revFlow.every(Number.isFinite))) {
+      throw new Error('Invalid head_morph.json: non-finite flow');
     }
     validViewCount++;
   }
@@ -211,10 +219,21 @@ export class MultiViewHeadMorph {
   /**
    * Bilinear sample of optical-flow displacement at a rest-pose canvas coordinate.
    * Keeps overlayLayers (eyes/mouth/brows/accessories) locked onto the morphed head surface.
+   * Inside `bbox` the displacement is 100% exact; outside `bbox` it smoothly tapers to zero over
+   * `HEAD_MORPH_PADDING` px (smoothstep) so vertices far outside the head are never clamped/pulled.
    */
   sampleFlowDisplacement(canvasX, canvasY) {
     if (this.alpha <= 0.001) return { dx: 0, dy: 0 };
     const { x, y, width, height } = this.bbox;
+    const dxOut = Math.max(x - canvasX, 0, canvasX - (x + width));
+    const dyOut = Math.max(y - canvasY, 0, canvasY - (y + height));
+    let falloff = 1;
+    if (dxOut > 0 || dyOut > 0) {
+      const outDist = Math.hypot(dxOut, dyOut);
+      if (outDist >= HEAD_MORPH_PADDING) return { dx: 0, dy: 0 };
+      falloff = 1 - smoothstep(0, HEAD_MORPH_PADDING, outDist);
+      if (falloff <= 0) return { dx: 0, dy: 0 };
+    }
     const [cols, rows] = this.meshGrid;
     const gx = clamp(((canvasX - x) / Math.max(1, width)) * cols, 0, cols);
     const gy = clamp(((canvasY - y) / Math.max(1, height)) * rows, 0, rows);
@@ -233,8 +252,8 @@ export class MultiViewHeadMorph {
     const hFlow = this.data.views[this.horizontal]?.fwdFlow || this.zeroFlow;
     const vFlow = this.data.views[this.vertical]?.fwdFlow || this.zeroFlow;
     return {
-      dx: this.wH * sample(hFlow, 0) + this.wV * sample(vFlow, 0),
-      dy: this.wH * sample(hFlow, 1) + this.wV * sample(vFlow, 1),
+      dx: falloff * (this.wH * sample(hFlow, 0) + this.wV * sample(vFlow, 0)),
+      dy: falloff * (this.wH * sample(hFlow, 1) + this.wV * sample(vFlow, 1)),
     };
   }
 }

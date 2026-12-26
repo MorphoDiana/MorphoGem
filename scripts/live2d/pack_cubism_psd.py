@@ -9,10 +9,12 @@ and optionally renders a composite check PNG.
 Presets:
   * `standard` (default): Grouped bottom-to-top folders by `group` (lowest `zIndex` first),
     layer names use `cubismId` (falling back to `id`). 100% Kinetic2D Rig Contract v1.0.
-  * `psd2live`: Flat top-level pixel layers (best recognition rate for PSD2Live auto-rigging),
-    mapping common Live2D layer IDs to canonical PSD2Live English names (`Face`, `EyeWhite_R`,
-    `EyeBall_R`, `EyelidSkin_R`, `Mouth`, `MouthOpen`, `HairFront`, `HairBack`, etc.).
-    Warns via `hiddenLayerWarning` when differential layers are hidden unless `--all-visible`.
+  * `psd2live`: Flat top-level pixel layers (canonical names for PSD2Live auto-rigging),
+    mapping common Live2D layer IDs to official PSD2Live `PSD_LAYER_SPEC` names (`face`,
+    `eyewhite_r`, `irides_r`, `eyelash_r`, `eye close_r`, `mouth close`, `mouth open`,
+    `tongue`, `front hair`, `back hair`, `topwear`, `bottomwear`, `handwear_r`, `facedetail`).
+    Filters out rest-invisible MorphoGem-only auxiliary differential variants (e.g. `eye_*_smile`,
+    `mouth_o`) unless `--all-visible`, preventing permanent `unknown` ghost overlays in `.moc3`.
 
 Graceful degradation: if `psd-tools` is not installed, emits a clean, actionable JSON error
 with the install command instead of crashing on import.
@@ -27,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections import OrderedDict
@@ -54,114 +57,270 @@ except ImportError:
     _BLEND_MODES = {}
 
 
+# Official PSD2Live layer-name mapping (matches PSD2Live `docs/zh/spec/PSD_LAYER_SPEC.md`).
+# Critical: `irides_r/l` (NOT `EyeBall_R/L`), spaces in `front hair` / `back hair` / `eye close_r` /
+# `mouth open` / `mouth close`, `topwear` / `bottomwear` / `handwear_r/l`, `facedetail`, `tongue`.
 PSD2LIVE_EXACT_MAP: dict[str, str] = {
-    "hair_back": "HairBack",
-    "hair_back_r": "HairBack_R",
-    "hair_back_l": "HairBack_L",
-    "twintail_r": "HairBack_R",
-    "twintail_l": "HairBack_L",
-    "face_base": "Face",
-    "face": "Face",
-    "head_base": "Face",
-    "neck": "Neck",
-    "torso": "Body",
-    "torso_clean": "Body",
-    "body": "Body",
-    "body_base": "Body",
-    "body_core": "Body",
-    "ear_r": "Ear_R",
-    "ear_l": "Ear_L",
-    "leg_r": "Leg_R",
-    "leg_l": "Leg_L",
-    "legs": "Legs",
-    "eye_r_white": "EyeWhite_R",
-    "eye_l_white": "EyeWhite_L",
-    "eye_r_sclera": "EyeWhite_R",
-    "eye_l_sclera": "EyeWhite_L",
-    "eye_r_iris": "EyeBall_R",
-    "eye_l_iris": "EyeBall_L",
-    "eye_r_pupil": "EyeBall_R",
-    "eye_l_pupil": "EyeBall_L",
-    "eye_r_ball": "EyeBall_R",
-    "eye_l_ball": "EyeBall_L",
-    "eye_r_highlight": "EyeHighlight_R",
-    "eye_l_highlight": "EyeHighlight_L",
-    "eye_r_lash": "EyeLash_R",
-    "eye_l_lash": "EyeLash_L",
-    "eye_r_eyelash": "EyeLash_R",
-    "eye_l_eyelash": "EyeLash_L",
-    "eye_r_upper_lid": "EyeLash_R",
-    "eye_l_upper_lid": "EyeLash_L",
-    "eye_r_lid": "EyeLash_R",
-    "eye_l_lid": "EyeLash_L",
-    "eye_r_closed": "EyeClose_R",
-    "eye_l_closed": "EyeClose_L",
-    "eye_r_close": "EyeClose_R",
-    "eye_l_close": "EyeClose_L",
-    "eye_r_smile": "EyeSmile_R",
-    "eye_l_smile": "EyeSmile_L",
-    "eye_r_squint": "EyeSmile_R",
-    "eye_l_squint": "EyeSmile_L",
-    "eye_r_happy": "EyeSmile_R",
-    "eye_l_happy": "EyeSmile_L",
-    "eyelid_skin_r": "EyelidSkin_R",
-    "eyelid_skin_l": "EyelidSkin_L",
-    "eye_r_eyelid_skin": "EyelidSkin_R",
-    "eye_l_eyelid_skin": "EyelidSkin_L",
-    "brow_r": "Brow_R",
-    "brow_l": "Brow_L",
-    "eyebrow_r": "Brow_R",
-    "eyebrow_l": "Brow_L",
-    "nose": "Nose",
-    "mouth_closed": "Mouth",
-    "mouth_neutral": "Mouth",
-    "mouth": "Mouth",
-    "mouth_a": "MouthOpen",
-    "mouth_open": "MouthOpen",
-    "mouth_o": "MouthO",
-    "mouth_i": "MouthI",
-    "mouth_u": "MouthU",
-    "mouth_e": "MouthE",
-    "mouth_smile": "MouthSmile",
-    "hair_front": "HairFront",
-    "bangs": "HairFront",
-    "hair_side_r": "HairSide_R",
-    "hair_side_l": "HairSide_L",
-    "blush": "Cheek",
-    "cheek": "Cheek",
-    "cheeks": "Cheek",
-    "blush_r": "Cheek_R",
-    "blush_l": "Cheek_L",
-    "cheek_r": "Cheek_R",
-    "cheek_l": "Cheek_L",
-    "ahoge": "Ahoge",
-    "tail": "Tail",
-    "wing_r": "Wing_R",
-    "wing_l": "Wing_L",
+    "hair_back": "back hair",
+    "hair_back_r": "back hair_r",
+    "hair_back_l": "back hair_l",
+    "twintail_r": "back hair_r",
+    "twintail_l": "back hair_l",
+    "face_base": "face",
+    "face": "face",
+    "head_base": "face",
+    "neck": "neck",
+    "torso": "topwear",
+    "torso_clean": "topwear",
+    "body": "topwear",
+    "body_base": "topwear",
+    "body_core": "topwear",
+    "topwear": "topwear",
+    "skirt": "bottomwear",
+    "skirt_legs": "bottomwear",
+    "bottomwear": "bottomwear",
+    "ear_r": "ears_r",
+    "ear_l": "ears_l",
+    "earring_r": "earwear_r",
+    "earring_l": "earwear_l",
+    "earwear_r": "earwear_r",
+    "earwear_l": "earwear_l",
+    "leg_r": "legwear_r",
+    "leg_l": "legwear_l",
+    "legs": "legwear",
+    "foot_r": "footwear_r",
+    "foot_l": "footwear_l",
+    "eye_r_white": "eyewhite_r",
+    "eye_l_white": "eyewhite_l",
+    "eye_r_sclera": "eyewhite_r",
+    "eye_l_sclera": "eyewhite_l",
+    "eye_r_iris": "irides_r",
+    "eye_l_iris": "irides_l",
+    "eye_r_pupil": "irides_r",
+    "eye_l_pupil": "irides_l",
+    "eye_r_ball": "irides_r",
+    "eye_l_ball": "irides_l",
+    "eye_r_highlight": "irides highlight_r",
+    "eye_l_highlight": "irides highlight_l",
+    "eye_r_lash": "eyelash_r",
+    "eye_l_lash": "eyelash_l",
+    "eye_r_eyelash": "eyelash_r",
+    "eye_l_eyelash": "eyelash_l",
+    "eye_r_upper_lid": "eyelash_r",
+    "eye_l_upper_lid": "eyelash_l",
+    "eye_r_lid": "eyelash_r",
+    "eye_l_lid": "eyelash_l",
+    "eye_r_lower_lash": "eyelash lower_r",
+    "eye_l_lower_lash": "eyelash lower_l",
+    "eye_r_lash_lower": "eyelash lower_r",
+    "eye_l_lash_lower": "eyelash lower_l",
+    "eye_r_crease": "eyelash lid_r",
+    "eye_l_crease": "eyelash lid_l",
+    "eye_r_double_lid": "eyelash lid_r",
+    "eye_l_double_lid": "eyelash lid_l",
+    "eye_r_eyelid_crease": "eyelash lid_r",
+    "eye_l_eyelid_crease": "eyelash lid_l",
+    "eye_r_lid_shadow": "eyelash shadow_r",
+    "eye_l_lid_shadow": "eyelash shadow_l",
+    "eye_r_closed": "eye close_r",
+    "eye_l_closed": "eye close_l",
+    "eye_r_close": "eye close_r",
+    "eye_l_close": "eye close_l",
+    "eye_r_smile": "eye_smile_r",
+    "eye_l_smile": "eye_smile_l",
+    "eye_r_squint": "eye_smile_r",
+    "eye_l_squint": "eye_smile_l",
+    "eye_r_happy": "eye_smile_r",
+    "eye_l_happy": "eye_smile_l",
+    "eyelid_skin_r": "eyelash eye-detail_r",
+    "eyelid_skin_l": "eyelash eye-detail_l",
+    "eye_r_eyelid_skin": "eyelash eye-detail_r",
+    "eye_l_eyelid_skin": "eyelash eye-detail_l",
+    "brow_r": "eyebrow_r",
+    "brow_l": "eyebrow_l",
+    "eyebrow_r": "eyebrow_r",
+    "eyebrow_l": "eyebrow_l",
+    "nose": "nose",
+    "mouth_closed": "mouth",
+    "mouth_neutral": "mouth",
+    "mouth": "mouth",
+    "mouth_a": "mouth open",
+    "mouth_open": "mouth open",
+    "mouth_cavity": "mouth open",
+    "mouth_tongue": "tongue",
+    "tongue": "tongue",
+    "mouth_teeth_upper": "tooth-t",
+    "teeth_upper": "tooth-t",
+    "tooth_t": "tooth-t",
+    "mouth_teeth_lower": "tooth-b",
+    "teeth_lower": "tooth-b",
+    "tooth_b": "tooth-b",
+    "mouth_o": "mouth_o",
+    "mouth_i": "mouth_i",
+    "mouth_u": "mouth_u",
+    "mouth_e": "mouth_e",
+    "mouth_smile": "mouth_smile",
+    "hair_front": "front hair",
+    "bangs": "front hair",
+    "hair_side_r": "front hair side_r",
+    "hair_side_l": "front hair side_l",
+    "ahoge": "front hair 2",
+    "blush": "facedetail",
+    "cheek": "facedetail",
+    "cheeks": "facedetail",
+    "blush_r": "facedetail_r",
+    "blush_l": "facedetail_l",
+    "cheek_r": "facedetail_r",
+    "cheek_l": "facedetail_l",
+    "hat": "headwear",
+    "headwear": "headwear",
+    "glasses": "eyewear",
+    "eyewear": "eyewear",
+    "scarf": "neckwear",
+    "collar": "neckwear",
+    "neckwear": "neckwear",
+    "tail": "tail",
+    "wing_r": "wings_r",
+    "wing_l": "wings_l",
 }
 
+# MorphoGem-only auxiliary differential variants not recognized as native PSD2Live tags.
+# When invisible at default rest parameters (opacity ~= 0 or defaultVisible=False), skipping
+# them in `--preset psd2live` prevents PSD2Live from baking them as permanent `unknown` overlays.
+_PSD2LIVE_AUX_DIFF_IDS: set[str] = {
+    "eye_r_smile",
+    "eye_l_smile",
+    "eye_r_squint",
+    "eye_l_squint",
+    "eye_r_happy",
+    "eye_l_happy",
+    "mouth_o",
+    "mouth_i",
+    "mouth_u",
+    "mouth_e",
+    "mouth_smile",
+}
 
-def map_psd2live_layer_name(ldef: dict, used_names: set[str]) -> str:
-    """Map a rig.json layer definition to a canonical PSD2Live-recognized English layer name."""
+_NATIVE_DIFFERENTIALS = {"mouth open", "mouth close", "tongue", "tooth-t", "tooth-b", "eye close_r", "eye close_l"}
+
+
+def _effective_tag(ldef: dict) -> str:
+    explicit = ldef.get("psd2liveName")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    lid = str(ldef.get("id") or "").strip().lower()
+    return PSD2LIVE_EXACT_MAP.get(lid, lid)
+
+
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return n if math.isfinite(n) else None
+
+
+def _eval_piecewise_binding(value: float, inp: list, out: list) -> float | None:
+    if not isinstance(inp, list) or not isinstance(out, list) or len(inp) != len(out) or not inp:
+        return None
+    inp = [_finite_number(x) for x in inp]
+    out = [_finite_number(x) for x in out]
+    if None in inp or None in out:
+        return None
+    if inp[0] > inp[-1]:
+        inp.reverse()
+        out.reverse()
+    if any(a >= b for a, b in zip(inp, inp[1:])):
+        return None
+    if len(inp) == 1:
+        return float(out[0])
+    if value <= float(inp[0]):
+        return float(out[0])
+    if value >= float(inp[-1]):
+        return float(out[-1])
+    for i in range(len(inp) - 1):
+        x0, x1 = float(inp[i]), float(inp[i + 1])
+        if x0 <= value <= x1:
+            t = 0.0 if abs(x1 - x0) < 1e-9 else (value - x0) / (x1 - x0)
+            return float(out[i]) + (float(out[i + 1]) - float(out[i])) * t
+    return float(out[-1])
+
+
+def _is_rest_invisible_aux_diff(ldef: dict, default_params: dict[str, float]) -> bool:
+    """Return True if a MorphoGem-only auxiliary differential layer is invisible at rest."""
+    lid = str(ldef.get("id") or "").strip().lower()
+    explicit = ldef.get("psd2liveName")
+    if isinstance(explicit, str) and explicit.strip():
+        return False
+    if lid not in _PSD2LIVE_AUX_DIFF_IDS:
+        return False
+    if not bool(ldef.get("defaultVisible", True)):
+        return True
+    opacity = _finite_number(ldef.get("defaultOpacity"))
+    if opacity is not None and opacity <= 0.01:
+        return True
+    for b in ldef.get("bindings") or []:
+        if not isinstance(b, dict) or b.get("property") != "opacity":
+            continue
+        pname = str(b.get("param") or "")
+        pval = _finite_number(default_params.get(pname))
+        if pval is None:
+            continue
+        eval_op = _eval_piecewise_binding(pval, b.get("inputRange") or [], b.get("outputRange") or [])
+        if eval_op is not None and eval_op <= 0.01:
+            return True
+    return False
+
+
+def _resolve_psd2live_layer_opacity(ldef: dict, mapped_name: str) -> int:
+    """Only native motion channels can hide the promoted mesh again at rest."""
+    default_op = _finite_number(ldef.get("defaultOpacity", 1.0))
+    if default_op is None:
+        raise ValueError("Invalid defaultOpacity")
+    if default_op > 0.01 or mapped_name.strip().lower() not in _NATIVE_DIFFERENTIALS:
+        return round(max(0.0, min(1.0, default_op)) * 255)
+    peak_op = 0.0
+    for b in ldef.get("bindings") or []:
+        if not isinstance(b, dict) or b.get("property") != "opacity":
+            continue
+        out_range = b.get("outputRange")
+        if isinstance(out_range, list):
+            for value in out_range:
+                peak_op = max(peak_op, min(1.0, _finite_number(value) or 0.0))
+    resolved = peak_op if peak_op > 0 else 1.0
+    return max(1, min(255, int(round(resolved * 255.0))))
+
+
+def map_psd2live_layer_name(
+    ldef: dict,
+    used_names: set[str],
+    *,
+    has_open_mouth: bool = False,
+) -> str:
+    """Map a rig.json layer definition to an official PSD2Live-recognized layer name."""
     explicit = ldef.get("psd2liveName")
     if isinstance(explicit, str) and explicit.strip():
         base_name = explicit.strip()
     else:
         lid = str(ldef.get("id") or "").strip().lower()
-        if lid in PSD2LIVE_EXACT_MAP:
+        if lid in ("mouth_closed", "mouth_neutral") and has_open_mouth:
+            base_name = "mouth close"
+        elif lid in PSD2LIVE_EXACT_MAP:
             base_name = PSD2LIVE_EXACT_MAP[lid]
         elif re.match(r"^arm_r(?:$|_)", lid):
             suffix = lid[5:].lstrip("_")
-            base_name = "Arm_R" if ("Arm_R" not in used_names or not suffix) else f"Arm_R_{suffix}"
+            base_name = "handwear_r" if ("handwear_r" not in used_names or not suffix) else f"handwear {suffix}_r"
         elif re.match(r"^arm_l(?:$|_)", lid):
             suffix = lid[5:].lstrip("_")
-            base_name = "Arm_L" if ("Arm_L" not in used_names or not suffix) else f"Arm_L_{suffix}"
+            base_name = "handwear_l" if ("handwear_l" not in used_names or not suffix) else f"handwear {suffix}_l"
         elif re.match(r"^leg_r(?:$|_)", lid):
             suffix = lid[5:].lstrip("_")
-            base_name = "Leg_R" if ("Leg_R" not in used_names or not suffix) else f"Leg_R_{suffix}"
+            base_name = "legwear_r" if ("legwear_r" not in used_names or not suffix) else f"legwear {suffix}_r"
         elif re.match(r"^leg_l(?:$|_)", lid):
             suffix = lid[5:].lstrip("_")
-            base_name = "Leg_L" if ("Leg_L" not in used_names or not suffix) else f"Leg_L_{suffix}"
+            base_name = "legwear_l" if ("legwear_l" not in used_names or not suffix) else f"legwear {suffix}_l"
         else:
             raw = str(ldef.get("cubismId") or ldef.get("id") or "Layer").strip()
             base_name = raw[7:] if raw.startswith("ArtMesh") and len(raw) > 7 else raw
@@ -169,9 +328,9 @@ def map_psd2live_layer_name(ldef: dict, used_names: set[str]) -> str:
     candidate = base_name
     if candidate in used_names:
         idx = 2
-        while f"{base_name}_{idx}" in used_names:
+        while f"{base_name} {idx}" in used_names:
             idx += 1
-        candidate = f"{base_name}_{idx}"
+        candidate = f"{base_name} {idx}"
     used_names.add(candidate)
     return candidate
 
@@ -211,6 +370,11 @@ def _resolve_layer_src(character_dir: Path, raw_src: object, layer_id: str = "")
     return resolved
 
 
+def _check_size(width: int, height: int, label: str) -> None:
+    if min(width, height) < 1 or max(width, height) > 30000 or width * height > 32 * 1024 * 1024:
+        raise ValueError(f"Invalid or oversized {label}: {width}x{height}")
+
+
 def pack(
     character_dir: Path,
     out_path: Path | None = None,
@@ -237,13 +401,14 @@ def pack(
     if (
         not isinstance(char_id, str)
         or not char_id.strip()
-        or char_id.strip() in (".", "..")
+        or char_id.strip() == "."
         or ".." in char_id
         or re.search(r'[\\/:\x00-\x1f]', char_id)
     ):
         raise ValueError(f"Invalid characterId for PSD output: {char_id!r}")
     width, height = int(rig["canvas"]["width"]), int(rig["canvas"]["height"])
 
+    _check_size(width, height, "canvas")
     layers = sorted(rig.get("layers", []), key=lambda l: l["zIndex"])
     if not layers:
         raise ValueError("rig.json contains no layers to pack")
@@ -266,17 +431,30 @@ def pack(
     total = 0
     resized: list[str] = []
     hidden_layers: list[str] = []
+    skipped_aux_diff: list[str] = []
     layer_name_map: dict[str, str] = {}
     used_names: set[str] = set()
+    default_params: dict[str, float] = {
+        str(p["id"]): value
+        for p in (rig.get("parameters") or [])
+        if isinstance(p, dict) and p.get("id") and (value := _finite_number(p.get("default"))) is not None
+    }
+    has_open_mouth = any(
+        _effective_tag(l) == "mouth open"
+        for l in layers
+    )
 
     def _add_pixel_layer(parent, ldef: dict, layer_name: str) -> None:
         nonlocal total
         layer_path = resolved_by_obj.get(id(ldef)) or _resolve_layer_src(
             character_dir, ldef.get("src"), str(ldef.get("id") or "")
         )
-        img = Image.open(layer_path).convert("RGBA")
         bbox = ldef["bbox"]
         bw, bh = int(round(bbox["width"])), int(round(bbox["height"]))
+        _check_size(bw, bh, "layer bbox")
+        with Image.open(layer_path) as source:
+            _check_size(*source.size, "layer texture")
+            img = source.convert("RGBA")
         if img.size != (bw, bh):
             resized.append(ldef["id"])
             img = img.resize((bw, bh), Image.Resampling.LANCZOS)
@@ -293,7 +471,10 @@ def pack(
         if not default_vis:
             hidden_layers.append(ldef["id"])
         pl.visible = True if all_visible else default_vis
-        pl.opacity = max(0, min(255, int(round(float(ldef.get("defaultOpacity", 1.0)) * 255.0))))
+        if preset_norm == "psd2live":
+            pl.opacity = _resolve_psd2live_layer_opacity(ldef, layer_name)
+        else:
+            pl.opacity = max(0, min(255, int(round(float(ldef.get("defaultOpacity", 1.0)) * 255.0))))
         pl.blend_mode = _BLEND_MODES.get(ldef.get("blendMode", "normal"), BlendMode.NORMAL)
         layer_name_map[ldef["id"]] = layer_name
         total += 1
@@ -301,7 +482,10 @@ def pack(
     if preset_norm == "psd2live":
         # Flat top-level structure yields the highest recognition accuracy in PSD2Live.
         for ldef in layers:
-            lname = map_psd2live_layer_name(ldef, used_names)
+            if not all_visible and _is_rest_invisible_aux_diff(ldef, default_params):
+                skipped_aux_diff.append(str(ldef.get("id") or ""))
+                continue
+            lname = map_psd2live_layer_name(ldef, used_names, has_open_mouth=has_open_mouth)
             _add_pixel_layer(psd, ldef, lname)
     else:
         groups: OrderedDict[str, list[dict]] = OrderedDict()
@@ -316,17 +500,15 @@ def pack(
                 lname = ldef.get("cubismId") or ldef["id"]
                 _add_pixel_layer(folder, ldef, lname)
 
-    base_dir = character_dir.resolve()
     export_dir = character_dir / "export"
-    if export_dir.is_symlink() or export_dir.resolve().parent != base_dir:
+    if export_dir.is_symlink() or export_dir.resolve().parent != character_dir.resolve():
         raise ValueError("PSD export directory escapes character_dir")
     if out_path is None or composite:
         export_dir.mkdir(parents=True, exist_ok=True)
     default_filename = f"{char_id}-psd2live.psd" if preset_norm == "psd2live" else f"{char_id}-cubism.psd"
     out = out_path or (export_dir / default_filename)
-    if out_path is None:
-        if out.is_symlink() or out.resolve().parent != export_dir.resolve():
-            raise ValueError(f"Refusing linked or out-of-bounds default PSD output: {out}")
+    if out_path is None and (out.is_symlink() or out.resolve().parent != export_dir.resolve()):
+        raise ValueError(f"Refusing linked or out-of-bounds default PSD output: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
     psd.save(str(out))
 
@@ -363,6 +545,7 @@ def pack(
         "canvas": {"width": reopened.width, "height": reopened.height},
         "verified": verified,
         "resizedLayers": resized,
+        "skippedAuxDifferentialLayers": skipped_aux_diff,
         "layerNameMap": layer_name_map,
     }
     if preset_norm == "psd2live" and hidden_layers and not all_visible:

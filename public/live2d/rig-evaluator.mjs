@@ -54,7 +54,7 @@ export function defaultValues(rig) {
  * Evaluate a list of ParameterBindings into normalized deform channels.
  * Unit semantics follow Kinetic2D Rig Contract v1.0:
  *  - tx, ty: canonical canvas pixels (additive)
- *  - rotation: radians if |outputRange| <= 1.6, otherwise degrees
+ *  - rotation: explicit `unit: "deg"|"rad"` wins; otherwise radians if |outputRange| <= 1.6, else degrees
  *  - scaleX, scaleY: factor; if neutral binding ~= 0, treated as additive delta (1 + v)
  *  - skewX, skewY: degrees if |outputRange| > 1, otherwise shear factor
  *  - opacity: multiplicative factor in [0, 1] (null if unbound)
@@ -100,9 +100,17 @@ export function evaluateChannels(bindings, values, defaults, regionHeight = 0) {
       case 'ty':
         c.ty += v;
         break;
-      case 'rotation':
-        c.rotation += magnitude <= 1.6 ? v : v * DEG;
+      case 'rotation': {
+        const unit = typeof b.unit === 'string' ? b.unit.trim().toLowerCase() : '';
+        if (unit === 'deg' || unit === 'degree' || unit === 'degrees') {
+          c.rotation += v * DEG;
+        } else if (unit === 'rad' || unit === 'radian' || unit === 'radians') {
+          c.rotation += v;
+        } else {
+          c.rotation += magnitude <= 1.6 ? v : v * DEG;
+        }
         break;
+      }
       case 'scaleX':
       case 'scaleY': {
         const neutralOut = evaluateBinding(b, neutralInput);
@@ -210,6 +218,21 @@ export function evaluateBones(bones, values, defaults) {
     const world = parent && !visiting.has(parent.id)
       ? multiply(resolve(parent).world, local)
       : local;
+    // Optional parent perspective inheritance for child bones (e.g. arm/sleeve hanging under torso).
+    // Only fills channels that the bone itself did not drive; explicit bindings always win.
+    if (bone.inheritPerspective === true && (channels.yaw === null || channels.pitch === null)) {
+      const seen = new Set([bone.id]);
+      let cursor = parent;
+      while (cursor && cursor.id && !seen.has(cursor.id)) {
+        seen.add(cursor.id);
+        const cached = out.get(cursor.id);
+        const ancChannels = cached?.channels || evaluateChannels(cursor.bindings || [], values, defaults, 0);
+        if (channels.yaw === null && ancChannels.yaw !== null) channels.yaw = ancChannels.yaw;
+        if (channels.pitch === null && ancChannels.pitch !== null) channels.pitch = ancChannels.pitch;
+        if (channels.yaw !== null && channels.pitch !== null) break;
+        cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+      }
+    }
     visiting.delete(bone.id);
     const state = { world, channels };
     out.set(bone.id, state);
@@ -256,19 +279,22 @@ export function boneRegions(layers, bones = []) {
     list.push(layer);
   }
 
+  const boneList = Array.isArray(bones) ? bones : [];
+  const boneById = new Map();
+  for (const bone of boneList) {
+    if (bone?.id) boneById.set(bone.id, bone);
+  }
+
   const explicitRegions = new Map();
-  for (const bone of bones || []) {
+  for (const bone of boneList) {
     if (bone?.id && bone?.region && Number.isFinite(bone.region.width) && Number.isFinite(bone.region.height)) {
       explicitRegions.set(bone.id, { ...bone.region });
     }
   }
 
-  for (const [boneId, list] of byBone.entries()) {
-    if (explicitRegions.has(boneId)) {
-      out.set(boneId, explicitRegions.get(boneId));
-      continue;
-    }
-
+  const ownRegion = boneId => {
+    const list = byBone.get(boneId);
+    if (!list || !list.length) return null;
     let picked = null;
     if (/head/i.test(boneId)) {
       const anchors = list.filter(l => CORE_HEAD_INCLUDE.test(l.id || '') && !CORE_HEAD_EXCLUDE.test(l.id || ''));
@@ -282,13 +308,39 @@ export function boneRegions(layers, bones = []) {
       const coreOnly = list.filter(l => !APPENDAGE_EXCLUDE.test(l.id || ''));
       picked = unionLayerBboxes(coreOnly.length ? coreOnly : list);
     }
-    if (picked) {
-      out.set(boneId, picked);
-    }
-  }
+    return picked;
+  };
 
-  for (const [boneId, region] of explicitRegions.entries()) {
-    if (!out.has(boneId)) out.set(boneId, region);
+  const resolveRegion = (boneId, path) => {
+    if (!boneId) return { region: null, cyclic: false };
+    if (out.has(boneId)) return { region: out.get(boneId), cyclic: false };
+    if (path.has(boneId)) return { region: null, cyclic: true };
+    if (explicitRegions.has(boneId)) {
+      const reg = explicitRegions.get(boneId);
+      out.set(boneId, reg);
+      return { region: reg, cyclic: false };
+    }
+    let cyclic = false;
+    const bone = boneById.get(boneId);
+    if (bone && bone.inheritPerspective === true && bone.parentId) {
+      path.add(boneId);
+      const parentRes = resolveRegion(bone.parentId, path);
+      path.delete(boneId);
+      cyclic = parentRes.cyclic;
+      if (parentRes.region && !cyclic) {
+        out.set(boneId, parentRes.region);
+        return { region: parentRes.region, cyclic: false };
+      }
+    }
+    // Safe fallback: own layer bbox (never a broken/cycled parent chain).
+    const picked = ownRegion(boneId);
+    if (picked) out.set(boneId, picked);
+    return { region: picked, cyclic };
+  };
+
+  const allBoneIds = new Set([...byBone.keys(), ...boneById.keys(), ...explicitRegions.keys()]);
+  for (const boneId of allBoneIds) {
+    resolveRegion(boneId, new Set());
   }
   return out;
 }
@@ -300,6 +352,9 @@ export function buildGrid(bbox, cols = 8, rows = 8) {
   const cCount = Math.max(1, Math.round(cols || 1));
   const rCount = Math.max(1, Math.round(rows || 1));
   const count = (cCount + 1) * (rCount + 1);
+  if (!Number.isSafeInteger(count) || count > 1024 * 1024) {
+    throw new RangeError('Invalid or oversized meshGrid');
+  }
   const rest = new Float32Array(count * 2);
   const uvs = new Float32Array(count * 2);
   const indices = new Uint32Array(cCount * rCount * 6);

@@ -742,6 +742,23 @@ def test_full_live2d_pipeline() -> dict:
         assert score == 100, f"Expected 100/100 audit score, got {score}:\n{json.dumps(checks, indent=2)}"
         assert manifest["audit"]["score"] == 100
         assert (char_dir / "manifest.json").exists()
+        cap_full = manifest.get("capabilityReport")
+        assert isinstance(cap_full, dict), "audit manifest must carry capabilityReport"
+        assert set(cap_full).issuperset(
+            {"eyeBlink", "mouth", "headTurnMorph", "lighting25d", "symmetry", "gesturesAndPoses", "summary"}
+        )
+        assert cap_full["eyeBlink"]["mode"] == "dedicated_closed_art", cap_full["eyeBlink"]
+        assert sorted(cap_full["eyeBlink"]["closedLayers"]) == ["eye_l_closed", "eye_r_closed"]
+        assert cap_full["mouth"]["mode"] == "viseme_layers", cap_full["mouth"]
+        assert cap_full["headTurnMorph"]["mode"] == "2way_optical_flow", cap_full["headTurnMorph"]
+        assert cap_full["headTurnMorph"]["available"] is True and cap_full["headTurnMorph"]["hasAll4Cardinal"] is False
+        assert cap_full["lighting25d"] == {"hasNormalMap": True, "hasSpecularMask": True, "hasDepthMap": True}
+        assert cap_full["symmetry"]["allSymmetricPaired"] is True, cap_full["symmetry"]
+        assert sorted(cap_full["symmetry"]["pairedParts"]) == ["eye_closed", "eye_iris", "eye_white"], cap_full["symmetry"]
+        assert cap_full["gesturesAndPoses"]["hasVariantToggle"] is False
+        assert cap_full["summary"]["supportedCount"] >= 4 and cap_full["summary"]["fallbackCount"] >= 1
+        # capabilityReport must not alter the legacy 11-check / 100-point scoring contract
+        assert len(checks) == 11 and sum(1 for c in checks if c["passed"]) == 11
 
         print(f"  PASS full 2.5D pipeline: audit={score}/100 ({len(checks)}/11 checks PASS), PSD={psd_rep['fileSizeBytes']} bytes ({psd_rep['layerCount']} layers / {psd_rep['groupCount']} groups)")
         return {
@@ -953,10 +970,31 @@ def test_whitebox_imaging_and_psd2live() -> dict:
         assert p2l_rep["ok"] is True and p2l_rep["preset"] == "psd2live"
         assert p2l_rep["groupCount"] == 0, f"Expected flat PSD2Live PSD (0 groups), got {p2l_rep['groupCount']}"
         assert "hiddenLayerWarning" in p2l_rep and "mouth_a" in p2l_rep.get("hiddenLayers", [])
-        expected_names = {"Arm_R", "Arm_L", "Face", "EyeWhite_R", "EyeWhite_L", "MouthOpen", "Cheek"}
+        expected_names = {"handwear_r", "handwear_l", "face", "eyewhite_r", "eyewhite_l", "mouth open", "facedetail"}
         reopened_p2l = PSDImage.open(str(cdir / p2l_rep["path"]))
         actual_names = {l.name for l in reopened_p2l if not l.is_group()}
         assert expected_names == actual_names, f"PSD2Live mapped names mismatch: {actual_names} != {expected_names}"
+        # Verify official PSD_LAYER_SPEC critical mappings (irides_r/l, spaced hair/eye close, aux diff skip)
+        import pack_cubism_psd as _pcp  # noqa: E402
+        used_tmp: set[str] = set()
+        assert _pcp.map_psd2live_layer_name({"id": "eye_r_iris"}, used_tmp) == "irides_r"
+        assert _pcp.map_psd2live_layer_name({"id": "eye_l_iris"}, used_tmp) == "irides_l"
+        assert _pcp.map_psd2live_layer_name({"id": "eye_r_lower_lash"}, used_tmp) == "eyelash lower_r"
+        assert _pcp.map_psd2live_layer_name({"id": "eye_l_crease"}, used_tmp) == "eyelash lid_l"
+        assert _pcp.map_psd2live_layer_name({"id": "hair_front"}, used_tmp) == "front hair"
+        assert _pcp.map_psd2live_layer_name({"id": "hair_back"}, used_tmp) == "back hair"
+        assert _pcp.map_psd2live_layer_name({"id": "eye_r_closed"}, used_tmp) == "eye close_r"
+        assert _pcp.map_psd2live_layer_name({"id": "torso"}, used_tmp) == "topwear"
+        assert _pcp.map_psd2live_layer_name({"id": "mouth_closed"}, used_tmp, has_open_mouth=True) == "mouth close"
+        assert _pcp._is_rest_invisible_aux_diff(
+            {"id": "eye_r_smile", "defaultVisible": True, "bindings": [{"param": "ParamEyeRSmile", "property": "opacity", "inputRange": [0, 1], "outputRange": [0, 1]}]},
+            {"ParamEyeRSmile": 0.0},
+        ) is True
+        # Binding-driven defaultOpacity=0.0 differential layers (mouth_cavity / eye_closed) must export opaque for PSD2Live
+        assert _pcp._resolve_psd2live_layer_opacity(
+            {"id": "mouth_cavity", "defaultOpacity": 0.0, "bindings": [{"param": "ParamMouthOpenY", "property": "opacity", "inputRange": [0.1, 0.3], "outputRange": [0, 1]}]}, "mouth open"
+        ) == 255
+        assert _pcp._resolve_psd2live_layer_opacity({"id": "shadow", "defaultOpacity": 0.5, "bindings": []}, "shadow") == 128
 
         # Test --all-visible clears hiddenLayerWarning and sets all layers visible
         _, p2l_vis_out, _ = run_cli(
@@ -1040,125 +1078,50 @@ def test_whitebox_imaging_and_psd2live() -> dict:
                 except ValueError:
                     pass
 
-        # ---- 7. PR10 backport regressions: characterId/export bounds, audit_rig src bounds, isolated vts/ dir ----
-        import audit_rig  # noqa: E402
-        from unittest import mock  # noqa: E402
+        import audit_rig
 
-        # 7a. pack_cubism_psd rejects malicious characterId (../evil, sub/evil, bad:id, empty)
-        for bad_cid in ("../evil", "..\\evil", "sub/evil", "bad:id", "", "   ", ".."):
-            evil_dir = Path(td) / "evil-cid-char"
-            evil_dir.mkdir(parents=True, exist_ok=True)
-            evil_rig = json.loads((cdir / "rig.json").read_text(encoding="utf-8"))
-            evil_rig["characterId"] = bad_cid
-            (evil_dir / "rig.json").write_text(json.dumps(evil_rig), encoding="utf-8")
-            try:
-                pack_cubism_psd.pack(evil_dir, preset="standard", composite=False)
-                raise AssertionError(f"Expected pack_cubism_psd to reject characterId={bad_cid!r}")
-            except ValueError as exc:
-                assert "characterId" in str(exc)
-        assert not (Path(td) / "evil-cubism.psd").exists()
+        bad_manifest = audit_rig.audit(bad_cdir, min_groups=1, allow_white=set())
+        alignment = next(c for c in bad_manifest["cubismAudit"]["checks"] if c["id"] == "canvas_alignment")
+        assert not alignment["passed"] and "unsafe-src:" in alignment["detail"], alignment
 
-        # 7b. pack_cubism_psd preserves explicit external --out CLI path
-        ext_out_psd = Path(td) / "explicit-external-out" / "custom.psd"
-        ext_res = pack_cubism_psd.pack(cdir, out_path=ext_out_psd, composite=False, preset="psd2live")
-        assert ext_res["ok"] is True and ext_out_psd.is_file()
-
-        # 7c. pack_cubism_psd rejects symlinked export dir escaping character_dir (when OS allows symlinks)
-        outside_export = Path(td) / "outside_export_target"
-        outside_export.mkdir(parents=True, exist_ok=True)
-        sym_cdir = Path(td) / "sym-export-char"
-        sym_cdir.mkdir(parents=True, exist_ok=True)
-        (sym_cdir / "rig.json").write_text((cdir / "rig.json").read_text(encoding="utf-8"), encoding="utf-8")
-        (sym_cdir / "layers").mkdir(parents=True, exist_ok=True)
-        for lp in (cdir / "layers").glob("*.png"):
-            (sym_cdir / "layers" / lp.name).write_bytes(lp.read_bytes())
-        symlink_supported = False
-        try:
-            os.symlink(str(outside_export), str(sym_cdir / "export"), target_is_directory=True)
-            symlink_supported = True
-        except OSError:
-            symlink_supported = False
-        if symlink_supported:
-            try:
-                pack_cubism_psd.pack(sym_cdir, preset="standard", composite=False)
-                raise AssertionError("Expected pack_cubism_psd to reject symlinked export directory")
-            except ValueError as exc:
-                assert "escapes character_dir" in str(exc)
-
-        # 7d. audit_rig rejects escaping layer src path instead of reading outside character_dir
-        bad_audit_manifest = audit_rig.audit(bad_cdir, min_groups=1, allow_white=set())
-        bad_ca = next(c for c in bad_audit_manifest["cubismAudit"]["checks"] if c["id"] == "canvas_alignment")
-        assert bad_ca["passed"] is False and "invalid-path:" in bad_ca["detail"], (
-            f"Expected audit_rig invalid-path rejection, got: {bad_ca}"
+        # Verify failure summarizer surfaces the root Java exception rather than tail stack frames
+        fake_stack = (
+            'Exception in thread "main" java.lang.IllegalArgumentException: '
+            'Missing bundled file /algorithm-plugins/body-arms/runtime.jar\n'
+            + "\n".join(f"\tat io.github.psd2live.Worker.step{i}(Worker.kt:{100 + i})" for i in range(40))
         )
+        summary_err = export_psd2live._summarize_psd2live_failure(1, fake_stack, "")
+        assert "Missing bundled file /algorithm-plugins/body-arms/runtime.jar" in summary_err, summary_err
+        assert "step39" not in summary_err, summary_err
 
-        # 7e. export_psd2live isolates non-empty vts/ dir, preserves old files, cleans stray .cmo3 on failure
-        stale_out = Path(td) / "stale_vts_out"
-        old_vts = stale_out / "vts"
-        old_vts.mkdir(parents=True, exist_ok=True)
-        (old_vts / "old.moc3").write_bytes(b"OLD_MOC3_PAYLOAD")
-        (old_vts / "old.model3.json").write_text('{"Version": 3}', encoding="utf-8")
-        (old_vts / "old.cmo3").write_bytes(b"OLD_CMO3_PAYLOAD")
-        fake_exe = Path(td) / ("PSD2Live.exe" if os.name == "nt" else "psd2live")
-        fake_exe.write_bytes(b"MOCK_BIN")
-
-        def _mock_fail_with_stray_cmo3(argv, **kwargs):
-            out_idx = argv.index("--output") + 1
-            run_vts_dir = Path(argv[out_idx])
-            (run_vts_dir / "partial.cmo3").write_bytes(b"STRAY_CMO3")
-            return subprocess.CompletedProcess(
-                argv,
-                1,
-                stdout="",
-                stderr="java.lang.IllegalArgumentException: Missing bundled runtime.jar\n\tat com.example.Main.run(Main.java:42)\n",
-            )
-
-        with mock.patch.object(export_psd2live.subprocess, "run", side_effect=_mock_fail_with_stray_cmo3):
-            fail_rep = export_psd2live.export_psd2live(cdir, stale_out, psd2live_bin=fake_exe)
-        assert fail_rep["compiledMoc3"] is False
-        assert fail_rep["hasEditableCmo3"] is False
-        assert fail_rep["psdOnly"] is True
-        assert Path(fail_rep["vtsDir"]).resolve() != old_vts.resolve()
-        assert Path(fail_rep["vtsDir"]).name.startswith("vts-")
-        assert (old_vts / "old.moc3").read_bytes() == b"OLD_MOC3_PAYLOAD"
-        assert (old_vts / "old.cmo3").read_bytes() == b"OLD_CMO3_PAYLOAD"
-        assert not (Path(fail_rep["vtsDir"]) / "partial.cmo3").exists()
-        assert fail_rep["generatedFiles"]["cmo3"] == []
-        assert "Missing bundled runtime.jar" in (fail_rep.get("compileError") or "")
-        assert any("Previous VTS files preserved" in w for w in fail_rep["warnings"])
-
-        # 7f. export_psd2live rejects incomplete RC=0 output (missing .model3.json or empty .moc3)
-        def _mock_incomplete_ok(argv, **kwargs):
-            out_idx = argv.index("--output") + 1
-            run_vts_dir = Path(argv[out_idx])
-            (run_vts_dir / "only.moc3").write_bytes(b"MOC3_ONLY")
-            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
-
-        with mock.patch.object(export_psd2live.subprocess, "run", side_effect=_mock_incomplete_ok):
-            inc_rep = export_psd2live.export_psd2live(cdir, stale_out, psd2live_bin=fake_exe)
-        assert inc_rep["compiledMoc3"] is False
-        assert "Incomplete PSD2Live output" in (inc_rep.get("compileError") or "")
-
-        # 7g. export_psd2live succeeds in isolated dir when both non-empty .moc3 & .model3.json are produced
-        def _mock_full_ok(argv, **kwargs):
-            out_idx = argv.index("--output") + 1
-            run_vts_dir = Path(argv[out_idx])
-            (run_vts_dir / "fresh.moc3").write_bytes(b"FRESH_MOC3")
-            (run_vts_dir / "fresh.model3.json").write_text('{"Version": 3}', encoding="utf-8")
-            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
-
-        with mock.patch.object(export_psd2live.subprocess, "run", side_effect=_mock_full_ok):
-            ok_rep = export_psd2live.export_psd2live(cdir, stale_out, psd2live_bin=fake_exe)
-        assert ok_rep["compiledMoc3"] is True
-        assert ok_rep["generatedFiles"]["moc3"] == ["fresh.moc3"]
-        assert ok_rep["generatedFiles"]["model3"] == ["fresh.model3.json"]
-        assert Path(ok_rep["vtsDir"]).resolve() != old_vts.resolve()
-        assert (old_vts / "old.moc3").read_bytes() == b"OLD_MOC3_PAYLOAD"
+        # Verify VTube Studio .vtube.json live face-tracking clamp hardening
+        vj_dir = Path(td) / "vtube_clamp_test"
+        vj_dir.mkdir(parents=True, exist_ok=True)
+        vj_file = vj_dir / "char.vtube.json"
+        vj_file.write_text(
+            json.dumps(
+                {
+                    "ParameterSettings": [
+                        {"OutputLive2D": "ParamAngleX", "OutputRangeLower": -45.0, "OutputRangeUpper": 45.0, "ClampInput": False, "ClampOutput": False},
+                        {"OutputLive2D": "ParamAngleZ", "OutputRangeLower": -30.0, "OutputRangeUpper": 30.0, "ClampInput": False, "ClampOutput": False},
+                        {"OutputLive2D": "ParamEyeBallLX", "OutputRangeLower": -1.0, "OutputRangeUpper": 1.0, "ClampInput": False, "ClampOutput": True},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        clamped = export_psd2live._harden_vtube_json_clamps(vj_dir)
+        assert clamped == ["char.vtube.json"], clamped
+        vj_after = json.loads(vj_file.read_text(encoding="utf-8"))["ParameterSettings"]
+        assert vj_after[0]["ClampInput"] is True and vj_after[0]["ClampOutput"] is True
+        assert (vj_after[0]["OutputRangeLower"], vj_after[0]["OutputRangeUpper"]) == (-30.0, 30.0)
+        assert (vj_after[1]["OutputRangeLower"], vj_after[1]["OutputRangeUpper"]) == (-25.0, 25.0)
+        assert (vj_after[2]["OutputRangeLower"], vj_after[2]["OutputRangeUpper"]) == (-0.85, 0.85)
 
         print(
             f"  PASS whitebox imaging & PSD2Live: checker(detect=True/False), sclera(purified), "
             f"split(R/L + 2px seam), ECC diff(centroid=({dxs.mean():.1f},{dys.mean():.1f})), "
-            f"psd2live({len(actual_names)} flat layers, --psd-only + security/isolation regressions ok)"
+            f"psd2live({len(actual_names)} flat layers, --psd-only + security hardening ok)"
         )
         return {
             "checkerConfidence": res_fake_rgb["confidence"],
@@ -1205,6 +1168,1282 @@ def test_skill_templates() -> dict:
     return {"filesVerified": len(required_files)}
 
 
+def test_package2_overlap_ownership_capability() -> dict:
+    """Package 2: overlap heatmap, 4-class ownership masks, capabilityReport, boundary hardening."""
+    print("[P2] Testing layer overlap heatmap, 4-class ownership masks & capabilityReport ...")
+    import align_check  # noqa: E402
+    import audit_rig  # noqa: E402
+
+    # ================= 1. Layer overlap heatmap =================
+    with tempfile.TemporaryDirectory(prefix="mgem_test_overlap_") as td:
+        tmp = Path(td)
+        char_dir = tmp / "char"
+        layers_dir = char_dir / "layers"
+        layers_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("a", "b", "c", "hidden", "guard"):
+            rgba = np.zeros((32, 32, 4), dtype=np.uint8)
+            rgba[:, :, :3] = (200, 120, 80)
+            rgba[:, :, 3] = 255
+            Image.fromarray(rgba, "RGBA").save(str(layers_dir / f"{name}.png"), format="PNG")
+
+        def _layer(lid: str, src: str, x: int, y: int, **extra) -> dict:
+            return {
+                "id": lid,
+                "src": src,
+                "zIndex": 10,
+                "bbox": {"x": x, "y": y, "width": 32, "height": 32},
+                **extra,
+            }
+
+        rig = {
+            "characterId": "overlap-char",
+            "canvas": {"width": 64, "height": 64},
+            "layers": [
+                _layer("a", "layers/a.png", 0, 0),
+                _layer("b", "layers/b.png", 16, 0),
+                _layer("c", "layers/c.png", 0, 16),
+                _layer("hidden_layer", "layers/hidden.png", 0, 0, defaultVisible=False),
+                _layer("guard_layer", "layers/guard.png", 0, 0, stanceGroup="guard"),
+                _layer("offcanvas", "layers/hidden.png", 200, 200),
+            ],
+        }
+        (char_dir / "rig.json").write_text(json.dumps(rig, indent=2), encoding="utf-8")
+        overlap_png = tmp / "out" / "overlap.png"
+
+        rc, out, _ = run_cli(
+            LIVE2D_DIR / "align_check.py",
+            [
+                "--character-dir", str(char_dir),
+                "--overlap-out", str(overlap_png),
+                "--overlap-alpha", "128",
+                "--overlap-top-n", "2",
+            ],
+        )
+        assert rc == 0, f"overlap mode failed rc={rc}"
+        rep = json.loads(out)
+        ov = rep["overlap"]
+        # 3 visible layers only: hidden_layer / guard_layer excluded, offcanvas skipped gracefully
+        assert ov["layerCount"] == 3 and ov["layers"] == ["a", "b", "c"], f"Unexpected layers: {ov}"
+        # Geometry: a(0..32,0..32) ∪ b(16..48,0..32) ∪ c(0..32,16..48)
+        #   covered = 48*32 + 32*16 = 2048; overlap(>=2) = |a∩b ∪ a∩c| = 512+512-256 = 768
+        #   max stack depth 3 on a∩b∩c = 16x16 = 256 px
+        assert ov["coveredPixels"] == 2048, f"coveredPixels={ov['coveredPixels']}"
+        assert ov["overlapPixels"] == 768, f"overlapPixels={ov['overlapPixels']}"
+        assert ov["overlapRatio"] == round(768 / 2048, 4) == 0.375, f"overlapRatio={ov['overlapRatio']}"
+        assert ov["maxStackDepth"] == 3, f"maxStackDepth={ov['maxStackDepth']}"
+        assert rep["overlapRatio"] == ov["overlapRatio"]
+        assert rep["topOverlapPairs"] == ov["topOverlapPairs"]
+        assert len(ov["topOverlapPairs"]) == 2, f"top-N not applied: {ov['topOverlapPairs']}"
+        assert ov["topOverlapPairs"][0] == {
+            "layers": ["a", "b"], "overlapPixels": 512, "ratioOfUnion": round(512 / 1536, 4)
+        }, f"unexpected top pair: {ov['topOverlapPairs'][0]}"
+        assert ov["topOverlapPairs"][1]["layers"] == ["a", "c"]
+        assert ov["overlapImage"] == str(overlap_png) and overlap_png.is_file()
+        heat = np.asarray(Image.open(overlap_png).convert("RGB"), dtype=np.uint8)
+        assert heat.shape == (64, 64, 3)
+        assert tuple(int(v) for v in heat[63, 63]) == (12, 18, 34), "count==0 deep background"
+        assert tuple(int(v) for v in heat[0, 0]) == (88, 114, 152), "count==1 single layer corner"
+        assert tuple(int(v) for v in heat[0, 32]) == (88, 114, 152), "count==1 soft blue-gray"
+        assert tuple(int(v) for v in heat[0, 16]) == (255, 176, 46), "count==2 orange highlight"
+        assert tuple(int(v) for v in heat[16, 16]) == (244, 40, 104), "count>=3 magenta alarm"
+
+        # Default --overlap-out -> <character-dir>/export/overlap.png
+        rc_def, out_def, _ = run_cli(LIVE2D_DIR / "align_check.py", ["--character-dir", str(char_dir)])
+        rep_def = json.loads(out_def)
+        assert rc_def == 0 and rep_def["overlap"]["overlapImage"] == str(char_dir / "export" / "overlap.png")
+        assert (char_dir / "export" / "overlap.png").is_file()
+        assert len(rep_def["overlap"]["topOverlapPairs"]) == 3  # default top-N 10 keeps all 3 pairs
+
+        # Partial out-of-canvas bbox clips gracefully, wholly outside is skipped, never crashes
+        rig_clip = dict(rig)
+        rig_clip["layers"] = [_layer("partial", "layers/a.png", -4, -4)]
+        (char_dir / "rig.json").write_text(json.dumps(rig_clip), encoding="utf-8")
+        rc_clip, out_clip, _ = run_cli(LIVE2D_DIR / "align_check.py", ["--character-dir", str(char_dir)])
+        rep_clip = json.loads(out_clip)
+        assert rc_clip == 0 and rep_clip["overlap"]["coveredPixels"] == 28 * 28
+        assert any("clipped" in w for w in rep_clip["overlap"]["warnings"])
+
+        # Path traversal `../` (and absolute / drive paths) in layer src must be rejected
+        outside = tmp / "outside.png"
+        Image.fromarray(np.full((32, 32, 4), 255, dtype=np.uint8), "RGBA").save(str(outside), format="PNG")
+        for bad_src in ("../outside.png", str(outside).replace("\\", "/"), "C:/Windows/win.ini"):
+            rig_bad = dict(rig)
+            rig_bad["layers"] = [_layer("evil", bad_src, 0, 0)]
+            (char_dir / "rig.json").write_text(json.dumps(rig_bad), encoding="utf-8")
+            rc_bad, out_bad, _ = run_cli(LIVE2D_DIR / "align_check.py", ["--character-dir", str(char_dir)], expect_ok=False)
+            rep_bad = json.loads(out_bad)
+            assert rc_bad == 1 and rep_bad["overlap"]["ok"] is False
+            assert rep_bad["overlap"]["layerCount"] == 0
+            assert any("evil" in e for e in rep_bad["overlap"]["errors"]), rep_bad["overlap"]["errors"]
+
+        # Empty layer list & missing rig.json & bad canvas: graceful JSON errors, no traceback
+        rig_empty = dict(rig)
+        rig_empty["layers"] = []
+        (char_dir / "rig.json").write_text(json.dumps(rig_empty), encoding="utf-8")
+        rc_e, out_e, err_e = run_cli(LIVE2D_DIR / "align_check.py", ["--character-dir", str(char_dir)])
+        rep_e = json.loads(out_e)
+        assert rc_e == 0 and rep_e["overlap"]["coveredPixels"] == 0 and rep_e["overlap"]["overlapRatio"] == 0.0
+        assert "Traceback" not in err_e
+        missing_dir = tmp / "does-not-exist"
+        rc_m, out_m, err_m = run_cli(LIVE2D_DIR / "align_check.py", ["--character-dir", str(missing_dir)], expect_ok=False)
+        assert rc_m == 1 and json.loads(out_m)["overlap"]["ok"] is False and "Traceback" not in err_m
+        (char_dir / "rig.json").write_text("{not valid json", encoding="utf-8")
+        rc_j, out_j, err_j = run_cli(LIVE2D_DIR / "align_check.py", ["--character-dir", str(char_dir)], expect_ok=False)
+        assert rc_j == 1 and json.loads(out_j)["overlap"]["ok"] is False and "Traceback" not in err_j
+
+    # ================= 2. 4-class ownership masks =================
+    with tempfile.TemporaryDirectory(prefix="mgem_test_ownership_") as td:
+        tmp = Path(td)
+        own_dir = tmp / "own"
+        own_dir.mkdir(parents=True, exist_ok=True)
+        # owner: opaque everywhere on class 1; clear on class 2 pixels; both owner & other on class 3
+        owner = np.zeros((20, 30, 4), dtype=np.uint8)
+        owner[:, :, :3] = (180, 90, 60)
+        owner[:, :, 3] = 255
+        other = np.zeros((20, 30, 4), dtype=np.uint8)
+        other[:, :, :3] = (60, 90, 180)
+        # Class 1: rows 0..4 (30*5=150 px) -> owner alpha 255
+        # Class 2: rows 5..9 (150 px) -> owner alpha must be < traceAlpha (zero)
+        owner[5:10, :, 3] = 0
+        # Class 3: rows 10..14 (150 px) -> other must stay < traceAlpha
+        other[:, :, 3] = 0
+        owner[10:15, :, 3] = 255
+        # Class 0: rest ignored (owner alpha 255 everywhere else does not matter)
+        mask = np.zeros((20, 30), dtype=np.uint8)
+        mask[0:5, :] = 1
+        mask[5:10, :] = 2
+        mask[10:15, :] = 3
+        Image.fromarray(owner, "RGBA").save(str(own_dir / "owner.png"), format="PNG")
+        Image.fromarray(other, "RGBA").save(str(own_dir / "other.png"), format="PNG")
+        Image.fromarray(mask, "L").save(str(own_dir / "mask.png"), format="PNG")
+
+        manifest = {
+            "checks": [
+                {
+                    "name": "clean_positive",
+                    "owner": "owner.png",
+                    "other": "other.png",
+                    "mask": "mask.png",
+                    "minAlpha": 240,
+                    "traceAlpha": 12,
+                    "limits": {"missing": 0, "stray": 0, "duplicate": 0},
+                }
+            ]
+        }
+        man_path = own_dir / "manifest.json"
+        man_path.write_text(json.dumps(manifest), encoding="utf-8")
+        rc_ok, out_ok, _ = run_cli(
+            LIVE2D_DIR / "align_check.py", ["--ownership-manifest", str(man_path)]
+        )
+        rep_ok = json.loads(out_ok)
+        assert rc_ok == 0 and rep_ok["ownership"]["allPass"] is True
+        chk = rep_ok["ownership"]["checks"][0]
+        assert chk["passed"] is True and chk["name"] == "clean_positive"
+        assert chk["counts"] == {"missing": 0, "stray": 0, "duplicate": 0}
+        assert chk["limits"] == {"missing": 0, "stray": 0, "duplicate": 0}
+        assert chk["checkedPixels"] == 450
+
+        # Negative: inject exact missing (row0, 5 px), stray (row5, 7 px), duplicate (row10, 3 px)
+        bad_owner = owner.copy()
+        bad_owner[0, 0:5, 3] = 100          # < minAlpha 240 -> missing 5
+        bad_owner[5, 0:7, 3] = 12           # >= traceAlpha 12 -> stray 7
+        bad_owner[10, 0:3, 3] = 255         # >= traceAlpha
+        bad_other = other.copy()
+        bad_other[10, 0:3, 3] = 13          # >= traceAlpha -> duplicate 3
+        bad_other[10, 3:9, 3] = 11          # < traceAlpha -> not counted
+        bad_owner[11, 0:2, 3] = 11          # below trace -> not duplicate
+        bad_other[11, 0:2, 3] = 255
+        Image.fromarray(bad_owner, "RGBA").save(str(own_dir / "bad_owner.png"), format="PNG")
+        Image.fromarray(bad_other, "RGBA").save(str(own_dir / "bad_other.png"), format="PNG")
+        manifest["checks"] = [
+            {
+                "name": "broken_negative",
+                "owner": "bad_owner.png",
+                "other": "bad_other.png",
+                "mask": "mask.png",
+                "minAlpha": 240,
+                "traceAlpha": 12,
+                "limits": {"missing": 0, "stray": 0, "duplicate": 0},
+            }
+        ]
+        man_path.write_text(json.dumps(manifest), encoding="utf-8")
+        rc_bad, out_bad, _ = run_cli(
+            LIVE2D_DIR / "align_check.py", ["--ownership-manifest", str(man_path)], expect_ok=False
+        )
+        rep_bad = json.loads(out_bad)
+        assert rc_bad == 1 and rep_bad["ownership"]["allPass"] is False
+        chk_bad = rep_bad["ownership"]["checks"][0]
+        assert chk_bad["counts"] == {"missing": 5, "stray": 7, "duplicate": 3}, chk_bad["counts"]
+        assert chk_bad["passed"] is False
+
+        # Limits are inclusive upper bounds: missing<=5, stray<=7, duplicate<=2 -> still fails on duplicate
+        manifest["checks"][0]["limits"] = {"missing": 5, "stray": 7, "duplicate": 2}
+        man_path.write_text(json.dumps(manifest), encoding="utf-8")
+        rc_lim, out_lim, _ = run_cli(
+            LIVE2D_DIR / "align_check.py", ["--ownership-manifest", str(man_path)], expect_ok=False
+        )
+        assert rc_lim == 1 and json.loads(out_lim)["ownership"]["checks"][0]["passed"] is False
+        manifest["checks"][0]["limits"] = {"missing": 5, "stray": 7, "duplicate": 3}
+        man_path.write_text(json.dumps(manifest), encoding="utf-8")
+        rc_lim2, out_lim2, _ = run_cli(LIVE2D_DIR / "align_check.py", ["--ownership-manifest", str(man_path)])
+        assert rc_lim2 == 0 and json.loads(out_lim2)["ownership"]["allPass"] is True
+
+        # Path traversal / absolute paths in manifest must be rejected (no crash, non-zero exit)
+        outside_png = tmp / "outside.png"
+        Image.fromarray(owner, "RGBA").save(str(outside_png), format="PNG")
+        for bad_rel in ("../outside.png", "sub/../../outside.png", str(outside_png), "C:/Windows/win.ini"):
+            manifest["checks"] = [
+                {
+                    "name": "traversal",
+                    "owner": bad_rel,
+                    "mask": "mask.png",
+                    "limits": {"missing": 0, "stray": 0, "duplicate": 0},
+                }
+            ]
+            man_path.write_text(json.dumps(manifest), encoding="utf-8")
+            rc_t, out_t, err_t = run_cli(
+                LIVE2D_DIR / "align_check.py", ["--ownership-manifest", str(man_path)], expect_ok=False
+            )
+            rep_t = json.loads(out_t)
+            assert rc_t == 1 and rep_t["ownership"]["allPass"] is False
+            assert rep_t["ownership"]["checks"][0]["passed"] is False
+            assert "Traceback" not in err_t
+
+        # Mask size mismatch, missing 'other' for class 3, corrupt / missing manifest: graceful errors
+        small_mask = np.zeros((8, 8), dtype=np.uint8)
+        Image.fromarray(small_mask, "L").save(str(own_dir / "small_mask.png"), format="PNG")
+        manifest["checks"] = [
+            {"name": "size_mismatch", "owner": "owner.png", "mask": "small_mask.png", "limits": {}}
+        ]
+        man_path.write_text(json.dumps(manifest), encoding="utf-8")
+        rc_s, out_s, err_s = run_cli(
+            LIVE2D_DIR / "align_check.py", ["--ownership-manifest", str(man_path)], expect_ok=False
+        )
+        chk_s = json.loads(out_s)["ownership"]["checks"][0]
+        assert rc_s == 1 and chk_s["passed"] is False and "size" in chk_s["error"] and "Traceback" not in err_s
+
+        manifest["checks"] = [{"name": "no_other", "owner": "owner.png", "mask": "mask.png", "limits": {}}]
+        man_path.write_text(json.dumps(manifest), encoding="utf-8")
+        rc_o, out_o, err_o = run_cli(
+            LIVE2D_DIR / "align_check.py", ["--ownership-manifest", str(man_path)], expect_ok=False
+        )
+        chk_o = json.loads(out_o)["ownership"]["checks"][0]
+        assert rc_o == 1 and chk_o["passed"] is False and "other" in chk_o["error"] and "Traceback" not in err_o
+
+        bad_man = own_dir / "broken.json"
+        bad_man.write_text("{oops", encoding="utf-8")
+        rc_bm, out_bm, err_bm = run_cli(
+            LIVE2D_DIR / "align_check.py", ["--ownership-manifest", str(bad_man)], expect_ok=False
+        )
+        assert rc_bm == 1 and json.loads(out_bm)["ownership"]["allPass"] is False and "Traceback" not in err_bm
+
+        # Combined mode: --base + --character-dir + --ownership-manifest in one JSON report
+        base_dir = tmp / "combo"
+        base_dir.mkdir()
+        img = np.full((32, 32, 4), 255, dtype=np.uint8)
+        Image.fromarray(img, "RGBA").save(str(base_dir / "base.png"), format="PNG")
+        rc_c, out_c, _ = run_cli(
+            LIVE2D_DIR / "align_check.py",
+            [
+                "--base", str(base_dir / "base.png"),
+                "--character-dir", str(tmp / "no-such-char"),
+                "--ownership-manifest", str(input_clean_manifest(own_dir)),
+                "--quiet",
+            ],
+            expect_ok=False,
+        )
+        rep_c = json.loads(out_c)
+        assert rc_c == 1 and "results" in rep_c and "overlap" in rep_c and "ownership" in rep_c
+        assert rep_c["ownership"]["allPass"] is True and rep_c["overlap"]["ok"] is False
+
+    # ================= 3. capabilityReport =================
+    with tempfile.TemporaryDirectory(prefix="mgem_test_capability_") as td:
+        tmp = Path(td)
+
+        def _minimal_rig(layers: list[dict], extra: dict | None = None) -> dict:
+            rig_out = {
+                "version": "1.0",
+                "characterId": "cap-char",
+                "name": "Capability Test",
+                "canvas": {"width": 64, "height": 64},
+                "bones": [
+                    {"id": "root", "name": "Root", "parentId": None, "pivot": {"x": 32, "y": 60}, "bindings": []},
+                    {"id": "head", "name": "Head", "parentId": "root", "pivot": {"x": 32, "y": 28}, "bindings": []},
+                ],
+                "layers": layers,
+                "parameters": [
+                    {"id": "ParamAngleX", "name": "Angle X", "group": "Head", "min": -30, "max": 30, "default": 0},
+                ],
+                "physics": [],
+                "expressions": [{"id": "neutral", "name": "Neutral", "params": {"ParamAngleX": 0}}],
+                "motions": [
+                    {
+                        "id": "idle_loop",
+                        "name": "Idle",
+                        "duration": 2.0,
+                        "loop": True,
+                        "category": "idle",
+                        "keyframes": [
+                            {"time": 0.0, "params": {"ParamAngleX": 0}},
+                            {"time": 2.0, "params": {"ParamAngleX": 0}},
+                        ],
+                    }
+                ],
+                "quickActionIds": ["idle_loop", "neutral"],
+            }
+            if extra:
+                rig_out.update(extra)
+            return rig_out
+
+        def _mk_layer(char: Path, lid: str, group: str, z: int, bbox: tuple[int, int, int, int]) -> dict:
+            x, y, w, h = bbox
+            rgba = np.zeros((h, w, 4), dtype=np.uint8)
+            rgba[:, :, :3] = (128, 128, 128)
+            rgba[:, :, 3] = 255
+            src = f"layers/{lid}.png"
+            Image.fromarray(rgba, "RGBA").save(str(char / src), format="PNG")
+            cub = "ArtMesh" + "".join(p.capitalize() for p in lid.split("_"))
+            return {
+                "id": lid,
+                "cubismId": cub,
+                "name": lid,
+                "group": group,
+                "src": src,
+                "zIndex": z,
+                "depth": 0.1,
+                "bbox": {"x": x, "y": y, "width": w, "height": h},
+                "pivot": {"x": x + w / 2, "y": y + h / 2},
+                "boneId": "head",
+                "meshGrid": [2, 2],
+                "defaultVisible": True,
+                "bindings": [],
+            }
+
+        # ---- Minimal rig: no closed-eye art, single mouth, no multi-view, no lighting, unpaired eye_l ----
+        minimal_dir = tmp / "minimal"
+        (minimal_dir / "layers").mkdir(parents=True, exist_ok=True)
+        minimal_layers = [
+            _mk_layer(minimal_dir, "face_base", "Face", 10, (8, 8, 48, 48)),
+            _mk_layer(minimal_dir, "eye_l_white", "Eyes", 20, (14, 20, 14, 10)),
+            _mk_layer(minimal_dir, "brow_l", "Brows", 30, (14, 14, 14, 4)),
+            _mk_layer(minimal_dir, "brow_r", "Brows", 31, (36, 14, 14, 4)),
+            _mk_layer(minimal_dir, "mouth_base", "Mouth", 40, (24, 38, 16, 8)),
+        ]
+        (minimal_dir / "rig.json").write_text(json.dumps(_minimal_rig(minimal_layers), indent=2), encoding="utf-8")
+        rc_min, out_min, err_min = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(minimal_dir), "--no-write", "--json"],
+        )
+        assert err_min.strip() == "", err_min
+        man_min = json.loads(out_min)
+        assert len(man_min["capabilityReport"]) >= 7
+        assert len(man_min["cubismAudit"]["checks"]) == 11, "11 checks must stay unchanged"
+        cap_min = man_min["capabilityReport"]
+        assert cap_min["eyeBlink"]["mode"] == "squash_fallback", cap_min["eyeBlink"]
+        assert cap_min["eyeBlink"]["closedLayers"] == [] and cap_min["eyeBlink"]["eyelidLayers"] == []
+        assert cap_min["mouth"]["mode"] == "single_mouth_scale", cap_min["mouth"]
+        assert cap_min["mouth"]["hasCavity"] is False and cap_min["mouth"]["hasTongue"] is False
+        assert cap_min["headTurnMorph"] == {
+            "available": False,
+            "mode": "affine_25d_only",
+            "views": [],
+            "hasAll4Cardinal": False,
+            "detail": cap_min["headTurnMorph"]["detail"],
+        }
+        assert cap_min["lighting25d"] == {"hasNormalMap": False, "hasSpecularMask": False, "hasDepthMap": False}
+        assert cap_min["symmetry"]["pairedParts"] == ["brow"], cap_min["symmetry"]
+        assert sorted(cap_min["symmetry"]["unpairedParts"]) == ["eye_l_white"], cap_min["symmetry"]
+        assert cap_min["symmetry"]["allSymmetricPaired"] is False
+        assert cap_min["gesturesAndPoses"]["hasVariantToggle"] is False
+        assert cap_min["gesturesAndPoses"]["hasForearmSwap"] is False
+        assert cap_min["summary"]["fallbackCount"] >= 4 and len(cap_min["summary"]["limitations"]) == cap_min["summary"]["fallbackCount"]
+        # score must equal round(100 * passed / 11), exactly as before
+        passed_min = sum(1 for c in man_min["cubismAudit"]["checks"] if c["passed"])
+        assert man_min["cubismAudit"]["score"] == int(round(100.0 * passed_min / 11))
+
+        # ---- Rich rig: 4-way optical flow, normal+spec+depth, cavity+tongue+teeth, variant toggle ----
+        rich_dir = tmp / "rich"
+        (rich_dir / "layers").mkdir(parents=True, exist_ok=True)
+        (rich_dir / "multiview").mkdir(parents=True, exist_ok=True)
+        (rich_dir / "lighting").mkdir(parents=True, exist_ok=True)
+        rich_layers = [
+            _mk_layer(rich_dir, "face_base", "Face", 10, (8, 8, 48, 48)),
+            _mk_layer(rich_dir, "eye_l_closed", "Eyes", 20, (14, 20, 14, 10)),
+            _mk_layer(rich_dir, "eye_r_closed", "Eyes", 21, (36, 20, 14, 10)),
+            _mk_layer(rich_dir, "eye_l_white", "Eyes", 22, (14, 20, 14, 10)),
+            _mk_layer(rich_dir, "eye_r_white", "Eyes", 23, (36, 20, 14, 10)),
+            _mk_layer(rich_dir, "ear_l", "Ears", 24, (2, 24, 6, 10)),
+            _mk_layer(rich_dir, "ear_r", "Ears", 25, (56, 24, 6, 10)),
+            _mk_layer(rich_dir, "hair_side_l", "Hair", 26, (4, 12, 8, 24)),
+            _mk_layer(rich_dir, "hair_side_r", "Hair", 27, (52, 12, 8, 24)),
+            _mk_layer(rich_dir, "arm_l", "Body", 28, (2, 40, 8, 20)),
+            _mk_layer(rich_dir, "arm_r", "Body", 29, (54, 40, 8, 20)),
+            _mk_layer(rich_dir, "mouth_cavity", "Mouth", 30, (24, 38, 16, 8)),
+            _mk_layer(rich_dir, "mouth_tongue", "Mouth", 31, (26, 40, 10, 5)),
+            _mk_layer(rich_dir, "mouth_teeth", "Mouth", 32, (26, 38, 10, 2)),
+            _mk_layer(rich_dir, "hand_gesture_wave", "Body", 33, (0, 50, 8, 8)),
+            _mk_layer(rich_dir, "forearm_swap", "Body", 34, (0, 42, 8, 8)),
+            {**_mk_layer(rich_dir, "arm_guard", "Body", 35, (54, 42, 8, 8)), "stanceGroup": "guard"},
+        ]
+        canvas_png = np.zeros((64, 64, 4), dtype=np.uint8)
+        Image.fromarray(canvas_png, "RGBA").save(str(rich_dir / "multiview" / "front.png"), format="PNG")
+        for vk in ("left", "right", "up", "down"):
+            Image.fromarray(canvas_png, "RGBA").save(str(rich_dir / "multiview" / f"{vk}.png"), format="PNG")
+            Image.fromarray(canvas_png, "RGBA").save(str(rich_dir / "lighting" / f"{vk}_n.png"), format="PNG")
+        head_morph = {
+            "boneId": "head",
+            "meshGrid": [2, 2],
+            "frontSrc": "multiview/front.png",
+            "views": {
+                vk: {
+                    "src": f"multiview/{vk}.png",
+                    "fwdFlow": [0.0] * 18,
+                    "revFlow": [0.0] * 18,
+                }
+                for vk in ("left", "right", "up", "down")
+            },
+            "bakedLayers": ["face_base"],
+            "overlayLayers": ["eye_l_white", "eye_r_white"],
+        }
+        (rich_dir / "multiview" / "head_morph.json").write_text(json.dumps(head_morph), encoding="utf-8")
+        for fname in ("normal_map.png", "specular_mask.png", "depth_base.png"):
+            Image.fromarray(np.zeros((64, 64, 3), dtype=np.uint8), "RGB").save(
+                str(rich_dir / "lighting" / fname), format="PNG"
+            )
+        # 14 parameters so every layer bone binding etc. stays valid
+        rich_extra = {
+            "multiViewHead": "multiview/head_morph.json",
+            "lighting": {
+                "normalMap": "lighting/normal_map.png",
+                "specularMask": "lighting/specular_mask.png",
+                "depthMapBase": "lighting/depth_base.png",
+            },
+            "variantToggle": {"param": "ParamStance"},
+            "parameters": [
+                {"id": "ParamAngleX", "name": "Angle X", "group": "Head", "min": -30, "max": 30, "default": 0},
+                {"id": "ParamStance", "name": "Stance", "group": "Body", "min": 0, "max": 1, "default": 0},
+            ],
+            "quickActionIds": ["idle_loop", "neutral"],
+        }
+        (rich_dir / "rig.json").write_text(
+            json.dumps(_minimal_rig(rich_layers, rich_extra), indent=2), encoding="utf-8"
+        )
+        # audit() directly so the optional-asset check is exercised too
+        man_rich = audit_rig.audit(rich_dir, min_groups=3, allow_white=set())
+        cap_rich = man_rich["capabilityReport"]
+        assert cap_rich["eyeBlink"]["mode"] == "dedicated_closed_art"
+        assert sorted(cap_rich["eyeBlink"]["closedLayers"]) == ["eye_l_closed", "eye_r_closed"]
+        assert cap_rich["mouth"]["mode"] == "separate_cavity_and_tongue", cap_rich["mouth"]
+        assert cap_rich["mouth"]["hasCavity"] and cap_rich["mouth"]["hasTongue"] and cap_rich["mouth"]["hasTeeth"]
+        assert cap_rich["headTurnMorph"]["mode"] == "4way_optical_flow", cap_rich["headTurnMorph"]
+        assert cap_rich["headTurnMorph"]["available"] is True
+        assert cap_rich["headTurnMorph"]["hasAll4Cardinal"] is True
+        assert sorted(cap_rich["headTurnMorph"]["views"]) == ["down", "left", "right", "up"]
+        assert cap_rich["lighting25d"] == {"hasNormalMap": True, "hasSpecularMask": True, "hasDepthMap": True}
+        assert cap_rich["symmetry"]["allSymmetricPaired"] is True, cap_rich["symmetry"]
+        for pair in ("eye_closed", "eye_white", "ear", "hair_side", "arm"):
+            assert pair in cap_rich["symmetry"]["pairedParts"], (pair, cap_rich["symmetry"])
+        assert cap_rich["symmetry"]["unpairedParts"] == []
+        assert cap_rich["gesturesAndPoses"]["hasVariantToggle"] is True
+        assert cap_rich["gesturesAndPoses"]["hasHandGestureLayers"] is True
+        assert "arm_guard" in cap_rich["gesturesAndPoses"]["layerIds"]
+        assert cap_rich["summary"]["supportedCount"] >= 5
+        by_cid_rich = {c["id"]: c for c in man_rich["cubismAudit"]["checks"]}
+        assert len(by_cid_rich) == 11 and by_cid_rich["optional_assets"]["passed"] is True, by_cid_rich["optional_assets"]
+        assert len(man_rich["cubismAudit"]["checks"]) == 11
+
+        # ---- Backward compatibility: existing full pipeline manifest carries capabilityReport ----
+        # (verified again in the end-to-end pipeline; here check a 2-way morph variant + eyelid curtain)
+        curtain_dir = tmp / "curtain"
+        (curtain_dir / "layers").mkdir(parents=True, exist_ok=True)
+        (curtain_dir / "multiview").mkdir(parents=True, exist_ok=True)
+        curtain_layers = [
+            _mk_layer(curtain_dir, "face_base", "Face", 10, (8, 8, 48, 48)),
+            _mk_layer(curtain_dir, "eyelid_skin", "Eyes", 20, (14, 18, 36, 12)),
+            _mk_layer(curtain_dir, "viseme_a", "Mouth", 30, (24, 38, 16, 8)),
+            _mk_layer(curtain_dir, "viseme_i", "Mouth", 31, (24, 38, 16, 8)),
+        ]
+        Image.fromarray(canvas_png, "RGBA").save(str(curtain_dir / "multiview" / "left.png"), format="PNG")
+        hm2 = {
+            "boneId": "head",
+            "meshGrid": [1, 1],
+            "frontSrc": "multiview/left.png",
+            "views": {"left": {"src": "multiview/left.png", "fwdFlow": [0.0] * 8, "revFlow": [0.0] * 8}},
+            "bakedLayers": [],
+            "overlayLayers": [],
+        }
+        (curtain_dir / "multiview" / "head_morph.json").write_text(json.dumps(hm2), encoding="utf-8")
+        curtain_extra = {"multiViewHead": "multiview/head_morph.json"}
+        (curtain_dir / "rig.json").write_text(
+            json.dumps(_minimal_rig(curtain_layers, curtain_extra), indent=2), encoding="utf-8"
+        )
+        man_curtain = audit_rig.audit(curtain_dir, min_groups=3, allow_white=set())
+        cap_curtain = man_curtain["capabilityReport"]
+        assert cap_curtain["eyeBlink"]["mode"] == "eyelid_curtain", cap_curtain["eyeBlink"]
+        assert cap_curtain["eyeBlink"]["eyelidLayers"] == ["eyelid_skin"]
+        assert cap_curtain["mouth"]["mode"] == "viseme_layers", cap_curtain["mouth"]
+        assert cap_curtain["headTurnMorph"]["mode"] == "2way_optical_flow", cap_curtain["headTurnMorph"]
+        assert cap_curtain["headTurnMorph"]["hasAll4Cardinal"] is False
+        assert cap_curtain["headTurnMorph"]["available"] is True
+
+        # ---- audit_rig boundary + malformed input hardening ----
+        # Path traversal src must be flagged as unsafe-src, never read from outside the character dir
+        outside_img = tmp / "outside_secret.png"
+        Image.fromarray(np.full((8, 8, 4), 255, dtype=np.uint8), "RGBA").save(str(outside_img), format="PNG")
+        evil_dir = tmp / "evil"
+        (evil_dir / "layers").mkdir(parents=True, exist_ok=True)
+        evil_layers = [
+            _mk_layer(evil_dir, "face_base", "Face", 10, (8, 8, 16, 16)),
+        ]
+        evil_layers[0]["src"] = "../outside_secret.png"
+        (evil_dir / "rig.json").write_text(json.dumps(_minimal_rig(evil_layers), indent=2), encoding="utf-8")
+        man_evil = audit_rig.audit(evil_dir, min_groups=3, allow_white=set())
+        by_cid_evil = {c["id"]: c for c in man_evil["cubismAudit"]["checks"]}
+        assert by_cid_evil["canvas_alignment"]["passed"] is False
+        assert "unsafe-src" in by_cid_evil["canvas_alignment"]["detail"], by_cid_evil["canvas_alignment"]
+        # Malformed rig.json / empty layers never raise uncaught exceptions via CLI
+        broken_dir = tmp / "broken-rig"
+        broken_dir.mkdir()
+        (broken_dir / "rig.json").write_text("[]", encoding="utf-8")
+        rc_br, out_br, err_br = run_cli(
+            LIVE2D_DIR / "audit_rig.py", ["--character-dir", str(broken_dir), "--json"], expect_ok=False
+        )
+        assert rc_br == 1 and json.loads(out_br)["ok"] is False and "Traceback" not in err_br
+        (broken_dir / "rig.json").write_text(json.dumps({"characterId": "x"}), encoding="utf-8")
+        rc_br2, out_br2, err_br2 = run_cli(
+            LIVE2D_DIR / "audit_rig.py", ["--character-dir", str(broken_dir), "--json"], expect_ok=False
+        )
+        assert rc_br2 == 1 and json.loads(out_br2)["ok"] is False and "Traceback" not in err_br2
+
+        # Structurally malformed rig fields degrade to empty lists / clean per-check failures
+        # rather than AttributeError/TypeError; characterId traversal is rejected outright.
+        malformed_variants = [
+            {"characterId": "x", "canvas": {"width": 32, "height": 32}, "layers": "not-a-list"},
+            {"characterId": "x", "canvas": {"width": 32, "height": 32}, "layers": [{"id": "no_bbox"}]},
+            {"characterId": "x", "canvas": {"width": 32, "height": 32}, "layers": [], "parameters": "oops"},
+            {"characterId": "x", "canvas": {"width": 32, "height": 32}, "layers": [], "bones": "oops"},
+            {"characterId": "x", "canvas": {"width": 32, "height": 32}, "layers": [], "lighting": "oops"},
+            {"characterId": "x", "canvas": {"width": 32, "height": 32}, "layers": [], "multiViewHead": 123},
+            {
+                "characterId": "x",
+                "canvas": {"width": 32, "height": 32},
+                "layers": [],
+                "physics": [{"id": "p", "inputParams": "bad"}],
+                "expressions": [{"id": "e", "params": "bad"}],
+                "motions": [{"id": "m", "loop": True, "duration": 2.0, "keyframes": "bad"}],
+            },
+        ]
+        for mv_rig in malformed_variants:
+            (broken_dir / "rig.json").write_text(json.dumps(mv_rig), encoding="utf-8")
+            man_mv = audit_rig.audit(broken_dir, min_groups=3, allow_white=set())
+            assert len(man_mv["cubismAudit"]["checks"]) == 11
+            assert len(man_mv["capabilityReport"]) >= 7
+            assert isinstance(man_mv["cubismAudit"]["score"], int)
+        for bad_id_rig in (
+            {"characterId": 123, "canvas": {"width": 32, "height": 32}, "layers": []},
+            {"characterId": "../evil", "canvas": {"width": 32, "height": 32}, "layers": []},
+            {"characterId": "x", "canvas": {"width": "abc", "height": 32}, "layers": []},
+        ):
+            (broken_dir / "rig.json").write_text(json.dumps(bad_id_rig), encoding="utf-8")
+            rc_id, out_id, err_id = run_cli(
+                LIVE2D_DIR / "audit_rig.py", ["--character-dir", str(broken_dir), "--json"], expect_ok=False
+            )
+            assert rc_id == 1 and json.loads(out_id)["ok"] is False and "Traceback" not in err_id
+        # Corrupt layer PNG is reported in canvas_alignment instead of raising an uncaught exception
+        corrupt_dir = tmp / "corrupt-layer"
+        (corrupt_dir / "layers").mkdir(parents=True, exist_ok=True)
+        (corrupt_dir / "layers" / "bad.png").write_bytes(b"not a real png")
+        (corrupt_dir / "rig.json").write_text(
+            json.dumps(
+                _minimal_rig(
+                    [
+                        {
+                            "id": "bad_layer",
+                            "cubismId": "ArtMeshBad",
+                            "name": "bad",
+                            "group": "Face",
+                            "src": "layers/bad.png",
+                            "zIndex": 1,
+                            "bbox": {"x": 0, "y": 0, "width": 8, "height": 8},
+                            "boneId": "head",
+                            "meshGrid": [2, 2],
+                            "bindings": [],
+                        }
+                    ]
+                )
+            ),
+            encoding="utf-8",
+        )
+        man_corrupt = audit_rig.audit(corrupt_dir, min_groups=3, allow_white=set())
+        by_cid_corrupt = {c["id"]: c for c in man_corrupt["cubismAudit"]["checks"]}
+        assert by_cid_corrupt["canvas_alignment"]["passed"] is False
+        assert "unreadable:bad_layer" in by_cid_corrupt["canvas_alignment"]["detail"]
+
+    # An ownership manifest with zero checks must not silently pass
+    with tempfile.TemporaryDirectory(prefix="mgem_test_empty_own_") as td:
+        empty_man = Path(td) / "empty.json"
+        empty_man.write_text(json.dumps({"checks": []}), encoding="utf-8")
+        rc_zero, out_zero, err_zero = run_cli(
+            LIVE2D_DIR / "align_check.py", ["--ownership-manifest", str(empty_man)], expect_ok=False
+        )
+        rep_zero = json.loads(out_zero)
+        assert rc_zero == 1 and rep_zero["ownership"]["allPass"] is False
+        assert rep_zero["ownership"]["total"] == 0 and "Traceback" not in err_zero
+
+    print("  PASS package 2: overlap heatmap, 4-class ownership masks, capabilityReport & boundary hardening")
+    return {"overlapPixels": 768, "ownershipCases": 6, "capabilityModes": ["squash_fallback", "affine_25d_only", "4way_optical_flow"]}
+
+
+def test_package3_stability_and_guards() -> dict:
+    print("[P3] Testing package 3 stability & anti-footgun guards ...")
+    import audit_rig  # noqa: E402
+
+    # ================= 1. k2d_imaging: norm_conv_skin_fill =================
+    h, w = 96, 96
+    skin = np.zeros((h, w, 4), dtype=np.uint8)
+    skin[:, :, :3] = (232, 192, 174)
+    skin[:, :, 3] = 255
+    hole = np.zeros((h, w), dtype=bool)
+    hole[24:72, 24:72] = True
+    # Dark outer contour ring surrounding the hole (must NOT be dragged into the fill)
+    ring = np.zeros((h, w), dtype=bool)
+    ring[16:80, 16:80] = True
+    ring[24:72, 24:72] = False
+    skin[ring, :3] = (24, 20, 20)
+    skin[hole, :3] = (0, 0, 0)
+    skin[hole, 3] = 0
+    filled = k2d_imaging.norm_conv_skin_fill(skin, hole.astype(np.float32), border_erode=9)
+    assert filled.shape == (h, w, 4) and filled.dtype == np.uint8
+    center = filled[48, 48]
+    assert int(center[3]) == 255, f"skin fill center must become opaque, got alpha={center[3]}"
+    assert int(center[0]) > 180 and int(center[0]) - int(center[2]) > 15, (
+        f"skin fill center must stay warm skin (not dragged dark), got RGB={center[:3].tolist()}"
+    )
+    assert float(k2d_imaging._rgb_luma(filled[:, :, :3].astype(np.float32))[48, 48]) > 140.0
+    # Protected dark contour pixels outside the hole remain untouched
+    assert tuple(int(v) for v in filled[18, 18, :3]) == (24, 20, 20)
+    # Realistic head oval on transparent background: dark outer outline stays protected AND full interior hole fills cleanly
+    oval = np.zeros((h, w, 4), dtype=np.uint8)
+    cv2.ellipse(oval, (48, 48), (34, 40), 0, 0, 360, (230, 190, 172, 255), -1)
+    cv2.ellipse(oval, (48, 48), (34, 40), 0, 0, 360, (42, 28, 26, 255), 3)
+    eye_hole = np.zeros((h, w), dtype=bool)
+    eye_hole[38:58, 38:58] = True
+    oval[eye_hole, :3] = (30, 20, 20)  # dark eye feature to erase completely
+    oval_filled = k2d_imaging.norm_conv_skin_fill(oval, eye_hole, border_erode=6)
+    # Even near the edge of the 20x20 eye hole (39, 39), dark lash pixels must be cleanly filled with warm skin!
+    assert int(oval_filled[40, 40, 0]) > 195 and int(oval_filled[40, 40, 0]) - int(oval_filled[40, 40, 2]) > 20, (
+        f"eye hole edge was not cleanly filled: got RGB={oval_filled[40, 40, :3].tolist()}"
+    )
+    # Dark head oval silhouette contour remains crisp & untouched
+    assert int(oval_filled[48, 14, 0]) < 80, f"outer dark contour was erased: {oval_filled[48, 14, :3].tolist()}"
+    try:
+        k2d_imaging.norm_conv_skin_fill(np.zeros((4, 4, 3), dtype=np.uint8), np.zeros((4, 4)))
+        raise AssertionError("norm_conv_skin_fill must reject non-RGBA input")
+    except ValueError:
+        pass
+
+    # ================= 2. k2d_imaging: extract_dark_stroke_alpha =================
+    sh, sw = 32, 32
+    rgb = np.zeros((sh, sw, 3), dtype=np.uint8)
+    rgb[:, :16] = (255, 255, 255)  # pure-white sclera rim: must be forced to 0.0
+    rgb[:, 16:] = (46, 30, 24)     # dark brown eyelash stroke: near 1.0
+    ref = np.full((sh, sw, 3), (230, 190, 170), dtype=np.uint8)
+    roi = np.ones((sh, sw), dtype=np.float32)
+    stroke = k2d_imaging.extract_dark_stroke_alpha(rgb, ref, roi, dark_only=True)
+    assert stroke.shape == (sh, sw) and stroke.dtype == np.float32
+    assert float(stroke[:, :16].max()) == 0.0, f"white sclera must output exact 0.0, got {stroke[:, :16].max()}"
+    assert float(stroke[:, 16:].min()) >= 0.95, f"dark brown stroke must be near 1.0, got {stroke[:, 16:].min()}"
+
+    # ================= 3. k2d_imaging: clean_trapped_white_slits =================
+    sh2, sw2 = 96, 96
+    hair = np.zeros((sh2, sw2, 4), dtype=np.uint8)
+    hair[:, :, :3] = (64, 42, 58)
+    hair[16:88, 16:88, 3] = 255
+    # Highlight ABOVE y_min (y=24..34) must be preserved
+    hair[24:34, 40:52] = (250, 250, 250, 255)
+    # Trapped white slit BELOW y_min (y=60..70) must be cleared
+    hair[60:70, 40:47] = (252, 252, 252, 255)
+    cleaned = k2d_imaging.clean_trapped_white_slits(hair, y_min=40, lum_thresh=208.0, max_chroma=20)
+    assert int(cleaned[29, 46, 3]) == 255, "crown highlight above y_min must be preserved"
+    assert int(cleaned[65, 43, 3]) == 0, "trapped white slit below y_min must be cleared"
+    assert int(cleaned[40, 60, 3]) == 255, "opaque hair pixels must remain intact"
+
+    # ================= 4. build_morph.py: --tps-only, metrics, diagonals, hair overlay warning =================
+    def _synthetic_view(shift_x: int, shift_y: int) -> np.ndarray:
+        v = np.zeros((128, 128, 4), dtype=np.uint8)
+        cv2.ellipse(
+            v, (64 + shift_x, 70 + shift_y), (30, 38), 0, 0, 360, (226, 186, 168, 255), -1, lineType=cv2.LINE_AA
+        )
+        cv2.circle(v, (56 + shift_x, 62 + shift_y), 5, (40, 30, 60, 255), -1)
+        cv2.circle(v, (72 + shift_x, 62 + shift_y), 5, (40, 30, 60, 255), -1)
+        return v
+
+    with tempfile.TemporaryDirectory(prefix="mgem_test_pkg3_morph_") as td:
+        td_path = Path(td)
+        char = td_path / "mchar"
+        (char / "generated").mkdir(parents=True)
+        (char / "multiview").mkdir(parents=True)
+        Image.fromarray(_synthetic_view(0, 0), "RGBA").save(str(char / "generated" / "front.png"))
+        Image.fromarray(_synthetic_view(4, -2), "RGBA").save(str(char / "generated" / "left.png"))
+        Image.fromarray(_synthetic_view(-2, 4), "RGBA").save(str(char / "generated" / "up.png"))
+        lms = {
+            "front": [[56, 62], [72, 62], [64, 76], [64, 40], [64, 100]],
+            "left": [[60, 60], [76, 60], [68, 74], [68, 38], [68, 98]],
+            "up": [[54, 66], [70, 66], [62, 80], [62, 44], [62, 104]],
+        }
+        lm_file = char / "multiview" / "landmarks.json"
+        lm_file.write_text(json.dumps(lms), encoding="utf-8")
+        rc_tps, out_tps, err_tps = run_cli(
+            LIVE2D_DIR / "build_morph.py",
+            [
+                "--character-dir", str(char),
+                "--bbox", "16,8,96,112",
+                "--views", "front=generated/front.png,left=generated/left.png,up=generated/up.png",
+                "--landmarks", str(lm_file),
+                "--grid", "8x8",
+                "--tps-only",
+                "--baked", "face_base",
+                "--overlay", "hair_front,eye_l_white",
+                "--no-verify-sheet",
+            ],
+        )
+        rep = json.loads(out_tps)
+        assert rc_tps == 0 and rep["ok"] is True, rep
+        assert rep["views"]["left"]["flowMethod"] == "tps", rep["views"]["left"]
+        assert rep["views"]["up"]["flowMethod"] == "tps", rep["views"]["up"]
+        for vk in ("left", "up"):
+            assert "minJacobianDet" in rep["views"][vk] and "maxLaplacianPx" in rep["views"][vk]
+            assert isinstance(rep["views"][vk]["minJacobianDet"], float)
+            assert rep["views"][vk]["maxLaplacianPx"] >= 0.0
+        assert "left+up" in rep["diagonals"], f"expected left+up diagonal, got {list(rep['diagonals'])}"
+        assert "minJacobianDet" in rep["diagonals"]["left+up"]
+        assert any("hair" in w.lower() and "hair_front" in w for w in rep["warnings"]), rep["warnings"]
+        assert "hair_front" in err_tps and "WARNING" in err_tps, err_tps
+        hm3 = json.loads((char / "multiview" / "head_morph.json").read_text(encoding="utf-8"))
+        assert hm3["overlayLayers"] == ["hair_front", "eye_l_white"] and hm3["bakedLayers"] == ["face_base"]
+
+        # compute_grid_metrics must flag a folded (inverted) grid with minJacobianDet <= 0
+        folded = [0.0] * ((3 + 1) * (3 + 1) * 2)
+        folded[2] = -60.0  # vertex (row=0, col=1) x displaced past col=0 -> folded quad
+        fm = build_morph.compute_grid_metrics(folded, 3, 3, 30.0, 30.0)
+        assert fm["minJacobianDet"] <= 0.0, fm
+
+        # --tps-only without landmarks gracefully warns and falls back to DIS
+        rc_nolm, out_nolm, err_nolm = run_cli(
+            LIVE2D_DIR / "build_morph.py",
+            [
+                "--character-dir", str(char),
+                "--bbox", "auto",
+                "--views", "front=generated/front.png,left=generated/left.png",
+                "--grid", "6x6",
+                "--tps-only",
+                "--prefix", "nolm",
+                "--no-verify-sheet",
+            ],
+        )
+        rep_nolm = json.loads(out_nolm)
+        assert rc_nolm == 0 and rep_nolm["ok"] is True
+        assert rep_nolm["views"]["left"]["flowMethod"] in ("dis", "dis_fallback")
+        assert any("--tps-only" in w for w in rep_nolm["warnings"]), rep_nolm["warnings"]
+        assert "WARNING" in err_nolm
+
+    # ================= 5. audit_rig.py: stabilityDiagnostics (4 rules) + --strict-stability =================
+    with tempfile.TemporaryDirectory(prefix="mgem_test_pkg3_audit_") as td:
+        td_path = Path(td)
+
+        def _write_layer(cdir: Path, lid: str, color: tuple[int, int, int]) -> dict:
+            rgba = np.zeros((24, 24, 4), dtype=np.uint8)
+            rgba[:, :, :3] = color
+            rgba[:, :, 3] = 255
+            Image.fromarray(rgba, "RGBA").save(str(cdir / "layers" / f"{lid}.png"), format="PNG")
+            return {"x": 8, "y": 8, "width": 24, "height": 24}
+
+        def _build_fixture(cdir: Path, *, fixed: bool) -> Path:
+            (cdir / "layers").mkdir(parents=True, exist_ok=True)
+            (cdir / "multiview").mkdir(parents=True, exist_ok=True)
+            b_face = _write_layer(cdir, "face_base", (222, 184, 170))
+            b_torso = _write_layer(cdir, "torso_body", (84, 124, 196))
+            b_hair = _write_layer(cdir, "hair_front", (92, 58, 112))
+            b_arm = _write_layer(cdir, "arm_sleeve", (150, 110, 170))
+            rot_binding = {
+                "param": "ParamAngleZ",
+                "property": "rotation",
+                "inputRange": [-30, 30],
+                "outputRange": [-0.8, 0.8],
+                **({"unit": "deg"} if fixed else {}),
+            }
+            arm_bone = {
+                "id": "arm_l",
+                "name": "Arm L",
+                "parentId": "torso",
+                "pivot": {"x": 12, "y": 22},
+                "bindings": [],
+                **({"inheritPerspective": True} if fixed else {}),
+            }
+            rig_obj = {
+                "version": "1.0",
+                "characterId": "pkg3-char",
+                "name": "Pkg3 Stability Fixture",
+                "canvas": {"width": 64, "height": 64},
+                "bones": [
+                    {"id": "root", "name": "Root", "parentId": None, "pivot": {"x": 32, "y": 60}, "bindings": []},
+                    {
+                        "id": "torso",
+                        "name": "Torso",
+                        "parentId": "root",
+                        "pivot": {"x": 32, "y": 44},
+                        "bindings": [
+                            {
+                                "param": "ParamAngleX",
+                                "property": "perspectiveX",
+                                "inputRange": [-30, 30],
+                                "outputRange": [-0.8, 0.8],
+                                "unit": "rad",
+                            }
+                        ],
+                    },
+                    arm_bone,
+                    {
+                        "id": "head",
+                        "name": "Head",
+                        "parentId": "torso",
+                        "pivot": {"x": 32, "y": 24},
+                        "bindings": [rot_binding],
+                    },
+                ],
+                "layers": [
+                    {
+                        "id": "face_base", "cubismId": "ArtMeshFaceBase", "name": "Face", "group": "Face",
+                        "src": "layers/face_base.png", "zIndex": 10, "depth": 0.2, "bbox": b_face,
+                        "pivot": {"x": 20, "y": 20}, "boneId": "head", "meshGrid": [2, 2], "defaultVisible": True,
+                        "bindings": [],
+                    },
+                    {
+                        "id": "torso_body", "cubismId": "ArtMeshTorsoBody", "name": "Torso", "group": "Body",
+                        "src": "layers/torso_body.png", "zIndex": 5, "depth": 0.0, "bbox": b_torso,
+                        "pivot": {"x": 20, "y": 20}, "boneId": "torso", "meshGrid": [2, 2], "defaultVisible": True,
+                        "bindings": [],
+                    },
+                    {
+                        "id": "hair_front", "cubismId": "ArtMeshHairFront", "name": "Hair Front", "group": "Hair_Front",
+                        "src": "layers/hair_front.png", "zIndex": 20, "depth": 0.4, "bbox": b_hair,
+                        "pivot": {"x": 20, "y": 20}, "boneId": "head", "meshGrid": [2, 2], "defaultVisible": True,
+                        "bindings": [],
+                    },
+                    {
+                        "id": "arm_sleeve", "cubismId": "ArtMeshArmSleeve", "name": "Arm Sleeve", "group": "Body",
+                        "src": "layers/arm_sleeve.png", "zIndex": 6,
+                        "depth": 0.0 if fixed else 0.5, "bbox": b_arm,
+                        "pivot": {"x": 20, "y": 20}, "boneId": "arm_l", "meshGrid": [2, 2], "defaultVisible": True,
+                        "bindings": [],
+                    },
+                ],
+                "parameters": [
+                    {"id": "ParamAngleX", "name": "Head X", "group": "Head", "min": -30, "max": 30, "default": 0},
+                    {"id": "ParamAngleZ", "name": "Head Z", "group": "Head", "min": -30, "max": 30, "default": 0},
+                    {"id": "ParamBodyAngleX", "name": "Body X", "group": "Body", "min": -10, "max": 10, "default": 0},
+                    {"id": "ParamEyeLOpen", "name": "Eye L", "group": "Eyes", "min": 0, "max": 1, "default": 1, "step": 0.01},
+                ],
+                "parameterGroups": ["Head", "Body", "Eyes"],
+                "physics": [],
+                "expressions": [{"id": "neutral", "name": "Neutral", "params": {"ParamEyeLOpen": 1}}],
+                "motions": [
+                    {
+                        "id": "idle_loop", "name": "Idle", "duration": 2.0, "loop": True, "category": "idle",
+                        "keyframes": [
+                            {"time": 0.0, "params": {"ParamAngleZ": 0}},
+                            {"time": 2.0, "params": {"ParamAngleZ": 0}},
+                        ],
+                    }
+                ],
+                "quickActionIds": ["idle_loop", "neutral"],
+                "multiViewHead": "multiview/head_morph.json",
+            }
+            (cdir / "rig.json").write_text(json.dumps(rig_obj, indent=2), encoding="utf-8")
+            view_img = np.zeros((64, 64, 4), dtype=np.uint8)
+            view_img[8:56, 8:56] = (210, 170, 155, 255)
+            Image.fromarray(view_img, "RGBA").save(str(cdir / "multiview" / "front.png"), format="PNG")
+            Image.fromarray(view_img, "RGBA").save(str(cdir / "multiview" / "left.png"), format="PNG")
+            Image.fromarray(view_img, "RGBA").save(str(cdir / "multiview" / "up.png"), format="PNG")
+            # 2x2 grid impossible -> use 1x1 (4 vertices, 8 numbers)
+            zero_flow = [0.0] * 8
+            inverted_flow = [0.0, 0.0, -60.0, 0.0, 0.0, 0.0, 0.0, 0.0] if not fixed else [0.0] * 8
+            hm_obj = {
+                "boneId": "head",
+                "meshGrid": [1, 1],
+                "bbox": {"x": 8, "y": 8, "width": 32, "height": 32},
+                "frontSrc": "multiview/front.png",
+                "views": {
+                    "left": {"src": "multiview/left.png", "fwdFlow": inverted_flow, "revFlow": zero_flow},
+                    "up": {"src": "multiview/up.png", "fwdFlow": zero_flow, "revFlow": zero_flow},
+                },
+                "bakedLayers": [],
+                "overlayLayers": [] if fixed else ["hair_front"],
+            }
+            hm_path = cdir / "multiview" / "head_morph.json"
+            hm_path.write_text(json.dumps(hm_obj), encoding="utf-8")
+            pack_cubism_psd.pack(cdir, composite=False)
+            return cdir
+
+        bad_dir = _build_fixture(td_path / "bad", fixed=False)
+        rc_bad, out_bad, err_bad = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(bad_dir), "--strict", "--strict-stability", "--no-write", "--json"],
+            expect_ok=False,
+        )
+        assert rc_bad == 1, f"bad rig must fail --strict-stability, rc={rc_bad}"
+        assert "Traceback" not in err_bad, err_bad
+        man_bad = json.loads(out_bad)
+        assert man_bad["cubismAudit"]["score"] == 100, man_bad["cubismAudit"]
+        sd_bad = man_bad["stabilityDiagnostics"]
+        assert sd_bad["rotationUnitAmbiguity"]["count"] == 1, sd_bad["rotationUnitAmbiguity"]
+        assert sd_bad["rotationUnitAmbiguity"]["hits"][0]["ownerId"] == "head"
+        assert sd_bad["headMorphOverlayHair"]["hairLayers"] == ["hair_front"], sd_bad["headMorphOverlayHair"]
+        assert sd_bad["headMorphJacobian"]["invertedViews"] == ["left"], sd_bad["headMorphJacobian"]
+        assert sd_bad["headMorphJacobian"]["perView"]["left"] <= 0.0
+        assert "left+up" in sd_bad["headMorphJacobian"]["diagonals"]
+        assert sd_bad["childPerspectiveSync"]["count"] >= 1, sd_bad["childPerspectiveSync"]
+        assert any(i["childBone"] == "arm_l" for i in sd_bad["childPerspectiveSync"]["issues"])
+        assert sd_bad["hasBlockingIssue"] is True
+        assert sd_bad["warningCount"] >= 4, sd_bad["warningCount"]
+        rules_hit = {w["rule"] for w in sd_bad["warnings"]}
+        assert rules_hit == {
+            "rotationUnitAmbiguity", "headMorphOverlayHair", "headMorphJacobian", "childPerspectiveSync"
+        }, rules_hit
+        # Without --strict-stability the 100/100 score alone exits 0
+        rc_loose, _, _ = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(bad_dir), "--strict", "--no-write", "--json"],
+        )
+        assert rc_loose == 0, "legacy --strict score contract must stay 100/100 compatible"
+
+        good_dir = _build_fixture(td_path / "good", fixed=True)
+        rc_good, out_good, err_good = run_cli(
+            LIVE2D_DIR / "audit_rig.py",
+            ["--character-dir", str(good_dir), "--strict", "--strict-stability", "--no-write", "--json"],
+            expect_ok=False,
+        )
+        assert rc_good == 0, f"fixed rig must pass --strict-stability, stderr={err_good}\nout={out_good[-600:]}"
+        assert err_good.strip() == "", err_good
+        man_good = json.loads(out_good)
+        assert man_good["cubismAudit"]["score"] == 100 and len(man_good["cubismAudit"]["checks"]) == 11
+        sd_good = man_good["stabilityDiagnostics"]
+        assert sd_good["warningCount"] == 0, sd_good["warnings"]
+        assert sd_good["hasBlockingIssue"] is False, sd_good
+        assert sd_good["rotationUnitAmbiguity"]["ok"] is True
+        assert sd_good["headMorphOverlayHair"]["ok"] is True and sd_good["headMorphOverlayHair"]["checked"] is True
+        assert sd_good["headMorphJacobian"]["ok"] is True and sd_good["headMorphJacobian"]["checked"] is True
+        assert sd_good["headMorphJacobian"]["diagonals"].get("left+up", 0) > 0
+        assert sd_good["childPerspectiveSync"]["ok"] is True
+
+    print("  PASS package 3: skin fill / dark stroke / white slits / --tps-only metrics / stabilityDiagnostics 4 rules")
+    return {
+        "imagingTools": ["norm_conv_skin_fill", "extract_dark_stroke_alpha", "clean_trapped_white_slits"],
+        "stabilityRules": [
+            "rotationUnitAmbiguity", "headMorphOverlayHair", "headMorphJacobian", "childPerspectiveSync"
+        ],
+        "strictStability": True,
+    }
+
+
+def input_clean_manifest(own_dir: Path) -> Path:
+    """Re-write the clean positive ownership manifest inside `own_dir` and return its path."""
+    manifest = {
+        "checks": [
+            {
+                "name": "clean_positive",
+                "owner": "owner.png",
+                "other": "other.png",
+                "mask": "mask.png",
+                "minAlpha": 240,
+                "traceAlpha": 12,
+                "limits": {"missing": 0, "stray": 0, "duplicate": 0},
+            }
+        ]
+    }
+    p = own_dir / "clean_manifest.json"
+    p.write_text(json.dumps(manifest), encoding="utf-8")
+    return p
+
+
+def test_export_boundaries() -> dict:
+    from unittest.mock import patch
+    import export_psd2live as exp
+    import pack_cubism_psd as pack
+    import align_check
+    import audit_rig
+
+    binding = {"param": "p", "property": "opacity", "inputRange": [0, 1], "outputRange": [0, 0.8]}
+    layer = {"defaultOpacity": 0, "bindings": [binding]}
+    opacity = pack._resolve_psd2live_layer_opacity
+    for name in ("mouth open", "mouth close", "eye close_r", "eye close_l", "tongue", "tooth-t", "tooth-b"):
+        assert opacity({"defaultOpacity": 0}, name) == 255
+        assert opacity(layer, name) == 204
+        assert opacity(dict(layer, defaultOpacity=0.01), name) == 204
+        assert opacity(dict(layer, defaultOpacity=0.5), name) == 128
+    for name in ("blush", "facedetail", "sweat", "eye close_r glow", "red_eye", "mouth open 2"):
+        assert opacity(dict(layer, id="mouth_a"), name) == 0
+        assert opacity(dict(layer, defaultOpacity=0.01), name) == 3
+    assert opacity(layer, "Tongue") == 204
+    assert opacity(layer, pack.map_psd2live_layer_name({"id": "mouth_closed"}, set())) == 0
+    assert opacity(layer, pack.map_psd2live_layer_name({"id": "mouth_closed"}, set(), has_open_mouth=True)) == 204
+    aux = {"id": "mouth_o", "bindings": [binding]}
+    assert not pack._is_rest_invisible_aux_diff(aux, {})
+    assert not pack._is_rest_invisible_aux_diff(dict(aux, defaultOpacity=0, defaultVisible=False,
+                                                      psd2liveName="sweat"), {})
+    assert not pack._is_rest_invisible_aux_diff(aux, {"p": None})
+    assert not pack._is_rest_invisible_aux_diff(dict(aux, psd2liveName="mouth open"), {"p": 0})
+    assert pack._is_rest_invisible_aux_diff(dict(aux, bindings=[dict(binding, inputRange=[1, 0])]), {"p": 1})
+
+    for ext in (".bat", ".cmd", ".exe", ".jar"):
+        for name in ("--target", "@args", "x/y", ".", "..", "x&y", "x!a!", "%TEMP%", "a b", "a\n", 'a"b', "a^b"):
+            try:
+                exp.build_psd2live_command(Path("cli" + ext), Path("a.psd"), Path("out"), model_name=name)
+            except ValueError:
+                continue
+            raise AssertionError(f"unsafe model name accepted: {name!r}")
+        argv = exp.build_psd2live_command(Path("cli" + ext), Path("测试 a.psd"), Path("out"), model_name="小千_1")
+        assert argv[-2:] == ["--name", "小千_1"]
+    assert exp._safe_stem("$(invalid)&x") == "invalid_x"
+    assert exp._legacy_cli_required(subprocess.CompletedProcess([], 2, "", "CLI syntax error"))
+    assert exp._legacy_cli_required(subprocess.CompletedProcess([], 0, "Usage: old-cli", ""))
+    assert exp._legacy_cli_required(subprocess.CompletedProcess([], 1, "", "UNRECOGNIZED flag"))
+    assert not exp._legacy_cli_required(subprocess.CompletedProcess([], 1, "", "Missing bundled runtime.jar"))
+    assert "--include-cmo3" in exp._build_readme_text("demo.psd", "abc")
+    for ext in (".bat", ".cmd"):
+        binary, psd, dest = Path("cli" + ext), Path("test a.psd"), Path("out")
+        with patch.object(exp.os, "name", "nt"), patch.object(
+                exp, "_assert_safe_cmd_batch_arg", wraps=exp._assert_safe_cmd_batch_arg) as validate:
+            argv = exp.build_psd2live_command(binary, psd, dest, target="cmo3", model_name="小千_1")
+            validate.assert_any_call("小千_1", "model_name")
+            assert argv[-8:] == ["export", str(psd), "--target", "cmo3", "--output", str(dest), "--name", "小千_1"]
+
+    assert not exp._legacy_cli_required(subprocess.CompletedProcess([], 1, "", "Failed to load PSD"))
+    assert exp._legacy_cli_required(subprocess.CompletedProcess([], 1, "", "Unrecognized option --target"))
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        path = root / "demo.vtube.json"
+        settings = [
+            {"OutputLive2D": "ParamAngleX", "OutputRangeLower": 80, "OutputRangeUpper": 60},
+            {"OutputLive2D": "ParamAngleY", "OutputRangeLower": 45, "OutputRangeUpper": -45},
+            {"OutputLive2D": "ParamEyeLOpen", "OutputRangeLower": False, "ClampInput": "false"},
+            {"OutputLive2D": "ParamEyeROpen", "OutputRangeLower": "bad", "OutputRangeUpper": "0.6"},
+            {"OutputLive2D": "ParamMouthOpenY", "OutputRangeLower": -1, "OutputRangeUpper": float("nan")},
+            {"OutputLive2D": "Custom", "ClampInput": False},
+        ]
+        path.write_text(json.dumps({"ParameterSettings": settings}), encoding="utf-8-sig")
+        (root / "other.vtube.json").write_text("[]", encoding="utf-8")
+        assert exp._harden_vtube_json_clamps(root) == [path.name]
+        got = json.loads(path.read_text(encoding="utf-8"))["ParameterSettings"]
+        assert [(p["OutputRangeLower"], p["OutputRangeUpper"]) for p in got[:-1]] == [
+            (30, 30), (20, -20), (0, 1), (0, 0.6), (0, 1)]
+        assert all(p["ClampInput"] is True and p["ClampOutput"] is True for p in got[:-1])
+        assert got[-1] == settings[-1] and not exp._harden_vtube_json_clamps(root)
+
+        all_params = dict(exp._VTS_OUTPUT_SAFETY_LIMITS, ParamEyeBallLeftX=(-0.85, 0.85))
+        path.write_text(json.dumps({"ParameterSettings": [
+            {"OutputLive2D": key, "OutputRangeLower": 100, "OutputRangeUpper": -100, "ClampOutput": "true"}
+            for key in all_params
+        ]}), encoding="utf-8")
+        assert exp._harden_vtube_json_clamps(root) == [path.name]
+        for param in json.loads(path.read_text(encoding="utf-8"))["ParameterSettings"]:
+            lo, hi = all_params[param["OutputLive2D"]]
+            assert (param["OutputRangeLower"], param["OutputRangeUpper"]) == (hi, lo)
+            assert param["ClampInput"] is True and param["ClampOutput"] is True
+
+        tex = root / "layer.png"
+        Image.new("RGBA", (2, 2), (20, 40, 60, 255)).save(tex)
+        rig_path = root / "rig.json"
+        rig = {"characterId": "小千", "canvas": {"width": 8, "height": 8},
+               "parameters": [{"id": "p"}], "layers": [
+                   dict(layer, id=lid, src=tex.name, zIndex=i, bbox={"x": 0, "y": 0, "width": 2, "height": 2})
+                   for i, lid in enumerate(("mouth_cavity", "mouth_tongue", "blush", "eye_l_closed", "eye_r_closed"))]}
+        rig_path.write_text(json.dumps(rig), encoding="utf-8")
+        result = pack.pack(root, preset="psd2live", composite=False)
+        reopened = pack.PSDImage.open(root / result["path"])
+        assert {l.name: l.opacity for l in reopened} == {
+            "mouth open": 204, "tongue": 204, "facedetail": 0, "eye close_l": 204, "eye close_r": 204}
+
+        # Explicit --out may be external, but the default export directory cannot be a link.
+        nested = root / "nested-character"
+        nested.mkdir()
+        (nested / "rig.json").write_bytes(rig_path.read_bytes())
+        (nested / tex.name).write_bytes(tex.read_bytes())
+        external = root / "explicit-external-out" / "custom.psd"
+        assert pack.pack(nested, out_path=external, composite=False, preset="psd2live")["ok"]
+        assert external.is_file() and not (nested / "export").exists()
+        try:
+            (nested / "export").symlink_to(external.parent, target_is_directory=True)
+        except OSError:
+            pass  # Symlink creation may require elevated privileges on Windows.
+        else:
+            try:
+                pack.pack(nested, preset="standard", composite=False)
+                raise AssertionError("Linked export directory accepted")
+            except ValueError as exc:
+                assert "escapes character_dir" in str(exc)
+
+        def fake_cli(argv, **kwargs):
+            if "export" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "Unknown command: export")
+            dest = Path(argv[argv.index("--output") + 1])
+            (dest / "mock.moc3").write_bytes(b"mock")
+            (dest / "mock.model3.json").write_text("{}", encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch.object(exp, "find_psd2live_binary", return_value=Path("mock.exe")), \
+                patch.object(exp.subprocess, "run", side_effect=fake_cli) as run:
+            first = exp.export_psd2live(root, root / "out")
+            assert first["compiledMoc3"] and not first["hasEditableCmo3"] and run.call_count == 2
+            assert run.call_args.args[0][1:] == ["--input", first["psdPath"], "--output", first["vtsDir"]]
+            run.side_effect = None
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            second = exp.export_psd2live(root, root / "out")
+            assert not second["compiledMoc3"] and second["psdOnly"] and run.call_count == 3
+            assert first["vtsDir"] != second["vtsDir"]
+            assert (Path(first["vtsDir"]) / "mock.moc3").read_bytes() == b"mock"
+
+            def incomplete(argv, **kwargs):
+                (Path(argv[argv.index("--output") + 1]) / "mock.moc3").write_bytes(b"x")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            run.side_effect = incomplete
+            incomplete_result = exp.export_psd2live(root, root / "incomplete")
+            assert not incomplete_result["compiledMoc3"]
+            assert "Incomplete PSD2Live output" in incomplete_result["compileError"]
+
+            old_vts = Path(first["vtsDir"])
+            (old_vts / "old.cmo3").write_bytes(b"old project")
+
+            def failed_runtime(argv, **kwargs):
+                dest = Path(argv[argv.index("--output") + 1])
+                (dest / "partial.cmo3").write_bytes(b"partial")
+                return subprocess.CompletedProcess(argv, 1, "", "java.lang.IllegalArgumentException: Missing bundled runtime.jar")
+
+            run.side_effect = failed_runtime
+            for editable in (False, True):
+                failed_run = exp.export_psd2live(root, root / "out", include_cmo3=editable)
+                dest = Path(failed_run["vtsDir"])
+                assert dest != old_vts and dest.name.startswith("vts-")
+                assert not failed_run["compiledMoc3"] and failed_run["psdOnly"]
+                assert not failed_run["hasEditableCmo3"] and not failed_run["generatedFiles"]["cmo3"]
+                assert not (dest / "partial.cmo3").exists()
+                assert "Missing bundled runtime.jar" in failed_run["compileError"]
+                assert any("Previous VTS files preserved" in w for w in failed_run["warnings"])
+
+            run.side_effect = fake_cli
+            fresh = exp.export_psd2live(root, root / "out")
+            assert fresh["compiledMoc3"] and Path(fresh["vtsDir"]) != old_vts
+            assert fresh["generatedFiles"]["moc3"] == ["mock.moc3"]
+            assert fresh["generatedFiles"]["model3"] == ["mock.model3.json"]
+            assert (old_vts / "mock.moc3").read_bytes() == b"mock"
+            assert (old_vts / "old.cmo3").read_bytes() == b"old project"
+
+            blocked = root / "blocked"
+            blocked.mkdir()
+            (blocked / "vts").write_bytes(b"existing file")
+            isolated = exp.export_psd2live(root, blocked)
+            assert isolated["compiledMoc3"] and Path(isolated["vtsDir"]).name.startswith("vts-")
+            assert (blocked / "vts").read_bytes() == b"existing file"
+
+        def modern(argv, **kwargs):
+            target = argv[argv.index("--target") + 1]
+            dest = Path(argv[argv.index("--output") + 1])
+            if target == "vtube-studio":
+                (dest / "mock.moc3").write_bytes(b"ok")
+                (dest / "mock.model3.json").write_text("{}", encoding="utf-8")
+                if dest.parent.name == "light":
+                    (dest / "extra.CMO3").write_bytes(b"unexpected")
+            elif target == "cmo3":
+                (dest / "edit.cmo3").write_bytes(b"editable")
+                if dest.parent.name == "optional-error":
+                    return subprocess.CompletedProcess(argv, 1, "", "unsupported target")
+            return subprocess.CompletedProcess(argv, 0, "Usage: informational", "")
+
+        with patch.object(exp, "find_psd2live_binary", return_value=Path("mock.exe")), \
+                patch.object(exp.subprocess, "run", side_effect=modern) as run:
+            light = exp.export_psd2live(root, root / "light")
+            assert light["compiledMoc3"] and not light["hasEditableCmo3"] and run.call_count == 1
+            assert not (Path(light["vtsDir"]) / "extra.CMO3").exists()
+            assert "extra.CMO3" not in light["generatedFiles"]["all"]
+            both = exp.export_psd2live(root, root / "both", include_cmo3=True)
+            assert both["compiledMoc3"] and both["hasEditableCmo3"] and run.call_count == 3
+            assert both["generatedFiles"]["cmo3"] == ["edit.cmo3"]
+            assert run.call_args.args[0][1:] == [
+                "export", both["psdPath"], "--target", "cmo3", "--output", both["vtsDir"], "--name", "小千"]
+            failed = exp.export_psd2live(root, root / "optional-error", include_cmo3=True)
+            assert failed["compiledMoc3"] and not failed["hasEditableCmo3"] and failed["warnings"]
+            run.side_effect = fake_cli
+            fallback = exp.export_psd2live(root, root / "oldcli", include_cmo3=True)
+            assert fallback["compiledMoc3"] and not fallback["hasEditableCmo3"] and run.call_count == 7
+            assert any("--target cmo3" in msg for msg in fallback["warnings"])
+            run.side_effect = modern
+            cli_out = root / "cli"
+            with patch.object(exp.sys, "argv", ["export_psd2live.py", "--character-dir", str(root),
+                                                 "--out-dir", str(cli_out), "--include-cmo3"]), \
+                    patch("builtins.print"):
+                assert exp.main() == 0
+            assert json.loads((cli_out / "vts_export_report.json").read_text(encoding="utf-8"))["hasEditableCmo3"]
+
+            def incomplete_fallback(argv, **kwargs):
+                dest = Path(argv[argv.index("--output") + 1])
+                if "export" in argv:
+                    (dest / "partial.model3.json").write_text("{}", encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 2, "", "syntax error")
+                (dest / "partial.moc3").write_bytes(b"x")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            run.side_effect = incomplete_fallback
+            assert not exp.export_psd2live(root, root / "partial")["compiledMoc3"]
+
+        with patch.object(Path, "is_symlink", return_value=True):
+            try:
+                audit_rig.audit(root, 1, set())
+                raise AssertionError("Linked manifest should fail the audit")
+            except ValueError as exc:
+                assert "manifest.json" in str(exc)
+        with patch.object(align_check, "_safe_child", side_effect=ValueError("unsafe linked path")):
+            assert not align_check.check_layer_overlaps(root)["ok"]
+
+        for bad_id in ("../evil", "..\\evil", "sub/evil", "bad:id", "", "   ", ".", "..", "a..b"):
+            rig_path.write_text(json.dumps(dict(rig, characterId=bad_id)), encoding="utf-8")
+            try:
+                pack.pack(root, preset="standard", composite=False)
+                raise AssertionError(f"Invalid characterId accepted: {bad_id!r}")
+            except ValueError as exc:
+                assert "characterId" in str(exc)
+        assert not (root / "evil-cubism.psd").exists()
+
+        for change in ({"characterId": "../escape"}, {"canvas": {"width": 2**30, "height": 8}}):
+            rig_path.write_text(json.dumps(dict(rig, **change)), encoding="utf-8")
+            try:
+                pack.pack(root, preset="psd2live")
+                raise AssertionError("Invalid pack output path or canvas was accepted")
+            except ValueError:
+                pass
+        assert not align_check.check_layer_overlaps(root)["ok"]
+        rig["layers"][0]["bbox"]["width"] = 2**30
+        rig_path.write_text(json.dumps(rig), encoding="utf-8")
+        assert not align_check.check_layer_overlaps(root)["ok"]
+
+        manifest = root / "ownership.json"
+        manifest.write_text(json.dumps({"checks": [{"owner": tex.name, "mask": "mask.png"}]}), encoding="utf-8")
+        for value in (0, 255):
+            Image.new("L", (2, 2), value).save(root / "mask.png")
+            assert not align_check.verify_layer_ownership(manifest)["allPass"]
+        pal = Image.new("P", (2, 2), 1)
+        pal.putpalette([0, 0, 0, 255, 0, 0])
+        pal.save(root / "mask.png")
+        assert align_check.verify_layer_ownership(manifest)["allPass"]
+        for flow in ([1], [[1, 2]] * 8, [float("nan")] * 8):
+            hm = {"meshGrid": [1, 1], "bbox": {"width": 2, "height": 2}, "views": {"left": {"fwdFlow": flow}}}
+            (root / "hm.json").write_text(json.dumps(hm), encoding="utf-8")
+            diag = audit_rig.build_stability_diagnostics(root, {"multiViewHead": "hm.json"})
+            assert diag["hasBlockingIssue"] and not diag["headMorphJacobian"]["ok"]
+    return {"mockCli": True, "psdReadback": True, "invalidMetadata": True}
+
+
 def main() -> int:
     _configure_stdio_utf8()
     results = {
@@ -1212,7 +2451,10 @@ def main() -> int:
         "doctor": {k: v["version"] for k, v in test_doctor().items()},
         "live2dPipeline": test_full_live2d_pipeline(),
         "whiteboxImagingAndPsd2Live": test_whitebox_imaging_and_psd2live(),
+        "exportBoundaries": test_export_boundaries(),
         "skillTemplates": test_skill_templates(),
+        "package2OverlapOwnershipCapability": test_package2_overlap_ownership_capability(),
+        "package3StabilityAndGuards": test_package3_stability_and_guards(),
     }
     print("\nALL TESTS PASSED:")
     print(json.dumps(results, indent=2, ensure_ascii=False))
