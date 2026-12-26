@@ -102,6 +102,10 @@ export const auditBinding=(receipt,policyDigest,gateDigest=null)=>({
   id:receipt.id,stage:receipt.stage,checkpointDigest:digest(receipt),policyDigest,gateDigest,
   qualityProtocol:receipt.qualityProtocol??2,reviewProtocol:1,
 });
+export const viewAuditIssues=Object.freeze([
+  'identity','scale','orientation','silhouette','color','occlusion','alignment','missing_views','handedness',
+]);
+const issueCodes=issues=>Array.isArray(issues)?[...new Set(issues.filter(code=>viewAuditIssues.includes(code)))]:[];
 const auditHash=bytes=>createHash('sha256').update(bytes).digest('hex');
 async function immutable(dir,name,bytes) {
   const file=path.join(dir,name);
@@ -130,8 +134,19 @@ export async function stageAuditStatus(dir,receipt,settings,policyDigest,gateDig
   guard(!record?.corruptAudit && (!pinned || pinned===record?.snapshotDigest),'AUDIT_INVALID');
   const base=modelStages.includes(receipt.stage) && evaluateQuality(receipt,record,settings);
   if (receipt.hardVeto || receipt.quality?.hardVeto || record?.hardVeto || base?.hardVeto ||
-      record?.majorDefectVeto || record?.rubricVeto || record?.blindProofFailed)
-    return {passed:false,hardVeto:true,score:base?.effectiveScore??null};
+      record?.majorDefectVeto || record?.rubricVeto || record?.blindProofFailed) {
+    const veto={passed:false,hardVeto:true,score:base?.effectiveScore??null};
+    // A legacy or mismatched veto still blocks the asset. Only the current,
+    // verified review may supply repair hints to a subsequent job.
+    if (kinds.includes('audit') && record?.snapshotDigest && record.schemaVersion===2 &&
+        record.hardVeto===true && record.reviewPassed===false &&
+        Object.entries(auditBinding(receipt,policyDigest,gateDigest)).every(([k,v])=>record[k]===v) &&
+        kinds.every(k=>record.boards?.[k] && record.reviewers?.[k]?.model && record.reviewers[k].track)) {
+      const issues=issueCodes(record.reviewIssues);
+      if (issues.length) return {...veto,issues,auditRef:record.snapshotDigest};
+    }
+    return veto;
+  }
   if (!record?.snapshotDigest) return missing;
   const binding=auditBinding(receipt,policyDigest,gateDigest);
   guard(record.stage===binding.stage && record.checkpointDigest===binding.checkpointDigest &&
@@ -168,6 +183,8 @@ export async function writeStageAudit(dir,receipt,settings,{policyDigest,gateDig
         guard(typeof review.passed==='boolean','AUDIT_INVALID');
         snapshot.reviewPassed=review.passed;
         snapshot.hardVeto ||= !review.passed;
+        const issues=review.passed?[]:issueCodes(review.issues);
+        if (issues.length) snapshot.reviewIssues=issues;
       } else {
         const v=review.verdict;
         guard(v?.ok && v.proofVerified,'AUDIT_INVALID');

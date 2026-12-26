@@ -446,6 +446,7 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
       views:Object.keys(r.images??{}).map(role=>({role})),rulerDigest:s.semanticDigest,
       detail:{receipt:{id,stage:r.stage,partId:r.partId??null,parent:r.parent,resourceHashes:Object.values(r.resources??{})},
         lineage:r.parents??[],quality:{passed:q.passed,score:q.score??null,hardVeto:!!q.hardVeto,
+          ...(q.issues?.length && {issues:q.issues}),
           reasons:q.missingAudit?['AUDIT_MISSING']:q.passed?[]:['QUALITY_FAILED']}}};
   }
   async function deliveryEvidence(s,e,tx) {

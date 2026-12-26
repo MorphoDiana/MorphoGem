@@ -199,7 +199,8 @@ test('part masks reach the scheduler with their legend and invalidate changed in
     const prompt=visual.prompt('isolate','front');
     assert.ok(prompt.includes(part.description) && prompt.includes(mask.params.note));
     assert.match(prompt,/never the mask palette/);
-    assert.match(prompt,/isolate\nProduce exactly one isolated front/);
+    assert.match(prompt,/isolate\n(?:True orthographic elevation[^\n]*\n)?Produce exactly one isolated front/);
+    assert.equal(prompt.includes('camera at -Y'),stage==='part_views');
   }
   assert.equal(primary.length,1,'the review references are never mutated');
   mask.data.image=await image('global.png',250);

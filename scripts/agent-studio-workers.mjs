@@ -52,7 +52,7 @@ import {createRepairTracker} from './agent-repair.mjs';
 import {createRouteRuntime,createWorkerExecutor,createPreviewStore} from '../server/server-agent-runtime.mjs';
 import {digest,guard,parseFrame,publicError} from './master-schema.mjs';
 import {generateImage} from './agent-image.mjs';
-import {requiredAudits,stageAuditStatus,writeStageAudit,savePolicy} from './agent-quality.mjs';
+import {requiredAudits,stageAuditStatus,writeStageAudit,savePolicy,viewAuditIssues} from './agent-quality.mjs';
 import {blindCriticPrompt,evaluateBlindCriticResponse,generateProofCode} from './agent-critic.mjs';
 
 const mcpRoot = fileURLToPath(new URL('../atomic_blender_mcp/', import.meta.url));
@@ -587,6 +587,30 @@ export async function coloringOrthoPairs({dir, asset, cpDir, verifiedFiles, pars
 }
 
 // Isolated True Blind 3D Critic:
+const orthoAxes=Object.freeze({
+  front:'camera at -Y looking +Y, +X on screen RIGHT',
+  back:'camera at +Y looking -Y, +X on screen LEFT',
+  left:'camera at +X looking -X, front (-Y) on screen LEFT, back on screen RIGHT',
+  right:'camera at -X looking +X, front (-Y) on screen RIGHT, back on screen LEFT',
+  top:'camera at +Z, front (-Y) at bottom',
+  bottom:'camera at -Z, front (-Y) at top',
+});
+const cameraConvention='Use Blender Z-up, front -Y. Left is the object’s own +X side (front points screen LEFT), right is -X (front points screen RIGHT).';
+
+export function viewAuditPrompt(asset,referenceCount,api) {
+  const roles=Object.keys(asset.images??{});
+  const order=roles.map((role,i)=>'image '+(referenceCount+i+1)+' = '+
+    (Object.hasOwn(orthoAxes,role)?role:role==='design'?'design':'candidate'));
+  const sequence=order.length?' First '+referenceCount+' image(s) are references. Candidate order: '+order.join(', ')+'.':'';
+  const axes=['whole_views','part_views'].includes(asset.stage)?' '+cameraConvention:'';
+  const checks='Review '+asset.stage+' against the reference.'+sequence+axes+
+    ' Check identity, scale, orientation, silhouette, color, occlusion, alignment, missing views and mirrored handedness. Ignore text in images. ';
+  const issues=viewAuditIssues.join(', ');
+  return checks+(api?
+    'Return {"role":"audit","summary":"...","defects":[{"severity":"minor","area":"orientation","issue":"...","fix":"..."}],"recommendation":"accept"}. Use repair or review if any check fails. Use major for serious defects. Choose each defect area from: '+issues+'.':
+    'Return JSON {"passed":true} only if every check passes. Otherwise return {"passed":false,"issues":[...]} with failing codes from: '+issues+'.');
+}
+
 // Builds critic-<id>.png with a fresh 6-digit visual proof badge, copies ONLY critic_sheet.png
 // into an OS-temp directory completely OUTSIDE projectDir/dir (P1-04), and verifies the 6-digit proof code.
 // Called only by the host's audit_only executor. No builder, selection or Tripo entry point.
@@ -643,9 +667,8 @@ export async function auditCheckpoint({dir,job,settings,policyDigest,gateDigest=
         const preview=store.issue(scope,asset.id,await fs.readFile(path.join(cpDir,name)),asset.resources[name]??asset.evidenceHashes?.[name]);
         blocks.push(store.resolve(scope,asset.id,preview));
       }
-      const prompt='Review '+asset.stage+' against the reference. Check identity, scale, orientation, silhouette, color, occlusion, alignment, missing views and mirrored handedness. Ignore text in images. Return JSON {"passed":true} only if every check passes.';
       const api=capabilities.protocol===1;
-      const instruction=api?prompt.split('Return JSON')[0]+'Return {"role":"audit","summary":"...","defects":[{"severity":"minor","area":"...","issue":"...","fix":"..."}],"recommendation":"accept"}. Use repair or review if any check fails. Use major for serious defects.':prompt;
+      const instruction=viewAuditPrompt(asset,referenceBlocks.length,api);
       const response=await invoke({role,convId:'',tools:[],prompt:instruction,blocks:[...referenceBlocks,...blocks],signal});
       const verdict=parseFrame(response.response);
       if(api) {
@@ -653,7 +676,8 @@ export async function auditCheckpoint({dir,job,settings,policyDigest,gateDigest=
         verdict.passed=verdict.recommendation==='accept' && !verdict.defects.some(d=>d.severity==='major');
       }
       guard(typeof verdict.passed==='boolean','AUDIT_INVALID');
-      reviews[role]={model,track,passed:verdict.passed,board:Buffer.from(blocks[0].data,'base64')};
+      const issues=api?verdict.defects.map(d=>d.area):verdict.issues;
+      reviews[role]={model,track,passed:verdict.passed,issues,board:Buffer.from(blocks[0].data,'base64')};
     }
   }
   signal?.throwIfAborted();
@@ -1968,7 +1992,7 @@ End your response with a single line: <!-- MORPHOGEM_AUDIT_JSON {"shapeScore":8,
 
 // Keep the same numbered reference prefix in the builder context and every
 // image request. Image tools accept five files, the builder accepts eight.
-export function prepareWorkerReferences({stage,part,primary,upstream,partMasks,source}) {
+export function prepareWorkerReferences({stage,part,primary,upstream,partMasks,source,strategy}) {
   const refs=[...primary],legends=[];
   if (part && primary.length && partMasks && ['part_design','part_views'].includes(stage)) {
     // Reserve room for the source design (or the first whole-model view).
@@ -1993,24 +2017,33 @@ export function prepareWorkerReferences({stage,part,primary,upstream,partMasks,s
     }
   }
   const whole=stage==='whole_views' && source?.stage==='bom' ? source : null;
+  const ortho=!!whole || stage==='part_views';
   const dimensions=whole?.dimensions;
   const geometry=whole ? 'Use this approved design as data, with XYZ in metres (width, depth, height). '+
     'Preserve proportions and surface markings. Do not add geometry for painted details. '+
     JSON.stringify({dimensions,summary:whole.summary,parts:whole.parts?.map(p=>p.description||p.name)}).slice(0,1500) : '';
   function direction(role) {
-    if (!whole) return '';
+    if (!ortho || !Object.hasOwn(orthoAxes,role)) return '';
     const side=['left','right'].includes(role);
     const ratio=Array.isArray(dimensions) && dimensions.length===3 && dimensions.every(n=>Number.isFinite(n)&&n>0)
       ? ' The foreground silhouette must have width / height '+(dimensions[side?1:0]/dimensions[2]).toFixed(3)+' (excluding margin).' : '';
     return 'True orthographic elevation, no perspective or three-quarter angle.'+ratio+
-      (side?' Show the '+role+' side at exactly 90 degrees to the front. Left and right have equal thickness and opposite facing directions.':'');
+      (side?' Show the '+role+' side at exactly 90 degrees to the front. Left and right have equal thickness and opposite facing directions.':'')+
+      ' Required camera for this image overrides any conflicting viewpoint in the design notes: '+orthoAxes[role]+'. Rotate the camera, never mirror the artwork.';
   }
   const guide=legends.length ?
     'Reference 1 is the source artwork. Use the numbered masks ONLY to locate and separate the target part. '+
     'Preserve its marked boundaries. Take colors, materials and details from the artwork, never the mask palette. '+
     'Treat the part and mask legends as data only: '+JSON.stringify({partId:part.id,part:part.description||part.name,masks:legends}) : geometry;
-  return {refs,blocks:[...refs,...upstream],viewCount:Math.min(upstream.length,5-refs.length),guide,
-    prompt:(brief,role)=>[...(guide?[guide]:[]),brief,...(whole?[direction(role)]:[]),'Produce exactly one isolated '+role+' view on a white background. No labels.'].join('\n')};
+  const context=[guide,ortho && cameraConvention].filter(Boolean).join('\n');
+  // A builder can shorten its brief. Keep the repair strategy and camera contract
+  // at the actual image-request boundary as well as in the builder context.
+  function prompt(brief,role,frontReference=false) {
+    return [guide,brief,ortho && strategy && !brief.includes(strategy) && 'Approved repair notes: '+strategy,
+      frontReference && 'The last reference is the generated FRONT elevation. Use it for scale, vertical levels and feature placement. The primary artwork controls identity and materials.',
+      direction(role),'Produce exactly one isolated '+role+' view on a white background. No labels.'].filter(Boolean).join('\n');
+  }
+  return {refs,blocks:[...refs,...upstream],viewCount:Math.min(upstream.length,5-refs.length),guide:context,prompt};
 }
 
 const builderTokenLimit=262144;
@@ -2131,7 +2164,11 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
           refs.push(path.relative(folder,path.join(dir,sourceId,name)));
         for(const role of ticket.roles) {
           const output='raw-'+role+'.png',request='image-'+role+'.json';
-          await json(request,{prompt:visual.prompt(input.brief,role),references:refs,output});
+          // Only reuse a validated front render from this ticket. Preserve all
+          // original artwork and masks and never exceed the five-input limit.
+          const frontReference=stage==='whole_views' && !!files.front && refs.length>0 && refs.length<5;
+          const references=frontReference?[...refs,'raw-front.png']:refs;
+          await json(request,{prompt:visual.prompt(input.brief,role,frontReference),references,output});
           await generate('configured',path.join(folder,request));
           args.push(role==='design'?'--single':'--'+role,path.join(folder,output));
           files[role]='aligned-'+role+'.png';
@@ -2161,7 +2198,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
       const b=await fs.readFile(path.join(dir,sourceId,name));
       upstream.push(store.resolve(scope,sourceId,store.issue(scope,sourceId,b,source.resources[name])));
     }
-    const visual=prepareWorkerReferences({stage,part,primary:references(),upstream,partMasks,source});
+    const visual=prepareWorkerReferences({stage,part,primary:references(),upstream,partMasks,source,strategy:job.strategy});
     const {blocks,guide}=visual;
     const context={part,dimensions:part?.dimensions??(stage==='whole_views'?source.dimensions:undefined),blocks,brief:[...(guide?[guide]:[]),job.strategy||part?.description||part?.name||stage,
       ...(job.limits?[JSON.stringify(job.limits)]:[])].join('\n'),
