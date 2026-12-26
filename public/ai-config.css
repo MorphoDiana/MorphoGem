@@ -15,6 +15,11 @@ dialog.studio-dialog.ai-config {
   background: #1a1d24;
   border-top: 1px solid var(--border-dark);
 }
+.ai-config .aic-dual-hero[hidden] { display: none; }
+.ai-config .aic-cli-matrix .aic-pill, .ai-config .aic-probe-badges .aic-pill {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 .ai-config .aic-track-cards {
   display: grid;

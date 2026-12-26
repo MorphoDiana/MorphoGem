@@ -103,7 +103,7 @@ async function readBodyBuffer(req, maxBytes = 1536 * 1024 * 1024) {
 }
 
 export function createSessionManager(options = {}) {
-  const projectsDir = path.resolve(
+  const configuredDir = path.resolve(
     options.directory || process.env.MORPHOGEM_PROJECTS_ROOT || path.join(root, 'Projects')
   );
   const stateFile = path.resolve(
@@ -114,8 +114,47 @@ export function createSessionManager(options = {}) {
         : path.join(root, 'local', 'session.json'))
   );
 
-  fsSync.mkdirSync(projectsDir, {recursive: true});
+  fsSync.mkdirSync(configuredDir, {recursive: true});
+  // A configured library can itself be a junction. Pin its real target for
+  // every transaction, but accept the original alias in a saved session.
+  const projectsDir = fsSync.realpathSync.native(configuredDir);
   fsSync.mkdirSync(path.dirname(stateFile), {recursive: true});
+
+  function folderUnavailable() {
+    return Object.assign(Error('工程目录不可用，请检查连接 / Project folder unavailable. Check the drive connection.'), {
+      statusCode: 503, code: 'PROJECT_FOLDER_UNAVAILABLE',
+    });
+  }
+
+  function missingArchive(file) {
+    if (fsSync.existsSync(file)) return false;
+    // A disconnected drive is not a deleted archive. Keep the session and
+    // task locks until the library is reachable again.
+    try {
+      fsSync.accessSync(projectsDir, fsSync.constants.R_OK);
+      if (fsSync.statSync(projectsDir).isDirectory()) return true;
+    } catch { /* The library itself is offline. */ }
+    throw folderUnavailable();
+  }
+
+  // Session files can outlive a folder override. Accept only the same direct
+  // children the recent picker enumerates, never a sibling, nested library,
+  // junction, symlink or hard-linked archive.
+  function projectArchive(file) {
+    if (typeof file !== 'string' || !path.isAbsolute(file)) return null;
+    const dir = path.dirname(path.resolve(file)), parent = path.dirname(dir);
+    if (!path.basename(dir) || path.relative(file, path.join(dir, 'project.mgem')) ||
+        (path.relative(projectsDir, parent) && path.relative(configuredDir, parent))) return null;
+    try {
+      const folder = path.join(projectsDir, path.basename(dir));
+      if (!fsSync.lstatSync(folder).isDirectory() || path.relative(folder, fsSync.realpathSync.native(folder))) return null;
+      const archive = path.join(folder, 'project.mgem');
+      const stat = fsSync.lstatSync(archive);
+      return stat.isFile() && stat.nlink === 1 ? {file: archive, stat} : null;
+    } catch {
+      return null;
+    }
+  }
 
   let state = {
     version: 2,
@@ -202,7 +241,7 @@ export function createSessionManager(options = {}) {
 
   async function syncActiveFromDiskIfChanged({broadcast = false,recover=false,force=false} = {}) {
     const observed = state.active;
-    if (!observed?.path || switchingProject) return false;
+    if (!observed?.path || switchingProject || closed || options.isChangingDirectory?.()) return false;
     const recovered=recover && await recoverProjectPublication(observed.path,observed.id);
     let st;
     try {
@@ -230,7 +269,7 @@ export function createSessionManager(options = {}) {
       return false;
     }
     const newSha = await sha256BufferAsync(diskBytes);
-    if (state.active !== observed || switchingProject || manifest.id !== observed.id) return false;
+    if (state.active !== observed || switchingProject || closed || options.isChangingDirectory?.() || manifest.id !== observed.id) return false;
     lastKnownMtimeMs = st.mtimeMs;
     lastKnownSize = st.size;
     if (newSha === state.active.sha256) return false;
@@ -248,44 +287,41 @@ export function createSessionManager(options = {}) {
   }
 
   try {
-    if (fsSync.existsSync(stateFile)) {
-      const loaded = JSON.parse(fsSync.readFileSync(stateFile, 'utf8'));
-      if (loaded && typeof loaded === 'object') {
-        state = {
-          version: 2,
-          active: loaded.active || null,
-          request: loaded.request || null,
-        };
-      }
+    let raw;
+    try { raw = fsSync.readFileSync(stateFile, 'utf8'); }
+    catch (error) {
+      // Before per-library files, an environment override also used session.json.
+      // Only migrate a matching path and never write back to that shared file.
+      if (error.code !== 'ENOENT' || !options.legacyStateFile) throw error;
+      raw = fsSync.readFileSync(options.legacyStateFile, 'utf8');
+    }
+    const loaded = JSON.parse(raw);
+    const archive = projectArchive(loaded?.active?.path);
+    if (archive && loaded.active.id) {
+      const {file, stat} = archive;
+      state = {
+        version: 2,
+        active: {...loaded.active, path: file, directory: path.dirname(file)},
+        request: loaded.request?.projectId === loaded.active.id ? loaded.request : null,
+      };
+      lastKnownMtimeMs = stat.mtimeMs;
+      lastKnownSize = stat.size;
+      ensureActiveDirectoryWatcher();
     }
   } catch {
     // start clean
   }
 
-  if (state.active?.path && fsSync.existsSync(state.active.path)) {
-    try {
-      const st = fsSync.statSync(state.active.path);
-      if (st.isFile()) {
-        lastKnownMtimeMs = st.mtimeMs;
-        lastKnownSize = st.size;
-      }
-      ensureActiveDirectoryWatcher();
-    } catch {
-      // ignore
-    }
-  }
-
+  let pendingWrites = 0;
   async function persistState() {
-    await atomicWrite(stateFile, Buffer.from(JSON.stringify(state, null, 2), 'utf8'));
+    pendingWrites++;
+    try { await atomicWrite(stateFile, Buffer.from(JSON.stringify(state, null, 2), 'utf8')); }
+    finally { pendingWrites--; }
   }
 
   async function resolveProjectFileForSave(project) {
-    if (
-      state.active &&
-      state.active.id === project.id &&
-      state.active.path &&
-      path.resolve(state.active.path).startsWith(projectsDir + path.sep)
-    ) {
+    if (state.active?.id === project.id && state.active.path) {
+      if (!projectArchive(state.active.path)) throw projectReadConflict();
       return state.active.path;
     }
     const shortId = String(project.id).replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'proj';
@@ -294,6 +330,8 @@ export function createSessionManager(options = {}) {
       if (!entry.isDirectory() || !entry.name.endsWith(`_${shortId}`)) continue;
       const file = path.join(projectsDir, entry.name, 'project.mgem');
       try {
+        const stat = await fs.lstat(file);
+        if (!stat.isFile() || stat.nlink !== 1) continue;
         if ((await readProjectManifestFromFile(file)).id === project.id) return file;
       } catch {
         // An unreadable or incomplete project must not be overwritten either.
@@ -314,7 +352,7 @@ export function createSessionManager(options = {}) {
   // Reserve before any asynchronous I/O. agy checks the same reservation on startup.
   let switchingProject = false;
   function assertProjectStable() {
-    if (switchingProject) throw Object.assign(Error('Project switch in progress / 正在切换工程'), {statusCode: 409});
+    if (switchingProject || options.isChangingDirectory?.()) throw Object.assign(Error('Project switch in progress / 正在切换工程'), {statusCode: 409});
   }
 
   async function withProjectSwitch(action, allowSameProjectSave = false) {
@@ -391,8 +429,8 @@ export function createSessionManager(options = {}) {
         if (!ent.isDirectory()) continue;
         const mgemPath = path.join(projectsDir, ent.name, 'project.mgem');
         try {
-          const st = await fs.stat(mgemPath);
-          if (!st.isFile()) continue;
+          const st = await fs.lstat(mgemPath);
+          if (!st.isFile() || st.nlink !== 1) continue;
           const project = await readProjectManifestFromFile(mgemPath);
           const nodes = project.nodeGraph?.nodes || [];
           const meshCount = nodes.filter(
@@ -417,7 +455,7 @@ export function createSessionManager(options = {}) {
         }
       }
     } catch {
-      // ignore
+      throw folderUnavailable();
     }
     items.sort((a, b) => b.mtimeMs - a.mtimeMs);
     return items.slice(0, 50);
@@ -448,7 +486,7 @@ export function createSessionManager(options = {}) {
     try {
       // 1. Poll current session & active project status
       if (pathname === '/api/session' && req.method === 'GET') {
-        if (state.active?.path && !fsSync.existsSync(state.active.path)) {
+        if (state.active?.path && missingArchive(state.active.path)) {
           state.active = null;
           state.request = null;
           lastKnownMtimeMs = 0;
@@ -501,7 +539,7 @@ export function createSessionManager(options = {}) {
       // 2. Read binary bytes of the active .mgem project
       if (pathname === '/api/session/file' && req.method === 'GET') {
         const observed = state.active;
-        if (!observed?.path || !fsSync.existsSync(observed.path)) {
+        if (!observed?.path || missingArchive(observed.path)) {
           sendJson(404, {error: 'No active saved project'});
           return true;
         }
@@ -567,7 +605,7 @@ export function createSessionManager(options = {}) {
         incoming.version = 2;
         incoming.updatedAt = new Date().toISOString();
         validateProject(incoming);
-        if (!state.active?.path || state.active.id !== incoming.id || !fsSync.existsSync(state.active.path)) {
+        if (!state.active?.path || state.active.id !== incoming.id || missingArchive(state.active.path)) {
           sendJson(409, {error: 'Active project mismatch; full archive save required.'});
           return true;
         }
@@ -630,11 +668,12 @@ export function createSessionManager(options = {}) {
       // 6. Switch active project to a chosen recent project
       if (pathname === '/api/session/open-recent' && req.method === 'POST') {
         const body = JSON.parse((await readBodyBuffer(req, 65536)).toString('utf8'));
-        const targetPath = path.resolve(String(body.path || ''));
-        if (!targetPath.startsWith(projectsDir + path.sep) || !fsSync.existsSync(targetPath)) {
+        const archive = projectArchive(body.path);
+        if (!archive) {
           sendJson(404, {error: 'Project file not found in Projects directory'});
           return true;
         }
+        const targetPath = archive.file;
         await withProjectSwitch(async () => {
           if (state.active?.path && state.active.path!==targetPath)
             await recoverProjectPublication(state.active.path,state.active.id);
@@ -863,12 +902,13 @@ export function createSessionManager(options = {}) {
       return true;
     } catch (err) {
       sendJson(err?.statusCode || 400, {error: err?.message || String(err),
-        ...(err?.code === 'DISK_UPDATED_EXTERNALLY' && {code: err.code})});
+        ...(['DISK_UPDATED_EXTERNALLY', 'PROJECT_FOLDER_UNAVAILABLE'].includes(err?.code) && {code: err.code})});
       return true;
     }
   }
 
   async function beginInternalStageRun({stage = 'split', targetNodeIds = [], lockedNodeIds = [], locale = 'zh-CN', progress = ''} = {}) {
+    assertProjectStable();
     if (!state.active?.path || !fsSync.existsSync(state.active.path)) {
       throw Error('No active saved MorphoGem project on disk.');
     }
@@ -951,6 +991,7 @@ export function createSessionManager(options = {}) {
     projectsDir,
     stateFile,
     getState: () => state,
+    hasActiveTasks: () => Boolean(switchingProject || pendingWrites || ['pending', 'running'].includes(state.request?.status)),
     assertProjectStable,
     saveArchiveBytes,
     syncActiveFromDiskIfChanged,

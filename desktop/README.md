@@ -20,7 +20,11 @@ The following paths are relative to the installation directory. The source check
 
 ## Project storage
 
-Use **项目 → ⚙** in the desktop toolbar to select a writable library. The change takes effect on the next launch. Existing folders stay in place. To migrate a project, close the app and copy its entire folder, including `work/`. Each library remembers its active project. `MORPHOGEM_PROJECTS_ROOT` overrides the preference. Use **导出 → ⚙** to select the download directory separately.
+Choose **File → Manage Project Folders…** in the desktop workbench, or use **Settings**, **Recent Projects** or the gear beside **Projects** in the Tripo toolbar. **Add Folders…** accepts one or more writable folders. Select the parent of the individual project folders. For example, if the archive lives in `D:\Art\Robot_abcd1234\project.mgem`, add `D:\Art`.
+
+Choose **Switch** to save the current project and reload the workbench in the selected library. Each library remembers its active project and has its own recent list. Finish running tasks before switching and copy unsent chat text. External loopback MCP sessions disconnect when switching. **Remove** only forgets an inactive library. It leaves the archives, checkpoints and `work/` folders on disk. The default library stays available.
+
+If a saved library is offline at startup, the app temporarily opens the default and keeps your preference. Reconnect the drive and choose **Retry**. `MORPHOGEM_PROJECTS_ROOT` selects a single folder and locks the picker until the override is removed. The export download directory remains independent.
 
 Updates and uninstallations are designed to preserve the data directories listed above. Keep a separate backup of important projects. Leave the application files under `resources/` together.
 

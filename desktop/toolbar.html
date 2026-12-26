@@ -260,7 +260,7 @@
     <div class="right">
       <div class="btn-group">
         <button id="btnProjects" class="btn" type="button" title="打开工程资源目录">项目</button>
-        <button id="btnChooseProjects" class="btn" type="button" title="更改工程资源目录（下次启动生效）" aria-label="更改工程资源目录">⚙</button>
+        <button id="btnChooseProjects" class="btn" type="button" title="管理工程目录" aria-label="管理工程目录">⚙</button>
       </div>
       <button id="btnMods" class="btn" type="button" title="打开安装目录下的 Mods 扩展包文件夹">Mods</button>
       <div class="btn-group">
@@ -315,7 +315,11 @@
       }
 
       if (s.userDownloadsDir) $('btnDownloads').title = `打开导出目录：${s.userDownloadsDir}`;
-      if (s.projectsDir) $('btnProjects').title = `打开项目目录：${s.projectsDir}`;
+      const en = s.locale === 'en';
+      $('btnProjects').textContent = en ? 'Projects' : '项目';
+      if (s.projectsDir) $('btnProjects').title = (en ? 'Open folder: ' : '打开项目目录：') + s.projectsDir;
+      $('btnChooseProjects').title = en ? 'Manage project folders' : '管理工程目录';
+      $('btnChooseProjects').setAttribute('aria-label', $('btnChooseProjects').title);
       if (s.modsDir) $('btnMods').title = `打开 Mods 扩展目录：${s.modsDir}`;
 
       const uBtn = $('btnUpdate');

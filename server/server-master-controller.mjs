@@ -1878,6 +1878,7 @@ export function createMasterController(options) {
   }
   async function preview(blobId) { return previews.readForUi(uiScope(await ledger.state()),blobId); }
   return {handle,recover,switchRuntime,retire,changeColoring,deliverTrustedEvent,runDecisionTurn,runOperation,ledger,wake,preview,effectiveMeter,
+    hasActiveTasks:()=>Boolean(consumer || turns.size || running.size || exportsPending.size),
     claimJob:claim,settleJob:settle,claimWake:ledger.claimWake,consumeWake:ledger.consumeWake,
     waitForExports:()=>exportTail};
 }

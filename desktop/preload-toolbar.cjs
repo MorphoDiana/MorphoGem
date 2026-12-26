@@ -1,11 +1,20 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+const params = new URLSearchParams(location.search);
+const lang = params.get('lang');
+if (['zh-CN', 'en'].includes(lang)) localStorage.setItem('morphogem.locale', lang);
+
 contextBridge.exposeInMainWorld('morphogemDesktop', {
   getState: () => ipcRenderer.invoke('desktop:get-state'),
   switchTab: (tab) => ipcRenderer.invoke('desktop:switch-tab', tab),
   switchWorkspaceMode: (mode) => ipcRenderer.invoke('desktop:switch-workspace-mode', mode),
   openProjectsDir: () => ipcRenderer.invoke('desktop:open-projects'),
   chooseProjectsDir: () => ipcRenderer.invoke('desktop:choose-projects'),
+  projectLibrary: (action, id, recent) => ipcRenderer.invoke('desktop:project-library', action, id, recent),
+  libraryScope: params.get('library') || '',
+  showRecent: params.get('recent') === '1',
+  setLocale: locale => ipcRenderer.send('desktop:locale', locale),
+  onManageProjects: cb => { ipcRenderer.on('desktop:manage-projects', () => cb()); },
   openDownloadsDir: () => ipcRenderer.invoke('desktop:open-downloads'),
   chooseDownloadsDir: () => ipcRenderer.invoke('desktop:choose-downloads'),
   openModsDir: () => ipcRenderer.invoke('desktop:open-mods'),

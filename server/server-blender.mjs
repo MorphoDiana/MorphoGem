@@ -4475,11 +4475,22 @@ export async function readSystemSettings() {
   }
 }
 
-export async function writeSystemSettings(patch) {
-  const current = await readSystemSettings();
-  const merged = {...current, ...patch};
-  await atomicWrite(resolveSettingsFilePath(), Buffer.from(JSON.stringify(merged, null, 2), 'utf8'));
-  return merged;
+let settingsWrites = Promise.resolve();
+export function writeSystemSettings(patch) {
+  const target = resolveSettingsFilePath();
+  // Desktop library preferences and HTTP engine settings share one document.
+  // Serialize the read/merge as well as the atomic replacement.
+  const save = settingsWrites.then(async () => {
+    const raw = await fs.readFile(target, 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return '{}';
+    });
+    const merged = {...JSON.parse(raw), ...patch};
+    await atomicWrite(target, Buffer.from(JSON.stringify(merged, null, 2), 'utf8'));
+    return merged;
+  });
+  settingsWrites = save.catch(() => {});
+  return save;
 }
 
 export async function validateBlenderExecutable(rawPath) {

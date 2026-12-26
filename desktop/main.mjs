@@ -5,7 +5,7 @@ import net from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, utilityProcess, BaseWindow, WebContentsView, Menu, session, ipcMain, shell, clipboard, dialog, Notification } from 'electron';
 import electronUpdaterPkg from 'electron-updater';
-import { checkProjectDirectory, projectSessionFile } from './project-storage.mjs';
+import { createProjectLibraries, projectSessionFile } from './project-storage.mjs';
 
 const { autoUpdater } = electronUpdaterPkg;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -54,7 +54,7 @@ function resolvePaths() {
       toolsDir: process.env.MORPHOGEM_TOOLS_DIR || path.join(installRoot, 'tools'),
       userDataRoot,
       chromiumDir: path.join(userDataRoot, 'chromium'),
-      projectsDir: process.env.MORPHOGEM_PROJECTS_ROOT || path.join(installRoot, 'Projects'),
+      projectsDir: path.join(installRoot, 'Projects'),
       modsDir: process.env.MORPHOGEM_MODS_DIR || path.join(installRoot, 'Mods'),
       localDir: path.join(userDataRoot, 'local'),
       tripoStagingDir: path.join(userDataRoot, 'tripo-staging'),
@@ -79,7 +79,7 @@ function resolvePaths() {
     toolsDir: path.join(suiteRoot, 'tools'),
     userDataRoot,
     chromiumDir: path.join(userDataRoot, 'chromium'),
-    projectsDir: process.env.MORPHOGEM_PROJECTS_ROOT || (fsSync.existsSync(existingProjects) ? existingProjects : path.join(appCoreDir, 'Projects')),
+    projectsDir: fsSync.existsSync(existingProjects) ? existingProjects : path.join(appCoreDir, 'Projects'),
     modsDir: process.env.MORPHOGEM_MODS_DIR || path.join(appCoreDir, 'Mods'),
     localDir: resolvedLocalDir,
     tripoStagingDir: path.join(userDataRoot, 'tripo-staging'),
@@ -139,9 +139,8 @@ function loadDesktopSettingsSync() {
 }
 
 async function saveDesktopSettings(patch) {
-  desktopSettings = { ...desktopSettings, ...patch };
-  await fs.mkdir(path.dirname(paths.settingsFile), { recursive: true });
-  await fs.writeFile(paths.settingsFile, JSON.stringify(desktopSettings, null, 2), 'utf8');
+  // The workbench writes engine settings to this same file.
+  desktopSettings = await jobsModRef.writeSystemSettings(patch);
   return desktopSettings;
 }
 
@@ -158,21 +157,15 @@ if (!isSmokeTest && !app.requestSingleInstanceLock()) {
   process.exit(0);
 }
 
-const projectsOverride = process.env.MORPHOGEM_PROJECTS_ROOT;
+const projectsOverride = !isSmokeTest && process.env.MORPHOGEM_PROJECTS_ROOT;
 const defaultProjectsDir = path.resolve(paths.projectsDir);
 const protectedDirs = [paths.chromiumDir, paths.tripoStagingDir, paths.localDir];
 if (app.isPackaged) protectedDirs.push(process.resourcesPath, path.join(paths.installRoot, 'locales'));
-let projectsError = '';
-if (!isSmokeTest && !projectsOverride && desktopSettings.projectsDir) {
-  try {
-    paths.projectsDir = checkProjectDirectory(desktopSettings.projectsDir, protectedDirs);
-  } catch (error) {
-    projectsError = `${desktopSettings.projectsDir}\n${error.message}`;
-  }
-}
-paths.projectsDir = path.resolve(paths.projectsDir);
-fsSync.mkdirSync(paths.projectsDir, { recursive: true });
-const sessionFile = projectSessionFile(paths.localDir, paths.projectsDir, defaultProjectsDir);
+let libraries = createProjectLibraries({defaultDir:defaultProjectsDir, settings:desktopSettings, protectedDirs, override:projectsOverride});
+const projectsError = libraries.error;
+paths.projectsDir = libraries.directory;
+const librarySession = library => projectSessionFile(paths.localDir, library.directory, defaultProjectsDir);
+let changingLibrary = false;
 
 // Clean up any leftover temp files in tripoStagingDir on startup
 try {
@@ -227,6 +220,8 @@ const uiState = {
   activeTab: 'workbench', // 'workbench' | 'tripo'
   workbenchUrl: '',
   projectsDir: paths.projectsDir,
+  projectLibraries: libraries.state,
+  locale: desktopSettings.locale || '',
   modsDir: paths.modsDir,
   userDownloadsDir,
   blenderFound: false,
@@ -450,13 +445,19 @@ async function handleCliFileArgs(argv = []) {
         const src = path.resolve(arg);
         if (fsSync.existsSync(src)) {
           if (workbenchSrv?.url) {
+            const target = workbenchSrv;
             const buf = await fs.readFile(src);
-            await fetch(`${workbenchSrv.url}/api/session/open`, {
+            if (target !== workbenchSrv || changingLibrary) {
+              await dialog.showMessageBox(win, {message: uiState.locale === 'en'
+                ? 'The project folder changed. Open the file again.' : '工程目录正在切换，请稍后重新打开文件。'});
+              continue;
+            }
+            const opened = await fetch(`${target.url}/api/session/open`, {
               method: 'POST',
-              headers: { host: new URL(workbenchSrv.url).host },
+              headers: { host: new URL(target.url).host },
               body: buf,
             });
-            if (workbenchView && !workbenchView.webContents.isDestroyed()) {
+            if (opened.ok && target === workbenchSrv && workbenchView && !workbenchView.webContents.isDestroyed()) {
               workbenchView.webContents.reload();
             }
           } else {
@@ -1161,6 +1162,169 @@ async function beginExternalGoogleLogin() {
   return externalLoginInFlight;
 }
 
+async function startLibraryServer(library) {
+  const srvMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'server.mjs')).href);
+  // Keep the usual browser origin stable for the default library. Custom
+  // libraries get a repeatable local port, with the same busy-port fallback.
+  const {activeId, items} = library.state;
+  const preferred = items[0].id === activeId ? 8766 : 18000 + parseInt(activeId.slice(0, 6), 16) % 22000;
+  const port = await findFreePort(Number(process.env.PORT || preferred));
+  return srvMod.startMorphoGemServer({
+    onTaskFinished: notifyTaskFinished,
+    callTripo:async (action,params)=>{
+      if (!tripoDaemon) throw Object.assign(Error('TRIPO_UNAVAILABLE'),{code:'TRIPO_UNAVAILABLE'});
+      return tripoDaemon.dispatch(action,params);
+    },
+    port,
+    host: '127.0.0.1',
+    sessionOptions: {
+      directory: library.directory,
+      stateFile: librarySession(library),
+      legacyStateFile: projectsOverride ? path.join(paths.localDir, 'session.json') : undefined,
+    },
+  });
+}
+
+function libraryUrl(recent = false) {
+  const url = new URL(workbenchSrv.url);
+  const {activeId, items, readOnly} = libraries.state;
+  if (readOnly || activeId !== items[0].id) url.searchParams.set('library', activeId);
+  if (uiState.locale) url.searchParams.set('lang', uiState.locale);
+  if (recent) url.searchParams.set('recent', '1');
+  return url.href;
+}
+
+function useLibrary(library, server) {
+  libraries = library;
+  workbenchSrv = server;
+  process.env.MORPHOGEM_PROJECTS_ROOT = paths.projectsDir = uiState.projectsDir = library.directory;
+  process.env.MORPHOGEM_SESSION_FILE = librarySession(library);
+  uiState.workbenchUrl = server.url;
+  uiState.projectLibraries = library.state;
+  pushUiState();
+}
+
+function retireLibrary({server}) {
+  server.close();
+  server.closeAllConnections();
+}
+
+async function manageLibrary(action, id, recent) {
+  let next = libraries;
+  if (action === 'add' && !libraries.state.readOnly) {
+    const picked = await dialog.showOpenDialog(win, {
+      title: uiState.locale === 'en' ? 'Add project folders' : '添加工程目录',
+      defaultPath: paths.projectsDir, properties: ['openDirectory', 'createDirectory', 'multiSelections'],
+    });
+    if (picked.canceled || !picked.filePaths.length) return {cancelled: true};
+    for (const folder of picked.filePaths) next = await next.add(folder);
+  } else if (action === 'remove') {
+    next = libraries.remove(id);
+  } else if (action === 'select') {
+    next = await libraries.select(id);
+  } else {
+    throw Error('无法修改工程目录 / Cannot edit project folders');
+  }
+  if (next.directory === libraries.directory) {
+    const added = next.state.items.length - libraries.state.items.length;
+    await saveDesktopSettings(next.settings);
+    useLibrary(next, workbenchSrv);
+    return {state: next.state, added};
+  }
+
+  // Start a separate local server. Delayed saves and SSE from the old page
+  // never address the new library, even when two archives share a project ID.
+  const previous = libraries, oldServer = workbenchSrv;
+  const release = oldServer.reserveDirectoryChange();
+  let nextServer;
+  try {
+    nextServer = await startLibraryServer(next);
+    await saveDesktopSettings({...next.settings, locale: uiState.locale});
+    useLibrary(next, nextServer);
+    await workbenchView.webContents.loadURL(libraryUrl(recent));
+    retireLibrary(oldServer);
+    return {switched: true};
+  } catch (error) {
+    if (nextServer) retireLibrary(nextServer);
+    release();
+    if (libraries !== previous) {
+      useLibrary(previous, oldServer);
+      await saveDesktopSettings(previous.settings);
+      if (!cleanupStarted) await workbenchView.webContents.loadURL(libraryUrl());
+    }
+    throw error;
+  }
+}
+
+// This exercises the real renderer, preload and main-process handlers in the
+// private smoke workspace. Only the native folder picker's response is stubbed.
+async function smokeProjectFolders() {
+  const workbench = workbenchView.webContents;
+  const evaluate = source => workbench.executeJavaScript(source);
+  const waitFor = async condition => {
+    for (let n = 0; n < 200; n++) {
+      if (await evaluate(condition).catch(() => false)) return;
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    const message = await evaluate('document.querySelector("#projectFoldersDialog [role=status]")?.textContent');
+    throw Error('Project folder check failed: ' + condition + ' ' + message);
+  };
+  const original = paths.projectsDir;
+  const second = path.join(path.dirname(original), '第二组', 'Projects');
+  await fs.mkdir(second, {recursive:true});
+  const active = workbenchSrv.sessionMgr.getState().active;
+  await toolbarView.webContents.executeJavaScript("document.getElementById('btnChooseProjects').click()");
+  await waitFor("document.querySelector('#projectFoldersDialog[open] #addProjectFolders')?.offsetWidth > 0");
+  const picker = dialog.showOpenDialog;
+  try {
+    dialog.showOpenDialog = async () => ({canceled:false, filePaths:[original, second, second]});
+    await evaluate("document.getElementById('addProjectFolders').click()");
+    await waitFor("document.querySelectorAll('.project-folder-list .recent-proj-row').length === 2");
+  } finally { dialog.showOpenDialog = picker; }
+  const change = async dir => {
+    await evaluate("document.querySelector('.project-folder-list .primary').click()");
+    for (let n = 0; n < 200 && (changingLibrary || paths.projectsDir !== dir); n++) {
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    if (paths.projectsDir !== dir || changingLibrary) {
+      throw Error('Folder switch failed: ' + await evaluate('document.querySelector("#projectFoldersDialog [role=status]")?.textContent'));
+    }
+    const persisted = createProjectLibraries({defaultDir:original, settings:loadDesktopSettingsSync(), protectedDirs});
+    if (persisted.directory !== dir || persisted.state.items.length !== 2) throw Error('Folder preference did not persist');
+    await waitFor("!document.body.inert && !!document.querySelector('#newProjectBtn')?.onclick");
+  };
+  await change(await fs.realpath(second));
+  const other = workbenchSrv.sessionMgr.getState().active;
+  if (!other || other.id === active.id || path.relative(path.dirname(other.directory), second)) return false;
+  await evaluate(`(() => {
+    const input = document.querySelector('#projectNameInput');
+    input.value = 'Library B';
+    input.dispatchEvent(new Event('change'));
+    document.querySelector('#recentProjectsBtn').click();
+    document.querySelector('#recentProjectsDialog [data-project-folders]').click();
+  })()`);
+  await waitFor("!!document.querySelector('#projectFoldersDialog[open] .project-folder-list .primary')");
+  await change(original);
+  await waitFor("!!document.querySelector('#recentProjectsDialog[open] .recent-proj-row.current')");
+  const restored = workbenchSrv.sessionMgr.getState().active;
+  const state = JSON.parse(await fs.readFile(projectSessionFile(paths.localDir, second, original), 'utf8'));
+  await evaluate(`(() => {
+    document.getElementById('closeRecentBtn').click();
+    document.getElementById('openSettingsBtn').click();
+    document.querySelector('.settings-project [data-project-folders]').click();
+  })()`);
+  await waitFor("!!document.querySelector('#projectFoldersDialog[open] button.danger')");
+  await evaluate(`(() => {
+    const confirm = window.confirm;
+    window.confirm = () => true;
+    try { document.querySelector('#projectFoldersDialog button.danger').click(); }
+    finally { window.confirm = confirm; }
+  })()`);
+  await waitFor("document.querySelectorAll('.project-folder-list .recent-proj-row').length === 1");
+  return restored.path === active.path && restored.id === active.id && state.active.name === 'Library B' &&
+    state.active.id === other.id && fsSync.existsSync(other.path) && loadDesktopSettingsSync().projectsDirs.length === 0;
+}
+
 function registerIpc() {
   ipcMain.handle('desktop:get-state', () => uiState);
   ipcMain.handle('desktop:switch-tab', (_e, tab) => {
@@ -1177,32 +1341,34 @@ function registerIpc() {
     return uiState;
   });
   ipcMain.handle('desktop:open-projects', async () => {
-    await fs.mkdir(paths.projectsDir, { recursive: true });
-    await shell.openPath(paths.projectsDir);
-    return true;
+    const error = await shell.openPath(paths.projectsDir);
+    if (error) await dialog.showMessageBox(win, {type:'warning', message:error});
+    return !error;
   });
-  ipcMain.handle('desktop:choose-projects', async () => {
-    const zh = app.getLocale().startsWith('zh');
-    if (projectsOverride) {
-      await dialog.showMessageBox(win, {message: `MORPHOGEM_PROJECTS_ROOT ${zh ? '已指定工程目录' : 'overrides this setting'}: ${paths.projectsDir}`});
-      return;
+  ipcMain.handle('desktop:choose-projects', () => {
+    setActiveTab('workbench');
+    workbenchView.webContents.send('desktop:manage-projects');
+  });
+  ipcMain.handle('desktop:project-library', async (event, action, id, recent) => {
+    const contents = workbenchView.webContents;
+    if (event.sender !== contents || event.senderFrame !== contents.mainFrame ||
+        new URL(contents.getURL()).origin !== workbenchSrv.url || changingLibrary || cleanupStarted) {
+      throw Error('无法切换工程目录 / Cannot change project folder');
     }
-    const res = await dialog.showOpenDialog(win, {
-      title: zh ? '选择工程资源目录' : 'Choose project folder',
-      defaultPath: paths.projectsDir, properties: ['openDirectory', 'createDirectory'],
-    });
-    if (res.canceled || !res.filePaths[0]) return;
+    changingLibrary = true;
     try {
-      const projectsDir = checkProjectDirectory(res.filePaths[0], protectedDirs);
-      const { response } = await dialog.showMessageBox(win, {
-        type: 'question', message: zh ? '下次启动时使用此工程目录？' : 'Use this project folder on next launch?',
-        detail: `${projectsDir}\n\n` + (zh ? '旧工程不会自动迁移。选择原目录即可切回。' : 'Existing projects will not move. Select the original folder to switch back.'),
-        buttons: zh ? ['保存', '取消'] : ['Save', 'Cancel'], cancelId: 1,
-      });
-      if (response === 0) await saveDesktopSettings({ projectsDir });
-    } catch (error) {
-      await dialog.showMessageBox(win, {type: 'error', message: zh ? '无法设置工程目录' : 'Cannot set project folder', detail: error.message});
+      return await manageLibrary(action, id, recent === true);
+    } finally {
+      changingLibrary = false;
     }
+  });
+  ipcMain.on('desktop:locale', (event, locale) => {
+    if (event.sender !== workbenchView?.webContents || !['zh-CN','en'].includes(locale)) return;
+    if (uiState.locale && locale !== uiState.locale) {
+      void saveDesktopSettings({locale}).catch(() => {});
+    }
+    uiState.locale = locale;
+    pushUiState();
   });
   ipcMain.handle('desktop:open-mods', async () => {
     await fs.mkdir(paths.modsDir, { recursive: true });
@@ -1458,7 +1624,7 @@ app.whenReady().then(async () => {
     process.env.MORPHOGEM_PROJECTS_ROOT = paths.projectsDir;
     process.env.MORPHOGEM_MODS_DIR = paths.modsDir;
     process.env.MORPHOGEM_SETTINGS_FILE = paths.settingsFile;
-    process.env.MORPHOGEM_SESSION_FILE = sessionFile;
+    process.env.MORPHOGEM_SESSION_FILE = librarySession(libraries);
     if (projectsError) {
       await dialog.showMessageBox({type: 'warning', message: app.getLocale().startsWith('zh')
         ? '工程目录不可用，本次使用默认目录。原设置已保留。'
@@ -1494,21 +1660,7 @@ app.whenReady().then(async () => {
       uiState.agyPath = agyBin;
     }
 
-    const srvMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'server.mjs')).href);
-    const port = await findFreePort(Number(process.env.PORT || 8766));
-    workbenchSrv = await srvMod.startMorphoGemServer({
-      onTaskFinished: notifyTaskFinished,
-      callTripo:async (action,params)=>{
-        if (!tripoDaemon) throw Object.assign(Error('TRIPO_UNAVAILABLE'),{code:'TRIPO_UNAVAILABLE'});
-        return tripoDaemon.dispatch(action,params);
-      },
-      port,
-      host: '127.0.0.1',
-      sessionOptions: {
-        directory: paths.projectsDir,
-        stateFile: sessionFile,
-      },
-    });
+    workbenchSrv = await startLibraryServer(libraries);
     uiState.workbenchUrl = workbenchSrv.url;
     if (pendingCliMgemPath && fsSync.existsSync(pendingCliMgemPath)) {
       try {
@@ -1635,7 +1787,7 @@ app.whenReady().then(async () => {
 
     await toolbarView.webContents.loadFile(path.join(__dirname, 'toolbar.html'));
     if (cleanupStarted) return;
-    void workbenchView.webContents.loadURL(workbenchSrv.url);
+    void workbenchView.webContents.loadURL(libraryUrl());
     if (!isSmokeTest) {
       void tripoView.webContents.loadURL(TRIPO_START_URL);
     } else {
@@ -2575,6 +2727,7 @@ app.whenReady().then(async () => {
       })()`);
       const sessRes = await fetch(`${workbenchSrv.url}/api/session`, { headers: { host: new URL(workbenchSrv.url).host } });
       const sessJson = await sessRes.json();
+      wbCheck.projectFolders = await smokeProjectFolders();
       const smokeResult = {
         ok: true,
         version: app.getVersion(),
@@ -2588,7 +2741,7 @@ app.whenReady().then(async () => {
         webdriverHidden: uaCheck.webdriver === false,
       };
       if (
-        !wbCheck.hasModsBtn || !wbCheck.autoProductionOk || !wbCheck.agentFlowReadOnly || !wbCheck.live2DEntryOk ||
+        !wbCheck.projectFolders || !wbCheck.hasModsBtn || !wbCheck.autoProductionOk || !wbCheck.agentFlowReadOnly || !wbCheck.live2DEntryOk ||
         wbCheck.canvasVisibleHeight < 300 ||
         !wbCheck.headerNoOverlap || !wbCheck.characterWorkshop ||
         wbCheck.renderedNodeCardsAfterAdd <= wbCheck.renderedNodeCardsBefore ||

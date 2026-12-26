@@ -6,7 +6,8 @@ import {collectReferencedGraphPaths, isLive2DNodeType, pruneUnusedGraphDocuments
 
 function transact(id, method, value) {
   return new Promise((resolve,reject)=>{
-    const req = indexedDB.open('morphogem-workshop-drafts',1);
+    const scope = globalThis.morphogemDesktop?.libraryScope;
+    const req = indexedDB.open('morphogem-workshop-drafts' + (scope ? '-' + scope : ''),1);
     req.onupgradeneeded = ()=>req.result.createObjectStore('drafts');
     req.onerror = ()=>reject(req.error);
     let blocked = false;

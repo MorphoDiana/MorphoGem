@@ -177,7 +177,17 @@ export async function cliConfig(action, body, findAgy) {
     return {id,label,detectedPath,path:entry.path || '',model:entry.model || '',args:entry.args || [],providerId:entry.providerId || ''};
   }));
   const result = {activeCli:config.activeCli,clis,routes:config.routes ?? null,images:config.images ?? null};
+  if (!config.routes && config.activeCli==='antigravity' && !config.profiles.antigravity?.model) {
+    const old = await readSystemSettings();
+    const master = old.agyMasterModel || old.agyModel || '';
+    const worker = old.agyWorkerModel || old.agyModel || '';
+    result.suggested = {master:{id:'antigravity',model:master},worker:worker===master ? null : {id:'antigravity',model:worker}};
+  }
+  // Editors and the status pill need profiles before the executable scans finish.
+  // A summary contains no capability decisions and cannot authorize a run.
+  if (body.summary === true) return result;
   const cliRoutes=savedCliRoutes(config);
+  const binaries = new Map();
   result.capabilities={};
   for (const entry of clis) {
     const details=result.capabilities[entry.id]=entry.capabilities={};
@@ -188,19 +198,13 @@ export async function cliConfig(action, body, findAgy) {
       const model=route?.id===entry.id?route.model:entry.model;
       let row={status:'disabled',model,reason:'Unsupported controlled CLI'};
       if (controlledClients.includes(entry.id)) {
-        const agent=await subscriptionClient({id:entry.id,role,model},findAgy);
-        const {status,reason,evidence}=await cliCapability(agent,role);
+        const agent=await resolvedSubscription(config,{id:entry.id,role,model},entry.detectedPath);
+        const {status,reason,evidence}=await inspectCapability(agent,role,{},binaries);
         row={status,model:agent.model,reason:reason??'',...(evidence && {evidence})};
       }
       details[role]=row;
       entry.roleStatus[role]=row.status;
     }
-  }
-  if (!config.routes && config.activeCli==='antigravity' && !config.profiles.antigravity?.model) {
-    const old = await readSystemSettings();
-    const master = old.agyMasterModel || old.agyModel || '';
-    const worker = old.agyWorkerModel || old.agyModel || '';
-    result.suggested = {master:{id:'antigravity',model:master},worker:worker===master ? null : {id:'antigravity',model:worker}};
   }
   return result;
 }
@@ -376,6 +380,10 @@ export async function subscriptionClient(route,findAgy=async()=>'') {
   guard(controlledClients.includes(route.id),'RUNTIME_INCOMPATIBLE');
   const config=await read(), profile=config.profiles?.[route.id]??{};
   const bin=await locate(route.id,profile.path,specs.find(([id])=>id===route.id).slice(2),findAgy);
+  return resolvedSubscription(config,route,bin);
+}
+async function resolvedSubscription(config,route,bin) {
+  const profile=config.profiles?.[route.id]??{};
   const model=await clientModel(config,route);
   // The resolved model and binary are separately pinned. Changing the API
   // spending cap or the active track does not change a CLI invocation.
@@ -424,18 +432,24 @@ function failure(identity,evidence) {
 
 // Only host probes supply observations. Never accept a capability record
 // from an HTTP body, assistant message, or imported profile.
-export async function cliCapability(agent,role,{directory=path.dirname(configFile()),probe}={}) {
+export async function cliCapability(agent,role,options={}) {
+  return inspectCapability(agent,role,options);
+}
+async function inspectCapability(agent,role,{directory=path.dirname(configFile()),probe},binaries) {
   guard(controlledClients.includes(agent.id) && roleNames.includes(role),'RUNTIME_INCOMPATIBLE');
   const {workerInvocation}=await import('../scripts/agent-worker-cli.mjs');
   const mcpBinding=['scheduler','builder'].includes(role)?{command:process.execPath,args:['<bridge>','--stdio']}:null;
   const template=workerInvocation({...agent,model:'MODEL'},'PROMPT',{role,mcpBinding});
-  let binary=null;
-  if (agent.bin) {
+  // Share a digest only across role rows of this one display response.
+  // Probe and runtime callers always resolve and hash the executable afresh.
+  let binary=binaries?.get(agent.bin) ?? null;
+  if (agent.bin && !binary) {
     const file=await fs.realpath(agent.bin);
     // Binary identity also pins probes to the configured executable.
     const hash=createHash('sha256').update(file).update(process.versions.node);
     for await (const bytes of createReadStream(file)) hash.update(bytes);
     binary=hash.digest('hex');
+    binaries?.set(agent.bin,binary);
   }
   const identity={id:agent.id,binary,version:agent.version??null,template:digest([6,template.args,template.stdin,template.systemSettings,template.agySettings]),
     configuration:agent.configDigest??digest({}),model:agent.model??'',role};

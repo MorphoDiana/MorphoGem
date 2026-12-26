@@ -6,7 +6,9 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DAEMON_STATE_FILE = path.join(__dirname, '.daemon-state.json');
+const DAEMON_STATE_FILE = process.env.TRIPO_DAEMON_STATE_FILE
+  ? path.resolve(process.env.TRIPO_DAEMON_STATE_FILE)
+  : path.join(__dirname, '.daemon-state.json');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function ensureDependencies() {

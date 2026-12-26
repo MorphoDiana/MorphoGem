@@ -371,5 +371,5 @@ export function createWorkshopJobs({sessionMgr, planRig, resolveScope, handlers=
       for (const record of value.records.values()) cancel(record);
     await Promise.allSettled([...running,...waiting.map(cleanup)]);
   }
-  return {handle,close};
+  return {handle,close,hasActiveTasks:()=>Boolean(uploads || running.size || ring.some(project=>project.queue.length))};
 }

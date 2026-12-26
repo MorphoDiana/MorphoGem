@@ -1555,7 +1555,7 @@ export function initAgySessionsUI(hooks = {}) {
       const res = await fetch('/api/ai-config', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({action: 'cli-list'}),
+        body: JSON.stringify({action: 'cli-list', summary: true}),
       });
       const data = await res.json();
       if (revision !== cliRevision) return;

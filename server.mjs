@@ -73,7 +73,9 @@ export async function startMorphoGemServer({
   onTaskFinished,
 } = {}) {
   let serverOrigin = '';
-  const sessionMgr = createSessionManager({...sessionOptions, isAgyRunning: () => agyMgr.isRunning()});
+  let reservation = null, projectRequests = 0;
+  const sessionMgr = createSessionManager({...sessionOptions, isAgyRunning: () => agyMgr.isRunning(),
+    isChangingDirectory: () => !!reservation});
   const agyMgr = createAgySessionManager({
     sessionMgr,masterOptions,callTripo,
     appRoot: root,
@@ -81,13 +83,29 @@ export async function startMorphoGemServer({
     onTaskFinished,
   });
 
-  const mcp=createMcpHost({active:()=>sessionMgr.getState().active,dispatch:agyMgr.externalMaster});
+  const mcp=createMcpHost({active:()=>sessionMgr.getState().active,dispatch:async request => {
+    guard(!reservation, 'BUSY');
+    projectRequests++;
+    try { return await agyMgr.externalMaster(request); }
+    finally { projectRequests--; }
+  }});
   const workshops = createWorkshopJobs({sessionMgr,...workshopHandlers({
     findAgy:findAgyCliExecutable,
     // A queued job owns its original project identity even after the user opens
     // another project. Re-read the original archive before submitting to AI.
     archivedGroup:active=>archivedGroup(active,true),
   })});
+  // The desktop starts a new server for another library. Reserve synchronously
+  // before any I/O so late HTTP and external MCP calls cannot start old work.
+  function reserveDirectoryChange() {
+    if (reservation || projectRequests || sessionMgr.hasActiveTasks() || agyMgr.hasActiveTasks() || workshops.hasActiveTasks()) {
+      throw Object.assign(Error('请等待当前任务或读写完成再切换工程目录 / Wait for tasks and project I/O to finish before switching folders'), {statusCode: 409});
+    }
+    const release = () => { if (reservation === release) reservation = null; };
+    reservation = release;
+    return release;
+  }
+
   let groupCache;
   async function archivedGroup(active,fresh=false) {
     if (!active?.path) return;
@@ -99,6 +117,7 @@ export async function startMorphoGemServer({
   }
 
   const server = http.createServer(async (req, res) => {
+    let projectRequest = false;
     const sendJson = (code, obj) => {
       res.writeHead(code, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -110,6 +129,16 @@ export async function startMorphoGemServer({
     try {
       const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = decodeURIComponent(parsedUrl.pathname);
+      if (pathname.startsWith('/api/')) {
+        if (reservation) return sendJson(409, {error: '正在切换工程目录 / Project folder switch in progress'});
+        // GET session and master endpoints may recover a publication or wake
+        // a queued task. Count handler execution, not the lifetime of SSE
+        // connections. Background machine/CLI probes do not own a project.
+        projectRequest = ['/api/session', '/api/session/file', '/api/session/events'].includes(pathname) ||
+          pathname.startsWith('/api/master/') || pathname.startsWith('/api/workshop/jobs/') ||
+          (!['GET','HEAD'].includes(req.method) && pathname !== '/api/ai-config');
+        if (projectRequest) projectRequests++;
+      }
       if (pathname.startsWith('/api/workshop/')) {
         if (req.method==='POST' && pathname==='/api/workshop/jobs' &&
           (['motion','expression'].includes(parsedUrl.searchParams.get('kind')) || parsedUrl.searchParams.get('profile')==='agent') &&
@@ -404,7 +433,7 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
 
       // --- Mods, Node-Graph, agy CLI, and Session Routers ---
       if (await handleModsRequest(req, res, pathname)) return;
-      if (await handleNodeGraphRequest(req, res, pathname)) return;
+      if (await handleNodeGraphRequest(req, res, pathname, sessionMgr)) return;
       if (await agyMgr.handleAgyRequest(req, res, pathname)) return;
       if (await sessionMgr.handleSessionRequest(req, res, pathname)) return;
 
@@ -443,6 +472,8 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
       } else {
         res.end();
       }
+    } finally {
+      if (projectRequest) projectRequests--;
     }
   });
 
@@ -450,22 +481,29 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
   server.headersTimeout = 0;
   server.timeout = 0;
   server.keepAliveTimeout = 65000;
-  server.on('close', () => {
+  function dispose() {
     workshops.close();
     mcp.close();
     agyMgr.close?.();
     sessionMgr.close?.();
-  });
+  }
+  server.once('close', dispose);
 
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, host, resolve);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, resolve);
+    });
+  } catch (error) {
+    // A failed replacement must not leave the destination watcher alive.
+    dispose();
+    throw error;
+  }
 
   const actualPort = server.address().port;
   const url = `http://${host}:${actualPort}`;
   serverOrigin = url;
-  return {server, port: actualPort, url, sessionMgr, agyMgr};
+  return {server, port: actualPort, url, sessionMgr, agyMgr, reserveDirectoryChange};
 }
 
 if (

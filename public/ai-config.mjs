@@ -82,6 +82,9 @@ export async function readStageConfirmation() {
   return cfg.confirmEachStage === true;
 }
 
+// Share only an in-flight UI check. Production and explicit rechecks still
+// validate the complete launcher, vision pack and sandbox independently.
+let pendingHealth;
 export function openAiConfig(opts = {}) {
   if (document.querySelector('dialog.ai-config[open]')) return;
   const groups = {
@@ -107,7 +110,12 @@ export function openAiConfig(opts = {}) {
   status.setAttribute('role', 'status');
   body.append(sidebar, editor);
   dialog.append(header, tabs, heroHost, body, status);
-  dialog.onclose = () => dialog.remove();
+  const invalidateProfiles = () => { profilesChanged = true; };
+  window.addEventListener('morphogem-agy-profile-saved', invalidateProfiles);
+  dialog.onclose = () => {
+    window.removeEventListener('morphogem-agy-profile-saved', invalidateProfiles);
+    dialog.remove();
+  };
   dialog.onkeydown = event => event.stopPropagation();
   document.body.append(dialog);
   dialog.showModal();
@@ -115,6 +123,8 @@ export function openAiConfig(opts = {}) {
   let channels, cliData, trackCfg = null, prodHealth = null, lastProbe = null, mcpHost = null, issuedMcpSecret = null;
   let capability = 'dialogue';
   let activeTab = 'routes';
+  let revision = 0, loadingChannels, loadingProfiles, profilesChanged = false;
+  let checkingHealth = false, updateHealth, updateRoles;
   const routeTab = button(tr('双轨接入与路由', 'Dual-Track & Routing'), () => load('routes'));
   const channelTab = button(tr('API / 中转站渠道', 'API / Relay Channels'), () => load('channels'));
   const cliTab = button(tr('本机 CLI 配置', 'Local CLI Profiles'), () => load('cli'));
@@ -139,15 +149,60 @@ export function openAiConfig(opts = {}) {
     }
   }
 
-  async function fetchOptionalTrackAndHealth() {
-    const [tc, ph, mh] = await Promise.all([
-      post('track-config', {op: 'get'}).catch(() => null),
-      post('production-health', {refresh: false}).catch(() => null),
+  async function checkHealth(refresh) {
+    if (checkingHealth || (!refresh && prodHealth)) return;
+    checkingHealth = true;
+    prodHealth = null;
+    updateHealth?.();
+    try {
+      prodHealth = await (refresh ? post('production-health', {refresh: true}) :
+        pendingHealth ??= post('production-health', {refresh: false}).finally(() => { pendingHealth = null; }));
+    } catch {
+      // Leave the local retry button available. A failed check never means ready.
+    } finally {
+      checkingHealth = false;
+      if (dialog.open) updateHealth?.();
+    }
+  }
+
+  async function fetchTrackSettings() {
+    const [tc, mh] = await Promise.all([
+      post('track-config', {op: 'get'}),
       fetch('/api/mcp-host').then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
-    if (tc) trackCfg = tc;
-    if (ph) prodHealth = ph;
-    if (mh && typeof mh === 'object') mcpHost = mh;
+    return {trackCfg: tc, mcpHost: mh};
+  }
+
+  function checkRoles(profiles) {
+    // Only patch the badges belonging to the same profile snapshot. Never
+    // recreate inputs or overwrite a route saved while the hashes were read.
+    void post('cli-list').then(result => {
+      if (!dialog.open || cliData !== profiles) return;
+      profiles.capabilities = result.capabilities;
+      updateRoles?.();
+    }).catch(() => {
+      if (!dialog.open || cliData !== profiles) return;
+      profiles.scanFailed = true;
+      updateRoles?.();
+    });
+  }
+
+  async function saveCli(action, fields) {
+    cliData = await post(action, {...fields, summary: true});
+    updateRoles?.();
+    checkRoles(cliData);
+  }
+
+  async function saveTrack(fields) {
+    const previous = trackCfg;
+    trackCfg = await post('track-config', fields);
+    const routes = cfg => JSON.stringify([cfg?.masterRoute, cfg?.workerRoute]);
+    if (routes(trackCfg) !== routes(previous)) {
+      // A different model on the same binary also needs its own evidence.
+      cliData = {...cliData, capabilities: null};
+      updateRoles?.();
+      checkRoles(cliData);
+    }
   }
 
   async function callMcpHost(payload) {
@@ -163,40 +218,88 @@ export function openAiConfig(opts = {}) {
     return data;
   }
 
-  function load(tab) {
+  async function load(tab) {
+    const token = ++revision;
     activeTab = tab;
-    run(async () => {
-      channelTab.setAttribute('aria-pressed', String(tab === 'channels'));
-      cliTab.setAttribute('aria-pressed', String(tab === 'cli'));
-      routeTab.setAttribute('aria-pressed', String(tab === 'routes'));
-      sidebar.replaceChildren();
-      editor.replaceChildren();
-      channels ??= await post('list');
-      if (tab !== 'channels') {
-        cliData = await post('cli-list');
+    channelTab.setAttribute('aria-pressed', String(tab === 'channels'));
+    cliTab.setAttribute('aria-pressed', String(tab === 'cli'));
+    routeTab.setAttribute('aria-pressed', String(tab === 'routes'));
+    sidebar.replaceChildren();
+    editor.replaceChildren();
+    heroHost.replaceChildren();
+    heroHost.hidden = true;
+    updateRoles = updateHealth = null;
+    notify(tr('正在读取设置…', 'Loading settings…'));
+    try {
+      const [providers, profiles, settings] = await Promise.all([
+        channels ?? (loadingChannels ??= post('list').finally(() => { loadingChannels = null; })),
+        tab === 'channels' ? null : (profilesChanged ? null : cliData) ??
+          (loadingProfiles ??= post('cli-list', {summary:true}).finally(() => { loadingProfiles = null; })),
+        tab === 'routes' ? fetchTrackSettings() : null,
+      ]);
+      if (token !== revision || !dialog.open) return;
+      channels = providers;
+      if (profiles && profiles !== cliData) {
+        profilesChanged = false;
+        cliData = profiles;
+        checkRoles(profiles);
       }
+      notify();
       if (tab === 'routes') {
-        await fetchOptionalTrackAndHealth();
+        ({trackCfg, mcpHost} = settings);
+        void checkHealth(false);
         heroHost.hidden = false;
         renderDualTrackHero();
         renderRoutes();
-      } else {
-        heroHost.hidden = true;
-        heroHost.replaceChildren();
-        if (tab === 'cli') renderCli(cliData.activeCli);
-        else renderChannels();
-      }
-      return '';
-    });
+      } else if (tab === 'cli') renderCli(cliData.activeCli);
+      else renderChannels();
+    } catch (error) {
+      if (token === revision && dialog.open) notify(error.message, true);
+    }
   }
 
   function resolveCliRoleEntry(cid, info, role) {
+    if (!cliData.capabilities && info?.detectedPath) return {status: cliData.scanFailed
+      ? tr('读取失败，请重新打开', 'Check failed, reopen to retry') : tr('检查中…', 'Checking…')};
     const capMap = cliData?.capabilities?.[cid] || info?.capabilities || null;
     const raw = capMap?.[role] ?? info?.roleStatus?.[role] ?? null;
     if (raw && typeof raw === 'object') {
       return {status: raw.status || (raw.enabled ? 'enabled' : 'untested'), reason: raw.reason || ''};
     }
     return {status: typeof raw === 'string' ? raw : '', reason: info?.disabledReason || ''};
+  }
+
+  function renderHealth(hHead, hPills, recheckBtn) {
+    recheckBtn.disabled = checkingHealth;
+    const prodOk = prodHealth?.productionReady === true;
+    hHead.replaceChildren(
+      el('strong', tr('🔧 3D 生产环境体检与阶段确认', '🔧 3D Production Health & Stage Confirmation')),
+      el(
+        'span',
+        prodHealth == null
+          ? checkingHealth ? tr('正在后台体检…', 'Checking in background…') : tr('体检未完成', 'Check incomplete')
+          : prodOk
+            ? tr('3D 生产就绪 ✓', '3D Production Ready ✓')
+            : tr('仅开放对话与 BOM 规划（缺生产依赖）', 'Planning Ready · 3D Blocked'),
+        `aic-pill ${prodOk ? 'ok' : 'warn'}`
+      )
+    );
+
+    hPills.replaceChildren();
+    if (prodHealth) {
+      hPills.append(
+        el('span', `Blender: ${prodHealth.blenderFound ? '✓' : '✗'}`, `aic-pill ${prodHealth.blenderFound ? 'ok' : 'warn'}`),
+        el('span', `Python ABI: ${prodHealth.pythonAbi || '—'}`, 'aic-pill'),
+        el('span', `${tr('私有视觉包', 'Private Vision Pack')}: ${prodHealth.visionPackOk ? '✓' : '✗'}`, `aic-pill ${prodHealth.visionPackOk ? 'ok' : 'warn'}`),
+        el('span', `${tr('透明色块小样', 'RGBA Sample')}: ${prodHealth.samplePassed ? '✓' : '✗'}`, `aic-pill ${prodHealth.samplePassed ? 'ok' : 'warn'}`),
+        el('span', `${tr('执行隔离', 'Isolation')}: ${prodHealth.isolationLevel || 'unavailable'}`, 'aic-pill')
+      );
+      if (Array.isArray(prodHealth.missingItems) && prodHealth.missingItems.length) {
+        hPills.append(el('small', `${tr('待补齐项（不影响 API 对话与拆件规划）', 'Missing for 3D production (API chat & BOM planning unaffected)')}: ${prodHealth.missingItems.join('；')}`));
+      }
+    } else if (!checkingHealth) {
+      hPills.append(el('small', tr('点击右侧「重新体检」验证 Blender 自带 Python ABI、私有视觉包哈希、嵌套补色小样与沙箱隔离等级。', 'Click Recheck to verify Blender Python ABI, private vision pack SHA-256, nested coloring sample, and sandbox level.')));
+    }
   }
 
   function renderDualTrackHero() {
@@ -262,7 +365,7 @@ export function openAiConfig(opts = {}) {
           load('channels');
           return tr('请先保存并启用一个视觉/对话 API 渠道', 'Save and enable a Vision/Dialogue API channel first');
         }
-        trackCfg = await post('track-config', {
+        await saveTrack({
           op: 'save',
           defaultTrack: 'api',
           masterRoute: {track: 'api', id: apiSel.value},
@@ -271,11 +374,11 @@ export function openAiConfig(opts = {}) {
           maxCostMicros: trackCfg?.maxCostMicros ?? null,
         });
         if (imgSel.value) {
-          cliData = await post('cli-routes', {
+          await saveCli('cli-routes', {
             master: cliData?.routes?.master || {id: cliData?.activeCli || 'antigravity', model: ''},
             worker: cliData?.routes?.worker || null,
             images: [imgSel.value, ...(cliData?.images || []).filter(k => k !== imgSel.value)],
-          }).catch(() => cliData);
+          });
         }
         renderDualTrackHero();
         return tr('✓ 已切换为内置 API / 中转站直连引擎', '✓ Switched to built-in API / Relay engine');
@@ -318,29 +421,33 @@ export function openAiConfig(opts = {}) {
 
     const supportedClis = ['antigravity', 'codex', 'claude', 'gemini', 'dsh'];
     const cliMatrix = el('div', null, 'aic-cli-matrix');
-    for (const cid of supportedClis) {
-      const info = (cliData?.clis || []).find(c => c.id === cid);
-      const label = info?.label || ({dsh: 'DeepSeek Harness (dsh)'}[cid] || cid);
-      const detected = Boolean(info?.detectedPath);
-      const roleEntry = resolveCliRoleEntry(cid, info, 'scheduler');
-      const capState = roleEntry.status || (detected ? 'untested' : 'disabled');
-      const stateTxt = capState === 'enabled'
-        ? tr('已验可用 ✓', 'Verified ✓')
-        : detected && capState !== 'disabled'
-          ? tr('待握手实测', 'Untested')
-          : detected
-            ? tr('已禁用', 'Disabled')
-            : tr('未安装', 'Not found');
-      const reasonTxt = roleEntry.reason ? ` (${roleEntry.reason})` : '';
-      const chip = el('span', `${label}: ${stateTxt}${reasonTxt}`, `aic-pill ${capState === 'enabled' ? 'ok' : detected && capState !== 'disabled' ? '' : 'warn'}`);
-      cliMatrix.append(chip);
-    }
+    updateRoles = () => {
+      cliMatrix.replaceChildren();
+      for (const cid of supportedClis) {
+        const info = (cliData?.clis || []).find(c => c.id === cid);
+        const label = info?.label || ({dsh: 'DeepSeek Harness (dsh)'}[cid] || cid);
+        const detected = Boolean(info?.detectedPath);
+        const roleEntry = resolveCliRoleEntry(cid, info, 'scheduler');
+        const capState = roleEntry.status || (detected ? 'untested' : 'disabled');
+        const stateTxt = !cliData.capabilities && detected ? capState : capState === 'enabled'
+          ? tr('已验可用 ✓', 'Verified ✓')
+          : detected && capState !== 'disabled'
+            ? tr('待握手实测', 'Untested')
+            : detected
+              ? tr('已禁用', 'Disabled')
+              : tr('未安装', 'Not found');
+        const reasonTxt = roleEntry.reason ? ` (${roleEntry.reason})` : '';
+        const chip = el('span', `${label}: ${stateTxt}${reasonTxt}`, `aic-pill ${capState === 'enabled' ? 'ok' : detected && capState !== 'disabled' ? '' : 'warn'}`);
+        cliMatrix.append(chip);
+      }
+    };
+    updateRoles();
     const cliBtnRow = el('div', null, 'aic-row');
     const useCliBtn = button(
       curTrack === 'cli' ? tr('✓ 当前已启用本机 CLI 轨', '✓ Local CLI Track Active') : tr('切换为本机 CLI 轨', 'Use Local CLI Track'),
       () => run(async () => {
         const activeId = cliData?.routes?.master?.id || cliData?.activeCli || 'antigravity';
-        trackCfg = await post('track-config', {
+        await saveTrack({
           op: 'save',
           defaultTrack: 'cli',
           masterRoute: {track: 'cli', id: activeId},
@@ -356,7 +463,7 @@ export function openAiConfig(opts = {}) {
     const probeCliRoutesBtn = button(tr('🔌 一键实测主/子 CLI 握手与视觉', '🔌 Probe Master/Worker CLI & Vision'), () => run(async () => {
       const res = await post('vision-probe', {track: 'cli', probeRoutes: true});
       cliData = await post('cli-list');
-      await fetchOptionalTrackAndHealth();
+      ({trackCfg, mcpHost} = await fetchTrackSettings());
       renderDualTrackHero();
       if (activeTab === 'routes') {
         sidebar.replaceChildren();
@@ -381,36 +488,9 @@ export function openAiConfig(opts = {}) {
     // --- 3D Production Environment Health & Confirmation Policy ---
     const healthBox = el('section', null, 'aic-health-box');
     const hHead = el('div', null, 'aic-track-head');
-    const prodOk = prodHealth?.productionReady === true;
-    hHead.append(
-      el('strong', tr('🔧 3D 生产环境体检与阶段确认', '🔧 3D Production Health & Stage Confirmation')),
-      el(
-        'span',
-        prodHealth == null
-          ? tr('待体检', 'Pending check')
-          : prodOk
-            ? tr('3D 生产就绪 ✓', '3D Production Ready ✓')
-            : tr('仅开放对话与 BOM 规划（缺生产依赖）', 'Planning Ready · 3D Blocked'),
-        `aic-pill ${prodOk ? 'ok' : 'warn'}`
-      )
-    );
-    healthBox.append(hHead);
-
     const hPills = el('div', null, 'aic-probe-badges');
-    if (prodHealth) {
-      hPills.append(
-        el('span', `Blender: ${prodHealth.blenderFound ? '✓' : '✗'}`, `aic-pill ${prodHealth.blenderFound ? 'ok' : 'warn'}`),
-        el('span', `Python ABI: ${prodHealth.pythonAbi || '—'}`, 'aic-pill'),
-        el('span', `${tr('私有视觉包', 'Private Vision Pack')}: ${prodHealth.visionPackOk ? '✓' : '✗'}`, `aic-pill ${prodHealth.visionPackOk ? 'ok' : 'warn'}`),
-        el('span', `${tr('透明色块小样', 'RGBA Sample')}: ${prodHealth.samplePassed ? '✓' : '✗'}`, `aic-pill ${prodHealth.samplePassed ? 'ok' : 'warn'}`),
-        el('span', `${tr('执行隔离', 'Isolation')}: ${prodHealth.isolationLevel || 'unavailable'}`, 'aic-pill')
-      );
-      if (Array.isArray(prodHealth.missingItems) && prodHealth.missingItems.length) {
-        hPills.append(el('small', `${tr('待补齐项（不影响 API 对话与拆件规划）', 'Missing for 3D production (API chat & BOM planning unaffected)')}: ${prodHealth.missingItems.join('；')}`));
-      }
-    } else {
-      hPills.append(el('small', tr('点击右侧「重新体检」验证 Blender 自带 Python ABI、私有视觉包哈希、嵌套补色小样与沙箱隔离等级。', 'Click Recheck to verify Blender Python ABI, private vision pack SHA-256, nested coloring sample, and sandbox level.')));
-    }
+    healthBox.append(hHead);
+    updateHealth = () => renderHealth(hHead, hPills, recheckBtn);
 
     const policyRow = el('div', null, 'aic-row');
     const confirmChk = input('', '', 'checkbox');
@@ -424,7 +504,7 @@ export function openAiConfig(opts = {}) {
     const savePolicyBtn = button(tr('保存门禁策略', 'Save Gate Policy'), () => run(async () => {
       const usd = Number(feeInput.value.trim());
       const maxCostMicros = feeInput.value.trim() && Number.isFinite(usd) && usd >= 0 ? Math.round(usd * 1_000_000) : null;
-      trackCfg = await post('track-config', {
+      await saveTrack({
         op: 'save',
         defaultTrack: trackCfg?.defaultTrack || curTrack,
         masterRoute: trackCfg?.masterRoute || null,
@@ -435,13 +515,8 @@ export function openAiConfig(opts = {}) {
       });
       return tr('✓ 阶段确认与费用上限已保存', '✓ Stage confirmation and fee cap saved');
     }));
-    const recheckBtn = button(tr('🔍 重新体检 3D 环境', '🔍 Recheck 3D Health'), () => run(async () => {
-      prodHealth = await post('production-health', {refresh: true});
-      renderDualTrackHero();
-      return prodHealth.productionReady
-        ? tr('✓ Blender、私有视觉包、嵌套补色小样与沙箱全部通过', '✓ Blender, private vision pack, nested sample & sandbox passed')
-        : tr(`3D 生产缺项：${(prodHealth.missingItems || []).join(', ') || prodHealth.code || 'BLENDER_REQUIRED'}`, '3D production dependencies incomplete');
-    }));
+    const recheckBtn = button(tr('🔍 重新体检 3D 环境', '🔍 Recheck 3D Health'), () => checkHealth(true));
+    updateHealth();
 
     const reviewField = field(tr('每阶段确认', 'Confirm each stage'), confirmChk);
     reviewField.title = tr(
@@ -495,7 +570,7 @@ export function openAiConfig(opts = {}) {
       button(tr('保存异构分配', 'Save Heterogeneous Routes'), () => run(async () => {
         const mRoute = parseRouteVal(masterHeteroSel.value);
         const wRoute = parseRouteVal(workerHeteroSel.value);
-        trackCfg = await post('track-config', {
+        await saveTrack({
           op: 'save',
           defaultTrack: mRoute?.track || curTrack,
           masterRoute: mRoute,
@@ -532,7 +607,7 @@ export function openAiConfig(opts = {}) {
             await post('group-template', {op: 'import', template: tpl});
             channels = await post('list');
             cliData = await post('cli-list');
-            await fetchOptionalTrackAndHealth();
+            ({trackCfg, mcpHost} = await fetchTrackSettings());
             renderDualTrackHero();
             return tr('✓ 已导入项目组模板，请在「API 渠道」填入个人密钥后使用', '✓ Imported group template; enter your personal API key in API Channels');
           });
@@ -870,10 +945,13 @@ export function openAiConfig(opts = {}) {
     const actions = el('div', null, 'aic-row aic-actions');
     actions.append(
       button(tr('🔌 保存并实测 CLI 路由', '🔌 Save & Probe CLI Routes'), () => run(async () => {
-        cliData = await post('cli-routes', {master: master(), worker: worker(), images: order.length ? order : null});
+        cliData = await post('cli-routes', {master: master(), worker: worker(), images: order.length ? order : null, summary: true});
+        updateRoles?.();
+        profilesChanged = true;
         const res = await post('vision-probe', {track: 'cli', probeRoutes: true});
         cliData = await post('cli-list');
-        await fetchOptionalTrackAndHealth();
+        profilesChanged = false;
+        ({trackCfg, mcpHost} = await fetchTrackSettings());
         renderDualTrackHero();
         editor.replaceChildren();
         renderRoutes();
@@ -883,7 +961,7 @@ export function openAiConfig(opts = {}) {
           : tr(`已保存路由，但体检未全部通过：${res.detail || res.reason || 'disabled'}`, `Saved routes; probe incomplete: ${res.detail || res.reason || 'disabled'}`);
       })),
       button(tr('保存会话与生图', 'Save sessions & images'), () => run(async () => {
-        cliData = await post('cli-routes', {master: master(), worker: worker(), images: order.length ? order : null});
+        await saveCli('cli-routes', {master: master(), worker: worker(), images: order.length ? order : null});
         editor.replaceChildren();
         renderRoutes();
         return tr('已保存，下次启动会话时生效。', 'Saved for the next session.');
@@ -912,16 +990,18 @@ export function openAiConfig(opts = {}) {
       row
     );
 
-    if (current.roleStatus || cliData?.capabilities?.[current.id] || ['antigravity', 'codex', 'claude', 'gemini', 'dsh'].includes(current.id)) {
-      const roleBar = el('div', null, 'aic-probe-badges');
+    const roleBar = el('div', null, 'aic-probe-badges');
+    updateRoles = () => {
+      roleBar.replaceChildren();
       for (const rName of ['scheduler', 'builder', 'audit', 'blind_audit']) {
         const entry = resolveCliRoleEntry(current.id, current, rName);
         const st = entry.status || (current.detectedPath ? 'untested' : 'disabled');
         const chip = el('span', `${rName}: ${st}${entry.reason ? ` (${entry.reason})` : ''}`, `aic-pill ${st === 'enabled' ? 'ok' : st === 'disabled' ? 'warn' : ''}`);
         roleBar.append(chip);
       }
-      editor.append(roleBar);
-    }
+    };
+    updateRoles();
+    editor.append(roleBar);
 
     const args = el('textarea');
     if (current.id === 'custom') {
@@ -964,7 +1044,7 @@ export function openAiConfig(opts = {}) {
           throw new Error(tr('参数必须是 JSON 字符串数组', 'Arguments must be a JSON array of strings'));
         }
       }
-      cliData = await post('cli-save', {id: current.id, activate: false, path: path.value.trim(), model: model.value.trim(), args: argv, providerId: provider.value});
+      await saveCli('cli-save', {id: current.id, activate: false, path: path.value.trim(), model: model.value.trim(), args: argv, providerId: provider.value});
       renderCli(current.id);
       return tr('CLI 配置已保存', 'CLI profile saved');
     }), 'primary'));

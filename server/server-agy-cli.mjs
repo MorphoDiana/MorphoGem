@@ -769,8 +769,21 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       return s;
     });
   }
+  // A Master event can finish its HTTP response before the scheduled turn
+  // starts. Keep its library reserved across that gap and the entire turn.
+  let scheduledTurns=0;
   function kick(task) {
-    setImmediate(()=>start(task).catch(e=>{task.summary.lastError=publicError(e).code;}));
+    scheduledTurns++;
+    setImmediate(async()=>{
+      try { await start(task); }
+      catch(e) { task.summary.lastError=publicError(e).code; }
+      finally { scheduledTurns--; }
+    });
+  }
+  function hasActiveTasks() {
+    if (scheduledTurns) return true;
+    for (const {controller} of tasks.values()) if (controller.hasActiveTasks()) return true;
+    return false;
   }
   const ctxFor=(task,s)=>({source:'ui',trusted:true,role:'scheduler',turnId:crypto.randomUUID(),epoch:s.epoch,
     projectId:task.projectId,taskId:task.taskId,allowedActions:uiActions});
@@ -963,7 +976,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     if (reply.ok && action==='advance') void task.controller.wake(null).catch(e=>{task.summary.lastError=publicError(e).code;});
     return reply;
   }
-  return {handle,start,bindings,external,open:(a,id)=>serial(()=>open(a,id,null,true)),
+  return {handle,start,bindings,external,hasActiveTasks,open:(a,id)=>serial(()=>open(a,id,null,true)),
     cancel:task=>action(task,{action:'pause',emergency:true}),submit:(a,b)=>serial(()=>post(a,b,false)),
     refine:(a,spec,message,locale)=>serial(async()=>{
       const task=await open(a);
@@ -3128,6 +3141,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
 
   return {
     handleAgyRequest,handleMasterRequest:masterHost.handle,externalMaster:masterHost.external,
+    hasActiveTasks:()=>isRunning() || masterHost.hasActiveTasks(),
     isRunning,
     runMasterSession,
     runStageSession,

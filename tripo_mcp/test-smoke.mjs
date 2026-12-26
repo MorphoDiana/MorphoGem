@@ -53,9 +53,16 @@ async function testCliAndDaemon() {
   const { stdout: helpOut } = await execFileAsync(process.execPath, [cliPath, '--help']);
   assert.ok(helpOut.includes('generate_and_export'), 'CLI help should list generate_and_export');
 
-  const { stdout: stopOut } = await execFileAsync(process.execPath, [cliPath, 'stop']);
-  const parsed = JSON.parse(stopOut);
-  assert.equal(parsed.stopped, true);
+  // Never send a smoke-test stop to a desktop or standalone user daemon.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-tripo-smoke-'));
+  try {
+    const { stdout: stopOut } = await execFileAsync(process.execPath, [cliPath, 'stop'], {
+      env: {...process.env, TRIPO_DAEMON_STATE_FILE: path.join(dir, 'state.json')},
+    });
+    assert.equal(JSON.parse(stopOut).stopped, true);
+  } finally {
+    await fs.rm(dir, {recursive:true, force:true, maxRetries:4});
+  }
   console.log('[PASS] Persistent daemon auto-spawn + authenticated RPC + clean shutdown verified');
 }
 

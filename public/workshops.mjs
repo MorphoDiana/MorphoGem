@@ -363,7 +363,8 @@ export function initWorkshops({hooks,canvas,isSwitching,taskState}) {
   }
   // This is a user's viewing preference. It must never dirty the shared
   // project, or change what another artist sees when opening the same file.
-  const selectionKey=()=>'mgem.workshop.selection.'+scope().id;
+  const libraryId = globalThis.morphogemDesktop?.libraryScope;
+  const selectionKey=()=>'mgem.workshop.selection.'+(libraryId ? libraryId+'.' : '')+scope().id;
   function update(){
     normalize();
     try { localStorage.setItem(selectionKey(),JSON.stringify([form.model,form.motion])); } catch {}

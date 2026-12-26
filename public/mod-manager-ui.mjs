@@ -481,6 +481,7 @@ export function initModAndSystemUI(hooks) {
         }
         agySaveMsg.style.color = '#86efac';
         agySaveMsg.textContent = data.agyConfiguredRaw ? '✓ agy CLI 路径已保存！' : '已清空自定义 agy 路径';
+        window.dispatchEvent(new CustomEvent('morphogem-agy-profile-saved'));
         const refreshed = refreshAgySettingsUI();
         desktopBridge?.notifyAgyUpdated?.(data.agyCliPath || '');
         await refreshed;
@@ -598,6 +599,7 @@ export function initModAndSystemUI(hooks) {
         }
         agySaveMsg.style.color = '#86efac';
         agySaveMsg.textContent = '✓ 主会话 / 子会话模型与推理策略已保存！';
+        window.dispatchEvent(new CustomEvent('morphogem-agy-profile-saved'));
         await refreshAgySettingsUI();
       } catch (err) {
         agySaveMsg.style.color = '#fca5a5';

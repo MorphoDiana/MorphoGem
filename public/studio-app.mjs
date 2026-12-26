@@ -43,6 +43,7 @@ import {initWorkshopAssistant} from './workshop-assistant.mjs';
 import {readStageConfirmation} from './ai-config.mjs';
 import {mergeLibrary, pruneLibrary} from './workshop-assets.mjs';
 import {saveDraft, clearDraft, recoverDraft, getDraft} from './workshop-drafts.mjs';
+import {initProjectFolders} from './project-folders.mjs';
 
 const UI_STRINGS = {
   menuFile: ['文件', 'File'],
@@ -54,6 +55,7 @@ const UI_STRINGS = {
   menuSaveMgem: ['导出工程包 (.mgem)', 'Export Package (.mgem)'],
   menuExportMerged: ['合并导出 3D 模型 (FBX/GLB/Blend)', 'Merge & Export 3D (FBX/GLB/Blend)'],
   menuOpenProjectsDir: ['打开项目目录 (Projects)', 'Open Projects Folder'],
+  manageProjectFolders: ['管理工程目录…', 'Manage Project Folders…'],
   menuOpenExportsDir: ['打开导出目录 (Exports)', 'Open Exports Folder'],
   menuChooseExportsDir: ['更改默认导出目录…', 'Change Default Export Folder...'],
   menuOpenModsDir: ['打开扩展包目录 (Mods)', 'Open Mods Folder'],
@@ -2147,6 +2149,30 @@ document.querySelector('#blPrefsMenuItem')?.addEventListener('click', () => {
 // --- Electron Desktop Bridge Integration (Row 2 Unified Topbar) ---
 if (window.morphogemDesktop) {
   const desktopBridge = window.morphogemDesktop;
+  if (desktopBridge.projectLibrary) {
+    const url = new URL(location.href);
+    url.searchParams.delete('lang');
+    url.searchParams.delete('recent');
+    history.replaceState(null, '', url);
+    desktopBridge.setLocale(getLocale());
+    onLocaleChange(locale => desktopBridge.setLocale(locale));
+    initProjectFolders(desktopBridge, async id => {
+      const busy = () => isModelingBusy() || rigExportInFlight;
+      const wait = tr('请等当前任务或保存完成后再切换。', 'Wait for tasks and saves to finish before switching.');
+      if (switchingProject || busy()) throw Error(wait);
+      switchingProject = true;
+      document.body.inert = true;
+      try {
+        if (externalSyncPromise) await externalSyncPromise;
+        if (savingPromise || saveTimer || hasUnsavedLocalEdits || stagingDraft || draftPending) await flushSaveNow();
+        if (busy() || hasUnsavedLocalEdits || draftPending || stagingDraft) throw Error(wait);
+        return await desktopBridge.projectLibrary('select', id, recentDlg.open);
+      } finally {
+        document.body.inert = false;
+        switchingProject = false;
+      }
+    });
+  }
   const desktopDirsGroup = document.querySelector('#blDesktopDirsGroup');
   if (desktopDirsGroup) desktopDirsGroup.hidden = false;
 
@@ -2359,6 +2385,7 @@ async function openRecentProjectsModal() {
   try {
     const res = await fetch('/api/session/projects');
     const data = await res.json();
+    if (!res.ok) throw Error(data.error || tr('无法读取工程目录', 'Cannot read the project folder'));
     dirHint.textContent = `${tr('存储目录', 'Projects Directory')}: ${data.directory || ''}`;
     listEl.innerHTML = '';
     const items = data.projects || [];
@@ -2368,21 +2395,25 @@ async function openRecentProjectsModal() {
     }
     for (const item of items) {
       const row = document.createElement('div');
-      row.className = `recent-proj-row${item.id === state.project.id ? ' current' : ''}`;
+      const current = state.activeMeta?.path ? item.path === state.activeMeta.path : item.id === state.project.id;
+      row.className = `recent-proj-row${current ? ' current' : ''}`;
       const infoDiv = document.createElement('div');
       const kb = Math.max(1, Math.round((item.sizeBytes || 0) / 1024));
       const timeStr = new Date(item.updatedAt).toLocaleString();
-      infoDiv.innerHTML = `
-        <div style="font-weight:700;color:#f8fafc;font-size:13px">${item.name}</div>
-        <div style="color:#94a3b8;font-size:11.5px;margin-top:2px">
-          ${item.nodeCount} ${tr('节点', 'nodes')} · ${item.meshCount} ${tr('个3D网格', 'meshes')} · ${kb} KB · ${timeStr}
-        </div>
-      `;
+      const title = document.createElement('strong');
+      title.textContent = item.name;
+      const folder = document.createElement('div');
+      folder.className = 'small-note';
+      folder.textContent = item.folderName;
+      const meta = document.createElement('div');
+      meta.className = 'small-note';
+      meta.textContent = `${item.nodeCount} ${tr('节点', 'nodes')} · ${item.meshCount} ${tr('个3D网格', 'meshes')} · ${kb} KB · ${timeStr}`;
+      infoDiv.append(title, folder, meta);
       const openBtn = document.createElement('button');
       openBtn.type = 'button';
-      openBtn.className = item.id === state.project.id ? 'ng-btn' : 'ng-btn primary';
-      openBtn.textContent = item.id === state.project.id ? tr('当前项目', 'Current') : tr('载入', 'Open');
-      openBtn.disabled = item.id === state.project.id;
+      openBtn.className = current ? 'ng-btn' : 'ng-btn primary';
+      openBtn.textContent = current ? tr('当前项目', 'Current') : tr('载入', 'Open');
+      openBtn.disabled = current;
       openBtn.onclick = () => switchProject(async () => {
         const sw = await fetch('/api/session/open-recent', {
           method: 'POST',
@@ -2401,7 +2432,7 @@ async function openRecentProjectsModal() {
       listEl.append(row);
     }
   } catch (err) {
-    listEl.innerHTML = `<div style="color:#f87171;padding:12px">${err.message}</div>`;
+    listEl.textContent = err.message;
   }
 }
 
@@ -2493,4 +2524,5 @@ void bootstrap().then(restoreWorkshopDraft).catch(reportError).finally(() => {
   document.body.inert = false;
   workshops.reset();
   workshopAssistant.reset();
+  if (window.morphogemDesktop?.showRecent) void openRecentProjectsModal();
 });

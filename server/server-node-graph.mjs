@@ -13,6 +13,7 @@ import zlib from 'node:zlib';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {findBlender, findBundledPython, sameOrigin, atomicWrite} from './server-blender.mjs';
+import {safeDirectory} from './server-project-tx.mjs';
 import {unpackProject, packProject, zipStore} from '../public/mgem-project.mjs';
 import {exportSingleMeshArchive,sendExportDownload} from '../scripts/agent-export.mjs';
 import {
@@ -1875,23 +1876,29 @@ async function extractLive2DToTempDir(project, files, targetNodeId, tmpDir) {
   return {charId: rawCharId, safeCharId, exportNode, rigNode, layersNode, rigJson};
 }
 
-async function findActiveSessionProjectPath(projectId) {
-  const sessCandidates = [
-    process.env.MORPHOGEM_SESSION_FILE,
-    process.env.MORPHOGEM_USERDATA_DIR ? path.join(process.env.MORPHOGEM_USERDATA_DIR, 'session.json') : null,
-    path.join(root, 'local', 'session.json'),
-  ].filter(Boolean);
-  for (const sf of sessCandidates) {
-    try {
-      const sess = JSON.parse(await fs.readFile(sf, 'utf8'));
-      if (sess?.active?.id === projectId && sess?.active?.path) {
-        return sess.active.path;
-      }
-    } catch {
-      // ignore missing/invalid session file
-    }
+async function findActiveSessionProjectPath(projectId, sessionMgr) {
+  // A project ID can also exist in another library. Only standalone callers
+  // without a server session use the configured session file.
+  let active;
+  if (sessionMgr) active = sessionMgr.getState().active;
+  else {
+    const file = process.env.MORPHOGEM_SESSION_FILE ||
+      path.join(process.env.MORPHOGEM_USERDATA_DIR || path.join(root, 'local'), 'session.json');
+    try { active = JSON.parse(await fs.readFile(file, 'utf8')).active; }
+    catch { return null; }
   }
-  return null;
+  return active?.id === projectId && active.path ? active.path : null;
+}
+
+async function mirrorExports(projectId, sessionMgr, files) {
+  const activePath = await findActiveSessionProjectPath(projectId, sessionMgr);
+  if (!activePath) return;
+  try {
+    const dir = safeDirectory(path.join(path.dirname(activePath), 'exports'), true);
+    await Promise.all(Object.entries(files).map(([name, bytes]) => atomicWrite(path.join(dir, name), bytes)));
+  } catch {
+    // Disk mirrors are optional. Keep the download available.
+  }
 }
 
 async function addDirectoryToZipEntries(dirPath, zipPrefix, entries) {
@@ -2073,7 +2080,7 @@ async function loadPresetsFile() {
   }
 }
 
-export async function handleNodeGraphRequest(req, res, pathname) {
+export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
   if (!pathname.startsWith('/api/node-graph/')) return false;
   const sendJson = (code, obj) => {
     res.writeHead(code, {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store'});
@@ -2358,13 +2365,8 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       const name = decodeURIComponent(req.headers['x-export-name'] || 'model');
       const formats = (req.headers['x-export-formats'] ?? 'fbx,glb').split(',').map(f=>f.trim().toLowerCase());
       const projectId = req.headers['x-project-id'];
-      let projectDir = '';
-      if (projectId) {
-        const sessionFile = process.env.MORPHOGEM_SESSION_FILE ||
-          path.join(process.env.MORPHOGEM_USERDATA_DIR || path.join(root,'local'),'session.json');
-        const active = await fs.readFile(sessionFile,'utf8').then(data=>JSON.parse(data).active).catch(()=>null);
-        if (active?.id===projectId && active.path) projectDir = path.dirname(active.path);
-      }
+      const activePath = projectId && await findActiveSessionProjectPath(projectId, sessionMgr);
+      const projectDir = activePath ? path.dirname(activePath) : '';
       const result = await exportSingleMeshArchive({archiveBytes,name,formats,projectDir,
         sha256:req.headers['x-export-sha256']});
       sendExportDownload(res,result);
@@ -2383,28 +2385,9 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       const {fbxBytes, glbBytes, blendBytes} = await runGraphExportBlender(rawKit, assemblyNodeId);
       const safeBase = ((p.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim().slice(0, 80) || 'character');
 
-      // Also persist to active session's project exports/ folder on disk if session.json is present
-      const sessCandidates = process.env.MORPHOGEM_SESSION_FILE ? [process.env.MORPHOGEM_SESSION_FILE] : [
-        process.env.MORPHOGEM_USERDATA_DIR ? path.join(process.env.MORPHOGEM_USERDATA_DIR, 'session.json') : null,
-        path.join(root, 'local', 'session.json'),
-      ].filter(Boolean);
-      for (const sf of sessCandidates) {
-        try {
-          const sess = JSON.parse(await fs.readFile(sf, 'utf8'));
-          if (sess?.active?.id === p.id && sess?.active?.path) {
-            const expDir = path.join(path.dirname(sess.active.path), 'exports');
-            await fs.mkdir(expDir, {recursive: true});
-            await Promise.all([
-              atomicWrite(path.join(expDir, `${safeBase}.fbx`), fbxBytes),
-              atomicWrite(path.join(expDir, `${safeBase}.glb`), glbBytes),
-              atomicWrite(path.join(expDir, `${safeBase}.blend`), blendBytes),
-            ]);
-            break;
-          }
-        } catch {
-          // ignore if unsaved project
-        }
-      }
+      await mirrorExports(p.id, sessionMgr, {
+        [`${safeBase}.fbx`]: fbxBytes, [`${safeBase}.glb`]: glbBytes, [`${safeBase}.blend`]: blendBytes,
+      });
 
       const zipBlob = zipStore({
         [`${safeBase}.fbx`]: new Uint8Array(fbxBytes),
@@ -2435,27 +2418,10 @@ export async function handleNodeGraphRequest(req, res, pathname) {
         const {fbxBytes, glbBytes, blendBytes, engine, fallbackReason, project: p} = await runGraphRigExportBlender(rawKit, assemblyNodeId);
         const safeBase = ((p.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim().slice(0, 80) || 'character');
 
-        const sessCandidates = process.env.MORPHOGEM_SESSION_FILE ? [process.env.MORPHOGEM_SESSION_FILE] : [
-          process.env.MORPHOGEM_USERDATA_DIR ? path.join(process.env.MORPHOGEM_USERDATA_DIR, 'session.json') : null,
-          path.join(root, 'local', 'session.json'),
-        ].filter(Boolean);
-        for (const sf of sessCandidates) {
-          try {
-            const sess = JSON.parse(await fs.readFile(sf, 'utf8'));
-            if (sess?.active?.id === p.id && sess?.active?.path) {
-              const expDir = path.join(path.dirname(sess.active.path), 'exports');
-              await fs.mkdir(expDir, {recursive: true});
-              await Promise.all([
-                atomicWrite(path.join(expDir, `${safeBase}-vrm-rigged.fbx`), fbxBytes),
-                atomicWrite(path.join(expDir, `${safeBase}-vrm-rigged.glb`), glbBytes),
-                atomicWrite(path.join(expDir, `${safeBase}-vrm-rigged.blend`), blendBytes),
-              ]);
-              break;
-            }
-          } catch {
-            // ignore if unsaved project
-          }
-        }
+        await mirrorExports(p.id, sessionMgr, {
+          [`${safeBase}-vrm-rigged.fbx`]: fbxBytes, [`${safeBase}-vrm-rigged.glb`]: glbBytes,
+          [`${safeBase}-vrm-rigged.blend`]: blendBytes,
+        });
 
         const zipBlob = zipStore({
           [`${safeBase}-vrm-rigged.fbx`]: new Uint8Array(fbxBytes),
@@ -2663,7 +2629,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
           // Standalone Live2D audits contain only the selected branch. Their
           // caller checks that branch before merging the audit and manifest.
           if (req.headers['x-live2d-snapshot'] !== '1') {
-            const activePath = await findActiveSessionProjectPath(p.id);
+            const activePath = await findActiveSessionProjectPath(p.id, sessionMgr);
             if (activePath) {
               const packed = await packProject(p, files);
               await atomicWrite(activePath, Buffer.from(packed.bytes));
@@ -2725,16 +2691,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
         await addDirectoryToZipEntries(path.join(tmp, 'multiview'), 'multiview', zipEntries);
         await addDirectoryToZipEntries(path.join(tmp, 'lighting'), 'lighting', zipEntries);
 
-        const activePath = await findActiveSessionProjectPath(p.id);
-        if (activePath) {
-          try {
-            const expDir = path.join(path.dirname(activePath), 'exports');
-            await fs.mkdir(expDir, {recursive: true});
-            await atomicWrite(path.join(expDir, psdFilename), psdBytes);
-          } catch {
-            // ignore disk mirror errors
-          }
-        }
+        await mirrorExports(p.id, sessionMgr, {[psdFilename]: psdBytes});
 
         const zipBlob = zipStore(zipEntries);
         const zipBuf = Buffer.from(await zipBlob.arrayBuffer());
@@ -2817,16 +2774,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
           await addDirectoryRecursiveToZipEntries(path.join(outDir, 'vts'), 'vts', zipEntries);
         }
 
-        const activePath = await findActiveSessionProjectPath(p.id);
-        if (activePath) {
-          try {
-            const expDir = path.join(path.dirname(activePath), 'exports');
-            await fs.mkdir(expDir, {recursive: true});
-            await atomicWrite(path.join(expDir, psdFilename), psdBytes);
-          } catch {
-            // ignore disk mirror errors
-          }
-        }
+        await mirrorExports(p.id, sessionMgr, {[psdFilename]: psdBytes});
 
         const compiled = Boolean(vtsReport?.compiledMoc3);
         const summary = {

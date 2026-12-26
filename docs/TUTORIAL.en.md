@@ -19,9 +19,19 @@ This guide follows the desktop app on the `dev` branch. Windows installers are a
 3. Click the **Source Concept** node or drop a PNG, JPG or WebP onto it. Manual nodes accept images up to 25 MB. For Master AI, keep each image within 8 MiB and 16 megapixels. You can also upload it in the build dialog. Try a desk lamp with its full silhouette visible against a plain background. For a character, use the proportions editor to adjust head-to-body ratio, shoulder width and leg length.
 4. Press `Ctrl+S` to save. Use **File → Export Package (.mgem)** to share the project and **File → Import / Open .mgem** to load it. Keep a separate backup of the project's `work/` directory if you need to resume from local checkpoints. The project package alone may lack the working files for earlier versions.
 
+### Use multiple project folders
+
+Choose **File → Manage Project Folders… → Add Folders…** on desktop. Select one or more writable folders, each containing individual project folders. For `D:\Art\Lamp_12345678\project.mgem`, choose `D:\Art`. Full paths distinguish folders with identical names. The same controls are available in Settings and Recent Projects.
+
+**Switch** saves the current project and reloads the workbench. New projects, imports and recent projects use the active folder. Each folder remembers the last project you opened. Finish pending tasks and copy unsent chat messages first. Switching disconnects external loopback MCP sessions. **Remove** forgets an inactive custom folder and leaves all projects and task history on disk.
+
+If a saved folder is offline at startup, the app temporarily uses the default and keeps the saved preference. Reconnect the drive and choose **Retry**. When set, `MORPHOGEM_PROJECTS_ROOT` fixes the active folder until you remove the override.
+
 ## 2. Configure the AI, image generation and Blender
 
 Open **Node Graph → Master AI → CLI · API Keys**. The Master reads references and coordinates the work. Creating new views also requires an image provider. The app checks the local environment separately before 3D production. You can leave external loopback MCP off for ordinary use.
+
+You can edit channels, models and routes while CLI role status and 3D health checks load in the background. Wait for the final status before relying on a result. Use the relevant probe or recheck button to verify a new setup.
 
 ### Choose a Master connection
 

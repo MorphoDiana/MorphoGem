@@ -17,6 +17,7 @@ import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {prepareWorkerReferences} from '../scripts/agent-studio-workers.mjs';
 import {agentWorkspace,createMasterBackend} from '../server/server-blender-agent.mjs';
 import {aiKeys} from '../server/server-ai-keys.mjs';
+import {writeSystemSettings} from '../server/server-blender.mjs';
 import {useTestVault} from './agent-key-flow.test.mjs?fixture';
 
 async function temp(t) {
@@ -31,6 +32,46 @@ async function temp(t) {
   return dir;
 }
 const noAgy = async()=>null;
+
+test('folder and engine preferences merge even when saves overlap',async t=>{
+  const dir = await temp(t);
+  const target = process.env.MORPHOGEM_SETTINGS_FILE;
+  await fs.writeFile(target, JSON.stringify({other:true}));
+  await Promise.all([writeSystemSettings({projectsDirs:[dir]}), writeSystemSettings({agyModel:'local'}),
+    writeSystemSettings({projectsDir:dir})]);
+  assert.deepEqual(JSON.parse(await fs.readFile(target)), {other:true,projectsDirs:[dir],agyModel:'local',projectsDir:dir});
+  await fs.writeFile(target, '{broken');
+  await assert.rejects(writeSystemSettings({projectsDir:''}));
+  assert.equal(await fs.readFile(target,'utf8'), '{broken');
+});
+
+test('profile summaries skip binary checks and a full display scan never pins subsequent runs', async t=>{
+  const dir = await temp(t);
+  const bin = path.join(dir, 'mock-agy.mjs');
+  await fs.writeFile(bin,'// original');
+  const oldHome = process.env.CODEX_HOME, oldPath = process.env.PATH;
+  Object.assign(process.env,{CODEX_HOME:dir,PATH:dir});
+  t.after(()=>{
+    if (oldHome===undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME=oldHome;
+    process.env.PATH=oldPath;
+  });
+  const find = async()=>bin;
+  const realpath = t.mock.method(fs,'realpath');
+  const reads = ()=>realpath.mock.calls.filter(call=>call.arguments[0]===bin).length;
+  const summary = await cliConfig('cli-save',{id:'antigravity',model:'local',summary:true},find);
+  assert.equal(summary.capabilities, undefined);
+  assert.equal(summary.clis[0].detectedPath, bin);
+  assert.equal(reads(),0);
+  const list = await cliConfig('cli-list',{},find);
+  assert.deepEqual(Object.keys(list.capabilities.antigravity), ['scheduler','builder','audit','blind_audit']);
+  assert.equal(reads(),1);
+  const agent = await subscriptionClient({id:'antigravity',role:'scheduler'},find);
+  const first = await cliCapability(agent,'scheduler');
+  await fs.writeFile(bin,'// modified');
+  const second = await cliCapability(agent,'scheduler');
+  assert.notEqual(first.key, second.key);
+  assert.equal(reads(),3);
+});
 
 test('stage confirmation is opt-in, survives route updates and never falls back silently on read errors',async t=>{
   await temp(t);

@@ -62,6 +62,9 @@
               <button type="button" id="blOpenProjectsDirBtn" class="bl-menu-item" role="menuitem">
                 <span data-i18n="menuOpenProjectsDir">打开项目目录 (Projects)</span>
               </button>
+              <button type="button" class="bl-menu-item" role="menuitem" data-project-folders hidden>
+                <span data-i18n="manageProjectFolders">管理工程目录…</span>
+              </button>
               <button type="button" id="blOpenExportsDirBtn" class="bl-menu-item" role="menuitem">
                 <span data-i18n="menuOpenExportsDir">打开导出目录 (Exports)</span>
               </button>
@@ -286,6 +289,7 @@
 
       <div class="settings-sec-head" style="margin-top:14px">
         <h3 data-i18n="settingsDirTitle">📁 当前活跃工程存储信息</h3>
+        <button type="button" class="ng-btn" data-project-folders data-i18n="manageProjectFolders" hidden>管理工程目录…</button>
       </div>
       <p id="settingsProjectPathText" class="small-note" style="word-break:break-all;margin:6px 0 0;color:#9c9c9c"></p>
     </div>
@@ -304,6 +308,7 @@
     <p id="recentDirHint" class="small-note" style="margin:6px 0 10px;color:#9c9c9c"></p>
     <div class="recent-projects-list" id="recentProjectsList"></div>
     <div class="dialog-actions" style="margin-top:14px;justify-content:flex-end">
+      <button type="button" class="ng-btn" data-project-folders data-i18n="manageProjectFolders" hidden>管理工程目录…</button>
       <button type="button" id="closeRecentFooterBtn" class="ng-btn primary" data-i18n="btnClose">关闭</button>
     </div>
   </dialog>

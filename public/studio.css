@@ -887,6 +887,19 @@ dialog::backdrop {
   border-color: rgba(61, 153, 112, 0.65);
 }
 
+[data-project-folders][hidden], .project-folders button[hidden] { display: none; }
+dialog.project-folders { max-width: 660px; }
+.project-folder-list { display: grid; gap: 8px; max-height: 48vh; overflow: auto; }
+.project-folder-info { flex: 1; min-width: 0; }
+.project-folder-info strong span { margin-left: 10px; color: #adc9ee; font-size: 11px; }
+.project-folders .error { color: #ffaba4; }
+.project-folders .small-note { line-height: 1.6; }
+.project-folders .dialog-actions { margin-top: 16px; justify-content: space-between; }
+.project-folder-active { font-size: 12px; font-weight: 600; color: #87dbb8; }
+.project-folders [role=status], .recent-proj-row > div, #recentDirHint { overflow-wrap: anywhere; }
+.project-folders button, .recent-proj-row > button { flex: none; }
+.recent-proj-row > div { min-width: 0; }
+
 .prompt-textarea {
   width: 100%;
   height: 340px;
