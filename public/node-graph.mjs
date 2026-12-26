@@ -359,7 +359,36 @@ export const NODE_SPECS = Object.freeze({
     ],
     outputs: [],
   },
+  live2d_layers: {
+    type: 'live2d_layers',
+    category: 'live2d',
+    badge: '2.5D拆层',
+    defaultTitle: '2.5D 像素锁定分层',
+    inputs: [
+      {id: 'source', label: '主设计图', kind: 'image'},
+      {id: 'style', label: '画风参考（可选）', kind: 'style'},
+    ],
+    outputs: [{id: 'layers2d', label: '2.5D 分层图层', kind: 'layers2d'}],
+  },
+  live2d_rig: {
+    type: 'live2d_rig',
+    category: 'live2d',
+    badge: '2.5D绑骨',
+    defaultTitle: '2.5D 绑骨与光流转头',
+    inputs: [{id: 'layers2d', label: '2.5D 分层图层', kind: 'layers2d'}],
+    outputs: [{id: 'rig2d', label: '2.5D 可动皮套模型', kind: 'rig2d'}],
+  },
+  live2d_export: {
+    type: 'live2d_export',
+    category: 'output',
+    badge: '2.5D导出',
+    defaultTitle: 'Cubism PSD 与皮套导出',
+    inputs: [{id: 'rig2d', label: '2.5D 可动皮套模型', kind: 'rig2d'}],
+    outputs: [],
+  },
 });
+
+const VALID_LIVE2D_MORPHOLOGIES = new Set(['humanoid', 'chibi', 'blob', 'quadruped', 'mecha', 'floating']);
 
 const uid = prefix => `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
 
@@ -673,6 +702,51 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
     base.data = {
       exportRecord: null,
     };
+  } else if (type === 'live2d_layers') {
+    base.params = {
+      partName: overrides.partName || '2.5D 角色分层',
+      characterId: overrides.characterId || 'my-character',
+      morphology: VALID_LIVE2D_MORPHOLOGIES.has(overrides.morphology) ? overrides.morphology : 'humanoid',
+      canvasWidth: Number.isFinite(overrides.canvasWidth) && overrides.canvasWidth >= 256 ? Math.round(overrides.canvasWidth) : 1024,
+      canvasHeight: Number.isFinite(overrides.canvasHeight) && overrides.canvasHeight >= 256 ? Math.round(overrides.canvasHeight) : 1024,
+      expressions: Array.isArray(overrides.expressions) ? [...overrides.expressions] : ['happy', 'surprised', 'angry', 'shy'],
+      enableMultiView: overrides.enableMultiView !== undefined ? Boolean(overrides.enableMultiView) : true,
+      enableLighting: overrides.enableLighting !== undefined ? Boolean(overrides.enableLighting) : false,
+      promptHint: overrides.promptHint || '',
+    };
+    base.data = {
+      masterImage: null,
+      layers: [],
+      multiView: null,
+      lighting: null,
+      alignReport: null,
+      completedStamp: '',
+    };
+  } else if (type === 'live2d_rig') {
+    base.params = {
+      title: overrides.title || spec.defaultTitle,
+      enablePhysics: overrides.enablePhysics !== undefined ? Boolean(overrides.enablePhysics) : true,
+      enableLipSync: overrides.enableLipSync !== undefined ? Boolean(overrides.enableLipSync) : true,
+      enableAutoBlink: overrides.enableAutoBlink !== undefined ? Boolean(overrides.enableAutoBlink) : true,
+      presetNotes: overrides.presetNotes || '',
+    };
+    base.data = {
+      rigDoc: null,
+      headMorphDoc: null,
+      manifestDoc: null,
+      audit: null,
+      completedStamp: '',
+      runtimeStatus: '',
+    };
+  } else if (type === 'live2d_export') {
+    base.params = {
+      title: overrides.title || spec.defaultTitle,
+      exportPsd: overrides.exportPsd !== undefined ? Boolean(overrides.exportPsd) : true,
+      exportRigBundle: overrides.exportRigBundle !== undefined ? Boolean(overrides.exportRigBundle) : true,
+    };
+    base.data = {
+      exportRecord: null,
+    };
   }
   return base;
 }
@@ -696,6 +770,9 @@ export function estimateNodeSize(node, {compact = false} = {}) {
   if (type === 'agent_settings') return {width: 326, height: 640};
   if (type === 'proportion_guide') return {width: 296, height: (compact || node?.params?.collapsed) ? 248 : 405};
   const isCompact = Boolean(compact || node?.params?.collapsed);
+  if (type === 'live2d_layers') return {width, height: isCompact ? 285 : 570};
+  if (type === 'live2d_rig') return {width, height: isCompact ? 340 : 440};
+  if (type === 'live2d_export') return {width, height: isCompact ? 310 : 410};
   if (isCompact) {
     if (type === 'source_image' || type === 'style_ref' || type === 'ratio_ref' || type === 'mask_ref') {
       return {width, height: 265};
@@ -865,9 +942,9 @@ export function autoLayoutNodeGraph(graph, {measuredSizes = null, compact = fals
   // 3. Determine active stage columns for horizontal part lanes
   const stageOf = n => {
     if (n.type === 'part_design') return 'design';
-    if (n.type === 'part_views' || n.type === 'balance_views') return 'views';
-    if (n.type === 'blender_model' || n.type === 'tripo_mesh') return 'mesh';
-    if (n.type === 'model_scorer' || n.type === 'tripo_retexture') return 'post';
+    if (n.type === 'part_views' || n.type === 'balance_views' || n.type === 'live2d_layers') return 'views';
+    if (n.type === 'blender_model' || n.type === 'tripo_mesh' || n.type === 'live2d_rig') return 'mesh';
+    if (n.type === 'model_scorer' || n.type === 'tripo_retexture' || n.type === 'live2d_export') return 'post';
     if (n.type === 'model_preview') return 'preview';
     return 'extra';
   };
@@ -970,11 +1047,24 @@ export function autoLayoutNodeGraph(graph, {measuredSizes = null, compact = fals
       });
       return rows;
     }
+    if (startNode.type === 'live2d_layers' || startNode.type === 'live2d_rig') {
+      const layers = startNode.type === 'live2d_layers';
+      const rows = [];
+      for (const edge of outgoingEdges(graph, startNode.id, layers ? 'layers2d' : 'rig2d')) {
+        const child = getNode(graph, edge.toNode);
+        if (child?.type !== (layers ? 'live2d_rig' : 'live2d_export') || visited.has(child.id)) continue;
+        rows.push(...collectDownstreamSubRows(child));
+      }
+      if (rows.length) {
+        rows[0].unshift(startNode);
+        return rows;
+      }
+    }
     return [[startNode]];
   };
 
-  for (const rootNode of [...designRoots, ...standaloneViewRoots]) {
-    if (visited.has(rootNode.id)) continue;
+  const placeLane = rootNode => {
+    if (visited.has(rootNode.id)) return;
     const subRows = collectDownstreamSubRows(rootNode);
     for (const rowNodes of subRows) {
       let rowMaxH = 0;
@@ -986,7 +1076,8 @@ export function autoLayoutNodeGraph(graph, {measuredSizes = null, compact = fals
       }
       curY += rowMaxH + rowGap;
     }
-  }
+  };
+  for (const rootNode of [...designRoots, ...standaloneViewRoots]) placeLane(rootNode);
 
   // 5. Place balance_views cleanly below the part lanes
   const balanceNodes = nodes
@@ -997,6 +1088,11 @@ export function autoLayoutNodeGraph(graph, {measuredSizes = null, compact = fals
     bn.y = Math.round(curY);
     curY += sizeOf(bn).height + rowGap;
     visited.add(bn.id);
+  }
+
+  // Keep each Live2D stack in its own horizontal lane, including detached rigs.
+  for (const type of ['live2d_layers', 'live2d_rig', 'live2d_export']) {
+    nodes.filter(n => n.type === type).sort((a, b) => a.y - b.y).forEach(placeLane);
   }
 
   // 6. Place any remaining unvisited non-assembly / non-clay_assembly nodes cleanly so nothing is stranded or overlapping
@@ -1093,6 +1189,25 @@ export function createTemplateGraph(preset = 'unified_hybrid_pipeline') {
     edges.push({id: uid('edge'), fromNode, fromPort, toNode, toPort});
   };
 
+  const finishTemplate = viewport => {
+    const graph = {
+      version: 1,
+      preset,
+      headBodyRatio: 'keep',
+      customHeadBodyRatio: 6.8,
+      proportionSpec: createProportionSpecFromArchetype('keep'),
+      activeWorkspace: 'canvas', // 'canvas' | 'viewport' | 'viewport2d'
+      viewport,
+      nodes,
+      edges,
+    };
+    if (preset === 'live2d_25d_vtuber' || preset === 'hybrid_3d_and_25d') {
+      const branch = BUILTIN_BRANCH_PRESETS.find(b => b.id === 'live2d_pipeline');
+      insertBranchPreset(graph, branch, {x: 410, y: 120});
+    }
+    return autoLayoutNodeGraph(graph);
+  };
+
   if (preset === 'unified_hybrid_pipeline') {
     const src = createNode('source_image', 50, 50);
     const prop = createNode('proportion_guide', 50, 390);
@@ -1102,18 +1217,7 @@ export function createTemplateGraph(preset = 'unified_hybrid_pipeline') {
       targetHeight: 1.65,
     });
     nodes.push(src, prop, cfg, assembly);
-    const graph = {
-      version: 1,
-      preset,
-      headBodyRatio: 'keep',
-      customHeadBodyRatio: 6.8,
-      proportionSpec: createProportionSpecFromArchetype('keep'),
-      activeWorkspace: 'canvas',
-      viewport: {panX: 30, panY: 24, zoom: 0.78},
-      nodes,
-      edges,
-    };
-    return autoLayoutNodeGraph(graph);
+    return finishTemplate({panX: 30, panY: 24, zoom: 0.78});
   }
 
   const src = createNode('source_image', 50, 90);
@@ -1123,12 +1227,14 @@ export function createTemplateGraph(preset = 'unified_hybrid_pipeline') {
   if (maskNode) nodes.push(maskNode);
   nodes.push(style);
 
+  if (preset === 'live2d_25d_vtuber') return finishTemplate({panX: 24, panY: 20, zoom: 0.86});
+
   const assembly = createNode(
     'assembly_export',
     preset === 'blender_mcp_auto_pipeline' ? 2280 : preset === 'split_refine_pipeline' ? 1530 : 1170,
     260,
     {
-      materialMode: preset === 'standard_split' ? 'mtoon' : 'pbr',
+      materialMode: (preset === 'standard_split' || preset === 'hybrid_3d_and_25d') ? 'mtoon' : 'pbr',
       targetHeight: preset === 'single_prop' ? 1.0 : 1.65,
     }
   );
@@ -1253,18 +1359,7 @@ export function createTemplateGraph(preset = 'unified_hybrid_pipeline') {
     connect(clayAsm.id, 'mesh', assembly.id, 'meshes');
     assembly.y = Math.round((40 + (defaultBom.length - 1) * rowGap) / 2);
     nodes.push(assembly);
-    const graph = {
-      version: 1,
-      preset,
-      headBodyRatio: 'keep',
-      customHeadBodyRatio: 6.8,
-      proportionSpec: createProportionSpecFromArchetype('keep'),
-      activeWorkspace: 'canvas',
-      viewport: {panX: 18, panY: 20, zoom: 0.56},
-      nodes,
-      edges,
-    };
-    return autoLayoutNodeGraph(graph);
+    return finishTemplate({panX: 18, panY: 20, zoom: 0.56});
   }
 
   if (preset === 'split_refine_pipeline') {
@@ -1333,18 +1428,7 @@ export function createTemplateGraph(preset = 'unified_hybrid_pipeline') {
     connect(bal.id, 'guide', assembly.id, 'guide');
     assembly.y = Math.round((60 + (stagedDefs.length - 1) * rowGap) / 2);
     nodes.push(assembly);
-    const graph = {
-      version: 1,
-      preset,
-      headBodyRatio: 'keep',
-      customHeadBodyRatio: 6.8,
-      proportionSpec: createProportionSpecFromArchetype('keep'),
-      activeWorkspace: 'canvas',
-      viewport: {panX: 24, panY: 20, zoom: 0.65},
-      nodes,
-      edges,
-    };
-    return autoLayoutNodeGraph(graph);
+    return finishTemplate({panX: 24, panY: 20, zoom: 0.65});
   }
 
   const partDefs = preset === 'single_prop'
@@ -1409,22 +1493,13 @@ export function createTemplateGraph(preset = 'unified_hybrid_pipeline') {
   }
 
   nodes.push(assembly);
-  const graph = {
-    version: 1,
-    preset,
-    headBodyRatio: 'keep',
-    customHeadBodyRatio: 6.8,
-    proportionSpec: createProportionSpecFromArchetype('keep'),
-    activeWorkspace: 'canvas', // 'canvas' | 'viewport'
-    viewport: {panX: 24, panY: 20, zoom: 0.72},
-    nodes,
-    edges,
-  };
-  return autoLayoutNodeGraph(graph);
+  return finishTemplate({panX: 24, panY: 20, zoom: 0.72});
 }
 
 const VALID_TEMPLATE_PRESETS = new Set([
   'unified_hybrid_pipeline',
+  'live2d_25d_vtuber',
+  'hybrid_3d_and_25d',
   'standard_split',
   'deluxe_composite',
   'mask_custom_split',
@@ -1454,6 +1529,28 @@ export function isDirectMeshProducerType(type) {
 
 export function isMeshNodeType(type) {
   return isDirectMeshProducerType(type) || type === 'model_scorer' || type === 'model_preview' || type === 'clay_assembly';
+}
+
+export function isLive2DNodeType(type) {
+  return type === 'live2d_layers' || type === 'live2d_rig' || type === 'live2d_export';
+}
+
+export function resolveUpstreamLive2DLayersNode(graph, nodeId, visited = new Set()) {
+  if (!nodeId || visited.has(nodeId)) return null;
+  visited.add(nodeId);
+  const node = getNode(graph, nodeId);
+  if (!node) return null;
+  if (node.type === 'live2d_layers') return node;
+  const lEdge = incomingEdges(graph, nodeId, 'layers2d')[0];
+  if (lEdge) {
+    const ln = getNode(graph, lEdge.fromNode);
+    if (ln?.type === 'live2d_layers') return ln;
+  }
+  const rEdge = incomingEdges(graph, nodeId, 'rig2d')[0];
+  if (rEdge) {
+    return resolveUpstreamLive2DLayersNode(graph, rEdge.fromNode, visited);
+  }
+  return null;
 }
 
 export function resolveUpstreamMeshNode(graph, nodeId, visited = new Set()) {
@@ -1825,8 +1922,13 @@ export function disconnectEdge(graph, edgeId) {
 export function removeNode(graph, p, nodeId) {
   const n = getNode(graph, nodeId);
   if (!n) return;
-  if (n.type === 'assembly_export' && graph.nodes.filter(x => x.type === 'assembly_export').length <= 1) {
-    throw Error('至少保留一个「3D 合体对位与导出」终点节点');
+  const isOutputTerminal = x => x.type === 'assembly_export' || x.type === 'live2d_export';
+  if (isOutputTerminal(n) && graph.nodes.filter(isOutputTerminal).length <= 1) {
+    throw Error(
+      n.type === 'live2d_export'
+        ? '至少保留一个导出终点节点（3D 合体导出或 2.5D 皮套导出）'
+        : '至少保留一个「3D 合体对位与导出」终点节点'
+    );
   }
   graph.nodes = graph.nodes.filter(x => x.id !== nodeId);
   graph.edges = graph.edges.filter(e => e.fromNode !== nodeId && e.toNode !== nodeId);
@@ -1834,7 +1936,7 @@ export function removeNode(graph, p, nodeId) {
 }
 
 export function addPartPipelineBranch(graph, {partName = '新拆分部件', promptHint = '', pose = 'natural', resolution = 1024, quality = 'high', aiModel = '', smartTopology = 'quad', polyFaces = 2000000, textureSize = 4096, pbr = true, removeLighting = false, candidateCount = 1, x = null, y = null} = {}) {
-  const partNodes = graph.nodes.filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views');
+  const partNodes = graph.nodes.filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views' || isLive2DNodeType(n.type));
   const maxBottom = partNodes.reduce((m, n) => Math.max(m, n.y + estimateNodeSize(n, {compact: Boolean(graph.compactPreviewMode)}).height), 10);
   const baseX = Number.isFinite(x) ? Math.round(x) : 410;
   const nextY = Number.isFinite(y) ? Math.round(y) : Math.max(50, maxBottom + 44);
@@ -1970,6 +2072,60 @@ export const BUILTIN_BRANCH_PRESETS = Object.freeze([
     ],
     autoWire: {connectSource: true, connectStyle: true, connectRatio: false, connectAssembly: true},
   },
+  {
+    id: 'live2d_pipeline',
+    builtin: true,
+    name: '2.5D Live2D 皮套与 Cubism PSD 完整分支（拆层 → 绑骨 → 导出）',
+    description: '一键追加像素锁定分层 + 2.5D 绑骨与光流转头 + Cubism PSD 与皮套导出节点，自动接入主立绘与画风参考',
+    nodes: [
+      {
+        relId: 'n0',
+        type: 'live2d_layers',
+        dx: 0,
+        dy: 0,
+        params: {
+          partName: '2.5D 角色分层',
+          characterId: 'my-character',
+          morphology: 'humanoid',
+          canvasWidth: 1024,
+          canvasHeight: 1024,
+          expressions: ['happy', 'surprised', 'angry', 'shy'],
+          enableMultiView: true,
+          enableLighting: false,
+          promptHint: '',
+        },
+      },
+      {
+        relId: 'n1',
+        type: 'live2d_rig',
+        dx: 380,
+        dy: 0,
+        params: {
+          title: '2.5D 绑骨与光流转头',
+          enablePhysics: true,
+          enableLipSync: true,
+          enableAutoBlink: true,
+          presetNotes: '',
+        },
+      },
+      {
+        relId: 'n2',
+        type: 'live2d_export',
+        dx: 760,
+        dy: 0,
+        params: {
+          title: 'Cubism PSD 与皮套导出',
+          exportPsd: true,
+          exportRigBundle: true,
+        },
+      },
+    ],
+    edges: [
+      {from: 'n0', fromPort: 'layers2d', to: 'n1', toPort: 'layers2d'},
+      {from: 'n1', fromPort: 'rig2d', to: 'n2', toPort: 'rig2d'},
+    ],
+    autoWire: {connectSource: true, connectStyle: true, connectRatio: false, connectAssembly: false},
+  },
 ]);
 
 /**
@@ -2048,7 +2204,7 @@ export function instantiateGraphFromTemplate(tplDef) {
       try { connectPorts(graph, fn, e.fromPort, tn, e.toPort); } catch { /* ignore invalid edge */ }
     }
   }
-  if (!graph.nodes.some(n => n.type === 'assembly_export')) {
+  if (!graph.nodes.some(n => n.type === 'assembly_export' || n.type === 'live2d_export')) {
     graph.nodes.push(createNode('assembly_export', 1170, 260));
   }
   return graph;
@@ -2110,6 +2266,16 @@ export function extractBranchPreset(graph, selectedIds = [], {id = '', name = ''
           }
         }
       }
+    } else if (onlyNode?.type === 'live2d_layers') {
+      for (const e of outgoingEdges(graph, onlyId, 'layers2d')) {
+        const dn = getNode(graph, e.toNode);
+        if (dn?.type === 'live2d_rig') chosenSet.add(dn.id);
+      }
+    } else if (onlyNode?.type === 'live2d_rig') {
+      for (const e of incomingEdges(graph, onlyId, 'layers2d')) {
+        const un = getNode(graph, e.fromNode);
+        if (un?.type === 'live2d_layers') chosenSet.add(un.id);
+      }
     }
   }
 
@@ -2168,7 +2334,7 @@ export function extractBranchPreset(graph, selectedIds = [], {id = '', name = ''
       toPort: e.toPort,
     }));
 
-  const firstPart = pickedNodes.find(n => n.type === 'part_design' || n.type === 'part_views');
+  const firstPart = pickedNodes.find(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'live2d_layers');
   const fallbackName = firstPart?.params?.partName
     ? `${firstPart.params.partName} 分支`
     : `${NODE_SPECS[pickedNodes[0].type]?.defaultTitle || '自定义'} 分支`;
@@ -2181,7 +2347,7 @@ export function extractBranchPreset(graph, selectedIds = [], {id = '', name = ''
     nodes: branchNodes,
     edges: branchEdges,
     autoWire: {
-      connectSource: connectSource || branchNodes.some(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views'),
+      connectSource: connectSource || branchNodes.some(n => ['part_design', 'part_views', 'balance_views', 'live2d_layers'].includes(n.type)),
       connectStyle,
       connectRatio,
       connectAssembly: connectAssembly || branchNodes.some(n => isMeshNodeType(n.type) || n.type === 'balance_views'),
@@ -2197,7 +2363,9 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
   if (!branchDef || !Array.isArray(branchDef.nodes) || !branchDef.nodes.length) {
     throw Error('无效的分支预设数据');
   }
-  const existingMid = graph.nodes.filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views' || isMeshNodeType(n.type));
+  const existingMid = graph.nodes.filter(
+    n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views' || isMeshNodeType(n.type) || isLive2DNodeType(n.type)
+  );
   const maxBottom = existingMid.reduce((m, n) => Math.max(m, n.y + estimateNodeSize(n, {compact: Boolean(graph.compactPreviewMode)}).height), 10);
   const baseX = Number.isFinite(x) ? Math.round(x) : 410;
   const baseY = Number.isFinite(y) ? Math.round(y) : Math.max(50, maxBottom + 44);
@@ -2231,7 +2399,7 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
     const asm = graph.nodes.find(n => n.type === 'assembly_export');
 
     for (const node of createdNodes) {
-      if (node.type === 'part_design' || node.type === 'part_views' || node.type === 'balance_views') {
+      if (['part_design', 'part_views', 'balance_views', 'live2d_layers'].includes(node.type)) {
         if (branchDef.autoWire.connectSource && !incomingEdges(graph, node.id, 'source').length) {
           if (node.type === 'part_design' && autoSplit) {
             try { connectPorts(graph, autoSplit.id, 'parts', node.id, 'source'); } catch {}
@@ -2242,7 +2410,7 @@ export function insertBranchPreset(graph, branchDef, {x = null, y = null, autoWi
         if (branchDef.autoWire.connectStyle && style && !incomingEdges(graph, node.id, 'style').length) {
           try { connectPorts(graph, style.id, 'style', node.id, 'style'); } catch {}
         }
-        if (node.type !== 'part_design' && branchDef.autoWire.connectRatio && ratio && !incomingEdges(graph, node.id, 'ratio').length) {
+        if ((node.type === 'part_views' || node.type === 'balance_views') && branchDef.autoWire.connectRatio && ratio && !incomingEdges(graph, node.id, 'ratio').length) {
           try { connectPorts(graph, ratio.id, 'ratio', node.id, 'ratio'); } catch {}
         }
       }
@@ -2283,7 +2451,7 @@ export function cloneNodesInGraph(graph, nodeIds = [], offsetX = 40, offsetY = 6
     const orig = getNode(graph, oldId);
     const copy = createNode(orig.type, orig.x + offsetX, orig.y + offsetY, orig.params || {});
     copy.params = {...copy.params, ...structuredClone(orig.params || {})};
-    if ((copy.type === 'part_design' || copy.type === 'part_views') && copy.params.partName) {
+    if (['part_design', 'part_views', 'live2d_layers'].includes(copy.type) && copy.params.partName) {
       copy.params.partName = `${copy.params.partName}_副本`;
     }
     if (orig.type === 'source_image' || orig.type === 'style_ref' || orig.type === 'ratio_ref') {
@@ -2531,6 +2699,59 @@ export function nodeInputStamp(graph, nodeId, visited = new Set()) {
       }
     }
     return JSON.stringify(['assembly_export', node.params?.materialMode || 'pbr', selectedMeshes]);
+  }
+  if (node.type === 'live2d_layers') {
+    const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
+    const styleEdge = incomingEdges(graph, nodeId, 'style')[0];
+    return JSON.stringify([
+      'live2d_layers',
+      node.params?.partName || '',
+      node.params?.characterId || 'my-character',
+      node.params?.morphology || 'humanoid',
+      node.params?.canvasWidth || 1024,
+      node.params?.canvasHeight || 1024,
+      Array.isArray(node.params?.expressions) ? node.params.expressions : [],
+      Boolean(node.params?.enableMultiView),
+      Boolean(node.params?.enableLighting),
+      node.params?.promptHint || '',
+      srcEdge ? nodeInputStamp(graph, srcEdge.fromNode, new Set(visited)) : null,
+      styleEdge ? nodeInputStamp(graph, styleEdge.fromNode, new Set(visited)) : null,
+    ]);
+  }
+  if (node.type === 'live2d_rig') {
+    const layersEdge = incomingEdges(graph, nodeId, 'layers2d')[0];
+    const upLayers = layersEdge ? getNode(graph, layersEdge.fromNode) : null;
+    const layerHashes = Array.isArray(upLayers?.data?.layers)
+      ? upLayers.data.layers.map(l => [l?.id || '', l?.doc?.sha256 || null])
+      : [];
+    const mvHashes = [...new Set(extractDocRefsDeep(upLayers?.data?.multiView).map(d => d.sha256 || d.path))].sort();
+    const ltHashes = [...new Set(extractDocRefsDeep(upLayers?.data?.lighting).map(d => d.sha256 || d.path))].sort();
+    return JSON.stringify([
+      'live2d_rig',
+      upLayers?.data?.masterImage?.sha256 || null,
+      layerHashes,
+      mvHashes,
+      ltHashes,
+      upLayers?.params?.characterId || '',
+      upLayers?.params?.morphology || 'humanoid',
+      Boolean(node.params?.enablePhysics),
+      Boolean(node.params?.enableLipSync),
+      Boolean(node.params?.enableAutoBlink),
+      node.params?.presetNotes || '',
+    ]);
+  }
+  if (node.type === 'live2d_export') {
+    const rigEdge = incomingEdges(graph, nodeId, 'rig2d')[0];
+    const upRig = rigEdge ? getNode(graph, rigEdge.fromNode) : null;
+    return JSON.stringify([
+      'live2d_export',
+      upRig?.id || null,
+      upRig?.data?.rigDoc?.sha256 || null,
+      upRig?.data?.headMorphDoc?.sha256 || null,
+      upRig?.data?.manifestDoc?.sha256 || null,
+      Boolean(node.params?.exportPsd),
+      Boolean(node.params?.exportRigBundle),
+    ]);
   }
   return '';
 }
@@ -2912,7 +3133,86 @@ export function nodeStatus(graph, nodeId) {
     return {state: 'dirty', label: `已接入 ${readyMeshes.length} 个部件 · 可对位导出`};
   }
 
+  if (node.type === 'live2d_layers') {
+    const layers = Array.isArray(node.data?.layers) ? node.data.layers.filter(l => l?.doc?.sha256 || l?.doc?.path) : [];
+    const srcEdge = incomingEdges(graph, nodeId, 'source')[0];
+    const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
+    if (!srcNode?.data?.image?.sha256) {
+      return layers.length > 0
+        ? {state: 'ready', label: `已拆 ${layers.length} 个图层`}
+        : {state: 'waiting', label: '等待主立绘输入'};
+    }
+    if (!layers.length) return {state: 'dirty', label: '待 AI 2.5D 拆层'};
+    const curStamp = nodeInputStamp(graph, nodeId);
+    if (node.data?.completedStamp && node.data.completedStamp !== curStamp) {
+      return {state: 'dirty', label: '上游/参数已改 · 待重拆'};
+    }
+    return {state: 'ready', label: `已拆 ${layers.length} 个图层`};
+  }
+
+  if (node.type === 'live2d_rig') {
+    if (node.data?.runtimeStatus) {
+      return {state: 'running', label: node.data.runtimeStatus};
+    }
+    const layersEdge = incomingEdges(graph, nodeId, 'layers2d')[0];
+    const upLayers = layersEdge ? getNode(graph, layersEdge.fromNode) : null;
+    const upLayerCount = Array.isArray(upLayers?.data?.layers)
+      ? upLayers.data.layers.filter(l => l?.doc?.sha256 || l?.doc?.path).length
+      : 0;
+    const hasRig = Boolean(node.data?.rigDoc?.sha256 || node.data?.rigDoc?.path);
+    if (!upLayerCount && !hasRig) return {state: 'waiting', label: '等待上游 2.5D 分层图层'};
+    if (!hasRig) return {state: 'dirty', label: '图层已就绪 · 待绑骨'};
+    const curStamp = nodeInputStamp(graph, nodeId);
+    if (node.data?.completedStamp && node.data.completedStamp !== curStamp) {
+      return {state: 'dirty', label: '图层/参数已改 · 待更新'};
+    }
+    const score = node.data?.audit?.score;
+    return Number.isFinite(score)
+      ? {state: 'ready', label: `皮套就绪 (${Math.round(score)}/100)`}
+      : {state: 'ready', label: '2.5D 皮套已就绪'};
+  }
+
+  if (node.type === 'live2d_export') {
+    const conn = connectedLive2DRigNode(graph, nodeId);
+    const hasRig = Boolean(conn?.rigNode?.data?.rigDoc?.sha256 || conn?.rigNode?.data?.rigDoc?.path);
+    const layerCount = Array.isArray(conn?.layersNode?.data?.layers)
+      ? conn.layersNode.data.layers.filter(l => l?.doc?.sha256 || l?.doc?.path).length
+      : 0;
+    if (!hasRig && !layerCount) return {state: 'waiting', label: '等待 2.5D 皮套模型接入'};
+    if (!hasRig) return {state: 'waiting', label: '等待上游完成 2.5D 绑骨'};
+    if (node.data?.exportRecord?.sourceStamp && node.data.exportRecord.sourceStamp === nodeInputStamp(graph, nodeId)) {
+      return {state: 'ready', label: '已导出 PSD 与皮套包'};
+    }
+    return {state: 'dirty', label: `已接入 (${layerCount}层) · 可导出 PSD`};
+  }
+
   return {state: 'empty', label: ''};
+}
+
+const isLive2DGenerationNode = n => n.type === 'live2d_layers' || n.type === 'live2d_rig';
+const isViewGenerationNode = n => n.type === 'part_views' || n.type === 'balance_views' || isLive2DGenerationNode(n);
+
+export function isAiPipelineNode(node) {
+  return isViewGenerationNode(node) || ['auto_split', 'part_design', 'blender_model', 'model_scorer', 'clay_assembly'].includes(node.type);
+}
+
+// Layering and rigging share one registration step. Include only directly paired nodes
+// so prompts, execution locks and hot reload agree even when only one half is dirty.
+function viewSelection(graph, targets) {
+  if (!targets.some(isLive2DGenerationNode)) return {targets};
+  const paired = new Map(targets.map(n => [n.id, n]));
+  for (const node of targets) {
+    if (node.type === 'live2d_layers') {
+      for (const edge of outgoingEdges(graph, node.id, 'layers2d')) {
+        const rig = getNode(graph, edge.toNode);
+        if (rig?.type === 'live2d_rig') paired.set(rig.id, rig);
+      }
+    } else if (node.type === 'live2d_rig') {
+      const layers = resolveUpstreamLive2DLayersNode(graph, node.id);
+      if (layers) paired.set(layers.id, layers);
+    }
+  }
+  return {targets: [...paired.values()], subStage: targets.every(isLive2DGenerationNode) ? 'live2d' : 'views'};
 }
 
 /**
@@ -2920,20 +3220,18 @@ export function nodeStatus(graph, nodeId) {
  *   0. `auto_split` (dirty BOM split)
  *   1. `part_design` (dirty initial split or refinement)
  *   1.5 `await_confirm` (part_design ready but requireConfirm && !confirmed -> wait for user confirmation!)
- *   2. `views` (dirty part_views / balance_views whose upstream part_design is confirmed)
+ *   2. `views` (dirty part_views / balance_views whose upstream part_design is confirmed, and Live2D layer/rig pairs)
  *   3. `blender_mcp` (Stage 1: per-part clay) -> `clay_assembly` (Stage 2: multi-part non-merging clay alignment) -> `blender_mcp` (Stage 3: per-part coloring & Stage 4: per-part material)
  */
 export function selectAiPipelineTargets(graph, targetNodeIds = null) {
   const nodes = graph?.nodes || [];
   const autoSplitNodes = nodes.filter(n => n.type === 'auto_split');
   const designNodes = nodes.filter(n => n.type === 'part_design');
-  const viewNodes = nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
+  const viewNodes = nodes.filter(isViewGenerationNode);
   const blenderNodes = nodes.filter(n => n.type === 'blender_model');
   const scorerNodes = nodes.filter(n => n.type === 'model_scorer');
   const clayAsmNodes = nodes.filter(n => n.type === 'clay_assembly');
-  const allAiNodes = nodes.filter(n =>
-    ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer', 'clay_assembly'].includes(n.type)
-  );
+  const allAiNodes = nodes.filter(isAiPipelineNode);
 
   if (Array.isArray(targetNodeIds) && targetNodeIds.length > 0) {
     const idSet = new Set(targetNodeIds);
@@ -2970,10 +3268,10 @@ export function selectAiPipelineTargets(graph, targetNodeIds = null) {
       return {stage: 'blender_mcp', targets: bmTargets, deferredViewCount: 0, pendingConfirmNodes: []};
     }
     const hasDesign = chosen.some(n => n.type === 'part_design');
-    const hasViews = chosen.some(n => n.type === 'part_views' || n.type === 'balance_views');
+    const hasViews = chosen.some(isViewGenerationNode);
     return {
       stage: hasDesign && hasViews ? 'mixed' : hasDesign ? 'part_design' : 'views',
-      targets: chosen,
+      ...viewSelection(graph, chosen),
       deferredViewCount: 0,
       pendingConfirmNodes: [],
     };
@@ -3027,7 +3325,7 @@ export function selectAiPipelineTargets(graph, targetNodeIds = null) {
   if (dirtyViews.length > 0) {
     return {
       stage: 'views',
-      targets: dirtyViews,
+      ...viewSelection(graph, dirtyViews),
       deferredViewCount: 0,
       pendingConfirmNodes,
     };
@@ -3083,7 +3381,7 @@ export function selectAiPipelineTargets(graph, targetNodeIds = null) {
 
   // Fallback when everything is clean or no source uploaded yet
   if (viewNodes.length > 0) {
-    return {stage: 'views', targets: viewNodes, deferredViewCount: 0, pendingConfirmNodes: []};
+    return {stage: 'views', ...viewSelection(graph, viewNodes), deferredViewCount: 0, pendingConfirmNodes: []};
   }
   if (autoSplitNodes.length > 0) {
     return {stage: 'auto_split', targets: autoSplitNodes, deferredViewCount: 0, pendingConfirmNodes: []};
@@ -3106,7 +3404,7 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
   const nodes = graph?.nodes || [];
   const autoSplitNodes = nodes.filter(n => n.type === 'auto_split');
   const designNodes = nodes.filter(n => n.type === 'part_design');
-  const viewNodes = nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
+  const viewNodes = nodes.filter(isViewGenerationNode);
   const blenderNodes = nodes.filter(n => n.type === 'blender_model');
   const scorerNodes = nodes.filter(n => n.type === 'model_scorer');
   const clayAsmNodes = nodes.filter(n => n.type === 'clay_assembly');
@@ -3168,15 +3466,14 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
         return {stage: 'views', subStage: 'whole_views', targets: dirtyWhole, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: pendingConfirmWholeViews, awaitConfirm: false};
       }
       const dirtyPart = part.filter(n => nodeStatus(graph, n.id).state === 'dirty');
-      if (dirtyPart.length > 0) {
-        return {stage: 'views', subStage: 'views', targets: dirtyPart, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes, awaitConfirm: false};
-      }
-      const targets = views.length > 0 ? views : viewNodes;
+      const targets = idFilter && views.some(isLive2DGenerationNode)
+        ? views
+        : dirtyPart.length ? dirtyPart : views.length ? views : viewNodes;
       const allWhole = targets.length > 0 && targets.every(n => isUpstreamWholeViewsNode(graph, n.id));
       return {
         stage: 'views',
         subStage: allWhole ? 'whole_views' : 'views',
-        targets,
+        ...viewSelection(graph, targets),
         clayAssemblyNode: null,
         deferredViewCount: 0,
         pendingConfirmNodes: allWhole ? pendingConfirmWholeViews : pendingConfirmNodes,
@@ -3256,7 +3553,7 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
 
     // stageId === 'scoring'
     const chosenPd = designNodes.filter(matchId);
-    const chosenViews = viewNodes.filter(matchId);
+    const chosenViews = viewNodes.filter(n => !isLive2DGenerationNode(n) && matchId(n));
     const chosenSc = scorerNodes.filter(matchId);
     const chosenBm = blenderNodes.filter(matchId);
     if (idFilter && chosenPd.length > 0 && chosenSc.length === 0 && chosenBm.length === 0 && chosenViews.length === 0) {
@@ -3287,6 +3584,7 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
         return {stage: 'scoring', subStage: 'split_audit', targets: auditDesigns, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes: [], awaitConfirm: false};
       }
       const auditViews = viewNodes.filter(vn => {
+        if (isLive2DGenerationNode(vn)) return false;
         const st = nodeStatus(graph, vn.id);
         const filledAll = getViewKeysForNode(vn).every(k => vn.data?.views?.[k]?.sha256);
         return filledAll && !vn.data?.confirmed && (st.needsViewsAudit || (vn.params?.enableViewsAudit && !st.viewsAuditPassed));
@@ -3310,7 +3608,7 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
     if (chosen.some(n => n.type === 'auto_split' || n.type === 'part_design')) {
       return collectForStage('split', targetNodeIds);
     }
-    if (chosen.some(n => n.type === 'part_views' || n.type === 'balance_views')) {
+    if (chosen.some(isViewGenerationNode)) {
       return collectForStage('views', targetNodeIds);
     }
     if (chosen.some(n => n.type === 'model_scorer')) {
@@ -3395,7 +3693,7 @@ export function selectAgyStageExecution(graph, targetNodeIds = null, explicitSta
   }
   const dirtyViews = downstreamViewNodes.filter(n => nodeStatus(graph, n.id).state === 'dirty');
   if (dirtyViews.length > 0) {
-    return {stage: 'views', subStage: 'views', targets: dirtyViews, clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes, awaitConfirm: false};
+    return {stage: 'views', subStage: 'views', ...viewSelection(graph, dirtyViews), clayAssemblyNode: null, deferredViewCount: 0, pendingConfirmNodes, awaitConfirm: false};
   }
   const needsViewsAuditParts = downstreamViewNodes.filter(n => nodeStatus(graph, n.id).needsViewsAudit);
   if (needsViewsAuditParts.length > 0) {
@@ -3657,6 +3955,109 @@ export function connectedAssemblyGuide(graph, assemblyNodeId = null) {
   return bn.data.views;
 }
 
+/**
+ * Finds the active or export-connected `live2d_rig` node and its upstream `live2d_layers` node.
+ * Accepts an optional `live2d_export`, `live2d_rig`, or `live2d_layers` nodeId.
+ */
+export function connectedLive2DRigNode(graph, exportNodeId = null) {
+  if (!graph || !Array.isArray(graph.nodes)) return null;
+  const buildResult = (exportNode, rigNode, layersNode) => {
+    const resolvedLayers = layersNode || (rigNode ? resolveUpstreamLive2DLayersNode(graph, rigNode.id) : null);
+    const srcEdge = resolvedLayers ? incomingEdges(graph, resolvedLayers.id, 'source')[0] : null;
+    const styleEdge = resolvedLayers ? incomingEdges(graph, resolvedLayers.id, 'style')[0] : null;
+    return {
+      exportNode: exportNode || null,
+      rigNode: rigNode || null,
+      layersNode: resolvedLayers || null,
+      sourceNode: srcEdge ? getNode(graph, srcEdge.fromNode) : null,
+      styleNode: styleEdge ? getNode(graph, styleEdge.fromNode) : null,
+    };
+  };
+
+  if (exportNodeId) {
+    const target = getNode(graph, exportNodeId);
+    if (!target) return null;
+    if (target.type === 'live2d_export') {
+      const rEdge = incomingEdges(graph, target.id, 'rig2d')[0];
+      const rigNode = rEdge ? getNode(graph, rEdge.fromNode) : null;
+      const validRig = rigNode?.type === 'live2d_rig' ? rigNode : null;
+      return buildResult(target, validRig, null);
+    }
+    if (target.type === 'live2d_rig') {
+      const outEdge = outgoingEdges(graph, target.id, 'rig2d')[0];
+      const expNode = outEdge ? getNode(graph, outEdge.toNode) : null;
+      return buildResult(expNode?.type === 'live2d_export' ? expNode : null, target, null);
+    }
+    if (target.type === 'live2d_layers') {
+      const rOut = outgoingEdges(graph, target.id, 'layers2d')[0];
+      const rigNode = rOut ? getNode(graph, rOut.toNode) : null;
+      const validRig = rigNode?.type === 'live2d_rig' ? rigNode : null;
+      const eOut = validRig ? outgoingEdges(graph, validRig.id, 'rig2d')[0] : null;
+      const expNode = eOut ? getNode(graph, eOut.toNode) : null;
+      return buildResult(expNode?.type === 'live2d_export' ? expNode : null, validRig, target);
+    }
+    return null;
+  }
+
+  // Prefer activeLive2DRigNodeId if explicitly chosen by the user on canvas
+  if (graph.activeLive2DRigNodeId) {
+    const active = getNode(graph, graph.activeLive2DRigNodeId);
+    if (active && isLive2DNodeType(active.type)) {
+      const res = connectedLive2DRigNode(graph, active.id);
+      if (res && (res.rigNode || res.layersNode)) return res;
+    }
+  }
+
+  // 1. Check live2d_export nodes wired to a live2d_rig (preferring one with rigDoc or layers)
+  const exports = graph.nodes.filter(n => n.type === 'live2d_export');
+  const wiredExports = exports
+    .map(exp => connectedLive2DRigNode(graph, exp.id))
+    .filter(c => c && c.rigNode);
+  if (wiredExports.length) {
+    return (
+      wiredExports.find(c => c.rigNode?.data?.rigDoc?.path) ||
+      wiredExports.find(c => c.layersNode?.data?.layers?.length > 0) ||
+      wiredExports[0]
+    );
+  }
+
+  // 2. Fallback to any live2d_rig on canvas
+  const rigs = graph.nodes.filter(n => n.type === 'live2d_rig');
+  if (rigs.length) {
+    const preferred =
+      rigs.find(r => r.data?.rigDoc?.path) ||
+      rigs.find(r => resolveUpstreamLive2DLayersNode(graph, r.id)?.data?.layers?.length > 0) ||
+      rigs[0];
+    return buildResult(exports[0] || null, preferred, null);
+  }
+
+  // 3. Fallback to any live2d_layers on canvas
+  const layersNodes = graph.nodes.filter(n => n.type === 'live2d_layers');
+  if (layersNodes.length) {
+    const preferred = layersNodes.find(l => l.data?.layers?.length > 0) || layersNodes[0];
+    return buildResult(exports[0] || null, null, preferred);
+  }
+
+  return null;
+}
+
+function extractDocRefsDeep(val, out = [], seen = new Set()) {
+  if (!val || typeof val !== 'object' || seen.has(val)) return out;
+  seen.add(val);
+  if (Array.isArray(val)) {
+    for (const item of val) extractDocRefsDeep(item, out, seen);
+    return out;
+  }
+  if (typeof val.path === 'string' && val.path && (typeof val.sha256 === 'string' || val.path.startsWith('documents/'))) {
+    out.push(val);
+    return out;
+  }
+  for (const child of Object.values(val)) {
+    if (child && typeof child === 'object') extractDocRefsDeep(child, out, seen);
+  }
+  return out;
+}
+
 export async function registerGraphDocument(p, files, filename, bytes, folderTag = 'node') {
   p.documents ??= [];
   const cleanName = String(filename || 'file.bin').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 100) || 'file.bin';
@@ -3721,6 +4122,23 @@ export function collectReferencedGraphPaths(graph) {
         }
       }
     }
+    // 2.5D / Live2D asset references (never prune active layers, multi-view, lighting, rig/morph/manifest docs!)
+    if (n.data?.masterImage?.path) used.add(n.data.masterImage.path);
+    if (Array.isArray(n.data?.layers)) {
+      for (const layer of n.data.layers) {
+        if (layer?.doc?.path) used.add(layer.doc.path);
+        else if (typeof layer?.path === 'string' && layer.path.startsWith('documents/')) used.add(layer.path);
+      }
+    }
+    if (n.data?.multiView) {
+      for (const ref of extractDocRefsDeep(n.data.multiView)) used.add(ref.path);
+    }
+    if (n.data?.lighting) {
+      for (const ref of extractDocRefsDeep(n.data.lighting)) used.add(ref.path);
+    }
+    if (n.data?.rigDoc?.path) used.add(n.data.rigDoc.path);
+    if (n.data?.headMorphDoc?.path) used.add(n.data.headMorphDoc.path);
+    if (n.data?.manifestDoc?.path) used.add(n.data.manifestDoc.path);
   }
   return used;
 }
@@ -3803,6 +4221,35 @@ export function validateNodeGraph(p) {
           if (!r?.path || !validPath(r.path)) throw Error('Referenced 3D texture resource is missing.');
         }
       }
+    }
+    if (n.data?.masterImage && !validPath(n.data.masterImage.path)) {
+      throw Error('Referenced 2.5D master image is missing.');
+    }
+    if (Array.isArray(n.data?.layers)) {
+      for (const layer of n.data.layers) {
+        if (layer?.doc && !validPath(layer.doc.path)) {
+          throw Error('Referenced 2.5D layer PNG is missing.');
+        }
+      }
+    }
+    if (n.data?.multiView) {
+      for (const ref of extractDocRefsDeep(n.data.multiView)) {
+        if (!validPath(ref.path)) throw Error('Referenced 2.5D multi-view file is missing.');
+      }
+    }
+    if (n.data?.lighting) {
+      for (const ref of extractDocRefsDeep(n.data.lighting)) {
+        if (!validPath(ref.path)) throw Error('Referenced 2.5D lighting map is missing.');
+      }
+    }
+    if (n.data?.rigDoc && !validPath(n.data.rigDoc.path)) {
+      throw Error('Referenced 2.5D rig.json is missing.');
+    }
+    if (n.data?.headMorphDoc && !validPath(n.data.headMorphDoc.path)) {
+      throw Error('Referenced 2.5D head_morph.json is missing.');
+    }
+    if (n.data?.manifestDoc && !validPath(n.data.manifestDoc.path)) {
+      throw Error('Referenced 2.5D manifest.json is missing.');
     }
   }
   projectSettings(g);

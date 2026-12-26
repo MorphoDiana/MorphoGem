@@ -33,6 +33,8 @@ import {
   isDirectMeshProducerType,
   isMeshNodeType,
   isUpstreamWholeViewsNode,
+  isLive2DNodeType,
+  isAiPipelineNode,
   resolveUpstreamViewsNode,
   resolveUpstreamBalanceViewsNode,
   resolveUpstreamMeshNode,
@@ -59,10 +61,11 @@ import {
   selectAgyStageExecution,
   AGY_SESSION_STAGES,
   connectedAssemblyMeshes,
+  connectedLive2DRigNode,
   registerGraphDocument,
   pruneUnusedGraphDocuments,
 } from './node-graph.mjs';
-import {inspectImage, validateProject, zipStoreBytes, DEFAULT_PROJECT_NAMES} from './mgem-project.mjs';
+import {inspectImage, packProject, validateProject, zipStoreBytes, DEFAULT_PROJECT_NAMES} from './mgem-project.mjs';
 import {initModAndSystemUI} from './mod-manager-ui.mjs';
 import {
   formatProportionSummary,
@@ -75,7 +78,7 @@ import {
   friendlyColorName,
   hexToRgb,
 } from './mask-color-analyzer.mjs';
-import {tr, onLocaleChange, isEn} from './i18n.mjs';
+import {tr, onLocaleChange, isEn, LIVE2D_MORPHOLOGY_OPTIONS} from './i18n.mjs';
 import {createPartModelPreviewController} from './part-model-preview.mjs';
 
 const KIND_COLORS = {
@@ -86,6 +89,8 @@ const KIND_COLORS = {
   views: '#fbbf24',
   mesh: '#34d399',
   guide: '#818cf8',
+  layers2d: '#f472b6',
+  rig2d: '#a78bfa',
 };
 
 const KIND_LABELS = {
@@ -96,6 +101,8 @@ const KIND_LABELS = {
   views: '四方向视图',
   mesh: '部件 3D 网格',
   guide: '三视图参考尺',
+  layers2d: '2.5D 分层图层',
+  rig2d: '2.5D 可动皮套模型',
 };
 
 const VIEW_LABELS = {front: '正', left: '左', right: '右', back: '背', side: '右', top: '顶', bottom: '底'};
@@ -154,12 +161,13 @@ export function initNodeCanvas(hooks) {
     document.head.append(link);
   }
 
-  // Add Blender-style Workspace Tabs into Row 2 Topbar: [节点连线] | [合并模型] | [Tripo]
+  // Blender-style workspace tabs. Tripo remains a separate native desktop tab.
   const modeBar = document.createElement('div');
   modeBar.className = 'workspace-mode-switch';
   modeBar.innerHTML = `
     <button type="button" class="workspace-mode-btn active" data-ws-mode="canvas">🕸️ 节点连线</button>
     <button type="button" class="workspace-mode-btn" data-ws-mode="viewport">🧊 合并模型</button>
+    <button type="button" class="workspace-mode-btn" data-ws-mode="viewport2d">${tr('🎭 2.5D 皮套', '🎭 2.5D Live2D')}</button>
     ${window.morphogemDesktop ? '<button type="button" id="wsTabTripo" class="workspace-mode-btn ws-tripo-btn" data-ws-mode="tripo" title="切换到内嵌 Tripo 云端工作区"><span class="ws-tripo-dot"></span><span class="ws-tripo-label">Tripo</span></button>' : ''}
   `;
   const mountSlot = document.querySelector('#headerCenterSlot') || document.querySelector('header .identity');
@@ -1010,7 +1018,7 @@ export function initNodeCanvas(hooks) {
   let userPresets = {version: 1, templates: [], branches: []};
 
   let pendingUploadTarget = null; // { nodeId, viewKey? }
-  let activeMode = 'canvas'; // 'canvas' | 'viewport'
+  let activeMode = 'canvas'; // 'canvas' | 'viewport' | 'viewport2d'
   let pendingCanvasRender = false;
   let canvasLeftTool = 'box'; // 'box' (Blender default left-drag marquee) | 'pan'
   let frontNodeId = '';
@@ -1136,6 +1144,7 @@ export function initNodeCanvas(hooks) {
   let saveModalMode = 'template'; // 'template' | 'branch'
   const tripoExecutingIds = new Set();
   const tripoLockedIds = new Set();
+  const live2dBusyIds = new Set();
 
   function getAgentLockState() {
     return hooks.session?.()?.getNodeLockState?.() || {active: false, status: 'idle', lockedNodeIds: [], targetNodeIds: []};
@@ -1625,6 +1634,8 @@ export function initNodeCanvas(hooks) {
       ['deluxe_composite', tr('豪华多件复合（6 部件 · 手动 Tripo）', 'Deluxe 6-Part Composite (Manual Tripo)')],
       ['mask_custom_split', tr('Mask 遮罩精准拆件（主立绘 + Mask）', 'Mask-Guided Part Extraction (Concept + Mask)')],
       ['single_prop', tr('自由单件 / 道具', 'Standalone Prop / Weapon')],
+      ['live2d_25d_vtuber', tr('🎭 2.5D Live2D 皮套与 Cubism PSD', '🎭 2.5D Live2D Avatar & Cubism PSD')],
+      ['hybrid_3d_and_25d', tr('✨ 一图双出：3D 合体 + 2.5D 皮套', '✨ Dual Pipeline: 3D Assembly + 2.5D Live2D')],
     ];
     for (const [val, text] of builtins) {
       const opt = document.createElement('option');
@@ -1801,6 +1812,13 @@ export function initNodeCanvas(hooks) {
     hooks.toast('已重做节点操作');
   }
 
+  // A 2.5D template dispatches the views session, not a freeform Blender Agent build.
+  function live2DToolbarMode(g) {
+    if (!g.nodes.some(n => n.type === 'live2d_layers' || n.type === 'live2d_rig')) return '';
+    if (!g.nodes.some(n => n.type === 'assembly_export')) return 'live2d';
+    return g.preset === 'hybrid_3d_and_25d' ? 'hybrid' : '';
+  }
+
   function syncToolbarButtons() {
     const uBtn = $('#ngUndoBtn');
     const rBtn = $('#ngRedoBtn');
@@ -1815,7 +1833,12 @@ export function initNodeCanvas(hooks) {
     }
     if (reqBtn) {
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      reqBtn.textContent = tr('✨ 启动综合建模', '✨ Start Hybrid Build');
+      const mode = live2DToolbarMode(currentGraph());
+      reqBtn.textContent = mode === 'live2d'
+        ? tr('🎭 派发主控 · 2.5D', '🎭 Dispatch Live2D')
+        : mode === 'hybrid'
+          ? tr('🎭 派发主控 · 多视图 + 2.5D', '🎭 Dispatch Views + Live2D')
+          : tr('✨ 启动综合建模', '✨ Start Hybrid Build');
     }
     syncExecBanner();
   }
@@ -2087,13 +2110,19 @@ export function initNodeCanvas(hooks) {
       hooks.toast('🔒 选中的节点正在执行任务或等待拆图，已锁定保护不可删除');
       return;
     }
+    const isOutputTerminal = x => x.type === 'assembly_export' || x.type === 'live2d_export';
+    const totalOutputs = g.nodes.filter(isOutputTerminal).length;
+    let remainingOutputs = totalOutputs;
     const deletable = unlocked.filter(id => {
       const n = getNode(g, id);
-      if (n?.type === 'assembly_export' && g.nodes.filter(x => x.type === 'assembly_export').length <= 1) return false;
+      if (n && isOutputTerminal(n)) {
+        if (remainingOutputs <= 1) return false;
+        remainingOutputs -= 1;
+      }
       return true;
     });
     if (!deletable.length) {
-      hooks.toast('至少需要保留一个「3D 合体对位与最终导出」终点节点');
+      hooks.toast('至少需要保留一个导出终点节点（3D 合体导出或 2.5D 皮套导出）');
       return;
     }
     pushUndo();
@@ -2193,10 +2222,21 @@ export function initNodeCanvas(hooks) {
 
     const acceptsOutKind = (branchDef, kind) => {
       if (kind === 'image' || kind === 'mask' || kind === 'style' || kind === 'ratio') {
-        return branchDef.nodes.some(n => n.type === 'part_views' || (kind !== 'ratio' && n.type === 'part_design') || (kind !== 'mask' && n.type === 'balance_views'));
+        return branchDef.nodes.some(n =>
+          n.type === 'part_views' ||
+          (kind !== 'ratio' && n.type === 'part_design') ||
+          (kind !== 'mask' && n.type === 'balance_views') ||
+          ((kind === 'image' || kind === 'style') && n.type === 'live2d_layers')
+        );
       }
       if (kind === 'views') {
         return branchDef.nodes.some(n => isMeshNodeType(n.type));
+      }
+      if (kind === 'layers2d') {
+        return branchDef.nodes.some(n => n.type === 'live2d_rig');
+      }
+      if (kind === 'rig2d') {
+        return branchDef.nodes.some(n => n.type === 'live2d_export');
       }
       return false;
     };
@@ -2206,6 +2246,8 @@ export function initNodeCanvas(hooks) {
       if (kind === 'views') return branchDef.nodes.some(n => n.type === 'part_views');
       if (kind === 'image') return branchDef.nodes.some(n => n.type === 'part_design');
       if (kind === 'guide') return branchDef.nodes.some(n => n.type === 'balance_views');
+      if (kind === 'layers2d') return branchDef.nodes.some(n => n.type === 'live2d_layers');
+      if (kind === 'rig2d') return branchDef.nodes.some(n => n.type === 'live2d_rig');
       return false;
     };
 
@@ -2294,7 +2336,9 @@ export function initNodeCanvas(hooks) {
         category: isBmc ? '🧊 BlenderMCP 推荐闭环分支（主线）' : '⚡ 快捷组合分支（自动连线）',
         title: `${isBmc ? '🧊' : '⚡'} ${br.name}`,
         desc: br.description,
-        keywords: `${br.name} ${br.description} blender mcp score clay coloring material face hair body weapon wing 裸脸 头发 身体 武器 打分 建模`,
+        keywords: br.id === 'live2d_pipeline'
+          ? `${br.id} ${br.name} ${br.description} live2d 2.5d psd vtuber 皮套 拆层 绑骨`
+          : `${br.id} ${br.name} ${br.description} blender mcp score clay coloring material face hair body weapon wing 裸脸 头发 身体 武器 打分 建模`,
         tag: isBmc ? '主线推荐' : '预设分支',
         tagClass: 'branch',
         action: (wx, wy) => spawnBranchItem(br, wx, wy, wireFrom),
@@ -2317,6 +2361,9 @@ export function initNodeCanvas(hooks) {
       ['balance_views', '📐 全身合体比例三视图', '生成正/侧/背全身比例标尺，配合参数化头身比校准 3D 合体', 'balance guide three views 三视图 比例尺 头身比'],
       ['source_image', '🖼️ 主立绘（目标原画）', '输入核心角色或物件的目标原画立绘', 'source main image 主立绘 原画 输入'],
       ['assembly_export', '🧩 3D 合体对位与最终导出', '汇聚多部件 3D 网格并在 Blender 中合并导出 FBX / GLB / Blend', 'assembly export merge 合体 导出 终点'],
+      ['live2d_layers', '🎭 2.5D 像素锁定分层', '将主立绘拆解为像素锁定 Live2D 分层、表情差分、9 视角转头与可选法线/深度打光', 'live2d 2.5d layers slice vtuber psd 拆层 分层 皮套 表情'],
+      ['live2d_rig', '🦴 2.5D 绑骨与光流转头', '配置物理模拟、口型同步与自动眨眼，执行 Rig 质量审计并在 2.5D 视口实时预览', 'live2d 2.5d rig morph physics blink audit 绑骨 物理 审计 转头'],
+      ['live2d_export', '📦 Cubism PSD 与皮套导出', '打包导出 Live2D Cubism 标准分层 PSD 与完整可动皮套资产包 (.zip)', 'live2d cubism psd export bundle 导出 皮套 打包'],
       ['tripo_mesh', '📦 Tripo 3D 建模（可选旧版通道）', '可选 Tripo 云端通道：接收四方向视图生成 HD 或 Smart 网格', 'tripo mesh 3d model 建模 网格 高模 低模 smart 可选 旧版'],
       ['tripo_retexture', '📦 Tripo UV 重展开与上色（可选旧版）', '可选 Tripo 云端通道：对上游 3D 网格重展 Smart UV 与贴图上色', 'uv unwrap smart uv retexture texture 重展开 上色 贴图 可选 旧版'],
     ];
@@ -2329,12 +2376,12 @@ export function initNodeCanvas(hooks) {
       }
       const isOptionalTripo = type === 'tripo_mesh' || type === 'tripo_retexture';
       items.push({
-        category: isOptionalTripo ? '📦 可选旧版 Tripo 通道' : '🧩 独立基础节点',
+        category: isOptionalTripo ? '📦 可选旧版 Tripo 通道' : isLive2DNodeType(type) ? '🎭 2.5D Live2D 节点' : '🧩 独立基础节点',
         title,
         desc,
         keywords: `${title} ${desc} ${kw} ${type}`,
         tag: spec.badge,
-        tagClass: '',
+        tagClass: isLive2DNodeType(type) ? 'custom' : '',
         action: (wx, wy) => {
           if (type === 'agent_settings') return openModelSettings(wx,wy);
           const g = currentGraph();
@@ -2351,7 +2398,7 @@ export function initNodeCanvas(hooks) {
           );
           g.nodes.push(n);
           if (!wireFrom) {
-            if (type === 'auto_split') {
+            if (type === 'auto_split' || type === 'live2d_layers') {
               const src = g.nodes.find(x => x.type === 'source_image');
               const sty = g.nodes.find(x => x.type === 'style_ref');
               if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
@@ -2365,17 +2412,29 @@ export function initNodeCanvas(hooks) {
                 const sty = g.nodes.find(x => x.type === 'style_ref');
                 if (sty) try { connectPorts(g, sty.id, 'style', n.id, 'style'); } catch {}
               }
+            } else if (type === 'live2d_rig') {
+              const upL = g.nodes.find(x => x.type === 'live2d_layers' && !outgoingEdges(g, x.id, 'layers2d').length)
+                || g.nodes.find(x => x.type === 'live2d_layers');
+              const dnE = g.nodes.find(x => x.type === 'live2d_export' && !incomingEdges(g, x.id, 'rig2d').length);
+              if (upL) try { connectPorts(g, upL.id, 'layers2d', n.id, 'layers2d'); } catch {}
+              if (dnE) try { connectPorts(g, n.id, 'rig2d', dnE.id, 'rig2d'); } catch {}
+            } else if (type === 'live2d_export') {
+              const upR = g.nodes.find(x => x.type === 'live2d_rig' && !outgoingEdges(g, x.id, 'rig2d').length)
+                || g.nodes.find(x => x.type === 'live2d_rig');
+              if (upR) try { connectPorts(g, upR.id, 'rig2d', n.id, 'rig2d'); } catch {}
             } else if (isMeshNodeType(type) && type !== 'model_preview') {
               const asm = g.nodes.find(x => x.type === 'assembly_export');
               if (asm) try { connectPorts(g, n.id, 'mesh', asm.id, 'meshes'); } catch {}
             }
           } else {
             applyPendingWireToCreated([n], wireFrom);
-            if ((type === 'part_design' || type === 'part_views' || type === 'balance_views') && wireFrom.dir === 'out' && wireFrom.kind !== 'image') {
-              const src = g.nodes.find(x => x.type === 'source_image');
-              if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
+            if (type === 'live2d_layers' && !incomingEdges(g, n.id, 'style').length) {
+              const sty = g.nodes.find(x => x.type === 'style_ref');
+              if (sty) try { connectPorts(g, sty.id, 'style', n.id, 'style'); } catch {}
             }
-            if (type === 'part_design' && wireFrom.dir === 'in' && wireFrom.kind === 'image') {
+            if ((['part_design', 'part_views', 'balance_views'].includes(type) && wireFrom.dir === 'out' && wireFrom.kind !== 'image') ||
+                (type === 'part_design' && wireFrom.dir === 'in' && wireFrom.kind === 'image') ||
+                (type === 'live2d_layers' && !incomingEdges(g, n.id, 'source').length)) {
               const src = g.nodes.find(x => x.type === 'source_image');
               if (src) try { connectPorts(g, src.id, 'image', n.id, 'source'); } catch {}
             }
@@ -2583,9 +2642,7 @@ export function initNodeCanvas(hooks) {
     const selNodes = selList.map(id => getNode(g, id)).filter(Boolean);
     const hasLocked = selList.some(id => isNodeLocked(id));
     const hasViewNode = selNodes.some(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'balance_views');
-    const aiTargetIds = selNodes
-      .filter(n => ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer', 'clay_assembly'].includes(n.type))
-      .map(n => n.id);
+    const aiTargetIds = selNodes.filter(isAiPipelineNode).map(n => n.id);
     const unconfirmedDesigns = selNodes.filter(n =>
       (n.type === 'part_design' && n.data?.image?.path && !n.data?.confirmed) ||
       (n.type === 'balance_views' && n.params?.requireConfirm && !n.data?.confirmed && getViewKeysForNode(n).every(k => n.data?.views?.[k]?.sha256))
@@ -2746,11 +2803,11 @@ export function initNodeCanvas(hooks) {
       if (target) void hooks.exportNodeCandidate?.({nodeId: target.id, formats: ['fbx', 'glb']});
     } else if (act === 'ai-request') {
       const g = currentGraph();
-      const ids = [...selectedNodeIds].filter(id => {
-        const n = getNode(g, id);
-        return n && ['auto_split', 'part_design', 'part_views', 'balance_views', 'blender_model', 'model_scorer', 'clay_assembly'].includes(n.type);
-      });
-      if (ids.length) void hooks.requestGraphViews(ids);
+      const targets = [...selectedNodeIds].map(id => getNode(g, id)).filter(n => n && isAiPipelineNode(n));
+      if (targets.length) {
+        const options = targets.every(n => isLive2DNodeType(n.type)) ? {stage: 'views'} : undefined;
+        void hooks.requestGraphViews(targets.map(n => n.id), options);
+      }
     } else if (act === 'confirm-clay-assembly') {
       const g = currentGraph();
       pushUndo();
@@ -2850,7 +2907,7 @@ export function initNodeCanvas(hooks) {
       const refreshTplSummary = () => {
         const useSel = Boolean(canUseSel && tplSelChk?.checked);
         const pool = useSel ? selNodes : g.nodes;
-        const partNames = pool.filter(n => n.type === 'part_design' || n.type === 'part_views').map(n => n.params?.partName || '未命名');
+        const partNames = pool.filter(n => n.type === 'part_design' || n.type === 'part_views' || n.type === 'live2d_layers').map(n => n.params?.partName || '未命名');
         titleEl.textContent = useSel
           ? tr(`💾 将框选的 ${pool.length} 个节点存为「自定义模板」`, `💾 Save ${pool.length} Selected Nodes as Template`)
           : tr('💾 保存当前画布为「整图模板」', '💾 Save Current Canvas as Template');
@@ -7471,6 +7528,361 @@ export function initNodeCanvas(hooks) {
       return body;
     }
 
+    if (node.type === 'live2d_layers') {
+      const topRow = document.createElement('div');
+      topRow.className = 'ng-row2';
+
+      const idField = document.createElement('label');
+      idField.className = 'ng-field';
+      idField.innerHTML = `<span>${tr('角色 ID', 'Character ID')}</span>`;
+      const idInp = document.createElement('input');
+      idInp.className = 'ng-input';
+      idInp.value = node.params?.characterId || 'my-character';
+      idInp.placeholder = 'my-character';
+      idInp.onchange = () => {
+        node.params.characterId = (idInp.value || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'my-character';
+        idInp.value = node.params.characterId;
+        hooks.changed();
+        render();
+      };
+      idField.append(idInp);
+
+      const morphField = document.createElement('label');
+      morphField.className = 'ng-field';
+      morphField.innerHTML = `<span>${tr('角色形态', 'Morphology')}</span>`;
+      const morphSel = document.createElement('select');
+      for (const m of LIVE2D_MORPHOLOGY_OPTIONS) {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.textContent = tr(m.zh, m.en);
+        morphSel.append(opt);
+      }
+      morphSel.value = node.params?.morphology || 'humanoid';
+      morphSel.onchange = () => {
+        node.params.morphology = morphSel.value;
+        hooks.changed();
+        updateStatusesOnly();
+      };
+      morphField.append(morphSel);
+      topRow.append(idField, morphField);
+
+      const dimRow = document.createElement('div');
+      dimRow.className = 'ng-row2';
+
+      const resField = document.createElement('label');
+      resField.className = 'ng-field';
+      resField.innerHTML = `<span>${tr('画布分辨率', 'Canvas Size')}</span><select><option value="512">512 × 512</option><option value="1024">1024 × 1024</option><option value="1536">1536 × 1536</option><option value="2048">2048 × 2048 (2K)</option></select>`;
+      const resSel = resField.querySelector('select');
+      const curSize = node.params?.canvasWidth || 1024;
+      if (![512, 1024, 1536, 2048].includes(curSize)) {
+        const customOpt = document.createElement('option');
+        customOpt.value = String(curSize);
+        customOpt.textContent = `${curSize} × ${node.params?.canvasHeight || curSize}`;
+        resSel.append(customOpt);
+      }
+      resSel.value = String(curSize);
+      resSel.onchange = () => {
+        const sz = Number(resSel.value) || 1024;
+        node.params.canvasWidth = sz;
+        node.params.canvasHeight = sz;
+        hooks.changed();
+        updateStatusesOnly();
+      };
+
+      const exprField = document.createElement('label');
+      exprField.className = 'ng-field';
+      exprField.innerHTML = `<span>${tr('表情差分', 'Expressions')}</span>`;
+      const exprInp = document.createElement('input');
+      exprInp.className = 'ng-input';
+      exprInp.value = Array.isArray(node.params?.expressions) ? node.params.expressions.join(', ') : 'happy, surprised, angry, shy';
+      exprInp.placeholder = 'happy, surprised, angry, shy';
+      exprInp.onchange = () => {
+        const parsed = exprInp.value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+        node.params.expressions = parsed.length ? parsed : ['happy', 'surprised', 'angry', 'shy'];
+        exprInp.value = node.params.expressions.join(', ');
+        hooks.changed();
+        updateStatusesOnly();
+      };
+      exprField.append(exprInp);
+      dimRow.append(resField, exprField);
+
+      const optsBox = document.createElement('div');
+      optsBox.style.cssText = 'display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:8px;background:rgba(244,114,182,0.10);border:1px solid rgba(244,114,182,0.34)';
+
+      const mvLbl = document.createElement('label');
+      mvLbl.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:11.5px;color:#fbcfe8;font-weight:600;cursor:pointer';
+      const mvChk = document.createElement('input');
+      mvChk.type = 'checkbox';
+      mvChk.checked = node.params?.enableMultiView !== false;
+      mvChk.onchange = () => { node.params.enableMultiView = mvChk.checked; hooks.changed(); updateStatusesOnly(); };
+      mvLbl.append(mvChk, document.createTextNode(tr('开启九宫格光流转头 (9-View Morph)', 'Enable 9-View Optical-Flow Head Turn')));
+
+      const ltLbl = document.createElement('label');
+      ltLbl.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:11.5px;color:#fce7f3;font-weight:600;cursor:pointer';
+      const ltChk = document.createElement('input');
+      ltChk.type = 'checkbox';
+      ltChk.checked = Boolean(node.params?.enableLighting);
+      ltChk.onchange = () => { node.params.enableLighting = ltChk.checked; hooks.changed(); updateStatusesOnly(); };
+      ltLbl.append(ltChk, document.createTextNode(tr('开启动态法线/深度打光 (Normal/Depth)', 'Enable Dynamic Normal/Depth Lighting')));
+
+      optsBox.append(mvLbl, ltLbl);
+
+      const hintField = document.createElement('label');
+      hintField.className = 'ng-field';
+      hintField.innerHTML = `<span>${tr('拆层细节补充（可选）', 'Layering Notes (Optional)')}</span>`;
+      const hintInp = document.createElement('input');
+      hintInp.className = 'ng-input';
+      hintInp.value = node.params?.promptHint || '';
+      hintInp.placeholder = tr('如：保留独立双马尾发束、可动猫耳、披风拆前后层', 'e.g. separate twin-tails, movable ears, split cape');
+      hintInp.onchange = () => { node.params.promptHint = hintInp.value.trim(); hooks.changed(); updateStatusesOnly(); };
+      hintField.append(hintInp);
+
+      // Master thumbnail & layer count summary
+      const layersList = Array.isArray(node.data?.layers) ? node.data.layers.filter(l => l?.doc?.path) : [];
+      const srcEdge = incomingEdges(g, node.id, 'source')[0];
+      const srcImgDoc = srcEdge ? getNode(g, srcEdge.fromNode)?.data?.image : null;
+      const previewDoc = node.data?.masterImage || srcImgDoc || null;
+      const previewUrl = fileUrl(previewDoc);
+      const mvCount = node.data?.multiView?.views ? Object.keys(node.data.multiView.views).length : 0;
+
+      const summaryCard = document.createElement('div');
+      summaryCard.style.cssText = 'display:flex;align-items:center;gap:10px;padding:7px 9px;border-radius:8px;background:#090e1a;border:1px solid #1e293b';
+      const thumbBox = document.createElement('div');
+      thumbBox.style.cssText = 'width:54px;height:54px;border-radius:6px;background:#111827;border:1px solid #334155;flex-shrink:0;overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:20px';
+      if (previewUrl) {
+        const img = document.createElement('img');
+        img.src = previewUrl;
+        img.alt = node.params?.characterId || 'master';
+        img.style.cssText = 'width:100%;height:100%;object-fit:contain';
+        thumbBox.append(img);
+      } else {
+        thumbBox.textContent = '🎭';
+      }
+      const metaCol = document.createElement('div');
+      metaCol.style.cssText = 'flex:1;min-width:0;display:flex;flex-direction:column;gap:3px';
+      const countLine = document.createElement('div');
+      countLine.style.cssText = 'font-size:12px;font-weight:700;color:' + (layersList.length ? '#f9a8d4' : '#94a3b8');
+      countLine.textContent = layersList.length
+        ? tr(`✓ 已拆出 ${layersList.length} 个像素锁定图层`, `✓ ${layersList.length} Pixel-Locked Layers Ready`)
+        : tr('尚未拆层（等待 AI 拆层写回）', 'No layers sliced yet');
+      const subLine = document.createElement('div');
+      subLine.style.cssText = 'font-size:10.5px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      const subTags = [];
+      if (node.data?.masterImage) subTags.push(tr('已锁定主图', 'Master Locked'));
+      if (mvCount > 0) subTags.push(tr(`${mvCount} 视角转头`, `${mvCount} Morph Views`));
+      if (node.data?.lighting) subTags.push(tr('已载入打光贴图', 'Lighting Maps'));
+      if (!subTags.length) subTags.push(tr(`${curSize}×${node.params?.canvasHeight || curSize} RGBA · Cubism 规范`, `${curSize}×${node.params?.canvasHeight || curSize} RGBA · Cubism Spec`));
+      subLine.textContent = subTags.join(' · ');
+      metaCol.append(countLine, subLine);
+      summaryCard.append(thumbBox, metaCol);
+
+      const requestBtn = document.createElement('button');
+      requestBtn.type = 'button';
+      requestBtn.className = 'ng-btn primary';
+      requestBtn.style.justifyContent = 'center';
+      requestBtn.textContent = tr('🎭 派发主控 · 2.5D 拆层与绑骨', '🎭 Dispatch Live2D Layers & Rig to Master AI');
+      requestBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
+      requestBtn.onclick = () => void hooks.requestGraphViews([node.id], {stage: 'views'});
+
+      summaryCard.dataset.compactKeep = requestBtn.dataset.compactKeep = '1';
+      body.append(topRow, dimRow, optsBox, hintField, summaryCard, requestBtn);
+      return body;
+    }
+
+    if (node.type === 'live2d_rig') {
+      const swBox = document.createElement('div');
+      swBox.style.cssText = 'display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:8px;background:rgba(167,139,250,0.10);border:1px solid rgba(167,139,250,0.34)';
+
+      const mkSwitch = (key, zhTxt, enTxt) => {
+        const lbl = document.createElement('label');
+        lbl.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:11.5px;color:#ede9fe;font-weight:600;cursor:pointer';
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.checked = node.params?.[key] !== false;
+        chk.onchange = () => {
+          node.params[key] = chk.checked;
+          hooks.changed();
+          updateStatusesOnly();
+        };
+        lbl.append(chk, document.createTextNode(tr(zhTxt, enTxt)));
+        return lbl;
+      };
+      swBox.append(
+        mkSwitch('enablePhysics', '启用物理摇曳（头发 / 衣摆 / 饰品）', 'Enable Physics Sway (Hair / Cloth)'),
+        mkSwitch('enableLipSync', '启用音频 / 麦克风口型同步', 'Enable Audio / Mic Lip-Sync'),
+        mkSwitch('enableAutoBlink', '启用自然自动眨眼', 'Enable Auto-Blink')
+      );
+
+      // Audit score badge & artifact readiness strip
+      const audit = node.data?.audit || null;
+      const score = Number.isFinite(audit?.score) ? Math.round(audit.score) : null;
+      const auditCard = document.createElement('div');
+      auditCard.style.cssText = 'display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:8px;background:#090e1a;border:1px solid #1e293b';
+
+      const auditHead = document.createElement('div');
+      auditHead.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px';
+      const auditTitle = document.createElement('span');
+      auditTitle.style.cssText = 'font-size:11px;color:#94a3b8;font-weight:600';
+      auditTitle.textContent = tr('皮套质量审计', 'Rig Quality Audit');
+
+      const scoreBadge = document.createElement('span');
+      if (score !== null) {
+        const okScore = score >= 80;
+        const warnScore = score >= 50 && score < 80;
+        const bg = okScore ? 'rgba(34,197,94,0.20)' : warnScore ? 'rgba(245,158,11,0.22)' : 'rgba(239,68,68,0.22)';
+        const bd = okScore ? 'rgba(34,197,94,0.5)' : warnScore ? 'rgba(245,158,11,0.5)' : 'rgba(239,68,68,0.5)';
+        const fg = okScore ? '#86efac' : warnScore ? '#fde68a' : '#fca5a5';
+        scoreBadge.style.cssText = `font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;background:${bg};border:1px solid ${bd};color:${fg}`;
+        scoreBadge.textContent = okScore ? `${score}/100 Ready` : `${score}/100`;
+      } else {
+        scoreBadge.style.cssText = 'font-size:10.5px;font-weight:600;padding:2px 7px;border-radius:999px;background:rgba(148,163,184,0.14);border:1px solid rgba(148,163,184,0.28);color:#94a3b8';
+        scoreBadge.textContent = tr('待审计', 'Not Audited');
+      }
+      auditHead.append(auditTitle, scoreBadge);
+
+      const assetPills = document.createElement('div');
+      assetPills.className = 'ng-pills';
+      const addAssetPill = (label, ok) => {
+        const sp = document.createElement('span');
+        sp.style.cssText = ok
+          ? 'font-size:10px;padding:2px 6px;border-radius:4px;background:rgba(34,197,94,0.16);border:1px solid rgba(34,197,94,0.38);color:#86efac'
+          : 'font-size:10px;padding:2px 6px;border-radius:4px;background:#0f172a;border:1px solid #1e293b;color:#64748b';
+        sp.textContent = `${ok ? '✓ ' : ''}${label}`;
+        assetPills.append(sp);
+      };
+      addAssetPill('rig.json', Boolean(node.data?.rigDoc?.path));
+      addAssetPill('head_morph.json', Boolean(node.data?.headMorphDoc?.path));
+      addAssetPill('manifest.json', Boolean(node.data?.manifestDoc?.path));
+      auditCard.append(auditHead, assetPills);
+
+      if (audit && Array.isArray(audit.checks)) {
+        const passCnt = audit.checks.filter(c => c?.passed).length;
+        const failCnt = audit.checks.length - passCnt;
+        const diag = document.createElement('div');
+        diag.style.cssText = 'font-size:10.5px;color:#94a3b8';
+        diag.textContent = tr(
+          `质检项：${passCnt}/${audit.checks.length} 通过${failCnt ? ` · ${failCnt} 项待修` : ''}`,
+          `Checks: ${passCnt}/${audit.checks.length} passed${failCnt ? ` · ${failCnt} failed` : ''}`
+        );
+        auditCard.append(diag);
+      } else if (audit && (Array.isArray(audit.errors) || Array.isArray(audit.warnings))) {
+        const errCnt = Array.isArray(audit.errors) ? audit.errors.length : 0;
+        const warnCnt = Array.isArray(audit.warnings) ? audit.warnings.length : 0;
+        const diag = document.createElement('div');
+        diag.style.cssText = 'font-size:10.5px;color:#94a3b8';
+        diag.textContent = tr(`诊断：${errCnt} 错误 · ${warnCnt} 警告`, `Diagnostics: ${errCnt} errors · ${warnCnt} warnings`);
+        auditCard.append(diag);
+      }
+
+      const rigBusy = live2dBusyIds.has(node.id) || isNodeLocked(node.id);
+      const upLayersEdge = incomingEdges(g, node.id, 'layers2d')[0];
+      const upLayers = upLayersEdge ? getNode(g, upLayersEdge.fromNode) : null;
+      const canAudit = Boolean(node.data?.rigDoc?.path || (upLayers?.data?.layers?.length > 0));
+
+      const auditBtn = document.createElement('button');
+      auditBtn.type = 'button';
+      auditBtn.className = 'ng-btn violet';
+      auditBtn.style.justifyContent = 'center';
+      auditBtn.disabled = rigBusy || !canAudit;
+      auditBtn.textContent = live2dBusyIds.has(node.id)
+        ? tr('⏳ 正在执行 2.5D 审计…', '⏳ Auditing 2.5D Rig...')
+        : tr('🔍 立即审计', '🔍 Run Rig Audit');
+      auditBtn.onclick = () => void runLive2DAudit(node.id);
+
+      const previewBtn = document.createElement('button');
+      previewBtn.type = 'button';
+      previewBtn.className = 'ng-btn primary';
+      previewBtn.style.justifyContent = 'center';
+      previewBtn.textContent = tr('🎭 在 2.5D 视口预览', '🎭 Preview in 2.5D Viewport');
+      previewBtn.onclick = () => {
+        g.activeLive2DRigNodeId = node.id;
+        setWorkspaceMode('viewport2d');
+      };
+
+      previewBtn.dataset.allowWhenLocked = '1';
+      for (const el of [auditCard, auditBtn, previewBtn]) el.dataset.compactKeep = '1';
+      body.append(swBox, auditCard, auditBtn, previewBtn);
+      return body;
+    }
+
+    if (node.type === 'live2d_export') {
+      const conn = connectedLive2DRigNode(g, node.id);
+      const rigNode = conn?.rigNode || null;
+      const layersNode = conn?.layersNode || null;
+      const layerCount = Array.isArray(layersNode?.data?.layers)
+        ? layersNode.data.layers.filter(l => l?.doc?.path).length
+        : 0;
+      const hasRig = Boolean(rigNode?.data?.rigDoc?.path);
+      const charId = layersNode?.params?.characterId || 'my-character';
+
+      const infoList = document.createElement('div');
+      infoList.className = 'ng-part-list';
+      if (!hasRig && !layerCount) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'color:#64748b;font-size:11.5px;padding:6px 0';
+        empty.textContent = tr(
+          '暂无已绑骨的 2.5D 皮套接入（完成左侧拆层与绑骨后自动汇入）',
+          'No rigged 2.5D avatar connected yet (complete upstream layering & rigging first)'
+        );
+        infoList.append(empty);
+      } else {
+        const row1 = document.createElement('div');
+        row1.className = 'ng-part-item';
+        const safeChar = String(charId).replace(/</g, '&lt;');
+        row1.innerHTML = `<span>🎭 ${safeChar}</span><small style="color:#f9a8d4">${layerCount} ${tr('层', 'layers')}</small>`;
+        infoList.append(row1);
+
+        const row2 = document.createElement('div');
+        row2.className = 'ng-part-item';
+        const score = Number.isFinite(rigNode?.data?.audit?.score) ? `${Math.round(rigNode.data.audit.score)}/100` : tr('未审计', 'Pending');
+        row2.innerHTML = `<span>${hasRig ? '✓ rig.json' : '… rig.json'}</span><small style="color:${hasRig ? '#86efac' : '#94a3b8'}">${score}</small>`;
+        infoList.append(row2);
+      }
+
+      const optWrap = document.createElement('div');
+      optWrap.style.cssText = 'display:flex;flex-direction:column;gap:5px;padding:6px 8px;border-radius:7px;background:#090e1a;border:1px solid #1e293b';
+      const mkOpt = (key, zhTxt, enTxt) => {
+        const l = document.createElement('label');
+        l.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:11.5px;color:#cbd5e1;cursor:pointer';
+        const c = document.createElement('input');
+        c.type = 'checkbox';
+        c.checked = node.params?.[key] !== false;
+        c.onchange = () => { node.params[key] = c.checked; hooks.changed(); updateStatusesOnly(); };
+        l.append(c, document.createTextNode(tr(zhTxt, enTxt)));
+        return l;
+      };
+      optWrap.append(
+        mkOpt('exportPsd', '生成 Live2D Cubism 分层 PSD', 'Generate Cubism Layered PSD'),
+        mkOpt('exportRigBundle', '附带 rig.json、图层与转头资产包', 'Include rig.json, layers & morph bundle')
+      );
+
+      const expBusy = live2dBusyIds.has(node.id);
+      const btnExpPsd = document.createElement('button');
+      btnExpPsd.type = 'button';
+      btnExpPsd.className = 'ng-btn emerald';
+      btnExpPsd.style.justifyContent = 'center';
+      btnExpPsd.disabled = expBusy || isNodeLocked(rigNode?.id) || (!hasRig && !layerCount);
+      btnExpPsd.textContent = expBusy
+        ? tr('⏳ 正在打包 Cubism PSD 与皮套包…', '⏳ Packing Cubism PSD & Rig Bundle...')
+        : tr('📦 导出 Cubism PSD + 皮套包 (.zip)', '📦 Export Cubism PSD + Rig Bundle (.zip)');
+      btnExpPsd.onclick = () => void runLive2DExport(node.id);
+
+      const btnEnter2d = document.createElement('button');
+      btnEnter2d.type = 'button';
+      btnEnter2d.className = 'ng-btn primary';
+      btnEnter2d.style.justifyContent = 'center';
+      btnEnter2d.textContent = tr('🎭 进入 2.5D 实时视口', '🎭 Open 2.5D Live Viewport');
+      btnEnter2d.onclick = () => {
+        if (rigNode?.id) g.activeLive2DRigNodeId = rigNode.id;
+        setWorkspaceMode('viewport2d');
+      };
+
+      btnEnter2d.dataset.allowWhenLocked = '1';
+      for (const el of [infoList, btnExpPsd, btnEnter2d]) el.dataset.compactKeep = '1';
+      body.append(infoList, optWrap, btnExpPsd, btnEnter2d);
+      return body;
+    }
+
     return body;
   }
 
@@ -7490,7 +7902,7 @@ export function initNodeCanvas(hooks) {
   function updateStatusesOnly() {
     const g = currentGraph();
     for (const n of g.nodes) {
-      if (!tripoExecutingIds.has(n.id) && n.data?.runtimeStatus) {
+      if (!tripoExecutingIds.has(n.id) && !live2dBusyIds.has(n.id) && n.data?.runtimeStatus) {
         n.data.runtimeStatus = '';
       }
       const card = nodesLayer.querySelector(`.ng-node[data-node-id="${n.id}"]`);
@@ -7567,11 +7979,18 @@ export function initNodeCanvas(hooks) {
 
       const head = document.createElement('div');
       head.className = 'ng-node-head';
+      if (node.type === 'live2d_layers') {
+        head.style.background = 'linear-gradient(90deg, rgba(244,114,182,0.30), rgba(23,32,51,0.95))';
+      } else if (node.type === 'live2d_rig') {
+        head.style.background = 'linear-gradient(90deg, rgba(167,139,250,0.32), rgba(23,32,51,0.95))';
+      }
       const titleText = node.type === 'part_design'
         ? `拆件细化：${node.params?.partName || '未命名'}`
         : node.type === 'part_views'
           ? `拆件：${node.params?.partName || '未命名'}`
-          : (node.params?.title || spec.defaultTitle);
+          : node.type === 'live2d_layers'
+            ? `2.5D分层：${node.params?.characterId || node.params?.partName || '未命名'}`
+            : (node.params?.title || spec.defaultTitle);
       const badgeText = node.params?.modBadge || spec.badge;
 
       const collapseBtn = document.createElement('button');
@@ -7597,6 +8016,8 @@ export function initNodeCanvas(hooks) {
       titleSpan.textContent = titleText;
       head.append(collapseBtn, badgeSpan, titleSpan);
 
+      const isOutputTerminal = x => x.type === 'assembly_export' || x.type === 'live2d_export';
+      const isSoleOutput = isOutputTerminal(node) && g.nodes.filter(isOutputTerminal).length <= 1;
       if (nodeLocked) {
         const lockTag = document.createElement('button');
         lockTag.type = 'button';
@@ -7608,7 +8029,7 @@ export function initNodeCanvas(hooks) {
           void unlockSpecificNodes([node.id]);
         };
         head.append(lockTag);
-      } else if (!(node.type === 'assembly_export' && g.nodes.filter(x => x.type === 'assembly_export').length <= 1)) {
+      } else if (!isSoleOutput) {
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'ng-del-btn';
@@ -7657,7 +8078,7 @@ export function initNodeCanvas(hooks) {
         head.setPointerCapture(ev.pointerId);
       };
 
-      if (!tripoExecutingIds.has(node.id) && node.data?.runtimeStatus) {
+      if (!tripoExecutingIds.has(node.id) && !live2dBusyIds.has(node.id) && node.data?.runtimeStatus) {
         node.data.runtimeStatus = '';
       }
       const st = nodeStatus(g, node.id);
@@ -7679,6 +8100,10 @@ export function initNodeCanvas(hooks) {
         dot.dataset.kind = inp.kind;
         dot.dataset.nodeId = node.id;
         dot.dataset.portId = inp.id;
+        if (inp.kind === 'layers2d' || inp.kind === 'rig2d') {
+          dot.style.background = KIND_COLORS[inp.kind];
+          dot.style.color = KIND_COLORS[inp.kind];
+        }
         dot.title = inp.multi ? '拖入多路连接，或向左拖出自动新建上游节点' : '按住向外拖可拔线重连（Blender式），或向左拖出空白处新建上游节点';
         dot.onpointerdown = ev => {
           if (ev.button !== 0) return;
@@ -7744,6 +8169,10 @@ export function initNodeCanvas(hooks) {
         dot.dataset.kind = out.kind;
         dot.dataset.nodeId = node.id;
         dot.dataset.portId = out.id;
+        if (out.kind === 'layers2d' || out.kind === 'rig2d') {
+          dot.style.background = KIND_COLORS[out.kind];
+          dot.style.color = KIND_COLORS[out.kind];
+        }
         dot.title = '向右拖向输入端口连接，或拖到空白处松手自动弹出匹配节点菜单';
         dot.onpointerdown = ev => {
           if (ev.button !== 0) return;
@@ -8546,10 +8975,104 @@ export function initNodeCanvas(hooks) {
     }
   };
 
+  async function runLive2DAudit(nodeId) {
+    if (!nodeId || live2dBusyIds.has(nodeId)) return;
+    live2dBusyIds.add(nodeId);
+    render();
+    try {
+      if (typeof hooks.auditLive2DRig === 'function') {
+        await hooks.auditLive2DRig(nodeId);
+        return;
+      }
+      const {project: curP, files: curF} = hooks.get();
+      const packed = await packProject(curP, curF);
+      const res = await fetch('/api/node-graph/live2d/audit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Node-Id': nodeId,
+        },
+        body: packed.bytes,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw Error(data.error || `2.5D Audit failed (${res.status})`);
+
+      const nextP = structuredClone(curP);
+      const nextF = new Map(curF);
+      const ng = ensureNodeGraph(nextP);
+      const rn = getNode(ng, data.rigNodeId || nodeId);
+      if (rn) {
+        rn.data ??= {};
+        rn.data.audit = data.audit || null;
+        if (data.manifest) {
+          const manifestBytes = new TextEncoder().encode(JSON.stringify(data.manifest, null, 2));
+          const mDoc = await registerGraphDocument(nextP, nextF, 'manifest.json', manifestBytes, `live2d-manifest-${rn.id}`);
+          rn.data.manifestDoc = {...mDoc, mime: 'application/json'};
+        }
+      }
+      pruneUnusedGraphDocuments(nextP, nextF);
+      await hooks.commit(nextP, nextF);
+      const score = Number.isFinite(data.audit?.score) ? `${Math.round(data.audit.score)}/100` : 'OK';
+      hooks.toast(tr(`✓ 2.5D 皮套审计完成：${score}`, `✓ 2.5D Rig audit completed: ${score}`));
+    } catch (err) {
+      hooks.toast(`❌ ${err?.message || String(err)}`, 5200);
+    } finally {
+      live2dBusyIds.delete(nodeId);
+      render();
+    }
+  }
+
+  async function runLive2DExport(nodeId) {
+    if (!nodeId || live2dBusyIds.has(nodeId)) return;
+    live2dBusyIds.add(nodeId);
+    render();
+    try {
+      if (typeof hooks.exportLive2DAssets === 'function') {
+        await hooks.exportLive2DAssets(nodeId);
+        return;
+      }
+      hooks.toast(tr('⏳ 正在打包 Cubism 分层 PSD 与 2.5D 皮套资产包…', '⏳ Packing Cubism layered PSD & 2.5D rig bundle...'), 8000);
+      const {project: curP, files: curF} = hooks.get();
+      const packed = await packProject(curP, curF);
+      const res = await fetch('/api/node-graph/live2d/export-psd', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Node-Id': nodeId,
+        },
+        body: packed.bytes,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw Error(err.error || `Cubism PSD export failed (${res.status})`);
+      }
+      const zipBlob = await res.blob();
+      const g = currentGraph();
+      const conn = connectedLive2DRigNode(g, nodeId);
+      const charId = (conn?.layersNode?.params?.characterId || curP.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim() || 'character';
+      hooks.download?.(zipBlob, `${charId}-live2d-cubism.zip`);
+      const expNode = getNode(g, nodeId);
+      if (expNode) {
+        expNode.data ??= {};
+        expNode.data.exportRecord = {
+          exportedAt: new Date().toISOString(),
+          sourceStamp: nodeInputStamp(g, expNode.id),
+        };
+        hooks.changed();
+      }
+      hooks.toast(tr(`✓ 已成功导出 ${charId}-live2d-cubism.zip！`, `✓ Exported ${charId}-live2d-cubism.zip!`));
+    } catch (err) {
+      hooks.toast(`❌ ${err?.message || String(err)}`, 5500);
+    } finally {
+      live2dBusyIds.delete(nodeId);
+      render();
+    }
+  }
+
   async function applyTemplateByKey(presetKey) {
     const sel = $('#ngTemplateSelect');
     const g = currentGraph();
-    if (hasAnyLockedNode()) {
+    if (hasAnyLockedNode() || live2dBusyIds.size) {
       if (sel) sel.value = g.preset || 'standard_split';
       hooks.toast(tr(
         '🔒 当前有正在执行或等待拆图的锁定节点，请等待完成或先取消锁定后再切换模板',
@@ -8563,13 +9086,15 @@ export function initNodeCanvas(hooks) {
         n => (n.data?.candidates?.length > 0)
           || (n.type === 'part_design' && Boolean(n.data?.image?.path))
           || (n.data?.views && Object.values(n.data.views).some(Boolean))
+          || (n.type === 'live2d_layers' && (n.data?.layers?.length || n.data?.masterImage || n.data?.multiView || n.data?.lighting))
+          || (n.type === 'live2d_rig' && (n.data?.rigDoc || n.data?.headMorphDoc || n.data?.manifestDoc))
       );
       if (hasWork) {
         const ok = await askConfirmDialog(
           tr('切换整图模板确认', 'Switch Graph Template'),
           tr(
-            '切换模板将重置当前画布的拆件节点与已生成模型（已上传的主立绘/参考图会自动保留）。确定要切换吗？',
-            'Switching templates resets part nodes and generated meshes on this canvas (uploaded reference images are automatically preserved). Continue?'
+            '切换模板将重置画布节点、已生成模型和 2.5D 皮套资产。确定要切换吗？',
+            'Switching templates resets canvas nodes, generated meshes and Live2D assets. Continue?'
           )
         );
         if (!ok) {
@@ -8680,6 +9205,8 @@ export function initNodeCanvas(hooks) {
     refreshTemplateSelect();
     refreshGlobalRatioSelect();
     syncToolbarButtons();
+    const ws2dBtn = modeBar.querySelector('.workspace-mode-btn[data-ws-mode="viewport2d"]');
+    if (ws2dBtn) ws2dBtn.textContent = tr('🎭 2.5D 皮套', '🎭 2.5D Live2D');
   });
   $('#ngSaveTemplate').onclick = () => openSavePresetDialog('template', {preferSelected: selectedNodeIds.size >= 2});
   $('#ngSaveBranch').onclick = () => openSavePresetDialog('branch');
@@ -8724,6 +9251,14 @@ export function initNodeCanvas(hooks) {
   if (agySessBtn) agySessBtn.onclick = () => hooks.toggleAgyDrawer?.();
   $('#ngRequestViews').onclick = () => {
     const g = currentGraph();
+    const mode = live2DToolbarMode(g);
+    if (mode) {
+      const ids = mode === 'live2d'
+        ? g.nodes.filter(n => isLive2DNodeType(n.type) && isAiPipelineNode(n)).map(n => n.id)
+        : selectAgyStageExecution(g, null, 'views').targets.map(n => n.id);
+      void hooks.requestGraphViews(ids, {stage: 'views'});
+      return;
+    }
     const src = g.nodes.find(n => n.type === 'source_image');
     if (!src?.data?.image?.sha256) {
       hooks.openAgyDrawer?.('master');
@@ -8748,7 +9283,7 @@ export function initNodeCanvas(hooks) {
   $('#ngRunAllTripo').onclick = async () => {
     const g = currentGraph();
     for (const n of g.nodes) {
-      if (!tripoExecutingIds.has(n.id) && n.data?.runtimeStatus) {
+      if (!tripoExecutingIds.has(n.id) && !live2dBusyIds.has(n.id) && n.data?.runtimeStatus) {
         n.data.runtimeStatus = '';
       }
     }
@@ -8797,15 +9332,18 @@ export function initNodeCanvas(hooks) {
 
   function setWorkspaceMode(mode) {
     const prevMode = activeMode;
-    activeMode = mode === 'viewport' ? 'viewport' : 'canvas';
+    activeMode = (mode === 'viewport' || mode === 'viewport2d') ? mode : 'canvas';
     const g = currentGraph();
     g.activeWorkspace = activeMode;
     document.body.classList.toggle('node-graph-active', activeMode === 'canvas');
+    document.body.classList.toggle('viewport-3d-active', activeMode === 'viewport');
+    document.body.classList.toggle('viewport-2d-active', activeMode === 'viewport2d');
     for (const b of modeBar.querySelectorAll('.workspace-mode-btn')) {
       b.classList.toggle('active', b.dataset.wsMode === activeMode);
     }
+    if (prevMode === 'viewport' && activeMode !== 'viewport') hooks.onLeaveViewport?.();
+    if (prevMode === 'viewport2d' && activeMode !== 'viewport2d') hooks.onLeaveViewport2D?.();
     if (activeMode === 'canvas') {
-      hooks.onLeaveViewport?.();
       if (nodesLayer.childElementCount === 0 || pendingCanvasRender) {
         render();
       } else if (prevMode !== 'canvas' || svgEl.childElementCount === 0) {
@@ -8815,7 +9353,8 @@ export function initNodeCanvas(hooks) {
     } else {
       closeQuickMenu();
       closeCtxMenu();
-      hooks.onEnterViewport?.();
+      if (activeMode === 'viewport2d') hooks.onEnterViewport2D?.();
+      else hooks.onEnterViewport?.();
     }
   }
 
@@ -8825,6 +9364,11 @@ export function initNodeCanvas(hooks) {
     if (b.dataset.wsMode === 'tripo') {
       window.morphogemDesktop?.switchTab?.('tripo');
       return;
+    }
+    if (b.dataset.wsMode === 'viewport2d' && selectedNodeIds.size === 1) {
+      const g = currentGraph();
+      const selected = connectedLive2DRigNode(g, [...selectedNodeIds][0]);
+      if (selected?.rigNode) g.activeLive2DRigNodeId = selected.rigNode.id;
     }
     setWorkspaceMode(b.dataset.wsMode);
   };

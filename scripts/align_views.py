@@ -2,10 +2,13 @@
 """MorphoGem Clean-Room Orthographic Multi-View Alpha & Baseline Aligner (MIT License).
 
 Performs:
-1. Exterior border pure-white flood-fill removal -> clean RGBA alpha channel.
+1. Exterior border pure-white flood-fill removal -> clean straight RGBA alpha channel.
 2. Enclosed interior pure-white background pocket punching (e.g. hair loops, ribbon gaps,
-   armpit/ankle gaps) when bounded by dark linework contours.
-3. Orthographic unified world-scale normalization & pixel-exact vertical baseline lock
+   armpit/ankle gaps) when bounded by dark linework contours, with anti-aliased rim cleanup.
+3. Optional white-edge decontamination (`decontaminate_white`, enabled by default; disable with
+   `--no-dehalo`) using OpenCV distance-transform nearest-opaque unmixing & transparent RGB bleed
+   when `numpy` + `cv2` are installed (graceful fallback to pure Pillow otherwise).
+4. Orthographic unified world-scale normalization & pixel-exact vertical baseline lock
    so `front`, `left`, `right`, and `back` share the exact same `topY` and `bottomY`.
 
 Usage:
@@ -22,6 +25,15 @@ import sys
 from collections import deque
 from pathlib import Path
 from PIL import Image
+
+try:
+    import cv2
+    import numpy as np
+    _HAS_CV2_NUMPY = True
+except ImportError:
+    cv2 = None
+    np = None
+    _HAS_CV2_NUMPY = False
 
 ROLES = ('front', 'back', 'left', 'right', 'side', 'top', 'bottom', 'iso')
 
@@ -65,12 +77,73 @@ def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left')):
     return {role: sheet.crop(box) for role, box in zip(layout, boxes)}
 
 
-def remove_white_background_and_pockets(img: Image.Image, punch_pockets: bool = True) -> Image.Image:
-    rgba = img.convert('RGBA')
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
+
+
+def decontaminate_white(rgb, alpha, opaque_at: float = 0.92):
+    """Remove white-background contamination from semi-transparent edges and bleed RGB.
+
+    Unmixes the foreground color from pure white, blends with the nearest fully opaque
+    pixel via Euclidean distance transform, and fills fully transparent pixels with the
+    nearest opaque color to prevent 2D/3D texture filtering halos.
+    """
+    src = rgb.astype(np.float32)
+    opaque = (alpha >= opaque_at).astype(np.uint8)
+    if int(opaque.sum()) == 0:
+        return rgb.copy()
+    _, labels = cv2.distanceTransformWithLabels(
+        1 - opaque, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    oy, ox = np.where(opaque > 0)
+    idx = np.clip(labels - 1, 0, len(oy) - 1)
+    nearest = src[oy[idx], ox[idx]]
+
+    a3 = alpha[:, :, None]
+    unmixed = np.clip((src - (1.0 - a3) * 255.0) / np.maximum(a3, 0.08), 0.0, 255.0)
+    w_near = np.clip((opaque_at - alpha) / 0.85, 0.0, 1.0)[:, :, None] * 0.65 + 0.25
+    blended = nearest * w_near + unmixed * (1.0 - w_near)
+
+    out = src.copy()
+    edge = (alpha > 0.01) & (alpha < opaque_at)
+    out[edge] = blended[edge]
+    clear = alpha <= 0.01
+    out[clear] = nearest[clear]
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
+def _bleed_transparent_rgba(rgba_img: Image.Image, opaque_at: int = 235) -> Image.Image:
+    """Fill fully transparent pixels with nearest opaque RGB for clean texture sampling."""
+    if not _HAS_CV2_NUMPY:
+        return rgba_img
+    arr = np.asarray(rgba_img.convert('RGBA'), dtype=np.uint8).copy()
+    alpha = arr[:, :, 3]
+    opaque = (alpha >= opaque_at).astype(np.uint8)
+    if int(opaque.sum()) == 0:
+        opaque = (alpha >= 16).astype(np.uint8)
+        if int(opaque.sum()) == 0:
+            return rgba_img
+    _, labels = cv2.distanceTransformWithLabels(
+        1 - opaque, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    oy, ox = np.where(opaque > 0)
+    idx = np.clip(labels - 1, 0, len(oy) - 1)
+    nearest = arr[:, :, :3][oy[idx], ox[idx]]
+    clear = alpha <= 2
+    arr[:, :, :3][clear] = nearest[clear]
+    return Image.fromarray(arr, mode='RGBA')
+
+
+def _remove_white_background_pillow(rgba: Image.Image, punch_pockets: bool = True) -> Image.Image:
+    """Pure-Pillow fallback background & pocket removal when numpy/cv2 are unavailable."""
     w, h = rgba.size
     px = rgba.load()
 
-    # Check if image already has meaningful transparency on corners
     corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
     already_transparent = sum(1 for cx, cy in corners if px[cx, cy][3] < 16) >= 3
 
@@ -111,7 +184,6 @@ def remove_white_background_and_pockets(img: Image.Image, punch_pockets: bool = 
                             visited[ni] = 1
                             q.append((nx, ny))
                         elif r >= 232 and g >= 232 and b >= 232:
-                            # Soft anti-aliased fringe attenuation right on silhouette boundary
                             lum = (r + g + b) / 3.0
                             new_a = max(0, min(255, int((246.0 - lum) / 16.0 * a)))
                             px[nx, ny] = (r, g, b, new_a)
@@ -227,6 +299,129 @@ def remove_white_background_and_pockets(img: Image.Image, punch_pockets: bool = 
     return rgba
 
 
+def _remove_white_background_cv2(rgba: Image.Image, punch_pockets: bool = True, dehalo: bool = True) -> Image.Image:
+    """OpenCV + NumPy matting with anti-aliased pocket punching and white-edge decontamination."""
+    arr = np.asarray(rgba, dtype=np.uint8).copy()
+    h, w = arr.shape[:2]
+    rgb = arr[:, :, :3]
+    alpha_u8 = arr[:, :, 3]
+    min_ch = rgb.min(axis=2).astype(np.float32)
+
+    corners = (alpha_u8[0, 0], alpha_u8[0, w - 1], alpha_u8[h - 1, 0], alpha_u8[h - 1, w - 1])
+    already_transparent = sum(1 for ca in corners if int(ca) < 16) >= 3
+
+    # 1. Exterior flood-fill from image borders for near-white background pixels
+    if not already_transparent:
+        is_white = (min_ch >= 244) & (alpha_u8 > 0)
+        is_clear = alpha_u8 == 0
+        bg_cand = is_white | is_clear
+        _, labels = cv2.connectedComponents(bg_cand.astype(np.uint8), connectivity=4)
+        border_labels = np.unique(
+            np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]])
+        )
+        border_labels = border_labels[border_labels != 0]
+        hard_bg = np.isin(labels, border_labels) & bg_cand
+        hard_fg = ~hard_bg
+
+        fg_u8 = hard_fg.astype(np.uint8)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        eroded = cv2.erode(fg_u8, kernel)
+        dilated = cv2.dilate(fg_u8, kernel)
+        band = (dilated > 0) & (eroded == 0)
+
+        alpha = fg_u8.astype(np.float32) * (alpha_u8.astype(np.float32) / 255.0)
+        est = np.clip((252.0 - min_ch) / 68.0, 0.0, 1.0)
+        matte = alpha.copy()
+        matte[band] = np.where(hard_fg[band], np.maximum(est[band], 0.35), est[band] * 0.85)
+        smooth = cv2.GaussianBlur(matte, (3, 3), 0.65)
+        # Soften inward only: growing the silhouette changes view scale and can restore cleared alpha.
+        alpha[band] = np.minimum(alpha[band], smooth[band])
+    else:
+        alpha = alpha_u8.astype(np.float32) / 255.0
+
+    # 2. Match the Pillow path's near-white pockets, including small antialiased gaps.
+    punched_any = False
+    if punch_pockets:
+        white_pocket = (alpha >= (200.0 / 255.0)) & (min_ch >= 234) & (rgb.max(axis=2) - min_ch <= 18)
+        n_comp, comp_labels, stats, _ = cv2.connectedComponentsWithStats(
+            white_pocket.astype(np.uint8), connectivity=4
+        )
+        pure_core = white_pocket & (min_ch >= 246)
+        core_counts = np.bincount(comp_labels[pure_core], minlength=n_comp)
+        hole = np.zeros((h, w), dtype=np.uint8)
+        lum_full = rgb.astype(np.float32).mean(axis=2)
+        cross3 = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+        rim_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+        for i in range(1, n_comp):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if area < 14 or core_counts[i] < max(6, 0.18 * area):
+                continue
+            x0 = int(stats[i, cv2.CC_STAT_LEFT])
+            y0 = int(stats[i, cv2.CC_STAT_TOP])
+            cw = int(stats[i, cv2.CC_STAT_WIDTH])
+            ch = int(stats[i, cv2.CC_STAT_HEIGHT])
+            # Ignore regions touching the image border
+            if x0 <= 0 or y0 <= 0 or (x0 + cw) >= w or (y0 + ch) >= h:
+                continue
+
+            pad = 3
+            rx0, ry0 = max(0, x0 - pad), max(0, y0 - pad)
+            rx1, ry1 = min(w, x0 + cw + pad), min(h, y0 + ch + pad)
+            roi_comp = (comp_labels[ry0:ry1, rx0:rx1] == i).astype(np.uint8)
+            roi_alpha = alpha[ry0:ry1, rx0:rx1]
+            roi_lum = lum_full[ry0:ry1, rx0:rx1]
+
+            # Probe up to two pixels beyond the ring to see through antialiased rims.
+            solid = (roi_comp == 0) & (roi_alpha >= (120.0 / 255.0))
+            ring = (cv2.dilate(roi_comp, cross3) > 0) & solid
+            if np.count_nonzero(ring) < 6:
+                continue
+            valid_lum = np.where(solid, roi_lum, 255.0).astype(np.float32)
+            ring_lum = cv2.erode(valid_lum, rim_kernel)[ring]
+            req_dark = 0.60 if area >= 36 else 0.72
+            if np.mean(ring_lum < 165.0) >= req_dark and np.median(ring_lum) < 155.0:
+                hole[ry0:ry1, rx0:rx1][roi_comp > 0] = 1
+                punched_any = True
+
+        if punched_any:
+            grown = cv2.dilate(hole, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+            soft = cv2.GaussianBlur(grown.astype(np.float32), (3, 3), 0.7)
+            rim_est = np.clip((252.0 - min_ch) / 68.0, 0.0, 1.0)
+            alpha = np.where(
+                hole > 0,
+                0.0,
+                np.where(soft > 0, np.minimum(alpha, np.maximum(rim_est, 1.0 - soft)), alpha),
+            ).astype(np.float32)
+            alpha = np.clip(alpha, 0.0, 1.0)
+
+    # 3. White-edge decontamination & nearest-opaque RGB bleed
+    if dehalo:
+        if (not already_transparent) or punched_any:
+            out_rgb = decontaminate_white(rgb, alpha)
+        else:
+            out_rgb = rgb.copy()
+            out_alpha_u8 = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
+            return _bleed_transparent_rgba(
+                Image.fromarray(np.dstack([out_rgb, out_alpha_u8]), mode='RGBA')
+            )
+    else:
+        out_rgb = rgb.copy()
+        out_rgb[alpha <= 0.004] = 0
+
+    out_alpha_u8 = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
+    return Image.fromarray(np.dstack([out_rgb, out_alpha_u8]), mode='RGBA')
+
+
+def remove_white_background_and_pockets(
+    img: Image.Image, punch_pockets: bool = True, dehalo: bool = True
+) -> Image.Image:
+    rgba = img.convert('RGBA')
+    if _HAS_CV2_NUMPY:
+        return _remove_white_background_cv2(rgba, punch_pockets=punch_pockets, dehalo=dehalo)
+    return _remove_white_background_pillow(rgba, punch_pockets=punch_pockets)
+
+
 def alpha_bbox(rgba: Image.Image, alpha_threshold: int = 16):
     alpha = rgba.getchannel('A')
     lut = [255 if i >= alpha_threshold else 0 for i in range(256)]
@@ -237,7 +432,15 @@ def alpha_bbox(rgba: Image.Image, alpha_threshold: int = 16):
     return box  # (x0, y0, x1, y1)
 
 
-def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, prefix: str = 'part', margin: float = 0.06, punch_pockets: bool = True):
+def align_orthographic_views(
+    view_paths: dict,
+    out_dir: Path,
+    size: int = 1024,
+    prefix: str = 'part',
+    margin: float = 0.06,
+    punch_pockets: bool = True,
+    dehalo: bool = True,
+):
     if size <= 0:
         raise ValueError('Canvas size must be a positive integer.')
     if not 0.0 <= margin < 0.5:
@@ -251,7 +454,7 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
         if not p:
             continue
         source = p if isinstance(p, Image.Image) else Image.open(p)
-        cleaned = remove_white_background_and_pockets(source, punch_pockets=punch_pockets)
+        cleaned = remove_white_background_and_pockets(source, punch_pockets=punch_pockets, dehalo=dehalo)
         x0, y0, x1, y1 = alpha_bbox(cleaned)
         cropped = cleaned.crop((x0, y0, x1, y1))
         crops[key] = cropped
@@ -321,6 +524,8 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
         # Pasting an RGBA image with itself as the mask multiplies alpha twice in Pillow.
         # Omit the mask so resized antialiased edge alpha is preserved exactly.
         canvas.paste(resized, (paste_x, paste_y))
+        if dehalo and _HAS_CV2_NUMPY:
+            canvas = _bleed_transparent_rgba(canvas)
 
         out_file = out_dir / f'{prefix}-{key}.png'
         canvas.save(out_file, format='PNG')
@@ -340,12 +545,7 @@ def align_orthographic_views(view_paths: dict, out_dir: Path, size: int = 1024, 
 
 
 def main():
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, 'reconfigure'):
-            try:
-                stream.reconfigure(encoding='utf-8', errors='replace')
-            except Exception:
-                pass
+    _configure_stdio_utf8()
     parser = argparse.ArgumentParser(description='MorphoGem Orthographic Multi-View Aligner')
     parser.add_argument('--single', default='', help='Single part-design PNG/JPG (outputs <prefix>-design.png)')
     parser.add_argument('--sheet-2x2')
@@ -363,6 +563,7 @@ def main():
     parser.add_argument('--prefix', default='part', help='Output filename prefix (<prefix>-front.png or <prefix>-design.png)')
     parser.add_argument('--margin', type=float, default=0.06, help='Canvas margin fraction (default 0.06)')
     parser.add_argument('--keep-pockets', action='store_true', help='Disable automatic interior white-pocket punching')
+    parser.add_argument('--no-dehalo', action='store_true', help='Disable white-edge decontamination and transparent RGB bleed')
     args = parser.parse_args()
 
     if args.single:
@@ -380,6 +581,7 @@ def main():
         prefix=args.prefix,
         margin=args.margin,
         punch_pockets=not args.keep_pockets,
+        dehalo=not args.no_dehalo,
     )
     print(json.dumps({'ok': True, 'aligned': summary}, indent=2, ensure_ascii=True))
 
