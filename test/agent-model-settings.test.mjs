@@ -9,6 +9,7 @@ import {createNewProject,packProject,unpackProject} from '../public/mgem-project
 import {highModels,isQuadTopology,modelSettings,projectSettings,QUAD_MIN_PCT,topologies} from '../public/agent-model-settings.mjs';
 import {autoLowPoly,clayModelingBrief,deliveryIssue,masterModelingContext,planPrompt} from '../scripts/agent-model-plan.mjs';
 import {savePolicy} from '../scripts/agent-quality.mjs';
+import {observeDelivery} from './agent-refinement.test.mjs?fixture';
 import {agentCommand,buildLowPoly,checkpoint,readSelection} from '../scripts/blender-agent.mjs';
 import {readAgentTrace} from '../server/server-agent-trace.mjs';
 import {buildDeliveryArchive,createBlenderRun,agentWorkspaceKey} from '../server/server-blender-agent.mjs';
@@ -277,24 +278,26 @@ for (const automatic of [false,true]) test(`real Blender: ${automatic?'automatic
     assert.equal((await direct.finishTurn()).deliverable,false);
     assert.equal(highModels(await get()).length,0);
     const high=await agentCommand(dir,direct.run,'final');
-    const observation=await direct.finishTurn();
-    assert.equal(observation.deliverable,true,observation.feedback);
+    const delivery=await observeDelivery(direct,active.path);
+    assert.equal(await direct.afterGoal(high,'completed'),null);
+    await delivery.publish();
     const [{candidate}]=highModels(await get());
     const request={projectId:project.id,candidateId:candidate.id,checkpointId:high.id,sha256:high.sha256};
     const send=payload=>fetch(app.url+'/api/agy/low-poly',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const original=await fs.readFile(active.path);
-    assert.equal(await direct.afterGoal(high,'waiting_user'),null);
+    assert.equal(await direct.afterGoal(high,'waiting_user',request),null);
+    assert.equal(await direct.afterGoal(high,'completed',{...request,checkpointId:randomUUID()}),null);
     assert.equal((await send({...request,projectId:'wrong'})).status,409);
     assert.equal((await send({...request,sha256:'wrong'})).ok,false);
     assert.deepEqual(await fs.readFile(active.path),original);
-    const auto=await direct.afterGoal(high,'completed');
+    const auto=await direct.afterGoal(high,'completed',request);
     if (!automatic) {
       assert.equal(auto,null);
       const result=await send(request);
       assert.equal(result.status,200,await result.text());
     } else {
       assert.ok(auto.faces<high.faces);
-      assert.equal((await direct.afterGoal(high,'completed')).candidateId,auto.candidateId);
+      assert.equal((await direct.afterGoal(high,'completed',request)).candidateId,auto.candidateId);
     }
     const graph=await get();
     assert.equal(highModels(graph).length,1);
@@ -341,6 +344,8 @@ test('real Blender: quad high and low survive publication and a triangle sphere 
 
     Object.assign(settings.params,{lowPoly:true,automatic:true,lowFaces:700});
     const direct=await start();
+    // Revise the reviewed clay. The rejected final is a delivery snapshot.
+    await agentCommand(dir,direct.run,'select',tri.id);
     await fs.writeFile(path.join(dir,'build.py'),`bm = bmesh.new()
 ao.add_quad_sphere(bm, radius=1, cuts=15)
 mesh = bpy.data.meshes.new('QuadBall')
@@ -354,9 +359,10 @@ bpy.context.scene.collection.objects.link(bpy.data.objects.new('QuadBall', mesh)
     await fixtureClayReview(dir,clay);
     const high=await agentCommand(dir,direct.run,'final');
     assert.deepEqual(high.topologyStats,clay.topologyStats);
-    const result=await direct.finishTurn();
-    assert.equal(result.deliverable,true,result.feedback);
-    const low=await direct.afterGoal(high,'completed');
+    const delivery=await observeDelivery(direct,projectPath);
+    await delivery.publish();
+    const [{candidate:published}]=highModels(await graph());
+    const low=await direct.afterGoal(high,'completed',{candidateId:published.id,checkpointId:published.checkpointId});
     assert.equal(low.topology,'quad');
     assert.equal(low.topologyStats.ngonFaces,0);
     assert.ok(low.topologyStats.quadFaces>=low.faces*.95 && Math.abs(low.faces-700)<=35);

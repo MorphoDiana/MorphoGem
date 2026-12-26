@@ -7,7 +7,13 @@ import {createMasterLedger} from '../server/server-master-ledger.mjs';
 import {createAgySessionManager} from '../server/server-agy-cli.mjs';
 import {recordArtifact} from '../scripts/agent-artifacts.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
-import {agentWorkspace,observeProgress,partFeedback,shouldReviewParts} from '../server/server-blender-agent.mjs';
+import {agentWorkspace,createBlenderRun,observeProgress,partFeedback,shouldReviewParts} from '../server/server-blender-agent.mjs';
+import {observeDelivery} from './agent-refinement.test.mjs?fixture';
+import {readReceipt} from '../scripts/agent-route.mjs';
+import {evaluateBlindCriticResponse,stageRubric} from '../scripts/agent-critic.mjs';
+import {readPolicy,requiredAudits,writeStageAudit} from '../scripts/agent-quality.mjs';
+import {digest} from '../scripts/master-schema.mjs';
+import {fileState} from '../server/server-project-tx.mjs';
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
 import {registerGraphDocument} from '../public/node-graph.mjs';
 import {agentCommand, checkpoint, prepareColoringProjection, readSelection, resolveMetricFrame} from '../scripts/blender-agent.mjs';
@@ -377,16 +383,11 @@ test('metric targets follow BOM then the same blueprint, never mesh measurements
 
 async function fixture(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(),'mg agent test '));
-  const cli = path.join(directory,'mock-agy.mjs');
   const oldSettings=process.env.MORPHOGEM_SETTINGS_FILE;
   process.env.MORPHOGEM_SETTINGS_FILE=path.join(directory,'settings.json');
-  const old = process.env.MORPHOGEM_AGY_CLI;
-  process.env.MORPHOGEM_AGY_CLI = cli;
   t.after(async () => {
     if (oldSettings===undefined) delete process.env.MORPHOGEM_SETTINGS_FILE;
     else process.env.MORPHOGEM_SETTINGS_FILE=oldSettings;
-    if (old) process.env.MORPHOGEM_AGY_CLI = old;
-    else delete process.env.MORPHOGEM_AGY_CLI;
     await fs.rm(directory,{recursive:true,force:true});
   });
   const project = createNewProject({preset:'blender_mcp_auto_pipeline'});
@@ -397,42 +398,29 @@ async function fixture(t) {
   source.data.image = await registerGraphDocument(project,files,'source.png',png,source.id);
   const bytes = (await packProject(project,files)).bytes;
   await fs.writeFile(active.path,bytes);
-  const mgr = createAgySessionManager({sessionMgr:{getState:()=>({active})}});
-  t.after(()=>mgr.close());
-  const agentUrl = new URL('../scripts/blender-agent.mjs',import.meta.url).href;
-  await fs.writeFile(cli, `import fs from 'node:fs/promises';
-    import path from 'node:path';
-    let data=''; for await (const chunk of process.stdin) data+=chunk;
-    const prompt=JSON.parse(data).message.content;
-    const dir=process.env.MORPHOGEM_AGENT_DIR, run=process.env.MORPHOGEM_AGENT_RUN;
-    if (process.env.MORPHOGEM_BLIND_CRITIC === '1') {
-      const {execFileSync}=await import('node:child_process');
-      const {findVisionLauncher}=await import(${JSON.stringify(new URL('../server/server-blender.mjs',import.meta.url).href)});
-      const py=await findVisionLauncher();
-      const code=execFileSync(py.python,['-I','-S','-B','-c',py.bootstrap+'import sys;sys.path.append(sys.argv[1]);import numpy as np;from PIL import Image;from atomic_blender_mcp.agent_critic_board import DIGITS;im=np.asarray(Image.open("critic_sheet.png").convert("RGB"));w=im.shape[1];print("".join(str(DIGITS.index(tuple(sum((16>>c) for c in range(5) if int(im[26+r*6+2,w-260+i*40+c*6+2].sum())<200) for r in range(7)))) for i in range(6)))',${JSON.stringify(process.cwd())}],{encoding:'utf8'}).trim();
-      const reply=JSON.stringify({proof:code,rubric:{shape:9,volume:9,palette:9,placement:9,response:9,relief:9,clean:9},defects:[],summary:'ok'});
-      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'audit',response:reply}}));
-      process.exit(0);
-    }
-    await fs.appendFile('calls',JSON.stringify({dir,prompt,resumed:process.argv.includes('--conversation')})+'\\n');
-    // Image routing instructions may follow the user line.
-    const lines = prompt.split(/\\r?\\n/);
-    if (dir && lines.includes('User: build cube')) {
-      await fs.writeFile(path.join(dir,'build.py'),'bpy.ops.mesh.primitive_cube_add(size=1)');
-      await (await import(${JSON.stringify(agentUrl)})).agentCommand(dir,run,'build');
-    }
-    if (dir && lines.includes('User: restore')) {
-      const {agentCommand,readSelection}=await import(${JSON.stringify(agentUrl)});
-      await agentCommand(dir,run,'select',(await readSelection(dir)).id);
-    }
-    console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'mock',response:'<!-- MORPHOGEM_GOAL_COMPLETE -->'}}));`);
-  const calls = async () => (await fs.readFile(path.join(directory,'calls'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  const run = (userMessage, params={}) => mgr.runMasterSession({blenderAgent:true,goalMode:true,maxGoalRounds:6,userMessage,...params});
-  return {active,bytes,calls,run};
+  return {active,bytes};
 }
 
 test('Blender rejects an unprobed CLI, keeps node execution isolated and rebinds changed inputs', async t => {
-  const {active,bytes,calls,run} = await fixture(t);
+  const {active,bytes} = await fixture(t);
+  const {directory}=active;
+  const cli=path.join(directory,'mock-agy.mjs');
+  const old=process.env.MORPHOGEM_AGY_CLI;
+  process.env.MORPHOGEM_AGY_CLI=cli;
+  t.after(()=>{
+    if (old===undefined) delete process.env.MORPHOGEM_AGY_CLI;
+    else process.env.MORPHOGEM_AGY_CLI=old;
+  });
+  const mgr = createAgySessionManager({sessionMgr:{getState:()=>({active})}});
+  t.after(()=>mgr.close());
+  await fs.writeFile(cli, `import fs from 'node:fs/promises';
+    let data=''; for await (const chunk of process.stdin) data+=chunk;
+    const prompt=JSON.parse(data).message.content;
+    const dir=process.env.MORPHOGEM_AGENT_DIR;
+    await fs.appendFile('calls',JSON.stringify({dir,prompt,resumed:process.argv.includes('--conversation')})+'\\n');
+    console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'mock',response:'<!-- MORPHOGEM_GOAL_COMPLETE -->'}}));`);
+  const calls = async () => (await fs.readFile(path.join(directory,'calls'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  const run = (userMessage, params={}) => mgr.runMasterSession({blenderAgent:true,goalMode:true,maxGoalRounds:6,userMessage,...params});
   await assert.rejects(run('test',{intentStage:'clay'}),{statusCode:400});
   const result = await run('test');
   assert.equal(result.goalStatus,'runtime_incompatible');
@@ -495,16 +483,18 @@ test('scored progress rewards local fixes, not repeated or regressing geometry',
   assert.deepEqual(Array.from({length:4},()=>observeProgress(state,base)),['continue','change','change','pause']);
 });
 
-test('real Blender: build from ungated master, publish, resume, reject stale and corrupted versions', {skip:!process.env.MG_AGENT_REAL}, async t => {
-  const {run,calls,active} = await fixture(t);
-  const done = await run('build cube');
-  assert.equal(done.goalStatus,'completed');
-  const dir = (await calls())[0].dir;
-  const current = await readSelection(dir);
-  const asset = await checkpoint(dir,current.id);
-  assert.equal(asset.faces,6);
-  assert.ok(asset.previewPath);
+test('real Blender: publish a reviewed cube, resume, reject stale and corrupted versions', {skip:process.env.MG_AGENT_REAL!=='1'}, async t => {
+  const {active,bytes} = await fixture(t);
+  const start=userMessage=>createBlenderRun({projectPath:active.path,projectDir:active.directory,
+    appRoot:process.cwd(),userMessage,locale:'en',assertCurrent(){}});
+  const direct=await start('build cube'),dir=direct.env.MORPHOGEM_AGENT_DIR;
+  await fs.writeFile(path.join(dir,'build.py'),'bpy.ops.mesh.primitive_cube_add(size=1, location=(0,0,0.5))');
+  const draft=await agentCommand(dir,direct.run,'build');
+  assert.equal(draft.score,null);
+  assert.equal((await direct.finishTurn()).deliverable,false);
+  assert.deepEqual(await fs.readFile(active.path),Buffer.from(bytes));
   if (process.env.MG_AGENT_LOOKDEV) {
+    const current=await readSelection(dir);
     const inspection = await agentCommand(dir,'inspection','inspect');
     assert.equal(inspection.partCount,1);
     assert.equal(inspection.measured,0);
@@ -513,27 +503,72 @@ test('real Blender: build from ungated master, publish, resume, reject stale and
   }
   const project = async () => (await unpackProject(await fs.readFile(active.path))).project;
   const preview = async () => (await project()).nodeGraph.nodes.filter(n=>n.data?.agentAsset);
+  // A unit cube has the same silhouette from all five orthographic cameras.
+  const rgba=new Uint8Array(256*256*4).fill(255);
+  for(let y=32;y<224;y++) for(let x=32;x<224;x++) rgba.set([100,136,168,255],4*(256*y+x));
+  await fs.writeFile(path.join(dir,'cube.png'),encodeRgbaPng(256,256,rgba));
+  const record=async manifest=>{
+    await fs.writeFile(path.join(dir,'stage.json'),JSON.stringify(manifest));
+    await agentCommand(dir,direct.run,'record','stage.json');
+  };
+  await record({stage:'bom',parts:[{id:'cube',name:'Cube',surfaceType:'hard_surface'}]});
+  await record({stage:'part_views',partId:'cube',partName:'Cube',images:Object.fromEntries(
+    ['front','left','right','back','top'].map(role=>[role,'cube.png']))});
+  // Only the external reviewer is simulated. Keep the measured score and files.
+  async function review(run,{id}) {
+    const receipt=await readReceipt(dir,id),settings=await readPolicy(dir,run);
+    const {stage,qualityProtocol:protocol}=receipt;
+    assert.ok(Number.isFinite(receipt.score),JSON.stringify(receipt.warnings));
+    const board=await fs.readFile(path.join(dir,id,'render_iso.png'));
+    const rubric=Object.fromEntries(stageRubric(stage,protocol).keys.map(k=>[k,10]));
+    const verdict=evaluateBlindCriticResponse(stage,'123456',{proof:'123456',rubric,defects:[]},{protocol});
+    const reviews=Object.fromEntries(requiredAudits(receipt).map(role=>[role,
+      {model:'fixture',track:'cli',board,...(role==='blind_audit'?{verdict}:{passed:true})}]));
+    const gate=path.join(dir,'view-gates',receipt.viewId,'view_gate.json');
+    const q=await writeStageAudit(dir,receipt,settings,{policyDigest:digest(settings),
+      gateDigest:digest([receipt.viewId,fileState(gate).hash]),reviews});
+    assert.ok(q.passed,JSON.stringify({q,score:receipt.score,warnings:receipt.warnings}));
+  }
+  const asset=await agentCommand(dir,direct.run,'build');
+  assert.equal(asset.faces,6);
+  assert.ok(asset.previewPath);
+  assert.equal((await direct.finishTurn()).deliverable,false);
+  await review(direct.run,asset);
+  const delivery=await observeDelivery(direct,active.path);
+  assert.equal((await preview()).length,0);
+  await delivery.publish();
+  const current=await readSelection(dir);
+  assert.equal(current.id,asset.id);
+  async function restore() {
+    const resumed=await start('restore');
+    assert.equal(resumed.workspaceKey,direct.workspaceKey);
+    await agentCommand(dir,resumed.run,'select',(await readSelection(dir)).id);
+    await (await observeDelivery(resumed,active.path)).publish();
+  }
   assert.equal((await preview()).length,1);
   const before = await fs.readFile(active.path);
   await assert.rejects(agentCommand(dir,'invalid','select','00000000-0000-0000-0000-000000000000'),{code:'ENOENT'});
   await assert.rejects(agentCommand(dir,'invalid','select','../other'),/Invalid checkpoint/);
   assert.deepEqual(await readSelection(dir),current);
-  assert.equal((await run('no action',{maxGoalRounds:1})).goalStatus,'max_rounds');
+  const idle=await start('no action');
+  assert.equal((await idle.finishTurn()).deliverable,false);
   assert.deepEqual(await fs.readFile(active.path),before);
   if (process.env.MG_AGENT_LOOKDEV) {
-    await fs.writeFile(path.join(dir,'refs.json'),JSON.stringify({front:asset.previewPath}));
     for (const stage of ['coloring','material']) {
-      const result = await agentCommand(dir,'lookdev',stage);
+      const lookdev=await start(stage);
+      const result=await agentCommand(dir,lookdev.run,stage,undefined,undefined,
+        {generateImage:async()=>{throw Error('Offline test');}});
       assert.equal(result.texturePaths.length,1);
       assert.equal(result.stage,stage);
       assert.ok(Number.isFinite(result.score));
       assert.ok((await fs.stat(path.join(dir,result.id,'model.blend'))).size > 0);
-      assert.equal((await run('restore')).goalStatus,'completed');
+      await review(lookdev.run,result);
+      await restore();
       assert.equal((await preview())[0].data.candidates[0].resources.length,1);
     }
     await agentCommand(dir,'rollback','select',current.id);
   }
-  assert.equal((await run('restore')).goalStatus,'completed');
+  await restore();
   assert.equal((await preview()).length,1);
   const cand = (await preview())[0].data.candidates[0];
   assert.equal(cand.sha256,asset.sha256);
@@ -545,6 +580,6 @@ test('real Blender: build from ungated master, publish, resume, reject stale and
   await fs.appendFile(asset.fbxPath,'invalid');
   await assert.rejects(checkpoint(dir,current.id),/does not match/);
   const prior = await fs.readFile(active.path);
-  await assert.rejects(run('restore'),/does not match/);
+  await assert.rejects(restore(),/does not match/);
   assert.deepEqual(await fs.readFile(active.path),prior);
 });
