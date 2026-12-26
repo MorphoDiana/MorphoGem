@@ -18,8 +18,11 @@ import {
   getNode,
   incomingEdges,
   isMeshNodeType,
+  isLive2DNodeType,
+  connectedLive2DRigNode,
   nodeInputStamp,
   collectReferencedGraphPaths,
+  registerGraphDocument,
   pruneUnusedGraphDocuments,
   resolveDownstreamScorerNode,
   resolveUpstreamMeshNode,
@@ -31,6 +34,7 @@ import {
 } from './node-graph.mjs';
 import {initNodeCanvas} from './node-canvas.mjs';
 import {initViewport3D} from './viewport-3d.mjs';
+import {initViewport2D} from './viewport-2d.mjs';
 import {initAgySessionsUI} from './agy-sessions-ui.mjs';
 
 const UI_STRINGS = {
@@ -251,6 +255,10 @@ function hasAnyNodeOutput(n) {
   if (d.splitAudit || d.viewsAudit || d.splitAuditHistory?.length || d.viewsAuditHistory?.length) return true;
   if (d.currentScore != null || d.confirmed) return true;
   if (d.views && Object.values(d.views).some(v => Boolean(v?.path))) return true;
+  if (isLive2DNodeType(n.type)) {
+    return Boolean(d.masterImage?.path || d.layers?.length || d.multiView || d.lighting ||
+      d.rigDoc || d.headMorphDoc || d.manifestDoc || d.audit || d.exportRecord);
+  }
   return false;
 }
 
@@ -444,6 +452,7 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
       let mergedViewCount = 0;
       let mergedBlenderCount = 0;
       let mergedMeshCount = 0;
+      let mergedLive2DCount = 0;
       const mergedStampNodes = [];
 
       for (const dn of diskGraph.nodes) {
@@ -479,6 +488,7 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
         else if (ln.type === 'part_views' || ln.type === 'balance_views') mergedViewCount++;
         else if (ln.type === 'blender_model' || ln.type === 'model_scorer' || ln.type === 'clay_assembly') mergedBlenderCount++;
         else if (ln.type === 'tripo_mesh' || ln.type === 'tripo_retexture') mergedMeshCount++;
+        else if (isLive2DNodeType(ln.type)) mergedLive2DCount++;
       }
 
       for (const ln of mergedStampNodes) {
@@ -496,7 +506,7 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
         }
       }
 
-      // Use the same reference traversal as pruning, including current and historical
+      // Share the pruning traversal for Live2D layers, rigs, lighting, and historical
       // audit boards. Reconcile unchanged nodes too, without replacing local-only files.
       const referenced = collectReferencedGraphPaths(liveGraph);
       const documents = state.project.documents ??= [];
@@ -537,18 +547,21 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
         updateLockStateFromRequest(req || null);
       }
 
-      const totalMerged = mergedAutoSplit + mergedDesignCount + mergedViewCount + mergedBlenderCount + mergedMeshCount;
+      const totalMerged = mergedAutoSplit + mergedDesignCount + mergedViewCount + mergedBlenderCount + mergedMeshCount + mergedLive2DCount;
       nameInput.value = state.project.name || nameInput.value;
       canvasCtrl.clearBlobUrls();
       canvasCtrl.render();
       canvasCtrl.refreshOpenPreview?.();
       if (addedNodeCount > 0 || totalMerged > 0) {
         requestAnimationFrame(() => canvasCtrl.resolveOverlaps?.({fit: addedNodeCount > 0}));
-        void viewportCtrl.sync();
+        if (addedNodeCount > 0 || totalMerged > mergedLive2DCount) void viewportCtrl.sync();
+        if (addedNodeCount > 0 || mergedLive2DCount > 0) syncViewport2D();
       }
 
       if (totalMerged > 0 || addedNodeCount > 0 || wasCompleted) {
-        const toastMsg = mergedAutoSplit > 0
+        const toastMsg = mergedLive2DCount > 0
+          ? tr('🎭 2.5D 资源已同步至画布，可在「2.5D 皮套」中预览。', '🎭 2.5D assets synced. Preview them in the 2.5D Live2D tab.')
+          : mergedAutoSplit > 0
           ? tr(`✨ 自动拆件规划已完成并热同步到画布（新增 ${addedNodeCount} 个下游节点）！`, `✨ Auto-Split BOM synced to canvas (${addedNodeCount} new downstream nodes)!`)
           : mergedBlenderCount > 0
             ? tr('🧊 BlenderMCP 建模与打分结果已自动热刷新回画布与 3D 视口！', '🧊 BlenderMCP mesh & score report hot-reloaded to canvas & 3D viewport!')
@@ -760,6 +773,40 @@ async function runLocalLookdevOp(nodeId, endpoint, busyZh, busyEn, onSuccessToas
   }
 }
 
+async function postLive2DArchive(url, nodeId, token) {
+  requireCurrentProject(token);
+  await flushSaveNow();
+  requireCurrentProject(token);
+  const packed = await packProject(state.project, state.files);
+  requireCurrentProject(token, packed.project);
+  return fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/octet-stream', 'X-Node-Id': nodeId},
+    body: packed.bytes,
+  });
+}
+
+// Hash generated documents off-project. An edit or switch during an async operation
+// must not leave partial Live2D assets in the active project or its next autosave.
+function stageLive2DDocuments() {
+  const staged = {documents: []};
+  const files = new Map();
+  return {
+    register: (...args) => registerGraphDocument(staged, files, ...args),
+    publish(token) {
+      requireCurrentProject(token);
+      markEdited();
+      (state.project.documents ??= []).push(...staged.documents);
+      for (const [path, bytes] of files) state.files.set(path, bytes);
+    },
+  };
+}
+
+function hasLive2DInput(graph, node) {
+  const conn = connectedLive2DRigNode(graph, node.id);
+  return Boolean(conn?.sourceNode?.data?.image?.sha256 || conn?.layersNode?.data?.masterImage?.sha256 || conn?.layersNode?.data?.layers?.length);
+}
+
 // --- Initialize Viewport & Node Canvas ---
 const hooks = {
   get: () => ({project: state.project, files: state.files}),
@@ -776,10 +823,11 @@ const hooks = {
     canvasCtrl?.clearBlobUrls?.();
     canvasCtrl?.render?.();
     void viewportCtrl?.sync?.();
+    syncViewport2D();
     await flushSaveNow();
     void agyUiCtrl?.refreshSessions?.();
   },
-  toast: msg => showToast(msg),
+  toast: (msg, ms) => showToast(msg, ms),
   download: (blob, filename) => triggerDownload(blob, filename),
   openSettings: () => openSettingsModal(),
   openAiConfig: () => openAiSettings(),
@@ -818,8 +866,9 @@ const hooks = {
     return hooks.runAgyMaster({userMessage:message,blenderAgent:true,refinement});
   },
   toggleAgyDrawer: (stageId = null) => agyUiCtrl?.toggleDrawer?.(stageId),
+  onBackToCanvas: () => canvasCtrl.setWorkspaceMode('canvas'),
   syncViewportMeshes: () => {
-    if (!document.body.classList.contains('node-graph-active')) {
+    if (document.body.classList.contains('viewport-3d-active')) {
       void viewportCtrl?.sync?.();
     }
   },
@@ -830,6 +879,249 @@ const hooks = {
   },
   onLeaveViewport: () => {
     viewportCtrl?.setActive?.(false);
+  },
+  onEnterViewport2D: () => syncViewport2D(),
+  onLeaveViewport2D: () => viewport2DCtrl?.pause(),
+  auditLive2DRig: async (rigNodeId = '') => {
+    const g = ensureNodeGraph(state.project);
+    const token = projectToken();
+    const rigNode = connectedLive2DRigNode(g, rigNodeId || null)?.rigNode;
+    if (!rigNode) {
+      throw Error(tr('画布中尚未找到「2.5D 绑骨」节点。', 'No 2.5D Rig node found on the canvas.'));
+    }
+    showToast(tr('🔍 正在运行 11 项 Live2D Cubism 自动审计…', '🔍 Running 11-point Live2D Cubism audit...'), 6000);
+    const res = await postLive2DArchive('/api/node-graph/live2d/audit', rigNode.id, token);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      throw Error(data.error || `Audit failed (${res.status})`);
+    }
+    const docs = stageLive2DDocuments();
+    const manifestDoc = data.manifest
+      ? await docs.register('manifest.json', new TextEncoder().encode(JSON.stringify(data.manifest, null, 2)), `live2d-manifest-${rigNode.id}`)
+      : null;
+    docs.publish(token);
+    rigNode.data.audit = data.audit || null;
+    if (manifestDoc) rigNode.data.manifestDoc = manifestDoc;
+    canvasCtrl?.render?.();
+    syncViewport2D();
+    await flushSaveNow();
+    const score = data.audit?.score ?? '--';
+    showToast(tr(`✓ 2.5D 绑定审计完成：${score}/100 分`, `✓ 2.5D rig audit finished: ${score}/100`), 4800);
+    return data;
+  },
+  exportLive2DAssets: async (exportNodeId = '') => {
+    const token = projectToken();
+    const g = ensureNodeGraph(state.project);
+    const conn = connectedLive2DRigNode(g, exportNodeId || null);
+    const targetNodeId = exportNodeId || conn?.exportNode?.id || conn?.rigNode?.id || '';
+    if (!targetNodeId) {
+      throw Error(tr('当前项目尚未包含已绑定的 2.5D 皮套节点。', 'No rigged 2.5D avatar node found in the current project.'));
+    }
+    showToast(tr('⏳ 正在打包 Live2D Cubism 分组 PSD 与完整 2.5D 资产包…', '⏳ Packing Live2D Cubism grouped PSD & 2.5D asset bundle...'), 10000);
+    const res = await postLive2DArchive('/api/node-graph/live2d/export-psd', targetNodeId, token);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw Error(err.error || `Cubism PSD export failed (${res.status})`);
+    }
+    const zipBlob = await res.blob();
+    requireCurrentProject(token);
+    const safeName = (state.project.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim() || 'character';
+    triggerDownload(zipBlob, `${safeName}-live2d-cubism.zip`);
+    const expNode = conn?.exportNode;
+    if (expNode) {
+      markEdited();
+      expNode.data.exportRecord = {
+        sourceStamp: nodeInputStamp(g, expNode.id),
+        exportedAt: new Date().toISOString(),
+        psdFilename: `${safeName}-cubism.psd`,
+        auditScore: conn?.rigNode?.data?.audit?.score ?? null,
+      };
+      canvasCtrl?.render?.();
+      await flushSaveNow();
+    }
+    showToast(tr(`✓ 已成功导出 Cubism PSD 与皮套包 ${safeName}-live2d-cubism.zip！`, `✓ Exported ${safeName}-live2d-cubism.zip!`), 5200);
+  },
+  exportLive2DPsd: async () => hooks.exportLive2DAssets(''),
+  capture3DMultiView: async () => {
+    let token = projectToken();
+    const captured = await viewportCtrl.captureOrthographic25DBundle({size: 768, yawDeg: 22, pitchDeg: 16});
+    requireCurrentProject(token);
+    const g = ensureNodeGraph(state.project);
+    const {layersNode, rigNode} = connectedLive2DRigNode(g) || {};
+    const charId = (layersNode?.params?.characterId || state.project.name || 'morphogem-3d')
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'morphogem-3d';
+
+    const res = await fetch('/api/node-graph/live2d/build-morph', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        characterId: charId,
+        bbox: 'auto',
+        meshGrid: '18x22',
+        views: captured.views,
+        normalMap: captured.normalMap,
+        depthMap: captured.depthMap,
+        baseImage: captured.views.front,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      throw Error(data.error || `3D->2.5D morph build failed (${res.status})`);
+    }
+    requireCurrentProject(token);
+
+    const b64ToBytes = b64 => {
+      const clean = String(b64 || '').replace(/^data:[^;]+;base64,/, '');
+      const bin = atob(clean);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    };
+    const bytesToImg = bytes => new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(new Blob([bytes], {type: 'image/png'}));
+      const img = new Image();
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(Error('Failed to decode captured PNG')); };
+      img.src = url;
+    });
+
+    // Persist generated head_morph.json, views, and lighting maps into project nodes if present
+    if (layersNode || rigNode) {
+      const docs = stageLive2DDocuments();
+      const hmBytes = new TextEncoder().encode(JSON.stringify(data.headMorph, null, 2));
+      const hmDoc = await docs.register('head_morph.json', hmBytes, `live2d-morph-${rigNode?.id || layersNode.id}`);
+      const viewDocs = {};
+      let lighting = null;
+      if (layersNode) {
+        for (const [key, b64] of Object.entries(data.views || {})) {
+          viewDocs[key] = await docs.register(`head_${key}.png`, b64ToBytes(b64), `live2d-mv-${key}`);
+        }
+        if (data.lighting?.normalMap) {
+          const normalDoc = await docs.register('normal_map.png', b64ToBytes(data.lighting.normalMap), 'live2d-normal');
+          const specularDoc = data.lighting.specularMask
+            ? await docs.register('specular_mask.png', b64ToBytes(data.lighting.specularMask), 'live2d-spec') : null;
+          const depthDoc = data.lighting.depthMapBase
+            ? await docs.register('depth_base.png', b64ToBytes(data.lighting.depthMapBase), 'live2d-depth') : null;
+          lighting = {normalDoc, specularDoc, depthDoc, depthMapDoc: depthDoc};
+        }
+      }
+      docs.publish(token);
+      if (layersNode) {
+        layersNode.data.multiView = {headMorphDoc: hmDoc, viewDocs};
+        if (lighting) layersNode.data.lighting = lighting;
+      }
+      if (rigNode) rigNode.data.headMorphDoc = hmDoc;
+      token = projectToken();
+      canvasCtrl?.render?.();
+      await flushSaveNow();
+      requireCurrentProject(token);
+      if (rigNode?.data?.rigDoc) {
+        return null; // let viewport-2d.mjs syncFromProject() reload the full project rig with new multi-view + lighting!
+      }
+    }
+
+    // If the project has no full 2.5D rig yet, synthesize an instant live 2.5D rig directly from the 3D multi-view capture!
+    const sz = captured.width || 768;
+    const frontBytes = b64ToBytes(captured.views.front);
+    const frontImg = await bytesToImg(frontBytes);
+    const headMorphImages = {front: frontImg};
+    for (const [vk, vb64] of Object.entries(data.views || {})) {
+      headMorphImages[vk] = await bytesToImg(b64ToBytes(vb64));
+    }
+    const normalMapImage = data.lighting?.normalMap ? await bytesToImg(b64ToBytes(data.lighting.normalMap)) : null;
+    const specularMaskImage = data.lighting?.specularMask ? await bytesToImg(b64ToBytes(data.lighting.specularMask)) : null;
+    const depthMapImage = data.lighting?.depthMapBase ? await bytesToImg(b64ToBytes(data.lighting.depthMapBase)) : null;
+    const {MultiViewHeadMorph} = await import('./live2d/head-morph.mjs');
+    requireCurrentProject(token);
+    const instantMorphData = {
+      ...data.headMorph,
+      boneId: 'head',
+      bakedLayers: ['body_3d_capture'],
+      overlayLayers: [],
+    };
+    const headMorph = new MultiViewHeadMorph(instantMorphData);
+
+    const instantRig = {
+      version: '1.0',
+      characterId: charId,
+      name: `${state.project.name || 'Character'} · 3D→2.5D`,
+      subtitle: tr('由 3D 视口零漂移正交采样 + 光流生成', 'Captured from 3D viewport via zero-drift orthographic flow'),
+      canvas: {width: sz, height: sz},
+      bones: [
+        {
+          id: 'root',
+          name: 'Root',
+          parentId: null,
+          pivot: {x: sz * 0.5, y: sz * 0.85},
+          bindings: [
+            {param: 'ParamBreath', property: 'breatheExpand', inputRange: [0, 1], outputRange: [0, 0.025], easing: 'smooth'},
+          ],
+        },
+        {
+          id: 'head',
+          name: 'Head',
+          parentId: 'root',
+          pivot: {x: sz * 0.5, y: sz * 0.5},
+          bindings: [
+            {param: 'ParamAngleX', property: 'perspectiveX', inputRange: [-30, 30], outputRange: [-0.65, 0.65], easing: 'linear'},
+            {param: 'ParamAngleY', property: 'perspectiveY', inputRange: [-30, 30], outputRange: [-0.55, 0.55], easing: 'linear'},
+            {param: 'ParamAngleZ', property: 'rotation', inputRange: [-30, 30], outputRange: [-14, 14], easing: 'linear'},
+          ],
+        },
+      ],
+      layers: [
+        {
+          id: 'body_3d_capture',
+          cubismId: 'ArtMeshBody3DCapture',
+          name: tr('3D 采样主体', '3D Captured Subject'),
+          group: 'Body',
+          src: 'layers/body_3d_capture.png',
+          zIndex: 10,
+          depth: 0,
+          bbox: {x: 0, y: 0, width: sz, height: sz},
+          pivot: {x: sz * 0.5, y: sz * 0.5},
+          boneId: 'head',
+          meshGrid: [16, 16],
+          defaultVisible: true,
+          bindings: [],
+        },
+      ],
+      parameters: [
+        {id: 'ParamAngleX', name: 'Head Yaw X', group: 'Head', min: -30, max: 30, default: 0, step: 0.5},
+        {id: 'ParamAngleY', name: 'Head Pitch Y', group: 'Head', min: -30, max: 30, default: 0, step: 0.5},
+        {id: 'ParamAngleZ', name: 'Head Roll Z', group: 'Head', min: -30, max: 30, default: 0, step: 0.5},
+        {id: 'ParamBreath', name: 'Breath', group: 'Body', min: 0, max: 1, default: 0, step: 0.01},
+      ],
+      physics: [],
+      expressions: [],
+      motions: [
+        {
+          id: 'idle',
+          name: 'Idle',
+          duration: 3.6,
+          loop: true,
+          category: 'idle',
+          keyframes: [
+            {time: 0, params: {ParamBreath: 0, ParamAngleZ: -1.5}},
+            {time: 1.8, params: {ParamBreath: 1, ParamAngleZ: 1.5}},
+            {time: 3.6, params: {ParamBreath: 0, ParamAngleZ: -1.5}},
+          ],
+        },
+      ],
+    };
+    return {
+      rig: instantRig,
+      layerImages: new Map([['body_3d_capture', frontImg]]),
+      headMorph,
+      headMorphImages,
+      normalMapImage,
+      specularMaskImage,
+      depthMapImage,
+      isDemo: false,
+      sourceLabel: instantRig.name,
+    };
   },
   session: () => ({
     getNodeLockState: () => state.lockState,
@@ -906,11 +1198,13 @@ const hooks = {
       await pollSessionStatus();
       const validIntent = AGY_STAGE_IDS.includes(intentStage) ? intentStage : null;
       const trimmedMsg = String(userMessage || '').trim();
+      let includesLive2D = false;
 
       // Skip strict gate checks during freeform chat so the user can always converse with Master Studio
       if (!trimmedMsg) {
         const g = ensureNodeGraph(state.project);
         const selection = selectAgyStageExecution(g, targetNodeIds, validIntent);
+        includesLive2D = selection.targets.some(t => isLive2DNodeType(t.type));
         if (!validIntent && selection.awaitConfirm && selection.pendingConfirmNodes?.length) {
           showToast(
             tr(
@@ -955,6 +1249,7 @@ const hooks = {
               return Boolean(t.type === 'clay_assembly' || (pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256)));
             }
             if (t.type === 'part_design' && t.data?.image?.sha256) return true;
+            if (isLive2DNodeType(t.type)) return hasLive2DInput(g, t);
             const se = incomingEdges(g, t.id, 'source')[0];
             const up = se ? getNode(g, se.fromNode) : null;
             return Boolean(up?.data?.image?.sha256);
@@ -1028,7 +1323,9 @@ const hooks = {
         return;
       }
       const statuses = {
-        completed: tr(`✓ 综合流程已完成（共 ${rounds} 轮），部件已同步至「合并模型」视口`, `✓ Pipeline completed in ${rounds} round(s); parts synced to 3D Assembly`),
+        completed: includesLive2D
+          ? tr(`✓ 流程已完成（共 ${rounds} 轮），可在「2.5D 皮套」预览。`, `✓ Pipeline completed in ${rounds} round(s). Preview in 2.5D Live2D.`)
+          : tr(`✓ 综合流程已完成（共 ${rounds} 轮），部件已同步至「合并模型」视口`, `✓ Pipeline completed in ${rounds} round(s); parts synced to 3D Assembly`),
         exported: tr('📤 已导出所选检查点（生产流程与选区未变更）', '📤 Exported checkpoints (production state & selection unchanged)'),
         waiting_user: tr('⏸ 已暂停，等待你的回复或确认', '⏸ Paused, waiting for your reply'),
         stalled: tr('⚠ 进展停滞已暂停，请查看对话详情', '⚠ Progress stalled; check conversation details'),
@@ -1123,6 +1420,7 @@ const hooks = {
             return Boolean(t.type === 'clay_assembly' || (pv && GRAPH_VIEWS_4.every(k => pv.data?.views?.[k]?.sha256)));
           }
           if (t.type === 'part_design' && t.data?.image?.sha256) return true;
+          if (isLive2DNodeType(t.type)) return hasLive2DInput(g, t);
           const se = incomingEdges(g, t.id, 'source')[0];
           const up = se ? getNode(g, se.fromNode) : null;
           return Boolean(up?.data?.image?.sha256);
@@ -1605,6 +1903,22 @@ const hooks = {
 };
 
 const viewportCtrl = initViewport3D(hooks);
+let viewport2DCtrl = null;
+let desktopTabHidden = false;
+
+// Allocate the second WebGL context only on demand. A native Tripo tab can
+// obscure the studio without changing either the DOM workspace or document.hidden.
+function syncViewport2D() {
+  if (desktopTabHidden || document.hidden || !document.body.classList?.contains('viewport-2d-active')) {
+    viewport2DCtrl?.pause();
+    return;
+  }
+  viewport2DCtrl ??= initViewport2D(hooks);
+  viewport2DCtrl.resume(); // also resizes the stage
+  void viewport2DCtrl.sync().catch(reportError);
+}
+
+document.addEventListener('visibilitychange', syncViewport2D);
 const canvasCtrl = initNodeCanvas(hooks);
 agyUiCtrl = initAgySessionsUI(hooks);
 window.addEventListener('morphogem-agy-settings-changed', event => {
@@ -1635,8 +1949,10 @@ function applyLocaleToDOM() {
   // Translate dynamic workspace switcher & key Node Canvas toolbar / menu controls
   const wsCanvasBtn = document.querySelector('.workspace-mode-btn[data-ws-mode="canvas"]');
   const wsVpBtn = document.querySelector('.workspace-mode-btn[data-ws-mode="viewport"]');
+  const wsVp2DBtn = document.querySelector('.workspace-mode-btn[data-ws-mode="viewport2d"]');
   if (wsCanvasBtn) wsCanvasBtn.textContent = isEnglish ? '🕸️ Node Graph' : '🕸️ 节点连线';
   if (wsVpBtn) wsVpBtn.textContent = isEnglish ? '🧊 Merge Models' : '🧊 合并模型';
+  if (wsVp2DBtn) wsVp2DBtn.textContent = isEnglish ? '🎭 2.5D Live2D' : '🎭 2.5D 皮套';
 
   const setTxt = (sel, zh, en) => {
     const el = document.querySelector(sel);
@@ -1673,7 +1989,7 @@ function applyLocaleToDOM() {
       : '+ 添加 <span class="ng-kbd">Shift+A</span>';
   }
 
-  viewportCtrl.refreshLabels();
+  viewportCtrl.refreshLabels(); // The 2.5D viewport subscribes to locale changes when mounted.
 }
 
 onLocaleChange(() => applyLocaleToDOM());
@@ -1770,7 +2086,7 @@ if (window.morphogemDesktop) {
   document.querySelector('#blCopyMcpConfigBtn')?.addEventListener('click', openAiSettings);
 
   desktopBridge.onWorkspaceMode?.(mode => {
-    canvasCtrl.setWorkspaceMode(mode === 'viewport' ? 'viewport' : 'canvas');
+    canvasCtrl.setWorkspaceMode(mode === 'viewport' || mode === 'viewport2d' ? mode : 'canvas');
   });
 
   const blenderTopBtn = document.querySelector('#topDesktopBlenderBtn');
@@ -1780,7 +2096,12 @@ if (window.morphogemDesktop) {
   function renderDesktopTopbarState(st) {
     if (!st) return;
     lastDesktopState = st;
-    viewportCtrl?.setDesktopHidden?.(st.activeTab === 'tripo');
+    const hidden = st.activeTab === 'tripo';
+    viewportCtrl?.setDesktopHidden?.(hidden);
+    if (desktopTabHidden !== hidden) {
+      desktopTabHidden = hidden;
+      syncViewport2D();
+    }
     if (blenderTopBtn) {
       blenderTopBtn.hidden = false;
       if (st.blenderFound) {
@@ -1878,6 +2199,9 @@ async function switchProject(load, successMessage, {fresh = false, recent = fals
     canvasCtrl.render();
     canvasCtrl.fitCanvas();
     void viewportCtrl.sync();
+    viewport2DCtrl?.destroy();
+    viewport2DCtrl = null;
+    syncViewport2D();
     void agyUiCtrl?.refreshSessions?.();
     if (project.projectGroupId || project.skillSnapshot?.length) {
       void fetch('/api/project-skills', {
