@@ -19,7 +19,7 @@ import {stageRubric,evaluateBlindCriticResponse} from '../scripts/agent-critic.m
 import {digest} from '../scripts/master-schema.mjs';
 import {readReceipt,verifyJoin} from '../scripts/agent-route.mjs';
 import {detectResumableParallelBatch,mirrorPlacement,runParallelParts,runPartPool} from '../scripts/agent-parallel.mjs';
-import {beforeBuild,qualityPrompt,readPolicy,requiredAudits,writeStageAudit} from '../scripts/agent-quality.mjs';
+import {beforeBuild,qualityPrompt,readPolicy,requiredAudits,resolveQuality,writeStageAudit} from '../scripts/agent-quality.mjs';
 import {createStudioWorkers, formatBuilderRepairNote} from '../scripts/agent-studio-workers.mjs';
 import {agentCommand,readSelection,checkpoint} from '../scripts/blender-agent.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
@@ -621,7 +621,10 @@ test('project build queue cancels waiting tasks, rejects changed inputs and rele
 });
 
 test('real Blender: two concurrent part pipelines join once and publish one final asset',{skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
-  const {job,record,dir,projectPath}=await fixture(t);
+  // This offline builder has a flat swatch and no material repair provider.
+  // Exercise a project-specific target and recheck the same evidence at the default.
+  const {job,record,dir,projectPath,settings}=await fixture(t,{parts:2,materialThreshold:75});
+  const materials=new Map();
   const {findVisionLauncher}=await import('../server/server-blender.mjs');
   const {python,bootstrap}=await findVisionLauncher();
   // A unit cube projects to the same square on every orthographic axis.
@@ -670,7 +673,9 @@ test('real Blender: two concurrent part pipelines join once and publish one fina
       generateImage:async()=>{throw Error('Offline fixture: no image provider');}
     });
     else if (current.stage==='coloring') {
-      await agentCommand(dir,run,'material');
+      assert.equal((await readPolicy(folder,run)).materialThreshold,settings.materialThreshold);
+      const material=await agentCommand(dir,run,'material');
+      materials.set(partId,material.id);
       order.push('end');
     } else {
       order.push('start');
@@ -683,6 +688,19 @@ test('real Blender: two concurrent part pipelines join once and publish one fina
     return {response:'built',conversationId:partId};
   }});
   const batch=await runStudio(dir,job,workers);
+  assert.equal(materials.size,2);
+  for (const id of materials.values()) {
+    const receipt=await readReceipt(dir,id);
+    const configured=await resolveQuality(dir,receipt,settings);
+    const standard=await resolveQuality(dir,receipt,modelSettings());
+    assert.equal(configured.target,75);
+    assert.ok(configured.passed && configured.effectiveScore>=75);
+    assert.equal(standard.target,90);
+    assert.equal(standard.scriptScore,configured.scriptScore);
+    assert.equal(standard.corruptAudit,false);
+    if (standard.effectiveScore<90) assert.equal(standard.passed,false);
+    t.diagnostic(`Material ${configured.effectiveScore}/100 · project 75: ${configured.passed} · default 90: ${standard.passed}`);
+  }
   const join=JSON.parse(await fs.readFile(path.join(dir,'join.json'),'utf8'));
   join.parts[1].position=[1,0,0];
   assert.equal((await job.fanOut(batch,join.parts)).phase,'join');
