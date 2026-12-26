@@ -411,7 +411,8 @@ test('5 isolated agy CLI sessions persist distinct conversationIds, reuse --conv
     // 1. Capabilities & agy status
     const cap = await (await fetch(`${srv.url}/api/capabilities`, {headers: baseHeaders})).json();
     assert.equal(cap.ok, true);
-    assert.equal(cap.version, '2.6.0-beta.1');
+    const pkg=JSON.parse(await fs.readFile(new URL('../package.json',import.meta.url),'utf8'));
+    assert.equal(cap.version,pkg.version);
     assert.equal(cap.agyCliAvailable, true);
     assert.deepEqual(cap.agyStages, AGY_STAGE_IDS);
 
