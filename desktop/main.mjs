@@ -1810,7 +1810,13 @@ app.whenReady().then(async () => {
         upload.files = transfer.files;
         upload.dispatchEvent(new Event('change'));
         for (let i=0;i<80 && !picker.querySelector('img').naturalWidth;i++) await new Promise(r=>setTimeout(r,50));
-        if (flow.hidden || picker.querySelector('img').naturalWidth !== 64 || picker.querySelector('img').naturalHeight !== 64) throw Error('Reference preview failed');
+        const preview = picker.querySelector('img');
+        if (flow.hidden || preview.naturalWidth !== 64 || preview.naturalHeight !== 64) {
+          throw Error('Reference preview failed ' + JSON.stringify({
+            hidden: flow.hidden, width: preview.naturalWidth, height: preview.naturalHeight,
+            disabled: picker.querySelector('[data-choose]').disabled, toast: document.querySelector('#studioToast')?.textContent
+          }));
+        }
         document.getElementById('agyDrawerCloseBtn').click();
         toggle();
         return flow.hidden && drawer.hidden && cards().length === 1 && cards()[0].querySelector('[name=parts]').value === '8';

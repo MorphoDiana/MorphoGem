@@ -828,7 +828,10 @@ export function openAiConfig(opts = {}) {
     const rows = el('div');
     function draw() {
       rows.replaceChildren();
-      if (!order.length) rows.append(el('small', tr('默认：当前 Codex / agy 优先，限额时使用匹配的已启用生图 API。', 'Default: current Codex / agy, then its matching enabled image API on capacity errors.')));
+      if (!order.length) rows.append(el('small', tr(
+        '留空时，主控仅使用首个已启用且配置完整的 HTTPS 生图 API。要用 Codex 或 agy 生图，请在此添加。',
+        'With no order set, Master uses only the first enabled, configured HTTPS image API. Add Codex or agy here to use it for images.'
+      )));
       order.forEach((key, i) => {
         const row = el('div', null, 'aic-row');
         row.append(el('span', `${i + 1}. ${choices.get(key) || tr('渠道不可用', 'Channel unavailable')}`));
