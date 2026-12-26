@@ -10,8 +10,8 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {registerHooks} from 'node:module';
 import {AnimationMixer,Vector3} from '../public/vendor/three.module.js';
-import {jointTestMotion} from '../public/workshop-motion.mjs';
-import {transferClip} from '../public/character-player-data.mjs';
+import {jointTestMotion,referenceFigure} from '../public/workshop-motion.mjs';
+import {applyPreset,capturePreset,transferClip} from '../public/character-player-data.mjs';
 import {createWorkshopJobs} from '../server/server-workshop-jobs.mjs';
 import {findBlender} from '../server/server-blender.mjs';
 import {validateJointPlan} from '../server/workshop-rig.mjs';
@@ -202,7 +202,7 @@ test('Workshop freezes the approved group, hashes input, and never reruns interr
 });
 
 const blender = await findBlender();
-test('HTTP workshop admission reads the original project group and requires one explicit model confirmation',async t=>{
+test('HTTP workshop admission reads the original project group and requires a single-call header',async t=>{
   const {startMorphoGemServer} = await import('../server.mjs');
   const directory = await fs.mkdtemp(path.join(os.tmpdir(),'workshop-http-'));
   const previous = process.env.MORPHOGEM_USERDATA_DIR;
@@ -227,6 +227,8 @@ test('HTTP workshop admission reads the original project group and requires one 
     // Invalid motion data is intentional. This test cannot call an actual provider.
     body:'{}'});
   assert.equal((await request({},false)).status,403);
+  assert.equal((await request({kind:'expression'},false)).status,403);
+  assert.equal((await request({kind:'rig',profile:'agent'},false)).status,403);
   assert.equal((await request({groupId:'sibling'})).status,409);
   assert.equal((await request({projectId:'another-project'})).status,409);
   const r=await request({});
@@ -241,6 +243,45 @@ test('HTTP workshop admission reads the original project group and requires one 
     await wait(10);
   }
   assert.fail('Malformed motion should have been rejected before a model call');
+});
+
+test('Expression planner uses only submitted targets, restores the JSON preset and rejects malformed weights',async t=>{
+  const url = new URL('../public/vendor/three.module.js',import.meta.url).href;
+  const hooks = registerHooks({resolve(id,ctx,next){
+    return id==='three' ? {url,shortCircuit:true} : next(id,ctx);
+  }});
+  const {parseCharacterAsset}=await import('../public/character-player.mjs').finally(()=>hooks.deregister());
+  const actor=await parseCharacterAsset({name:'practice.glb',bytes:referenceFigure()});
+  const keys=actor.morphs.map(m=>m.key);
+  const modelId='model-'+'1'.repeat(64);
+  let weights=[[1,.7],[0,.2]];
+  const prompts=[];
+  const h=await harness(t,workshopHandlers({
+    tracks:async()=>({master:{track:'cli'}}),
+    cli:async(_,prompt)=>{prompts.push(prompt);return JSON.stringify({weights});},
+  }));
+  const submit=overrides=>h.submit('expression','smile.json',JSON.stringify({
+    modelId,keys,prompt:'gentle smile',...overrides,
+  }));
+  const id=await submit();
+  const job=await h.until(id);
+  assert.equal(job.status,'completed',JSON.stringify(job));
+  assert.equal(prompts.length,1);
+  assert.match(prompts[0],/gentle smile/);
+  assert.match(prompts[0],/Blink/);
+  assert.match(prompts[0],/Smile/);
+  assert.equal(prompts[0].includes(modelId),false);
+  await h.restart();
+  const result=await h.request('/'+id+'/result');
+  assert.deepEqual(result,{modelId,weights:{[keys[0]]:.2,[keys[1]]:.7}});
+  assert.equal(applyPreset(actor.morphs,result.weights),2);
+  assert.deepEqual(capturePreset(actor.morphs),result.weights);
+  for (const invalid of [{modelId:'other'}, {keys:[]},{keys:[keys[0],keys[0]]},{keys:['unknown']}])
+    assert.equal((await h.until(await submit(invalid))).status,'failed');
+  assert.equal(prompts.length,1);
+  for (weights of [[],[[1,.7],[1,.1]],[[2,.1]],[[1,'0']],[[0,-.5]],[[1,1.1]]])
+    assert.equal((await h.until(await submit())).status,'failed');
+  assert.equal(prompts.length,7);
 });
 
 test('Planner sees only approved, matching group and stage and rechecks before inference',async t=>{

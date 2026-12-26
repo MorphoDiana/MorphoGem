@@ -47,6 +47,21 @@ async function runBatch(c,args) {
   return c.runOperation(r.operation.operationId);
 }
 
+test('configured part count is binding before committing either a plan or a BOM revision',async t=>{
+  const c=await fixture(t,{settings:{parts:2,hardSurfaceColoring:'blender',topology:'quad',faces:2000}});
+  failure(await c.call(request('plan',plan())),'CONSTRAINT_CONFLICT');
+  assert.equal((await c.state()).activeBomId,null);
+  const valid=[part(),{...part('right'),mirrorOf:'left',mirrorAxis:'x'}];
+  failure(await c.call(request('plan',plan({target:'final',partIds:['left'],proposedBom:{parts:valid}}))),'CONSTRAINT_CONFLICT');
+  must(await c.call(request('plan',plan({target:'final',proposedBom:{parts:valid}}))));
+  const before=await c.state();
+  failure(await c.call(request('revise',{kind:'bom',baseId:before.activeBomId,parts:[part()],reason:'merge'},before.revision)),'CONSTRAINT_CONFLICT');
+  const after=await c.state();
+  assert.equal(after.activeBomId,before.activeBomId);
+  assert.equal(after.planId,before.planId);
+  assert.equal(after.meter.used.jobs,0);
+});
+
 test('P0-01 frozen schema, all ten tools and branches agree with strict Ajv2020',async ()=>{
   const spec=await fs.readFile(new URL('../docs/MASTER_AGENT_DRIVER_SPEC.zh-CN.md',import.meta.url),'utf8');
   const frozen=JSON.parse(spec.split('### 3.2')[1].split('\x60\x60\x60json')[1].split('\x60\x60\x60')[0]);
@@ -240,6 +255,22 @@ test('P0-11 primary/ruler injection, subsequent inspect, lease and image integri
     assert.throws(()=>store.issue(scope,'main',bad));
   for (let i=0;i<5;i++) second.inspect('other');
   assert.throws(()=>second.inspect('other'),{code:'BUDGET_EXHAUSTED'});
+});
+
+test('scheduler receives only the effective modeling settings together with binding instructions',async t=>{
+  const settings={parts:3,faces:9000,topology:'quad',hardSurfaceColoring:'blender',localModelingOnly:true,
+    clayThreshold:97,maxIterations:8,internalHostOption:'private'};
+  const c=await fixture(t,{settings,modelUpperBound:()=>({tokens:50,costMicros:0})});
+  const rt=createMockAgentRuntime([[start,{type:'usage',inputTokens:10,outputTokens:10,costMicros:0},end]]);
+  await c.runDecisionTurn(rt,ctx());
+  const {modelingSettings,modelingInstructions}=JSON.parse(rt.turns[0].messages.at(-1).content[0].text);
+  for (const [name,value] of Object.entries(settings)) {
+    assert.equal(modelingSettings[name],name==='internalHostOption'?undefined:value);
+  }
+  assert.match(modelingInstructions,/exactly 3 BOM entries/);
+  assert.match(modelingInstructions,/9000 polygons ±10%/);
+  assert.match(modelingInstructions,/95% quads/);
+  assert.match(modelingInstructions,/Tripo is disabled/);
 });
 
 test('P0-11 the scheduler cannot silently drop a part mask before proposing the BOM',async t=>{
@@ -560,6 +591,129 @@ test('P0-13 whole views, mirror dependency, Tripo block and limited handoff',asy
   const s=await c.state();
   assert.equal(s.pendingDecision.kind,'TRIPO_BLOCKED');
   assert.equal(s.state,'WAITING_USER');
+});
+
+test('stage review waits for every audit and mirror before advancing mixed part routes',async t=>{
+  const drafts=new Map(),jobs=[];
+  function build(j) {
+    jobs.push([j.stage,j.kind,j.partId]);
+    const result=success(j,{missingAudit:true});
+    drafts.set(result.head.id,result.head);
+    return result;
+  }
+  const c=await fixture(t,{policy:{feeAuthorized:true,confirmEachStage:true},executors:{
+    produce:build,
+    mirror:j=>({...build(j),mirroredFrom:j.sourceId}),
+    audit_only:j=>{
+      jobs.push([j.stage,j.kind,j.partId]);
+      return {ok:true,head:drafts.get(j.sourceId)};
+    },
+  }});
+  must(await c.call(request('plan',plan({proposedBom:{parts},target:'final'}))));
+  async function approve() {
+    const s=await c.state(),g=s.userGate;
+    assert.equal(s.state,'WAITING_USER');
+    assert.equal(g.decisionId,s.pendingDecision.decisionId);
+    failure(await c.call(advance(s,{until:'next_milestone'})),'APPROVAL_REQUIRED');
+    await c.deliverTrustedEvent(ui(),event('UserDecision',s.revision,{option:'approve',scope:g.kind,gateId:g.gateId,
+      decisionId:g.decisionId,authorizationId:uuid(),evidenceDigest:g.evidenceDigest,expiresAt:'2030-01-01T00:00:00Z'}));
+  }
+  for (const [stage,ids] of [
+    ['part_design',['left','body']],['part_views',['left','body']],
+    ['clay',['left','right']],['coloring',['left','right']],['material',['left','right']],
+    ['tripo_mesh',['body']],
+  ]) {
+    await approve();
+    const mirror=ids.includes('right');
+    for (const kind of mirror?['produce','audit_only','mirror','audit_only']:['produce','audit_only']) {
+      const count=jobs.length;
+      await runBatch(c,{until:'next_milestone'});
+      assert.equal(jobs.length-count,mirror?1:ids.length);
+      assert.ok(jobs.slice(count).every(([k,role])=>k===stage && role===kind));
+      if (kind!=='audit_only' || mirror && jobs.at(-1)[2]==='left') {
+        assert.equal((await c.state()).pendingDecision,null);
+      }
+    }
+    const {evidence}=(await c.state()).pendingDecision;
+    if (stage==='tripo_mesh') {
+      assert.equal(evidence.kind,'DELIVERY_READY');
+      assert.equal(evidence.phase,'join');
+    } else {
+      assert.equal(evidence.kind,'STAGE_READY');
+      assert.equal(evidence.stage,stage);
+      assert.deepEqual(evidence.affected,ids);
+      assert.deepEqual(evidence.heads.map(h=>h.partId),ids);
+      assert.ok(evidence.heads.every(h=>h.passed && h.stage===stage));
+    }
+  }
+});
+
+test('draining an audit preserves its stage gate and never repeats reviewed assembly or final jobs',async t=>{
+  const drafts=new Map(),builds=[];
+  const c=await fixture(t,{settings:{concurrency:1,hardSurfaceColoring:'blender'},
+    policy:{autoAdvance:true,confirmEachStage:true},commitPublication:()=>({digest:hash}),
+    executors:{
+      produce:j=>{
+        builds.push(j.stage);
+        const result=success(j,{missingAudit:true});
+        drafts.set(result.head.id,result.head);
+        return result;
+      },
+      audit_only:async j=>{
+        if (j.stage==='part_design' && j.partId==='b' || ['assembly','final'].includes(j.stage)) {
+          const state=await c.state();
+          must(await c.call(request('pause',{mode:'drain',reason:'stop after audit'},state.revision)));
+        }
+        return {ok:true,head:drafts.get(j.sourceId)};
+      },
+    }});
+  const wake=()=>c.wake({},{maxTurns:0});
+  async function decide(s,option) {
+    const resume=option==='resume';
+    await c.deliverTrustedEvent(ui(),event('UserDecision',s.revision,{option,scope:resume?'resume':s.userGate.kind,
+      gateId:resume?s.pauseGateId:s.userGate.gateId,decisionId:s.pendingDecision.decisionId,
+      authorizationId:uuid(),evidenceDigest:s.pendingDecision.evidenceDigest,expiresAt:'2030-01-01T00:00:00Z'}));
+    return wake();
+  }
+  must(await c.call(request('plan',plan({target:'final',proposedBom:{parts:[part('a'),part('b')]}}))));
+  let s=await c.state();
+  for (const step of ['part_design','part_views','clay','coloring','join','final','publish']) {
+    s=await decide(s,'approve');
+    if (['part_design','final','publish'].includes(step)) {
+      assert.equal(s.state,'PAUSED');
+      assert.equal(s.activeOperationId,null);
+      assert.equal(s.userGate?.kind,step==='publish'?'delivery':'stage');
+      const {gateId}=s.userGate,used=s.meter.used.jobs;
+      assert.equal((await wake()).state,'PAUSED');
+      s=await decide(s,'resume');
+      assert.equal(s.userGate.gateId,gateId);
+      assert.equal(s.meter.used.jobs,used);
+    }
+    assert.equal(s.state,'WAITING_USER');
+    const {stage,phase}=s.pendingDecision.evidence;
+    assert.equal(stage || phase,step);
+  }
+  s=await decide(s,'approve');
+  assert.equal(s.state,'COMPLETED');
+  assert.equal(s.meter.used.jobs,24);
+  assert.deepEqual(builds.slice(-2),['assembly','final']);
+});
+
+test('automatic work cannot enqueue another stage while draining or accept late cancelled results',async t=>{
+  for (const mode of ['drain','cancel']) {
+    const c=await fixture(t,{policy:{autoAdvance:true,deliveryAuthorized:true}});
+    must(await c.call(request('plan',plan())));
+    const {operation}=must(await c.call(advance(await c.state(),{until:'next_milestone'})));
+    const job=await c.claimJob(operation.operationId);
+    must(await c.call(request('pause',{mode,reason:'stop'},(await c.state()).revision)));
+    if (mode==='cancel') await assert.rejects(c.settleJob(job,success(job)),{code:'STALE_EPOCH'});
+    else await c.settleJob(job,success(job));
+    const s=await c.wake({},{maxTurns:0});
+    assert.equal(s.state,'PAUSED');
+    assert.equal(s.activeOperationId,null);
+    assert.equal(s.pendingDecision,null);
+    assert.equal(s.operations[operation.operationId].jobs.length,1);
+  }
 });
 
 test('P0-12 P0-13 delivery join/final/publish boundaries, fork and one post-delivery proposal',async t=>{

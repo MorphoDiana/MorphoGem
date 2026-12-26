@@ -855,6 +855,11 @@ export function createCharacterPlayer({root, toast = () => {}, onPreset, onJoint
   refresh();
   return {
     load, setMode,
+    expressionKeys(modelId) {
+      // A model switch can leave the previous preview visible while loading.
+      if (disposed || loading || mode !== 'expression' || activeAsset?.id !== modelId) return null;
+      return graph?.morphs.map(m => m.key) ?? null;
+    },
     dispose() {
       if (disposed) return;
       disposed = true;

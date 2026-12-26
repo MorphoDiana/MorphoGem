@@ -7,7 +7,7 @@ This guide follows the desktop app on the `dev` branch. Windows installers are a
 | Goal | Where to start |
 | --- | --- |
 | Try a moving avatar without preparing artwork | Open the empty **2.5D Live2D** viewport and choose **Load Built-in Demo Avatar**. Move the mouse to see Lumi turn and blink. |
-| Ask the AI to plan a model before building | Upload concept art, configure a vision model in **Master AI** and keep production confirmation enabled. |
+| Ask the AI to plan a model before building | Upload concept art, configure a vision model in **Master AI** and request analysis only or enable **Confirm each stage**. |
 | Delegate a 3D build | In **Unified Hybrid**, choose **Automatic build**, add the main reference and set a budget. A part mask is optional. |
 | Review views, geometry and materials one part at a time | Pick an **Advanced Nodes** template in the upper left of **Node Graph**. |
 | Produce a layered PSD or VTube Studio assets | Choose **Open Live2D nodes** in the **2.5D Live2D** viewport and follow section 5. |
@@ -49,7 +49,9 @@ Open **Node Graph → Master AI → CLI · API Keys**. The Master reads referenc
 
 1. Click **Blender** in the desktop top bar and select `blender.exe`. Return to **Dual-Track & Routing** and click **Recheck 3D Health**.
 2. Review Blender's bundled Python, the private vision pack, the RGBA sample and the isolation result. The current vision pack targets CPython 3.13 on Windows x64 (`cp313-win_amd64`). For a source build, run `node scripts/ensure-vision-pack.mjs` from the repository root to restore and verify the pack, then recheck.
-3. To review the plan first in ordinary chat, enable **Confirm BOM & cost before production**. Enter a fee cap if needed and click **Save Gate Policy**. Automatic builds have a separate authorization in the start dialog.
+3. Modeling chat advances within the authorized budget and saves the verified model by default. To review each step, select **Confirm each stage** in **CLI · API Keys** and click **Save Gate Policy**. The setting applies to new tasks. You can override it for a single run in **Automatic build**.
+
+While modeling runs, switch to **Motion**, **Expressions** or **Rig** and open the corresponding Master at the top left. Each keeps its own draft and job history. Load finished results from **Jobs**. Return to the canvas to follow the original modeling task.
 
 ## 3. Build a desk lamp in 3D
 
@@ -72,7 +74,7 @@ The USD cap covers charges the app can meter. Even with both USD and Tripo set t
 ### Review the plan first in chat
 
 1. In the default **Unified Hybrid** graph, find **Unified Model Settings**. Set **Hard-surface coloring** to **Local Blender R2P + PBR**. Try three parts for this lamp, a shade, a support arm and a base. Leave face count, topology and score targets at their defaults.
-2. Open **Master AI** and send the request below.
+2. To review every step, enable **Confirm each stage** first. Open **Master AI** and send the request below.
 
    > Model the desk lamp in the source image. First list the shade, arm and base as separate parts. Keep the pivot on the arm and the opening in the base. Use local Blender coloring for hard surfaces. Wait for my approval before building.
 

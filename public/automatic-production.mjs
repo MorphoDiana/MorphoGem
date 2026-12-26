@@ -2,7 +2,7 @@ import {tr} from './i18n.mjs';
 import {sourceNode,maskNode} from './agent-project-inputs.mjs';
 import {productionBudget,productionDefaults} from './production-budget.mjs';
 
-export function showProductionDialog({get,saveInput,pending,start,settings,toast}) {
+export function showProductionDialog({get,saveInput,pending,start,settings,toast,confirmEachStage}) {
   if (document.querySelector('#autoProductionDialog')) return;
   const projectId=get().project.id;
   const dialog=document.createElement('dialog');
@@ -18,12 +18,15 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     <div class="auto-budget-head"><strong>${tr('本次任务上限','Task limits')}</strong>
       <button class="ng-btn cyan" type="button" data-setup>${tr('模型、插件与生图设置','Models, plugins & image routes')}</button></div>
     <div class="auto-caps"></div>
+    <label class="auto-review"><input type="checkbox" name="confirmEachStage">
+      ${tr('本次任务每阶段确认','Confirm each stage for this task')}</label>
     <p class="auto-hint"></p>
     <p>${tr('美元为 0 时只用已配置的 CLI 生图。API 生图每次预留 0.50 美元。上限仅约束应用可计量的费用，订阅和平台积分另计。','At $0 only configured image CLIs are used. API images reserve $0.50 each. Only metered costs are capped. Subscriptions and credits are separate.')}</p>
     <footer><span role="status"></span><button type="submit" class="ng-btn primary">${tr('开始全自动建模','Start automatic build')}</button></footer>
   </form>`;
   const $=key=>dialog.querySelector(key);
   const form=$('form'), submit=$('[type=submit]'), status=$('[role=status]');
+  const review=form.elements.confirmEachStage;
   const urls=[],refresh=[];
   const fields={};
   const failed=new Set();
@@ -35,7 +38,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     const graph=project.nodeGraph;
     for (const update of refresh) update(graph,files);
     const required=sourceNode(graph)?.data?.image?.path;
-    submit.disabled=saving || pending() || failed.size>0 || !required || !files.has(required);
+    submit.disabled=review.disabled || saving || pending() || failed.size>0 || !required || !files.has(required);
     status.textContent=saving?tr('正在保存图片…','Saving image…'):
       failed.has('source_image')?tr('主图保存失败，请重新选择','Main reference not saved. Choose it again.'):
       failed.has('mask_ref')?tr('遮罩保存失败，请重新选择或移除遮罩','Mask not saved. Choose it again or remove it.'):
@@ -90,11 +93,14 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     fields[key]=row.querySelector('input');
   }
   function updateHint(){
+    submit.textContent=review.checked?tr('开始分阶段建模','Start staged build'):tr('开始全自动建模','Start automatic build');
     $('.auto-hint').textContent=(fields.tripo.valueAsNumber>0?
       tr('允许按工程路线将模型或图片提交给 Tripo，可能消耗积分。','Project routes may send images or models to Tripo and use credits.'):
       tr('Tripo 为 0，所有部件使用本地 Blender 建模和上色。','With Tripo set to 0, Blender models and colors every part locally.'))+' '+
-      tr('作业包含制作、审核及重试。达到上限或需要你处理时暂停。','Jobs include production, reviews and retries. The run pauses at limits or if your input is required.');
+      (review.checked?tr('确认拆件方案后开工，每个阶段通过审核后等你确认。','Approve the plan and each reviewed stage before continuing.'):
+        tr('主控自动推进并保存验收通过的成品。达到上限或遇到阻塞时暂停。','The Master advances and saves the verified result. Pauses at limits or blockers.'));
   }
+  review.onchange=updateHint;
   fields.tripo.oninput=updateHint;updateHint();
   $('[data-close]').onclick=()=>dialog.close();
   $('[data-setup]').onclick=()=>{dialog.close();settings();};
@@ -104,13 +110,24 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     const values=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.valueAsNumber]));
     if(!productionBudget(values))return;
     const brief=form.elements.brief.value.trim();
-    const message=tr('按主图及可选拆件遮罩完成全部部件的 3D 建模并自动审核交付。','Build the complete 3D model using the main reference and optional part mask. Review and deliver it automatically.');
+    const message=tr('按建模配置、主图及可选拆件遮罩完成全部部件的 3D 建模并审核交付。','Build and review all parts using the modeling settings, main reference and optional part mask.');
     submit.disabled=true;
     dialog.close();
     await start({userMessage:[message,brief].filter(Boolean).join('\n'),blenderAgent:true,forceNewSession:true,
-      autoProduction:{projectId,...values}});
+      autoProduction:{projectId,...values,confirmEachStage:review.checked}});
   };
   dialog.onclose=()=>{for (const url of urls) URL.revokeObjectURL(url);dialog.remove();};
   document.body.append(dialog);
+  review.disabled=!!confirmEachStage;
   dialog.showModal();sync();
+  if (confirmEachStage) confirmEachStage().then(value=>{
+    if(!dialog.open) return;
+    review.checked=value;
+    review.disabled=false;
+    updateHint();sync();
+  }).catch(error=>{
+    if (!dialog.open) return;
+    dialog.close();
+    toast(error.message);
+  });
 }

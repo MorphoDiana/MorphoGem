@@ -48,6 +48,7 @@ import {
   verifyGateProvenanceMonotonicity,
 } from './agent-quality.mjs';
 import {allMeshStages,modelStages,readReceipt,tripoSteps,uuid} from './agent-route.mjs';
+import {clayModelingBrief} from './agent-model-plan.mjs';
 import {createRepairTracker} from './agent-repair.mjs';
 import {createRouteRuntime,createWorkerExecutor,createPreviewStore} from '../server/server-agent-runtime.mjs';
 import {digest,guard,parseFrame,publicError} from './master-schema.mjs';
@@ -2200,8 +2201,9 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     }
     const visual=prepareWorkerReferences({stage,part,primary:references(),upstream,partMasks,source,strategy:job.strategy});
     const {blocks,guide}=visual;
-    const context={part,dimensions:part?.dimensions??(stage==='whole_views'?source.dimensions:undefined),blocks,brief:[...(guide?[guide]:[]),job.strategy||part?.description||part?.name||stage,
-      ...(job.limits?[JSON.stringify(job.limits)]:[])].join('\n'),
+    const context={part,dimensions:part?.dimensions??(stage==='whole_views'?source.dimensions:undefined),blocks,brief:[
+      stage==='clay' && clayModelingBrief(job),job.limits && JSON.stringify(job.limits),guide,job.strategy||part?.description||part?.name||stage,
+    ].filter(Boolean).join('\n'),
       repairActions:job.repairActions,previousScript:source.scriptPath?await fs.readFile(source.scriptPath,'utf8'):undefined};
     const executeRequest=send=>effect('builder-'+(++models),{modelRequests:1,tokens:builderTokenLimit,images:8},async()=>{
       return {value:await send(runtimeOptions.reserve)};

@@ -1856,6 +1856,9 @@ async function runAgentCommand(dir, run, cmd, arg, projectionViews, host) {
     ? await readManifest(draftDir,`join-${run}.json`).catch(e => { if (e.code !== 'ENOENT') throw e; }) : null;
   const progress = branch ? await refinementProgress(branch,run,current,key=>checkpoint(dir,key)) : null;
   const policy = await readPolicy(draftDir,run);
+  if (stage==='bom' && policy?.parts && manifest?.parts?.length!==policy.parts) {
+    throw Error(`拆件数不符 / Expected ${policy.parts} BOM entries, got ${manifest?.parts?.length??0}.`);
+  }
   // A replay cursor has one slot per task. A retry replaces that slot, not
   // the following task, and keeps the failed receipt available for inspection.
   const retryJob = branch?.jobs && policy && stages.includes(stage) && progress.asset?.stage===stage;

@@ -9,7 +9,7 @@ import {fileState,withProjectTransaction,registerWorkspace,withTargets} from './
 import {summarizeExportableCheckpoints,exportTraceCheckpoints,normalizeExportOptions} from '../scripts/agent-export.mjs';
 import {normalizeProportionSpec,renderProportionMannequinRgba} from '../public/proportion-mannequin.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
-import {checkpoint, meshSourceIssue, readSelection} from '../scripts/blender-agent.mjs';
+import {buildLowPoly, checkpoint, meshSourceIssue, quadIssue, readSelection} from '../scripts/blender-agent.mjs';
 import {buildAgentAsset,buildUnifiedParts} from '../scripts/agent-projection.mjs';
 import {prepareBranch, refinementSpec, refinementProgress} from '../scripts/agent-refinement.mjs';
 import {productionSettings} from '../public/production-budget.mjs';
@@ -20,7 +20,7 @@ import {stageKey,detectResumableParallelBatch} from '../scripts/agent-parallel.m
 import {validateCommittedGateSchema,computeGateTrustedHashAndDigestsFromDisk,stageAuditStatus,resolveCheckpointGateKey,effectiveAsset,qualityIssue,qualityMessage,qualityPrompt,savePolicy,stageBudget} from '../scripts/agent-quality.mjs';
 
 import {projectSettings} from '../public/agent-model-settings.mjs';
-import {planPrompt,quadPrompt,deliveryIssue,autoLowPoly,deriveLowPoly} from '../scripts/agent-model-plan.mjs';
+import {planPrompt,quadPrompt,deliveryIssue,autoLowPoly,deriveLowPoly,singlePartFinal} from '../scripts/agent-model-plan.mjs';
 
 const clayWorkflow = `First clay pass: make an Anatomy Checklist from the original art and part design, naming every required substructure and its exact count (e.g. corner turrets, courtyard buildings, barrels). Build a parametric Blockout in named object groups using blockout_zones in rulers.json when available. Match front, side and top envelopes with real 3D volume, complete counts and ≤3% proportion error before spending time on bevels or rivets.
 Hard surfaces: never stack Subdivision Surface on already beveled box housings. Keep planar faces simple and avoid hundreds of thousands of micro-triangles. Construct door frames, grooves, screen recesses and openings with Boolean cuts, inset and extrusion, or segmented shells. Never bury components inside a solid shell. Cross-check flat, raised and recessed surfaces in multiple views. Never dig a pit into a flat panel to create an edge line. Loft bases and housings from continuous profiles or align sloped seams. Avoid coplanar stacked blocks and abrupt steps.
@@ -247,7 +247,7 @@ async function graphParts(dir,components,ctx) {
 // Build the archive and selection together. Only the controller stages and
 // commits these bytes after a matching delivery decision and verification.
 export async function buildDeliveryArchive(projectPath,{workspaceKey,ctx,asset,components,partial,partsOnly,
-  taskId,operationId,projectDigest,selectionDigest,assertCurrent}) {
+  taskId,operationId,projectDigest,selectionDigest,assertCurrent},derive=buildLowPoly) {
   const dir=path.join(path.dirname(projectPath),'work','blender-agent',workspaceKey);
   const file=path.join(dir,'selected.json'),base=fileState(file);
   guard(base.hash===selectionDigest && fileState(projectPath).hash===projectDigest,'INPUT_CHANGED');
@@ -257,7 +257,17 @@ export async function buildDeliveryArchive(projectPath,{workspaceKey,ctx,asset,c
   const unified=await graphParts(dir,components,ctx);
   if (partial) delete unified.wholeViews;
   if (partial || partsOnly) return buildUnifiedParts(projectPath,{...scope,...unified});
-  return buildAgentAsset(projectPath,{...asset,...scope,unified,checkpointId:asset.id,id:'Blender-'+workspaceKey.slice(0,6)});
+  const id='Blender-'+workspaceKey.slice(0,6),settings=ctx?.state.settings;
+  const high=singlePartFinal(ctx?.state,asset)?{...asset,partId:'',partName:''}:asset;
+  let derivedLow;
+  if (settings?.lowPoly && settings.automatic && high.stage==='final' && !high.partId) {
+    assertCurrent?.();
+    const low=await derive(dir,high,settings.lowFaces,operationId,settings.topology??'auto');
+    assertCurrent?.();
+    guard(low.stage==='lowpoly' && low.parent===high.id && low.sourceHash===high.sha256,'LINEAGE_INVALID');
+    derivedLow={...low,checkpointId:low.id,id:id+'-Low'};
+  }
+  return buildAgentAsset(projectPath,{...high,...scope,unified,checkpointId:high.id,id,derivedLow});
 }
 
 // Preserve non-document ZIP entries, then validate the complete publication
@@ -318,6 +328,7 @@ export async function readBoundCheckpoint(s,h,{dir,allowMissing=false}) {
     (!h.digest || h.digest===(r.stage==='bom'?r.sha256:digest(r))),'LINEAGE_INVALID');
   if (r.stage==='bom') {
     guard(r.id===s.activeBomId,'LINEAGE_INVALID');
+    guard(s.forkScope || !s.settings.parts || r.parts.length===s.settings.parts,'CONSTRAINT_CONFLICT');
     return {a,r,q:{passed:true}};
   }
   const route=s.plan.routes[part]??[],i=route.indexOf(r.stage);
@@ -352,8 +363,9 @@ export async function readBoundCheckpoint(s,h,{dir,allowMissing=false}) {
     guard((await walkMeshLineage(dir,r.id,s.settings,parts(s))).ok,'LINEAGE_INVALID');
     guard(!r.pendingStages?.length && !r.hardVeto && !r.quality?.hardVeto && r.gatePassed!==false,'QUALITY_FAILED');
     if (modelStages.includes(r.stage)) guard(Number.isFinite(r.scriptScore??r.score),'QUALITY_FAILED');
+    if (r.stage==='clay' && s.settings.topology==='quad') guard(!quadIssue(a.topologyStats,a.faces),'QUALITY_FAILED');
     if (tripoStages.includes(r.stage)) guard(r.tripoModelId && a.texturePaths?.length && r.faces>0,'ARTIFACT_CORRUPT');
-    if (r.stage==='final') guard(!deliveryIssue({...a,partId:s.plan.partIds.length===1?'':a.partId},s.settings,!!s.forkScope),'QUALITY_FAILED');
+    if (r.stage==='final') guard(!deliveryIssue(singlePartFinal(s,a)?{...a,partId:''}:a,s.settings,!!s.forkScope),'QUALITY_FAILED');
   }
   const gate=await gateFor(dir,r,base!==s.activeBomId);
   const policy=s.inherited?.includes(r.id)?s.parentPolicyDigest:s.policyDigest;
@@ -425,9 +437,10 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
       j.taskId=s.taskId;
       j.workspaceKey=s.workspaceKey;
       j.settings=s.settings;
+      if (j.stage==='clay' && s.settings.faces) j.modelPartCount=s.bom.parts.length;
       j.strategy=s.strategies[stageKey(j.partId,j.stage)]??'';
       if (j.stage==='assembly') j.components=parts(s).map(c=>({...c,placement:s.bom.parts.find(p=>p.id===c.partId).placement??{position:[0,0,0]}}));
-    } catch (e) { guard(false,['AUDIT_INVALID','QUALITY_FAILED','INPUT_CHANGED'].includes(e.code)?e.code:'ARTIFACT_CORRUPT'); }
+    } catch (e) { guard(false,['AUDIT_INVALID','QUALITY_FAILED','INPUT_CHANGED','CONSTRAINT_CONFLICT'].includes(e.code)?e.code:'ARTIFACT_CORRUPT'); }
   }
   async function verifyJob(s,j,result,tx) {
     await liveInput(s,tx);
@@ -521,6 +534,7 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
       } catch { return []; }
     }
     if (e.kind==='WHOLE_VIEWS_READY') e.views=await shots(s.heads[e.viewId]);
+    if (e.kind==='STAGE_READY') e.renders=(await Promise.all(e.heads.slice(0,8).map(shots))).flat();
     if (e.kind==='DELIVERY_READY') {
       const list=e.candidate?[e.candidate]:e.source?[e.source]:e.components.slice(0,8).map(c=>c.head);
       e.renders=(await Promise.all(list.map(shots))).flat();

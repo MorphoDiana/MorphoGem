@@ -5,7 +5,15 @@
 
 **导航**　1 产品与决策 · 2 历史基线 · 3 控制面 · 4 状态与事务 · 5 运行时与 Worker · 6 绑定与交付 · 7 Skill · 8 交互 · 9 验收 · 10 实施与维护
 
-## 当前实现索引（2.6.0-beta.2）
+## dev3.0 主控行为
+
+新建模会话在生产意图下使用 `autoAdvance` 自动推进计划，整机全自动入口保留独立的 `automaticProduction` 预算和范围。分析请求、未授权费用、输入变更、质量失败和外部状态未知仍按原协议处理。显式旧版审批请求和已创建任务沿用对应的策略。
+
+新选项 `confirmEachStage` 默认关闭。开启后，`BOM_READY` 等待开工确认。整机视图、部件阶段和交付准备阶段分别使用 `WHOLE_VIEWS_READY`、`STAGE_READY` 和 `DELIVERY_READY`。其中 `STAGE_READY` 包含 `stage`、`affected` 和审核通过的 `heads`，同一阶段的镜像与原件合并确认。继续时发送当前 `UserDecision`，中间阶段用 `scope: stage`，最终交付用 `scope: delivery`。暂停时保留已经完成的审核。
+
+主控收到当前任务的 `modelingSettings`，宿主检查拆件数量、拓扑、成品面数和交付证据。动作、表情和绑定在 `/api/workshop/jobs` 单独调度，工坊助手不写入建模主控会话。
+
+## 实现索引（2.6.0-beta.2）
 
 | 关注点 | 代码入口与约束 |
 | --- | --- |

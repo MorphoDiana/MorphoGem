@@ -5,7 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import {startMorphoGemServer} from '../server.mjs';
-import {activeAgent,agentEnvironment,agentInvocation,cliConfig,subscriptionClient,cliCapability,resolveCliRoutes} from '../server/server-agent-config.mjs';
+import {activeAgent,agentEnvironment,agentInvocation,cliConfig,subscriptionClient,cliCapability,resolveCliRoutes,resolveTracks,trackConfig} from '../server/server-agent-config.mjs';
+import {readStageConfirmation} from '../public/ai-config.mjs';
 import {buildProviderToolSchemas} from '../scripts/master-schema.mjs';
 import {createMockAgentRuntime} from '../server/server-agent-runtime.mjs';
 import {createMasterLedger} from '../server/server-master-ledger.mjs';
@@ -30,6 +31,33 @@ async function temp(t) {
   return dir;
 }
 const noAgy = async()=>null;
+
+test('stage confirmation is opt-in, survives route updates and never falls back silently on read errors',async t=>{
+  await temp(t);
+  const request=t.mock.method(globalThis,'fetch',async (url,{body})=>{
+    assert.equal(url,'/api/ai-config');
+    const args=JSON.parse(body);
+    assert.deepEqual(args,{action:'track-config',op:'get'});
+    return Response.json(await trackConfig(args));
+  });
+  assert.equal((await resolveTracks()).confirmBeforeProduction,false);
+  assert.equal(await readStageConfirmation(),false);
+  await trackConfig({op:'save',confirmBeforeProduction:true});
+  assert.equal((await resolveTracks()).confirmEachStage,false);
+  assert.equal(await readStageConfirmation(),false);
+  await trackConfig({op:'save',confirmBeforeProduction:false,confirmEachStage:true});
+  await trackConfig({op:'save',workerRoute:{track:'cli',id:'codex'}});
+  assert.equal((await resolveTracks()).confirmEachStage,true);
+  assert.equal(await readStageConfirmation(),true);
+  await assert.rejects(trackConfig({op:'save',confirmEachStage:'false'}),/Invalid track settings/);
+  assert.equal(await readStageConfirmation(),true);
+  await trackConfig({op:'save',confirmEachStage:false});
+  assert.equal(await readStageConfirmation(),false);
+  request.mock.mockImplementation(async()=>Response.json({ok:true,confirmEachStage:'true'}));
+  await assert.rejects(readStageConfirmation());
+  request.mock.mockImplementation(async()=>Response.json({error:'offline'},{status:503}));
+  await assert.rejects(readStageConfirmation(),/offline/);
+});
 
 test('CLI defaults resolve system and local root settings after route and profile overrides',async t=>{
   const dir=await temp(t);
@@ -124,9 +152,13 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   const limits={projectId:project.id,usd:0,tripo:0,jobs:256,minutes:45};
   await assert.rejects(run({...limits,projectId:'other'}),{code:'INVALID_REQUEST'});
   await assert.rejects(run({...limits,jobs:-1}),{code:'INVALID_REQUEST'});
+  await assert.rejects(run({...limits,confirmEachStage:'false'}),{code:'INVALID_REQUEST'});
   const old=await run(undefined);
   const state=taskId=>createMasterLedger({projectDir:dir,projectId:project.id,taskId,existingOnly:true}).state();
   const previous=await state(old.taskId);
+  assert.equal(previous.policy.autoAdvance,true);
+  assert.equal(previous.policy.confirmEachStage,false);
+  assert.equal(previous.policy.deliveryAuthorized,true);
   const fresh=await run(limits);
   assert.notEqual(fresh.taskId,old.taskId);
   const s=await state(fresh.taskId);
@@ -138,12 +170,48 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   assert.equal(s.meter.limit.maxCostMicros,0);
   assert.equal(s.meter.limit.maxTripoCalls,0);
   assert.deepEqual(await state(old.taskId),previous);
+  const staged=await state((await run({...limits,confirmEachStage:true})).taskId);
+  assert.equal(staged.policy.confirmEachStage,true);
+  assert.equal(staged.policy.deliveryAuthorized,false);
+  assert.equal(staged.settings.localModelingOnly,true);
   // Exercise the production backend's first disk comparison, including the Blender-only override.
   const backend=createMasterBackend({projectPath:active.path,assertCurrent(){}});
   const ledger=createMasterLedger({projectDir:dir,projectId:project.id,taskId:fresh.taskId,existingOnly:true});
   await ledger.transaction(({s,projectTx})=>backend.checkRecovery(s,projectTx));
   await assert.rejects(ledger.transaction(({s,projectTx})=>backend.checkRecovery(
     {...s,settingsDigest:'0'.repeat(64)},projectTx)),{code:'INPUT_CHANGED'});
+});
+
+test('a new build after idle chat picks up changed project settings and review mode',async t=>{
+  const dir=await temp(t),project=createNewProject(),active={id:project.id,directory:dir,path:path.join(dir,'changed.mgem')};
+  const settings=createNode('agent_settings');
+  project.nodeGraph.nodes=[settings];
+  project.nodeGraph.edges=[];
+  const save=async()=>fs.writeFile(active.path,(await packProject(project)).bytes);
+  await save();
+  const prompts=[];
+  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},masterOptions:{
+    runtimeFactory:()=>createMockAgentRuntime([turn=>{
+      prompts.push(JSON.parse(turn.messages.at(-1).content[0].text));
+      return [{type:'start'},{type:'usage',inputTokens:1,outputTokens:1,costMicros:0},
+        {type:'end',reason:'stop',result:{role:'scheduler',text:'ok',disposition:'reply'}}];
+    }],{track:'cli'}),modelUpperBound:()=>({tokens:100,costMicros:0})}});
+  t.after(()=>mgr.close());
+  const run=userMessage=>mgr.runMasterSession({blenderAgent:true,userMessage});
+  const first=await run('hello');
+  assert.equal(prompts[0].confirmEachStage,false);
+  Object.assign(settings.params,{parts:7,concurrency:6,maxIterations:9,topology:'quad',hardSurfaceColoring:'blender'});
+  await save();
+  const second=await run('build the model');
+  assert.notEqual(second.taskId,first.taskId);
+  assert.equal(prompts[1].modelingSettings.parts,7);
+  assert.equal(prompts[1].modelingSettings.topology,'quad');
+  assert.equal(prompts[1].budget.limit.maxParallel,6);
+  assert.equal(prompts[1].budget.limit.maxAttemptsPerStage,9);
+  await trackConfig({op:'save',confirmEachStage:true});
+  const third=await run('review before continuing');
+  assert.notEqual(third.taskId,second.taskId);
+  assert.equal(prompts[2].confirmEachStage,true);
 });
 
 test('part masks reach the scheduler with their legend and invalidate changed inputs',async t=>{

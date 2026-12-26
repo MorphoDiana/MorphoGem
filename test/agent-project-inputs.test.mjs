@@ -163,8 +163,8 @@ async function exercise() {
   openDialog();
   const form=q('#autoProductionDialog form'),submit=form.querySelector('[type=submit]');
   const [refUpload,maskUpload]=form.querySelectorAll('[type=file]');
-  const {jobs,minutes,usd,tripo,brief}=form.elements;
-  check(submit.disabled && jobs.value==='256' && minutes.value==='180' && usd.value==='0' && tripo.value==='0',
+  const {jobs,minutes,usd,tripo,brief,confirmEachStage}=form.elements;
+  check(!confirmEachStage.checked && submit.disabled && jobs.value==='256' && minutes.value==='180' && usd.value==='0' && tripo.value==='0',
     'automatic defaults and required main reference');
   async function addFile(field,name) {
     const dt=new DataTransfer();
@@ -203,10 +203,11 @@ async function exercise() {
   minutes.value='120';
   usd.value='3.25';
   tripo.value='6';
+  confirmEachStage.click();
   brief.value='Red = visor';
   submit.click();
   const [run]=starts;
-  check(starts.length===1 && run.forceNewSession && run.blenderAgent && run.userMessage.includes(brief.value) &&
+  check(starts.length===1 && run.forceNewSession && run.blenderAgent && run.autoProduction.confirmEachStage && run.userMessage.includes(brief.value) &&
     run.autoProduction.projectId===project.id && run.autoProduction.jobs===320 && run.autoProduction.minutes===120 &&
     run.autoProduction.usd===3.25 && run.autoProduction.tripo===6 && !q('#autoProductionDialog[open]'),
     'launch one fresh task with project-bound limits and the mask legend');

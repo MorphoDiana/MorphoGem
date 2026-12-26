@@ -15,12 +15,23 @@ async function request(path, params, options) {
   return res;
 }
 
-export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept}) {
+export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept,acceptExpression}) {
   const toggle=document.getElementById('workshopJobs');
   const panel=document.createElement('dialog');
   panel.className='mgw-tasks';
   document.body.append(panel);
   let jobs=[], video=null, warning='', prev='', checking=false, pending=false, requestId=0;
+
+  function setJobs(next) {
+    const changed=jobs.length!==next.length || next.some((j,i)=>j.id!==jobs[i].id ||
+      j.status!==jobs[i].status || j.updatedAt!==jobs[i].updatedAt || j.progress!==jobs[i].progress);
+    jobs=next;
+    if(changed) window.dispatchEvent(new Event('morphogem-workshop-jobs-change'));
+  }
+  function masterJobs(kind) {
+    return jobs.filter(j=>j.kind===kind && (kind!=='rig' || j.profile==='agent'))
+      .map(j=>({...j,prompt:j.prompt || j.instructions || ''}));
+  }
 
   function draw() {
     const {busy,lock,rigExportInFlight,draftPending}=taskState();
@@ -57,7 +68,7 @@ export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept}) {
       if (cancel) add(card,'button',tr('取消','Cancel'),cancel);
       return card;
     };
-    if (busy) row(tr('主控','Master'),lock?.stage || label('running'),tr('在主控面板查看进度或停止。','See the Master panel for progress and stop controls.'));
+    if (busy) row(tr('建模主控','Modeling Master'),lock?.stage || label('running'),tr('在建模主控面板查看进度或停止。','See the modeling Master for progress and stop controls.'));
     if (draftPending) add(list,'p',tr('本地编辑暂存中，主控结束后自动合并。','Local edits are staged until the Master finishes.'));
     if (rigExportInFlight) row(tr('VRM 绑定导出','VRM rig export'),label('running'));
     for (const item of local) row('Live2D · '+item.label,label(item.status),
@@ -68,8 +79,8 @@ export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept}) {
     if (!count && !jobs.length && !warning) add(list,'p',tr('暂无任务','No jobs yet'));
     const current=scope();
     for (const j of jobs) {
-      const rig=j.kind==='rig';
-      const prefix=rig ? tr('绑定','Rig') : tr('动作','Motion');
+      const rig=j.kind==='rig', expression=j.kind==='expression';
+      const prefix=rig ? tr('绑定','Rig') : expression ? tr('表情','Expression') : tr('动作','Motion');
       const input=rig ? j.sourceHash?.slice(0,6) : '';
       const revisions=Array.isArray(j.skillSnapshot) && j.skillSnapshot.map(s=>s?.skillId+'@'+String(s?.version).slice(0,6)).join(', ');
       const cost=j.usage?.state==='reported' ? tr('估算费用 ','Estimated cost ')+'$'+(j.usage.costMicros/1e6).toFixed(4)
@@ -83,8 +94,13 @@ export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept}) {
       if(j.status!=='completed') continue;
       const result=async open=>{
         const res=await request('/'+j.id+'/result',{projectId:current.id});
+        if (expression && open) {
+          await acceptExpression(current,j,await res.json());
+          panel.close();
+          return;
+        }
         const file=await res.blob();
-        const name=j.name.replace(/\.[^.]+$/,'')+(rig?'-rigged':'-motion')+'.glb';
+        const name=j.name.replace(/\.[^.]+$/,'')+(expression?'-expression.json':rig?'-rigged.glb':'-motion.glb');
         if (!open) return hooks.download(file,name);
         await accept(current,rig?'model':'motion',name,new Uint8Array(await file.arrayBuffer()),true);
         panel.close();
@@ -105,13 +121,17 @@ export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept}) {
     try {
       const data=await (await request('',{projectId:current.id},{cache:'no-store'})).json();
       if (seq!==requestId || !valid(current)) return;
+      const existing=new Map(jobs.map(j=>[j.id,j]));
       for (const job of data.jobs) {
-        const prior=jobs.find(j=>j.id===job.id);
+        const prior=existing.get(job.id);
+        // Full descriptions stay in the current UI session. The job ledger
+        // still stores only the short filename for text-generated assets.
+        if (prior?.prompt) job.prompt=prior.prompt;
         if (!prior || !ongoing(prior)) continue;
         if (job.status==='completed') hooks.toast(job.name+tr(' 已完成，可从任务中心载入。',' is ready in Jobs.'),5000);
         if (job.status==='failed') hooks.toast(job.error,6000);
       }
-      jobs=data.jobs;
+      setJobs(data.jobs);
       warning='';
     } catch (err) {
       if (valid(current)) warning=err.message;
@@ -140,23 +160,26 @@ export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept}) {
   },1400);
 
   return {
-    open,draw,
+    open,draw,masterJobs,
     reset(){
       video?.controller.abort();
-      video=null; jobs=[]; warning=''; panel.close(); requestId++;
+      video=null; setJobs([]); warning=''; panel.close(); requestId++;
       draw();
       setTimeout(refresh,250);
     },
-    async submit(params,body,agent){
+    async submit(params,body,agent,{prompt,showJobs=true}={}){
       const current=scope();
       if (!valid(current)) return;
       const headers={'Content-Type':'application/octet-stream'};
       if (agent) headers['X-Workshop-Agent']='confirm-once';
       const {job}=await (await request('',{...params,projectId:current.id},{method:'POST',body,headers})).json();
       if (!valid(current)) return;
-      jobs=[job,...jobs.filter(row=>row.id!==job.id)];
+      if (prompt) job.prompt=prompt;
+      setJobs([job,...jobs.filter(row=>row.id!==job.id)]);
       requestId++;
-      open();
+      if(showJobs) open();
+      else draw();
+      return job;
     },
     async runVideo(file,run){
       if(video) throw Error(tr('本地动捕正在运行，请先等待或取消。','Wait for or cancel the current video capture.'));

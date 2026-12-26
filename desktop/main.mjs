@@ -1765,6 +1765,7 @@ app.whenReady().then(async () => {
         start?.click();
         const auto=document.querySelector('#autoProductionDialog[open]');
         const autoProductionOk=!!auto && auto.querySelectorAll('input[type=file]').length===2 &&
+          auto.querySelector('[name=confirmEachStage]')?.checked===false &&
           auto.querySelector('[name=jobs]')?.value==='256' && auto.querySelector('[name=usd]')?.value==='0' &&
           auto.querySelector('[name=tripo]')?.value==='0' && !!auto.querySelector('[type=submit]')?.disabled;
         auto?.close();
@@ -2544,17 +2545,33 @@ app.whenReady().then(async () => {
           }
           return false;
         };
+        const modeling = document.getElementById('agySessionsDrawer');
+        if (modeling.hidden) document.getElementById('ngAgySessionsBtn').click();
+        const composer = document.getElementById('agyFollowupInput');
+        composer.value='modeling draft';
+        const drawer = document.getElementById('workshopMasterDrawer');
+        const draft = drawer.querySelector('textarea');
         tab('motion');
         const playable = await ready('canvas') && await ready('.mgcp-exports');
+        if (!draft.offsetWidth || draft.disabled || composer.offsetWidth || drawer.hidden) return false;
+        draft.value='motion draft';
+        draft.dispatchEvent(new Event('input'));
         tab('rig');
+        if (draft.value || !draft.offsetWidth) return false;
         const inspect = await ready('.mgcp-bone');
         tab('expression');
+        if (draft.value || !draft.offsetWidth) return false;
         const morphs = await ready('.mgcp-morph input[type=range]');
+        tab('motion');
+        if (draft.value!=='motion draft') return false;
+        document.getElementById('workshopMasterToggle').click();
+        if (draft.offsetWidth) return false;
         document.querySelector('#workshopJobs').click();
         const tasks = !!document.querySelector('.mgw-tasks[open]');
         document.querySelector('#workshopJobs').click();
         tab('canvas');
-        return playable && inspect && morphs && tasks && document.getElementById('characterWorkshop').hidden;
+        return playable && inspect && morphs && tasks && document.getElementById('characterWorkshop').hidden &&
+          composer.offsetWidth>0 && composer.value==='modeling draft';
       })()`);
       const sessRes = await fetch(`${workbenchSrv.url}/api/session`, { headers: { host: new URL(workbenchSrv.url).host } });
       const sessJson = await sessRes.json();

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {estimateProduction} from '../public/production-budget.mjs';
+import {masterModelingContext} from '../scripts/agent-model-plan.mjs';
 import {artifactCheckpoint,recordArtifact,validateArtifactMetadata} from '../scripts/agent-artifacts.mjs';
 import {partStageSequence,tripoSteps,bindingProof,assertBindingProof,boundHead} from '../scripts/agent-route.mjs';
 import {pendingPublication,assertProjectWritable,clearPublication,commitPublication,stagePublication,bindingContext,resolveWorkspace,currentWorkspace,recoverPublicationBarrier,
@@ -50,8 +51,11 @@ function failedRepairHeads(s) {
     s.audits[h.id]==='failed' && s.bindings[stageKey(h.partId,h.stage)]===h.id);
 }
 
-export function automaticInstructions(s) {
+export function automaticInstructions(s,fullBuild=true) {
   const common='Host advances approved stages, independent audits and final delivery. Never retry an uncertain external operation.';
+  if (!fullBuild && !s.plan) return {instruction:'Answer questions directly. Use analysis_only for requests to review a proposal first. '+
+    'For production, inspect the references and call master_plan with proposedBom, bomConfirmation auto and the supplied budget. '+
+    'For a complete build include all parts, required whole views and target final. The host handles stage confirmation when enabled. '+common};
   if (!s.plan) return {instruction:'Inspect the primary reference, any part mask and required ruler. Call master_plan with proposedBom, all parts (omit partIds), target final, wholeViews required, intent production, bomConfirmation auto and the supplied budget unchanged. '+common};
   if (!repairDecision(s))
     return {instruction:'Continue the existing plan within its budget and allowed actions. Respect any approval gates. '+common};
@@ -102,7 +106,10 @@ export function createMasterController(options) {
   const {projectDir,projectId,taskId,settings={},policy={},uuid=randomUUID,now=Date.now,
     inputs=[],executors={},skills=[],authorize=()=>true}=options;
   const registry=options.skillStore??createProjectSkills({projectDir,projectId,projectGroupId:options.projectGroupId,now});
-  const automatic=policy.automaticProduction===true && policy.deliveryAuthorized===true;
+  const automatic=policy.automaticProduction===true && (policy.deliveryAuthorized===true || policy.confirmEachStage===true);
+  // Chat may delegate a limited production target without opting into a full build.
+  const autoAdvance=automatic || policy.autoAdvance===true;
+  const confirmEachStage=policy.confirmEachStage===true;
   const hostWake=Symbol('production wake');
   const catalog=()=>[...registry.catalog(),...skills].filter(item=>
     !item.stage || item.stage.some(stage=>stage!=='rigging' && stage!=='motion'));
@@ -170,7 +177,7 @@ export function createMasterController(options) {
   }
   function handoff(tx,evidence,reasons,events,operationId=null) {
     const {s}=tx;
-    const affected=evidence.kind==='BOM_READY' ? evidence.parts.map(p=>p.id) :
+    const affected=evidence.kind==='BOM_READY' ? evidence.parts.map(p=>p.id) : evidence.affected ||
       evidence.failed || (evidence.partId ? [evidence.partId] : s.plan?.partIds || []);
     const allowed=['inspect','revise','pause'];
     if (evidence.phase==='publish') allowed.push('verify');
@@ -186,7 +193,10 @@ export function createMasterController(options) {
     if (evidence.requiresConfirmation) {
       for (const reason of s.confirmationReasons) gate(s,reason.kind,reason.question);
     }
-    if (evidence.phase==='publish' && (!policy.deliveryAuthorized || options.requireUserDelivery)) gate(s,'delivery','确认发布当前交付候选？');
+    if (confirmEachStage && allowed.includes('advance') &&
+        ['STAGE_READY','WHOLE_VIEWS_READY','DELIVERY_READY'].includes(evidence.kind))
+      gate(s,'stage','本阶段已通过审核，确认继续？');
+    if (evidence.phase==='publish' && (confirmEachStage || !policy.deliveryAuthorized || options.requireUserDelivery)) gate(s,'delivery','确认发布当前交付候选？');
     if (s.state!=='RECOVERING' && evidence.kind==='TRIPO_BLOCKED' && (evidence.mayCharge || evidence.login==='required')) gate(s,'fee','请核验远端状态和费用授权。');
     decision.requiresUser=!!s.userGate;
     const ref=tx.put(evidenceRecord(s,evidence));
@@ -223,7 +233,7 @@ export function createMasterController(options) {
     estimate.availableJobs=Math.max(0,s.meter.limit.maxJobs-s.meter.used.jobs-s.meter.reserved.jobs);
     estimate.jobsShortfall=Math.max(0,estimate.jobs-estimate.availableJobs);
     if (!(s.startApproved && s.productionApprovedBom===s.activeBomId && intent==='production') &&
-        (s.reviewRequested || settings.confirmBeforeProduction || policy.confirmBeforeProduction || intent==='analysis_only' ||
+        (confirmEachStage || s.reviewRequested || settings.confirmBeforeProduction || policy.confirmBeforeProduction || intent==='analysis_only' ||
          bomConfirmation==='required' || policy.userRequestedReview))
       reasons.push({kind:'production',question:'确认当前拆件方案并开始生产？'});
     if (ambiguities.length || policy.unresolvedAmbiguity) reasons.push({kind:'clarify',question:'请先澄清拆件歧义。'});
@@ -235,6 +245,10 @@ export function createMasterController(options) {
   }
   function planFor(a,parts,routeSettings=settings,s) {
     const ids=parts.map(p=>p.id),partIds=a.partIds || ids;
+    if (parts.length && routeSettings.parts && !s?.forkScope) {
+      guard(parts.length===routeSettings.parts,'CONSTRAINT_CONFLICT');
+      if (a.target==='final') guard(partIds.length===parts.length,'CONSTRAINT_CONFLICT');
+    }
     guard(!a.partIds || subset(a.partIds,ids),'ROUTE_INVALID');
     guard(a.wholeViews!=='skip' || (policy.allowSkip!==false && a.target!=='whole_views'),'ROUTE_INVALID');
     const routes=Object.fromEntries(parts.map(p=>{
@@ -415,7 +429,7 @@ export function createMasterController(options) {
     const failed=s.operations[failure?.operationId];
     const overLimit=exceedsWorkerLimits(s.meter);
     const activeJobs=s.operations[s.activeOperationId]?.jobs??[];
-    const progress=ctx.trusted && automatic ? {
+    const progress=ctx.trusted && autoAdvance ? {
       stages:activeJobs.filter(j=>j.status==='running').map(({stage,kind,partId})=>({stage,kind,partId})),
       imageRequests:Object.values(s.externalEffects).filter(e=>
         /^image(?:_cli)?-\d+$/.test(e.step) && ['settled','failed'].includes(e.status)).length,
@@ -429,7 +443,8 @@ export function createMasterController(options) {
         return limit>0 && s.meter.used[name]>=limit;
       })) issue='task';
     }
-    return {state:s.state,automaticProduction:automatic,pendingReasons:s.pendingReasons,
+    return {state:s.state,automaticProduction:automatic,autoAdvance,confirmEachStage,pendingReasons:s.pendingReasons,
+      ...(ctx.trusted && {modelingSettings:masterModelingContext(s.settings,!!s.forkScope).modelingSettings}),
       ...(progress && {productionProgress:progress,budgetIssue:issue}),
       blockedStages:failed?.jobs.filter(j=>j.status==='failed').map(j=>({stage:j.stage,partId:j.partId,code:j.errorCode}))??[],
       inputVersion:s.inputVersion,inputDigest:s.inputDigest,observedDigest:s.observedDigest,
@@ -650,14 +665,14 @@ export function createMasterController(options) {
       const partIds=a.partIds || s.plan.partIds;
       guard(subset(partIds,s.plan.partIds) && (!ctx.allowedIds || subset(partIds,ctx.allowedIds)),'SCOPE_DENIED');
       // Avoid paying for upstream images when the approved cloud route cannot finish.
-      if (automatic && decision?.kind==='BOM_READY') {
+      if (autoAdvance && decision?.kind==='BOM_READY') {
         const available=s.meter.limit.maxTripoCalls-s.meter.used.tripoCalls-s.meter.reserved.tripoCalls;
         guard((decision.evidence.estimate?.tripoCalls??0)<=available,'BUDGET_EXHAUSTED');
       }
       guard(await options.preflight?.(s)!==false,'BLENDER_REQUIRED');
       const grantedJobs=Math.min(a.maxJobs,s.meter.limit.maxJobs-s.meter.used.jobs-s.meter.reserved.jobs);
       guard(grantedJobs>0 && s.meter.used.activeMs<s.meter.limit.maxActiveMs,'BUDGET_EXHAUSTED');
-      const op={operationId:uuid(),state:'accepted',partIds,epoch:s.epoch,until:a.until,grantedJobs,claimed:0,
+      const op={operationId:uuid(),state:'accepted',partIds,epoch:s.epoch,until:confirmEachStage?'one_stage':a.until,grantedJobs,claimed:0,
         headIds:[],closed:false,phase:decision?.evidence.phase ?? null};
       if (op.phase) guard(partIds.length===s.plan.partIds.length,'SCOPE_DENIED');
       // A failed or unaudited root stage still belongs to its original, separately granted phase.
@@ -784,7 +799,7 @@ export function createMasterController(options) {
       guard(s.state==='DECISION' && decision?.evidence.phase==='publish' &&
         decision.evidence.candidate.id===head.id && decision.evidenceDigest===a.evidenceDigest &&
         evidenceDigest(s,decision.evidence)===a.evidenceDigest,'STALE_DECISION');
-      guard((policy.deliveryAuthorized && !options.requireUserDelivery) || s.deliveryApproval===a.evidenceDigest,'APPROVAL_REQUIRED');
+      guard((policy.deliveryAuthorized && !confirmEachStage && !options.requireUserDelivery) || s.deliveryApproval===a.evidenceDigest,'APPROVAL_REQUIRED');
     } else guard(a.evidenceDigest===evidenceDigest(s,head),'STALE_DECISION');
     const checks=[{name:'head',passed:head.passed},...(await options.verify?.(s,head,a.scope,tx.projectTx) || [])];
     const pending=delivery ? [...decision.evidence.pending,...(head.pendingStages??[])] : [];
@@ -812,7 +827,8 @@ export function createMasterController(options) {
     if (delivery && passed) {
       guard(options.buildPublication || options.commitPublication,'INVALID_STATE');
       // Bind the explicit delegation to this exact, freshly verified publication.
-      if (automatic && !options.requireUserDelivery) s.deliveryApproval=decision.evidenceDigest;
+      if (autoAdvance && policy.deliveryAuthorized && !confirmEachStage && !options.requireUserDelivery)
+        s.deliveryApproval=decision.evidenceDigest;
       if (options.buildPublication) {
         const operationId=deterministicId([taskId,meta.idempotencyKey,meta.requestDigest]);
         const built=await options.buildPublication(s,decision,{taskId,operationId,tx:tx.projectTx});
@@ -1134,7 +1150,7 @@ export function createMasterController(options) {
       await child.transaction(({s,commit})=>{
         if (s.historyRef) return;
         s.forkScope={partIds:fork.partIds,sequence:fork.sequence,wholeViews:parent.plan.wholeViews};
-        s.policy={...parent.policy,feeAuthorized:false,deliveryAuthorized:false};
+        s.policy={...parent.policy,automaticProduction:false,autoAdvance:false,feeAuthorized:false,deliveryAuthorized:false};
         s.policyDigest=digest(s.policy);
         s.settings=parent.settings;
         s.settingsDigest=parent.settingsDigest;
@@ -1244,7 +1260,6 @@ export function createMasterController(options) {
         if (bounds && job.kind!=='audit_only') {
           const {sources,...limits}=bounds;
           job.limits=limits;
-          if (limits.maxFaces) job.settings={...s.settings,faces:limits.maxFaces};
         }
         if(options.prepareTicket) options.prepareTicket(job,s);
         const branch=s.branches[stageKey(job.partId,job.stage)] ??= {partId:job.partId,runId:uuid(),sequence:[job.stage],
@@ -1259,7 +1274,7 @@ export function createMasterController(options) {
         actual.status='failed'; actual.errorCode=e.code; op.closed=true;
         if (e.code==='BUDGET_EXHAUSTED' && e.field==='stage_attempts') {
           actual.budgetIssue='stage';
-          if (automatic) s.pauseMode??='drain';
+          if (autoAdvance) s.pauseMode??='drain';
         }
         const events=[],wake=await finish(tx,op,events);
         commit(e.code==='BUDGET_EXHAUSTED'?'BudgetExhausted':'JobBlocked',true,{operationId,wake},events);
@@ -1649,8 +1664,10 @@ export function createMasterController(options) {
           v:1,inputs:view.inputs,remaining:view.remaining(),revision:s.revision,decision,
           ...(view.inputs.some(i=>i.role==='mask_ref') && {imageOrder:[...view.injected]}),
           message:s.messages?.[wake?.eventId] ?? null,scope:ctx.scope,planId:s.planId,taskState:s.state,
-          ...(automatic && {productionMode:'automatic',localModelingOnly:!!s.settings.localModelingOnly,
-            ...automaticInstructions(s)}),
+          ...masterModelingContext(s.settings,!!s.forkScope),
+          confirmEachStage,
+          ...(autoAdvance && !s.forkScope && {productionMode:automatic?'automatic':'guided',localModelingOnly:!!s.settings.localModelingOnly,
+            ...automaticInstructions(s,automatic)}),
           target:s.target,plan:promptPlan,skillIndex:skillIndex(catalog()),heads:Object.values(s.bindings).map(id=>s.heads[id]),
           budget,remainingBudget,gate:s.userGate,refinement:s.forkScope??null,observedDigest:s.observedDigest,
           intent:s.startApproved?'production':s.intent??policy.intent,history:s.historyRef?.reason??null,
@@ -1691,7 +1708,7 @@ export function createMasterController(options) {
           const action=event.name.slice(7);
           const result=await handle({...ctx,blocks,toolName:event.name,action},event.args);
           if (!reads.includes(action)) repair=undefined;
-          if (automatic && action==='revise' && result.ok && !result.replayed && result.revision===s.revision+1 &&
+          if (autoAdvance && action==='revise' && result.ok && !result.replayed && result.revision===s.revision+1 &&
               wake?.scope==='production' && wake.decisionId && wake.decisionId===s.pendingDecision?.decisionId &&
               allowed.includes('advance') && !ctx.allowedIds && !s.revisionOnly && s.plan && repairDecision(s)) {
             const {args:a}=normalizeAdapterEnvelope({projectId,taskId,action},event.args);
@@ -1774,14 +1791,17 @@ export function createMasterController(options) {
   // An explicitly delegated production run only needs the model for planning and repairs.
   // Handle routine handoffs through the normal revision, audit and publication checks.
   async function continueProduction(s) {
-    if (!automatic || !s.plan || !s.activeBomId || s.forkScope || s.userGate || s.pauseMode ||
-        s.revisionOnly || s.inputApproval || s.inputDigest!==s.observedDigest || s.target!=='final' ||
+    if (!autoAdvance || !s.plan || !s.activeBomId || s.forkScope || s.userGate || s.pauseMode ||
+        s.revisionOnly || s.inputApproval || s.inputDigest!==s.observedDigest || s.target==='bom' ||
         !['READY','DECISION'].includes(s.state) || s.intent!=='production' ||
         s.wakeQueue.some(w=>w.status==='claimed' || w.status==='pending' && s.messages?.[w.eventId])) return false;
     const d=s.pendingDecision;
     const w=s.wakeQueue.find(w=>w.status==='pending' && w.scope==='production' &&
       (w.decisionId ? w.decisionId===d?.decisionId : !!w.operationId || !!w.eventId));
-    if (!w || (d && !['BOM_READY','WHOLE_VIEWS_READY','DELIVERY_READY'].includes(d.kind))) return false;
+    if (!w || (d && !['BOM_READY','WHOLE_VIEWS_READY','STAGE_READY','DELIVERY_READY'].includes(d.kind))) return false;
+    // A limited image request ends at the requested stage. Never spin on an empty operation.
+    if (!d && ['part_design','part_views'].includes(s.target) &&
+        s.plan.partIds.every(id=>boundHead(s,id,s.target)?.passed)) return false;
     const publish=d?.evidence.phase==='publish';
     const action=publish?'verify':'advance';
     if (d && !d.allowed.includes(action)) return false;

@@ -4,11 +4,38 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import {unpackProject} from '../public/mgem-project.mjs';
-import {highModels,isQuadTopology,projectSettings,QUAD_MIN_PCT} from '../public/agent-model-settings.mjs';
+import {highModels,isQuadTopology,modelSettings,projectSettings,QUAD_MIN_PCT} from '../public/agent-model-settings.mjs';
 import {buildLowPoly,checkpoint,quadIssue} from './blender-agent.mjs';
 import {publishAgentAsset} from './agent-projection.mjs';
 
 export const quadPrompt = `Quad topology: ≥${QUAD_MIN_PCT}% quads, 0 N-gons. Use even segment counts for rings and bevels, ao.cap_ring_quads or quad_caps=True, ao.add_quad_sphere and ao.quadrangulate_bmesh. Clean up Boolean N-gons. Check receipt.json topologyStats against geometry/scene_bounds.json (total_faces, quad_faces, tri_faces, ngon_faces, quad_pct) after FBX export.`;
+
+// Only forward project modeling fields. Runtime policies and unrelated host
+// options can coexist in the controller's settings object.
+export function masterModelingContext(settings={},refining=false) {
+  const cfg={topology:'auto',...modelSettings(settings),localModelingOnly:settings.localModelingOnly===true};
+  const rules=['Honor modelingSettings throughout planning, revisions and repairs. Blank targets are automatic.'];
+  if (refining) rules.push('Preserve the existing BOM. Work only on the authorized parts and stages.');
+  else if (cfg.parts) rules.push(`Use exactly ${cfg.parts} BOM entries, including mirrored instances. Keep that count on every BOM revision.`);
+  if (cfg.faces) rules.push(`The whole high model must have ${cfg.faces} polygons ±10% across all instances. Allocate geometry across parts.`);
+  if (isQuadTopology(cfg)) rules.push(`Use ≥${QUAD_MIN_PCT}% quads and zero N-gons for Blender meshes.`);
+  rules.push(cfg.localModelingOnly?'Use local Blender for all parts. Tripo is disabled for this task.':
+    `Classify surfaces accurately. Organic parts use Tripo. Hard surfaces use Blender clay with ${cfg.hardSurfaceColoring} coloring.`);
+  if (cfg.lowPoly) rules.push(`Preserve the high model. The host derives a separate low model ${cfg.automatic?'at whole-model delivery':'on manual request'}.`);
+  return {modelingSettings:cfg,modelingInstructions:rules.join(' ')};
+}
+
+export function clayModelingBrief({settings={},modelPartCount,limits={}}) {
+  const lines=[];
+  if (settings.faces && modelPartCount) {
+    const share=Math.round(settings.faces/modelPartCount);
+    const target=Math.max(limits.minFaces??1,Math.min(share,limits.maxFaces??Infinity));
+    lines.push(`Whole high model: ${settings.faces} polygons ±10% across ${modelPartCount} BOM entries including mirrors. Aim for about ${target} exported polygons on this part. Respect per-part limits and use geometry for visible detail.`);
+  }
+  if (isQuadTopology(settings)) lines.push(`The host checks ≥${QUAD_MIN_PCT}% quads and zero N-gons after export. Use even segment counts for rings and bevels. Clean up Boolean N-gons.`);
+  if (settings.clayThreshold) lines.push(`Required clay score: ${settings.clayThreshold}/100.`);
+  return lines.join('\n');
+}
 
 export function planPrompt({parts,faces,lowPoly,automatic,topology},refining) {
   const lines = [
@@ -50,7 +77,13 @@ export function autoLowPoly(settings,asset,run,goalStatus) {
     asset?.stage === 'final' && !asset.partId && asset.createdBy === run);
 }
 
-// Manual and automatic actions resolve the same immutable, already published high model.
+// A one-entry BOM retains its component ID in the immutable final receipt.
+// The corresponding whole-model preview can still serve as a low-poly source.
+export function singlePartFinal(state,asset) {
+  return asset?.stage==='final' && !state?.forkScope && state?.bom?.parts.length===1 && state.bom.parts[0].id===asset.partId;
+}
+
+// Manual and legacy automatic actions resolve an already published high model.
 export async function deriveLowPoly({projectPath,dir,key,request,assertCurrent,automatic=false,inputVersion,ctx}) {
   const original = await fs.readFile(projectPath);
   const {project} = await unpackProject(original);
@@ -70,7 +103,7 @@ export async function deriveLowPoly({projectPath,dir,key,request,assertCurrent,a
   }
   await scope();
   const source = await checkpoint(dir,request.checkpointId).catch(()=>null);
-  if (!source || source.stage !== 'final' || source.sha256 !== request.sha256 || source.partId) {
+  if (!source || source.stage !== 'final' || source.sha256 !== request.sha256 || (source.partId && !singlePartFinal(ctx?.state,source))) {
     throw Error('当前工作区缺少对应的高模检查点或文件已更改 / Missing or changed high checkpoint');
   }
   assertCurrent();

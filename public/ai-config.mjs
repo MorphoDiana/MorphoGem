@@ -67,10 +67,19 @@ async function post(action, fields = {}) {
   });
   const data = await response.json();
   if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
-  if (['save', 'delete', 'cli-save', 'cli-routes', 'track-config', 'group-template'].includes(action)) {
+  if (['save', 'delete', 'cli-save', 'cli-routes'].includes(action) ||
+      action === 'track-config' && fields.op === 'save' || action === 'group-template' && fields.op === 'import') {
     window.dispatchEvent(new CustomEvent('morphogem-ai-config-changed'));
   }
   return data;
+}
+
+export async function readStageConfirmation() {
+  const cfg = await post('track-config', {op: 'get'});
+  if (cfg.ok !== true || cfg.confirmEachStage !== undefined && typeof cfg.confirmEachStage !== 'boolean') {
+    throw new Error(tr('无法读取阶段确认设置', 'Unable to read the stage confirmation setting'));
+  }
+  return cfg.confirmEachStage === true;
 }
 
 export function openAiConfig(opts = {}) {
@@ -257,7 +266,8 @@ export function openAiConfig(opts = {}) {
           op: 'save',
           defaultTrack: 'api',
           masterRoute: {track: 'api', id: apiSel.value},
-          confirmBeforeProduction: trackCfg?.confirmBeforeProduction ?? true,
+          confirmBeforeProduction: false,
+          confirmEachStage: trackCfg?.confirmEachStage === true,
           maxCostMicros: trackCfg?.maxCostMicros ?? null,
         });
         if (imgSel.value) {
@@ -334,7 +344,8 @@ export function openAiConfig(opts = {}) {
           op: 'save',
           defaultTrack: 'cli',
           masterRoute: {track: 'cli', id: activeId},
-          confirmBeforeProduction: trackCfg?.confirmBeforeProduction ?? true,
+          confirmBeforeProduction: false,
+          confirmEachStage: trackCfg?.confirmEachStage === true,
           maxCostMicros: trackCfg?.maxCostMicros ?? null,
         });
         renderDualTrackHero();
@@ -372,7 +383,7 @@ export function openAiConfig(opts = {}) {
     const hHead = el('div', null, 'aic-track-head');
     const prodOk = prodHealth?.productionReady === true;
     hHead.append(
-      el('strong', tr('🔧 3D 生产环境体检与开工门禁', '🔧 3D Production Health & Confirmation Gate')),
+      el('strong', tr('🔧 3D 生产环境体检与阶段确认', '🔧 3D Production Health & Stage Confirmation')),
       el(
         'span',
         prodHealth == null
@@ -403,7 +414,7 @@ export function openAiConfig(opts = {}) {
 
     const policyRow = el('div', null, 'aic-row');
     const confirmChk = input('', '', 'checkbox');
-    confirmChk.checked = trackCfg?.confirmBeforeProduction !== false;
+    confirmChk.checked = trackCfg?.confirmEachStage === true;
     const feeInput = input(
       Number.isFinite(trackCfg?.maxCostMicros) ? String((trackCfg.maxCostMicros / 1_000_000).toFixed(2)) : '',
       tr('单次费用上限 USD（选填）', 'Max fee USD (optional)')
@@ -418,10 +429,11 @@ export function openAiConfig(opts = {}) {
         defaultTrack: trackCfg?.defaultTrack || curTrack,
         masterRoute: trackCfg?.masterRoute || null,
         workerRoute: trackCfg?.workerRoute || null,
-        confirmBeforeProduction: confirmChk.checked,
+        confirmBeforeProduction: false,
+        confirmEachStage: confirmChk.checked,
         maxCostMicros,
       });
-      return tr('✓ 开工确认与费用范围已保存', '✓ Production confirmation & fee cap saved');
+      return tr('✓ 阶段确认与费用上限已保存', '✓ Stage confirmation and fee cap saved');
     }));
     const recheckBtn = button(tr('🔍 重新体检 3D 环境', '🔍 Recheck 3D Health'), () => run(async () => {
       prodHealth = await post('production-health', {refresh: true});
@@ -431,8 +443,15 @@ export function openAiConfig(opts = {}) {
         : tr(`3D 生产缺项：${(prodHealth.missingItems || []).join(', ') || prodHealth.code || 'BLENDER_REQUIRED'}`, '3D production dependencies incomplete');
     }));
 
+    const reviewField = field(tr('每阶段确认', 'Confirm each stage'), confirmChk);
+    reviewField.title = tr(
+      '勾选后，新建模任务需要你确认拆件方案、各阶段审核结果和最终交付。绑定、表情和动作主控也会在调用模型前请你确认。',
+      'Enable this to approve the parts plan, each reviewed stage and final delivery for new builds. Rig, Expression and Motion will also ask before calling the model.'
+    );
+    confirmChk.setAttribute('aria-description', reviewField.title);
     policyRow.append(
-      field(tr('开工前展示拆件与费用确认卡', 'Confirm BOM & cost before production'), confirmChk),
+      reviewField,
+      el('small', tr('默认在预算内自动推进', 'Auto-advance within budget by default')),
       feeInput,
       savePolicyBtn,
       recheckBtn
@@ -481,7 +500,8 @@ export function openAiConfig(opts = {}) {
           defaultTrack: mRoute?.track || curTrack,
           masterRoute: mRoute,
           workerRoute: wRoute,
-          confirmBeforeProduction: confirmChk.checked,
+          confirmBeforeProduction: false,
+          confirmEachStage: confirmChk.checked,
         });
         renderDualTrackHero();
         return tr('✓ 主控与 Worker 异构分配已保存', '✓ Heterogeneous Master/Worker routing saved');

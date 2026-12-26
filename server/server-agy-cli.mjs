@@ -515,7 +515,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     broadcast?.('master-event',frame);
     for (const stream of streams) send(stream,frame);
   }
-  async function open(a,taskId,create,resuming=false) {
+  async function open(a,taskId,create,resuming=false,fresh=false) {
     check(a);
     const projectDir=path.dirname(a.path),root=path.join(projectDir,'work','master');
     const projectId=a.id;
@@ -525,8 +525,16 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     let saved;
     if (taskId!==undefined) guard(isUuid(taskId));
     const automatic=create?.autoProduction;
-    if (!automatic) taskId??=current.get(key(a));
+    if (!automatic && !fresh) taskId??=current.get(key(a));
     const tracks=await resolveTracks();
+    const confirmEachStage=automatic?.confirmEachStage??(tracks.confirmEachStage===true);
+    // Keep active plans and prior authorizations pinned. An idle chat predating
+    // edits to the project must not become the next build's configuration.
+    const newChat=(s,w)=>create && !create.taskId && !automatic && !s.trustedEvents[create.eventId] &&
+      (['COMPLETED','FAILED'].includes(s.state) ||
+       s.state==='IDLE' && !s.activeBomId && !s.forkScope && !s.policy.automaticProduction && !s.userGate &&
+       !s.wakeQueue.some(w=>w.status!=='consumed') &&
+       (s.settingsDigest!==digest(w.settings) || !!s.policy.confirmEachStage!==confirmEachStage));
     // A cap change must not switch runtimes, bump the epoch or enqueue a turn.
     const profileId=routeProfile(tracks);
     const prior=tasks.get(key(a)+taskId);
@@ -564,6 +572,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         Object.values(s.externalEffects).some(e=>e.status==='unknown' && e.createdOpId))
         s=await prior.controller.recover();
       const w=await prior.refresh();
+      if (newChat(s,w)) return open(a,undefined,create,false,true);
       if (prior.profileId===profileId && prior.runtime && managed && !api) {
         // A blank route may resolve to a new native default. Recheck the
         // pinned binary, configuration and proof before reusing this runtime.
@@ -600,9 +609,11 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       candidates.push({s,at:Date.parse(s.createdAt)||stat.birthtimeMs});
     }
     saved=candidates.sort((x,y)=>y.at-x.at)[0]?.s;
-    if (automatic) {
+    if (saved && !fresh && create && !create.taskId && !automatic && newChat(saved,await agentWorkspace(a.path)))
+      return open(a,undefined,create,false,true);
+    if (automatic || fresh) {
       // Start a separate ledger, keeping the prior project and all checkpoints intact.
-      guard(!taskId && automatic.projectId===projectId,'SCOPE_DENIED');
+      guard(!taskId && (!automatic || automatic.projectId===projectId),'SCOPE_DENIED');
       guard(!candidates.some(({s})=>s.activeOperationId || s.state==='RECOVERING' ||
         Object.values(s.externalEffects).some(e=>['unknown','intent','submitted'].includes(e.status))),'BUSY');
       if (saved && !['COMPLETED','FAILED','PAUSED','WAITING_USER'].includes(saved.state))
@@ -617,16 +628,24 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     taskId=saved?.taskId??crypto.randomUUID();
     if (automatic) guard(w.images.some(row=>row.primary && row.role==='source_image'),'VISION_REQUIRED');
     const budget=structuredClone(saved?.meter.limit??(automatic?productionBudget(automatic):create?.budget??defaultBudget));
+    if (!saved && !create?.budget) {
+      budget.maxAttemptsPerStage=w.settings.maxIterations;
+      if (!automatic) budget.maxParallel=Math.max(budget.maxParallel,w.settings.concurrency);
+    }
     // A zero host cap is reversible. A zero task budget or plan limit is not.
     if(!saved && tracks.maxCostMicros>0)
       budget.maxCostMicros=Math.min(automatic?budget.maxCostMicros:create?.budget?.maxCostMicros??tracks.maxCostMicros,tracks.maxCostMicros);
     guard(matchesDefinition('budget',budget));
+    // Preserve the earlier manual protocol for clients explicitly requesting
+    // BOM approval or analysis. Regular Master chat delegates production.
+    const delegate=create?.confirmBeforeProduction!==true && create?.intent!=='analysis_only';
     const policy=saved?.policy??(automatic?{
-      automaticProduction:true,deliveryAuthorized:true,allowExport:true,allowVetoed:false,intent:'production',
+      automaticProduction:true,confirmEachStage,deliveryAuthorized:!confirmEachStage,allowExport:true,allowVetoed:false,intent:'production',
       feeAuthorized:budget.maxCostMicros>0 || budget.maxTripoCalls>0,confirmBeforeProduction:false,allowSkip:false,
-    }:{allowExport:true,allowVetoed:true,confirmBeforeProduction:create?.confirmBeforeProduction??(managed && tracks.confirmBeforeProduction),
+    }:{allowExport:true,allowVetoed:true,autoAdvance:delegate,confirmEachStage,
+      deliveryAuthorized:delegate && !confirmEachStage,confirmBeforeProduction:create?.confirmBeforeProduction===true,
       feeAuthorized:create?.feeAuthorized??(api && budget.maxCostMicros>0),intent:create?.intent??'production'});
-    const automaticRun=policy.automaticProduction===true && policy.deliveryAuthorized===true && !saved?.forkScope;
+    const automaticRun=policy.automaticProduction===true && (policy.deliveryAuthorized===true || policy.confirmEachStage===true) && !saved?.forkScope;
     const taskSettings=saved?.settings??productionSettings(w.settings,automaticRun && budget.maxTripoCalls===0);
     const ctx={projectId,taskId,projectDir,projectPath:a.path};
     const {runtime,caps,diagnostic}=inspected??await inspectRuntime(ctx);
@@ -651,7 +670,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const skillStore=createProjectSkills({...ctx,projectGroupId:w.projectGroupId??summary.projectGroupId,
       mods:(await loadAllMods()).mods});
     summary.projectGroupId=skillStore.current();
-    const controller=createMasterController({...ctx,...backend,skillStore,requireUserDelivery:!automaticRun,
+    const controller=createMasterController({...ctx,...backend,skillStore,requireUserDelivery:!policy.deliveryAuthorized || !!policy.confirmEachStage,
       queryEffect:options.queryEffect??(options.callTripo && (e=>options.callTripo('query_effect',
         {effectId:e.effectId,createdOpId:e.createdOpId,step:e.step}))),proportionSpec:w.proportionSpec,assetCategory:w.assetCategory,
       ...(managedWorker && {accountApi:true,workerTrack:tracks.worker.track,prepareTicket:(job,s)=>{
@@ -772,7 +791,8 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       for (const k of ['feeAuthorized','confirmBeforeProduction']) guard(body[k]===undefined || typeof body[k]==='boolean');
     }
     if (body.autoProduction!==undefined) {
-      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo']);
+      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo','confirmEachStage']);
+      guard(body.autoProduction.confirmEachStage===undefined || typeof body.autoProduction.confirmEachStage==='boolean');
       guard(message && !taskId && body.budget===undefined && body.feeAuthorized===undefined &&
         body.confirmBeforeProduction===undefined && body.intent===undefined && body.autoProduction.projectId===a.id &&
         productionBudget(body.autoProduction));

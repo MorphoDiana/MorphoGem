@@ -1455,7 +1455,8 @@ dialog::backdrop {
   cursor: not-allowed;
 }
 
-/* --- Master Control Plane v1.1: Telemetry, Input Strip & Six Milestone Cards --- */
+/* --- Master control plane, inputs and milestone cards --- */
+.agy-tele-pill.modeling {white-space:normal;overflow-wrap:anywhere}
 .agy-telemetry-bar,
 .agy-inputs-bar {
   display: flex;
@@ -2050,6 +2051,8 @@ dialog::backdrop {
 #autoProductionDialog h2 {font-size:19px;font-weight:620;margin:0}
 #autoProductionDialog p {margin:0;color:#b4c3d7;font-size:12px}
 #autoProductionDialog label {display:grid;gap:6px;font-weight:500}
+#autoProductionDialog .auto-review {display:flex;align-items:center;cursor:pointer}
+#autoProductionDialog .auto-review input {accent-color:#64b2fa;margin:0 3px 0 0}
 #autoProductionDialog .ng-input {width:100%;box-sizing:border-box;height:34px;padding:6px 9px;font-size:13px}
 #autoProductionDialog .auto-inputs, #autoProductionDialog .auto-caps {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 #autoProductionDialog .auto-inputs>div {position:relative}

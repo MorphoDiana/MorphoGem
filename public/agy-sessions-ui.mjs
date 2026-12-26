@@ -1,5 +1,5 @@
 // MorphoGem Unified Single-Session AI Assistant Console UI
-// Host Control Plane v1.1: taskId+seq SSE gap recovery, telemetry/input bars, 6 Milestone Cards & trusted UserDecision
+// Host control plane: SSE gap recovery, telemetry, milestones and trusted decisions.
 import {tr, getLocale, onLocaleChange} from './i18n.mjs';
 
 export function initAgySessionsUI(hooks = {}) {
@@ -277,7 +277,7 @@ export function initAgySessionsUI(hooks = {}) {
     const progress = data.productionProgress;
     const labels = [...new Set((progress?.stages || []).filter(row => row.stage).map(row =>
       localizeStage(row.stage) + (row.kind === 'audit_only' ? tr('审核', ' review') : '')))];
-    const parts = [tr('全自动建模', 'Automatic build')];
+    const parts = [data.confirmEachStage ? tr('分阶段建模','Staged build') : tr('全自动建模', 'Automatic build')];
     if (labels.length) parts.push(labels.slice(0, 2).join(' / ') + (labels.length > 2 ? ' +' + (labels.length - 2) : ''));
     else parts.push(data.state === 'PAUSING' ? localizeMasterState(data.state) : tr('正在制作和审核…', 'Producing and reviewing…'));
     const used = data.budget?.used?.jobs, limit = data.budget?.limit?.maxJobs;
@@ -420,7 +420,7 @@ export function initAgySessionsUI(hooks = {}) {
   // displayed metrics so a slow response cannot roll back a cursor or a gate.
   function queueProgressRefresh(seq) {
     const {taskId, data} = masterPlane;
-    if (!data?.automaticProduction || data.state !== 'RUNNING') return;
+    if (!(data?.automaticProduction || data?.autoAdvance) || data.state !== 'RUNNING') return;
     if (progressRefresh && progressRefresh.data !== data) cancelProgressRefresh();
     if (progressRefresh) {
       progressRefresh.latest = seq;
@@ -688,6 +688,20 @@ export function initAgySessionsUI(hooks = {}) {
     telemetryBar.append(visionPill);
     addPill(`🏷 ${groupTxt}`);
     addPill(`${tr('状态', 'State')}: ${localizeMasterState(d.state)}`, `agy-tele-pill state-${String(d.state || '').toLowerCase()}`);
+    if (d.confirmEachStage || d.autoAdvance) addPill(d.confirmEachStage
+      ? tr('每阶段确认','Confirm each stage') : tr('自动推进','Auto-advance'));
+    const cfg=d.modelingSettings;
+    if (cfg) {
+      const summary=[
+        cfg.parts && tr(cfg.parts+' 件',cfg.parts+' parts'),
+        cfg.faces && tr(cfg.faces+' 面',cfg.faces+' faces'),
+        cfg.topology==='quad' && tr('四边面','Quad'),
+        cfg.localModelingOnly ? tr('本地 Blender','Local Blender') :
+          tr('硬表面上色 ','Hard surface color ')+(cfg.hardSurfaceColoring==='blender'?'Blender':'Tripo'),
+        cfg.automatic && tr('自动低模','Auto low-poly'),
+      ].filter(Boolean);
+      addPill(summary.join(' · '),'agy-tele-pill modeling');
+    }
 
     if (meter?.limit && meter?.used && meter?.reserved) {
       const rem = (limKey, useKey) => Math.max(0, (meter.limit[limKey] || 0) - (meter.used[useKey] || 0) - (meter.reserved[useKey] || 0));
@@ -748,7 +762,8 @@ export function initAgySessionsUI(hooks = {}) {
     const isLive = Boolean(d) && liveDecId === targetDecId;
     const bar = makeEl('div', 'agy-ms-actions');
     if (gate?.question && isLive) {
-      card.append(makeEl('div', 'agy-ms-question', `💬 ${gate.question}`));
+      const question=gate.kind==='stage'?tr('本阶段已通过审核，确认继续？','This stage passed review. Continue?'):gate.question;
+      card.append(makeEl('div', 'agy-ms-question', `💬 ${question}`));
     }
     for (const spec of buttons) {
       const btn = makeEl('button', `ng-btn ${spec.variant || ''}`.trim(), spec.label);
@@ -848,7 +863,8 @@ export function initAgySessionsUI(hooks = {}) {
       const curSurface = masterPlane.draftBomOverrides.get(p.id) || p.surfaceType || 'hard_surface';
       if (!readOnly && !p.mirrorOf) {
         const sel = makeEl('select', 'ng-select agy-ms-route-sel');
-        const optOrg = makeEl('option', '', tr('🫧 柔体 → Tripo', '🫧 Organic → Tripo'));
+        const optOrg = makeEl('option', '', masterPlane.data?.modelingSettings?.localModelingOnly
+          ? tr('🫧 柔体 → Blender','🫧 Organic → Blender') : tr('🫧 柔体 → Tripo', '🫧 Organic → Tripo'));
         optOrg.value = 'organic';
         const optHard = makeEl('option', '', tr('⚙️ 硬表面 → Blender', '⚙️ Hard → Blender'));
         optHard.value = 'hard_surface';
@@ -1000,6 +1016,26 @@ export function initAgySessionsUI(hooks = {}) {
         },
       ]);
     }
+    return card;
+  }
+
+  function renderStageReadyCard(dec, readOnly) {
+    const {stage,affected=[],renders=[]}=dec.evidence || {};
+    const card=makeEl('section', 'agy-ms-card views'+(readOnly?' readonly':''));
+    const head=makeEl('div','agy-ms-head');
+    head.append(makeEl('strong','',localizeStage(stage)),
+      makeEl('span','sys-tag ok',tr('审核通过','Review passed')));
+    card.append(head,makeEl('div','agy-ms-summary',tr('本阶段部件','Parts in this stage')+' · '+affected.join(' / ')));
+    if (renders.length) {
+      const grid=makeEl('div','agy-ms-shots-grid');
+      renders.forEach((shot,i)=>grid.append(createPreviewThumb(shot,[shot.partId,shot.role].filter(Boolean).join(' · '),dec.decisionId,renders,i)));
+      card.append(grid);
+    }
+    if (!readOnly) appendGateActions(card,dec,[
+      {label:tr('✓ 确认并继续','✓ Approve & continue'),variant:'emerald',
+        onClick:()=>submitTrustedDecision({option:'approve',decisionSnapshot:dec})},
+      {label:tr('暂停','Pause'),onClick:()=>submitTrustedDecision({option:'reject',decisionSnapshot:dec})},
+    ]);
     return card;
   }
 
@@ -1278,6 +1314,7 @@ export function initAgySessionsUI(hooks = {}) {
     switch (dec.kind) {
       case 'BOM_READY': return renderBomReadyCard(dec, readOnly);
       case 'WHOLE_VIEWS_READY': return renderWholeViewsCard(dec, readOnly);
+      case 'STAGE_READY': return renderStageReadyCard(dec, readOnly);
       case 'BATCH_EXCEPTION': return renderBatchExceptionCard(dec, readOnly);
       case 'STALE': return renderStaleCard(dec, readOnly);
       case 'TRIPO_BLOCKED': return renderTripoBlockedCard(dec, readOnly);
@@ -1313,13 +1350,16 @@ export function initAgySessionsUI(hooks = {}) {
 
     if (inputGateOnly) {
       const g = masterPlane.data.userGate;
+      const fee = g.kind === 'fee';
       const gateCard = makeEl('section', 'agy-ms-card input-gate');
       gateCard.append(
-        makeEl('div', 'agy-ms-head', tr('🖼 输入变更确认门禁', '🖼 Input Drift Confirmation')),
+        makeEl('div', 'agy-ms-head', fee ? tr('确认费用上限','Confirm spending limit') :
+          tr('🖼 输入变更确认门禁', '🖼 Input Drift Confirmation')),
       );
       appendGateActions(gateCard, {decisionId: g.decisionId ?? null, evidenceDigest: g.evidenceDigest}, [
         {
-          label: tr('✓ 采纳新原画/比例并重新规划', '✓ Adopt New Input & Replan'),
+          label: fee ? tr('授权本次任务上限 ','Authorize task limit ')+formatUsdMicros(masterPlane.data.budget?.limit?.maxCostMicros) :
+            tr('✓ 采纳新原画/比例并重新规划', '✓ Adopt New Input & Replan'),
           variant: 'emerald',
           onClick: () => submitTrustedDecision({option: 'approve', scope: g.kind}),
         },
@@ -1662,7 +1702,7 @@ export function initAgySessionsUI(hooks = {}) {
     const planeRunning = masterPlane.data?.state === 'RUNNING' || masterPlane.data?.state === 'PAUSING';
     const anyRunning = Boolean(sessionsState.masterRunning || sessionsState.workerRunning || sessionsState.running || planeRunning);
 
-    drawer.querySelector('#agyDrawerTitle').textContent = tr('🧠 MorphoGem AI 助手', '🧠 MorphoGem AI');
+    drawer.querySelector('#agyDrawerTitle').textContent = tr('🧠 建模主控', '🧠 Modeling Master');
     renderStatusPill();
     renderMasterPlane();
 
@@ -1671,7 +1711,7 @@ export function initAgySessionsUI(hooks = {}) {
       const rTxt = sessionsState.round > 0
         ? tr(` · 推进中 (第 ${sessionsState.round} 步)`, ` · Step ${sessionsState.round}`)
         : '';
-      runningBanner.textContent = masterPlane.data?.automaticProduction
+      runningBanner.textContent = masterPlane.data?.automaticProduction || masterPlane.data?.autoAdvance
         ? automaticBanner(masterPlane.data)
         : tr(
         `✨ 综合建模流程执行中${rTxt}（柔体→Tripo · 硬表面→Blender白模+Tripo上色）…`,
@@ -1683,8 +1723,8 @@ export function initAgySessionsUI(hooks = {}) {
     resetBtn.textContent = tr('🔄 重置', '🔄 Reset');
     promptToggleBtn.textContent = showPromptPreview ? tr('📄 收起提示词', '📄 Hide Prompt') : tr('📄 提示词', '📄 Prompt');
     followupInput.placeholder = tr(
-      '描述要从原画制作的模型（自动拆分：柔体直出 Tripo，硬表面 Blender 白模 + Tripo 上色）…',
-      'Describe what to build from concept art (auto-splits Soft→Tripo & Hard→Blender Clay + Tripo)…'
+      '描述建模需求，主控会按工程配置执行…',
+      'Describe what to build using the project settings…'
     );
     followupSendBtn.textContent = tr('发送', 'Send');
 
@@ -1730,8 +1770,8 @@ export function initAgySessionsUI(hooks = {}) {
       const empty = document.createElement('div');
       empty.className = 'agy-log-empty';
       empty.textContent = tr(
-        '上传主立绘后，在下方直接描述需求即可启动统一综合建模流程：系统会自动拆分模型，柔体四视图直连 Tripo 建模上色，硬表面先走 BlenderMCP 出高精度白模再送 Tripo 上色，全部件自动汇入「合并模型」3D 视口。',
-        'Upload concept art and describe what to build below. The unified hybrid pipeline automatically splits parts: soft/organic views go directly to Tripo, hard-surface parts build clay in BlenderMCP then retexture in Tripo, and all parts sync straight into the 3D Assembly Viewport.'
+        '上传主图，描述制作要求。主控按「建模配置」拆件并推进制作，审核通过后保存成品。需要逐步把关时，在「CLI · API Keys」里开启「每阶段确认」。',
+        'Upload a reference and describe your model. The Master follows project settings and saves the verified result. For step-by-step review, enable Confirm each stage in CLI · API Keys.'
       );
       logView.append(empty);
     } else {
@@ -2112,6 +2152,11 @@ export function initAgySessionsUI(hooks = {}) {
     if (followupSendBtn.disabled) return;
     const msg = followupInput.value.trim();
     if (!msg) return;
+    if (masterPlane.data?.state==='PAUSED') {
+      hooks.toast?.(tr('任务已暂停，输入已保留。请先恢复任务，或用「全自动建模」另开任务。',
+        'Task paused. Your draft is saved here. Resume the task or start another Automatic build.'));
+      return;
+    }
     followupInput.value = '';
     if (masterPlane.taskId && masterPlane.data?.state === 'WAITING_USER' && hooks.sendMasterUserMessage) {
       await hooks.sendMasterUserMessage(msg);

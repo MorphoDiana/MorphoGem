@@ -39,6 +39,8 @@ import {initAgySessionsUI} from './agy-sessions-ui.mjs';
 import {showProductionDialog} from './automatic-production.mjs';
 import {createLive2DOperations} from './live2d-workshop.mjs';
 import {initWorkshops} from './workshops.mjs';
+import {initWorkshopAssistant} from './workshop-assistant.mjs';
+import {readStageConfirmation} from './ai-config.mjs';
 import {mergeLibrary, pruneLibrary} from './workshop-assets.mjs';
 import {saveDraft, clearDraft, recoverDraft, getDraft} from './workshop-drafts.mjs';
 
@@ -211,12 +213,18 @@ let externalSyncPromise = null;
 let projectRevision = 0;
 let switchingProject = false;
 let workshops = null;
+let workshopAssistant = null;
 let draftPending = false;
 let waitingForAgentSync = false;
 let stagingDraft = null;
 
+function backgroundProductionActive() {
+  const plane=agyUiCtrl?.getMasterPlaneState?.();
+  return plane?.projectId===state.project.id && ['RUNNING','PAUSING'].includes(plane?.data?.state);
+}
 function isModelingBusy() {
-  return viewsRequestInFlight || waitingForAgentSync || state.lockState.active || !!agyUiCtrl?.getSessionsState?.()?.running;
+  return viewsRequestInFlight || waitingForAgentSync || state.lockState.active ||
+    !!agyUiCtrl?.getSessionsState?.()?.running || backgroundProductionActive();
 }
 
 async function stageWhileBusy() {
@@ -707,6 +715,11 @@ async function pollSessionStatus() {
   try {
     // A dropped completion event can leave a stale "running" snapshot. Only
     // ask again while the renderer has no in-flight job of its own.
+    if (!viewsRequestInFlight && backgroundProductionActive()) {
+      // A stage approval can resume work without a foreground chat request.
+      await agyUiCtrl.refreshMasterStatus();
+      if (!backgroundProductionActive()) waitingForAgentSync=true;
+    }
     if (!viewsRequestInFlight && agyUiCtrl?.getSessionsState?.()?.running) {
       const sessions = await agyUiCtrl.refreshSessions({withMasterStatus: false});
       // A stopped background session can still have written to disk. Close the
@@ -900,7 +913,11 @@ const hooks = {
     nameInput.value = state.project.name || '';
     scheduleSave();
   },
-  workshopMode: mode => workshops?.modeChanged(mode),
+  workshopMode: mode => {
+    workshops?.modeChanged(mode);
+    workshopAssistant?.modeChanged(mode);
+  },
+  confirmEachStage: readStageConfirmation,
   commit: async (nextProject, nextFiles) => {
     requireCurrentProject({id: nextProject?.id, revision: projectRevision});
     markEdited();
@@ -918,7 +935,7 @@ const hooks = {
   download: (blob, filename) => triggerDownload(blob, filename),
   openSettings: () => openSettingsModal(),
   openAiConfig: () => openAiSettings(),
-  openAutoProduction: () => showProductionDialog({get:hooks.get,toast:showToast,settings:openAiSettings,
+  openAutoProduction: () => showProductionDialog({get:hooks.get,toast:showToast,settings:openAiSettings,confirmEachStage:readStageConfirmation,
     saveInput:(file,type)=>canvasCtrl.saveAgentInput(file,type),pending:()=>canvasCtrl.agentInputPending(),
     start:options=>hooks.runAgyMaster(options)}),
   openAgyDrawer: (stageId = null) => agyUiCtrl?.openDrawer?.(stageId),
@@ -2249,6 +2266,7 @@ async function switchProject(load, successMessage, {fresh = false, recent = fals
     updateLockStateFromRequest(null);
     nameInput.value = project.name;
     workshops?.reset();
+    workshopAssistant?.reset();
     canvasCtrl.clearBlobUrls();
     if (fresh) canvasCtrl.setWorkspaceMode('canvas');
     canvasCtrl.render();
@@ -2422,9 +2440,10 @@ document.querySelector('#cancelAiLockBtn').onclick = () => hooks.session().cance
 
 // --- Initial Session Restore ---
 workshops = initWorkshops({
-  hooks,canvas:canvasCtrl,agent:agyUiCtrl,isSwitching:()=>switchingProject,
+  hooks,canvas:canvasCtrl,isSwitching:()=>switchingProject,
   taskState:()=>({busy:isModelingBusy(),lock:state.lockState,rigExportInFlight,draftPending}),
 });
+workshopAssistant = initWorkshopAssistant({workshops,hooks,modeling:agyUiCtrl});
 setInterval(()=>{
   if (draftPending && !isModelingBusy() && !switchingProject && !savingPromise && !externalSyncPromise) {
     void flushSaveNow().catch(reportError);
@@ -2473,4 +2492,5 @@ void bootstrap().then(restoreWorkshopDraft).catch(reportError).finally(() => {
   switchingProject = false;
   document.body.inert = false;
   workshops.reset();
+  workshopAssistant.reset();
 });

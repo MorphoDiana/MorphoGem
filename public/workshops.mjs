@@ -1,4 +1,4 @@
-import {getLocale,onLocaleChange,tr} from './i18n.mjs';
+import {onLocaleChange,tr} from './i18n.mjs';
 import {connectedAssemblyMeshes} from './node-graph.mjs';
 import {createCharacterPlayer} from './character-player.mjs';
 import {library,prepareAsset,commitAsset,removeAsset,setJointMap,MAX_ASSET_BYTES} from './workshop-assets.mjs';
@@ -6,9 +6,10 @@ import {referenceFigure,jointTestMotion,compileVideo} from './workshop-motion.mj
 import {trackVideo} from './workshop-video.mjs';
 import {assembleForWorkshop,extractRigFromZip} from './workshop-assembly.mjs';
 import {createTaskCenter} from './workshop-tasks.mjs';
+import {createWorkshopMaster,validExpressionPreset,workshopNotice} from './workshop-master.mjs';
 
 const modes={rig:['绑定','Rig'],expression:['表情','Expressions'],motion:['动作','Motion']};
-const defaults=()=>({model:'',motion:'',assembly:'',profile:'humanoid22',facing:'+Z',ratio:'',instructions:'',prompt:''});
+const defaults=()=>({model:'',motion:'',assembly:'',profile:'humanoid22',facing:'+Z',ratio:'',instructions:'',prompt:'',expression:''});
 const elem=(parent,tag,text='',cls='')=>{
   const node=document.createElement(tag);
   node.className=cls;
@@ -17,7 +18,7 @@ const elem=(parent,tag,text='',cls='')=>{
   return node;
 };
 
-export function initWorkshops({hooks,canvas,agent,isSwitching,taskState}) {
+export function initWorkshops({hooks,canvas,isSwitching,taskState}) {
   const panel=document.getElementById('characterWorkshop');
   const sidebar=document.getElementById('workshopLibrary');
   const root=document.getElementById('workshopPlayer');
@@ -39,7 +40,15 @@ export function initWorkshops({hooks,canvas,agent,isSwitching,taskState}) {
   const find=id=>db().assets.find(a=>a.id===id);
   const file=item=>item && {...item,bytes:hooks.get().files.get(item.path)};
   const report=err=>hooks.toast(err.message || String(err),6500);
-  const tasks=createTaskCenter({hooks,canvas,taskState,scope,valid,accept});
+  const tasks=createTaskCenter({hooks,canvas,taskState,scope,valid,accept,acceptExpression});
+  const submitMaster=createWorkshopMaster({
+    scope,valid,submit:tasks.submit,confirmEachStage:hooks.confirmEachStage,
+    selection(kind) {
+      if (kind!==mode) throw Error(tr('工作区已切换，请在对应工坊发送。','Workspace changed. Send from the matching workshop.'));
+      return {form,model:kind==='rig' && file(find(form.model)),
+        keys:kind==='expression' && player?.expressionKeys(form.model)};
+    },
+  });
 
   function button(parent,label,action,cls=''){
     const node=elem(parent,'button',label,cls);
@@ -118,6 +127,29 @@ export function initWorkshops({hooks,canvas,agent,isSwitching,taskState}) {
     }
   }
 
+  async function acceptExpression(s,job,data) {
+    if (!valid(s)) return;
+    if (!data || !validExpressionPreset(data))
+      throw Error(tr('生成的表情预设无效。','The generated expression preset is invalid.'));
+    let model=find(data.modelId);
+    if(data.modelId==='@demo') {
+      const item=await prepareAsset('model',tr('练习人偶.glb','Practice.glb'),demo??=referenceFigure());
+      if(!valid(s)) return;
+      model=commitAsset(hooks.get(),item,demo);
+    }
+    if(!model) throw Error(tr('请先重新导入生成表情时使用的角色版本。','Reimport the original character version for this expression.'));
+    const id='expression-'+job.id;
+    const {presets}=library(hooks.get().project);
+    if(!presets.some(p=>p.id===id)) {
+      presets.push({id,name:job.name.replace(/\.json$/i,''),modelId:model.id,weights:data.weights});
+      hooks.changed();
+    }
+    form.model=model.id;
+    form.previewPreset=data.weights;
+    if(mode!=='expression') canvas.setWorkspaceMode('expression');
+    else update();
+  }
+
   async function importFile(role,file) {
     const s=scope(),from=mode;
     if (!valid(s)) return;
@@ -157,20 +189,6 @@ export function initWorkshops({hooks,canvas,agent,isSwitching,taskState}) {
     assetControls(block,find(form.model));
   }
 
-  async function confirmAgent(kind,submit) {
-    const s=scope();
-    const res=await fetch('/api/project-skills?projectId='+encodeURIComponent(s.id));
-    if(!res.ok) throw Error(tr('无法确认当前项目组。','Could not verify the project group.'));
-    const data=await res.json();
-    if(!valid(s)) return;
-    const groupId=data.activeGroupId;
-    const group=data.groups?.find(g=>g.groupId===groupId)?.name || groupId;
-    const what=kind==='rig'?tr('几何统计和绑定要求','geometry statistics and rig requirements'):tr('动作描述','motion description');
-    if(!confirm(tr('调用一次已配置的主控渠道，可能计费。API 费用上限为 1 美元，配置更低时以配置为准。将发送'+what+'和项目组「'+group+'」已批准的相关经验。继续？',
-      'Use the configured Master once? Charges may apply. API cap USD 1 or the lower configured limit. Sends '+what+' and relevant approved guidance from '+group+'.'))) return;
-    if (valid(s)) await submit(groupId);
-  }
-
   function rig() {
     const input=find(form.model);
     const block=section(tr('人形自动绑定','Auto-rig'));
@@ -187,13 +205,12 @@ export function initWorkshops({hooks,canvas,agent,isSwitching,taskState}) {
     const ai=form.profile==='agent';
     if(ai) textBox(block,'instructions',tr('可选，例如肩位稍低，注意头身比','Optional rig notes, e.g. lower shoulders'),2000);
     note(block,tr('使用未蒙皮的 T 姿 GLB 或二进制 FBX。输出独立 GLB，保留原件。','Use an unskinned T-pose GLB or binary FBX. Produces a separate GLB.'));
+    if(ai) note(block,workshopNotice('rig'));
     button(block,ai?tr('提交 Agent 绑定','Plan and rig'):tr('开始本地绑定','Rig locally'),async()=>{
       if(!ratio.reportValidity()) return;
+      if(ai) return submitMaster('rig',form.instructions,{showJobs:true});
       const params={kind:'rig',name:input.name,profile:form.profile,facing:form.facing,headRatio:form.ratio};
-      const bytes=file(input).bytes;
-      if(!ai) return tasks.submit(params,bytes,false);
-      params.instructions=form.instructions;
-      await confirmAgent('rig',groupId=>tasks.submit({...params,groupId},bytes,true));
+      return tasks.submit(params,file(input).bytes,false);
     },'primary').disabled=!input || !/\.(glb|fbx)$/i.test(input.name);
 
     const graph=hooks.get().project.nodeGraph;
@@ -233,12 +250,9 @@ export function initWorkshops({hooks,canvas,agent,isSwitching,taskState}) {
     assetControls(block,find(form.motion));
     const prompt=section(tr('文字生成动作','Text to motion'));
     textBox(prompt,'prompt',tr('例如，先向右转身，接着抬右手挥两次，4 秒后回正。','Turn right, wave twice, then return to rest in four seconds.'),1600);
-    button(prompt,tr('提交给 Agent','Generate with Agent'),async()=>{
-      const text=form.prompt.trim();
-      if (!text) throw Error(tr('请先描述动作。','Describe the motion first.'));
-      const name=text.slice(0,36).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_')+'.json';
-      await confirmAgent('motion',groupId=>tasks.submit({kind:'motion',name,groupId},JSON.stringify({prompt:text}),true));
-    },'primary');
+    note(prompt,workshopNotice('motion'));
+    button(prompt,tr('提交给动作主控','Generate with Motion Master'),
+      ()=>submitMaster('motion',form.prompt,{showJobs:true}),'primary');
     const video=section(tr('视频动捕','Video capture'));
     choose(video,tr('选择本地视频','Choose video'),'video');
     note(video,tr('单人全身，取前 30 秒，每秒 15 帧。仅在本机解算原地身体动作，完成后加入动作源。','One full body, first 30 s at 15 fps. Local, in-place body motion is added to Sources.'));
@@ -292,6 +306,11 @@ export function initWorkshops({hooks,canvas,agent,isSwitching,taskState}) {
   }
 
   function expression(){
+    const prompt=section(tr('文字生成表情','Text to expression'));
+    textBox(prompt,'expression',tr('例如，嘴角上扬，双眼轻轻眯起。','A gentle smile with slightly narrowed eyes.'),1600);
+    note(prompt,workshopNotice('expression'));
+    button(prompt,tr('提交给表情主控','Generate with Expression Master'),
+      ()=>submitMaster('expression',form.expression,{showJobs:true}),'primary');
     const box=section(tr('表情预设','Expression presets'));
     const list=db().presets.filter(p=>p.modelId===form.model);
     if(!list.length) note(box,tr('导入含 BlendShape 的角色，调节右侧滑杆后保存。预设跟随当前角色版本。','Import a character with blend shapes. Adjust the sliders and save a preset for this version.'));
@@ -349,7 +368,8 @@ export function initWorkshops({hooks,canvas,agent,isSwitching,taskState}) {
     normalize();
     try { localStorage.setItem(selectionKey(),JSON.stringify([form.model,form.motion])); } catch {}
     render();
-    void preview();
+    void preview(form.previewPreset);
+    delete form.previewPreset;
   }
   function sync(){
     const {model,motion}=form;
@@ -368,7 +388,6 @@ export function initWorkshops({hooks,canvas,agent,isSwitching,taskState}) {
       return;
     }
     if (mode===previous) return;
-    agent?.closeDrawer?.();
     player??=createCharacterPlayer({root,toast:hooks.toast,onPreset:savePreset,onJointMap:saveJointMap});
     normalize();
     if(mode==='motion' && form.model==='@demo' && !form.motion) form.motion=items('motion').at(-1)?.id || '@test';
@@ -382,7 +401,7 @@ export function initWorkshops({hooks,canvas,agent,isSwitching,taskState}) {
   }
   onLocaleChange(translate);
   translate();
-  return {modeChanged,sync,reset(){
+  return {modeChanged,sync,submitMaster,masterJobs:tasks.masterJobs,openJobs:tasks.open,reset(){
     generation++;
     form=defaults();
     try {

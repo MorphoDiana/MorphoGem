@@ -272,9 +272,10 @@ function publicRoute(r,providers) {
 }
 function settings(old,body,providers) {
   const cfg={...old};
-  for(const k of ['defaultTrack','masterRoute','workerRoute','confirmBeforeProduction','maxCostMicros','projectGroupId'])
+  for(const k of ['defaultTrack','masterRoute','workerRoute','confirmBeforeProduction','confirmEachStage','maxCostMicros','projectGroupId'])
     if(Object.hasOwn(body,k)) cfg[k]=body[k];
   if(!['api','cli'].includes(cfg.defaultTrack) || typeof cfg.confirmBeforeProduction!=='boolean' ||
+    cfg.confirmEachStage!==undefined && typeof cfg.confirmEachStage!=='boolean' ||
     cfg.maxCostMicros!==null && !(Number.isSafeInteger(cfg.maxCostMicros)&&cfg.maxCostMicros>=0 && cfg.maxCostMicros<=1e12) ||
     cfg.projectGroupId!==null && (typeof cfg.projectGroupId!=='string'||!/^[\w-]{1,100}$/.test(cfg.projectGroupId)))
     fail('Invalid track settings');
@@ -284,7 +285,7 @@ function settings(old,body,providers) {
 }
 function defaultsFor(config,activeLlm) {
   return config.track??{defaultTrack:config.routes||config.profiles[config.activeCli]||!activeLlm?'cli':'api',masterRoute:null,workerRoute:null,
-    confirmBeforeProduction:true,maxCostMicros:null,projectGroupId:null};
+    confirmBeforeProduction:false,maxCostMicros:null,projectGroupId:null};
 }
 function savedCliRoutes(config) {
   const route=key=>{
@@ -308,7 +309,9 @@ export async function resolveTracks() {
   const master=cfg.masterRoute??(cfg.defaultTrack==='api'?{track:'api',id:activeLlm}:
     {track:'cli',id:config.activeCli,...config.routes?.master});
   const worker=cfg.workerRoute??(master.track==='cli'&&config.routes?.worker?{track:'cli',...config.routes.worker}:master);
-  return {...cfg,explicit:!!config.track,legacyProfile:!config.track && !config.routes && !!config.profiles[config.activeCli],master,worker};
+  // The old BOM checkbox defaulted to true. Only an explicit opt-in enables stage reviews.
+  return {...cfg,confirmEachStage:cfg.confirmEachStage===true,explicit:!!config.track,
+    legacyProfile:!config.track && !config.routes && !!config.profiles[config.activeCli],master,worker};
 }
 export async function trackConfig(body) {
   const group=body.action==='group-template';

@@ -28,7 +28,7 @@ import {
   withWorkspaceCheckpointLock,
 } from './blender-agent.mjs';
 import {prepareBranch,refinementProgress} from './agent-refinement.mjs';
-import {bindingKey,boundHead,resolveEffectiveBom,resolveActiveBinding,allMeshStages,listReceipts,MAX_LINEAGE_NODES,modelStages,partStageSequence,readManifest,readReceipt,tripoStages,uuid} from './agent-route.mjs';
+import {bindingKey,boundHead,resolveEffectiveBom,resolveActiveBinding,allMeshStages,listReceipts,MAX_LINEAGE_NODES,modelStages,orderedStages,partStageSequence,readManifest,readReceipt,tripoStages,uuid} from './agent-route.mjs';
 import {TripoPausedError} from './agent-tripo.mjs';
 import {compareQuality,createQualityCache,parseJsonWithBom,qualityIssue,qualityMessage,readAuditRecord,resolveQuality,savePolicy,stageBudget} from './agent-quality.mjs';
 
@@ -1017,13 +1017,17 @@ export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({})}
     jobs.push(job);
   }
   const whole=s.plan.wholeViews==='required';
+  // A source can be ready for coloring while its mirror still needs clay.
+  // Keep every branch on the earliest unfinished stage until it is reviewed.
+  const reviewStage=s.policy?.confirmEachStage===true && orderedStages.find(stage=>
+    s.plan.partIds.some(id=>s.plan.routes[id].includes(stage) && !accepted(s,id,stage)));
   if (whole && !accepted(s,null,'whole_views')) enqueue(null,'whole_views',[]);
   else if (op.phase==='join') enqueue(null,'assembly',s.plan.partIds.map(id=>stageKey(id,s.plan.routes[id].at(-1))));
   else if (op.phase==='final') enqueue(null,'final',[s.plan.partIds.length>1 ? stageKey(null,'assembly') :
     stageKey(s.plan.partIds[0],s.plan.routes[s.plan.partIds[0]].at(-1))]);
   else for (const id of op.partIds) {
     const route=s.plan.routes[id], i=route.findIndex(stage=>!accepted(s,id,stage));
-    if (i<0) continue;
+    if (i<0 || reviewStage && route[i]!==reviewStage) continue;
     const deps=i ? [stageKey(id,route[i-1])] : whole ? [stageKey(null,'whole_views')] : [];
     const mirror=s.bom.parts.find(p=>p.id===id).mirrorOf;
     if (mirror) deps.push(stageKey(mirror,route[i]));
@@ -1168,7 +1172,9 @@ export function evaluateMilestone(s,op,options={}) {
     evidence={kind:'STALE',stale:worst.stale,candidates:Object.values(s.heads).filter(h=>h.stage===g.stage && (h.partId??null)===g.partId),
       comparisons:op.comparisons || [],tried:g.tried,options:['revise','select','pause']};
   } else if (op.wholeViews) evidence=op.wholeViews;
-  else if (!op.closed) {
+  // Draining closes the queue, but a running audit can still finish a stage.
+  // Preserve its handoff for resume without accepting drafts or dispatching work.
+  else if (!op.closed || s.pauseMode==='drain' && heads.length && heads.every(h=>h.passed)) {
     const complete=s.plan.partIds.every(id=>s.plan.routes[id].every(stage=>accepted(s,id,stage)));
     if (complete && s.target!=='whole_views') {
       const components=s.plan.partIds.map(id=>{
@@ -1184,7 +1190,14 @@ export function evaluateMilestone(s,op,options={}) {
         evidence={...base,phase:'join',expectedPartIds:s.plan.partIds,joinDigest:digest(components)};
       } else if (s.target==='final' && !final?.passed) evidence={...base,phase:'final',source};
       else evidence={...base,phase:'publish',candidate:final || source || components[0].head,projectDigest:options.projectDigest ?? s.inputDigest};
-    } else if (op.until==='next_milestone' && op.claimed<op.grantedJobs) {
+    } else if (s.policy?.confirmEachStage===true && heads[0]?.partId) {
+      // Production, its independent audit and dependent mirrors can settle in
+      // different operations. Show one card with all accepted heads in plan order.
+      const stage=heads[0].stage;
+      const affected=s.plan.partIds.filter(id=>s.plan.routes[id].includes(stage));
+      const reviewed=affected.map(id=>bound(s,id,stage));
+      if (reviewed.every(h=>h?.passed)) evidence={kind:'STAGE_READY',stage,affected,heads:reviewed};
+    } else if (!op.closed && op.until==='next_milestone' && op.claimed<op.grantedJobs) {
       const next=compileJobs(s,op,options);
       if (next.length) { op.jobs.push(...next); return null; }
     }

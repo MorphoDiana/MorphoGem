@@ -33,17 +33,32 @@ test('CLI settings: discover, select, reorder, persist and reopen both roles', {
   const browser = await launch({executablePath:chrome,headless:true,defaultViewport:{width:1280,height:820}});
   try {
     const page = await browser.newPage();
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(30000);
+    // Route persistence is independent of the external Blender sample.
+    // Exercise the real config endpoints without contending with rendering tests.
+    await page.setRequestInterception(true);
+    page.on('request',request=>{
+      if (new URL(request.url()).pathname==='/api/ai-config' &&
+          JSON.parse(request.postData() || '{}').action==='production-health')
+        return request.respond({status:200,contentType:'application/json',body:JSON.stringify({ok:true,productionReady:false})});
+      return request.continue();
+    });
     await page.goto(url);
-    await page.waitForFunction(()=>!!document.querySelector('#openAiConfigBtn').onclick);
+    await page.waitForFunction(()=>!document.body.inert && !!document.querySelector('#openAiConfigBtn').onclick);
     await page.click('#openSettingsBtn');
-    await page.click('#openAiConfigBtn');
+    await page.waitForSelector('#openAiConfigBtn',{visible:true});
+    await page.locator('#openAiConfigBtn').click();
+    await page.waitForSelector('dialog.ai-config[open]');
     const form='.ai-config .aic-editor';
     const master=`${form} > .aic-pair:first-child`;
     const worker=`${form} > .aic-pair:nth-child(2)`;
     const add=`${form} > div:not([class]) > select`;
-    // Initial route rendering also waits for the local Blender production health check.
-    await page.waitForSelector(add,{timeout:60000});
+    const review='.ai-config .aic-health-box input[type=checkbox]';
+    await page.waitForSelector(add);
+    assert.equal(await page.$eval(review,el=>el.checked),false);
+    await page.click(review);
+    await page.click('.ai-config .aic-health-box .aic-row > button');
+    await page.waitForFunction(()=>/已保存|saved/i.test(document.querySelector('.ai-config .aic-status').textContent));
     for (const [row,id,key,model] of [[master,'codex','master','planner-two'],[worker,'antigravity','worker','worker-one']]) {
       await page.select(`${row} > label select`,id);
       await page.click(`${row} button`);
@@ -58,8 +73,11 @@ test('CLI settings: discover, select, reorder, persist and reopen both roles', {
     await page.click('.ai-config .dialog-top button');
     await page.click('#openAiConfigBtn');
     await page.waitForSelector(add);
+    assert.equal(await page.$eval(review,el=>el.checked),true);
     assert.deepEqual(await page.$$eval(`${form} input`,els=>els.map(e=>e.value)),['planner-two','worker-one']);
     const saved=JSON.parse(await fs.readFile(path.join(dir,'agent-cli.json'),'utf8'));
+    assert.equal(saved.track.confirmBeforeProduction,false);
+    assert.equal(saved.track.confirmEachStage,true);
     await page.reload();
     await page.waitForFunction(()=>document.querySelector('#agyDrawerStatusPill')?.textContent.includes('planner-two'));
     assert.equal(await page.$eval('#agyModelBar',el=>el.hidden),true);

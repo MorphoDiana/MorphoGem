@@ -7,10 +7,12 @@ import {createHash,randomUUID} from 'node:crypto';
 import {createNode,cloneNodesInGraph,instantiateGraphFromTemplate,serializeGraphAsTemplate} from '../public/node-graph.mjs';
 import {createNewProject,packProject,unpackProject} from '../public/mgem-project.mjs';
 import {highModels,isQuadTopology,modelSettings,projectSettings,QUAD_MIN_PCT,topologies} from '../public/agent-model-settings.mjs';
-import {autoLowPoly,deliveryIssue,planPrompt} from '../scripts/agent-model-plan.mjs';
+import {autoLowPoly,clayModelingBrief,deliveryIssue,masterModelingContext,planPrompt} from '../scripts/agent-model-plan.mjs';
+import {savePolicy} from '../scripts/agent-quality.mjs';
 import {agentCommand,buildLowPoly,checkpoint,readSelection} from '../scripts/blender-agent.mjs';
 import {readAgentTrace} from '../server/server-agent-trace.mjs';
-import {createBlenderRun,agentWorkspaceKey} from '../server/server-blender-agent.mjs';
+import {buildDeliveryArchive,createBlenderRun,agentWorkspaceKey} from '../server/server-blender-agent.mjs';
+import {fileState} from '../server/server-project-tx.mjs';
 import {startMorphoGemServer} from '../server.mjs';
 
 const gateDefaults={clayThreshold:90,coloringThreshold:90,materialThreshold:90,maxIterations:5};
@@ -19,6 +21,76 @@ const hybridDefaults={hardSurfaceColoring:'tripo',tripoQuality:'high',tripoTextu
 
 // These fixtures explicitly add an agent_settings node to a legacy graph.
 const legacyProject=()=>createNewProject({preset:'standard_split'});
+
+test('blank targets keep automatic planning and clay workers see the total plus a per-instance share',()=>{
+  const defaults=masterModelingContext();
+  assert.equal(defaults.modelingSettings.parts,null);
+  assert.doesNotMatch(defaults.modelingInstructions,/exactly|polygons|quads/);
+  const settings=modelSettings({parts:4,faces:20000,topology:'quad',clayThreshold:95,lowPoly:true,automatic:true});
+  const scoped=masterModelingContext(settings,true);
+  assert.match(scoped.modelingInstructions,/Preserve the existing BOM/);
+  assert.doesNotMatch(scoped.modelingInstructions,/exactly 4 BOM entries/);
+  const job={settings,modelPartCount:4};
+  const brief=clayModelingBrief(job);
+  assert.match(brief,/20000 polygons ±10% across 4/);
+  assert.match(brief,/5000 exported polygons/);
+  assert.match(brief,/95% quads/);
+  assert.match(brief,/95\/100/);
+  assert.match(clayModelingBrief({...job,limits:{maxFaces:3000}}),/3000 exported polygons/);
+  assert.doesNotMatch(clayModelingBrief({settings:modelSettings()}),/polygons|quads/);
+});
+
+test('standalone BOM registration refuses wrong part counts before creating a checkpoint',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-bom-settings-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const run=randomUUID();
+  await savePolicy(dir,run,modelSettings({parts:2}));
+  await fs.writeFile(path.join(dir,'bom.json'),JSON.stringify({stage:'bom',parts:[{id:'a',name:'A',surfaceType:'organic'}]}));
+  await assert.rejects(agentCommand(dir,run,'record','bom.json'),/Expected 2 BOM entries, got 1/);
+  assert.equal(await readSelection(dir),null);
+});
+
+test('verified whole-model publication stages an opted-in low preview alongside the selected high',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'mg-delivery-settings-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const file=path.join(root,'project.mgem'),fbxPath=path.join(root,'model.fbx'),scriptPath=path.join(root,'build.py');
+  const project=createNewProject(),fbx=Buffer.alloc(80);
+  fbx.write('Kaydara FBX Binary  \0');
+  fbx.writeUInt32LE(7400,23);
+  await fs.writeFile(fbxPath,fbx);
+  await fs.writeFile(scriptPath,'# model');
+  const settings=modelSettings({parts:1,faces:10000,lowPoly:true,lowFaces:500,automatic:true,topology:'quad'});
+  Object.assign(project.nodeGraph.nodes.find(n=>n.type==='agent_settings').params,settings);
+  await fs.writeFile(file,(await packProject(project)).bytes);
+  const ctx={state:{settings,bom:{parts:[{id:'body'}]}}};
+  const asset={stage:'final',id:randomUUID(),partId:'body',sha256:createHash('sha256').update(fbx).digest('hex'),faces:10000,fbxPath,scriptPath};
+  const options={workspaceKey:'abcdef',ctx,asset,components:[],taskId:randomUUID(),operationId:randomUUID(),
+    projectDigest:fileState(file).hash,selectionDigest:null};
+  const lowId=randomUUID();
+  let calls=0;
+  const derive=async (dir,high,faces,run,topology)=>{
+    calls++;
+    assert.equal(high.id,asset.id);
+    assert.equal(faces,500);
+    assert.equal(run,options.operationId);
+    assert.equal(topology,'quad');
+    return {stage:'lowpoly',id:lowId,parent:high.id,sourceHash:high.sha256,faces,fbxPath,scriptPath};
+  };
+  const built=await buildDeliveryArchive(file,options,derive);
+  const {project:{nodeGraph}}=await unpackProject(built.archive.bytes);
+  assert.deepEqual(highModels(nodeGraph).map(h=>h.candidate.checkpointId),[asset.id]);
+  const low=nodeGraph.nodes.find(n=>n.data?.agentAsset?.stage==='lowpoly').data.candidates[0];
+  assert.equal(low.checkpointId,lowId);
+  assert.equal(low.parentCheckpointId,asset.id);
+  assert.equal(JSON.parse(built.projections[0].bytes).id,asset.id);
+  assert.equal(asset.partId,'body');
+  await assert.rejects(buildDeliveryArchive(file,options,async()=>{throw Error('bad low');}),/bad low/);
+  assert.equal(fileState(file).hash,options.projectDigest);
+  settings.automatic=false;
+  const manual=await buildDeliveryArchive(file,options,derive);
+  assert.equal(manual.result.lowPoly,undefined);
+  assert.equal(calls,1);
+});
 
 test('stage gates default for new and legacy projects and reject invalid inputs before saving',async()=>{
   const p=legacyProject();

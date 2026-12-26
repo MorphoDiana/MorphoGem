@@ -33,7 +33,7 @@ function studio(fetch, overrides = {}) {
     setInterval: noop, clearTimeout: timer => timers.delete(timer),
     setTimeout(fn, delay) { if (delay === 420) timers.add(fn); return fn; },
     getLocale: () => 'en', onLocaleChange: noop, tr: (_, en) => en,
-    initViewport3D: () => ({sync: noop}), initAgySessionsUI: noop,
+    initViewport3D: () => ({sync: noop}), initAgySessionsUI: noop, readStageConfirmation: async () => false,
     initNodeCanvas: () => ({render: noop, clearBlobUrls: noop, fitCanvas: noop, setWorkspaceMode: noop}),
     ensureNodeGraph: p => p, getNode: p => p.node, pruneUnusedGraphDocuments: noop, validateProject: noop,
     createNewProject: () => project(++seq === 1 ? 'A' : 'B'),
@@ -105,6 +105,25 @@ test('failed completion sync holds the queue, retries the read and keeps Live2D 
   assert.equal(layers(saved).params.promptHint, 'a local edit');
   assert.equal(staged, null);
   assert.equal(app.hooks.session().canDispatchLive2D(), true);
+});
+
+test('background work resumed by a stage approval keeps workshop edits staged until it stops', async () => {
+  const plane={projectId:'A',data:{state:'RUNNING'}};
+  let staged;
+  const app=studio(async()=>ok('A'),{
+    initAgySessionsUI:()=>({getMasterPlaneState:()=>plane,getSessionsState:()=>({running:false})}),
+    saveDraft:async p=>{staged=structuredClone(p);},
+  });
+  assert.equal(app.hooks.session().isModelingBusy(),true);
+  app.state.project.name='staged change';
+  app.hooks.changed();
+  await app.saveManually();
+  assert.equal(staged.name,'staged change');
+  plane.data.state='WAITING_USER';
+  assert.equal(app.hooks.session().isModelingBusy(),false);
+  plane.projectId='other';
+  plane.data.state='RUNNING';
+  assert.equal(app.hooks.session().isModelingBusy(),false);
 });
 
 test('a missed agent completion event is reconciled before switching projects or dispatching', async () => {

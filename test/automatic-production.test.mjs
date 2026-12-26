@@ -58,6 +58,41 @@ async function scenario(t,overrides={},onProduce) {
   return {c,jobs};
 }
 const noModel={capabilities(){throw Error('Unexpected paid scheduler call');}};
+test('ordinary modeling chat advances a verified production plan including delivery',async t=>{
+  const {c,jobs}=await scenario(t,{policy:{autoAdvance:true,deliveryAuthorized:true}});
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'COMPLETED');
+  assert.equal(s.userGate,null);
+  assert.equal(s.meter.used.decisionTurns,0);
+  assert.equal(jobs.length,26);
+  assert.ok(s.published.digest);
+});
+
+test('per-stage confirmation stops only at reviewed checkpoints and resumes without extra model turns',async t=>{
+  const {c,jobs}=await scenario(t,{policy:{automaticProduction:true,deliveryAuthorized:false,confirmEachStage:true}});
+  const expected=['production','whole_views','part_design','part_views','clay','coloring','join','final','publish'];
+  for (const step of expected) {
+    const s=await c.wake(noModel,{maxTurns:0});
+    assert.equal(s.state,'WAITING_USER',step);
+    const {userGate:g,pendingDecision:d,projectId,taskId,epoch}=s;
+    const {stage,phase,heads,viewId}=d.evidence;
+    assert.equal(stage || phase || (viewId?'whole_views':g.kind),step);
+    if (heads) assert.ok(heads.length===2 && heads.every(h=>h.passed && s.audits[h.id]==='passed'));
+    assert.equal(g.kind,step==='publish'?'delivery':step==='production'?'production':'stage');
+    assert.equal(s.published,null);
+    const count=jobs.length;
+    await c.wake(noModel,{maxTurns:0});
+    assert.equal(jobs.length,count);
+    await c.deliverTrustedEvent({projectId,taskId,epoch,source:'ui',trusted:true},{
+      type:'UserDecision',eventId:randomUUID(),option:'approve',scope:g.kind,gateId:g.gateId,
+      decisionId:g.decisionId,evidenceDigest:g.evidenceDigest,authorizationId:randomUUID(),
+      expectedRevision:s.revision,expiresAt:new Date(Date.now()+60000).toISOString()});
+  }
+  const done=await c.wake(noModel,{maxTurns:0});
+  assert.equal(done.state,'COMPLETED');
+  assert.equal(jobs.length,26);
+  assert.equal(done.meter.used.decisionTurns,0);
+});
 test('delegated run advances all stages, separate audits, assembly and verification without more model turns',async t=>{
   const {c,jobs}=await scenario(t);
   const s=await c.wake(noModel,{maxTurns:0});

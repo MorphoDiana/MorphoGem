@@ -454,11 +454,19 @@ async function masterFixture(t,mode) {
 
 test('direct goal stops after verified single-stage refinement without a completion marker',async t=>{
   const {active,dir,projectPath,host,events,errors}=await masterFixture(t,'refine');
-  async function deliver(task) {
+  async function deliver(task,refinement=false) {
     const before=await fs.readFile(projectPath);
     const turns=[];
     const start=()=>host.start(task,{maxTurns:5,onTurn:e=>turns.push(e.result?.text)});
     const s=await start();
+    if (!refinement) {
+      assert.deepEqual(turns,['Plan ready']);
+      assert.equal(s.state,'COMPLETED',JSON.stringify([errors,s.pendingReasons]));
+      assert.equal(s.userGate,null);
+      assert.equal(s.heads[s.selected.p0].stage,'clay');
+      assert.equal(s.published.digest,createHash('sha256').update(await fs.readFile(projectPath)).digest('hex'));
+      return s.selected.p0;
+    }
     assert.equal(s.state,'WAITING_USER',JSON.stringify([turns,errors,s.pendingReasons]));
     assert.deepEqual(await fs.readFile(projectPath),before);
     const {gateId,decisionId,evidenceDigest,kind}=s.userGate;
@@ -482,7 +490,7 @@ test('direct goal stops after verified single-stage refinement without a complet
   const spec={partId:'p0',checkpointId:original,sequence:['clay']};
   const {task:fork}=await host.refine(active,spec,'Revise clay','en');
   assert.notEqual(fork.taskId,task.taskId);
-  const revised=await deliver(fork);
+  const revised=await deliver(fork,true);
   assert.notEqual(revised,original);
   assert.deepEqual(events.slice(3),[{stage:'clay',partId:'p0',sourceId:events[2].sourceId,refineFrom:original}]);
   assert.deepEqual(await fs.readFile(path.join(dir,'selected.json')),selected);
@@ -526,7 +534,12 @@ async function blockedBatch(f) {
   assert.deepEqual(s.bindings,{});
   assert.equal(s.heads[s.activeBomId].stage,'bom');
   assert.ok(!s.published && !s.activeOperationId);
-  const jobs=Object.values(s.operations).flatMap(op=>op.jobs);
+  // The host queues all six parts on automatic start. The first failure
+  // leaves two queued entries untouched until the planner reassigns them.
+  const planned=Object.values(s.operations).flatMap(op=>op.jobs);
+  const jobs=planned.filter(j=>j.status!=='queued');
+  assert.equal(planned.length-jobs.length,2);
+  assert.equal(s.meter.used.jobs,12);
   assert.equal(jobs.length,12);
   assert.ok(jobs.every(j=>j.status==='failed' && j.stage==='part_design' && !j.headId));
   assert.equal(new Set(f.events.map(e=>e.jobId)).size,12);

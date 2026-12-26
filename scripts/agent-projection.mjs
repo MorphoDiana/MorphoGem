@@ -12,7 +12,17 @@ export const buildAgentAsset=(file,options)=>publishAgentAsset(file,{...options,
 export const buildUnifiedParts=(file,options)=>publishUnifiedPartsToGraph(file,{...options,buildOnly:true});
 
 /** Publish a new selectable version on the preview node identified by the Agent asset id. */
-export async function publishAgentAsset(projectPath, {id, stage, faces, topology, topologyStats, expectedProject, assertCurrent, fbxPath, scriptPath, previewPath, score = null, texturePaths, reviewPaths = [], checkpointId, parent, partId, partName, parents,...scope}) {
+export async function publishAgentAsset(projectPath, options) {
+  // Both previews enter the same staged archive. Neither the selected high
+  // checkpoint nor the publication digest changes in a second write.
+  return updateProject(projectPath,options,async (project,add,allocate)=>{
+    const high=await registerAgentPreview(project,add,allocate,options);
+    if (options.derivedLow) high.lowPoly=await registerAgentPreview(project,add,allocate,options.derivedLow);
+    return high;
+  });
+}
+
+async function registerAgentPreview(project,add,allocate,{id,stage,faces,topology,topologyStats,fbxPath,scriptPath,previewPath,score=null,texturePaths,reviewPaths=[],checkpointId,parent,partId,partName,parents}) {
   if (typeof id !== 'string' || !id.trim()) throw Error('Agent asset id is required.');
   if (!['clay', 'coloring', 'material', 'assembly', 'final', 'lowpoly'].includes(stage)) throw Error('Invalid Agent stage.');
   if (score !== null && !Number.isFinite(score)) throw Error('Invalid Agent score.');
@@ -20,32 +30,30 @@ export async function publishAgentAsset(projectPath, {id, stage, faces, topology
   if (!Array.isArray(texturePaths) || texturePaths.some(p => typeof p !== 'string' || !path.isAbsolute(p))) {
     throw Error('texturePaths must contain absolute paths.');
   }
-  return updateProject(projectPath, {...scope,expectedProject,assertCurrent}, async (project,add,allocate) => {
-    const mesh = await add(fbxPath, 'mesh');
-    const script = await add(scriptPath, 'script');
-    const previewImage = previewPath ? await add(previewPath, 'preview') : null;
-    const reviewImages = [];
-    for (const review of reviewPaths) reviewImages.push(await add(review, 'preview'));
-    const resources = await addTextures(texturePaths,add);
+  const mesh = await add(fbxPath, 'mesh');
+  const script = await add(scriptPath, 'script');
+  const previewImage = previewPath ? await add(previewPath, 'preview') : null;
+  const reviewImages = [];
+  for (const review of reviewPaths) reviewImages.push(await add(review, 'preview'));
+  const resources = await addTextures(texturePaths,add);
 
-    const {nodes} = project.nodeGraph;
-    let node = nodes.find(n => n.type === 'model_preview' && n.data?.agentAsset?.id === id);
-    if (!node) {
-      node = createNode('model_preview', Math.max(0, ...nodes.map(n => n.x)) + 480, 80);
-      nodes.push(node);
-    }
-    const version = (node.data.candidates?.length ?? 0) + 1;
-    const candidate = {...mesh, id: allocate('preview',partId||id,checkpointId||mesh.sha256), version, stage, faces, score, resources, script, previewImage, reviewImages,
-      ...(topology && {topology}), ...(topologyStats && {topologyStats}),
-      ...(checkpointId ? {checkpointId, parentCheckpointId:parent || null, parentCheckpointIds:parents, partId, partName} : {})};
-    node.params.title = `Agent · ${id} · ${stage} · v${version}${score === null ? '' : ` · ${score}`}`;
-    node.params.defaultShading = stage === 'clay' ? 'clay' : 'textured';
-    node.data.agentAsset = {id, stage, version, score};
-    node.data.candidates = [candidate, ...(node.data.candidates ?? [])];
-    node.data.selectedId = candidate.id;
-    node.data.views = previewImage ? {front: previewImage} : {};
-    return {id, stage, nodeId: node.id, candidateId: candidate.id, version, score};
-  });
+  const {nodes} = project.nodeGraph;
+  let node = nodes.find(n => n.type === 'model_preview' && n.data?.agentAsset?.id === id);
+  if (!node) {
+    node = createNode('model_preview', Math.max(0, ...nodes.map(n => n.x)) + 480, 80);
+    nodes.push(node);
+  }
+  const version = (node.data.candidates?.length ?? 0) + 1;
+  const candidate = {...mesh, id: allocate('preview',partId||id,checkpointId||mesh.sha256), version, stage, faces, score, resources, script, previewImage, reviewImages,
+    ...(topology && {topology}), ...(topologyStats && {topologyStats}),
+    ...(checkpointId ? {checkpointId, parentCheckpointId:parent || null, parentCheckpointIds:parents, partId, partName} : {})};
+  node.params.title = `Agent · ${id} · ${stage} · v${version}${score === null ? '' : ` · ${score}`}`;
+  node.params.defaultShading = stage === 'clay' ? 'clay' : 'textured';
+  node.data.agentAsset = {id, stage, version, score};
+  node.data.candidates = [candidate, ...(node.data.candidates ?? [])];
+  node.data.selectedId = candidate.id;
+  node.data.views = previewImage ? {front: previewImage} : {};
+  return {id, stage, nodeId: node.id, candidateId: candidate.id, version, score};
 }
 
 async function addTextures(paths,add) {

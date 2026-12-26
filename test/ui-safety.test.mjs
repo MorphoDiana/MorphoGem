@@ -55,6 +55,16 @@ test('unified AI console removes sub-session tabs, Goal controls and mode switch
   assert.match(log.children[0].children[1].textContent, /Tripo/i);
 });
 
+test('a paused modeling ledger retains the unsent draft instead of swallowing it',async()=>{
+  const calls=[];
+  const {ui,$}=consoleFixture(undefined,{runAgyMaster:x=>calls.push(x)});
+  ui.getMasterPlaneState().data={state:'PAUSED'};
+  $('#agyFollowupInput').value='keep my note';
+  await $('#agyFollowupForm').onsubmit({preventDefault:noop});
+  assert.deepEqual(calls,[]);
+  assert.equal($('#agyFollowupInput').value,'keep my note');
+});
+
 test('budget errors explain the applicable limit without a CLI settings shortcut', async () => {
   for (const locale of ['en','zh-CN']) {
     const {ui, $, emit} = consoleFixture(undefined, {}, locale);
@@ -406,7 +416,7 @@ test('score gauge keeps evaluated stage after auto-advance and refreshes policy 
   assert.match(gauge.className, /fail/);
 });
 
-test('master drawer subscribes by taskId+seq, paginates gaps, renders all 6 Milestone Cards, and submits trusted UserDecision', async () => {
+test('master drawer subscribes by taskId+seq, paginates gaps, renders all milestone cards, and submits trusted UserDecision', async () => {
   const ctx = browser();
   const requests = [];
   let currentDecision = {
@@ -517,9 +527,10 @@ test('master drawer subscribes by taskId+seq, paginates gaps, renders all 6 Mile
   assert.equal(posted.body.revision, 3);
   assert.equal(posted.body.option, 'approve');
 
-  // Cycle remaining 5 milestone kinds cleanly without parsing text logs
+  // Cycle remaining milestone kinds cleanly without parsing text logs
   for (const [idx, kindSpec] of [
     ['WHOLE_VIEWS_READY', {kind: 'WHOLE_VIEWS_READY', gatePassed: true, required: ['front', 'back'], missing: [], views: []}],
+    ['STAGE_READY', {kind:'STAGE_READY',stage:'clay',affected:['body','arm'],renders:[]}],
     ['BATCH_EXCEPTION', {kind: 'BATCH_EXCEPTION', succeeded: ['cape'], failed: ['armor'], unstarted: [], reusable: [], comparisons: [{partId: 'armor', stage: 'clay', reasons: ['AUDIT_MISSING'], defects: ['seam']}]}],
     ['STALE', {kind: 'STALE', stale: 4, candidates: [], comparisons: [], tried: ['bevel'], options: ['reroute']}],
     ['TRIPO_BLOCKED', {kind: 'TRIPO_BLOCKED', partId: 'cape', stage: 'tripo_mesh', step: 'generate', login: 'required', receipt: 'unknown', mayCharge: true, canResume: false}],
