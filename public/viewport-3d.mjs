@@ -16,7 +16,7 @@ import {
 } from './node-graph.mjs';
 import {tr} from './i18n.mjs';
 import {mountStudioLight} from './studio-light.mjs';
-import {enhancePreviewTextures} from './preview-materials.mjs';
+import {enhancePreviewTextures, previewCacheKey, previewProxyKey} from './preview-materials.mjs';
 import {
   WorldTransformGizmo,
   normalizePlacementScale,
@@ -178,8 +178,8 @@ export function initViewport3D(hooks) {
   const gltfLoader = new GLTFLoader();
   const fbxLoader = new FBXLoader();
 
-  // Cache loaded normalized models + precomputed local Box3 by candidate sha256 so slider drags are 120fps O(1)
-  const modelCache = new Map(); // sha256 -> { template: THREE.Object3D, localBox: THREE.Box3 }
+  // A texture revision can change the rendered model without changing FBX bytes.
+  const modelCache = new Map(); // mesh + textures + height -> { template, localBox }
   const partGroups = new Map(); // meshNodeId -> { outerGroup, localBox, label, hidden, candidate }
   const _scratchPartBox = new THREE.Box3();
   let selectedMeshNodeId = null;
@@ -337,8 +337,9 @@ export function initViewport3D(hooks) {
   }
 
   async function loadCandidateObject3D(cand, partLabel, filesMap) {
-    if (modelCache.has(cand.sha256)) {
-      const cached = modelCache.get(cand.sha256);
+    const cacheKey = previewCacheKey(cand, cand.normalization?.height || defaultHeightForPartName(partLabel));
+    if (modelCache.has(cacheKey)) {
+      const cached = modelCache.get(cacheKey);
       return {obj: cached.template.clone(true), localBox: cached.localBox.clone()};
     }
 
@@ -346,8 +347,9 @@ export function initViewport3D(hooks) {
 
     // 1. Try fast GLB proxy if server generated one
     try {
-      const res = await fetch(`/api/preview-glb/${cand.sha256}.glb`);
-      if (res.ok) {
+      const key = await previewProxyKey(cand);
+      const res = key && await fetch(`/api/preview-glb/${key}.glb`);
+      if (res?.ok) {
         const buf = await res.arrayBuffer();
         const gltf = await gltfLoader.parseAsync(buf, '');
         rawObj = gltf.scene;
@@ -407,7 +409,7 @@ export function initViewport3D(hooks) {
     normWrapper.updateMatrixWorld(true);
     enhancePreviewTextures(normWrapper, renderer.capabilities?.getMaxAnisotropy?.() || 8);
     const localBox = new THREE.Box3().setFromObject(normWrapper);
-    modelCache.set(cand.sha256, {template: normWrapper, localBox});
+    modelCache.set(cacheKey, {template: normWrapper, localBox});
     return {obj: normWrapper.clone(true), localBox: localBox.clone()};
   }
 

@@ -1,7 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../public/vendor/three.module.js';
-import {clonePreviewModel, enhancePreviewTextures, previewCacheKey, withPreviewTextures} from '../public/preview-materials.mjs';
+import {clonePreviewModel, enhancePreviewTextures, previewCacheKey, previewProxyKey, withPreviewTextures} from '../public/preview-materials.mjs';
+import {computePreviewCacheKey, sha256Hex} from '../server-blender.mjs';
+
+test('preview requests match Blender texture-aware proxy keys; missing metadata falls back to the FBX', async () => {
+  const mesh = 'a'.repeat(64);
+  const textures = [{name: '肤色.png', data: Buffer.of(10)}, {name: 'Normal.png', data: Buffer.of(200)}];
+  const resources = textures.map(t => ({path: `textures/${t.name}`, sha256: sha256Hex(t.data)})).reverse();
+  assert.equal(await previewProxyKey({sha256: mesh, resources}), computePreviewCacheKey(mesh, textures));
+  assert.equal(await previewProxyKey({sha256: mesh}), mesh);
+  delete resources[0].sha256;
+  assert.equal(await previewProxyKey({sha256: mesh, resources}), null);
+});
 
 test('Three serializes userData materials but fresh and cached previews restore live materials', () => {
   const original = new THREE.MeshPhongMaterial({color: 0x884422});
