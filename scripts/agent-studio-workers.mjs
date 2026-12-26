@@ -50,7 +50,7 @@ import {
 import {allMeshStages,modelStages,readReceipt,tripoSteps,uuid} from './agent-route.mjs';
 import {createRepairTracker} from './agent-repair.mjs';
 import {createRouteRuntime,createWorkerExecutor,createPreviewStore} from '../server/server-agent-runtime.mjs';
-import {digest,guard,parseFrame} from './master-schema.mjs';
+import {digest,guard,parseFrame,publicError} from './master-schema.mjs';
 import {generateImage} from './agent-image.mjs';
 import {requiredAudits,stageAuditStatus,writeStageAudit,savePolicy} from './agent-quality.mjs';
 import {blindCriticPrompt,evaluateBlindCriticResponse,generateProofCode} from './agent-critic.mjs';
@@ -2014,12 +2014,58 @@ export function prepareWorkerReferences({stage,part,primary,upstream,partMasks,s
 }
 
 const builderTokenLimit=262144;
-export function estimateWorkerJob({stage,kind},settings) {
+const workerImages=stage=>stage==='coloring'?12:stage==='part_design'?1:stage.endsWith('views')?4:0;
+function cliImageLimit({stage,kind,localRepaint},track) {
+  if (track!=='cli' || kind!=='produce' || (stage==='coloring' && !localRepaint)) return null;
+  const images=workerImages(stage);
+  // Keep the original retry allowance and cover a 503 retry plus a second
+  // channel per view. The CLI turn itself settles separately after its tools.
+  return images ? Math.max(images+4,images*3) : null;
+}
+export function estimateWorkerJob(job,settings,track) {
+  const {stage,kind}=job;
   if (kind!=='produce' || ['material','final'].includes(stage)) return {};
   const tripoCalls=tripoSteps(stage,settings).length;
   if (tripoCalls) return {tripoCalls};
-  const images=stage==='coloring'?12:stage==='part_design'?1:stage.endsWith('views')?4:0;
-  return {modelRequests:images+4,images:images+24,tokens:builderTokenLimit,toolCalls:8};
+  const images=workerImages(stage),limit=cliImageLimit(job,track);
+  return {modelRequests:limit===null?images+4:limit+1,images:images+24,tokens:builderTokenLimit,toolCalls:8};
+}
+
+export function workerImageEffect(job,track,effect) {
+  const limit=cliImageLimit(job,track);
+  // An already-issued ticket may have a smaller allowance than a new one.
+  const cap=limit===null?Infinity:Math.min(limit,(job.upperBound?.modelRequests??Infinity)-1);
+  let attempts=0;
+  return (kind,send)=>{
+    guard(attempts<cap,'BUDGET_EXHAUSTED','image_attempts');
+    return effect((kind==='cli'?'image_cli-':'image-')+(++attempts),{images:1,modelRequests:1},send);
+  };
+}
+
+export async function runWorkerBuilderTurn(runtime,turn,worker,track,signal) {
+  const imageBuilder=cliImageLimit(turn.job,track)!==null;
+  let toolCalls=0,usage={};
+  try {
+    for await(const e of runtime.run(turn,signal)) {
+      // The CLI has launched at start. A failed image tool can prevent it
+      // from emitting the final usage event, but still consumed this turn.
+      if (e.type==='start' && imageBuilder) usage.modelRequests=1;
+      if (e.type==='usage' && track==='cli') usage={tokens:e.inputTokens+e.outputTokens,modelRequests:1};
+      if (e.type==='error') guard(false,e.code);
+      if (e.type==='tool_call') {
+        toolCalls++;
+        const {result,blocks}=await worker.execute(e,signal);
+        await runtime.respond(turn.turnId,e.callId,result,blocks);
+      }
+      if (e.type==='end') return {...worker.finish(e.result),usage:{...usage,toolCalls}};
+    }
+    guard(false,'WORKER_FAILED');
+  } catch (error) {
+    if (!imageBuilder || !usage.modelRequests) throw error;
+    const {code}=publicError(error);
+    return {ok:false,code,unknown:code==='OUTCOME_UNKNOWN',usage:{...usage,toolCalls},
+      ...(code==='BUDGET_EXHAUSTED' && error.field==='image_attempts' && {budgetIssue:'job'})};
+  }
 }
 
 // All mutable staging lives on a job-local branch. Only settleJob can adopt the
@@ -2052,12 +2098,13 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     await json('branch.json',{checkpointId:sourceId,partId:partId||'',sequence:[stage]});
     await json('selected.json',current);
     await savePolicy(folder,jobId,job.settings);
-    let images=0,models=0;
+    let models=0;
+    const imageEffect=workerImageEffect(job,route?.track,effect);
     const generate=async(_,file)=>{
       check();
       await runtimeOptions.assertRoute?.();
       const {output,channel}=await generateImage('configured',file,{root:dir,signal,cliOnly:cliImagesOnly,
-        effect:(kind,fn)=>effect((kind==='cli'?'image_cli-':'image-')+(++images),{images:1,modelRequests:1},fn)
+        effect:imageEffect
       });
       return {output,channel};
     };
@@ -2131,18 +2178,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
       const turn={taskId,turnId:randomUUID(),epoch:job.epoch,role:'builder',job,tools:worker.tools,
         deadlineAt:new Date(Date.now()+900000).toISOString(),
         messages:[{role:'user',content:worker.initialContent(caps.vision.tested)}]};
-      let toolCalls=0,usage={};
-      for await(const e of runtime.run(turn,signal)) {
-        if (e.type==='usage' && caps.track==='cli') usage={tokens:e.inputTokens+e.outputTokens,modelRequests:1};
-        if(e.type==='error') guard(false,e.code);
-        if(e.type==='tool_call') {
-          toolCalls++;
-          const {result,blocks}=await worker.execute(e,signal);
-          await runtime.respond(turn.turnId,e.callId,result,blocks);
-        }
-        if(e.type==='end') return {...worker.finish(e.result),usage:{...usage,toolCalls}};
-      }
-      guard(false,'WORKER_FAILED');
+      return await runWorkerBuilderTurn(runtime,turn,worker,caps.track,signal);
     } finally {await runtime.close();}
   }
   async function mirror(job,{signal}) {

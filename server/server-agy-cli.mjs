@@ -663,7 +663,9 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         if(job.kind==='mirror') job.parentId=s.bindings[job.dependencies.at(-2)]??s.activeBomId;
         if(job.stage==='part_design') job.roles=['design'];
         if(['whole_views','part_views'].includes(job.stage)) job.roles=['front','left','right','back'];
-      },estimateJob:j=>j.kind==='audit_only'?{...backend.estimateJob(j),tokens:262144}:estimateWorkerJob(j,taskSettings)}),
+      },estimateJob:j=>j.kind==='audit_only'?{...backend.estimateJob(j),tokens:262144}:estimateWorkerJob(
+        j.stage==='coloring' && saved?.forkScope?.sequence[0]==='coloring'?{...j,localRepaint:true}:j,
+        taskSettings,tracks.worker.track)}),
       ...(options.estimateJob && {estimateJob:options.estimateJob}),
       inputs,track:summary.track,runtimeProfileId:profileId,settings:taskSettings,policy,budget,
       liveCostLimit:managed?async ()=>(await resolveTracks()).maxCostMicros:undefined,

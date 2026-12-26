@@ -381,7 +381,21 @@ export function createMasterController(options) {
     const {events,nextSeq,hasMore}=eventPage(entries,afterSeq,limit);
     const failed=s.pendingDecision?.kind==='BATCH_EXCEPTION'
       ? Object.values(s.operations).reverse().find(op=>op.jobs?.some(j=>j.status==='failed')) : null;
+    const activeJobs=s.operations[s.activeOperationId]?.jobs??[];
+    const progress=ctx.trusted && automatic ? {
+      stages:activeJobs.filter(j=>j.status==='running').map(({stage,kind,partId})=>({stage,kind,partId})),
+      imageRequests:Object.values(s.externalEffects).filter(e=>
+        /^image(?:_cli)?-\d+$/.test(e.step) && ['settled','failed'].includes(e.status)).length,
+    } : null;
+    const issue=s.pendingReasons?.includes('BUDGET_EXHAUSTED')
+      ? failed?.jobs.some(j=>j.budgetIssue==='job') ? 'job'
+        : Object.entries(s.meter.limit).some(([k,limit])=>{
+          const name=k.slice(3,4).toLowerCase()+k.slice(4);
+          return limit>0 && s.meter.used[name]>=limit;
+        }) ? 'task' : null
+      : null;
     return {state:s.state,automaticProduction:automatic,pendingReasons:s.pendingReasons,
+      ...(progress && {productionProgress:progress,budgetIssue:issue}),
       blockedStages:failed?.jobs.filter(j=>j.status==='failed').map(j=>({stage:j.stage,partId:j.partId,code:j.errorCode}))??[],
       inputVersion:s.inputVersion,inputDigest:s.inputDigest,observedDigest:s.observedDigest,
       semanticDigest:s.semanticDigest,inputs:media.get(ctx.turnId)?.inputs || s.inputs,activeBomId:s.activeBomId,

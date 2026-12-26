@@ -97,6 +97,35 @@ test('tool cap before the next handoff pauses once even when the rejection has n
   assert.equal((await c.wake(noModel,{maxTurns:0})).revision,s.revision);
   assert.equal(jobs.length,0);
 });
+test('legacy exhausted CLI tickets release their lane, preserve counters and expose a paused job',async t=>{
+  const {c}=await scenario(t,{estimateJob:()=>({images:1,modelRequests:1,tokens:250}),
+    executors:{produce:async (j,{effect})=>{
+      await effect('image_cli-1',{images:1,modelRequests:1},async()=>({value:'recorded'}));
+      return {ok:true,head:{id:randomUUID(),digest:digest(j.jobId),partId:j.partId,stage:j.stage,passed:true},
+        usage:{tokens:25,modelRequests:1}};
+    }}});
+  const s=await c.wake(noModel,{maxTurns:0});
+  const job=Object.values(s.operations)[0].jobs[0];
+  assert.equal(s.state,'PAUSED');
+  assert.ok(s.pauseGateId);
+  assert.equal(s.activeOperationId,null);
+  assert.equal(job.status,'failed');
+  assert.deepEqual(job.budgetOverrun,{modelRequests:1});
+  assert.equal(job.errorCode,'BUDGET_EXHAUSTED');
+  assert.equal(s.meter.used.parallel,0);
+  assert.equal(s.meter.used.modelRequests,1);
+  assert.equal(s.meter.used.tokens,25);
+  assert.deepEqual(s.reservations,{});
+  assert.deepEqual(s.activity.running,[]);
+  assert.equal(s.published,null);
+  const {projectId,taskId,epoch}=s;
+  const status=await c.handle({role:'scheduler',source:'ui',trusted:true,projectId,taskId,epoch,turnId:randomUUID()},
+    {v:1,action:'status',args:{},taskId,projectId});
+  assert.ok(status.ok,JSON.stringify(status.error));
+  assert.equal(status.data.budgetIssue,'job');
+  assert.equal(status.data.productionProgress.imageRequests,1);
+  assert.deepEqual(status.data.productionProgress.stages,[]);
+});
 test('automatic runs do not waive review, preflight failure or user delivery gates',async t=>{
   for (const [config,state,reason] of [
     [{policy:{automaticProduction:true,deliveryAuthorized:true,confirmBeforeProduction:true}},'WAITING_USER','production'],
