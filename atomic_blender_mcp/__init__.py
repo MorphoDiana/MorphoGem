@@ -7,6 +7,7 @@ Stages:
 """
 
 from .blender_bridge import BlenderBridge, find_blender_executable, ping_live_blender
+from .pbr_map_generator import synthesize_pbr_maps_from_albedo
 
 try:
     from .strict_structure_scorer import build_strict_structure_board, score_strict_structure_view
@@ -32,6 +33,7 @@ __all__ = [
     "find_blender_executable",
     "ping_live_blender",
     "extract_part_color_palette",
+    "synthesize_pbr_maps_from_albedo",
     "score_strict_structure_view",
     "build_strict_structure_board",
     "score_view_vector_5d",

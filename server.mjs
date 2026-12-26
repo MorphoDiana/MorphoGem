@@ -49,6 +49,9 @@ const MIME_TYPES = Object.freeze({
   '.ico': 'image/x-icon',
   '.glb': 'model/gltf-binary',
   '.txt': 'text/plain; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.task': 'application/octet-stream',
+  '.psd': 'application/octet-stream',
 });
 
 async function readJsonBody(req, maxBytes = 256 * 1024) {

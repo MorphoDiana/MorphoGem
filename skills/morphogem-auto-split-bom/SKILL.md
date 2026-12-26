@@ -20,6 +20,9 @@ description: MorphoGem Stage 0 Auto Part-Split BOM Planning Skill — analyzes c
    - **成对对称实例化 (`mirrorOf`) 与公制尺寸锚定 (`dimensions` / `placement`)**：在 Blender Agent 拆件清单中，推荐在顶层给出整机 `"dimensions": [W, D, H]`（米，`units: "m"`）并在各部件标注局部 `"dimensions": [w, d, h]`（或最大边 `"size"`）与装配落位 `"placement": {"position": [x, y, z]}`，驱动下游 `agent_metric_rulers.py` 生成跨部件尺度严格对齐的公制坐标标尺与 21 层截面表；对于左右完全镜像对称的独立分件（如左/右电磁炮台、左/右城墙堡垒、左/右肩甲），将主侧设为母件建模上色，另一侧声明 `"mirrorOf": "<主侧partId>"` 与 `"mirrorAxis": "x"`，主机自动完成精准几何+法线+UV 镜像实例化与双轨评分继承。
 4. **合理控制拆件粒度 (`1 ~ maxParts`)**：复杂建筑/机甲通常 6~12 个物理独立单元即可，宁可把不同底座的小炮台/天线拆开，也不要跨越不共面主体强行并件。
 
+5. **重复与对称挂件**：同型挂件只设计一个母件，在 `splitHint` 中注明总装多实例复用。需要单独落位的对称节点用 `mirrorOf` 引用母件，不独立重绘。
+6. **内外层级物理隔离**：嵌套件各自独立成件，在 `splitHint` 中明确需要剥离的遮挡层与需要补全的交接内壁。
+
 ## 2. 注册 BOM 并自动派生下游节点链
 生成 BOM 后，写出 `auto_split_config.json`：
 

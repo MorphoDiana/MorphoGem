@@ -16,7 +16,7 @@ import {
 } from './node-graph.mjs';
 import {tr} from './i18n.mjs';
 import {mountStudioLight} from './studio-light.mjs';
-import {enhancePreviewTextures} from './preview-materials.mjs';
+import {enhancePreviewTextures, previewCacheKey, previewProxyKey} from './preview-materials.mjs';
 import {
   WorldTransformGizmo,
   normalizePlacementScale,
@@ -178,8 +178,8 @@ export function initViewport3D(hooks) {
   const gltfLoader = new GLTFLoader();
   const fbxLoader = new FBXLoader();
 
-  // Cache loaded normalized models + precomputed local Box3 by candidate sha256 so slider drags are 120fps O(1)
-  const modelCache = new Map(); // sha256 -> { template: THREE.Object3D, localBox: THREE.Box3 }
+  // A texture revision can change the rendered model without changing FBX bytes.
+  const modelCache = new Map(); // mesh + textures + height -> { template, localBox }
   const partGroups = new Map(); // meshNodeId -> { outerGroup, localBox, label, hidden, candidate }
   const _scratchPartBox = new THREE.Box3();
   let selectedMeshNodeId = null;
@@ -218,7 +218,7 @@ export function initViewport3D(hooks) {
     }
   }
 
-  let viewportActive = !document.body.classList.contains('node-graph-active');
+  let viewportActive = document.body.classList.contains('viewport-3d-active');
   let desktopTabHidden = false;
   let contextLost = false;
   let animateRafId = 0;
@@ -337,8 +337,9 @@ export function initViewport3D(hooks) {
   }
 
   async function loadCandidateObject3D(cand, partLabel, filesMap) {
-    if (modelCache.has(cand.sha256)) {
-      const cached = modelCache.get(cand.sha256);
+    const cacheKey = previewCacheKey(cand, cand.normalization?.height || defaultHeightForPartName(partLabel));
+    if (modelCache.has(cacheKey)) {
+      const cached = modelCache.get(cacheKey);
       return {obj: cached.template.clone(true), localBox: cached.localBox.clone()};
     }
 
@@ -346,8 +347,9 @@ export function initViewport3D(hooks) {
 
     // 1. Try fast GLB proxy if server generated one
     try {
-      const res = await fetch(`/api/preview-glb/${cand.sha256}.glb`);
-      if (res.ok) {
+      const key = await previewProxyKey(cand);
+      const res = key && await fetch(`/api/preview-glb/${key}.glb`);
+      if (res?.ok) {
         const buf = await res.arrayBuffer();
         const gltf = await gltfLoader.parseAsync(buf, '');
         rawObj = gltf.scene;
@@ -407,7 +409,7 @@ export function initViewport3D(hooks) {
     normWrapper.updateMatrixWorld(true);
     enhancePreviewTextures(normWrapper, renderer.capabilities?.getMaxAnisotropy?.() || 8);
     const localBox = new THREE.Box3().setFromObject(normWrapper);
-    modelCache.set(cand.sha256, {template: normWrapper, localBox});
+    modelCache.set(cacheKey, {template: normWrapper, localBox});
     return {obj: normWrapper.clone(true), localBox: localBox.clone()};
   }
 
@@ -638,6 +640,7 @@ export function initViewport3D(hooks) {
     updateTotalHeightMetric();
     refreshSelectionOutline();
     syncClayAssemblyBannerUI();
+    return myToken === syncToken;
   }
 
   function renderPartsListUI() {
@@ -1011,8 +1014,128 @@ export function initViewport3D(hooks) {
       !desktopTabHidden &&
       !document.hidden &&
       !contextLost &&
-      !document.body.classList.contains('node-graph-active')
+      !document.body.classList.contains('node-graph-active') &&
+      !document.body.classList.contains('viewport-2d-active')
     );
+  }
+
+  // Capture zero-drift orthographic multi-view PNGs + normal/depth maps from the assembled 3D model
+  // for cross-dimensional 3D -> 2.5D head-morph & dynamic-lighting generation.
+  async function captureOrthographic25DBundle({size = 768, yawDeg = 22, pitchDeg = 16} = {}) {
+    const ready = await syncSceneFromProject();
+    if (!ready || contextLost) {
+      throw Error(tr('3D 视口正在刷新或不可用，请稍后重试。', '3D viewport changed or is unavailable. Please retry.'));
+    }
+    assemblyRoot.updateMatrixWorld(true);
+    const box = new THREE.Box3();
+    for (const info of partGroups.values()) {
+      if (!info.hidden) box.expandByObject(info.outerGroup);
+    }
+    if (box.isEmpty()) {
+      throw Error(
+        tr(
+          '当前 3D 视口尚未接入任何可见 3D 部件网格！请先在画布跑通 3D 建模节点，或手动在 2.5D 视口导入分层包。',
+          'No visible 3D part meshes in the 3D viewport yet. Run 3D mesh nodes first or import a 2.5D bundle directly.'
+        )
+      );
+    }
+
+    const center = box.getCenter(new THREE.Vector3());
+    const dim = box.getSize(new THREE.Vector3());
+    const maxSpan = Math.max(dim.x, dim.y, dim.z, 0.2);
+    const half = maxSpan * 0.58;
+    const dist = Math.max(3.5, maxSpan * 3.0);
+
+    const capCam = new THREE.OrthographicCamera(-half, half, half, -half, 0.05, dist * 3);
+    const prevGridVis = grid.visible;
+    const prevGuideVis = guideGroup.visible;
+    const prevSelVis = selectionBox.visible;
+    const prevGizmoVis = gizmo.root.visible;
+    const prevOverride = scene.overrideMaterial;
+    const prevBg = scene.background;
+    const prevClearColor = new THREE.Color();
+    renderer.getClearColor(prevClearColor);
+    const prevClearAlpha = renderer.getClearAlpha();
+    const prevPixelRatio = renderer.getPixelRatio();
+    const prevSize = renderer.getSize(new THREE.Vector2());
+
+    const capCanvas = document.createElement('canvas');
+    capCanvas.width = size;
+    capCanvas.height = size;
+    const capCtx = capCanvas.getContext('2d');
+    if (!capCtx) throw Error(tr('无法初始化采样画布', 'Could not initialize capture canvas'));
+    const normalMat = new THREE.MeshNormalMaterial({side: THREE.DoubleSide});
+    const depthMat = new THREE.MeshDepthMaterial({side: THREE.DoubleSide});
+
+    const renderViewDataUrl = (yawRad, pitchRad, overrideMat = null, clearHex = 0x000000, clearAlpha = 0) => {
+      scene.overrideMaterial = overrideMat;
+      scene.background = null;
+      renderer.setClearColor(clearHex, clearAlpha);
+      const cp = Math.cos(pitchRad);
+      const sp = Math.sin(pitchRad);
+      const sy = Math.sin(yawRad);
+      const cy = Math.cos(yawRad);
+      capCam.position.set(
+        center.x + dist * cp * sy,
+        center.y + dist * sp,
+        center.z + dist * cp * cy
+      );
+      capCam.lookAt(center);
+      capCam.updateProjectionMatrix();
+      capCam.updateMatrixWorld(true);
+      renderer.render(scene, capCam);
+      capCtx.clearRect(0, 0, size, size);
+      capCtx.drawImage(renderer.domElement, 0, 0, size, size);
+      return capCanvas.toDataURL('image/png');
+    };
+
+    try {
+      grid.visible = false;
+      guideGroup.visible = false;
+      selectionBox.visible = false;
+      gizmo.root.visible = false;
+      renderer.setPixelRatio(1);
+      renderer.setSize(size, size, false);
+
+      const yawR = THREE.MathUtils.degToRad(yawDeg);
+      const pitchR = THREE.MathUtils.degToRad(pitchDeg);
+
+      const views = {
+        front: renderViewDataUrl(0, 0, null, 0x000000, 0),
+        left: renderViewDataUrl(-yawR, 0, null, 0x000000, 0),
+        right: renderViewDataUrl(yawR, 0, null, 0x000000, 0),
+        up: renderViewDataUrl(0, pitchR, null, 0x000000, 0),
+        down: renderViewDataUrl(0, -pitchR, null, 0x000000, 0),
+      };
+
+      const normalMap = renderViewDataUrl(0, 0, normalMat, 0x8080ff, 1);
+
+      // Tight near/far depth range around the character bounding sphere so depth maps have rich dynamic contrast
+      const radius = Math.max(0.1, dim.length() * 0.55);
+      capCam.near = Math.max(0.05, dist - radius);
+      capCam.far = dist + radius;
+      const depthMap = renderViewDataUrl(0, 0, depthMat, 0x000000, 1);
+
+      return {
+        views,
+        normalMap,
+        depthMap,
+        width: size,
+        height: size,
+      };
+    } finally {
+      scene.overrideMaterial = prevOverride;
+      scene.background = prevBg;
+      grid.visible = prevGridVis;
+      guideGroup.visible = prevGuideVis;
+      selectionBox.visible = prevSelVis;
+      gizmo.root.visible = prevGizmoVis;
+      normalMat.dispose();
+      depthMat.dispose();
+      renderer.setClearColor(prevClearColor, prevClearAlpha);
+      renderer.setPixelRatio(prevPixelRatio);
+      renderer.setSize(prevSize.x, prevSize.y, false);
+    }
   }
 
   function animateFrame() {
@@ -1040,14 +1163,17 @@ export function initViewport3D(hooks) {
   }
 
   function syncAnimateLoop() {
-    if (isRenderLoopAllowed()) startAnimateLoop();
+    // The gizmo also listens for W/E/R on window, even when the 3D canvas is hidden.
+    gizmo.enabled = isRenderLoopAllowed();
+    gizmo.root.visible = gizmo.enabled && gizmo.attached;
+    if (gizmo.enabled) startAnimateLoop();
     else stopAnimateLoop();
   }
 
   renderer.domElement.addEventListener('webglcontextlost', ev => {
     ev.preventDefault();
     contextLost = true;
-    stopAnimateLoop();
+    syncAnimateLoop();
   });
   renderer.domElement.addEventListener('webglcontextrestored', () => {
     contextLost = false;
@@ -1072,6 +1198,7 @@ export function initViewport3D(hooks) {
       syncAnimateLoop();
     },
     getOrthoCameraPosition: () => ({x: orthoCam.position.x, y: orthoCam.position.y, z: orthoCam.position.z, mode: activeCamMode}),
+    captureOrthographic25DBundle,
     refreshLabels: () => {
       renderPartsListUI();
       syncTransformInputsFromSelected();

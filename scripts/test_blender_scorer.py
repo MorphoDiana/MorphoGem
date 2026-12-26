@@ -24,6 +24,7 @@ from atomic_blender_mcp import (
     evaluate_model_stage,
     extract_part_color_palette,
     find_blender_executable,
+    synthesize_pbr_maps_from_albedo,
 )
 from atomic_blender_mcp.lookdev_pipeline import (
     ORTHO_VIEW_DIRS,
@@ -32,6 +33,12 @@ from atomic_blender_mcp.lookdev_pipeline import (
 from atomic_blender_mcp.part_solver import OrthoZBufferRasterizer, _euler_xyz_matrix
 from atomic_blender_mcp.strict_structure_scorer import _compute_surface_shading_map
 from atomic_blender_mcp.vector_defect_scorer import _color_view, _coloring_v2
+
+
+_BLENDER_TEST_ARGS = (
+    '--background', '--factory-startup', '--offline-mode', '--disable-autoexec', '--python-exit-code', '1',
+    '--python-expr', 'import sys; sys.dont_write_bytecode = True',
+)
 
 
 def _draw_hard_surface_shield(
@@ -149,10 +156,11 @@ class TestBlenderScorerPipeline(unittest.TestCase):
             self.skipTest('Requires Blender')
         with tempfile.TemporaryDirectory() as td:
             code = """
-import sys, bpy, numpy as np
+import subprocess, sys, bpy, numpy as np
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, sys.argv[-2])
-from agent_coloring import project_atlas
+import agent_coloring
 from lookdev_pipeline import _save_rgb_u8, _load_rgba_u8
 folder = Path(sys.argv[-1])
 cube = bpy.data.objects['Cube']
@@ -167,16 +175,86 @@ directions = {v: ((0, -1, 0), None) for v in paths}
 def load(path):
     assert not path.endswith('c.png')
     return _load_rgba_u8(path)
+# A standalone Blender test has no desktop Vision launcher. Run the actual
+# completion worker with the test interpreter, without changing the runtime guard.
+def complete(atlas, object_ids, covered, observed, downward, height):
+    source, result = folder/'source.npz', folder/'completed.npy'
+    np.savez(source, atlas=atlas, object_ids=object_ids, covered=covered, observed=observed,
+             downward=downward, height=height)
+    worker = Path(agent_coloring.__file__).with_name('agent_coloring_complete.py')
+    subprocess.run([sys.argv[-3], '-B', str(worker), str(source), str(result)], check=True, timeout=60)
+    return np.load(result, allow_pickle=False), covered & ~observed
 out = str(folder/'atlas.png')
-project_atlas([cube], paths, out, 128, directions, lambda x,y,z,v: (x, 1-z), load, _save_rgb_u8)
+with patch.object(agent_coloring, '_complete_atlas', complete):
+    stats = agent_coloring.project_atlas([cube], paths, out, 128, directions, lambda x,y,z,v: (x, 1-z), load, _save_rgb_u8)
+assert stats['projected_texels'] > 500, stats
 pixels = _load_rgba_u8(out)[..., :3]
 # A 3:1 confidence ratio and conflicting colors must select the dominant
 # observation. Feathering is reserved for similar colors with close scores.
 assert (np.abs(pixels.astype(int) - [20, 80, 180]).max(axis=2) < 2).sum() > 500
 assert not (np.abs(pixels.astype(int) - [60, 70, 150]).max(axis=2) < 2).any()
 """
-            proc = subprocess.run([blender, '-b', '--factory-startup', '--disable-autoexec',
-                                   '--python-exit-code', '1', '--python-expr', code, '--',
+            proc = subprocess.run([blender, *_BLENDER_TEST_ARGS, '--python-expr', code, '--', sys.executable,
+                                   str(Path(REPO_ROOT)/'atomic_blender_mcp'), td],
+                                  capture_output=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, (proc.stdout+proc.stderr).decode(errors='replace'))
+
+    def test_blender_per_texel_projection_and_pbr_fbx_roundtrip(self):
+        """A single face retains both colors; FBX keeps direct channels, the snapshot keeps AO."""
+        blender = find_blender_executable()
+        if not blender:
+            self.skipTest('Requires Blender')
+        with tempfile.TemporaryDirectory() as td:
+            code = """
+import bpy, json, sys, numpy as np
+from pathlib import Path
+sys.path.insert(0, sys.argv[-2])
+import lookdev_pipeline as lp
+folder = Path(sys.argv[-1])
+cube = bpy.data.objects['Cube']
+frame = np.full((128, 128, 3), 255, np.uint8)
+frame[20:108, 20:64] = (96, 118, 146)
+frame[20:108, 64:108] = (230, 178, 56)
+ref = str(folder/'ref.png')
+lp._save_rgb_u8(frame, ref)
+stats = {}
+atlas = lp.project_multiview_albedo_texture([cube], {'front': {'path': ref}}, str(folder/'paint.png'), 128, stats=stats)
+assert 0 < stats['projected_texels'] < stats['covered_texels']
+assert stats['atlas_coverage_pct'] == 100. * stats['projected_texels'] / 128**2
+pixels = lp._load_rgba_u8(atlas)[..., :3]
+for rgb in [(96, 118, 146), (230, 178, 56)]:
+    assert (np.abs(pixels.astype(int) - rgb).max(axis=2) < 2).sum() > 200, rgb
+src, out = folder/'source.fbx', folder/'result.fbx'
+bpy.ops.export_scene.fbx(filepath=str(src), path_mode='COPY', embed_textures=False)
+sys.argv = ['test', '--', '--mode', 'apply_material', '--auto_pbr_maps', '--fbx', str(src),
+            '--out_fbx', str(out), '--out_dir', str(folder), '--stage', 'material', '--views', '']
+lp._cli_main()
+manifest = json.loads((folder/'blender_render_manifest.json').read_text(encoding='utf-8'))
+maps = manifest['pbr_maps'][0]
+assert all(Path(maps[k]).is_file() for k in ('metallic', 'roughness', 'bump', 'emissive'))
+def shader():
+    tree = bpy.data.objects['Cube'].active_material.node_tree
+    return next(n for n in tree.nodes if n.type == 'BSDF_PRINCIPLED')
+bsdf = shader()
+assert bsdf.inputs['Base Color'].links[0].from_node.get('mg_lookdev_ao')
+assert bsdf.inputs['Normal'].links[0].from_node.type == 'BUMP'
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.fbx(filepath=str(out), use_image_search=False)
+bsdf = shader()
+channels = {name: bsdf.inputs[name].links[0].from_node for name in ('Base Color', 'Metallic', 'Roughness', 'Emission Color')}
+assert all(n.type == 'TEX_IMAGE' and Path(bpy.path.abspath(n.image.filepath)).is_file() for n in channels.values())
+assert Path(channels['Base Color'].image.filepath).name == 'paint.png'
+# The Agent may be asked to decorate that FBX again. Keep the imported links and wrap only once.
+cube = bpy.data.objects['Cube']
+assert lp.apply_dual_scale_stylized_pbr([cube], agent_snapshot=True, pbr_maps=maps) == 1
+assert lp.apply_dual_scale_stylized_pbr([cube], agent_snapshot=True, pbr_maps=maps) == 0
+for key, old in channels.items():
+    new = bsdf.inputs[key].links[0].from_node
+    if key in ('Base Color', 'Roughness'):
+        new = new.inputs[6 if key == 'Base Color' else 2].links[0].from_node
+    assert new == old, key
+"""
+            proc = subprocess.run([blender, *_BLENDER_TEST_ARGS, '--python-expr', code, '--',
                                    str(Path(REPO_ROOT)/'atomic_blender_mcp'), td],
                                   capture_output=True, timeout=120)
             self.assertEqual(proc.returncode, 0, (proc.stdout+proc.stderr).decode(errors='replace'))
@@ -185,7 +263,7 @@ assert not (np.abs(pixels.astype(int) - [60, 70, 150]).max(axis=2) < 2).any()
         blender = find_blender_executable()
         if not blender:
             self.skipTest("Requires Blender")
-        cmd = [blender, '-b', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1']
+        cmd = [blender, *_BLENDER_TEST_ARGS]
 
         def run(*args):
             proc = subprocess.run([*cmd, *map(str, args)], capture_output=True, timeout=120)
@@ -497,8 +575,7 @@ for i, axis in enumerate('xyz'):
                 encoding="utf-8",
             )
             subprocess.run(
-                [blender_exe, "--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1",
-                 "--python", build_py, "--", fbx_path],
+                [blender_exe, *_BLENDER_TEST_ARGS, "--python", build_py, "--", fbx_path],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -508,8 +585,7 @@ for i, axis in enumerate('xyz'):
             # 1. Render all 6 clay orthographic views via lookdev_pipeline.py
             clay_dir = os.path.join(td, "clay_out")
             subprocess.run(
-                [blender_exe, "--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1",
-                 "--python", lookdev_script, "--",
+                [blender_exe, *_BLENDER_TEST_ARGS, "--python", lookdev_script, "--",
                  "--mode", "render_stage", "--fbx", fbx_path, "--stage", "clay",
                  "--views", "front,left,right,back,top,bottom,iso,iso_back,underside",
                  "--out_dir", clay_dir, "--resolution", "256", "--samples", "16"],
@@ -519,8 +595,7 @@ for i, axis in enumerate('xyz'):
             )
 
             geometry_script = str(Path(REPO_ROOT)/'atomic_blender_mcp'/'agent_geometry.py')
-            subprocess.run([blender_exe, '-b', '--factory-startup', '--disable-autoexec',
-                            '--python-exit-code', '1', '-P', geometry_script, '--',
+            subprocess.run([blender_exe, *_BLENDER_TEST_ARGS, '-P', geometry_script, '--',
                             fbx_path, clay_dir, 'iso_back,underside'], check=True, capture_output=True)
             for view in ('iso_back', 'underside'):
                 with np.load(Path(clay_dir)/f'{view}.npz') as data:
@@ -601,8 +676,7 @@ for i, axis in enumerate('xyz'):
 
             col_dir = os.path.join(td, "col_out")
             subprocess.run(
-                [blender_exe, "--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1",
-                 "--python", lookdev_script, "--",
+                [blender_exe, *_BLENDER_TEST_ARGS, "--python", lookdev_script, "--",
                  "--mode", "apply_coloring", "--fbx", fbx_path, "--ref_views_json", refs_json,
                  "--views", "left,right", "--out_dir", col_dir, "--resolution", "256", "--samples", "16", "--tex_size", "512"],
                 check=True,
@@ -857,6 +931,112 @@ for i, axis in enumerate('xyz'):
             self.assertGreaterEqual(res_grille["metrics"]["sil_pct"], 98.0, f"Expected grille openings preserved: {res_grille['metrics']}")
             self.assertLessEqual(res_grille["metrics"]["hd95_px"], 2.5, f"Expected tight grille HD95: {res_grille['metrics']}")
             self.assertGreaterEqual(res_grille["score"], 92.0, f"Expected grille score >= 92: {res_grille['metrics']}")
+
+    def test_unicode_chinese_path_scoring(self):
+        """Verify PIL-backed scorer handles Chinese project paths on Windows cleanly."""
+        with tempfile.TemporaryDirectory(prefix="mgem_cn_") as td:
+            cn_dir = Path(td) / "新角色_中文路径测试" / "输出图"
+            cn_dir.mkdir(parents=True, exist_ok=True)
+            ref_p = str(cn_dir / "参考_front.png")
+            ren_p = str(cn_dir / "渲染_front.png")
+            img = _draw_hard_surface_shield(base_rgb=(85, 130, 185))
+            Image.fromarray(img).save(ref_p)
+            Image.fromarray(img).save(ren_p)
+
+            res = evaluate_model_stage(
+                stage="coloring",
+                ref_view_paths={"front": ref_p},
+                render_view_paths={"front": ren_p},
+                out_dir=str(cn_dir / "打分结果"),
+                part_name="中文路径装甲",
+                target_score=86.0,
+                eval_size=256,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["passed"])
+            self.assertTrue(os.path.isfile(res["board_path"]))
+
+    def test_material_stage_lighting_decoupling_and_chroma_guard(self):
+        """Material stage tolerates Cycles/AgX contrast while still catching genuine chromaticity errors."""
+        with tempfile.TemporaryDirectory(prefix="mgem_mat_luma_") as td:
+            ref_p = os.path.join(td, "ref.png")
+            lit_ok_p = os.path.join(td, "lit_ok.png")
+            wrong_hue_p = os.path.join(td, "wrong_hue.png")
+
+            ref = _draw_hard_surface_shield(base_rgb=(68, 124, 196), accent_rgb=(218, 172, 68))
+            Image.fromarray(ref).save(ref_p)
+
+            # Simulate strong studio contrast shift on matching hue
+            lit = ref.copy()
+            f_rgb = lit[:, :, :3].astype(np.float32)
+            # Darken mid/low tones while keeping chromaticity ratios intact
+            ys = np.linspace(-1.0, 1.0, lit.shape[0], dtype=np.float32)[:, None, None]
+            lit[:, :, :3] = np.clip(f_rgb * (0.68 - 0.14 * ys), 0, 255).astype(np.uint8)
+            Image.fromarray(lit).save(lit_ok_p)
+
+            wrong = _draw_hard_surface_shield(base_rgb=(212, 58, 48), accent_rgb=(50, 210, 90))
+            Image.fromarray(wrong).save(wrong_hue_p)
+
+            res_ok = evaluate_model_stage(
+                stage="material",
+                ref_view_paths={"front": ref_p},
+                render_view_paths={"front": lit_ok_p},
+                out_dir=os.path.join(td, "mat_luma_ok"),
+                part_name="LitMatch",
+                target_score=80.0,
+                eval_size=256,
+            )
+            self.assertTrue(res_ok["ok"])
+            self.assertGreaterEqual(res_ok["metrics"]["col_pct"], 86.0)
+            self.assertTrue(res_ok["passed"])
+
+            # Only material color scoring is light-compensated. Agent evidence stays raw in both stages.
+            flat = evaluate_model_stage(
+                "coloring", {"front": ref_p}, {"front": lit_ok_p}, os.path.join(td, "flat"), eval_size=256,
+            )
+            self.assertLess(flat["metrics"]["col_pct"], res_ok["metrics"]["col_pct"] - 20.0)
+            for key in ("mean_delta_e", "core_delta_e", "mean_chroma_delta_e", "sil_match_6px_pct"):
+                self.assertEqual(flat["metrics"][key], res_ok["metrics"][key])
+            self.assertGreater(res_ok["metrics"]["core_delta_e"], 10.5)
+
+            res_bad = evaluate_model_stage(
+                stage="material",
+                ref_view_paths={"front": ref_p},
+                render_view_paths={"front": wrong_hue_p},
+                out_dir=os.path.join(td, "mat_luma_bad"),
+                part_name="HueMismatch",
+                target_score=80.0,
+                eval_size=256,
+            )
+            self.assertFalse(res_bad["passed"])
+            self.assertLess(res_bad["metrics"]["col_pct"], 55.0)
+            self.assertTrue(any(d.get("dominant_cause") == "COLOR_DELTA_E" for d in res_bad["defects"]))
+
+    def test_pbr_map_synthesizer_emissive_component_filter(self):
+        """PBR map synthesizer filters oversized false-positive cyan pockets while preserving thin LEDs."""
+        with tempfile.TemporaryDirectory(prefix="mgem_pbr_syn_") as td:
+            alb_p = os.path.join(td, "T_Albedo_test.png")
+            arr = np.full((256, 256, 3), (96, 118, 146), dtype=np.uint8)  # Cold steel base
+            # 1. Oversized 72x72 cyan pocket -> should be dropped by connected-component guard
+            arr[20:92, 20:92] = (40, 205, 255)
+            # 2. Thin 6x44 electric cyan LED strip -> should be kept as emissive
+            arr[140:184, 150:156] = (40, 215, 255)
+            # 3. Ochre yellow enamel paint strip -> lower metallic, higher paint roughness
+            arr[140:160, 40:90] = (230, 178, 56)
+            Image.fromarray(arr, mode="RGB").save(alb_p)
+
+            res = synthesize_pbr_maps_from_albedo(alb_p, os.path.join(td, "pbr_out"), prefix="unit")
+            for k in ("metallic", "roughness", "bump", "emissive"):
+                self.assertTrue(os.path.isfile(res[k]), f"Missing generated PBR map: {k}")
+
+            ems = np.array(Image.open(res["emissive"]).convert("RGB"))
+            met = np.array(Image.open(res["metallic"]).convert("L"))
+            # Center of oversized false-positive cyan block must be suppressed
+            self.assertLess(int(ems[56, 56, 2]), 15)
+            # Thin LED strip must remain bright cyan emissive
+            self.assertGreater(int(ems[162, 153, 2]), 150)
+            # Cold steel has higher metallic than yellow enamel paint
+            self.assertGreater(int(met[200, 200]), int(met[150, 65]) + 35)
 
 
 if __name__ == "__main__":

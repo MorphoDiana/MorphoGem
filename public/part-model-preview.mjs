@@ -9,7 +9,7 @@ import {openImageZoom} from './image-zoom.mjs';
 import {OrbitControls} from './vendor/OrbitControls.js';
 import {GLTFLoader} from './vendor/GLTFLoader.js';
 import {FBXLoader} from './vendor/FBXLoader.js';
-import {clonePreviewModel, enhancePreviewTextures, previewCacheKey, withPreviewTextures} from './preview-materials.mjs';
+import {clonePreviewModel, enhancePreviewTextures, previewCacheKey, previewProxyKey, withPreviewTextures} from './preview-materials.mjs';
 import {
   ensureNodeGraph,
   getNode,
@@ -498,18 +498,16 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
 
     let rawObj = null;
 
-    // The proxy is keyed only by mesh bytes and cannot distinguish texture revisions.
-    if (cand.sha256 && !cand.resources?.length) {
-      try {
-        const res = await fetch(`/api/preview-glb/${cand.sha256}.glb`);
-        if (res.ok) {
-          const buf = await res.arrayBuffer();
-          const gltf = await gltfLoader.parseAsync(buf, '');
-          rawObj = gltf.scene;
-        }
-      } catch {
-        // Fallback to direct in-memory asset parsing
+    try {
+      const key = await previewProxyKey(cand);
+      const res = key && await fetch(`/api/preview-glb/${key}.glb`);
+      if (res?.ok) {
+        const buf = await res.arrayBuffer();
+        const gltf = await gltfLoader.parseAsync(buf, '');
+        rawObj = gltf.scene;
       }
+    } catch {
+      // Fallback to direct in-memory asset parsing
     }
 
     // 2. Parse in-memory .glb or .fbx after yielding 1 frame so the dialog & 2D views paint instantly

@@ -229,12 +229,21 @@ html, body {
   flex-shrink: 0;
 }
 
-/* --- Workspace Tabs (Blender Style: 节点连线 | 合并模型 | Tripo) --- */
-.header-center-slot {
+/* --- Workspace Tabs (Blender Style: 节点连线 | 合并模型 | 2.5D 皮套 | Tripo) --- */
+.bl-topbar-left .header-center-slot {
   display: flex;
   align-items: flex-end;
   height: 100%;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+@media (max-width: 1200px) {
+  .studio-header .workspace-mode-btn { padding-inline: 6px; }
+  .studio-header .brand-name { display: none; }
+  .studio-header .project-name-input { width: 100px; }
 }
 
 /* --- Right Header Actions (Compact Project Name + Status + Lang + Settings) --- */
@@ -373,7 +382,7 @@ html, body {
   border-color: #464646;
 }
 
-/* --- Main Dual-Mode Container --- */
+/* --- Main Studio Workspaces --- */
 .app-content {
   position: relative;
   width: 100%;
@@ -382,11 +391,16 @@ html, body {
   background: var(--bg-deep);
 }
 
-body.node-graph-active #viewport3DWorkspace {
+body.node-graph-active #viewport3DWorkspace,
+body.viewport-2d-active #viewport3DWorkspace {
   display: none !important;
 }
 
 body:not(.node-graph-active) #nodeGraphWorkspace {
+  display: none !important;
+}
+
+body:not(.viewport-2d-active) #viewport2DWorkspace {
   display: none !important;
 }
 

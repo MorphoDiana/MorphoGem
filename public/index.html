@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="./studio.css">
   <link rel="stylesheet" href="./node-canvas.css">
   <link rel="stylesheet" href="./ai-config.css">
+  <link rel="stylesheet" href="./viewport-2d.css">
   <script type="importmap">
     {
       "imports": {
@@ -89,7 +90,7 @@
 
       <span class="header-divider"></span>
 
-      <!-- Blender Workspace Tabs Slot (populated by node-canvas.mjs: 节点连线 | 合并模型 | Tripo) -->
+      <!-- Blender Workspace Tabs Slot (populated by node-canvas.mjs: 节点连线 | 合并模型 | 2.5D 皮套 | Tripo) -->
       <div class="header-center-slot" id="headerCenterSlot"></div>
     </div>
 
@@ -111,7 +112,7 @@
     </div>
   </header>
 
-  <!-- Main Dual-Mode Studio Content -->
+  <!-- Main Studio Workspaces -->
   <div class="app-content">
     <!-- #nodeGraphWorkspace is prepended here by initNodeCanvas() -->
 
@@ -250,6 +251,9 @@
         </div>
       </aside>
     </section>
+
+    <!-- 2.5D / Live2D Real-Time Avatar Viewport (populated by initViewport2D) -->
+    <section id="viewport2DWorkspace" class="vp2d-workspace" aria-label="2.5D Live2D Avatar Viewport"></section>
   </div>
 
   <!-- Settings Dialog (#previewSettingsDialog mounted & augmented by mod-manager-ui.mjs) -->

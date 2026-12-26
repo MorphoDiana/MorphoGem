@@ -17,6 +17,7 @@ bl_info = {
     "category": "Interface",
 }
 
+import importlib.util
 import json
 import os
 import queue
@@ -160,19 +161,52 @@ class ATOMICMCP_PT_panel(bpy.types.Panel):
         layout.operator("atomic_mcp.stop")
 
 
+def _load_cross_edge_chain():
+    if __package__:
+        from . import cross_edge_chain
+        return cross_edge_chain
+    # Blender --python has no package context. Load only the adjacent file,
+    # without modifying sys.path or requiring the optional scoring dependencies.
+    if "__file__" not in globals():
+        return None
+    path = Path(__file__).resolve().with_name("cross_edge_chain.py")
+    if not path.is_file():  # Keep legacy, single-file bridge installs working.
+        return None
+    spec = importlib.util.spec_from_file_location("_atomic_cross_edge_chain", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_cross_edge_chain = _load_cross_edge_chain()
+
+
+def _register_cross_edge_chain():
+    if _cross_edge_chain is not None:
+        _cross_edge_chain.register(owner="atomic_blender_addon")
+
+
 def register():
+    if ATOMICMCP_PT_panel.is_registered:
+        return
     bpy.utils.register_class(ATOMICMCP_OT_start)
     bpy.utils.register_class(ATOMICMCP_OT_stop)
     bpy.utils.register_class(ATOMICMCP_PT_panel)
+    _register_cross_edge_chain()
     start_bridge()
 
 
 def unregister():
     stop_bridge()
+    if _cross_edge_chain is not None:
+        _cross_edge_chain.unregister(owner="atomic_blender_addon")
+    if not ATOMICMCP_PT_panel.is_registered:
+        return
     bpy.utils.unregister_class(ATOMICMCP_PT_panel)
     bpy.utils.unregister_class(ATOMICMCP_OT_stop)
     bpy.utils.unregister_class(ATOMICMCP_OT_start)
 
 
 if __name__ == "__main__":
+    _register_cross_edge_chain()
     start_bridge()

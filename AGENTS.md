@@ -34,7 +34,26 @@ Each project persists its session state in `<projectDir>/work/agy-sessions.json`
 
 ---
 
-## 3. Built-in Local 3D & Tripo Support
+## 3. 2.5D / Live2D Avatar & Cubism PSD Pipeline (`skills/morphogem-live2d-25d/`)
+
+When the user uses the `live2d_25d_vtuber` or `hybrid_3d_and_25d` Node-Graph templates (containing `live2d_layers` → `live2d_rig` → `live2d_export`):
+
+1. **Read the 2.5D Skill First**: [`skills/morphogem-live2d-25d/SKILL.md`](skills/morphogem-live2d-25d/SKILL.md).
+2. **Pixel-Locked Multi-Pass Decomposition & Deterministic Scripts** (`scripts/live2d/`):
+   - Verify drift (< 1px) & anchor MAE (< 3.0) with `python scripts/live2d/align_check.py`.
+   - Slice straight-RGBA de-haloed layers with `python scripts/live2d/slice_layers.py --update-rig`.
+   - Optionally generate multi-view optical-flow head turns (`build_morph.py`) and 2.5D normal/depth lighting (`build_lighting.py`).
+   - Pack Live2D Cubism grouped PSD (`pack_cubism_psd.py`) and run 11-point 0..100 audit (`audit_rig.py --strict --json`).
+3. **Hot-Register Back into `.mgem` Canvas**:
+   ```bash
+   node "<MorphoGemRoot>/scripts/node-graph-cli.mjs" register-live2d "<directory>/work/register-live2d.json" "<path>"
+   node "<MorphoGemRoot>/scripts/mgem-session.mjs" complete <origin> <requestId>
+   ```
+4. **Real-Time 2.5D Viewport**: Switch to **`🎭 2.5D Live2D Viewport`** in the header to drive the model via Mouse, Offline MediaPipe Face Landmarker, Microphone Formant Lip-Sync, or capture zero-drift 3D→2.5D multi-view head morphs from the 3D viewport, and export Cubism PSD or transparent Animated WebP / Sprite Sheet / WebM.
+
+---
+
+## 4. Built-in Local 3D & Tripo Support
 
 - All 3D BMesh modeling, `UV_LookDev` unwrapping, 3D Z-buffer albedo projection, Dual-Scale Colored AO PBR upgrade, clay assembly check, and V2/5D quantitative scoring execute locally inside MorphoGem using `scripts/blender-ops-cli.mjs` and the configured Blender executable (`blender.exe`).
 - Optional Tripo Studio integration remains available inside the embedded **Tripo** workspace tab for importing legacy `.glb`/`.fbx` assets.

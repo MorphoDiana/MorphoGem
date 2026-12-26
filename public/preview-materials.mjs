@@ -1,4 +1,5 @@
 import * as THREE from './vendor/three.module.js';
+import {sha256} from './mgem-project.mjs';
 
 const TEXTURE_SLOTS = [
   'map', 'emissiveMap', 'normalMap', 'roughnessMap',
@@ -31,6 +32,21 @@ export function enhancePreviewTextures(root, maxAnisotropy = 8) {
 
 function resourceName(resource) {
   return (resource.filename || resource.path).split(/[\\/]/).pop().toLowerCase();
+}
+
+// Match server-blender.computePreviewCacheKey using document metadata, not mesh bytes.
+// Older projects may lack texture digests; never use a bare mesh proxy for those.
+export async function previewProxyKey(candidate) {
+  const base = candidate.sha256?.toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(base)) return null;
+  if (!candidate.resources?.length) return base;
+  const parts = [];
+  for (const resource of candidate.resources) {
+    const name = (resource.filename || resource.path || '').split(/[\\/]/).pop();
+    if (!name || !/^[0-9a-f]{64}$/i.test(resource.sha256)) return null;
+    parts.push(`${name}:${resource.sha256.toLowerCase()}`);
+  }
+  return sha256(`${base}|${parts.sort().join('|')}`);
 }
 
 export function previewCacheKey(candidate, height) {

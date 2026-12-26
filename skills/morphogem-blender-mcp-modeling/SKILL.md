@@ -12,6 +12,9 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
 2. **禁止低分强行过关**：每一轮建模或材质修改后，必须在隔离的 `scoring` 会话（或直接调用 `score-blender-node`）获取真实分数与 4 列诊断看板图。只要 `score < targetScore` 且未达最大迭代轮数 `maxIterations`，必须在 `clay` / `uv_coloring` 会话读取红框/橙框缺陷报告定点修补后重跑 `scoring` 打分，**直到 `score >= targetScore` 为止**！
 3. **全流程软件内 CLI 执行（无外部 MCP 跨软件依赖）**：所有 BMesh 建模、`UV_LookDev` projection 上色、Dual-Scale AO PBR 材质升级与渲染打分均直接通过 `scripts/blender-ops-cli.mjs` 与 `scripts/node-graph-cli.mjs` 调用本机 `blender.exe --background` 在软件内完成；若用户已开启实时视口桥接（`127.0.0.1:9879`），亦可同步预览。
 4. **Blender Z-up 六视图朝向铁律（防止左右侧打分与上色反向）**：所有建模部件必须保持**正面朝 `-Y`、背面朝 `+Y`、顶部朝 `+Z`**；角色/部件**自身左侧为世界 `+X`**（`left` 相机位于 `+X` 看向 `-X`，`Euler(90°,0°,+90°)`，正面 `-Y` 朝画面**左方 `<--`**），**自身右侧为世界 `-X`**（`right`/`side` 相机位于 `-X` 看向 `+X`，`Euler(90°,0°,-90°)`，正面 `-Y` 朝画面**右方 `-->`**），与阶段二正交六视图及 `lookdev_pipeline.py` 100% 一致。
+5. **视觉复核**：材质阶段结合光照归一化色度分与诊断看板复核；不要为追逐静态分数无限修改网格。
+6. **中文路径与依赖**：外部 Python 用 PIL 处理中文图像路径；Blender 内部用 `bpy.data.images` 与 NumPy，避免硬依赖 OpenCV / PIL。
+7. **写回前备份**：批量注册或覆盖节点候选前备份 `.mgem`，写回后用 `unpackProject` 核验完整性。
 
 ---
 
@@ -21,6 +24,7 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
   - 编写干净的 Blender Python / BMesh 构建脚本，并通过软件内执行器运行导出标准化 `.fbx`：
     `node scripts/blender-ops-cli.mjs run-bmesh --script build_part.py --blend part.blend --out-fbx part.fbx --part-id "part_01" --clear`
   - 构建干净四边面 BMesh / Subdivision(2) / Exact Boolean / Weighted Normal 硬表面与体积拓扑。
+  - 硬表面优先四边面卡线，闭合部件校验 `non_manifold == 0`；避免用粗糙体素重构代替干净的表面拓扑。
   - 若 `symmetryX: true`，严格保持左右 X 轴对称并及时清理重合顶点与反转法线。
 - **禁止填实心柱子骗分与逐区上下一致性铁律**：
   - **绝对禁止**为了遮盖上游蓝图镂空处未抠除的白色孔洞，而在开放式桁架、格栅或支架里面塞入实心圆柱/方柱来骗取高轮廓 IoU！若参考图存在 `[WHITE-HOLE]` / `unpunched_white_px > 0`，必须先对蓝图重新运行 `align_views.py` 抠透内孔，白模保持真正通透的斜撑杆件。
@@ -52,7 +56,7 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
 - **核心工艺**：
   1. 展开紧凑无重叠的 **`UV_LookDev`**（`smart_project(angle_limit=58°, island_margin=0.002)`）。
   2. 利用 `extract_part_color_palette` 从上游正交多视图提取主色板与分色边界。
-  3. 通过 `node scripts/blender-ops-cli.mjs apply-uv-coloring "<active_project.mgem>" "<model_node_id>" "<directory>/work/uv_run" --output "<active_project.mgem>" --tex-size 1024` 执行 **3D Z-Buffer 遮挡射线检测 + 多视角法线加权反照率投射**，生成无接缝溢出（6-pass 边缘扩张）的 `T_Albedo_<part>.png` 并绑定到 `Principled BSDF Base Color` 与 `.mgem`。
+  3. 通过 `node scripts/blender-ops-cli.mjs apply-uv-coloring "<active_project.mgem>" "<model_node_id>" "<directory>/work/uv_run" --output "<active_project.mgem>" --tex-size 1024` 执行 **逐纹素 3D Z-Buffer 遮挡检测 + 多视角双线性采样与法线加权反照率投射**，先填充内凹遮挡区，再生成无接缝溢出（6-pass 边缘扩张）的 `T_Albedo_<part>.png` 并绑定到 `Principled BSDF Base Color` 与 `.mgem`。
 - **上色阶段打分（`vector_defect_scorer.py` coloring 模式）**：
   - 平光无阴影正交渲染，重点考核 **CIELAB 色差 `ΔE` (`Col%` 权重 48%) + 轮廓 `Sil%` + 分色边缘 `Edge%`**。
   - 若 `COLOR_DELTA_E` 黄区集中，校准对应材质槽 BaseColor 饱和度/明度或修正投射纹理边缘，直至 `score >= coloringThreshold` → 自动解锁 `material` 阶段！
@@ -64,14 +68,17 @@ description: MorphoGem BlenderMCP 3-Stage Closed-Loop Modeling & Quantitative Sc
   1. 调用 `node scripts/blender-ops-cli.mjs apply-pbr-material "<active_project.mgem>" "<model_node_id>" "<directory>/work/mat_run" --output "<active_project.mgem>"` 构建风格化 PBR 材质树：
      - **双尺度有色 AO**：Tight Micro Contact (`0.09m`) × Broad Macro Sculptural (`0.48m`)，用有色阴影（冷紫/暖褐，严禁死黑）叠乘反照率；
      - **凹槽粗糙度抬升（Cavity Roughness Lift）**：缝隙更哑光、外露倒角更有金属/清漆高光；
-     - **Bevel 法线柔化**：微倒角平滑反光边。
+     - **Bevel + Bump**：微倒角平滑反光边并串联微凹凸细节。用 `lookdev_pipeline.py --mode apply_material --auto_pbr_maps` 时按语义生成金属度、粗糙度与凹凸贴图，平坦区抑噪，自发光掩码进行连通域过滤。
   2. **Blender 5.2+ 兼容铁律**：
+     - 只在 `bpy.app.version < (5, 0, 0)` 时设置 `use_nodes = True`；
      - 合成器必须使用 `scene.compositing_node_group` + `NodeGroupOutput`（严禁使用 5.2 已移除的 `CompositorNodeComposite`）；
      - `CompositorNodeGlare` 枚举使用 Title-Case（如 `"Bloom"`、`"High"`），渲染输出保持 `film_transparent = True`。
 - **材质阶段 5D 打分（`Sil% / Edge% / Col% / Spec% / Bump%`）**：
   - 重点排查 `SPECULAR_REFLECTION_GAP`（调整 Metallic / Roughness / Coat Weight）与 `BUMP_OR_SEAM_DEFECT`，由 `scoring` 独立会话定量打分并记录审计摘要直至 `score >= materialThreshold` 达标封板！
 
 ---
+
+多实例总装时实测父级承重面高度与旋转底环原点偏移，检查内壁穿插；重复实例各自复制独立 `Mesh` 数据块，防止 FBX 导出材质槽错配。
 
 ## 4. 软件内标准化分会话执行命令
 ```bash
