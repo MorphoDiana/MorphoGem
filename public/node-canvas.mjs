@@ -821,6 +821,7 @@ export function initNodeCanvas(hooks) {
 
   let pendingUploadTarget = null; // { nodeId, viewKey? }
   let activeMode = 'canvas'; // 'canvas' | 'viewport'
+  let pendingCanvasRender = false;
   let canvasLeftTool = 'box'; // 'box' (Blender default left-drag marquee) | 'pan'
   let frontNodeId = '';
   let lastMouseClient = {x: 560, y: 340};
@@ -1760,8 +1761,8 @@ export function initNodeCanvas(hooks) {
     stageEl.style.backgroundSize = `${sz}px ${sz}px`;
   }
 
-  function screenToWorld(clientX, clientY) {
-    const rect = stageEl.getBoundingClientRect();
+  function screenToWorld(clientX, clientY, stageRect = null) {
+    const rect = stageRect || stageEl.getBoundingClientRect();
     const vp = currentGraph().viewport || {panX: 0, panY: 0, zoom: 1};
     return {
       x: (clientX - rect.left - vp.panX) / vp.zoom,
@@ -1769,11 +1770,11 @@ export function initNodeCanvas(hooks) {
     };
   }
 
-  function portCenterInWorld(nodeId, dir, portId) {
+  function portCenterInWorld(nodeId, dir, portId, stageRect = null) {
     const dot = nodesLayer.querySelector(`.ng-node[data-node-id="${nodeId}"] .ng-port.${dir}[data-port-id="${portId}"] .ng-port-dot`);
     if (!dot) return null;
     const dr = dot.getBoundingClientRect();
-    return screenToWorld(dr.left + dr.width / 2, dr.top + dr.height / 2);
+    return screenToWorld(dr.left + dr.width / 2, dr.top + dr.height / 2, stageRect);
   }
 
   function bezierPath(x1, y1, x2, y2) {
@@ -1783,11 +1784,30 @@ export function initNodeCanvas(hooks) {
 
   function renderEdges() {
     const g = currentGraph();
-    svgEl.replaceChildren();
+    const stageRect = stageEl.getBoundingClientRect();
+    if (!stageRect || stageRect.width < 10 || stageRect.height < 10) return;
+
+    // Batch all DOM geometry reads BEFORE mutating svgEl so large graphs never suffer O(E^2) reflow thrashing.
+    const portCoordCache = new Map();
+    const resolveCachedPort = (nodeId, dir, portId) => {
+      const k = `${nodeId}|${dir}|${portId}`;
+      if (portCoordCache.has(k)) return portCoordCache.get(k);
+      const pt = portCenterInWorld(nodeId, dir, portId, stageRect);
+      portCoordCache.set(k, pt);
+      return pt;
+    };
+
+    const edgeSpecs = [];
     for (const e of g.edges) {
-      const p1 = portCenterInWorld(e.fromNode, 'out', e.fromPort);
-      const p2 = portCenterInWorld(e.toNode, 'in', e.toPort);
+      const p1 = resolveCachedPort(e.fromNode, 'out', e.fromPort);
+      const p2 = resolveCachedPort(e.toNode, 'in', e.toPort);
       if (!p1 || !p2) continue;
+      edgeSpecs.push({e, p1, p2});
+    }
+    const wireAnchor = wireDrag ? resolveCachedPort(wireDrag.nodeId, wireDrag.dir, wireDrag.portId) : null;
+
+    const frag = document.createDocumentFragment();
+    for (const {e, p1, p2} of edgeSpecs) {
       const fromNode = getNode(g, e.fromNode);
       const toNode = getNode(g, e.toNode);
       const outSpec = NODE_SPECS[fromNode?.type]?.outputs?.find(o => o.id === e.fromPort);
@@ -1821,29 +1841,28 @@ export function initNodeCanvas(hooks) {
       path.setAttribute('d', d);
       path.setAttribute('stroke', stroke);
       grp.append(hit, path);
-      svgEl.append(grp);
+      frag.append(grp);
     }
 
-    if (wireDrag) {
-      const anchor = portCenterInWorld(wireDrag.nodeId, wireDrag.dir, wireDrag.portId);
-      if (anchor) {
-        const temp = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        temp.setAttribute('class', 'ng-edge-temp');
-        temp.setAttribute('stroke', KIND_COLORS[wireDrag.kind] || '#60a5fa');
-        const d = wireDrag.dir === 'out'
-          ? bezierPath(anchor.x, anchor.y, wireDrag.x, wireDrag.y)
-          : bezierPath(wireDrag.x, wireDrag.y, anchor.x, anchor.y);
-        temp.setAttribute('d', d);
-        svgEl.append(temp);
-      }
+    if (wireDrag && wireAnchor) {
+      const temp = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      temp.setAttribute('class', 'ng-edge-temp');
+      temp.setAttribute('stroke', KIND_COLORS[wireDrag.kind] || '#60a5fa');
+      const d = wireDrag.dir === 'out'
+        ? bezierPath(wireAnchor.x, wireAnchor.y, wireDrag.x, wireDrag.y)
+        : bezierPath(wireDrag.x, wireDrag.y, wireAnchor.x, wireAnchor.y);
+      temp.setAttribute('d', d);
+      frag.append(temp);
     }
 
     if (knifeDrag && knifeDrag.pointsWorld.length >= 2) {
       const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
       poly.setAttribute('class', 'ng-knife-path');
       poly.setAttribute('points', knifeDrag.pointsWorld.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' '));
-      svgEl.append(poly);
+      frag.append(poly);
     }
+
+    svgEl.replaceChildren(frag);
   }
 
   // --- Node Actions (Delete, Clone, Grab, Unlink) ---
@@ -4584,6 +4603,7 @@ export function initNodeCanvas(hooks) {
         const img = document.createElement('img');
         img.src = u;
         img.alt = node.data.image.filename || '';
+        img.decoding = 'async';
         drop.append(img);
       } else {
         const hint = document.createElement('div');
@@ -4954,6 +4974,7 @@ export function initNodeCanvas(hooks) {
         const img = document.createElement('img');
         img.src = designUrl;
         img.alt = node.params?.partName || '';
+        img.decoding = 'async';
         drop.append(img);
         const verTag = document.createElement('span');
         verTag.className = 'ng-design-ver-tag';
@@ -5234,6 +5255,7 @@ export function initNodeCanvas(hooks) {
             const img = document.createElement('img');
             img.src = upUrl;
             img.alt = '';
+            img.decoding = 'async';
             thumbWrap.append(img);
           } else {
             thumbWrap.textContent = '⏳';
@@ -5392,6 +5414,7 @@ export function initNodeCanvas(hooks) {
           const img = document.createElement('img');
           img.src = u;
           img.alt = k;
+          img.decoding = 'async';
           cell.append(img);
         }
         const tag = document.createElement('span');
@@ -5863,6 +5886,7 @@ export function initNodeCanvas(hooks) {
         const img = document.createElement('img');
         img.src = boardUrl;
         img.alt = '3D Audit Board';
+        img.decoding = 'async';
         const cap = document.createElement('span');
         cap.textContent = tr('🔍 点击放大查看 4 列打分诊断看板', '🔍 Expand 4-Column Audit Board');
         thumbWrap.append(img, cap);
@@ -6367,6 +6391,7 @@ export function initNodeCanvas(hooks) {
         const img = document.createElement('img');
         img.src = prevUrl;
         img.alt = 'Clay Assembly Preview';
+        img.decoding = 'async';
         const cap = document.createElement('span');
         cap.textContent = node.data?.summaryNote || tr('🗿 白模拼接对位校验图', '🗿 Clay Assembly Check Render');
         thumbWrap.append(img, cap);
@@ -6540,6 +6565,11 @@ export function initNodeCanvas(hooks) {
   }
 
   function render() {
+    if (activeMode !== 'canvas' && nodesLayer.childElementCount > 0) {
+      pendingCanvasRender = true;
+      return;
+    }
+    pendingCanvasRender = false;
     const g = currentGraph();
     const isCompactMode = Boolean(g.compactPreviewMode);
     root.classList.toggle('ng-compact-preview', isCompactMode);
@@ -7804,6 +7834,7 @@ export function initNodeCanvas(hooks) {
   };
 
   function setWorkspaceMode(mode) {
+    const prevMode = activeMode;
     activeMode = mode === 'viewport' ? 'viewport' : 'canvas';
     const g = currentGraph();
     g.activeWorkspace = activeMode;
@@ -7812,7 +7843,13 @@ export function initNodeCanvas(hooks) {
       b.classList.toggle('active', b.dataset.wsMode === activeMode);
     }
     if (activeMode === 'canvas') {
-      render();
+      hooks.onLeaveViewport?.();
+      if (nodesLayer.childElementCount === 0 || pendingCanvasRender) {
+        render();
+      } else if (prevMode !== 'canvas' || svgEl.childElementCount === 0) {
+        applyWorldTransform();
+        requestAnimationFrame(() => renderEdges());
+      }
     } else {
       closeQuickMenu();
       closeCtxMenu();

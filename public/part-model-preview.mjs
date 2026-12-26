@@ -337,6 +337,19 @@ export function createPartModelPreviewController({hooks, fileUrl, onOpenAssembly
       renderer.shadowMap.enabled = false;
       renderer.setClearColor(0x1e2128, 1);
       renderer.domElement.className = 'pmp-webgl-canvas';
+      renderer.domElement.addEventListener('webglcontextlost', ev => {
+        ev.preventDefault();
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      });
+      renderer.domElement.addEventListener('webglcontextrestored', () => {
+        if (isOpen) {
+          resizeViewport();
+          requestRender();
+        }
+      });
       canvasHost.append(renderer.domElement);
 
       scene = new THREE.Scene();
