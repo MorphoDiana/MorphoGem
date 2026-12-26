@@ -19,7 +19,7 @@ import {
 } from '../server/server-blender.mjs';
 import {checkFBX} from '../public/mgem-project.mjs';
 import {digest,sha256Hex} from './master-schema.mjs';
-import {withCheckpointTransaction,workspaceProject} from '../server/server-project-tx.mjs';
+import {fileState,withCheckpointTransaction,workspaceProject} from '../server/server-project-tx.mjs';
 import {runTrustedPipeline,buildGeneratedMesh} from '../server/server-sandbox.mjs';
 import {branchFolder, refinementProgress} from './agent-refinement.mjs';
 import {artifactCheckpoint,isRolledBackCheckpoint,recordArtifact,ROLLED_BACK_DIR} from './agent-artifacts.mjs';
@@ -1681,9 +1681,64 @@ async function checkedColoringDraft(draftDir) {
   return draft;
 }
 
+// A generated Blender script is checked against a snapshot of the entire project.
+// Branches can prepare their views concurrently. Serialize the builds and defer
+// their audit callbacks until the last sandbox in this project has left.
+const projectBuildQueues = new Map();
+async function queueBuild(dir, run, host, executeBuild) {
+  const {signal} = host;
+  signal?.throwIfAborted();
+  const root = workspaceProject(dir);
+  const key = process.platform === 'win32' ? root.toLowerCase() : root;
+  const folder = await branchFolder(dir,run);
+  const stamp = () => ['selected.json','branch.json','build.py'].map(name => {
+    const {hash,identity} = fileState(path.join(folder,name));
+    return [hash,identity];
+  });
+  const queue = projectBuildQueues.get(key);
+  const before = queue && JSON.stringify(stamp());
+  const ticket = Promise.withResolvers();
+  const cancel = () => ticket.reject(signal.reason);
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort',cancel,{once:true});
+  const build = async () => {
+    signal?.removeEventListener('abort',cancel);
+    signal?.throwIfAborted();
+    if (before && (await branchFolder(dir,run) !== folder || JSON.stringify(stamp()) !== before)) {
+      throw Object.assign(Error('Queued Blender build inputs changed'),{code:'STALE_EPOCH'});
+    }
+    await host.assertCurrent?.();
+    signal?.throwIfAborted();
+    return executeBuild();
+  };
+  if (queue) {
+    queue.push({build,ticket});
+    return ticket.promise;
+  }
+  const pending = [{build,ticket}];
+  projectBuildQueues.set(key,pending);
+  const completed = [];
+  for (const entry of pending) {
+    try {
+      const value = await entry.build();
+      completed.push(()=>entry.ticket.resolve(value));
+    } catch (error) {
+      completed.push(()=>entry.ticket.reject(error));
+    }
+  }
+  projectBuildQueues.delete(key);
+  for (const finish of completed) finish();
+  return ticket.promise;
+}
+
 export async function agentCommand(dir, run, cmd, arg, projectionViews, host={}) {
-  const stepStartedAt = Date.now();
   if (!dir || !run) throw Error('Blender Agent workspace and run are required');
+  const executeCommand = () => runAgentCommand(dir,run,cmd,arg,projectionViews,host);
+  return cmd === 'build' ? queueBuild(dir,run,host,executeCommand) : executeCommand();
+}
+
+async function runAgentCommand(dir, run, cmd, arg, projectionViews, host) {
+  const stepStartedAt = Date.now();
   const draftDir = await branchFolder(dir,run);
   let current = await readSelection(draftDir);
   const branch = draftDir !== dir ? await load(path.join(draftDir,'branch.json')) : null;

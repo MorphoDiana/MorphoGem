@@ -1,0 +1,31 @@
+// Shared by the start dialog and the host. A single authorization applies to one new task only.
+export const productionDefaults = {jobs:256, minutes:180, usd:0, tripo:0};
+// A task-local routing override must be applied equally at creation and on every disk check.
+export function productionSettings(settings,localOnly) {
+  return localOnly ? {...settings,localModelingOnly:true,hardSurfaceColoring:'blender'} : settings;
+}
+
+export function productionBudget(values) {
+  const {jobs,minutes,usd,tripo}=values ?? {};
+  const integer=(n,min,max)=>Number.isSafeInteger(n) && n>=min && n<=max;
+  if (!integer(jobs,1,4096) || !integer(minutes,1,1440) || !integer(tripo,0,4096) ||
+      !Number.isFinite(usd) || usd<0 || usd>1000000 || Math.round(usd*100)/100!==usd) return null;
+  return {
+    maxJobs:jobs,maxActiveMs:minutes*60000,maxCostMicros:Math.round(usd*1e6),maxTripoCalls:tripo,
+    maxAttemptsPerStage:5,maxParallel:8,maxDecisionTurns:Math.min(128,Math.max(12,jobs)),
+    maxModelRequests:Math.min(65536,jobs*8+32),maxToolCalls:Math.min(65536,jobs*12+64),
+    maxImages:Math.min(4096,jobs*12+64),maxTokens:Math.min(100000000,(jobs+8)*262144),
+  };
+}
+
+// Per-stage production plus audit, including the final assembly and delivery checkpoints.
+// Image targets are distinct from the image counter, which also includes review inputs.
+export function estimateProduction(stages,verify,extraStages=0) {
+  const imageStages=stages.filter(k=>['part_design','part_views','whole_views'].includes(k));
+  return {
+    jobs:(stages.length+extraStages)*(verify?2:1),
+    imageStages:imageStages.length,
+    images:imageStages.reduce((n,k)=>n+(k==='part_design'?1:4),0),
+    finishingStages:extraStages,
+  };
+}

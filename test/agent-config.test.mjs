@@ -11,6 +11,10 @@ import {createMockAgentRuntime} from '../server/server-agent-runtime.mjs';
 import {createMasterLedger} from '../server/server-master-ledger.mjs';
 import {createAgySessionManager} from '../server/server-agy-cli.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
+import {createNode,registerGraphDocument} from '../public/node-graph.mjs';
+import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {prepareWorkerReferences} from '../scripts/agent-studio-workers.mjs';
+import {agentWorkspace,createMasterBackend} from '../server/server-blender-agent.mjs';
 import {aiKeys} from '../server/server-ai-keys.mjs';
 import {useTestVault} from './agent-key-flow.test.mjs?fixture';
 
@@ -70,7 +74,19 @@ test('master status refreshes the same untested task after disabled and successf
   const before=await status();
   assert.equal(before.runtimeSummary.capabilityStatus,'untested');
   const agent=await subscriptionClient({id:'antigravity'},noAgy);
-  await cliCapability(agent,'scheduler',{directory:dir,probe:()=>null});
+  const rename=fs.rename;
+  let refused=0,probed=0;
+  const blocked=t.mock.method(fs,'rename',async (src,dest)=>{
+    if (path.basename(path.dirname(dest))==='cli-capabilities' && dest.endsWith('.json') && refused===0) {
+      refused++;
+      throw Object.assign(Error('cache entry in use'),{code:'EPERM',syscall:'rename',dest});
+    }
+    return rename(src,dest);
+  });
+  try { await cliCapability(agent,'scheduler',{directory:dir,probe:()=>{probed++;return null;}}); }
+  finally { blocked.mock.restore(); }
+  assert.equal(refused,1);
+  assert.equal(probed,1);
   assert.equal((await status()).runtimeSummary.capabilityStatus,'disabled');
   assert.match((await run()).session.lastError,/disabled.*CLI · API Keys/);
   await cliCapability(agent,'scheduler',{directory:dir,probe:({key})=>({
@@ -90,6 +106,137 @@ test('master status refreshes the same untested task after disabled and successf
   await fs.appendFile(bin,'\n// new version');
   assert.equal((await status()).runtimeSummary.visionTested,false);
   await assert.rejects(fs.stat(invoked),{code:'ENOENT'});
+});
+
+test('automatic builds start fresh ledgers, enforce the project and keep local-only authorization isolated',async t=>{
+  const dir=await temp(t),project=createNewProject(),active={id:project.id,directory:dir,path:path.join(dir,'automatic.mgem')};
+  const files=new Map(),main=createNode('source_image');
+  project.nodeGraph.nodes=[main];
+  project.nodeGraph.edges=[];
+  main.data.image=await registerGraphDocument(project,files,'primary.png',
+    encodeRgbaPng(2,2,new Uint8Array(16).fill(255)),'test');
+  await fs.writeFile(active.path,(await packProject(project,files)).bytes);
+  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},masterOptions:{
+    runtimeFactory:()=>{throw Object.assign(Error('Unverified CLI role'),{status:'untested'});}
+  }});
+  t.after(()=>mgr.close());
+  const run=autoProduction=>mgr.runMasterSession({blenderAgent:true,userMessage:'full build',autoProduction});
+  const limits={projectId:project.id,usd:0,tripo:0,jobs:256,minutes:45};
+  await assert.rejects(run({...limits,projectId:'other'}),{code:'INVALID_REQUEST'});
+  await assert.rejects(run({...limits,jobs:-1}),{code:'INVALID_REQUEST'});
+  const old=await run(undefined);
+  const state=taskId=>createMasterLedger({projectDir:dir,projectId:project.id,taskId,existingOnly:true}).state();
+  const previous=await state(old.taskId);
+  const fresh=await run(limits);
+  assert.notEqual(fresh.taskId,old.taskId);
+  const s=await state(fresh.taskId);
+  assert.equal(s.policy.automaticProduction,true);
+  assert.equal(s.policy.deliveryAuthorized,true);
+  assert.equal(s.settings.localModelingOnly,true);
+  assert.equal(s.meter.limit.maxJobs,256);
+  assert.equal(s.meter.limit.maxActiveMs,2700000);
+  assert.equal(s.meter.limit.maxCostMicros,0);
+  assert.equal(s.meter.limit.maxTripoCalls,0);
+  assert.deepEqual(await state(old.taskId),previous);
+  // Exercise the production backend's first disk comparison, including the Blender-only override.
+  const backend=createMasterBackend({projectPath:active.path,assertCurrent(){}});
+  const ledger=createMasterLedger({projectDir:dir,projectId:project.id,taskId:fresh.taskId,existingOnly:true});
+  await ledger.transaction(({s,projectTx})=>backend.checkRecovery(s,projectTx));
+  await assert.rejects(ledger.transaction(({s,projectTx})=>backend.checkRecovery(
+    {...s,settingsDigest:'0'.repeat(64)},projectTx)),{code:'INPUT_CHANGED'});
+});
+
+test('part masks reach the scheduler with their legend and invalidate changed inputs',async t=>{
+  const dir=await temp(t),project=createNewProject(),active={id:project.id,directory:dir,path:path.join(dir,'mask.mgem')};
+  const files=new Map(),mask=createNode('mask_ref'),main=createNode('source_image'),local=createNode('part_design');
+  project.nodeGraph.nodes=[mask,main,local];
+  project.nodeGraph.edges=[];
+  const image=(name,red)=>registerGraphDocument(project,files,name,
+    encodeRgbaPng(1,1,Uint8Array.of(red,10,20,255)),'test');
+  const save=async()=>{
+    await fs.writeFile(active.path,(await packProject(project,files)).bytes);
+    return agentWorkspace(active.path);
+  };
+  main.data.image=await image('main.png',80);
+  const sourceOnly=await save();
+  local.data.maskImage=await image('local.png',120);
+  assert.equal((await save()).inputVersion,sourceOnly.inputVersion);
+  mask.data.image=await image('global.png',255);
+  mask.params.note='red = visor. '.repeat(10);
+  const withMask=await save();
+  assert.notEqual(withMask.inputVersion,sourceOnly.inputVersion);
+  mask.params.note+='blue = helmet';
+  const updated=await save();
+  assert.notEqual(withMask.semanticDigest,updated.semanticDigest);
+  assert.notEqual(withMask.inputVersion,updated.inputVersion);
+  let worker;
+  const runtime=createMockAgentRuntime([[{type:'start'},{type:'text_delta',text:'done'},
+    {type:'usage',inputTokens:2,outputTokens:1,costMicros:0},
+    {type:'end',reason:'stop',result:{role:'scheduler',text:'done',disposition:'reply'}}]],{track:'cli'});
+  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},masterOptions:{
+    modelUpperBound:()=>({tokens:262144,costMicros:0}),runtimeFactory:()=>runtime,
+    executors:options=>{worker=options;return {};}}});
+  t.after(()=>mgr.close());
+  const result=await mgr.runMasterSession({blenderAgent:true,userMessage:'plan a breakdown'});
+  assert.equal(result.goalRoundsRan,1,result.session.lastError);
+  const [metadata,...blocks]=runtime.turns[0].messages.at(-1).content;
+  const {inputs,imageOrder}=JSON.parse(metadata.text);
+  const [first,second]=imageOrder.map(id=>inputs.find(row=>row.inputId===id));
+  assert.equal(first.role,'source_image');
+  assert.equal(second.role,'mask_ref');
+  assert.equal(second.summary,mask.params.note);
+  assert.deepEqual(blocks.map(row=>row.sha256),[main.data.image.sha256,mask.data.image.sha256]);
+  const primary=worker.references(),partMasks=worker.partMasks;
+  assert.deepEqual(primary.map(row=>row.sha256),[main.data.image.sha256]);
+  const upstream=Array(4).fill(primary[0]);
+  for (const stage of ['part_design','part_views']) {
+    const part={id:'visor',name:'visor',description:'red region near the top'};
+    const visual=prepareWorkerReferences({stage,part,primary,upstream,partMasks});
+    assert.deepEqual(visual.refs.map(row=>row.sha256),[main.data.image.sha256,mask.data.image.sha256]);
+    assert.deepEqual(visual.blocks,[...visual.refs,...upstream]);
+    assert.equal(visual.viewCount,3);
+    assert.ok(visual.guide.includes(mask.params.note));
+    const prompt=visual.prompt('isolate','front');
+    assert.ok(prompt.includes(part.description) && prompt.includes(mask.params.note));
+    assert.match(prompt,/never the mask palette/);
+    assert.match(prompt,/isolate\nProduce exactly one isolated front/);
+  }
+  assert.equal(primary.length,1,'the review references are never mutated');
+  mask.data.image=await image('global.png',250);
+  assert.notEqual((await save()).inputDigest,updated.inputDigest);
+  mask.data.image=null;
+  const removed=await save();
+  assert.equal(removed.inputDigest,sourceOnly.inputDigest);
+  assert.notEqual(removed.inputVersion,sourceOnly.inputVersion);
+});
+
+test('whole-view prompts carry approved dimensions and use the correct side aspect',()=>{
+  const source={stage:'bom',dimensions:[0.15,0.045,0.10],parts:[{name:'Body',description:'Flush printed decals only'}]};
+  const visual=prepareWorkerReferences({stage:'whole_views',source,primary:[],upstream:[]});
+  assert.match(visual.guide,/Flush printed decals only/);
+  for (const role of ['left','right']) assert.match(visual.prompt('camera',role),/0\.450.*90 degrees/);
+  for (const role of ['front','back']) assert.match(visual.prompt('camera',role),/1\.500/);
+});
+test('part mask references preserve an upstream slot, handle optional descriptions and stay out of other stages',()=>{
+  const block={data:'YQ=='},mask={block:{data:'Yg=='},legend:'blue = visor'};
+  const primary=[block],upstream=Array(5).fill(block),part={id:'visor',name:'visor'};
+  const partMasks=limit=>Array(7).fill(mask).slice(0,limit);
+  const many=prepareWorkerReferences({stage:'part_views',primary,partMasks,upstream,part});
+  assert.equal(many.blocks.length,8);
+  assert.equal(many.refs.length+many.viewCount,5);
+  assert.equal(many.viewCount,1);
+  assert.match(many.guide,/"part":"visor"/);
+  const large={data:'A'.repeat(Math.floor(8*1024*1024/3)*4)};
+  const heavy=prepareWorkerReferences({stage:'part_design',part,primary:[large],upstream:[large,large],
+    partMasks:()=>[{block:large},{block:large}]});
+  assert.equal(heavy.refs.length,2);
+  assert.equal(heavy.blocks.length,3);
+  for (const testCase of [{stage:'whole_views',partMasks},{stage:'clay',partMasks},{stage:'part_design'}]) {
+    const visual=prepareWorkerReferences({primary,upstream,part,...testCase});
+    assert.deepEqual(visual.blocks,[...primary,...upstream]);
+    assert.equal(visual.guide,'');
+    assert.equal(visual.prompt('old','left'),'old\nProduce exactly one isolated left view on a white background. No labels.');
+  }
 });
 
 test('resumeTaskId consumes one pending message after status refresh and replays without a new decision',async t=>{

@@ -466,6 +466,16 @@ export async function cliCapability(agent,role,{directory=path.dirname(configFil
   const reason=probeFailure||failure(identity,evidence);
   const row={...identity,status:reason?'disabled':'enabled',reason,evidence};
   await fs.mkdir(path.dirname(file),{recursive:true,mode:0o700});
-  await atomicWrite(file,JSON.stringify(row));
+  const payload=JSON.stringify(row);
+  // Concurrent role readers can temporarily hold the cache entry open on Windows.
+  // Retry only an uncommitted cache rename. Never rerun the external probe.
+  for (let attempt=0;;attempt++) {
+    try { await atomicWrite(file,payload); break; }
+    catch (e) {
+      if (attempt>=3 || e.syscall!=='rename' || e.dest!==path.resolve(file) ||
+          !['EBUSY','EACCES','EPERM'].includes(e.code) || e.cleanupErrors?.length) throw e;
+      await new Promise(resolve=>setTimeout(resolve,25*2**attempt));
+    }
+  }
   return row;
 }

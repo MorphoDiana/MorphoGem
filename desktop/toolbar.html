@@ -239,6 +239,9 @@
         <button id="tabViewport" class="tab" type="button">
           <span>🧊 合并模型</span>
         </button>
+        <button id="tabViewport2D" class="tab" type="button">
+          <span>🎭 Live2D</span>
+        </button>
         <button id="tabTripo" class="tab" type="button">
           <span id="tripoDot" class="dot"></span>
           <span id="tripoTabLabel">Tripo 工作区</span>
@@ -285,6 +288,7 @@
 
       $('tabWorkbench').classList.toggle('active', s.activeTab === 'workbench');
       $('tabViewport').classList.remove('active');
+      $('tabViewport2D').classList.remove('active');
       $('tabTripo').classList.toggle('active', s.activeTab === 'tripo');
       $('tabTripo').classList.toggle('alert', Boolean(s.tripoBlocked));
 
@@ -381,6 +385,7 @@
 
     $('tabWorkbench').onclick = () => window.morphogemDesktop.switchWorkspaceMode('canvas');
     $('tabViewport').onclick = () => window.morphogemDesktop.switchWorkspaceMode('viewport');
+    $('tabViewport2D').onclick = () => window.morphogemDesktop.switchWorkspaceMode('viewport2d');
     $('tabTripo').onclick = () => window.morphogemDesktop.switchTab('tripo');
     $('blenderPill').onclick = () => window.morphogemDesktop.chooseBlenderExe();
     $('blockedPill').onclick = () => window.morphogemDesktop.switchTab('tripo');

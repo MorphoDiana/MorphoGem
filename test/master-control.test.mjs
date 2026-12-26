@@ -242,6 +242,68 @@ test('P0-11 primary/ruler injection, subsequent inspect, lease and image integri
   assert.throws(()=>second.inspect('other'),{code:'BUDGET_EXHAUSTED'});
 });
 
+test('P0-11 the scheduler cannot silently drop a part mask before proposing the BOM',async t=>{
+  const withMasks=[{inputId:'mask',role:'mask_ref',bytes:png},...inputs,{inputId:'mask2',role:'mask_ref',bytes:png}];
+  const scope={role:'scheduler',inputVersion:uuid(),epoch:0};
+  const all=createInputTurn(withMasks,scope);
+  assert.deepEqual([...all.injected],['main','scale','mask','mask2']);
+  assert.equal(all.missingCritical(),false);
+  const limited=createInputTurn(withMasks,scope,{vision:{maxImages:3}});
+  assert.equal(limited.missingCritical(),true);
+  assert.throws(()=>limited.inspect('mask2'),{code:'BUDGET_EXHAUSTED'});
+  const c=await fixture(t,{inputs:withMasks,modelUpperBound:()=>({tokens:20,costMicros:0})});
+  const rt=createMockAgentRuntime([async function* (turn,responses) {
+    yield start;
+    for (const inputId of ['main','scale','mask','mask2']) {
+      if (inputId==='mask2') {
+        const early=tool('plan',argsOf(request('plan',plan())));
+        yield early;
+        failure(responses.at(-1).result,'VISION_REQUIRED');
+        yield {...ack(early),ok:false};
+      }
+      const inspect=tool('inspect',{kind:'input',inputId});
+      yield inspect;
+      assert.equal(responses.at(-1).blocks.length,1);
+      yield ack(inspect);
+    }
+    const p=tool('plan',argsOf(request('plan',plan())));
+    yield p;
+    assert.equal(must(responses.at(-1).result).decision.kind,'BOM_READY');
+    yield ack(p);
+    yield {type:'usage',inputTokens:10,outputTokens:20,costMicros:0};
+    yield end;
+  }]);
+  await c.runDecisionTurn(rt,ctx({autoInject:false}));
+  assert.ok((await c.state()).activeBomId);
+});
+
+test('P0-11 replacing the mask invalidates the current turn until the scheduler sees the new inputs',async t=>{
+  const next=[...inputs,{inputId:'new-mask',role:'mask_ref',bytes:png}];
+  const c=await fixture(t,{inputs,resolveInputs:()=>next,modelUpperBound:()=>({tokens:20,costMicros:0})});
+  await c.deliverTrustedEvent(ui(),event('InputChangeObserved',0,{observedDigest:hash}));
+  const g=(await c.state()).userGate;
+  await c.deliverTrustedEvent(ui(1),event('UserDecision',1,{option:'approve',scope:'input',gateId:g.gateId,
+    decisionId:null,authorizationId:uuid(),evidenceDigest:g.evidenceDigest,expiresAt:'2030-01-01T00:00:00Z'}));
+  const oldTurn=ctx({epoch:1}),newTurn=ctx({epoch:1});
+  const rt=createMockAgentRuntime([async function* () {
+    yield start;
+    must(await c.call(request('revise',{kind:'inputs',inputDigest:hash,reason:'updated mask'},2),oldTurn));
+    failure(await c.call(request('plan',plan(),3),oldTurn),'INPUT_CHANGED');
+    yield {type:'usage',inputTokens:1,outputTokens:1,costMicros:0};
+    yield end;
+  },async function* (turn) {
+    yield start;
+    assert.deepEqual(JSON.parse(turn.messages.at(-1).content[0].text).imageOrder,['main','scale','new-mask']);
+    must(await c.call(request('plan',plan(),3),newTurn));
+    yield {type:'usage',inputTokens:1,outputTokens:1,costMicros:0};
+    yield end;
+  }]);
+  assert.equal((await c.runDecisionTurn(rt,oldTurn)).type,'end');
+  assert.equal((await c.state()).activeBomId,null);
+  assert.equal((await c.runDecisionTurn(rt,newTurn)).type,'end');
+  assert.ok((await c.state()).activeBomId);
+});
+
 test('P0-11 scheduler sees input before planning, durable BOM then advance, closed turn and replay',async t=>{
   let workers=0;
   const c=await fixture(t,{inputs,executors:{produce:()=>workers++},modelUpperBound:()=>({tokens:20,costMicros:0})});

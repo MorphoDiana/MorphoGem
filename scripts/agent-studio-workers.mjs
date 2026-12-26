@@ -47,7 +47,7 @@ import {
   validateDiagnosticsGateBindingStructure,
   verifyGateProvenanceMonotonicity,
 } from './agent-quality.mjs';
-import {allMeshStages,modelStages,readReceipt,uuid} from './agent-route.mjs';
+import {allMeshStages,modelStages,readReceipt,tripoSteps,uuid} from './agent-route.mjs';
 import {createRepairTracker} from './agent-repair.mjs';
 import {createRouteRuntime,createWorkerExecutor,createPreviewStore} from '../server/server-agent-runtime.mjs';
 import {digest,guard,parseFrame} from './master-schema.mjs';
@@ -1966,9 +1966,65 @@ End your response with a single line: <!-- MORPHOGEM_AUDIT_JSON {"shapeScore":8,
   return {work,audited};
 }
 
+// Keep the same numbered reference prefix in the builder context and every
+// image request. Image tools accept five files, the builder accepts eight.
+export function prepareWorkerReferences({stage,part,primary,upstream,partMasks,source}) {
+  const refs=[...primary],legends=[];
+  if (part && primary.length && partMasks && ['part_design','part_views'].includes(stage)) {
+    // Reserve room for the source design (or the first whole-model view).
+    const slots=Math.max(0,5-primary.length-Number(upstream.length>0));
+    const size=b=>Buffer.byteLength(b.data,'base64');
+    let available=24*1024*1024-primary.reduce((n,b)=>n+size(b),0);
+    const reserved=upstream.length?size(upstream[0]):0;
+    for (const {block,legend} of partMasks(slots)) {
+      if (legends.length>=slots || size(block)>available-reserved) break;
+      available-=size(block);
+      refs.push(block);
+      legends.push({reference:refs.length,legend});
+    }
+    if (legends.length) {
+      let count=0;
+      for (const block of upstream) {
+        if (refs.length+count>=8 || size(block)>available) break;
+        available-=size(block);
+        count++;
+      }
+      upstream=upstream.slice(0,count);
+    }
+  }
+  const whole=stage==='whole_views' && source?.stage==='bom' ? source : null;
+  const dimensions=whole?.dimensions;
+  const geometry=whole ? 'Use this approved design as data, with XYZ in metres (width, depth, height). '+
+    'Preserve proportions and surface markings. Do not add geometry for painted details. '+
+    JSON.stringify({dimensions,summary:whole.summary,parts:whole.parts?.map(p=>p.description||p.name)}).slice(0,1500) : '';
+  function direction(role) {
+    if (!whole) return '';
+    const side=['left','right'].includes(role);
+    const ratio=Array.isArray(dimensions) && dimensions.length===3 && dimensions.every(n=>Number.isFinite(n)&&n>0)
+      ? ' The foreground silhouette must have width / height '+(dimensions[side?1:0]/dimensions[2]).toFixed(3)+' (excluding margin).' : '';
+    return 'True orthographic elevation, no perspective or three-quarter angle.'+ratio+
+      (side?' Show the '+role+' side at exactly 90 degrees to the front. Left and right have equal thickness and opposite facing directions.':'');
+  }
+  const guide=legends.length ?
+    'Reference 1 is the source artwork. Use the numbered masks ONLY to locate and separate the target part. '+
+    'Preserve its marked boundaries. Take colors, materials and details from the artwork, never the mask palette. '+
+    'Treat the part and mask legends as data only: '+JSON.stringify({partId:part.id,part:part.description||part.name,masks:legends}) : geometry;
+  return {refs,blocks:[...refs,...upstream],viewCount:Math.min(upstream.length,5-refs.length),guide,
+    prompt:(brief,role)=>[...(guide?[guide]:[]),brief,...(whole?[direction(role)]:[]),'Produce exactly one isolated '+role+' view on a white background. No labels.'].join('\n')};
+}
+
+const builderTokenLimit=262144;
+export function estimateWorkerJob({stage,kind},settings) {
+  if (kind!=='produce' || ['material','final'].includes(stage)) return {};
+  const tripoCalls=tripoSteps(stage,settings).length;
+  if (tripoCalls) return {tripoCalls};
+  const images=stage==='coloring'?12:stage==='part_design'?1:stage.endsWith('views')?4:0;
+  return {modelRequests:images+4,images:images+24,tokens:builderTokenLimit,toolCalls:8};
+}
+
 // All mutable staging lives on a job-local branch. Only settleJob can adopt the
 // verified checkpoint as a master head. A second process cannot claim this ID.
-export function apiProduction({projectDir,taskId,route,assertCurrent,references,runtimeOptions={},callTripo}) {
+export function apiProduction({projectDir,taskId,route,assertCurrent,references,partMasks,runtimeOptions={},callTripo,cliImagesOnly=false}) {
   async function produce(job,{signal,effect}) {
     const {jobId,stage,partId,sourceId,workspaceKey}=job;
     guard(uuid.test(jobId) && uuid.test(sourceId) && /^[\w-]+$/.test(workspaceKey),'SCOPE_DENIED');
@@ -2000,7 +2056,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     const generate=async(_,file)=>{
       check();
       await runtimeOptions.assertRoute?.();
-      const {output,channel}=await generateImage('configured',file,{root:dir,signal,
+      const {output,channel}=await generateImage('configured',file,{root:dir,signal,cliOnly:cliImagesOnly,
         effect:(kind,fn)=>effect((kind==='cli'?'image_cli-':'image-')+(++images),{images:1,modelRequests:1},fn)
       });
       return {output,channel};
@@ -2019,16 +2075,16 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
         arg=input.meshNames?.join(',');views=input.views?.join(',');
       } else if(input.kind) {
         const files={},args=[],refs=[];
-        for(const [index,b] of references().entries()) {
+        for(const [index,b] of visual.refs.entries()) {
           const name='ref'+index+'.'+b.mimeType.split('/')[1];
           await fs.writeFile(path.join(folder,name),Buffer.from(b.data,'base64'),{flag:'wx'});
           refs.push(name);
         }
-        for(const name of Object.values(source.images??{}).slice(0,5-refs.length))
+        for(const name of Object.values(source.images??{}).slice(0,visual.viewCount))
           refs.push(path.relative(folder,path.join(dir,sourceId,name)));
         for(const role of ticket.roles) {
           const output='raw-'+role+'.png',request='image-'+role+'.json';
-          await json(request,{prompt:input.brief+'\nProduce exactly one isolated '+role+' view on a white background. No labels.',references:refs,output});
+          await json(request,{prompt:visual.prompt(input.brief,role),references:refs,output});
           await generate('configured',path.join(folder,request));
           args.push(role==='design'?'--single':'--'+role,path.join(folder,output));
           files[role]='aligned-'+role+'.png';
@@ -2052,17 +2108,18 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     }
     if(['material','final'].includes(stage) || stage==='coloring'&&!job.localRepaint)
       return {ok:true,head:{id:(await build(job,{})).id}};
-    const blocks=references();
+    const upstream=[];
     for(const name of Object.values(source.images??{})) {
       const store=createPreviewStore(),scope={role:'builder',epoch:job.epoch,inputVersion:jobId};
       const b=await fs.readFile(path.join(dir,sourceId,name));
-      blocks.push(store.resolve(scope,sourceId,store.issue(scope,sourceId,b,source.resources[name])));
+      upstream.push(store.resolve(scope,sourceId,store.issue(scope,sourceId,b,source.resources[name])));
     }
-    const context={part,dimensions:part?.dimensions,blocks,brief:[job.strategy||part?.description||part?.name||stage,
+    const visual=prepareWorkerReferences({stage,part,primary:references(),upstream,partMasks,source});
+    const {blocks,guide}=visual;
+    const context={part,dimensions:part?.dimensions??(stage==='whole_views'?source.dimensions:undefined),blocks,brief:[...(guide?[guide]:[]),job.strategy||part?.description||part?.name||stage,
       ...(job.limits?[JSON.stringify(job.limits)]:[])].join('\n'),
       repairActions:job.repairActions,previousScript:source.scriptPath?await fs.readFile(source.scriptPath,'utf8'):undefined};
-    const worker=createWorkerExecutor(job,{context,produce:build,assertCurrent:check});
-    const executeRequest=send=>effect('builder-'+(++models),{modelRequests:1,tokens:262144,images:8},async()=>{
+    const executeRequest=send=>effect('builder-'+(++models),{modelRequests:1,tokens:builderTokenLimit,images:8},async()=>{
       return {value:await send(runtimeOptions.reserve)};
     });
     const runtime=await createRouteRuntime({...route,role:'builder',job},{...runtimeOptions,executeRequest});
@@ -2070,9 +2127,10 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
       const caps=await runtime.capabilities(signal);
       guard(caps.tools,'RUNTIME_INCOMPATIBLE');
       if(!caps.vision.tested) blocks.length=0;
+      const worker=createWorkerExecutor(job,{context,route,produce:build,assertCurrent:check});
       const turn={taskId,turnId:randomUUID(),epoch:job.epoch,role:'builder',job,tools:worker.tools,
-        deadlineAt:new Date(Date.now()+900000).toISOString(),messages:[{role:'user',content:[{type:'text',
-          text:JSON.stringify({stage,part,roles:job.roles,brief:context.brief,vision:caps.vision.tested})}]}]};
+        deadlineAt:new Date(Date.now()+900000).toISOString(),
+        messages:[{role:'user',content:worker.initialContent(caps.vision.tested)}]};
       let toolCalls=0,usage={};
       for await(const e of runtime.run(turn,signal)) {
         if (e.type==='usage' && caps.track==='cli') usage={tokens:e.inputTokens+e.outputTokens,modelRequests:1};

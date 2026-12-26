@@ -59,7 +59,7 @@ export function reserveBudget(state,id,amount,parentId=null) {
   state.reservations[id] = {amount:{...amount},parentId,unknown:false};
   return id;
 }
-export function settleBudget(state,id,actual={},unknown=false) {
+export function settleBudget(state,id,actual={},unknown=false,{reuseParent=false}={}) {
   const r = state.reservations[id];
   guard(r,'INVALID_STATE');
   for (const [k,n] of Object.entries(actual)) {
@@ -69,6 +69,14 @@ export function settleBudget(state,id,actual={},unknown=false) {
   add(state.meter.reserved,actual,-1);
   add(r.amount,actual,-1);
   if (unknown) r.unknown = true;
+  else if (reuseParent) {
+    // A known model response can leave room for a follow-up in the same job.
+    // Keep that remainder reserved until the job finishes.
+    const parent=state.reservations[r.parentId];
+    guard(parent && !parent.unknown,'INVALID_STATE');
+    add(parent.amount,r.amount);
+    delete state.reservations[id];
+  }
   else {
     add(state.meter.reserved,r.amount,-1);
     delete state.reservations[id];

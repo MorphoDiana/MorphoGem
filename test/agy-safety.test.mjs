@@ -9,6 +9,7 @@ import {cliConfig} from '../server/server-agent-config.mjs';
 import {createNewProject, packProject} from '../public/mgem-project.mjs';
 import {ensureNodeGraph, registerGraphDocument, resolveUpstreamMeshNode} from '../public/node-graph.mjs';
 import {GOAL_COMPLETE_MARKER} from '../public/node-graph-prompts.mjs';
+import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 
 const goal = {locale: 'en', goalMode: true, maxGoalRounds: 1};
 const busy = {statusCode: 409};
@@ -83,6 +84,27 @@ test('node master and direct worker use separate saved profiles; invalid routes 
   const next=await mgr.runMasterSession({userMessage:'test'});
   assert.equal(next.session.conversationId,'');
   assert.equal(next.session.lastResponse,'worker:shared');
+});
+
+test('Live2D goal requires a registered pair and ignores unrelated pending 3D views', async t => {
+  const {mgr, active} = await fixture(t);
+  const project = createNewProject({preset: 'hybrid_3d_and_25d'});
+  const files = new Map();
+  const layers = project.nodeGraph.nodes.find(n => n.type === 'live2d_layers');
+  const rig = project.nodeGraph.nodes.find(n => n.type === 'live2d_rig');
+  const run = async () => {
+    await fs.writeFile(active.path, (await packProject(project, files)).bytes);
+    return mgr.runMasterSession({...goal, intentStage: 'views', targetNodeIds: [layers.id]});
+  };
+  assert.equal((await run()).goalStatus, 'max_rounds');
+  const png = encodeRgbaPng(1, 1, Uint8Array.of(10, 20, 30, 255));
+  layers.data.layers = [{id: 'face', doc: await registerGraphDocument(project, files, 'face.png', png)}];
+  assert.equal((await run()).goalStatus, 'max_rounds');
+  rig.data.rigDoc = await registerGraphDocument(project, files, 'rig.json', Buffer.from('{"layers":[{"id":"face"}]}'));
+  assert.equal((await run()).goalStatus, 'completed');
+  layers.data.completedStamp = 'obsolete';
+  project.nodeGraph.nodes.find(n => n.type === 'source_image').data.image = layers.data.layers[0].doc;
+  assert.equal((await run()).goalStatus, 'max_rounds');
 });
 
 test('Goal rejects an unreadable post-turn archive rather than accepting the completion marker', async t => {

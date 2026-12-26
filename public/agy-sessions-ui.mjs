@@ -41,6 +41,7 @@ export function initAgySessionsUI(hooks = {}) {
         <span id="agyTokensBadge" class="agy-stat-badge" hidden></span>
       </div>
       <div class="agy-meta-actions">
+        <button type="button" id="agyAutomaticBtn" class="ng-btn primary"></button>
         <button type="button" id="agyDrawerStopBtn" class="ng-btn danger" hidden>⏹ 停止</button>
         <button type="button" id="agyDrawerResetBtn" class="ng-btn" title="重置当前会话上下文">🔄 重置</button>
         <button type="button" id="agyDrawerPromptToggleBtn" class="ng-btn" title="查看最近一次发送的完整指令">📄 提示词</button>
@@ -475,7 +476,8 @@ export function initAgySessionsUI(hooks = {}) {
       if (masterPlane.milestone?.decisionId) {
         void refreshMilestoneHandles(masterPlane.milestone.decisionId);
       }
-      renderMasterPlane();
+      // The running banner and composer also depend on the ledger state.
+      renderActiveSession();
       return true;
     } catch {
       // ignore when no active project or server offline
@@ -606,7 +608,7 @@ export function initAgySessionsUI(hooks = {}) {
       addPill(`${tr('决策轮', 'Turns')} ${rem('maxDecisionTurns', 'decisionTurns')}/${meter.limit.maxDecisionTurns}`);
       addPill(`${tr('请求', 'Reqs')} ${rem('maxModelRequests', 'modelRequests')}`);
       addPill(`${tr('工具', 'Tools')} ${rem('maxToolCalls', 'toolCalls')}`);
-      addPill(`${tr('作业', 'Jobs')} ${rem('maxJobs', 'jobs')}`);
+      addPill(`${tr('剩余作业', 'Jobs left')} ${rem('maxJobs', 'jobs')}/${meter.limit.maxJobs}`);
       addPill(`${tr('生图', 'Imgs')} ${rem('maxImages', 'images')}`);
       const usedCost = formatUsdMicros(meter.used.costMicros || 0);
       const rsvCost = meter.reserved.costMicros > 0 ? ` (+${formatUsdMicros(meter.reserved.costMicros)})` : '';
@@ -626,7 +628,7 @@ export function initAgySessionsUI(hooks = {}) {
     inputsBar.replaceChildren();
     const drifted = d.observedDigest && d.inputDigest && d.observedDigest !== d.inputDigest;
     if (drifted) {
-      inputsBar.append(makeEl('span', 'agy-input-chip drift', tr('⚠ 原画或比例已变更，需确认换版', '⚠ Input changed; confirm revision')));
+      inputsBar.append(makeEl('span', 'agy-input-chip drift', tr('⚠ 原画、拆件遮罩或比例已变更，需确认换版', '⚠ Input changed; confirm revision')));
     }
     for (const inp of list) {
       const isRuler = inp.role === 'proportion_ruler_guide';
@@ -640,6 +642,7 @@ export function initAgySessionsUI(hooks = {}) {
             : 'agy-input-chip unseen';
       const prefix = isPrimary
         ? tr('🖼 主图', '🖼 Primary')
+        : inp.role==='mask_ref' ? tr('拆件遮罩', 'Part mask')
         : isRuler
           ? tr('📏 比例尺', '📏 Ruler')
           : inp.injected
@@ -697,13 +700,19 @@ export function initAgySessionsUI(hooks = {}) {
     }
     if (ev.estimate) {
       metaRow.append(
-        makeEl('span', 'agy-ms-kv', `${tr('预计作业', 'Jobs')}: ${ev.estimate.jobs ?? 0}`),
-        makeEl('span', 'agy-ms-kv', `${tr('预计生图', 'Images')}: ${ev.estimate.images ?? 0}`),
-        makeEl('span', 'agy-ms-kv', `${tr('Tripo 调用', 'Tripo')}: ${ev.estimate.tripoCalls ?? 0}`),
-        makeEl('span', 'agy-ms-kv', `${tr('预估费用', 'Est. Cost')}: ${formatUsdMicros(ev.estimate.costMicros)}`)
+        makeEl('span', 'agy-ms-kv', `${tr('预计作业 / 可用', 'Jobs / available')} ${ev.estimate.jobs ?? 0} / ${ev.estimate.availableJobs ?? masterPlane.data?.budget?.limit?.maxJobs ?? '—'}`),
+        makeEl('span', 'agy-ms-kv', `${ev.estimate.imageStages==null?tr('生图阶段','Image stages'):tr('目标图','Target images')} ${ev.estimate.images ?? 0}`),
+        makeEl('span', 'agy-ms-kv', `${tr('Tripo 调用 / 上限', 'Tripo calls / limit')} ${ev.estimate.tripoCalls ?? 0} / ${masterPlane.data?.budget?.limit?.maxTripoCalls ?? '—'}`),
+        makeEl('span', 'agy-ms-kv', `${tr('任务费用上限', 'Task cost limit')} ${formatUsdMicros(masterPlane.data?.budget?.limit?.maxCostMicros ?? ev.estimate.costMicros)}`)
       );
     }
     card.append(metaRow);
+    const available=ev.estimate?.availableJobs ?? masterPlane.data?.budget?.limit?.maxJobs;
+    const budget=masterPlane.data?.budget;
+    if (masterPlane.data?.automaticProduction && ev.estimate?.tripoCalls>budget?.limit?.maxTripoCalls-(budget?.used?.tripoCalls??0)-(budget?.reserved?.tripoCalls??0))
+      card.append(makeEl('div','agy-ms-defect',tr('Tripo 剩余额度不足，已暂停。新建任务时可将 Tripo 设为 0 改用 Blender，或增加调用次数。','Not enough Tripo calls. Start a new task with 0 for Blender or a higher Tripo limit.')));
+    if (!readOnly && ev.estimate?.jobs>available) card.append(makeEl('div','agy-ms-defect',
+      tr('预计作业超过可用次数，重试还会占用作业。可精简拆件或使用更高作业上限新建任务。','The estimate exceeds available jobs. Retries also use jobs. Simplify the plan or start with a higher job limit.')));
 
     if (Array.isArray(ev.ambiguities) && ev.ambiguities.length) {
       const ambBox = makeEl('div', 'agy-ms-alert warn');
@@ -911,17 +920,24 @@ export function initAgySessionsUI(hooks = {}) {
   function renderBatchExceptionCard(dec, readOnly = false) {
     const ev = dec.evidence || {};
     const card = makeEl('section', `agy-ms-card exception ${readOnly ? 'readonly' : ''}`.trim());
+    const blocked=dec.decisionId===masterPlane.milestone?.decisionId?masterPlane.data?.blockedStages || []:[];
+    const roots=blocked.filter(row=>!row.partId).map(row=>localizeStage(row.stage));
+    const failed=[...(ev.failed||[]),...roots];
+    const reasons=dec.reasons || (!readOnly && masterPlane.data?.pendingReasons) || [];
     const head = makeEl('div', 'agy-ms-head');
     head.append(
       makeEl('strong', '', tr('⚠ 并行批次异常与对照卡 (BATCH_EXCEPTION)', '⚠ Parallel Batch Exception (BATCH_EXCEPTION)')),
-      makeEl('span', 'sys-tag warn', `${(ev.failed || []).length} ${tr('件受阻', 'blocked')}`)
+      makeEl('span', 'sys-tag warn', failed.length ? `${failed.length} ${tr('项受阻', 'blocked')}` : tr('阶段受阻','Stage blocked'))
     );
     card.append(head);
 
+    if (reasons.length) card.append(makeEl('div','agy-ms-defect',reasons.join(' · ')));
+    if (reasons.includes('RUNTIME_INCOMPATIBLE')) card.append(makeEl('p','agy-ms-summary',
+      tr('制作进程未能完成工具调用。请检查主控与制作模型的工具、看图能力和访问参考图的权限。修复后可恢复该任务。','The worker could not complete a tool call. Check model tools, vision and reference access, then resume.')));
     const cols = makeEl('div', 'agy-ms-status-cols');
     for (const [title, list, cls] of [
       [tr('✓ 已成功', '✓ Succeeded'), ev.succeeded || [], 'ok'],
-      [tr('✖ 失败/缺审', '✖ Failed'), ev.failed || [], 'err'],
+      [tr('✖ 失败/缺审', '✖ Failed'), failed, 'err'],
       [tr('⏸ 未启动', '⏸ Unstarted'), ev.unstarted || [], 'muted'],
       [tr('♻ 可复用', '♻ Reusable'), ev.reusable || [], 'accent'],
     ]) {
@@ -1200,7 +1216,7 @@ export function initAgySessionsUI(hooks = {}) {
     const completed = masterPlane.data?.state === 'COMPLETED';
     const hasArchived = masterPlane.archivedCards.length > 0;
     const inputGateOnly = !activeDec && masterPlane.data?.userGate;
-    const resumeGateOnly = !activeDec && !inputGateOnly && masterPlane.data?.resumeGate;
+    const resumeGateOnly = !masterPlane.data?.userGate && masterPlane.data?.resumeGate;
 
     if (!activeDec && !completed && !hasArchived && !inputGateOnly && !resumeGateOnly) {
       milestoneHost.hidden = true;
@@ -1236,6 +1252,11 @@ export function initAgySessionsUI(hooks = {}) {
       milestoneHost.append(gateCard);
     }
 
+    if (activeDec) {
+      const card = renderDecisionCard(activeDec, Boolean(resumeGateOnly));
+      if (card) milestoneHost.append(card);
+    }
+
     if (resumeGateOnly) {
       const rg = masterPlane.data.resumeGate;
       const resumeCard = makeEl('section', 'agy-ms-card stale');
@@ -1243,6 +1264,8 @@ export function initAgySessionsUI(hooks = {}) {
         makeEl('div', 'agy-ms-head', tr('⏸ 任务已暂停', '⏸ Task Paused')),
         makeEl('div', 'agy-ms-summary', tr('当前任务处于暂停状态，可显式恢复执行或保持暂停。', 'The task is currently paused. Explicitly resume execution or keep paused.'))
       );
+      const reasons=masterPlane.data.pendingReasons || [];
+      if (reasons.length) resumeCard.append(makeEl('div','agy-ms-defect',reasons.join(' · ')));
       appendGateActions(resumeCard, {decisionId: rg.decisionId ?? null, evidenceDigest: rg.evidenceDigest}, [
         {
           label: tr('🔄 显式恢复执行', '🔄 Resume Execution'),
@@ -1255,11 +1278,6 @@ export function initAgySessionsUI(hooks = {}) {
         },
       ]);
       milestoneHost.append(resumeCard);
-    }
-
-    if (activeDec) {
-      const card = renderDecisionCard(activeDec, false);
-      if (card) milestoneHost.append(card);
     }
 
     if (completed) {
@@ -1575,7 +1593,9 @@ export function initAgySessionsUI(hooks = {}) {
       const rTxt = sessionsState.round > 0
         ? tr(` · 推进中 (第 ${sessionsState.round} 步)`, ` · Step ${sessionsState.round}`)
         : '';
-      runningBanner.textContent = tr(
+      runningBanner.textContent = masterPlane.data?.automaticProduction
+        ? tr('全自动建模 · 正在制作和审核…','Automatic build · Producing and reviewing…')
+        : tr(
         `✨ 综合建模流程执行中${rTxt}（柔体→Tripo · 硬表面→Blender白模+Tripo上色）…`,
         `✨ Hybrid pipeline running${rTxt} (Soft→Tripo · Hard→Blender Clay+Tripo)…`
       );
@@ -1610,6 +1630,10 @@ export function initAgySessionsUI(hooks = {}) {
     tokensBadge.hidden = !Number.isInteger(totalTok) || totalTok <= 0;
     tokensBadge.textContent = tokensBadge.hidden ? '' : `${totalTok} tok`;
 
+    const autoBtn=drawer.querySelector('#agyAutomaticBtn');
+    autoBtn.textContent=tr('全自动建模','Automatic build');
+    autoBtn.disabled=anyRunning;
+    autoBtn.onclick=()=>hooks.openAutoProduction?.();
     stopBtn.hidden = !anyRunning;
     resetBtn.disabled = anyRunning;
     followupInput.disabled = false;
@@ -1823,6 +1847,8 @@ export function initAgySessionsUI(hooks = {}) {
     }
     if (!masterPlane.taskId || taskChanged || gapDetected || data.hasDecision || data.hasGate ||
         ['DECISION', 'WAITING_USER', 'PAUSED', 'COMPLETED', 'FAILED', 'RECOVERING'].includes(data.state)) {
+      if (['PAUSED','WAITING_USER','COMPLETED','FAILED','RECOVERING'].includes(data.state))
+        void refreshSessions({withMasterStatus:false});
       void refreshMasterStatus({taskId: data.taskId, resetCursor: Boolean(taskChanged || !masterPlane.taskId)});
       return;
     }

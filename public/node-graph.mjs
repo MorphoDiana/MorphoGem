@@ -1523,8 +1523,12 @@ export function ensureNodeGraph(p, explicitPreset = '') {
   return p.nodeGraph;
 }
 
+export function isTripoNodeType(type) {
+  return type === 'tripo_mesh' || type === 'tripo_retexture';
+}
+
 export function isDirectMeshProducerType(type) {
-  return type === 'tripo_mesh' || type === 'tripo_retexture' || type === 'blender_model';
+  return isTripoNodeType(type) || type === 'blender_model';
 }
 
 export function isMeshNodeType(type) {
@@ -4039,6 +4043,43 @@ export function connectedLive2DRigNode(graph, exportNodeId = null) {
   }
 
   return null;
+}
+
+// The viewport can open a production branch inside any existing 3D project.
+// Plan on fresh arrays so callers can snapshot undo before applying a change.
+// Never reset the preset, move other nodes, or join disconnected characters.
+export function planLive2DBranch(graph, selectedSourceId = null) {
+  const next = {...graph, nodes: [...graph.nodes], edges: [...graph.edges]};
+  const current = connectedLive2DRigNode(graph);
+  const anchor = current?.rigNode || current?.layersNode || graph.nodes.find(n => n.type === 'live2d_export');
+  const linked = anchor && connectedLive2DRigNode(graph, anchor.id);
+  const preset = BUILTIN_BRANCH_PRESETS.find(b => b.id === 'live2d_pipeline');
+  const bottom = graph.nodes.reduce((y, n) => Math.max(y, n.y + estimateNodeSize(n).height + 48), 40);
+  const append = (type, x, params = {}) => {
+    const node = createNode(type, x, bottom, params);
+    next.nodes.push(node);
+    return node;
+  };
+  const sources = graph.nodes.filter(n => n.type === 'source_image');
+  let source = linked?.sourceNode;
+  if (!source && !linked?.layersNode?.data?.masterImage && !linked?.layersNode?.data?.layers?.length) {
+    source = sources.find(n => n.id === selectedSourceId) || sources.find(n => n.data?.image?.path)
+      || sources[0] || append('source_image', 30);
+  }
+  const branch = new Map();
+  for (const def of preset.nodes) {
+    const existing = [linked?.layersNode, linked?.rigNode, linked?.exportNode].find(n => n?.type === def.type);
+    branch.set(def.relId, existing || append(def.type, 410 + def.dx, structuredClone(def.params)));
+  }
+  for (const e of preset.edges) {
+    connectPorts(next, branch.get(e.from).id, e.fromPort, branch.get(e.to).id, e.toPort);
+  }
+  const layers = [...branch.values()].find(n => n.type === 'live2d_layers');
+  if (source && !linked?.sourceNode) connectPorts(next, source.id, 'image', layers.id, 'source');
+  const style = graph.nodes.find(n => n.type === 'style_ref');
+  if (!linked?.layersNode && style) connectPorts(next, style.id, 'style', layers.id, 'style');
+  const changed = next.nodes.length !== graph.nodes.length || next.edges.length !== graph.edges.length;
+  return {graph: next, changed, ...connectedLive2DRigNode(next, layers.id)};
 }
 
 function extractDocRefsDeep(val, out = [], seen = new Set()) {

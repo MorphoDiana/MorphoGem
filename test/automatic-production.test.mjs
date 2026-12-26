@@ -1,0 +1,116 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {productionBudget,productionDefaults,estimateProduction} from '../public/production-budget.mjs';
+import {createMasterBackend} from '../server/server-blender-agent.mjs';
+import {createMasterController} from '../server/server-master-controller.mjs';
+import {digest,matchesDefinition} from '../scripts/master-schema.mjs';
+import {partStageSequence} from '../scripts/agent-route.mjs';
+
+test('job estimate includes delivery, image targets and mirror work, and validates independent caps',()=>{
+  const stages=['whole_views'];
+  for(let i=0;i<11;i++) stages.push('part_design','part_views','clay','coloring','material');
+  for(let i=0;i<3;i++) stages.push('clay','coloring','material');
+  assert.deepEqual(estimateProduction(stages,true,2),{jobs:134,images:59,imageStages:23,finishingStages:2});
+  assert.equal(productionBudget(productionDefaults).maxCostMicros,0);
+  assert.equal(productionBudget({...productionDefaults,usd:1.25}).maxCostMicros,1250000);
+  assert.equal(matchesDefinition('budget',productionBudget({...productionDefaults,jobs:4096,tripo:120})),true);
+  for (const bad of [{usd:-1},{usd:0.001},{tripo:-1},{jobs:0},{minutes:1441},{jobs:2.4},{tripo:'20'}])
+    assert.equal(productionBudget({...productionDefaults,...bad}),null);
+  assert.equal(partStageSequence({surfaceType:'organic'}).at(-1),'tripo_mesh');
+  assert.equal(partStageSequence({surfaceType:'organic'},{localModelingOnly:true}).at(-1),'material');
+});
+
+async function scenario(t,overrides={},onProduce) {
+  const projectDir=await fs.mkdtemp(path.join(os.tmpdir(),'auto-mg-'));
+  t.after(()=>fs.rm(projectDir,{recursive:true,force:true}));
+  const taskId=randomUUID(),projectId='local',budget=productionBudget(productionDefaults);
+  const jobs=[],heads=new Map();
+  const c=createMasterController({projectDir,projectId,taskId,budget,settings:{localModelingOnly:true,concurrency:2},
+    policy:{automaticProduction:true,deliveryAuthorized:true},commitPublication:(s,decision)=>{
+      assert.equal(s.deliveryApproval,decision.evidenceDigest);
+      return {digest:digest('project')};
+    },
+    verifyJob:(_s,_job,out)=>out,
+    executors:{
+      produce:async j=>{
+        jobs.push(j.stage);
+        await onProduce?.(j);
+        const head={id:randomUUID(),digest:digest(j.jobId),stage:j.stage,partId:j.partId,passed:false};
+        heads.set(head.id,head);
+        return {ok:true,head,missingAudit:true};
+      },
+      audit_only:j=>{
+        jobs.push('audit '+j.stage);
+        return {ok:true,head:{...heads.get(j.sourceId),passed:true},views:['front','left','right','back'].map(role=>({role}))};
+      },
+    },...overrides});
+  const parts=['a','b'].map(id=>({id,name:id,surfaceType:id==='a'?'organic':'hard_surface'}));
+  const p=await c.handle({role:'scheduler',epoch:0,projectId,taskId,turnId:randomUUID()},
+    {v:1,projectId,taskId,action:'plan',expectedRevision:0,idempotencyKey:randomUUID(),args:{
+      intent:'production',bomConfirmation:'auto',goal:'Finish',target:'final',wholeViews:'required',
+      budget,proposedBom:{parts}}});
+  assert.ok(p.ok,JSON.stringify(p.error));
+  return {c,jobs};
+}
+const noModel={capabilities(){throw Error('Unexpected paid scheduler call');}};
+test('delegated run advances all stages, separate audits, assembly and verification without more model turns',async t=>{
+  const {c,jobs}=await scenario(t);
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'COMPLETED',JSON.stringify([s.pendingReasons,s.pendingDecision?.kind,s.pendingDecision?.evidence?.phase,s.state,jobs]));
+  assert.deepEqual(jobs.slice(-4),['assembly','audit assembly','final','audit final']);
+  assert.equal(jobs.length,26);
+  assert.equal(s.meter.used.jobs,26);
+  assert.equal(s.meter.used.tripoCalls,0);
+  assert.equal(s.meter.used.decisionTurns,0);
+  assert.ok(s.published.digest);
+  assert.equal((await c.wake(noModel)).meter.used.jobs,26);
+});
+test('independent designs overlap but generated clay scripts hold the workspace alone',async t=>{
+  const {exclusiveJob}=createMasterBackend({projectPath:'test.mgem'});
+  let overlap=false,active=0,clayOverlap=false;
+  const {c}=await scenario(t,{exclusiveJob},async job=>{
+    active++;
+    if (job.stage==='part_design' && active>1) overlap=true;
+    if (job.stage==='clay' && active>1) clayOverlap=true;
+    await new Promise(r=>setTimeout(r,job.partId?80:0));
+    active--;
+  });
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'COMPLETED');
+  assert.ok(overlap);
+  assert.equal(clayOverlap,false);
+  assert.equal(s.meter.used.jobs,26);
+});
+test('tool cap before the next handoff pauses once even when the rejection has no revision',async t=>{
+  const {c,jobs}=await scenario(t);
+  await c.ledger.transaction(({s,commit})=>{
+    s.meter.used.toolCalls=s.meter.limit.maxToolCalls;
+    commit('ToolCalled');
+  });
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'PAUSED');
+  assert.deepEqual(s.pendingReasons,['BUDGET_EXHAUSTED']);
+  assert.equal((await c.wake(noModel,{maxTurns:0})).revision,s.revision);
+  assert.equal(jobs.length,0);
+});
+test('automatic runs do not waive review, preflight failure or user delivery gates',async t=>{
+  for (const [config,state,reason] of [
+    [{policy:{automaticProduction:true,deliveryAuthorized:true,confirmBeforeProduction:true}},'WAITING_USER','production'],
+    [{preflight:()=>false},'PAUSED','BLENDER_REQUIRED'],
+    [{policy:{automaticProduction:true,deliveryAuthorized:true,feeAuthorized:true},
+      settings:{concurrency:2,hardSurfaceColoring:'tripo'},budget:productionBudget({...productionDefaults,tripo:1}),
+      preflight:()=>false},'PAUSED','BUDGET_EXHAUSTED'],
+    [{requireUserDelivery:true},'WAITING_USER','delivery'],
+  ]) {
+    const {c,jobs}=await scenario(t,config);
+    const s=await c.wake(noModel,{maxTurns:0});
+    assert.equal(s.state,state);
+    assert.equal(s.userGate?.kind??s.pendingReasons[0],reason);
+    assert.equal(s.published,null);
+    if(reason!=='delivery') assert.equal(jobs.length,0);
+  }
+});

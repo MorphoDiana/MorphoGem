@@ -706,8 +706,9 @@ export function initViewport2D(hooks = {}) {
           <div class="vp2d-empty-icon">🎭</div>
           <h3 data-i18n-2d="emptyTitle"></h3>
           <p data-i18n-2d="emptyDesc"></p>
+          <button type="button" class="vp2d-btn primary" id="vp2dEmptyBuildBtn" data-i18n-2d="openGraphBtn"></button>
           <div class="vp2d-empty-actions">
-            <button type="button" class="vp2d-btn primary" id="vp2dEmptyDemoBtn" data-i18n-2d="emptyDemoBtn"></button>
+            <button type="button" class="vp2d-btn" id="vp2dEmptyDemoBtn" data-i18n-2d="emptyDemoBtn"></button>
             <label class="vp2d-btn" style="cursor:pointer">
               <span data-i18n-2d="emptyZipBtn"></span>
               <input type="file" id="vp2dEmptyZipInput" accept=".zip" hidden>
@@ -730,6 +731,7 @@ export function initViewport2D(hooks = {}) {
           <span class="vp2d-audit-badge" id="vp2dAuditBadge">--/100</span>
         </div>
         <div class="vp2d-export-grid">
+          <button type="button" class="vp2d-btn span-2" id="vp2dOpenGraphBtn" data-i18n-2d="openGraphBtn"></button>
           <button type="button" class="vp2d-btn violet span-2" id="vp2dExportVtsBtn" data-i18n-2d="btnExportVts"></button>
           <button type="button" class="vp2d-btn emerald" id="vp2dExportPsdBtn" data-i18n-2d="btnExportPsd"></button>
           <button type="button" class="vp2d-btn primary" id="vp2dToggleAnimExportBtn" data-i18n-2d="btnExportAnim"></button>
@@ -1143,11 +1145,12 @@ export function initViewport2D(hooks = {}) {
     srcZip: ['📂 ZIP', '📂 ZIP'],
     srcCapture3D: ['🧊 从 3D 视口采样转头', '🧊 Capture 3D Head Views'],
     camMirror: ['镜像', 'Mirror'],
-    emptyTitle: ['2.5D / Live2D 实时皮套视口已就绪', '2.5D / Live2D Real-Time Viewport Ready'],
+    emptyTitle: ['从一张立绘开始制作 Live2D', 'Create a Live2D avatar from artwork'],
     emptyDesc: [
-      '当前工程尚未接入已绑定的 2.5D 皮套节点。你可以立即加载内置「灵蝶看板娘 Lumi」体验 60fps 鼠标追踪、离线 MediaPipe 真面捕、语音口型、3D 亚克力分层炸裂与透明动态 WebP 导出，或直接拖入本地 Kinetic2D ZIP 包！',
-      'No rigged 2.5D avatar is connected in this project yet. Launch the built-in Lumi demo mascot to try 60fps tracking, offline MediaPipe face capture, voice lipsync, 3D acrylic cel-sheet explosion, and transparent Animated WebP export—or drop a Kinetic2D ZIP here!',
+      '在当前工程打开分层、绑骨和导出节点。缺少的节点会自动补齐，已有 3D 工作会保留。上传主立绘后，点击派发才会开始制作。',
+      'Open the layers, rig and export nodes in this project. Missing nodes will be added and existing 3D work preserved. Upload your artwork and click Dispatch when ready.',
     ],
+    openGraphBtn: ['打开 Live2D 制作节点', 'Open Live2D nodes'],
     emptyDemoBtn: ['✨ 立即加载内置演示皮套', '✨ Load Built-in Demo Avatar'],
     emptyZipBtn: ['📂 导入本地 2.5D ZIP', '📂 Import Local 2.5D ZIP'],
     emptyBackBtn: ['← 返回节点画布', '← Back to Node Canvas'],
@@ -1645,8 +1648,7 @@ export function initViewport2D(hooks = {}) {
 
   async function loadRigBundle(input) {
     if (!renderer) {
-      notify(tr('当前浏览器不支持 WebGL2，无法渲染 2.5D 皮套', 'WebGL2 is unavailable in this browser'));
-      return;
+      throw new Error(tr('当前浏览器不支持 WebGL2，无法渲染 2.5D 皮套', 'WebGL2 is unavailable in this browser'));
     }
 
     let bundle = input;
@@ -2426,6 +2428,11 @@ export function initViewport2D(hooks = {}) {
       void handleZipFile(file);
     }
   });
+
+  for (const button of root.querySelectorAll('#vp2dEmptyBuildBtn, #vp2dOpenGraphBtn')) {
+    button.hidden = typeof hooks.onOpenLive2DGraph !== 'function';
+    button.onclick = () => hooks.onOpenLive2DGraph?.();
+  }
 
   // Back to Node Canvas
   emptyBackBtn.onclick = () => {

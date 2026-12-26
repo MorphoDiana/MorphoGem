@@ -10,10 +10,18 @@
 
 | 制作方式 | 入口和结果 |
 | --- | --- |
-| 交给 AI 主控安排任务 | **综合流程** 从参考图和建模配置开始，审核拆件清单后分件推进。查看进度、确认卡和检查点，必要时只重做其中一件。 |
+| 交给 AI 主控建模 | 在 **综合流程** 点 **全自动建模**，提供主图、可选拆件遮罩和任务预算。也可以在助手中先讨论方案、逐步确认。 |
 | 在画布上逐步制作 3D | **高级节点** 串起部件设计、多视图、白模、UV 上色与 PBR 材质。可用 Blender 或 Tripo 生成网格，在 3D 视口对位后导出 FBX、GLB、Blend。 |
 | 分层、绑定和预览 | **2.5D Live2D 皮套与 Cubism PSD** 支持分层、转头、物理、表情与口型预览。制作分层 PSD 和导出可运行模型的要求不同，见[教程](docs/TUTORIAL.zh-CN.md)。 |
 | 一份原画，两套资产 | **一图双出** 共用参考图，分开处理 3D 和 2.5D 节点。可以单独派发分层与绑定，3D 建模仍需另行执行。 |
+
+## 全自动建模 / Automatic build
+
+先配置模型和生图渠道，检查 Blender 环境。在 3D 画布工具栏或 AI 助手点 **全自动建模**。主图必填，可另加与主图对齐的黑白、透明或多色分区遮罩。点击 **开始全自动建模** 授权一个新任务，主控按预算拆件、制作、独立审核和组装，验收通过后写入当前 `.mgem`。遇到额度不足、审核问题或需要人工决定时，查看助手中的任务状态。
+
+默认上限为 256 个作业、180 分钟运行时间、0 美元应用可计量费用和 0 次 Tripo 调用。Tripo 为 0 时所有部件用本地 Blender 建模和上色。美元为 0 时只用显式配置的 CLI 生图，仍可能向外部服务发送图片并消耗订阅额度。收费 API 需要费用预算。详见[建模与预算说明](docs/BLENDER_AGENT.zh-CN.md)。
+
+In the 3D canvas or AI assistant, choose **Automatic build**. Supply the main reference, add an optional part mask and set the limits for this run. The host saves the model to `.mgem` after verification. See the [English guide](docs/TUTORIAL.en.md) for budgets, providers and manual review.
 
 ## 从源码启动 / Run from source
 
@@ -33,7 +41,7 @@ npm run desktop
 
 ### 按任务准备环境 / Optional components
 
-- **AI 主控**　在「CLI · API Keys」选择本机 CLI 或内置 API 轨，再实测工具和视觉能力。生图顺序单独设置。需要用 Codex 或 agy 生图时请显式添加。留空时主控只使用首个配置完整、已启用的 HTTPS 生图 API。外部服务可能接收参考图并产生费用。
+- **AI 主控**　在「CLI · API Keys」选择本机 CLI 或内置 API 轨，再实测工具和视觉能力。生图顺序单独设置。需要用 Codex 或 agy 生图时请显式添加。留空时，仅在允许 API 生图的任务中使用首个配置完整、已启用的 HTTPS 生图 API。外部服务可能接收参考图并产生费用。
 - **Blender 生产**　在设置中指定 Blender 可执行文件。源码模式先运行 `node scripts/ensure-vision-pack.mjs` 恢复并校验视觉依赖，再做生产体检。当前私有视觉包匹配 Windows x64 的 CPython 3.13，体检使用 Blender 自带的 Python。详见 [Blender Agent](docs/BLENDER_AGENT.zh-CN.md)。
 - **2.5D 制作**　预览需要 WebGL2。拆层、审计、导出分层 PSD 使用 Python 3.10+。可用下方测试环境准备依赖，运行 `python scripts/live2d/doctor.py --human` 检查。VTube Studio 模型转换另需 PSD2Live。
 - **Tripo**　只在使用相关云端任务时登录，提交前核对额度和参数。用法见 [Tripo 说明](tripo_mcp/README.md)。

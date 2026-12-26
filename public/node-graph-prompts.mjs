@@ -14,6 +14,7 @@ import {
   resolvePartBlueprint,
   ensureNodeGraph,
   ensureGraphProportionSpec,
+  connectedLive2DRigNode,
   getNode,
   incomingEdges,
   outgoingEdges,
@@ -2230,6 +2231,8 @@ export function buildStageSessionPrompt({
 export function buildGraphStatusSummary(project = {}) {
   const g = ensureNodeGraph(project);
   const nextExec = selectAgyStageExecution(g, null);
+  const documents = new Map((project.documents || []).map(doc => [doc.path, doc.sha256]));
+  const registered = doc => Boolean(doc?.path && doc.sha256 && documents.get(doc.path) === doc.sha256);
   const counts = {
     total: g.nodes.length,
     sourceReady: 0,
@@ -2259,6 +2262,19 @@ export function buildGraphStatusSummary(project = {}) {
     if (n.type === 'source_image') {
       if (n.data?.image?.path) counts.sourceReady++;
       nodes.push({id: n.id, type: n.type, ready: Boolean(n.data?.image?.path), state: st.state});
+    } else if (n.type === 'live2d_layers' || n.type === 'live2d_rig') {
+      const {sourceNode, layersNode, rigNode} = connectedLive2DRigNode(g, n.id);
+      const layers = Array.isArray(layersNode?.data?.layers) ? layersNode.data.layers : [];
+      const layerCount = layers.filter(layer => registered(layer?.doc)).length;
+      const hasRig = registered(rigNode?.data?.rigDoc);
+      nodes.push({
+        id: n.id, type: n.type, state: st.state,
+        layersNodeId: layersNode?.id || null, rigNodeId: rigNode?.id || null,
+        hasInput: registered(sourceNode?.data?.image) || registered(layersNode?.data?.masterImage) || layerCount > 0,
+        layerCount, hasRig,
+        ready: layerCount > 0 && layerCount === layers.length && hasRig
+          && nodeStatus(g, layersNode.id).state === 'ready' && nodeStatus(g, rigNode.id).state === 'ready',
+      });
     } else if (n.type === 'auto_split') {
       counts.autoSplit++;
       nodes.push({
@@ -2454,6 +2470,8 @@ export function buildMasterSessionPrompt({
   const g = ensureNodeGraph(project);
   const targetList = Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : [];
   const intentMeta = intentStage ? AGY_SESSION_STAGES.find(s => s.id === intentStage) : null;
+  const viewTargets = intentStage === 'views' ? selectAgyStageExecution(g, targetList, 'views').targets : [];
+  const liveTargets = viewTargets.filter(n => n.type === 'live2d_layers' || n.type === 'live2d_rig');
 
   const lines = [];
   if (isEn) {
@@ -2481,6 +2499,34 @@ export function buildMasterSessionPrompt({
   }
 
   lines.push('');
+  if (liveTargets.length) {
+    const ids = viewTargets.map(n => n.id);
+    const onlyLive = liveTargets.length === viewTargets.length;
+    lines.push(isEn
+      ? '### Live2D production via the views worker'
+      : '### 通过 views 子会话制作 Live2D');
+    lines.push(onlyLive
+      ? (isEn ? 'Only produce the selected Live2D layers and rig. Leave all 3D branches untouched.'
+        : '只制作选中角色的 Live2D 分层和绑骨，保持全部 3D 分支原样。')
+      : (isEn ? 'Dispatch the selected 3D views and Live2D layers and rig together.'
+        : '将指定的 3D 多视图和 Live2D 分层、绑骨一起派发。'));
+    lines.push(JSON.stringify(summary.nodes.filter(n => ids.includes(n.id) && n.layersNodeId !== undefined)));
+    lines.push(`node "${dispatchCli}" dispatch --stage views --targets "${ids.join(',')}" --locale ${isEn ? 'en' : 'zh-CN'}${originFlag}`);
+    lines.push(`node "${dispatchCli}" status${originFlag}`);
+    lines.push(isEn
+      ? 'After register-live2d, confirm ready=true on every selected pair, including registered layers and rig. A preview or a plan is insufficient.'
+      : '子会话执行 register-live2d 后，核对每组分层与绑骨均已登记且 ready=true。仅有预览或方案不能算完成。');
+    if (onlyLive) {
+      if (goalMode) {
+        lines.push(isEn
+          ? `Round ${goalRound}/${maxGoalRounds}. After verification output ${GOAL_COMPLETE_MARKER} on a separate line. If user input is required, explain what is missing and output ${GOAL_WAITING_USER_MARKER}.`
+          : `第 ${goalRound}/${maxGoalRounds} 轮。核验通过后单独一行输出 ${GOAL_COMPLETE_MARKER}。需要用户补充输入时请说明缺项并输出 ${GOAL_WAITING_USER_MARKER}。`);
+        if (previousRoundFeedback) lines.push(previousRoundFeedback);
+      }
+      if (userMessage) lines.push(userMessage);
+      return lines.join('\n');
+    }
+  }
   lines.push(isEn ? '### Built-In Specialist Worker Dispatch Commands' : '### 软件内置专职子会话派发命令（直接调用 `agy-dispatch-cli.mjs`）');
   lines.push('```bash');
   lines.push(`# 0. ${isEn ? 'Refresh live node-graph status JSON' : '查询当前画布节点状态与推荐下一步'}`);

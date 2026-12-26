@@ -36,6 +36,7 @@ import {initNodeCanvas} from './node-canvas.mjs';
 import {initViewport3D} from './viewport-3d.mjs';
 import {initViewport2D} from './viewport-2d.mjs';
 import {initAgySessionsUI} from './agy-sessions-ui.mjs';
+import {showProductionDialog} from './automatic-production.mjs';
 
 const UI_STRINGS = {
   menuFile: ['文件', 'File'],
@@ -831,6 +832,9 @@ const hooks = {
   download: (blob, filename) => triggerDownload(blob, filename),
   openSettings: () => openSettingsModal(),
   openAiConfig: () => openAiSettings(),
+  openAutoProduction: () => showProductionDialog({get:hooks.get,toast:showToast,settings:openAiSettings,
+    saveInput:(file,type)=>canvasCtrl.saveAgentInput(file,type),pending:()=>canvasCtrl.agentInputPending(),
+    start:options=>hooks.runAgyMaster(options)}),
   openAgyDrawer: (stageId = null) => agyUiCtrl?.openDrawer?.(stageId),
   showAgentFlow: visible => canvasCtrl?.showAgentFlow?.(visible),
   syncMasterMode: visible => agyUiCtrl?.syncMasterMode(visible),
@@ -867,6 +871,7 @@ const hooks = {
   },
   toggleAgyDrawer: (stageId = null) => agyUiCtrl?.toggleDrawer?.(stageId),
   onBackToCanvas: () => canvasCtrl.setWorkspaceMode('canvas'),
+  onOpenLive2DGraph: () => canvasCtrl.openLive2DGraph(),
   syncViewportMeshes: () => {
     if (document.body.classList.contains('viewport-3d-active')) {
       void viewportCtrl?.sync?.();
@@ -1182,6 +1187,7 @@ const hooks = {
     userMessage = '',
     blenderAgent = false,
     refinement = null,
+    autoProduction = null,
     resumeTaskId = null,
     expectedProjectId = null,
     forceNewSession = false,
@@ -1272,7 +1278,13 @@ const hooks = {
       agyUiCtrl?.openDrawer?.('master');
       setSaveBadge('saving', tr('综合建模流程执行中…', 'Hybrid pipeline running...'));
       let packed;
-      if (resumeTaskId) {
+      if (autoProduction) {
+        if (!useBlenderAgent || switchingProject || autoProduction.projectId!==state.project.id || canvasCtrl.agentInputPending())
+          throw Error(tr('请等图片保存后在当前工程重新开始。','Wait for images to save and start in the current project.'));
+        if (savingPromise || saveTimer || hasUnsavedLocalEdits) await flushSaveNow();
+        if (switchingProject || hasUnsavedLocalEdits || autoProduction.projectId!==state.project.id)
+          throw Error(tr('当前工程已变更，请重新打开全自动建模。','Project changed. Reopen automatic modeling.'));
+      } else if (resumeTaskId) {
         if (!useBlenderAgent || (expectedProjectId && state.project?.id && expectedProjectId !== state.project.id) || switchingProject || hasUnsavedLocalEdits) {
           throw Error(tr('工程或待续任务已变更，请重新发送指令。', 'Project or pending task changed; please resend your message.'));
         }
@@ -1301,10 +1313,13 @@ const hooks = {
       if (useBlenderAgent) headers['x-blender-agent'] = '1';
       if (forceNewSession) headers['X-Force-New'] = '1';
 
-      const res = await fetch('/api/agy/master/run', resumeTaskId ? {
+      const res = await fetch('/api/agy/master/run', autoProduction ? {
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({autoProduction,userMessage:trimmedMsg,blenderAgent:true,locale:getLocale(),goalMode:true,forceNewSession:true}),
+      } : resumeTaskId ? {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({resumeTaskId, blenderAgent: true, locale: getLocale(), goalMode: effGoalMode, maxGoalRounds: effMaxRounds}),
+        body: JSON.stringify({resumeTaskId, blenderAgent: true, locale: getLocale(), goalMode: effGoalMode, ...(maxGoalRounds && {maxGoalRounds:effMaxRounds})}),
       } : refinement ? {
         method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({refinement,userMessage:trimmedMsg,blenderAgent:true,locale:getLocale(),goalMode:true,maxGoalRounds:effMaxRounds}),
@@ -1893,7 +1908,10 @@ const hooks = {
       stopProgress();
       const safeName = (state.project.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim() || 'character';
       triggerDownload(zipBlob, `${safeName}-vrm-rigged.zip`);
-      if (rigEngine === 'offline') {
+      if (rigEngine === 'offline' && !fallbackReason) {
+        showToast(tr(`✓ 已使用本地 Blender 完成 VRM 绑骨并导出 ${safeName}-vrm-rigged.zip。`,
+          `✓ Local Blender rigging complete. Exported ${safeName}-vrm-rigged.zip.`));
+      } else if (rigEngine === 'offline') {
         const msgZh = `⚠ Tripo 云端绑骨未就绪${fallbackReason ? `（${fallbackReason}）` : ''}，已自动切换为【本地离线 VRM 绑骨】并导出 ${safeName}-vrm-rigged.zip。`;
         const msgEn = `⚠ Tripo cloud rigging unavailable${fallbackReason ? ` (${fallbackReason})` : ''}; fell back to local offline VRM auto-rig and exported ${safeName}-vrm-rigged.zip.`;
         showToast(tr(msgZh, msgEn), 9500);
@@ -1963,7 +1981,7 @@ function applyLocaleToDOM() {
   const wsVp2DBtn = document.querySelector('.workspace-mode-btn[data-ws-mode="viewport2d"]');
   if (wsCanvasBtn) wsCanvasBtn.textContent = isEnglish ? '🕸️ Node Graph' : '🕸️ 节点连线';
   if (wsVpBtn) wsVpBtn.textContent = isEnglish ? '🧊 Merge Models' : '🧊 合并模型';
-  if (wsVp2DBtn) wsVp2DBtn.textContent = isEnglish ? '🎭 2.5D Live2D' : '🎭 2.5D 皮套';
+  if (wsVp2DBtn) wsVp2DBtn.textContent = isEnglish ? '🎭 2.5D Live2D' : '🎭 Live2D · 2.5D 皮套';
 
   const setTxt = (sel, zh, en) => {
     const el = document.querySelector(sel);

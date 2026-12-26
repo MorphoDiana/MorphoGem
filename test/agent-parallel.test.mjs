@@ -58,8 +58,8 @@ async function fixture(t,settings) {
   const start=refinement=>createBlenderRun({projectDir,projectPath,appRoot:process.cwd(),userMessage:'build',assertCurrent(){},refinement});
   const job=await start();
   const dir=job.env.MORPHOGEM_AGENT_DIR;
-  const record=async (run,folder,item)=>{
-    await fs.writeFile(path.join(folder,'image.png'),png);
+  const record=async (run,folder,item,image=png)=>{
+    await fs.writeFile(path.join(folder,'image.png'),image);
     if (item.stage==='part_views' && process.env.MG_AGENT_REAL!=='1') {
       // Test the host's branch cursor separately from native image analysis.
       const view=await recordArtifact(dir,run,item,{baseDir:folder,parent:(await readSelection(folder)).id});
@@ -98,7 +98,8 @@ async function mockMesh(dir,run,parent,partId,stage,score,extra={}) {
 async function runBranches(dir,job,execute,{onState=()=>{},audited,resume,mirror}={}) {
   const spec=job.refinement,draftDir=spec?path.join(dir,'refine-'+job.run):dir;
   const settings=await readPolicy(draftDir,job.run);
-  return runParallelParts({dir,draftDir,run:job.run,spec,settings,assertCurrent(){},onState,audited,resume,mirror,execute});
+  return runParallelParts({dir,draftDir,run:job.run,spec,settings,assertCurrent(){},onState,audited,resume,mirror,execute,
+    runTripoStage: ({stage,partId})=>assert.fail(`Unexpected cloud stage in local Blender fixture: ${partId}/${stage}`)});
 }
 function runStudio(dir,job,workers,onState) {
   return runBranches(dir,job,async ({part:{partId,runId},folder,sequence,feedback})=>{
@@ -576,32 +577,94 @@ test('stop kills all active part CLIs and leaves queued branches untouched',asyn
   assert.equal(mgr.isRunning(),false);
 });
 
+test('project build queue cancels waiting tasks, rejects changed inputs and releases after failures',{timeout:10000},async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'mg-build-queue-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const workspaces=await Promise.all(['a','b'].map(async id=>{
+    const dir=path.join(root,'work','blender-agent',id);
+    await fs.mkdir(dir,{recursive:true});
+    return dir;
+  }));
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  const enqueue=(dir,host)=>agentCommand(dir,'test','build','invalid',undefined,host);
+  const first=assert.rejects(enqueue(workspaces[0],{async assertCurrent(){
+    entered.resolve();
+    await release.promise;
+    throw Error('first failed');
+  }}),/first failed/);
+  await entered.promise;
+  try {
+    const controller=new AbortController();
+    const cancelled=assert.rejects(enqueue(workspaces[1],{signal:controller.signal}),{name:'AbortError'});
+    const stale=assert.rejects(enqueue(workspaces[1]),{code:'STALE_EPOCH'});
+    await new Promise(resolve=>setImmediate(resolve));
+    await fs.writeFile(path.join(workspaces[1],'build.py'),'# changed after queueing');
+    controller.abort();
+    await cancelled;
+    release.resolve();
+    await Promise.all([first,stale]);
+  } finally { release.resolve(); }
+  await assert.rejects(enqueue(workspaces[0]),/Invalid build stage/);
+});
+
 test('real Blender: two concurrent part pipelines join once and publish one final asset',{skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
   const {job,record,dir,projectPath}=await fixture(t);
+  const {findVisionLauncher}=await import('../server/server-blender.mjs');
+  const {python,bootstrap}=await findVisionLauncher();
+  // A unit cube projects to the same square on every orthographic axis.
+  // Unlike the blank unit-test PNG, this has a measurable silhouette and color.
+  const rgba=new Uint8Array(256*256*4).fill(255);
+  for (let y=32;y<224;y++) for (let x=32;x<224;x++) rgba.set([104,136,168,255],4*(y*256+x));
+  const reference=encodeRgbaPng(256,256,rgba);
+  const {execFile}=await import('node:child_process');
+  const {promisify}=await import('node:util');
+  const readProof=async folder=>{
+    const script=[
+      bootstrap,
+      'sys.path.append('+JSON.stringify(process.cwd())+')',
+      'from atomic_blender_mcp.agent_critic_board import DIGITS',
+      'from PIL import Image',
+      'im=numpy.asarray(Image.open(sys.argv[1]).convert("RGB"))',
+      'w=im.shape[1]',
+      'def row(i,r):',
+      '    return sum(16>>c for c in range(5) if int(im[26+r*6+2,w-260+i*40+c*6+2].sum())<200)',
+      'print("".join(str(DIGITS.index(tuple(row(i,r) for r in range(7)))) for i in range(6)))',
+    ].join('\n');
+    const {stdout}=await promisify(execFile)(python,['-I','-S','-B','-c',script,path.join(folder,'critic_sheet.png')],{windowsHide:true});
+    return stdout.trim();
+  };
   const order=[];
   await record(job.run,dir,{stage:'bom',parts:parts.slice(0,2)});
-  const workers=createStudioWorkers({dir,assertCurrent(){},log(){},async invoke({env,partId,folder,convId}) {
+  const workers=createStudioWorkers({dir,assertCurrent(){},log:text=>t.diagnostic(String(text)),async invoke({env,partId,folder,convId}) {
     if (env.MORPHOGEM_AGENT_ROLE==='audit') {
       assert.equal(convId,'');
       if (!env.MORPHOGEM_BLIND_CRITIC) return {response:'reviewed'};
-      const {execFileSync}=await import('node:child_process');
-      const {findVisionPython}=await import('../server/server-blender.mjs');
-      const py=await findVisionPython();
-      const code=execFileSync(py,['-c','import sys,numpy as np;from PIL import Image;from atomic_blender_mcp.agent_critic_board import DIGITS;im=np.asarray(Image.open("critic_sheet.png").convert("RGB"));w=im.shape[1];print("".join(str(DIGITS.index(tuple(sum((16>>c) for c in range(5) if int(im[26+r*6+2,w-260+i*40+c*6+2].sum())<200) for r in range(7)))) for i in range(6)))'],{cwd:folder,env:{...process.env,PYTHONPATH:process.cwd()},encoding:'utf8'}).trim();
+      const code=await readProof(folder);
       return {response:JSON.stringify({proof:code,rubric:{shape:9,volume:9,palette:9,placement:9,response:9,relief:9,clean:9},defects:[],summary:'ok'})};
     }
     const run=env.MORPHOGEM_AGENT_RUN;
     const current=await readSelection(folder);
-    if (current.stage==='clay') await agentCommand(dir,run,'build','coloring',partId);
+    if (current.stage==='material') {
+      // This deterministic builder has no material-repair recipe. Preserve
+      // the failed gate instead of mistakenly starting over at part_design.
+      const {versions}=await agentCommand(dir,run,'status');
+      const selected=versions.find(v=>v.id===current.id);
+      const policy=await readPolicy(folder,run);
+      assert.fail(`${partId}: material revision required. Effective score ${selected?.score ?? 'unscored'}/100, `+
+        `script ${selected?.scriptScore ?? selected?.score ?? 'unscored'}, target ${policy.materialThreshold}.`);
+    }
+    if (current.stage==='clay') await agentCommand(dir,run,'coloring',undefined,undefined,{
+      generateImage:async()=>{throw Error('Offline fixture: no image provider');}
+    });
     else if (current.stage==='coloring') {
       await agentCommand(dir,run,'material');
       order.push('end');
     } else {
       order.push('start');
-      await record(run,folder,{stage:'part_design',partId,partName:partId,images:{design:'image.png'}});
+      await record(run,folder,{stage:'part_design',partId,partName:partId,images:{design:'image.png'}},reference);
       await record(run,folder,{stage:'part_views',partId,partName:partId,
-        images:{front:'image.png',back:'image.png',left:'image.png',right:'image.png'}});
-      await fs.writeFile(path.join(folder,'build.py'),'bpy.ops.mesh.primitive_cube_add(size=1)');
+        images:{front:'image.png',back:'image.png',left:'image.png',right:'image.png',top:'image.png'}},reference);
+      await fs.writeFile(path.join(folder,'build.py'),'bpy.ops.mesh.primitive_cube_add(size=1,location=(0,0,0.5))');
       await agentCommand(dir,run,'build','clay',partId);
     }
     return {response:'built',conversationId:partId};

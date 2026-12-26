@@ -7,7 +7,7 @@ import {modelSettings} from '../public/agent-model-settings.mjs';
 import {checkFBX, inspectImage} from '../public/mgem-project.mjs';
 import {digest,guard} from './master-schema.mjs';
 import {fileState,syncReplace,withProjectTransaction,workspaceProject} from '../server/server-project-tx.mjs';
-import {partKey} from './agent-route.mjs';
+import {partKey,tripoSteps} from './agent-route.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const defaultState = fileURLToPath(new URL('../tripo_mcp/.daemon-state.json', import.meta.url));
@@ -275,14 +275,15 @@ async function operations(options,call,params,sourceId,hard,settings) {
     previousOpId=result.opId;
     return result.ids;
   }
-  const ids=await submit(hard?'upload_model':'generate',hard?
+  const plan=tripoSteps(hard?'tripo_retexture':'tripo_mesh',settings);
+  const ids=await submit(plan[0],hard?
     {filePath:params.filePath,rotateX:0,rotateY:0,rotateZ:0}:{...params,outputDir:undefined,smartUV:false,retextureAfterGenerate:false});
   modelId=options.selectedModelId??[...ids].sort()[0];
   guard(ids.includes(modelId),'TRIPO_BLOCKED');
   steps.push({step:'select',modelId,candidates:ids});
-  if(settings.tripoSmartUv) [modelId]=await submit('smart_uv',{});
+  if(plan.includes('smart_uv')) [modelId]=await submit('smart_uv',{});
   else steps.push({step:'smart_uv',status:'skipped'});
-  if(hard || params.smartMesh || settings.tripoSmartUv) {
+  if(plan.includes('retexture')) {
     [modelId]=await submit('retexture',{frontPng:frontPng??params.front,leftPng:leftPng??params.left,
       rightPng:rightPng??params.right,backPng:backPng??params.back,textureQuality,pbr,removeLighting,smartUV:false});
   } else steps.push({step:'retexture',status:'skipped'});

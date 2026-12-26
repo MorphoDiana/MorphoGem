@@ -417,7 +417,7 @@ test('B07/B08/B10/B12/N01 UI contracts: input-drift null decisionId, PAUSED resu
           },
         });
       }
-      if (mode === 'paused_stale4') {
+      if (mode === 'paused_stale4' || mode === 'paused_whole') {
         return Response.json({
           ok: true,
           projectId: '22222222-2222-4222-8222-222222222222',
@@ -426,15 +426,17 @@ test('B07/B08/B10/B12/N01 UI contracts: input-drift null decisionId, PAUSED resu
           seq: 1001,
           data: {
             state: 'PAUSED',
+            ...(mode === 'paused_whole' && {pendingReasons:['RUNTIME_INCOMPATIBLE'],blockedStages:[{partId:null,stage:'whole_views'}]}),
             track: 'api',
             inputVersion: 2,
             inputDigest: 'b'.repeat(64),
             inputs: [],
             decision: {
               decisionId: '88888888-8888-4888-8888-888888888888',
-              kind: 'STALE',
+              ...(mode === 'paused_whole' && {reasons:['RUNTIME_INCOMPATIBLE']}),
+              kind: mode === 'paused_whole' ? 'BATCH_EXCEPTION' : 'STALE',
               evidenceDigest: 'c'.repeat(64),
-              evidence: {kind: 'STALE', stale: 4, candidates: [], comparisons: [], tried: ['bevel'], options: ['reroute']},
+              evidence: mode === 'paused_whole' ? {kind:'BATCH_EXCEPTION',failed:[],succeeded:[]} : {kind: 'STALE', stale: 4, candidates: [], comparisons: [], tried: ['bevel'], options: ['reroute']},
             },
             userGate: null,
             resumeGate: {
@@ -560,6 +562,14 @@ test('B07/B08/B10/B12/N01 UI contracts: input-drift null decisionId, PAUSED resu
     postedEvents[2].patch.parts.map(p => [p.id, p.surfaceType]),
     [['cape', 'organic'], ['armor', 'hard_surface']]
   );
+
+  mode = 'paused_whole';
+  await ui.refreshMasterStatus({resetCursor: false});
+  const resume = msHost.children.at(-1);
+  assert.ok(resume.children.some(c=>c.textContent==='RUNTIME_INCOMPATIBLE'));
+  await resume.children.at(-1).children[0].onclick();
+  assert.equal(postedEvents.at(-1).scope,'resume');
+  assert.equal(postedEvents.at(-1).option,'resume');
 
   // B10: built-in assistant lastResponse renders alongside user Q1 even when logs only holds user entry
   stream.onmessage({

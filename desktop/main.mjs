@@ -1169,7 +1169,7 @@ function registerIpc() {
     return uiState;
   });
   ipcMain.handle('desktop:switch-workspace-mode', (_e, mode) => {
-    const normalized = mode === 'viewport' ? 'viewport' : 'canvas';
+    const normalized = mode === 'viewport' || mode === 'viewport2d' ? mode : 'canvas';
     setActiveTab('workbench');
     if (workbenchView && !workbenchView.webContents.isDestroyed()) {
       workbenchView.webContents.send('desktop:workspace-mode', normalized);
@@ -1752,6 +1752,13 @@ app.whenReady().then(async () => {
         const wsRect = ws ? ws.getBoundingClientRect() : { width: 0, height: 0 };
         const centerRect = document.getElementById('headerCenterSlot')?.getBoundingClientRect() || { left: 0, right: 0 };
         const actionsFirstBtn = document.querySelector('.header-actions .hdr-btn')?.getBoundingClientRect() || { left: 9999 };
+        const start=document.getElementById('ngRequestViews');
+        start?.click();
+        const auto=document.querySelector('#autoProductionDialog[open]');
+        const autoProductionOk=!!auto && auto.querySelectorAll('input[type=file]').length===2 &&
+          auto.querySelector('[name=jobs]')?.value==='256' && auto.querySelector('[name=usd]')?.value==='0' &&
+          auto.querySelector('[name=tripo]')?.value==='0' && !!auto.querySelector('[type=submit]')?.disabled;
+        auto?.close();
         const beforeCount = document.querySelectorAll('#ngNodesLayer .ng-node').length;
         document.getElementById('ngQuickAddBtn')?.click();
         const firstQuickItem = document.querySelector('#ngQuickList .ng-quick-item');
@@ -1761,6 +1768,7 @@ app.whenReady().then(async () => {
           title: document.title,
           brandName: document.querySelector('#studioBrandName')?.textContent?.trim() || '',
           hasLocaleSwitch: !!document.getElementById('localeSwitchBtn'),
+          autoProductionOk,
           hasModsBtn: !!document.getElementById('ngModsBtn'),
           hasViewportSection: !!document.getElementById('viewport3DWorkspace'),
           nodeGraphActive: document.body.classList.contains('node-graph-active'),
@@ -2466,6 +2474,50 @@ app.whenReady().then(async () => {
         wbCheck.agyCliDebug = { agyDrawerCheck, capJson, agyStatusJson, agySessJson, agySummaryJson };
       }
 
+      // Exercise both workspace switches and open the real production graph twice.
+      await toolbarView.webContents.executeJavaScript(`document.getElementById('tabViewport2D').click()`);
+      wbCheck.live2DEntryOk = await workbenchView.webContents.executeJavaScript(`(async () => {
+        // The smoke window stays hidden. Simulate foreground visibility so the
+        // lazy viewport can initialize without displaying a window on the desktop.
+        const hidden = document.hidden;
+        if (hidden) {
+          Object.defineProperty(document, 'hidden', {configurable: true, value: false});
+          document.dispatchEvent(new Event('visibilitychange'));
+        }
+        const cards = () => [...document.querySelectorAll('#ngNodesLayer .ng-node')];
+        const existing = cards().map(n => n.dataset.nodeId);
+        const tab = document.querySelector('.workspace-mode-btn[data-ws-mode="viewport2d"]');
+        const openGraph = async () => {
+          for (let i=0; i<80 && !document.getElementById('vp2dEmptyBuildBtn')?.offsetWidth; i++)
+            await new Promise(r => setTimeout(r,50));
+          const button = document.getElementById('vp2dEmptyBuildBtn');
+          if (!tab?.classList.contains('active') || !button?.offsetWidth || !button.textContent.includes('Live2D'))
+            throw Error('Live2D production entry unavailable: '+JSON.stringify({
+              mode: document.body.className, hidden: document.hidden, tab: tab?.className,
+              label: button?.textContent, width: button?.offsetWidth, overlay: button?.closest('.vp2d-empty-overlay')?.hidden,
+            }));
+          button.click();
+          if (!document.body.classList.contains('node-graph-active') ||
+              !document.getElementById('ngRequestViews').textContent.includes('Live2D'))
+            throw Error('Live2D branch not selected for dispatch');
+          return cards().map(n => n.dataset.nodeId);
+        };
+        try {
+          const first = await openGraph();
+          tab.click();
+          const second = await openGraph();
+          return existing.length > 0 && existing.every(id => first.includes(id)) &&
+            first.length === second.length && first.every(id => second.includes(id)) &&
+            ['live2d_layers','live2d_rig','live2d_export'].every(type =>
+              cards().filter(n => n.dataset.type === type && n.classList.contains('selected')).length === 1);
+        } finally {
+          if (hidden) {
+            delete document.hidden;
+            document.dispatchEvent(new Event('visibilitychange'));
+          }
+        }
+      })()`);
+
       const sessRes = await fetch(`${workbenchSrv.url}/api/session`, { headers: { host: new URL(workbenchSrv.url).host } });
       const sessJson = await sessRes.json();
       const smokeResult = {
@@ -2481,7 +2533,7 @@ app.whenReady().then(async () => {
         webdriverHidden: uaCheck.webdriver === false,
       };
       if (
-        !wbCheck.hasModsBtn || !wbCheck.agentFlowReadOnly ||
+        !wbCheck.hasModsBtn || !wbCheck.autoProductionOk || !wbCheck.agentFlowReadOnly || !wbCheck.live2DEntryOk ||
         wbCheck.canvasVisibleHeight < 300 ||
         !wbCheck.headerNoOverlap ||
         wbCheck.renderedNodeCardsAfterAdd <= wbCheck.renderedNodeCardsBefore ||

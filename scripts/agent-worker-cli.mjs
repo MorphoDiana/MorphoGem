@@ -95,8 +95,9 @@ function checkAgyTool(step,allowed,previews) {
     if (name==='read_file' || name==='view_file') {
       const files=[params.AbsolutePath,params.absolute_path,params.absolutePath,params.FilePath,
         params.file_path,params.filePath,params.path,params.Path,params.TargetFile].filter(v=>v!==undefined);
-      compatible(!info.error && files.length && files.every(f=>typeof f==='string' && path.isAbsolute(f) &&
-        previews.includes(normalizeFile(f))));
+      guard(files.length && files.every(f=>typeof f==='string' && path.isAbsolute(f) &&
+        previews.includes(normalizeFile(f))),'RUNTIME_INCOMPATIBLE','preview_scope');
+      guard(!info.error,'RUNTIME_INCOMPATIBLE','preview_read');
     } else if (name==='call_mcp_tool') {
       const servers=[params.ServerName,params.serverName,params.server_name,params.server,params.Server].filter(v=>v!==undefined);
       const tools=[params.ToolName,params.toolName,params.tool_name,params.tool,params.Tool].filter(v=>v!==undefined);
@@ -130,7 +131,9 @@ function roleInvocation({id,model},prompt,{role,mcpBinding,sessionPolicy='fresh'
         permissions:{allow,deny}};
       if (!audit) {
         const {MG_PIPE,MG_CAP}=mcpBinding.env??{};
-        workspaceMcp={mcpServers:{morphogem:{...servers.morphogem,timeoutSeconds:180,
+        // A single builder call may generate four views in sequence. The
+        // host still owns the turn deadline and cancellation.
+        workspaceMcp={mcpServers:{morphogem:{...servers.morphogem,timeoutSeconds:role==='builder'?900:180,
           tools:Object.fromEntries([...allowed].map(name=>[name,{eager:true}])),
           env:{MG_PIPE,MG_CAP,...(process.versions.electron && {ELECTRON_RUN_AS_NODE:'1'})}}}};
       }

@@ -40,6 +40,11 @@ test('production image preflight checks the configured order and cancellation st
   assert.equal((await productionImageChannel()).id,'gemini_image');
   await configure(['api:openai_image','cli:codex','api:gemini_image']);
   assert.equal((await productionImageChannel()).id,'codex');
+  await configure(['api:gemini_image']);
+  await assert.rejects(productionImageChannel({cliOnly:true}),{code:'BUDGET_EXHAUSTED'});
+  await configure(['api:gemini_image','cli:codex']);
+  assert.equal((await productionImageChannel({cliOnly:true})).id,'codex');
+  assert.equal((await productionImageChannel()).id,'gemini_image');
   await aiKeys('save',{id:'openai_image',enabled:true,apiKey:'fake-openai'});
   await configure(['cli:antigravity','api:openai_image','api:gemini_image']);
   const controller=new AbortController(),calls=[];

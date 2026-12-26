@@ -373,9 +373,9 @@
 .vp2d-empty-overlay {
   position: absolute;
   inset: 0;
+  overflow: auto;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  padding: 12px;
   background: rgba(9, 13, 22, 0.72);
   backdrop-filter: blur(4px);
   z-index: 20;
@@ -386,6 +386,7 @@
 }
 
 .vp2d-empty-card {
+  margin: auto;
   max-width: 460px;
   padding: 26px 24px;
   border-radius: 16px;
@@ -411,6 +412,12 @@
   color: #94a3b8;
   font-size: 12.5px;
   line-height: 1.65;
+}
+
+#vp2dEmptyBuildBtn {
+  min-height: 36px;
+  width: 100%;
+  margin-bottom: 12px;
 }
 
 .vp2d-empty-actions {

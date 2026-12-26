@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
 const chrome = process.env.MORPHOGEM_TEST_CHROME;
-test('Agent settings and source picker edit the project in place',{
+test('Agent settings, source and optional part mask pickers edit the project in place',{
   skip:!chrome && 'Set MORPHOGEM_TEST_CHROME to a Chromium executable'
 },async t => {
   const server = createServer((req,res)=>{
@@ -24,7 +24,7 @@ test('Agent settings and source picker edit the project in place',{
   const dir = mkdtempSync(join(tmpdir(),'mg-agent-inputs-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:4}));
   const {stdout} = await promisify(execFile)(chrome,['--headless','--disable-gpu','--no-first-run',`--user-data-dir=${dir}`,
-    '--dump-dom','--virtual-time-budget=3500',`http://127.0.0.1:${server.address().port}`],{timeout:25000});
+    '--dump-dom','--virtual-time-budget=7000',`http://127.0.0.1:${server.address().port}`],{timeout:25000});
   assert.match(stdout.match(/<body[^>]*>([\s\S]*?)<\/body>/)?.[1]?.slice(0,600) || '',/^INPUTS_OK$/);
 });
 
@@ -91,17 +91,20 @@ async function exercise() {
   q('[data-af=input]').click();
   choose.click();
   check(clicks===2,'both picker entry points');
-  async function upload(name) {
+  async function upload(name,target=picker) {
     const bytes=Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='),c=>c.charCodeAt(0));
     const dt=new DataTransfer();
-    dt.items.add(new File([bytes],name,{type:'image/png'}));
-    picker.files=dt.files;
-    const saving=picker.onchange();
+    const file=new File([bytes],name,{type:'image/png'});
+    dt.items.add(file);
+    target.files=dt.files;
+    const saving=target.onchange();
+    check(canvas.agentInputPending() && q('[data-choose-mask]').disabled,'lock both image pickers');
     const submission=new Event('submit',{cancelable:true});
     q('#agyFollowupForm').dispatchEvent(submission);
     check(submission.defaultPrevented,'prevent submitting before reference save');
-    await saving;
+    check(await saving,'save '+name+': '+messages);
     await tick();
+    return file;
   }
   await upload('first.png');
   check(commits===1 && !q('#ngAgentFlow').hidden && q('#agyFollowupInput').value==='draft','commit without losing draft: '+messages);
@@ -131,4 +134,80 @@ async function exercise() {
   canvas.showAgentFlow(false);
   check(q('#ngAgentFlow').hidden && choose.offsetWidth && !choose.disabled,
     'the unified composer keeps the reference picker available in node mode');
+  const maskPicker=q('.agent-reference [data-mask-picker]');
+  maskPicker.onclick=e=>{e.preventDefault(); clicks++;};
+  const previous=clicks;
+  canvas.chooseAgentInput('mask_ref');
+  q('[data-choose-mask]').click();
+  check(clicks===previous+2 && q('[data-preview-mask]').hidden,'both part mask entry points');
+  const original=nodes('source_image')[0].data.image.path;
+  const maskFile=await upload('parts.png',maskPicker);
+  check(nodes('mask_ref').length===1 && !q('[data-preview-mask]').hidden && !q('dialog[open]'),
+    'global mask saved without starting the manual split wizard');
+  const roundTrip=await unpackProject((await packProject(project,files)).bytes);
+  const mask=roundTrip.project.nodeGraph.nodes.find(n=>n.type==='mask_ref');
+  check(roundTrip.files.has(mask.data.image.path),'mask archive roundtrip');
+  check(await canvas.saveAgentInput(maskFile,'mask_ref') && nodes('mask_ref').length===1,'replace mask without duplication: '+messages);
+  check(await q('[data-clear-mask]').onclick() && q('[data-preview-mask]').hidden &&
+    !nodes('mask_ref')[0].data.image && nodes('source_image')[0].data.image.path===original && files.has(original),
+    'remove only the mask, preserving the original file and node wiring');
+
+  // Exercise the start dialog through the real canvas save hook, with no production service.
+  const {showProductionDialog}=await import('./automatic-production.mjs');
+  project=createNewProject();
+  files=new Map();
+  canvas.render();
+  const starts=[];
+  const openDialog=()=>showProductionDialog({get:()=>({project,files}),saveInput:canvas.saveAgentInput,
+    pending:canvas.agentInputPending,start:options=>starts.push(options),toast:m=>messages.push(m)});
+  openDialog();
+  const form=q('#autoProductionDialog form'),submit=form.querySelector('[type=submit]');
+  const [refUpload,maskUpload]=form.querySelectorAll('[type=file]');
+  const {jobs,minutes,usd,tripo,brief}=form.elements;
+  check(submit.disabled && jobs.value==='256' && minutes.value==='180' && usd.value==='0' && tripo.value==='0',
+    'automatic defaults and required main reference');
+  async function addFile(field,name) {
+    const dt=new DataTransfer();
+    dt.items.add(new File([maskFile],name,{type:'image/png'}));
+    field.files=dt.files;
+    field.dispatchEvent(new Event('change'));
+    check(submit.disabled && canvas.agentInputPending(),'hold launch while saving '+name);
+    for(let i=0; i<15 && canvas.agentInputPending(); i++) await tick();
+    check(!canvas.agentInputPending(),'saved '+name);
+  }
+  await addFile(maskUpload,'split.png');
+  check(submit.disabled && nodes('mask_ref').some(n=>n.data.image?.filename==='split.png'),'a mask alone cannot start a build');
+  await addFile(refUpload,'art.png');
+  check(!submit.disabled && nodes('source_image').some(n=>n.data.image?.filename==='art.png'),'a saved reference unlocks launch');
+  async function invalid(field) {
+    const dt=new DataTransfer();
+    dt.items.add(new File(['bad'],'bad.gif',{type:'image/gif'}));
+    field.files=dt.files;
+    field.dispatchEvent(new Event('change'));
+    await tick();
+    submit.click();
+    check(submit.disabled && !starts.length && form.querySelector('[role=status]').textContent.includes('not saved'),
+      'rejected image must block use of stale or absent inputs');
+  }
+  await invalid(maskUpload);
+  form.querySelector('.auto-remove:not([hidden])').click();
+  await tick();
+  check(!nodes('mask_ref').some(n=>n.data.image) && !submit.disabled,
+    'a reference alone is sufficient after clearing the optional mask');
+  await invalid(maskUpload);
+  await invalid(refUpload);
+  await addFile(maskUpload,'marked.png');
+  check(submit.disabled,'saving a mask does not resolve a failed reference replacement');
+  await addFile(refUpload,'art-new.png');
+  jobs.value='320';
+  minutes.value='120';
+  usd.value='3.25';
+  tripo.value='6';
+  brief.value='Red = visor';
+  submit.click();
+  const [run]=starts;
+  check(starts.length===1 && run.forceNewSession && run.blenderAgent && run.userMessage.includes(brief.value) &&
+    run.autoProduction.projectId===project.id && run.autoProduction.jobs===320 && run.autoProduction.minutes===120 &&
+    run.autoProduction.usd===3.25 && run.autoProduction.tripo===6 && !q('#autoProductionDialog[open]'),
+    'launch one fresh task with project-bound limits and the mask legend');
 }

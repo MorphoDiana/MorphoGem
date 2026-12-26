@@ -2037,3 +2037,29 @@ dialog::backdrop {
   color: #fca5a5;
   font-size: 11.5px;
 }
+
+/* One-time production authorization */
+#autoProductionDialog {
+  box-sizing:border-box; width:min(550px,94vw); max-height:92vh; padding:0;
+  background:#1b202a; border:1px solid #414d61; color:#f1f5fb;
+  border-radius:14px; box-shadow:0 22px 85px #030811aa; font:13px/1.52 "Segoe UI","Microsoft YaHei",sans-serif;
+}
+#autoProductionDialog::backdrop {background:#070b14a8}
+#autoProductionDialog form {display:grid;gap:15px;padding:22px}
+#autoProductionDialog :is(header,footer,.auto-budget-head) {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+#autoProductionDialog h2 {font-size:19px;font-weight:620;margin:0}
+#autoProductionDialog p {margin:0;color:#b4c3d7;font-size:12px}
+#autoProductionDialog label {display:grid;gap:6px;font-weight:500}
+#autoProductionDialog .ng-input {width:100%;box-sizing:border-box;height:34px;padding:6px 9px;font-size:13px}
+#autoProductionDialog .auto-inputs, #autoProductionDialog .auto-caps {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+#autoProductionDialog .auto-inputs>div {position:relative}
+#autoProductionDialog .auto-inputs button:first-child {display:flex;flex-direction:column;justify-content:center;align-items:center;gap:6px;width:100%;min-height:108px;color:#bddaff;font-size:13px;background:#121923;border:1px dashed #50749d;border-radius:9px;cursor:pointer}
+#autoProductionDialog .auto-inputs button:first-child:hover {border-color:#8cc6ff;background:#182c40}
+#autoProductionDialog .auto-inputs b {font-size:24px;font-weight:normal}
+#autoProductionDialog .auto-inputs img {height:70px;max-width:100%;object-fit:contain}
+#autoProductionDialog .auto-remove {position:absolute;right:5px;top:5px;border:0;color:#fcd6d6;background:#381a23;border-radius:4px;cursor:pointer}
+#autoProductionDialog [data-close] {font-size:21px;background:none;border:none;color:#adc2da;cursor:pointer}
+#autoProductionDialog .auto-hint {border-radius:6px;background:#182e36;padding:10px 12px;color:#a9e3e7}
+#autoProductionDialog footer {border-top:1px solid #344052;padding-top:14px;color:#abbdd2;font-size:12px}
+#autoProductionDialog footer button {padding:8px 16px;font-size:13px}
+#autoProductionDialog button:disabled {opacity:.5;cursor:default}

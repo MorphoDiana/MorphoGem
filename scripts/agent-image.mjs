@@ -407,7 +407,12 @@ if (process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta
 }
 
 const sameImageChannel=(profile,p)=>p.model===profile.model && p.protocol===profile.protocol && p.baseUrl===profile.baseUrl;
-async function productionRoutes(routes) {
+async function productionRoutes(routes,cliOnly=false) {
+  // A zero image allowance can still use an explicitly selected subscription.
+  if (cliOnly) {
+    routes=(routes??[]).filter(route=>route.startsWith('cli:'));
+    if (!routes.length) throw Object.assign(Error('BUDGET_EXHAUSTED'),{code:'BUDGET_EXHAUSTED'});
+  }
   const profiles=new Map();
   const providers=(!routes?.length || routes.some(r=>r.startsWith('api:'))?(await aiKeys('list')).providers:[])
     .filter(p=>p.enabled && p.configured && p.model?.trim() && p.capability==='image' &&
@@ -429,13 +434,13 @@ async function productionRoutes(routes) {
   return profiles;
 }
 
-export async function productionImageChannel() {
-  const profiles=await productionRoutes(await imageRoutes());
+export async function productionImageChannel({cliOnly=false}={}) {
+  const profiles=await productionRoutes(await imageRoutes(),cliOnly);
   const [route,profile]=profiles.entries().next().value;
   return route.startsWith('cli:')?{id:profile.id,model:profile.model,capability:'image',track:'cli'}:profile;
 }
 async function hostImage(host,prompt,refs,cwd,routes) {
   host.signal?.throwIfAborted();
-  const profiles=await productionRoutes(routes);
+  const profiles=await productionRoutes(routes,host.cliOnly);
   return explicitImage([...profiles.keys()],cwd,prompt,refs,host,profiles);
 }

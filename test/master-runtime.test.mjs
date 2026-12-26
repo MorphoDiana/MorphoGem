@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import {randomUUID as uuid} from 'node:crypto';
+import {randomInt,randomUUID as uuid} from 'node:crypto';
 import {createNodeTestHost,verifyPiRuntime,createWorkerExecutor,validateWorkerCall,createMockAgentRuntime} from '../server/server-agent-runtime.mjs';
 import {findBlender,findVisionLauncher,productionHealth,verifyVisionPack} from '../server/server-blender.mjs';
 import {runPrivateVision} from '../server/server-sandbox.mjs';
@@ -444,6 +444,13 @@ async function nativeFixture(t,cliId) {
     const prompt=codex?raw:JSON.parse(raw).message.content;
     const [instruction,line]=prompt.split('\\n');
     const scenario=line?.startsWith('{')?JSON.parse(line):null;
+    if(scenario?.stage==='whole_views') {
+      assert.equal(scenario.referencesInPrompt,2);
+      assert.equal(prompt.split('@').length,3);
+      assert.ok(decodePngToRgba(readFileSync(prompt.split('@')[2].split('\\n')[0])));
+      Object.assign(scenario,{prefix:'Use worker_get_context',tool:'worker_get_context',
+        args:{include:['references']},reply:'Draft ready.'});
+    }
     if(scenario) assert.ok(instruction.startsWith(scenario.prefix));
     const file=codex?args[args.indexOf('-i')+1]:prompt.split('@')[1].split('\\n')[0];
     const {rgba,width}=decodePngToRgba(readFileSync(file));
@@ -493,6 +500,15 @@ async function nativeFixture(t,cliId) {
       if(tool)for(const id of (codex||scenario?[4]:[4,5])) {
         send({id,jsonrpc:'2.0',method:'tools/call',params:{name:tool,arguments:scenario?.args??{}}});
         const result=await receive();
+        if(scenario?.stage==='whole_views') {
+          assert.equal(cfg.timeoutSeconds,900);
+          assert.equal(result.content.length,1);
+          assert.equal(JSON.parse(result.content[0].text).context.referencesInPrompt,2);
+          tool='worker_generate_views';
+          scenario.args={kind:scenario.stage,brief:'orthographic',roles:scenario.roles};
+          send({id:5,jsonrpc:'2.0',method:'tools/call',params:{name:tool,arguments:scenario.args}});
+          assert.equal(JSON.parse((await receive()).content[0].text).kind,'draft');
+        }
         if(id===4)response+=' '+JSON.parse(result.content[0].text).code;
       }
       relay.stdin.end();
@@ -513,13 +529,69 @@ async function nativeFixture(t,cliId) {
       emit({event:'init',conversation_id:crypto.randomUUID(),init:{model,cwd:process.cwd(),permission_mode:'request-review',
         tools:['read_file','run_command','mcp_other_global','call_mcp_tool']}});
       const step=(tool_name,parameters)=>emit({event:'step_update',step_update:{step_type:'tool',tool_name,tool_info:{name:tool_name,parameters}}});
-      step('read_file',{Path:file});
+      if(scenario?.badRead==='denied') emit({event:'step_update',step_update:{step_type:'tool',
+        tool_name:'read_file',tool_info:{name:'read_file',parameters:{Path:file},error:'private error'}}});
+      else if(scenario?.badRead==='outside')step('read_file',{Path:file+'.other'});
+      else {step('read_file',{Path:file});}
+      if(scenario?.stage==='whole_views')step('read_file',{Path:prompt.split('@')[2].split('\\n')[0]});
       if(tool)step('call_mcp_tool',{ServerName:'morphogem',ToolName:tool,Arguments:scenario?.args??{}});
       emit({event:'result',result:{status:'SUCCESS',response,usage}});
     }
   `);
   return {bin,options:{directory,tempRoot:directory,env:{...process.env,HOME:'fixture-home',OPENAI_API_KEY:'forbidden'}}};
 }
+
+async function runBuilderTurn(rt,job,worker,calls,content=worker.initialContent(true)) {
+  const turn={...cliTurn(),role:'builder',tools:worker.tools,job,messages:[{role:'user',content}],
+    deadlineAt:new Date(Date.now()+120000).toISOString()};
+  for await (const event of rt.run(turn)) {
+    if (event.type==='tool_call') {
+      calls.push(event.name);
+      const reply=await worker.execute(event);
+      if(event.name==='worker_get_context') {
+        assert.ok(event.args.include?.includes('references'));
+        assert.equal(reply.result.context.referencesInPrompt,content.length-1);
+        assert.deepEqual(reply.blocks,[]);
+      }
+      await rt.respond(turn.turnId,event.callId,reply.result,reply.blocks);
+    }
+    if (event.type==='end') return worker.finish(event.result);
+  }
+}
+
+test('AGY builder reads only initial previews and receives text-only MCP context before a views draft',async t=>{
+  const {encodeRgbaPng}=await import('../scripts/mask-and-ratio-guides.mjs');
+  const {imageInfo}=await import('../server/server-agent-runtime.mjs');
+  const id='antigravity',role='builder',route={track:'cli',id,model:'medium'};
+  const {bin,options}=await nativeFixture(t,id), client={...route,bin};
+  const rt=await createCliRuntime({...route,role},{...options,client,cliProbe:identity=>probeCliRole(client,identity,options)});
+  t.after(()=>rt.close());
+  const blocks=[2,3].map(width=>{
+    const board=encodeRgbaPng(width,2,new Uint8Array(width*8).fill(255));
+    return {type:'image',mimeType:'image/png',data:board.toString('base64'),sha256:imageInfo(board).sha256};
+  });
+  const context={brief:'orthographic',blocks};
+  const job={stage:'whole_views',kind:'produce',jobId:uuid(),epoch:7,baseDigest:digest('bom'),roles:['front','left','right','back']};
+  const head=uuid(),calls=[];
+  const worker=createWorkerExecutor(job,{context,route,produce:async(ticket,args)=>{
+    assert.deepEqual(args,{kind:job.stage,roles:job.roles,brief:context.brief});
+    return {id:head,stage:ticket.stage,digest:digest(args)};
+  }});
+  const run=content=>runBuilderTurn(rt,job,worker,calls,content);
+  await assert.rejects(run(Array(9).fill(blocks[0])),{code:'BUDGET_EXHAUSTED'});
+  for (const [badRead,code] of [['outside','SCOPE_DENIED'],['denied','VISION_REQUIRED']]) {
+    const text=JSON.stringify({prefix:'Use worker_get_context',badRead,reply:'blocked'});
+    await assert.rejects(run([{type:'text',text},blocks[0]]),{code,message:code});
+  }
+  assert.deepEqual(await run(),{ok:true,head:{id:head}});
+  assert.deepEqual(calls,['worker_get_context','worker_generate_views']);
+  assert.ok(!(await fs.readdir(options.directory)).some(f=>f.startsWith('mg-turn-')));
+  for(const other of [{track:'cli',id:'codex'},{track:'api'}]) {
+    const w=createWorkerExecutor(job,{context,route:other});
+    assert.equal(w.initialContent(true).length,1);
+    assert.deepEqual((await w.execute({callId:uuid(),name:'worker_get_context',args:{include:['references']}})).blocks,blocks);
+  }
+});
 
 for (const id of ['antigravity','codex']) {
   test('Track B cached native turns use host results and strict audit JSON for '+id,async t=>{
@@ -663,6 +735,39 @@ for(const cliId of ['antigravity','codex']) test('B11 serial private round trip 
 
 // Explicit host verification only. Use the native subscriptions but keep all
 // MorphoGem settings, scratch files and capability records in a fresh tree.
+if (process.env.MORPHOGEM_LIVE_AGY_BUILDER==='1') test('Live AGY builder reads a synthetic reference and submits a mock views draft',async t=>{
+  const {findAgyCliExecutable}=await import('../server/server-agy-cli.mjs');
+  const {encodeRgbaPng}=await import('../scripts/mask-and-ratio-guides.mjs');
+  const {imageInfo}=await import('../server/server-agent-runtime.mjs');
+  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'mg-builder-live-'));
+  t.after(()=>fs.rm(directory,{recursive:true,force:true,maxRetries:4}));
+  const route={track:'cli',id:'antigravity',model:'gemini-4-neon-medium'};
+  const client={...route,bin:await findAgyCliExecutable({})};
+  const options={directory,tempRoot:directory,client},role='builder';
+  const status=await cliCapability(client,role,{...options,probe:identity=>probeCliRole(client,identity,options)});
+  assert.equal(status.status,'enabled',status.reason);
+  const rt=await createCliRuntime({...route,role},options);
+  t.after(()=>rt.close());
+  const colors=[[240,20,20],[20,190,30],[20,30,230],[255,230,0]];
+  const pixels=Buffer.alloc(480*80*4,255),sequence=Array.from({length:6},()=>randomInt(4));
+  sequence.forEach((c,i)=>{
+    for(let y=6;y<74;y++) for(let x=6;x<74;x++) pixels.set(colors[c],4*(480*y+i*80+x));
+  });
+  const png=encodeRgbaPng(480,80,pixels),answer=sequence.map(i=>'RGBY'[i]).join('');
+  const context={blocks:[{type:'image',mimeType:'image/png',data:png.toString('base64'),sha256:imageInfo(png).sha256}],
+    brief:'Synthetic vision test. Call worker_get_context with include ["references"]. Read the attached six squares '+
+      'left to right (R red, G green, B blue, Y yellow). Call the mock worker_generate_views once with kind whole_views, '+
+      'the four assigned roles and just the six capital letters in brief. No images are generated.'};
+  const job={stage:'whole_views',kind:'produce',jobId:uuid(),epoch:7,baseDigest:digest('bom'),roles:['front','left','right','back']};
+  const head=uuid(),calls=[];
+  const worker=createWorkerExecutor(job,{context,route,produce:async(ticket,args)=>{
+    assert.ok(args.brief.trim()===answer,'Wrong synthetic board answer');
+    return {id:head,stage:ticket.stage,digest:digest(args)};
+  }});
+  assert.deepEqual(await runBuilderTurn(rt,job,worker,calls),{ok:true,head:{id:head}});
+  assert.deepEqual(calls,['worker_get_context','worker_generate_views']);
+});
+
 if (process.env.MORPHOGEM_LIVE_CLI_PROBE==='1') test('Track B live CLI probes',async t=>{
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'mg-live-'));
   const old={...process.env};

@@ -17,7 +17,7 @@ import {
   GRAPH_VIEWS_4,
   ensureNodeGraph,
   getNode,
-  isMeshNodeType,
+  isTripoNodeType,
   resolveUpstreamViewsNode,
   incomingEdges,
   nodeInputStamp,
@@ -2023,7 +2023,49 @@ async function addDirectoryRecursiveToZipEntries(dirPath, zipPrefix, entries) {
   }
 }
 
+// Decide before probing the daemon or staging a GLB. Retexturing a Blender mesh
+// does not make its geometry a Tripo original. Unknown ancestry stays offline.
+export function isCloudRigAssembly(graph, assemblyNodeId = '') {
+  if (!Array.isArray(graph?.nodes) || !Array.isArray(graph?.edges)) return false;
+  const nodes = new Map(graph.nodes.map(n => [n.id, n]));
+  if (nodes.size !== graph.nodes.length) return false;
+  const assembly = assemblyNodeId ? nodes.get(assemblyNodeId) : graph.nodes.find(n => n.type === 'assembly_export');
+  if (assembly?.type !== 'assembly_export') return false;
+  const visiting = new Set();
+  const verified = new Set();
+  function fromTripo({fromNode, fromPort}) {
+    if (fromPort !== 'mesh' || visiting.has(fromNode)) return false;
+    if (verified.has(fromNode)) return true;
+    const node = nodes.get(fromNode);
+    if (!node || node.data?.agentAsset) return false;
+    visiting.add(fromNode);
+    const inputs = incomingEdges(graph, fromNode, node.type === 'clay_assembly' ? 'meshes' : 'mesh');
+    if (isTripoNodeType(node.type)) {
+      const candidates = node.data?.candidates || [];
+      const chosen = candidates.find(c => c.id === node.data.selectedId) || candidates[0];
+      if (!chosen || (chosen.stage && chosen.stage !== node.type) || (!chosen.stage && !chosen.tripoModelId)) return false;
+      if (node.type === 'tripo_mesh') {
+        if (inputs.length) return false;
+      } else {
+        if (inputs.length !== 1 || !fromTripo(inputs[0])) return false;
+        if (node.data.completedStamp && node.data.completedStamp !== nodeInputStamp(graph, node.id)) return false;
+      }
+    } else if (node.type === 'model_preview' || node.type === 'model_scorer' || node.type === 'clay_assembly') {
+      if (!inputs.length || !inputs.every(fromTripo)) return false;
+    } else return false;
+    visiting.delete(fromNode);
+    verified.add(fromNode);
+    return true;
+  }
+  const meshes = incomingEdges(graph, assembly.id, 'meshes');
+  return meshes.length > 0 && meshes.every(fromTripo);
+}
+
 export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
+  const {project} = await unpackProject(kitBytes);
+  const graph = ensureNodeGraph(project);
+  if (!connectedAssemblyMeshes(graph, assemblyNodeId || null).length) throw Error('合体导出节点尚未接入任何已生成的 3D 部件');
+  const cloud = isCloudRigAssembly(graph, assemblyNodeId);
   const blender = await findBlender();
   if (!blender) throw Error('尚未配置 Blender 路径！请点击右上角「⚙ 设置」（或桌面端顶栏的 Blender 按钮）指定本机的 blender.exe 后再绑骨导出。');
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-rig-export-'));
@@ -2054,11 +2096,11 @@ export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
     const inputKit = path.join(tmp, 'input.mgem');
     await fs.writeFile(inputKit, kitBytes);
 
-    // 1. Prefer Tripo Studio cloud VRM auto-rigging (with automatic orientation dialog confirm)
+    // 1. Only stage pure Tripo assemblies for cloud auto-rigging.
     let tripoRiggedFbx = '';
     let stageManifest = null;
     let fallbackReason = '';
-    try {
+    if (cloud) try {
       const daemon = await ensureTripoDaemonState();
       const stageDir = path.join(tmp, 'stage');
       const stageArgs = [inputKit, stageDir, '--stage-only'];
@@ -2090,7 +2132,7 @@ export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
         fs.readFile(path.join(attachOut, 'rigged_with_hair.glb')),
         fs.readFile(path.join(attachOut, 'rigged_with_hair.blend')),
       ]);
-      return {fbxBytes, glbBytes, blendBytes, engine: 'tripo', fallbackReason: ''};
+      return {fbxBytes, glbBytes, blendBytes, engine: 'tripo', fallbackReason: '', project};
     }
 
     // 3. Fallback: offline Blender VRM Humanoid auto-rig + Head-bone hair attachment
@@ -2103,7 +2145,7 @@ export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
       fs.readFile(path.join(tmp, 'rigged.glb')),
       fs.readFile(path.join(tmp, 'rigged.blend')),
     ]);
-    return {fbxBytes, glbBytes, blendBytes, engine: 'offline', fallbackReason};
+    return {fbxBytes, glbBytes, blendBytes, engine: 'offline', fallbackReason, project};
   } finally {
     await fs.rm(tmp, {recursive: true, force: true}).catch(() => {});
   }
@@ -2186,7 +2228,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       const {project: p, files} = await unpackProject(rawKit);
       const g = ensureNodeGraph(p);
       const meshNode = getNode(g, nodeId);
-      if (!meshNode || !isMeshNodeType(meshNode.type)) throw Error('目标 Tripo 节点不存在');
+      if (!isTripoNodeType(meshNode?.type)) throw Error('目标 Tripo 节点不存在');
 
       const daemon = await ensureTripoDaemonState();
       let targetModelId = '';
@@ -2244,7 +2286,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       const {project: p, files} = await unpackProject(rawKit);
       const g = ensureNodeGraph(p);
       const meshNode = getNode(g, nodeId);
-      if (!meshNode || !isMeshNodeType(meshNode.type)) throw Error('目标 Tripo 节点不存在');
+      if (!isTripoNodeType(meshNode?.type)) throw Error('目标 Tripo 节点不存在');
 
       // Branch A: Standalone `tripo_retexture` (Smart UV Unwrap + Multi-View Retexture on upstream mesh)
       if (meshNode.type === 'tripo_retexture') {
@@ -2488,12 +2530,7 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       try {
         const assemblyNodeId = req.headers['x-assembly-node'] || '';
         const rawKit = await readBodyBuffer(req);
-        const {project: p} = await unpackProject(rawKit);
-        const g = ensureNodeGraph(p);
-        const parts = connectedAssemblyMeshes(g, assemblyNodeId || null);
-        if (!parts.length) throw Error('合体导出节点尚未接入任何已生成的 3D 部件');
-
-        const {fbxBytes, glbBytes, blendBytes, engine, fallbackReason} = await runGraphRigExportBlender(rawKit, assemblyNodeId);
+        const {fbxBytes, glbBytes, blendBytes, engine, fallbackReason, project: p} = await runGraphRigExportBlender(rawKit, assemblyNodeId);
         const safeBase = ((p.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim().slice(0, 80) || 'character');
 
         const sessCandidates = process.env.MORPHOGEM_SESSION_FILE ? [process.env.MORPHOGEM_SESSION_FILE] : [

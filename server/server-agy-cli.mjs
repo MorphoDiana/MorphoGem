@@ -15,9 +15,10 @@ import {createProjectSkills} from './server-project-skills.mjs';
 import {loadAllMods} from './server-mods.mjs';
 import {createMasterLedger} from './server-master-ledger.mjs';
 import {createMasterController,reserveApiEffect,recoverProjectPublication} from './server-master-controller.mjs';
-import {apiProduction,renderAuditViews} from '../scripts/agent-studio-workers.mjs';
+import {apiProduction,estimateWorkerJob,renderAuditViews} from '../scripts/agent-studio-workers.mjs';
 import {productionImageChannel} from '../scripts/agent-image.mjs';
 import {createRouteRuntime,runApiAudit,createPreviewStore,imageInfo} from './server-agent-runtime.mjs';
+import {productionBudget,productionSettings} from '../public/production-budget.mjs';
 import {guard,digest,publicError,parseFrame,matchesDefinition,MASTER_ERROR_CODES} from '../scripts/master-schema.mjs';
 import {detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
 import {TripoPausedError,ensureTripoReady} from '../scripts/agent-tripo.mjs';
@@ -497,6 +498,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
   const key=a=>JSON.stringify([a?.path,a?.id]);
   const check=a=>guard(a?.id && a.path && key(active())===key(a),'SCOPE_DENIED');
   const inputsOf=w=>w.images.map((row,i)=>({inputId:'input-'+i,bytes:row.data,role:row.role??'proportion_ruler_guide',
+    ...(row.role==='mask_ref' && {summary:row.instruction.slice(0,2000)}),
     label:row.label??'',primary:!!row.primary,view:row.view??'image'}));
   function send(stream,payload) {
     if (stream.key!==key(active())) return stream.res.end();
@@ -522,7 +524,8 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     check(a);
     let saved;
     if (taskId!==undefined) guard(isUuid(taskId));
-    taskId??=current.get(key(a));
+    const automatic=create?.autoProduction;
+    if (!automatic) taskId??=current.get(key(a));
     const tracks=await resolveTracks();
     // A cap change must not switch runtimes, bump the epoch or enqueue a turn.
     const profileId=routeProfile(tracks);
@@ -597,19 +600,34 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       candidates.push({s,at:Date.parse(s.createdAt)||stat.birthtimeMs});
     }
     saved=candidates.sort((x,y)=>y.at-x.at)[0]?.s;
+    if (automatic) {
+      // Start a separate ledger, keeping the prior project and all checkpoints intact.
+      guard(!taskId && automatic.projectId===projectId,'SCOPE_DENIED');
+      guard(!candidates.some(({s})=>s.activeOperationId || s.state==='RECOVERING' ||
+        Object.values(s.externalEffects).some(e=>['unknown','intent','submitted'].includes(e.status))),'BUSY');
+      if (saved && !['COMPLETED','FAILED','PAUSED','WAITING_USER'].includes(saved.state))
+        guard(!saved.wakeQueue.some(w=>w.status==='claimed') && !Object.values(saved.turns).some(t=>!t.ended),'BUSY');
+      saved=null;
+    }
     if (!saved && taskId) guard(false,resuming?'SCOPE_DENIED':'NOT_FOUND');
     if (!saved && !create) return null;
     const w=await agentWorkspace(a.path,{initialize:!saved});
     check(a);
     guard(w.projectId===projectId,'SCOPE_DENIED');
     taskId=saved?.taskId??crypto.randomUUID();
-    const budget=structuredClone(saved?.meter.limit??create?.budget??defaultBudget);
+    if (automatic) guard(w.images.some(row=>row.primary && row.role==='source_image'),'VISION_REQUIRED');
+    const budget=structuredClone(saved?.meter.limit??(automatic?productionBudget(automatic):create?.budget??defaultBudget));
     // A zero host cap is reversible. A zero task budget or plan limit is not.
     if(!saved && tracks.maxCostMicros>0)
-      budget.maxCostMicros=Math.min(create?.budget?.maxCostMicros??tracks.maxCostMicros,tracks.maxCostMicros);
+      budget.maxCostMicros=Math.min(automatic?budget.maxCostMicros:create?.budget?.maxCostMicros??tracks.maxCostMicros,tracks.maxCostMicros);
     guard(matchesDefinition('budget',budget));
-    const policy=saved?.policy??{allowExport:true,allowVetoed:true,confirmBeforeProduction:create?.confirmBeforeProduction??(managed && tracks.confirmBeforeProduction),
-      feeAuthorized:create?.feeAuthorized??(api && budget.maxCostMicros>0),intent:create?.intent??'production'};
+    const policy=saved?.policy??(automatic?{
+      automaticProduction:true,deliveryAuthorized:true,allowExport:true,allowVetoed:false,intent:'production',
+      feeAuthorized:budget.maxCostMicros>0 || budget.maxTripoCalls>0,confirmBeforeProduction:false,allowSkip:false,
+    }:{allowExport:true,allowVetoed:true,confirmBeforeProduction:create?.confirmBeforeProduction??(managed && tracks.confirmBeforeProduction),
+      feeAuthorized:create?.feeAuthorized??(api && budget.maxCostMicros>0),intent:create?.intent??'production'});
+    const automaticRun=policy.automaticProduction===true && policy.deliveryAuthorized===true && !saved?.forkScope;
+    const taskSettings=saved?.settings??productionSettings(w.settings,automaticRun && budget.maxTripoCalls===0);
     const ctx={projectId,taskId,projectDir,projectPath:a.path};
     const {runtime,caps,diagnostic}=inspected??await inspectRuntime(ctx);
     const summary={...diagnostic,track:caps?.track??tracks.master.track,
@@ -618,9 +636,13 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     let latest=w;
     const inputs=inputsOf(w);
     const referenceBlocks=()=>latest.images.filter(i=>i.primary).slice(0,1).map(i=>imageBlock(i.data));
+    // Segmentation inputs belong to part generation. Reviews only see the artwork.
+    const partMasks=limit=>latest.images.filter(i=>i.role==='mask_ref').slice(0,limit)
+      .map(i=>({block:imageBlock(i.data,'builder'),legend:i.instruction.slice(0,2000)}));
     const managedWorker=managed && !!runtime;
-    const workerOptions={...ctx,route:route(tracks.worker),assertCurrent:()=>check(a),
-      references:referenceBlocks,runtimeOptions,callTripo:options.callTripo};
+    const cliImagesOnly=automaticRun && budget.maxCostMicros===0;
+    const workerOptions={...ctx,route:route(tracks.worker),assertCurrent:()=>check(a),cliImagesOnly,
+      references:referenceBlocks,partMasks,runtimeOptions,callTripo:options.callTripo};
     const executors=typeof options.executors==='function'?options.executors(workerOptions):
       options.executors??(managedWorker?apiProduction(workerOptions):{});
     const review=options.review??(managedWorker?{capabilities:caps,renderViews:renderAuditViews,invoke:(request,signal)=>runApiAudit(route(tracks.master),
@@ -629,7 +651,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const skillStore=createProjectSkills({...ctx,projectGroupId:w.projectGroupId??summary.projectGroupId,
       mods:(await loadAllMods()).mods});
     summary.projectGroupId=skillStore.current();
-    const controller=createMasterController({...ctx,...backend,skillStore,
+    const controller=createMasterController({...ctx,...backend,skillStore,requireUserDelivery:!automaticRun,
       queryEffect:options.queryEffect??(options.callTripo && (e=>options.callTripo('query_effect',
         {effectId:e.effectId,createdOpId:e.createdOpId,step:e.step}))),proportionSpec:w.proportionSpec,assetCategory:w.assetCategory,
       ...(managedWorker && {accountApi:true,workerTrack:tracks.worker.track,prepareTicket:(job,s)=>{
@@ -641,16 +663,9 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         if(job.kind==='mirror') job.parentId=s.bindings[job.dependencies.at(-2)]??s.activeBomId;
         if(job.stage==='part_design') job.roles=['design'];
         if(['whole_views','part_views'].includes(job.stage)) job.roles=['front','left','right','back'];
-      },estimateJob:j=>{
-        if(j.stage.startsWith('tripo_') && j.kind==='produce') return {tripoCalls:6};
-        if(j.kind==='audit_only') return {...backend.estimateJob(j),tokens:262144};
-        if(j.kind!=='produce') return backend.estimateJob(j);
-        if(['material','final'].includes(j.stage)) return {};
-        const images=j.stage==='coloring'?12:j.stage==='part_design'?1:j.stage.endsWith('views')?4:0;
-        return {modelRequests:images+4,images:images+24,tokens:262144,toolCalls:8};
-      }}),
+      },estimateJob:j=>j.kind==='audit_only'?{...backend.estimateJob(j),tokens:262144}:estimateWorkerJob(j,taskSettings)}),
       ...(options.estimateJob && {estimateJob:options.estimateJob}),
-      inputs,track:summary.track,runtimeProfileId:profileId,settings:saved?.settings??w.settings,policy,budget,
+      inputs,track:summary.track,runtimeProfileId:profileId,settings:taskSettings,policy,budget,
       liveCostLimit:managed?async ()=>(await resolveTracks()).maxCostMicros:undefined,
       defaultApiFees:api && defaultApiMessage(saved),
       workspaceKey:w.workspaceKey,inputVersion:w.inputVersion,inputDigest:w.inputDigest,semanticDigest:w.semanticDigest,stamp:w.stamp,
@@ -660,7 +675,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         Math.max(0,s.meter.limit.maxTokens-s.meter.used.tokens-s.meter.reserved.tokens)),costMicros:0}):undefined),estimatePlan:options.estimatePlan,
       checkDispatch:managedWorker?async jobs=>{
         if(jobs.some(j=>j.kind==='produce' && ['part_design','whole_views','part_views'].includes(j.stage)))
-          await productionImageChannel();
+          await productionImageChannel({cliOnly:cliImagesOnly});
       }:undefined,
       preflight:async s=>{
         if(managedWorker) {
@@ -714,9 +729,9 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     }
     return task;
   }
-  function imageBlock(data) {
+  function imageBlock(data,role='audit') {
     const info=imageInfo(data);
-    const store=createPreviewStore(),scope={role:'audit',epoch:0,inputVersion:crypto.randomUUID()};
+    const store=createPreviewStore(),scope={role,epoch:0,inputVersion:crypto.randomUUID()};
     return store.resolve(scope,'reference',store.issue(scope,'reference',data,info.sha256));
   }
   function start(task,context={}) {
@@ -741,7 +756,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const {type,taskId,eventId=crypto.randomUUID()}=body;
     guard(isUuid(eventId));
     const fields={
-      UserMessageReceived:['message','locale','intent','confirmBeforeProduction','feeAuthorized','budget'],
+      UserMessageReceived:['message','locale','intent','confirmBeforeProduction','feeAuthorized','budget','autoProduction'],
       UserDecision:['gateId','decisionId','evidenceDigest','revision','option','scope','maxCostMicros','patch'],
       InputChangeObserved:[],TaskForked:['parentTaskId','partIds','startStage','targetStage','reason','budget'],
       PostDeliveryRequested:[],
@@ -753,6 +768,12 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       guard(matchesDefinition('message',body.message) && body.message.trim() &&
         [undefined,'zh-CN','en'].includes(body.locale) && [undefined,'production','analysis_only'].includes(body.intent));
       for (const k of ['feeAuthorized','confirmBeforeProduction']) guard(body[k]===undefined || typeof body[k]==='boolean');
+    }
+    if (body.autoProduction!==undefined) {
+      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo']);
+      guard(message && !taskId && body.budget===undefined && body.feeAuthorized===undefined &&
+        body.confirmBeforeProduction===undefined && body.intent===undefined && body.autoProduction.projectId===a.id &&
+        productionBudget(body.autoProduction));
     }
     if (body.budget!==undefined) guard(matchesDefinition('budget',body.budget));
     if (!message && type!=='InputChangeObserved') guard(isUuid(fork?body.parentTaskId:taskId));
@@ -1597,7 +1618,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
     return lines.join('\n');
   }
 
-  function evaluateGoalGroundTruth(graphSummary, runDispatches = [], {intentStage = null, targetNodeIds = [], userMessage = ''} = {}) {
+  function evaluateGoalGroundTruth(graphSummary, runDispatches = [], {intentStage = null, targetNodeIds = [], userMessage = '', live2dTargets = []} = {}) {
     if (!Array.isArray(graphSummary?.nodes)) {
       return {okToComplete: false, reason: 'Cannot verify goal: on-disk .mgem graph summary unavailable.'};
     }
@@ -1608,6 +1629,17 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
     const touchedIds = new Set(Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : []);
     for (const d of runDispatches) {
       for (const id of d.targetNodeIds || []) touchedIds.add(id);
+    }
+
+    // The views worker also produces avatars. Check the original pairs even
+    // if a worker removed a node, and keep unrelated 3D audits out of scope.
+    if (live2dTargets.length) {
+      const missing = live2dTargets.filter(id => !graphSummary.nodes.some(n =>
+        n.id === id && (n.type === 'live2d_layers' || n.type === 'live2d_rig') && n.ready));
+      if (missing.length) {
+        return {okToComplete: false, reason: `Live2D: register current layers and rig for ${missing.join(', ')} via register-live2d.`};
+      }
+      if (targetNodeIds.length && [...touchedIds].every(id => live2dTargets.includes(id))) return {okToComplete: true};
     }
 
     // 1. Verify Split Structural Audits on audited `part_design` nodes when split workflow is in scope
@@ -1777,6 +1809,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
   async function executeMaster({
     blenderAgent = false,
     resumeTaskId,
+    autoProduction,
     feeAuthorized,
     refinement = null,
     intentStage = null,
@@ -1806,11 +1839,13 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
     const validTargets = Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : [];
     let trimmedMsg = String(userMessage || '').trim();
     const isGoal = blenderAgent === true ? goalMode !== false : Boolean(goalMode);
-    const clampedMaxRounds = isGoal ? Math.max(1, Math.min(20, Math.round(Number(maxGoalRounds) || (blenderAgent === true ? 12 : 8)))) : 1;
+    let clampedMaxRounds = isGoal ? Math.max(1, Math.min(20, Math.round(Number(maxGoalRounds) || (blenderAgent === true ? 12 : 8)))) : 1;
     const isFreshWorkers = freshWorkers !== false;
 
     blenderAgent = blenderAgent === true;
     const resuming=resumeTaskId!==undefined;
+    if (autoProduction!==undefined) guard(blenderAgent && !resuming && !refinement && isGoal &&
+      autoProduction?.projectId===active.id && productionBudget(autoProduction));
     if (resuming && (!blenderAgent || !isUuid(resumeTaskId) || refinement))
       throw Object.assign(Error('Invalid master task resume request'),{statusCode:400,code:'INVALID_REQUEST'});
     if (blenderAgent && (intentStage || validTargets.length || (!resuming && !trimmedMsg))) {
@@ -1932,6 +1967,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
           masterSession.lastPrompt=direct.schedulerPrompt(1,clampedMaxRounds);
           const {task}=resumeTask?{task:resumeTask}:refinement ? await masterHost.refine(active,direct.refinement,trimmedMsg,locale) :
             await masterHost.submit(active,{type:'UserMessageReceived',message:trimmedMsg,locale,
+              ...(autoProduction && {autoProduction}),
               ...(feeAuthorized!==undefined && {feeAuthorized})});
           masterSession.taskId=masterRun.taskId=task.taskId;
           masterRun.cancelTask=()=>masterHost.cancel(task);
@@ -1941,6 +1977,9 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
             masterSession.lastModel=task.summary.model;
           }
           const state=await task.controller.ledger.state();
+          if (state.policy?.automaticProduction && isGoal && !refinement && maxGoalRounds===undefined) {
+            clampedMaxRounds=masterRun.maxGoalRounds=state.meter.limit.maxDecisionTurns;
+          }
           if (refinement) guard(state.forkScope &&
             state.forkScope.sequence.join()===direct.refinement.sequence.join(),'SCOPE_DENIED');
           masterSession.lastPrompt=direct.schedulerPrompt(1,clampedMaxRounds,{revision:state.revision,target:state.target,
@@ -2001,6 +2040,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
           return await completeMaster();
         } finally { clear(); }
       }
+      let live2dTargets = [];
       for (let round = 1; round <= clampedMaxRounds; round++) {
         assertRunCurrent(masterRun);
         masterSession.lastResponse = '';
@@ -2028,6 +2068,10 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
         await exportInputsForProject(active.path, inputsDir);
 
         const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
+        if (round === 1 && validIntent === 'views') {
+          live2dTargets = selectAgyStageExecution(ensureNodeGraph(latestProj), validTargets, 'views').targets
+            .filter(n => n.type === 'live2d_layers' || n.type === 'live2d_rig').map(n => n.id);
+        }
         const prompt = buildMasterSessionPrompt({
           appRoot,
           project: latestProj,
@@ -2077,6 +2121,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
           const check = evaluateGoalGroundTruth(roundSummary, allRunDispatches, {
             intentStage: validIntent,
             targetNodeIds: validTargets,
+            live2dTargets,
             userMessage: trimmedMsg,
           });
           if (check.okToComplete) {
@@ -2922,6 +2967,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
         } else {
           const raw = await readBodyBuffer(req, 2 * 1024 * 1024);
           params = JSON.parse(raw.toString('utf8') || '{}');
+          if (params.autoProduction!==undefined) guard(sameOrigin(req) && req.headers['sec-fetch-site']!=='cross-site','FORBIDDEN');
           if (params.refinement && (!params.blenderAgent || params.goalMode === false || params.refinement.projectId !== sessionMgr.getState().active?.id)) {
             throw conflict('Invalid Agent refinement request');
           }

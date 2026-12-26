@@ -5,14 +5,12 @@
 }
 
 /* Always show reference picker inside the unified AI chat bar */
-.agent-reference { display: flex; gap: 4px; }
-.agent-reference [data-preview] { padding: 1px; }
+.agy-followup-bar:has(.agent-reference) { flex-wrap: wrap; }
+.agent-reference { display: flex; flex: 1 0 100%; flex-wrap: wrap; align-items: center; gap: 4px; }
+.agent-reference [data-preview], .agent-reference [data-preview-mask] { padding: 1px; }
+.agent-reference [data-clear-mask] { padding: 2px 6px; }
 .agent-reference img { width: 30px; height: 26px; object-fit: contain; }
 #agyFollowupInput { min-width: 0; }
-@media (max-width: 420px) {
-  .agy-followup-bar { flex-wrap: wrap; }
-  .agent-reference { flex-basis: 100%; }
-}
 
 #agyAgentHint {
   flex: 1 1 220px;

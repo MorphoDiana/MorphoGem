@@ -1,6 +1,7 @@
 // Version provenance is independent of the compact layout. Never trust a list
 // of downstream IDs or a filesystem path supplied by the renderer.
 import {digest,guard} from './master-schema.mjs';
+import {modelSettings} from '../public/agent-model-settings.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {artifactCheckpoint, isRolledBackCheckpoint, readRolledBackSet, validateArtifactMetadata, normalizePlacementScale} from './agent-artifacts.mjs';
@@ -12,6 +13,15 @@ export const tripoStages = ['tripo_mesh','tripo_retexture'];
 export const allMeshStages = [...modelStages,...tripoStages];
 export const orderedStages = [...artifactStages,...allMeshStages,'assembly','final'];
 
+// Only submissions consume the Tripo counter. Status, selection and polling do not.
+export function tripoSteps(stage,settings={}) {
+  if (!tripoStages.includes(stage)) return [];
+  const {tripoQuality,tripoSmartUv}=modelSettings(settings);
+  const hard=stage==='tripo_retexture';
+  return [hard?'upload_model':'generate',...(tripoSmartUv?['smart_uv']:[]),
+    ...(hard || tripoQuality==='smart' || tripoSmartUv ? ['retexture'] : []),'export'];
+}
+
 // Mirror lineage must follow only the prerequisites of the selected mesh branch.
 function meshSequence(stage) {
   if (stage === 'tripo_mesh') return ['tripo_mesh'];
@@ -20,7 +30,8 @@ function meshSequence(stage) {
 }
 
 export function partStageSequence(part, settings = {}) {
-  const end = part?.surfaceType === 'organic' ? 'tripo_mesh'
+  const end = settings?.localModelingOnly === true ? 'material'
+    : part?.surfaceType === 'organic' ? 'tripo_mesh'
     : part?.surfaceType === 'hard_surface' && settings?.hardSurfaceColoring !== 'blender'
       ? 'tripo_retexture' : 'material';
   return ['part_design','part_views',...meshSequence(end)];

@@ -62,6 +62,7 @@ import {
   AGY_SESSION_STAGES,
   connectedAssemblyMeshes,
   connectedLive2DRigNode,
+  planLive2DBranch,
   registerGraphDocument,
   pruneUnusedGraphDocuments,
 } from './node-graph.mjs';
@@ -167,7 +168,7 @@ export function initNodeCanvas(hooks) {
   modeBar.innerHTML = `
     <button type="button" class="workspace-mode-btn active" data-ws-mode="canvas">🕸️ 节点连线</button>
     <button type="button" class="workspace-mode-btn" data-ws-mode="viewport">🧊 合并模型</button>
-    <button type="button" class="workspace-mode-btn" data-ws-mode="viewport2d">${tr('🎭 2.5D 皮套', '🎭 2.5D Live2D')}</button>
+    <button type="button" class="workspace-mode-btn" data-ws-mode="viewport2d">${tr('🎭 Live2D · 2.5D 皮套', '🎭 2.5D Live2D')}</button>
     ${window.morphogemDesktop ? '<button type="button" id="wsTabTripo" class="workspace-mode-btn ws-tripo-btn" data-ws-mode="tripo" title="切换到内嵌 Tripo 云端工作区"><span class="ws-tripo-dot"></span><span class="ws-tripo-label">Tripo</span></button>' : ''}
   `;
   const mountSlot = document.querySelector('#headerCenterSlot') || document.querySelector('header .identity');
@@ -194,7 +195,7 @@ export function initNodeCanvas(hooks) {
         <button type="button" id="ngGalleryBtn" class="ng-btn cyan" title="同屏展开全角色所有拆分件与正交多视图效果图总览画廊">🖼️ 效果总览</button>
         <button type="button" id="ngBlenderMcpBtn" class="ng-btn emerald" title="查看本机 agy CLI 与 Blender 本地引擎运行状态">🔧 本地引擎</button>
         <button type="button" id="ngAgySessionsBtn" class="ng-btn cyan" title="打开统一 AI 建模助手面板（柔体→Tripo · 硬表面→Blender白模+Tripo上色）">🧠 AI 建模助手</button>
-        <button type="button" id="ngRequestViews" class="ng-btn primary">✨ 启动综合建模</button>
+        <button type="button" id="ngRequestViews" class="ng-btn primary">✨ 全自动建模</button>
       </div>
     </div>
     <div class="ng-exec-banner" id="ngExecBanner" hidden>
@@ -1812,9 +1813,23 @@ export function initNodeCanvas(hooks) {
     hooks.toast('已重做节点操作');
   }
 
-  // A 2.5D template dispatches the views session, not a freeform Blender Agent build.
+  // A selected character on a 3D graph must never start an unrelated 3D build.
+  function selectedLive2DTargets(g) {
+    const ids = new Set();
+    for (const id of selectedNodeIds) {
+      const node = getNode(g, id);
+      if (!node || node.type === 'source_image' || node.type === 'style_ref') continue;
+      if (!isLive2DNodeType(node.type)) return [];
+      const branch = connectedLive2DRigNode(g, id);
+      if (branch?.layersNode) ids.add(branch.layersNode.id);
+      if (branch?.rigNode) ids.add(branch.rigNode.id);
+    }
+    return [...ids];
+  }
+
   function live2DToolbarMode(g) {
     if (!g.nodes.some(n => n.type === 'live2d_layers' || n.type === 'live2d_rig')) return '';
+    if (selectedLive2DTargets(g).length) return 'selected';
     if (!g.nodes.some(n => n.type === 'assembly_export')) return 'live2d';
     return g.preset === 'hybrid_3d_and_25d' ? 'hybrid' : '';
   }
@@ -1834,11 +1849,10 @@ export function initNodeCanvas(hooks) {
     if (reqBtn) {
       reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       const mode = live2DToolbarMode(currentGraph());
-      reqBtn.textContent = mode === 'live2d'
-        ? tr('🎭 派发主控 · 2.5D', '🎭 Dispatch Live2D')
-        : mode === 'hybrid'
-          ? tr('🎭 派发主控 · 多视图 + 2.5D', '🎭 Dispatch Views + Live2D')
-          : tr('✨ 启动综合建模', '✨ Start Hybrid Build');
+      if (mode === 'selected') reqBtn.textContent = tr('🎭 派发选中 Live2D', '🎭 Dispatch Selected Live2D');
+      else if (mode === 'live2d') reqBtn.textContent = tr('🎭 派发主控 · 2.5D', '🎭 Dispatch Live2D');
+      else if (mode === 'hybrid') reqBtn.textContent = tr('🎭 派发主控 · 多视图 + 2.5D', '🎭 Dispatch Views + Live2D');
+      else reqBtn.textContent = tr('✨ 全自动建模', '✨ Automatic build');
     }
     syncExecBanner();
   }
@@ -1890,7 +1904,7 @@ export function initNodeCanvas(hooks) {
     if (!form || agentReference) return;
     agentReference = attachReferencePicker(form,{
       getGraph:currentGraph, fileUrl, busy:agentBusy, toast:hooks.toast,
-      upload:(file,id) => handleImageUpload(file,id,null,true),
+      upload:(file,id,type) => handleImageUpload(file,id,null,type),
     });
   }
   // The session drawer is initialized immediately after the canvas.
@@ -3119,12 +3133,27 @@ export function initNodeCanvas(hooks) {
   };
 
   // --- Image Upload Handling ---
-  async function handleImageUpload(file, nodeId, viewKey = null, agentSource = false) {
-    if (!file) return;
+  async function handleImageUpload(file, nodeId, viewKey = null, agentSource = null) {
+    const removingMask = file === null && agentSource === 'mask_ref';
+    if (!file && !removingMask) return;
     const original = agentSource && currentGraph();
     if (isNodeLocked(nodeId) || (agentSource && agentBusy())) {
       hooks.toast(tr('该节点正在执行任务中，暂时无法替换图片','This node is busy. Wait before replacing the image.'));
       return;
+    }
+    if (removingMask) {
+      const {project,files} = hooks.get();
+      const next = structuredClone(project);
+      const nextFiles = new Map(files);
+      const node = getNode(next.nodeGraph,nodeId);
+      if (node?.type !== 'mask_ref' || !node.data?.image) return false;
+      // Retain the node and its edges for projects that also use a manual branch.
+      node.data.image = null;
+      pruneUnusedGraphDocuments(next,nextFiles);
+      validateProject(next);
+      await hooks.commit(next,nextFiles);
+      render();
+      return true;
     }
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 25 * 1024 * 1024) {
       hooks.toast(tr('请选择 25MB 以内的 PNG / JPG / WebP 图片','Choose a PNG / JPG / WebP image up to 25 MB.'));
@@ -3133,6 +3162,9 @@ export function initNodeCanvas(hooks) {
     const raw = new Uint8Array(await file.arrayBuffer());
     const ext = file.type === 'image/png' ? 'png' : file.type === 'image/webp' ? 'webp' : 'jpg';
     const info = await inspectImage(raw, ext);
+    if (agentSource && (raw.byteLength > 8*1024*1024 || info.width*info.height > 16000000)) {
+      throw Error(tr('主控输入每张图片最多 8 MiB、1600 万像素，请缩小后再试。','Each Master input is limited to 8 MiB and 16 MP. Resize the image and try again.'));
+    }
     const {project: curP, files: curF} = hooks.get();
     const stale = () => Error(tr('工程已更改，请重新选择参考图。','Project changed. Choose the reference again.'));
     if (agentSource && original !== curP.nodeGraph) throw stale();
@@ -3143,10 +3175,10 @@ export function initNodeCanvas(hooks) {
     let node = getNode(g, nodeId);
     if (agentSource && !nodeId) {
       if (g.nodes.length >= 192) throw Error(tr('画布节点已达上限','Canvas is full'));
-      node = createNode('source_image',Math.min(0,...g.nodes.map(n=>n.x))-380,80);
+      node = createNode(agentSource,Math.min(0,...g.nodes.map(n=>n.x))-380,80);
       g.nodes.push(node);
     }
-    if (agentSource && node?.type !== 'source_image') throw stale();
+    if (agentSource && node?.type !== agentSource) throw stale();
     if (!node) return;
 
     const doc = await registerGraphDocument(p, f, file.name, raw, viewKey === '__mask__' ? 'mask_ref' : node.type);
@@ -3202,12 +3234,13 @@ export function initNodeCanvas(hooks) {
     if (designPreviewDlg.open && !viewKey && node.type === 'part_design' && designPreviewDlg.dataset.nodeId === nodeId) {
       openDesignPreview(nodeId);
     }
-    if (!viewKey && node.type === 'mask_ref') {
+    if (!agentSource && !viewKey && node.type === 'mask_ref') {
       const dec = await decodeSmallImage(imgMeta, 256, {withColorBlocks: true});
       if (dec?.blocks?.length >= 2) {
         openMultiMaskSplitDialog(node.id);
       }
     }
+    return true;
   }
 
   // --- Pixel Alpha Alignment Scanner & Multi-View Side-by-Side Comparison Lightbox ---
@@ -9206,7 +9239,7 @@ export function initNodeCanvas(hooks) {
     refreshGlobalRatioSelect();
     syncToolbarButtons();
     const ws2dBtn = modeBar.querySelector('.workspace-mode-btn[data-ws-mode="viewport2d"]');
-    if (ws2dBtn) ws2dBtn.textContent = tr('🎭 2.5D 皮套', '🎭 2.5D Live2D');
+    if (ws2dBtn) ws2dBtn.textContent = tr('🎭 Live2D · 2.5D 皮套', '🎭 2.5D Live2D');
   });
   $('#ngSaveTemplate').onclick = () => openSavePresetDialog('template', {preferSelected: selectedNodeIds.size >= 2});
   $('#ngSaveBranch').onclick = () => openSavePresetDialog('branch');
@@ -9253,26 +9286,14 @@ export function initNodeCanvas(hooks) {
     const g = currentGraph();
     const mode = live2DToolbarMode(g);
     if (mode) {
-      const ids = mode === 'live2d'
-        ? g.nodes.filter(n => isLive2DNodeType(n.type) && isAiPipelineNode(n)).map(n => n.id)
-        : selectAgyStageExecution(g, null, 'views').targets.map(n => n.id);
+      let ids;
+      if (mode === 'selected') ids = selectedLive2DTargets(g);
+      else if (mode === 'live2d') ids = g.nodes.filter(n => isLive2DNodeType(n.type) && isAiPipelineNode(n)).map(n => n.id);
+      else ids = selectAgyStageExecution(g, null, 'views').targets.map(n => n.id);
       void hooks.requestGraphViews(ids, {stage: 'views'});
       return;
     }
-    const src = g.nodes.find(n => n.type === 'source_image');
-    if (!src?.data?.image?.sha256) {
-      hooks.openAgyDrawer?.('master');
-      hooks.toast(tr('请先上传主立绘，然后在右侧 AI 助手中输入建模需求即可启动综合流程！', 'Upload concept art first, then enter your build request in the AI Assistant drawer!'), 4800);
-      return;
-    }
-    hooks.openAgyDrawer?.('master');
-    hooks.runAgyMaster?.({
-      userMessage: tr(
-        '请根据当前主立绘自动拆件并完成 3D 建模（柔体四视图直连 Tripo，硬表面走 BlenderMCP 出白模后送 Tripo 上色），并将全部部件汇入合并模型视口。',
-        'Decompose the source concept art and build all 3D parts (soft/organic views to Tripo; hard-surface BlenderMCP clay then Tripo retexture) and publish all parts to the 3D Assembly Viewport.'
-      ),
-      blenderAgent: true,
-    });
+    hooks.openAutoProduction?.();
   };
   $('#ngExecViewPrompt').onclick = () => hooks.session?.()?.reopenPromptDialog?.();
   $('#ngExecCancel').onclick = () => void unlockSpecificNodes([]);
@@ -9329,6 +9350,35 @@ export function initNodeCanvas(hooks) {
       void handleImageUpload(file, pendingUploadTarget.nodeId, pendingUploadTarget.viewKey);
     }
   };
+
+  function openLive2DGraph() {
+    const g = currentGraph();
+    const sourceId = g.nodes.find(n => n.type === 'source_image' && selectedNodeIds.has(n.id))?.id;
+    const branch = planLive2DBranch(g, sourceId);
+    if (branch.changed && (hasAnyLockedNode() || agentBusy() || live2dBusyIds.size)) {
+      hooks.toast(tr('请等当前任务结束，再添加 Live2D 制作节点。', 'Wait for the active task to finish before adding Live2D nodes.'));
+      return;
+    }
+    if (branch.changed) {
+      pushUndo();
+      g.nodes = branch.graph.nodes;
+      g.edges = branch.graph.edges;
+    }
+    agentFlow.show(false);
+    setWorkspaceMode('canvas');
+    const needsSource = !branch.sourceNode?.data?.image && !branch.layersNode.data?.masterImage && !branch.layersNode.data?.layers?.length;
+    selectedNodeIds.clear();
+    if (needsSource && branch.sourceNode) selectedNodeIds.add(branch.sourceNode.id);
+    for (const n of [branch.layersNode, branch.rigNode, branch.exportNode]) selectedNodeIds.add(n.id);
+    render();
+    fitCanvas(true);
+    if (branch.changed) hooks.changed();
+    hooks.toast(needsSource
+      ? tr('在「主立绘」上传原画，然后在分层节点点「派发主控 · 2.5D 拆层与绑骨」。', 'Upload artwork to Source Concept, then click Dispatch Live2D Layers & Rig on the layers node.')
+      : branch.rigNode.data?.rigDoc
+        ? tr('已定位当前角色的分层、绑骨和导出节点。', 'Showing the layers, rig and export nodes for this avatar.')
+        : tr('检查分层参数，再点「派发主控 · 2.5D 拆层与绑骨」。', 'Check the layer settings, then click Dispatch Live2D Layers & Rig.'), 6500);
+  }
 
   function setWorkspaceMode(mode) {
     const prevMode = activeMode;
@@ -9412,10 +9462,14 @@ export function initNodeCanvas(hooks) {
     refreshOpenPreview: () => partModelPreview?.refreshIfOpen?.(),
     showAgentFlow: (visible = true) => agentFlow.show(visible),
     refreshAgentFlow: () => agentFlow.refresh(),
+    chooseAgentInput: (type='source_image') => agentReference?.open(type),
+    saveAgentInput: (file,type='source_image') => agentReference?.save(file,type) ?? Promise.resolve(false),
+    agentInputPending: () => agentReference?.pending() ?? false,
     fitCanvas: () => fitCanvas(false),
     autoLayout: opts => autoLayoutCanvas(opts),
     resolveOverlaps: opts => resolveCanvasOverlaps(opts),
     setWorkspaceMode,
+    openLive2DGraph,
     getWorkspaceMode: () => activeMode,
   };
 }

@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {estimateProduction} from '../public/production-budget.mjs';
 import {artifactCheckpoint,recordArtifact,validateArtifactMetadata} from '../scripts/agent-artifacts.mjs';
-import {partStageSequence,bindingProof,assertBindingProof,boundHead} from '../scripts/agent-route.mjs';
+import {partStageSequence,tripoSteps,bindingProof,assertBindingProof,boundHead} from '../scripts/agent-route.mjs';
 import {pendingPublication,assertProjectWritable,clearPublication,commitPublication,stagePublication,bindingContext,resolveWorkspace,currentWorkspace,recoverPublicationBarrier,
   deterministicId,withTargets} from './server-project-tx.mjs';
 import {exportTraceCheckpoints,selectCheckpointsForExport,normalizeExportOptions,MESH_STAGES,STAGE_PRIORITY} from '../scripts/agent-export.mjs';
@@ -72,6 +73,8 @@ export function createMasterController(options) {
   const {projectDir,projectId,taskId,settings={},policy={},uuid=randomUUID,now=Date.now,
     inputs=[],executors={},skills=[],authorize=()=>true}=options;
   const registry=options.skillStore??createProjectSkills({projectDir,projectId,projectGroupId:options.projectGroupId,now});
+  const automatic=policy.automaticProduction===true && policy.deliveryAuthorized===true;
+  const hostWake=Symbol('production wake');
   const catalog=()=>[...registry.catalog(),...skills];
   const feedback=(s,data)=>{
     try { registry.feedback(s.plan?.constraints?.groupId,s.skillVersions,data); }
@@ -174,14 +177,21 @@ export function createMasterController(options) {
     const parts=s.bom.parts.map(p=>({...p,route:routes[p.id]}));
     const stages=parts.filter(p=>s.plan.partIds.includes(p.id)).flatMap(p=>p.route.filter(k=>!boundHead(s,p.id,k)?.passed));
     if (s.plan.wholeViews==='required' && !boundHead(s,null,'whole_views')?.passed) stages.push('whole_views');
-    const quote=options.estimatePlan?.(s.plan) ?? {jobs:stages.length*(options.verifyJob?2:1),images:stages.filter(k=>['part_views','part_design','whole_views'].includes(k)).length,
-      tripoCalls:parts.filter(p=>!p.mirrorOf && s.plan.partIds.includes(p.id)).flatMap(p=>p.route.filter(k=>!boundHead(s,p.id,k)?.passed)).filter(k=>k.startsWith('tripo_')).length,
+    const final=s.target==='final' || s.plan.requireFinal;
+    const finishCount=Number((!!final || s.target==='assembly') && s.plan.partIds.length>1 && !boundHead(s,null,'assembly')?.passed)
+      + Number(!!final && !boundHead(s,null,'final')?.passed);
+    const quote=options.estimatePlan?.(s.plan) ?? {...estimateProduction(stages,!!options.verifyJob,finishCount),
+      tripoCalls:parts.filter(p=>!p.mirrorOf && s.plan.partIds.includes(p.id))
+        .flatMap(p=>p.route.filter(k=>!boundHead(s,p.id,k)?.passed))
+        .flatMap(k=>tripoSteps(k,s.settings)).length,
     };
     const estimate={...quote,costMicros:quote.costMicros??(quote.tripoCalls || policy.paidSteps?s.meter.limit.maxCostMicros:0)};
     guard(Number.isSafeInteger(estimate.costMicros) && estimate.costMicros>=0,'INVALID_REQUEST');
     const ambiguities=options.ambiguities?.(s.bom) || policy.ambiguities || [];
     const feeAuthorized=(!estimate.tripoCalls && !estimate.costMicros && !policy.paidSteps) || policy.feeAuthorized===true;
     const reasons=[];
+    estimate.availableJobs=Math.max(0,s.meter.limit.maxJobs-s.meter.used.jobs-s.meter.reserved.jobs);
+    estimate.jobsShortfall=Math.max(0,estimate.jobs-estimate.availableJobs);
     if (!(s.startApproved && s.productionApprovedBom===s.activeBomId && intent==='production') &&
         (s.reviewRequested || settings.confirmBeforeProduction || policy.confirmBeforeProduction || intent==='analysis_only' ||
          bomConfirmation==='required' || policy.userRequestedReview))
@@ -369,7 +379,11 @@ export function createMasterController(options) {
   }
   async function status({s,entries},{afterSeq=0,limit=32},ctx) {
     const {events,nextSeq,hasMore}=eventPage(entries,afterSeq,limit);
-    return {state:s.state,inputVersion:s.inputVersion,inputDigest:s.inputDigest,observedDigest:s.observedDigest,
+    const failed=s.pendingDecision?.kind==='BATCH_EXCEPTION'
+      ? Object.values(s.operations).reverse().find(op=>op.jobs?.some(j=>j.status==='failed')) : null;
+    return {state:s.state,automaticProduction:automatic,pendingReasons:s.pendingReasons,
+      blockedStages:failed?.jobs.filter(j=>j.status==='failed').map(j=>({stage:j.stage,partId:j.partId,code:j.errorCode}))??[],
+      inputVersion:s.inputVersion,inputDigest:s.inputDigest,observedDigest:s.observedDigest,
       semanticDigest:s.semanticDigest,inputs:media.get(ctx.turnId)?.inputs || s.inputs,activeBomId:s.activeBomId,
       userGate:s.userGate,gates:s.gates,resumeGate:s.pauseMode ? {gateId:s.pauseGateId??null,kind:'resume',
         decisionId:s.pendingDecision?.decisionId??null,evidenceDigest:s.pendingDecision?.evidenceDigest??s.inputDigest}:null,
@@ -545,9 +559,14 @@ export function createMasterController(options) {
     if (action==='plan') {
       guard(!decision || decision.kind==='BOM_READY' && s.productionApprovedBom===s.activeBomId,'STALE_DECISION');
       guard(!a.proposedBom || !s.activeBomId,'INVALID_STATE');
+      if (automatic && !s.forkScope) {
+        guard(a.target==='final' && a.intent==='production' && !a.partIds && a.wholeViews==='required','ROUTE_INVALID');
+        guard(s.activeBomId || a.proposedBom,'INVALID_REQUEST');
+      }
       const draft=a.proposedBom;
-      if (draft && s.inputs.some(i=>i.role==='source_image')) {
+      if (draft && s.inputs.some(i=>i.role==='source_image' || i.role==='mask_ref')) {
         const view=media.get(ctx.turnId);
+        if (view) guard(view.inputVersion===s.inputVersion,'INPUT_CHANGED');
         guard(view && !view.missingCritical(),'VISION_REQUIRED');
       }
       const manifest=draft && manifestFor(draft.parts,draft.dimensions,draft.summary);
@@ -580,6 +599,11 @@ export function createMasterController(options) {
       if (s.feeApproval) guard(Date.parse(s.feeApproval.expiresAt)>now(),'APPROVAL_REQUIRED');
       const partIds=a.partIds || s.plan.partIds;
       guard(subset(partIds,s.plan.partIds) && (!ctx.allowedIds || subset(partIds,ctx.allowedIds)),'SCOPE_DENIED');
+      // Avoid paying for upstream images when the approved cloud route cannot finish.
+      if (automatic && decision?.kind==='BOM_READY') {
+        const available=s.meter.limit.maxTripoCalls-s.meter.used.tripoCalls-s.meter.reserved.tripoCalls;
+        guard((decision.evidence.estimate?.tripoCalls??0)<=available,'BUDGET_EXHAUSTED');
+      }
       guard(await options.preflight?.(s)!==false,'BLENDER_REQUIRED');
       const grantedJobs=Math.min(a.maxJobs,s.meter.limit.maxJobs-s.meter.used.jobs-s.meter.reserved.jobs);
       guard(grantedJobs>0 && s.meter.used.activeMs<s.meter.limit.maxActiveMs,'BUDGET_EXHAUSTED');
@@ -737,6 +761,8 @@ export function createMasterController(options) {
     const data={passed,scope:a.scope,head,evidenceDigest:a.evidenceDigest,checks,pending,published:delivery && passed};
     if (delivery && passed) {
       guard(options.buildPublication || options.commitPublication,'INVALID_STATE');
+      // Bind the explicit delegation to this exact, freshly verified publication.
+      if (automatic && !options.requireUserDelivery) s.deliveryApproval=decision.evidenceDigest;
       if (options.buildPublication) {
         const operationId=deterministicId([taskId,meta.idempotencyKey,meta.requestDigest]);
         const built=await options.buildPublication(s,decision,{taskId,operationId,tx:tx.projectTx});
@@ -808,6 +834,8 @@ export function createMasterController(options) {
           commit('ToolCalled');
         }
         revision=s.revision; seq=s.lastSeq;
+        if (context[hostWake]) guard(s.wakeQueue.some(w=>w.wakeId===context[hostWake] && w.status==='pending') &&
+          !s.userGate && !s.pauseMode && !s.wakeQueue.some(w=>w.status==='claimed' || (w.status==='pending' && s.messages?.[w.eventId])),'STALE_DECISION');
         const request=context.action ? normalizeAdapterEnvelope(context,rawRequest) : parseFrame(rawRequest);
         guard(request?.v===1,request?.v===undefined?'INVALID_REQUEST':'UNSUPPORTED_VERSION');
         guard(validateCanonicalRequest(request));
@@ -865,9 +893,14 @@ export function createMasterController(options) {
           throw error;
         }
         const {type,data,production,wake,publication}=outcome;
+        if (context[hostWake]) {
+          const pending=s.wakeQueue.find(w=>w.wakeId===context[hostWake]);
+          if (pending?.status==='pending') consumeWake(s,events,pending);
+        }
         if (publication) return finishPublication(tx,requestId);
         if (prepare) turn.prepared++;
         if (close) turn.closed=true;
+        if (context[hostWake]) turn.ended=true;
         s.turns[context.turnId]=turn;
         const result={...reply,revision:s.revision+Number(production),seq:s.lastSeq+1,data};
         const operationId=data.operation?.operationId ?? s.idempotency[key]?.operationId ?? null;
@@ -1132,8 +1165,15 @@ export function createMasterController(options) {
       const next=token || op.jobs.find(j=>j.status==='queued');
       if (!next) return null;
       guard(next.operationId===operationId,'INVALID_STATE');
+      const queued=op.jobs.find(j=>j.jobId===next.jobId);
+      // The Blender script guard snapshots the whole project, including sibling ledgers.
+      // Let the last running lane claim the exclusive stage once all other writes settle.
+      if (queued && options.exclusiveJob && op.jobs.some(j=>j.status==='running' &&
+          (options.exclusiveJob(j) || options.exclusiveJob(queued)))) {
+        guard(!token,'BUSY');
+        return null;
+      }
       try {
-        const queued=op.jobs.find(j=>j.jobId===next.jobId);
         if (queued?.kind==='audit_only') {
           const h=s.heads[queued.sourceId];
           guard(h && !h.hardVeto && s.audits[h.id]==='missing','AUDIT_INVALID');
@@ -1229,6 +1269,7 @@ export function createMasterController(options) {
   async function effect(job,step,upper,send,details={}) {
     const effectId=uuid();
     const api=options.accountApi && (step.startsWith('review-')?options.track:options.workerTrack)!=='cli' && /^(builder|review)-\d+$/.test(step);
+    const builder=api && step.startsWith('builder-');
     if(api) upper={...upper,tokens:Math.max(upper.tokens??0,32768)};
     const imageApi=options.accountApi && /^image-\d+$/.test(step);
     const feeId=api||imageApi?uuid():null;
@@ -1256,6 +1297,13 @@ export function createMasterController(options) {
         s.operations[job.operationId].jobs.some(j=>j.jobId===job.jobId && j.status==='running'),'STALE_EPOCH');
       assertProjectWritable(projectDir);
       guard(!Object.values(s.externalEffects).some(e=>e.jobId===job.jobId && e.step===step),'IDEMPOTENCY_CONFLICT');
+      if (builder) {
+        // The builder shares one token/image allowance across its tool loop.
+        // The provider still checks the full request bound in take() before fetch.
+        const left=s.reservations[job.jobId]?.amount;
+        guard(left,'INVALID_STATE');
+        upper={...upper,tokens:Math.min(upper.tokens,left.tokens??0),images:Math.min(upper.images,left.images??0)};
+      }
       reserveBudget(s,effectId,upper,job.jobId);
       // A production image effect invokes exactly one hosted image request.
       if(imageApi) await reserveFee(s,500000);
@@ -1294,8 +1342,9 @@ export function createMasterController(options) {
         else outcome={...outcome,failed:!!(outcome.unknown||reported.failed),unknown:false,
           usage:{modelRequests:1,tokens,images:reported.images}};
       }
-      if (outcome.notSent) releaseReservation(s,effectId);
-      else settleBudget(s,effectId,outcome.usage ?? (outcome.unknown ? {} : upper),!!outcome.unknown);
+      if (outcome.notSent && !builder) releaseReservation(s,effectId);
+      else settleBudget(s,effectId,outcome.usage ?? (outcome.unknown || outcome.notSent ? {} : upper),
+        !!outcome.unknown,{reuseParent:builder});
       e.status=outcome.unknown?'unknown':outcome.notSent?'not_sent':outcome.failed?'failed':'settled';
       e.resultDigest=digest(outcome.value??null);
       e.providerRef=outcome.providerRef??null;
@@ -1539,7 +1588,10 @@ export function createMasterController(options) {
         deadlineAt:ctx.deadlineAt ?? new Date(Date.now()+300000).toISOString(),
         messages:[...(s.runtimeProfileId && s.epoch>0?[]:ctx.messages || []),{role:'user',content:[{type:'text',text:JSON.stringify({
           v:1,inputs:view.inputs,remaining:view.remaining(),revision:s.revision,decision,
+          ...(view.inputs.some(i=>i.role==='mask_ref') && {imageOrder:[...view.injected]}),
           message:s.messages?.[wake?.eventId] ?? null,scope:ctx.scope,planId:s.planId,taskState:s.state,
+          ...(automatic && {productionMode:'automatic',localModelingOnly:!!s.settings.localModelingOnly,
+            instruction:'Inspect the primary reference, any part mask and required ruler. Call master_plan with proposedBom, all parts (omit partIds), target final, wholeViews required, intent production, bomConfirmation auto and the supplied budget unchanged. Host advances approved stages, independent audits and final delivery. On quality failures use the evidence to repair within budget. Never retry an uncertain external operation.'}),
           target:s.target,plan:promptPlan,skillIndex:skillIndex(catalog()),heads:Object.values(s.bindings).map(id=>s.heads[id]),
           budget,remainingBudget,gate:s.userGate,refinement:s.forkScope??null,observedDigest:s.observedDigest,
           intent:s.startApproved?'production':s.intent??policy.intent,history:s.historyRef?.reason??null,
@@ -1623,6 +1675,43 @@ export function createMasterController(options) {
       else if (wake) await ledger.consumeWake(wake.wakeId,turnId);
     }
   }
+  // An explicitly delegated production run only needs the model for planning and repairs.
+  // Handle routine handoffs through the normal revision, audit and publication checks.
+  async function continueProduction(s) {
+    if (!automatic || !s.plan || !s.activeBomId || s.forkScope || s.userGate || s.pauseMode ||
+        s.revisionOnly || s.inputApproval || s.inputDigest!==s.observedDigest || s.target!=='final' ||
+        !['READY','DECISION'].includes(s.state) || s.intent!=='production' ||
+        s.wakeQueue.some(w=>w.status==='claimed' || w.status==='pending' && s.messages?.[w.eventId])) return false;
+    const d=s.pendingDecision;
+    const w=s.wakeQueue.find(w=>w.status==='pending' && w.scope==='production' &&
+      (w.decisionId ? w.decisionId===d?.decisionId : !!w.operationId || !!w.eventId));
+    if (!w || (d && !['BOM_READY','WHOLE_VIEWS_READY','DELIVERY_READY'].includes(d.kind))) return false;
+    const publish=d?.evidence.phase==='publish';
+    const action=publish?'verify':'advance';
+    if (d && !d.allowed.includes(action)) return false;
+    const args=publish ? {scope:'delivery',checkpointId:d.evidence.candidate.id,evidenceDigest:d.evidenceDigest}
+      : {planId:s.planId,until:'next_milestone',maxJobs:s.meter.limit.maxJobs,...(d && {decisionId:d.decisionId})};
+    const response=await handle({role:'scheduler',projectId,taskId,turnId:uuid(),epoch:s.epoch,[hostWake]:w.wakeId,
+      allowedActions:[action]},{v:1,action,projectId,taskId,args,expectedRevision:s.revision,idempotencyKey:uuid()});
+    if (!response.ok || (publish && !response.data.passed)) {
+      const reason=response.error?.code || 'QUALITY_FAILED';
+      if (['STALE_DECISION','REVISION_CONFLICT','STALE_EPOCH'].includes(reason)) return false;
+      return ledger.transaction(({s:live,commit})=>{
+        // A rejected call can omit the revision (including a tool budget rejection).
+        // Never reschedule the same failed wake without persisting a state change.
+        if (live.revision!==(response.revision??s.revision) || live.epoch!==s.epoch ||
+            live.userGate || !['READY','DECISION'].includes(live.state)) return false;
+        const events=[];
+        pause(live,'drain',events);
+        live.pendingReasons=[reason];
+        const pending=live.wakeQueue.find(x=>x.wakeId===w.wakeId);
+        if (pending?.status==='pending') consumeWake(live,events,pending,reason);
+        commit('Paused',true,{},events);
+        return true;
+      });
+    }
+    return true;
+  }
   let consumer,requested=false;
   function wake(runtime,context={}) {
     requested=true;
@@ -1639,7 +1728,9 @@ export function createMasterController(options) {
           requested=true;
           continue;
         }
-        if (!s.wakeQueue.some(w=>w.status==='pending') || !runtime || count>=(context.maxTurns??Infinity)) continue;
+        if (!s.wakeQueue.some(w=>w.status==='pending') || !runtime) continue;
+        if (await continueProduction(s)) { requested=true; continue; }
+        if (count>=(context.maxTurns??Infinity)) continue;
         const end=await runDecisionTurn(runtime,{...context,role:'scheduler',taskId,projectId,epoch:s.epoch,
           wakeOnly:true,turnId:uuid()});
         if (end) {
