@@ -42,7 +42,8 @@ test('CLI settings: discover, select, reorder, persist and reopen both roles', {
     const master=`${form} > .aic-pair:first-child`;
     const worker=`${form} > .aic-pair:nth-child(2)`;
     const add=`${form} > div:not([class]) > select`;
-    await page.waitForSelector(add);
+    // Initial route rendering also waits for the local Blender production health check.
+    await page.waitForSelector(add,{timeout:60000});
     for (const [row,id,key,model] of [[master,'codex','master','planner-two'],[worker,'antigravity','worker','worker-one']]) {
       await page.select(`${row} > label select`,id);
       await page.click(`${row} button`);
@@ -61,7 +62,7 @@ test('CLI settings: discover, select, reorder, persist and reopen both roles', {
     const saved=JSON.parse(await fs.readFile(path.join(dir,'agent-cli.json'),'utf8'));
     await page.reload();
     await page.waitForFunction(()=>document.querySelector('#agyDrawerStatusPill')?.textContent.includes('planner-two'));
-    assert.equal(await page.$eval('#agyMasterModelControls',el=>el.hidden),true);
+    assert.equal(await page.$eval('#agyModelBar',el=>el.hidden),true);
     assert.deepEqual(saved.images,['cli:antigravity','cli:codex']);
     assert.deepEqual(saved.routes,{master:{id:'codex',model:'planner-two'},worker:{id:'antigravity',model:'worker-one'}});
   } finally { await browser.close(); }

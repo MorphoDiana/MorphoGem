@@ -8,6 +8,8 @@
   !insertmacro ${action} "chrome_100_percent.pak"
   !insertmacro ${action} "chrome_200_percent.pak"
   !insertmacro ${action} "d3dcompiler_47.dll"
+  !insertmacro ${action} "dxcompiler.dll"
+  !insertmacro ${action} "dxil.dll"
   !insertmacro ${action} "ffmpeg.dll"
   !insertmacro ${action} "icudtl.dat"
   !insertmacro ${action} "libEGL.dll"

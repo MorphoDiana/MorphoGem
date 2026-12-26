@@ -36,12 +36,12 @@ async function exercise() {
   const q = s => document.querySelector(s);
   const tick = () => new Promise(resolve=>setTimeout(resolve,40));
   setLocale('zh-CN');
-  let project = createNewProject(), files = new Map(), changes=0, commits=0, running=false;
+  // Exercise first-time creation. The default hybrid template already has a settings node.
+  let project = createNewProject({preset:'standard_split'}), files = new Map(), changes=0, commits=0, running=false;
   const messages=[];
   const nodes = type => project.nodeGraph.nodes.filter(n=>n.type===type);
   window.fetch = async () => Response.json({projectId:project.id,key:'trace'+commits,steps:[],running});
   const canvas = initNodeCanvas({get:()=>({project,files}),toast:m=>messages.push(m),changed:()=>changes++,
-    syncMasterMode:visible=>q('#nodeGraphWorkspace').classList.toggle('blender-agent-mode',visible),
     commit:async (p,f)=>{ project=p; files=f; commits++; canvas.clearBlobUrls(); canvas.render(); }});
   q('#nodeGraphWorkspace').insertAdjacentHTML('beforeend','<form id="agyFollowupForm"><input id="agyFollowupInput" value="draft"><button type="submit"></button></form>');
   await tick();
@@ -129,5 +129,6 @@ async function exercise() {
   await upload('new.png');
   check(commits===3 && nodes('source_image').length===1 && !nodes('agent_settings').length,'empty graph source creation');
   canvas.showAgentFlow(false);
-  check(!choose.offsetWidth,'hidden in node mode');
+  check(q('#ngAgentFlow').hidden && choose.offsetWidth && !choose.disabled,
+    'the unified composer keeps the reference picker available in node mode');
 }
