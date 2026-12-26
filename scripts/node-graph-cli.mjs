@@ -558,11 +558,17 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
   const availViews = Object.keys(refMap);
   if (!availViews.length) throw Error('Upstream part_views has no unpacked view images.');
 
-  const fbxDest = path.join(meshDir, path.basename(selCand.path));
+  const fbxName = path.basename(selCand.path);
+  const fbxDest = path.join(meshDir, fbxName);
+  const fbmDir = path.join(meshDir, `${path.parse(fbxName).name}.fbm`);
   await fs.writeFile(fbxDest, files.get(selCand.path));
+  await fs.mkdir(fbmDir, {recursive: true});
   for (const res of selCand.resources || []) {
     if (res?.path && files.has(res.path)) {
-      await fs.writeFile(path.join(meshDir, path.basename(res.path)), files.get(res.path));
+      const resName = path.basename(res.path);
+      const resBytes = files.get(res.path);
+      await fs.writeFile(path.join(meshDir, resName), resBytes);
+      await fs.writeFile(path.join(fbmDir, resName), resBytes);
     }
   }
 

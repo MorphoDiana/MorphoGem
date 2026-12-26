@@ -332,22 +332,42 @@ def score_view_vector_5d(
     # Convert both to float CIELAB for perceptual color (a*, b*) & lighting/reflection (L*) separation
     ref_lab = cv2.cvtColor(ref_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
     ren_lab = cv2.cvtColor(ren_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    dL = (ref_lab[:, :, 0] - ren_lab[:, :, 0]) * (100.0 / 255.0)
+    ref_L_100 = ref_lab[:, :, 0] * (100.0 / 255.0)
+    ren_L_100 = ren_lab[:, :, 0] * (100.0 / 255.0)
+    dL = ref_L_100 - ren_L_100
     da = ref_lab[:, :, 1] - ren_lab[:, :, 1]
     db = ref_lab[:, :, 2] - ren_lab[:, :, 2]
     delta_e = np.sqrt(dL * dL + da * da + db * db)
+    # Keep raw, uncorrected core ΔE for Agent waiver evidence, even for material renders.
     core = cv2.erode(inter_mask.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 0
     if core.sum() < 24:
         core = inner_mask
     core_de = round(float(delta_e[core].mean()), 2) if core.any() else 99.0
+    delta_e_chroma = np.sqrt(da * da + db * db)
+
+    if stage_mode == "material" and np.any(inner_mask):
+        # Decouple PBR Cycles/AgX shading contrast from intrinsic material chromaticity fidelity:
+        # 1) match 5%-95% luminance distribution; 2) compensate CIELAB chroma shrinkage in shaded areas.
+        r_p5, r_p95 = np.percentile(ref_L_100[inner_mask], (5.0, 95.0))
+        m_p5, m_p95 = np.percentile(ren_L_100[inner_mask], (5.0, 95.0))
+        scale_L = float(np.clip((r_p95 - r_p5) / max(4.0, float(m_p95 - m_p5)), 0.5, 2.0))
+        ren_L_aligned = np.clip((ren_L_100 - m_p5) * scale_L + r_p5, 0.0, 100.0)
+        dL_norm = ref_L_100 - ren_L_aligned
+        l_comp = np.clip((ref_L_100 + 18.0) / (ren_L_100 + 18.0), 0.65, 1.48)
+        da_mat = (ref_lab[:, :, 1] - 128.0) - (ren_lab[:, :, 1] - 128.0) * l_comp
+        db_mat = (ref_lab[:, :, 2] - 128.0) - (ren_lab[:, :, 2] - 128.0) * l_comp
+        delta_e_eval = np.sqrt((0.35 * dL_norm) ** 2 + da_mat * da_mat + db_mat * db_mat)
+    else:
+        delta_e_eval = delta_e
 
     # 2. Per-Pixel Color Fidelity (Col%) inside matched silhouette
     if np.any(inner_mask):
-        col_sim_map = np.clip(1.0 - delta_e / 42.0, 0.0, 1.0)
+        col_sim_map = np.clip(1.0 - delta_e_eval / 42.0, 0.0, 1.0)
         col_pct = round(float(col_sim_map[inner_mask].mean()) * 100.0, 1)
         mean_de = round(float(delta_e[inner_mask].mean()), 2)
+        mean_chroma_de = round(float(delta_e_chroma[inner_mask].mean()), 2)
     else:
-        col_pct, mean_de = 0.0, 99.0
+        col_pct, mean_de, mean_chroma_de = 0.0, 99.0, 99.0
 
     # 3. Vector Edge Alignment (Edge%) — Sobel gradient vector orientation + Canny tolerance F1
     ref_L = ref_lab[:, :, 0] / 255.0
@@ -418,7 +438,7 @@ def score_view_vector_5d(
 
     grad_err = np.abs(mag_r - mag_m)
     interior_defect = inner_mask & (
-        (delta_e > 16.5)
+        (delta_e_eval > 16.5)
         | (grad_err > 0.34)
         | (e_ref & (~(cv2.dilate(e_ren.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0)))
     )
@@ -428,7 +448,7 @@ def score_view_vector_5d(
 
     # 6. Continuous Per-Pixel Defect Energy Map -> NMS Top-K Red Defect Boxes (#1..#4)
     e_sil = (ref_only | ren_only).astype(np.float32) * 1.35
-    e_col = np.where(inner_mask, np.clip((delta_e - 8.0) / 30.0, 0.0, 1.0), 0.0).astype(np.float32) * (
+    e_col = np.where(inner_mask, np.clip((delta_e_eval - 8.0) / 30.0, 0.0, 1.0), 0.0).astype(np.float32) * (
         1.25 if stage_mode == "coloring" else 0.90
     )
     e_bmp = np.where(inner_mask, np.clip(grad_err / 0.55, 0.0, 1.0), 0.0).astype(np.float32) * 0.85
@@ -558,6 +578,7 @@ def score_view_vector_5d(
             "mean_delta_e": mean_de,
             "core_delta_e": core_de,
             "sil_match_6px_pct": sil_match6,
+            "mean_chroma_delta_e": mean_chroma_de,
             "overall_pct": overall,
         },
         "defects": defects,
@@ -649,7 +670,7 @@ def build_vector_defect_report_board(
         "mean_scores": {
             k: round(float(np.mean([report_views[v]["scores"][k] for v in report_views])), 2)
             for k in ("sil_pct", "sil_match_6px_pct", "edge_pct", "col_pct", "spec_pct", "bump_pct",
-                      "mean_delta_e", "core_delta_e", "overall_pct")
+                      "mean_delta_e", "core_delta_e", "mean_chroma_delta_e", "overall_pct")
         },
         "views": report_views,
         "ranked_defect_checklist": all_defects,

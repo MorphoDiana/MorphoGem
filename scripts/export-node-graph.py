@@ -36,7 +36,8 @@ def apply_anime_cel_shader(mesh_objects):
             if not mat or mat in visited_mats:
                 continue
             visited_mats.add(mat)
-            mat.use_nodes = True
+            if getattr(bpy.app, 'version', (5, 0, 0)) < (5, 0, 0) and hasattr(mat, 'use_nodes'):
+                mat.use_nodes = True
             nt = mat.node_tree
             nodes = nt.nodes
             links = nt.links
@@ -79,6 +80,21 @@ def apply_anime_cel_shader(mesh_objects):
             emission.inputs['Strength'].default_value = 1.0
             links.new(mix_col.outputs[2], emission.inputs['Color'])
             links.new(emission.outputs['Emission'], out_node.inputs['Surface'])
+
+
+def _build_placement_matrix(t):
+    pos = t.get('position') or [0.0, 0.0, 0.0]
+    rot = t.get('rotation') or [0.0, 0.0, 0.0]
+    sc = t.get('scale', 1.0)
+    axes = sc if isinstance(sc, (list, tuple)) else [sc] * 3
+    if len(axes) != 3 or not all(isfinite(float(v)) for v in axes):
+        raise ValueError('Expected a finite scale or three finite scale components')
+    sx, sy, sz = (max(1e-6, float(v)) for v in axes)
+    return (
+        Matrix.Translation(Vector(pos))
+        @ Euler([radians(v) for v in rot], 'XYZ').to_matrix().to_4x4()
+        @ Matrix.Diagonal((sx, sy, sz, 1.0))
+    )
 
 
 def run(source_mgem, out_dir, assembly_node_id=''):
@@ -195,8 +211,12 @@ def run(source_mgem, out_dir, assembly_node_id=''):
         for res in cand.get('resources') or []:
             res_src = extracted / res['path']
             if res_src.is_file():
-                shutil.copy2(res_src, part_stage / res_src.name)
-                shutil.copy2(fbm_dir / res_src.name, fbm_dir / res_src.name) if (fbm_dir / res_src.name).exists() else shutil.copy2(res_src, fbm_dir / res_src.name)
+                dst_root = part_stage / res_src.name
+                dst_fbm = fbm_dir / res_src.name
+                if res_src.resolve() != dst_root.resolve():
+                    shutil.copy2(res_src, dst_root)
+                if res_src.resolve() != dst_fbm.resolve():
+                    shutil.copy2(res_src, dst_fbm)
 
         before = set(bpy.data.objects)
         bpy.ops.import_scene.fbx(filepath=str(staged_fbx), use_image_search=True, use_anim=False)
@@ -207,20 +227,11 @@ def run(source_mgem, out_dir, assembly_node_id=''):
             continue
 
         t = (project.get('placements') or {}).get(mn['id'], {'position': [0.0, 0.0, 0.0], 'rotation': [0.0, 0.0, 0.0], 'scale': 1.0})
-        scale = t['scale']
-        axes = scale if isinstance(scale, list) else [scale] * 3
-        if len(axes) != 3 or not all(isfinite(float(v)) for v in axes):
-            raise ValueError('Expected a finite scale or three finite scale components')
-        sx, sy, sz = (max(1e-6, float(v)) for v in axes)
-        mat = (
-            Matrix.Translation(Vector(t['position']))
-            @ Euler([radians(v) for v in t['rotation']], 'XYZ').to_matrix().to_4x4()
-            @ Matrix.Diagonal((sx, sy, sz, 1.0))
-        )
+        norm_mat = Matrix.Identity(4)
         norm = cand.get('normalization')
         if norm and not norm.get('autoFit') and isinstance(norm.get('offset'), list):
             ox, oy, oz = norm['offset']
-            mat = mat @ Matrix.Translation((ox, -oz, oy)) @ Matrix.Scale(float(norm['scale']), 4)
+            norm_mat = Matrix.Translation((ox, -oz, oy)) @ Matrix.Scale(float(norm['scale']), 4)
         else:
             # Measure directly inside Blender if imported without prior Blender normalization
             pts = []
@@ -238,35 +249,37 @@ def run(source_mgem, out_dir, assembly_node_id=''):
                 cy = (min(ys) + max(ys)) * 0.5
                 cz = (min(zs) + max(zs)) * 0.5
                 ox, oy, oz = -cx * sc, -cy * sc, -cz * sc
-                mat = mat @ Matrix.Translation((ox, -oz, oy)) @ Matrix.Scale(sc, 4)
+                norm_mat = Matrix.Translation((ox, -oz, oy)) @ Matrix.Scale(sc, 4)
 
+        inst_specs = t.get('instances') if isinstance(t, dict) and isinstance(t.get('instances'), list) and len(t['instances']) > 0 else [t]
         roots = [o for o in added if o.parent not in added]
         grp = bpy.data.objects.new(f'grp_{mn["id"]}', None)
         bpy.context.scene.collection.objects.link(grp)
-        grp.matrix_world = mat
         for r_obj in roots:
             orig_w = r_obj.matrix_world.copy()
             r_obj.parent = grp
             r_obj.matrix_parent_inverse = Matrix.Identity(4)
             r_obj.matrix_basis = orig_w
-        bpy.context.view_layer.update()
 
-        for sub_idx, m_obj in enumerate(part_meshes):
-            for mod in list(m_obj.modifiers):
-                if mod.type == 'ARMATURE':
-                    m_obj.modifiers.remove(mod)
-            m_obj.vertex_groups.clear()
-            baked_world = m_obj.matrix_world.copy()
-            m_obj.data = m_obj.data.copy()
-            m_obj.data.transform(baked_world)
-            m_obj.parent = None
-            m_obj.matrix_world = Matrix.Identity(4)
-            m_obj.name = clean_label if len(part_meshes) == 1 else f'{clean_label}_{sub_idx + 1}'
-            if m_obj.name not in bpy.context.scene.collection.objects:
-                bpy.context.scene.collection.objects.link(m_obj)
-            all_exported_meshes.append(m_obj)
+        for inst_idx, inst_t in enumerate(inst_specs):
+            grp.matrix_world = _build_placement_matrix(inst_t) @ norm_mat
+            bpy.context.view_layer.update()
+            raw_inst_name = str(inst_t.get('name') or '') if isinstance(inst_t, dict) else ''
+            safe_inst = ''.join(ch if ch not in '\\/:*?"<>|' else '_' for ch in raw_inst_name).strip()
+            base_label = safe_inst if safe_inst else (clean_label if len(inst_specs) == 1 else f'{clean_label}_inst{inst_idx + 1}')
 
-        for helper in list(added - set(part_meshes)) + [grp]:
+            for sub_idx, m_obj in enumerate(part_meshes):
+                baked_world = m_obj.matrix_world.copy()
+                new_me = m_obj.data.copy()
+                new_me.transform(baked_world)
+                new_obj = bpy.data.objects.new(
+                    base_label if len(part_meshes) == 1 else f'{base_label}_{sub_idx + 1}',
+                    new_me,
+                )
+                bpy.context.scene.collection.objects.link(new_obj)
+                all_exported_meshes.append(new_obj)
+
+        for helper in list(added) + [grp]:
             if helper.name in bpy.data.objects:
                 bpy.data.objects.remove(helper, do_unlink=True)
 
