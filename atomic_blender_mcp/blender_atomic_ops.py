@@ -149,7 +149,8 @@ def build_stylized_materials(
         mat = bpy.data.materials.get(mname)
         if mat is None:
             mat = bpy.data.materials.new(name=mname)
-        mat.use_nodes = True
+        if getattr(bpy.app, "version", (5, 0, 0)) < (5, 0, 0) and hasattr(mat, "use_nodes"):
+            mat.use_nodes = True
         nt = mat.node_tree
         nt.nodes.clear()
 
@@ -1143,7 +1144,8 @@ def ensure_studio_lights(
     if world is None:
         world = bpy.data.worlds.new("AtomicWorld")
         bpy.context.scene.world = world
-    world.use_nodes = True
+    if getattr(bpy.app, "version", (5, 0, 0)) < (5, 0, 0) and hasattr(world, "use_nodes"):
+        world.use_nodes = True
     bg = next((n for n in world.node_tree.nodes if n.type == "BACKGROUND"), None)
     if bg is not None:
         bg.inputs["Color"].default_value = (0.58, 0.60, 0.72, 1.0)
@@ -1155,7 +1157,7 @@ def _swap_to_flat_semantic_materials():
     saved = []
     temp_nodes = []
     for mat in bpy.data.materials:
-        if not mat.name.startswith("AtomicMat_") or not mat.use_nodes:
+        if not mat.name.startswith("AtomicMat_") or getattr(mat, "node_tree", None) is None:
             continue
         key = str(mat.get("atomic_mat_key", mat.name.replace("AtomicMat_", "")))
         col = FLAT_SEM_LINEAR_RGB.get(key, (0.45, 0.45, 0.48))

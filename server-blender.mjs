@@ -185,8 +185,30 @@ export function getPreviewGlbPath(sha256) {
   return path.join(previewCacheDir(), `${sha256.toLowerCase()}.glb`);
 }
 
+export function computePreviewCacheKey(sha256, resources = []) {
+  const base = String(sha256 || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(base)) return null;
+  const parts = [];
+  for (const r of resources || []) {
+    if (!r?.name) continue;
+    const safeName = path.basename(String(r.name));
+    let resHash = '';
+    if (typeof r.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(r.sha256)) {
+      resHash = r.sha256.toLowerCase();
+    } else if (r.data != null) {
+      const buf = Buffer.isBuffer(r.data) ? r.data : Buffer.from(r.data);
+      resHash = sha256Hex(buf);
+    }
+    if (resHash) parts.push(`${safeName}:${resHash}`);
+  }
+  if (!parts.length) return base;
+  parts.sort();
+  return sha256Hex(Buffer.from(`${base}|${parts.join('|')}`, 'utf8'));
+}
+
 export async function generatePreviewGlbFromBuffer(sha256, fbxBytes, resources = []) {
-  const outGlb = getPreviewGlbPath(sha256);
+  const cacheKey = computePreviewCacheKey(sha256, resources);
+  const outGlb = getPreviewGlbPath(cacheKey);
   if (!outGlb) return null;
   try {
     const st = await fs.stat(outGlb);

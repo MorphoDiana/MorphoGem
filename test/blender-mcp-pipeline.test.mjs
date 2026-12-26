@@ -41,6 +41,7 @@ import {
   buildNodeGraphViewsPrompt,
   computeLockedNodesForViews,
 } from '../public/node-graph-prompts.mjs';
+import {computePreviewCacheKey} from '../server-blender.mjs';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -102,6 +103,14 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
     await fs.rm(tmp, {recursive: true, force: true});
   });
 
+  const cliEnv = {
+    ...process.env,
+    MORPHOGEM_SETTINGS_FILE: path.join(tmp, 'empty-settings.json'),
+    MORPHOGEM_TOOLS_DIR: path.join(tmp, 'empty-tools'),
+    BLENDER: '',
+  };
+  const runCli = args => execFileAsync(process.execPath, [CLI_PATH, ...args], {env: cliEnv});
+
   const proj = createNewProject({name: 'MechaCannon', preset: 'blender_mcp_auto_pipeline'});
   const files = new Map();
   const g = ensureNodeGraph(proj);
@@ -144,7 +153,7 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
       ],
     }],
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-auto-split', splitCfgPath, mgemPath]);
+  await runCli(['register-auto-split', splitCfgPath, mgemPath]);
 
   const afterSplit = await unpackProject(await fs.readFile(mgemPath));
   const g1 = afterSplit.project.nodeGraph;
@@ -160,7 +169,7 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
     input: mgemPath,
     nodes: designs.map(d => ({nodeId: d.id, designImage: v1Png, revisionLabel: 'v1'})),
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-designs', regDesPath, mgemPath]);
+  await runCli(['register-designs', regDesPath, mgemPath]);
 
   const afterDesign = await unpackProject(await fs.readFile(mgemPath));
   const g2 = afterDesign.project.nodeGraph;
@@ -233,7 +242,7 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
       },
     }],
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+  await runCli(['register-blender-stage', stageCfg, mgemPath]);
 
   const afterR1 = await unpackProject(await fs.readFile(mgemPath));
   const bmR1 = getNode(afterR1.project.nodeGraph, bm0.id);
@@ -266,7 +275,7 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
       scoreReport: {score: 90.4, metrics: {sil_pct: 93.2}, defects: [], surfaceDefects: [], boardPng},
     }],
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+  await runCli(['register-blender-stage', stageCfg, mgemPath]);
   const afterR2 = await unpackProject(await fs.readFile(mgemPath));
   assert.equal(getNode(afterR2.project.nodeGraph, bm0.id).params.stage, 'clay_assembly', 'Clay pass must unlock Stage 2 Clay Assembly before per-part coloring');
   assert.equal(getNode(afterR2.project.nodeGraph, bm0.id).data.completedStages.clay, true);
@@ -297,7 +306,7 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
       scale: 1.04,
     }],
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-clay-assembly', clayAsmCfg, mgemPath]);
+  await runCli(['register-clay-assembly', clayAsmCfg, mgemPath]);
   const afterClayAsm = await unpackProject(await fs.readFile(mgemPath));
   assert.equal(getNode(afterClayAsm.project.nodeGraph, bm0.id).params.stage, 'coloring', 'Confirming clay_assembly must advance independent part to Stage 3 Per-Part Coloring');
   assert.equal(getNode(afterClayAsm.project.nodeGraph, bm0.id).data.completedStages.clay_assembly, true);
@@ -319,7 +328,7 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
       scoreReport: {score: 89.1, metrics: {col_pct: 91.0, mean_delta_e: 4.2}, defects: [], boardPng},
     }],
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+  await runCli(['register-blender-stage', stageCfg, mgemPath]);
   const afterR3 = await unpackProject(await fs.readFile(mgemPath));
   assert.equal(getNode(afterR3.project.nodeGraph, bm0.id).params.stage, 'material', 'Coloring pass must unlock Material stage');
 
@@ -337,7 +346,7 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
       scoreReport: {score: 92.0, metrics: {sil_pct: 94.0, col_pct: 91.5, spec_pct: 89.2, bump_pct: 90.0}, defects: [], boardPng},
     }],
   }));
-  await execFileAsync(process.execPath, [CLI_PATH, 'register-blender-stage', stageCfg, mgemPath]);
+  await runCli(['register-blender-stage', stageCfg, mgemPath]);
 
   const finalUnpacked = await unpackProject(await fs.readFile(mgemPath));
   const fg = finalUnpacked.project.nodeGraph;
@@ -360,17 +369,45 @@ test('End-to-end Auto_AI_Model pipeline: auto_split -> confirm gate -> 6-views -
 test('Zero JP/KR characters & zero hardcoded D:\\ paths across new Skills and atomic_blender_mcp', async () => {
   const filesToAudit = [
     path.join(REPO_ROOT, 'skills', 'morphogem-auto-split-bom', 'SKILL.md'),
+    path.join(REPO_ROOT, 'skills', 'morphogem-part-split-refine', 'SKILL.md'),
     path.join(REPO_ROOT, 'skills', 'morphogem-blender-mcp-modeling', 'SKILL.md'),
+    path.join(REPO_ROOT, 'docs', 'WORKFLOW_RETROSPECTIVE_BLENDERMCP.md'),
     path.join(REPO_ROOT, 'atomic_blender_mcp', 'blender_bridge.py'),
     path.join(REPO_ROOT, 'atomic_blender_mcp', 'atomic_blender_addon.py'),
     path.join(REPO_ROOT, 'atomic_blender_mcp', 'lookdev_pipeline.py'),
+    path.join(REPO_ROOT, 'atomic_blender_mcp', 'pbr_map_generator.py'),
     path.join(REPO_ROOT, 'atomic_blender_mcp', 'mcp_server.py'),
+    path.join(REPO_ROOT, 'scripts', 'export-node-graph.py'),
   ];
   for (const fp of filesToAudit) {
     const txt = await fs.readFile(fp, 'utf8');
     assert.ok(!JP_KR_REGEX.test(txt), `Found forbidden JP/KR characters in ${fp}`);
     assert.ok(!/d:\\(model_blender|morphogem|ai_tripo)/i.test(txt), `Found hardcoded D:\\ path in ${fp}`);
   }
+});
+
+test('computePreviewCacheKey includes sorted texture resource hashes while preserving base key without resources', () => {
+  const baseSha = 'a'.repeat(64);
+  assert.equal(computePreviewCacheKey(baseSha, []), baseSha);
+  assert.equal(computePreviewCacheKey('invalid'), null);
+
+  const k1 = computePreviewCacheKey(baseSha, [
+    {name: 'tex/T_Albedo.png', data: PNG_RED_1X1},
+    {name: 'T_Metallic.png', data: PNG_BLUE_1X1},
+  ]);
+  const k1Reordered = computePreviewCacheKey(baseSha, [
+    {name: 'T_Metallic.png', data: PNG_BLUE_1X1},
+    {name: 'other/T_Albedo.png', data: PNG_RED_1X1},
+  ]);
+  const k2Changed = computePreviewCacheKey(baseSha, [
+    {name: 'T_Albedo.png', data: PNG_GREEN_1X1},
+    {name: 'T_Metallic.png', data: PNG_BLUE_1X1},
+  ]);
+
+  assert.match(k1, /^[0-9a-f]{64}$/);
+  assert.notEqual(k1, baseSha, 'Resource-backed preview cache key must differ from bare FBX hash');
+  assert.equal(k1, k1Reordered, 'Cache key must be stable regardless of resource array order');
+  assert.notEqual(k1, k2Changed, 'Updating texture bytes must invalidate previous preview GLB cache key');
 });
 
 function countOverlappingPairs(graph, {compact = false} = {}) {

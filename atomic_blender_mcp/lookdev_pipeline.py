@@ -21,8 +21,13 @@ import json
 import math
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
 
@@ -78,6 +83,14 @@ def project_norm_coords_to_view_uv(nx: float, ny: float, nz: float, vname: str) 
     if vname == "bottom":
         return nx, ny
     return nx, 1.0 - nz
+
+
+def _enable_nodes(datablock) -> None:
+    """Safely enable shader/world node trees across Blender 4.x and 5.2+ without DeprecationWarning."""
+    if datablock is None or bpy is None:
+        return
+    if getattr(bpy.app, "version", (5, 0, 0)) < (5, 0, 0) and hasattr(datablock, "use_nodes"):
+        datablock.use_nodes = True
 
 
 def _enable_fast_render_engine(scene: bpy.types.Scene, samples: int = 24, prefer_cycles: bool = False) -> str:
@@ -147,7 +160,7 @@ def compute_meshes_world_bounds(mesh_objs: Sequence[bpy.types.Object]) -> Tuple[
 def build_clay_override_material(name: str = "MorphoGem_ClayAuditMat") -> bpy.types.Material:
     """Neutral gray Clay material with Ambient Occlusion cavity & Bevel softening (zero color bias!)."""
     mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
-    mat.use_nodes = True
+    _enable_nodes(mat)
     nt = mat.node_tree
     nt.nodes.clear()
 
@@ -213,7 +226,7 @@ def setup_blender52_studio_lighting_and_compositor(
     # World 3-band reflection dome (camera ray stays transparent via film_transparent=True)
     if scene.world is None:
         scene.world = bpy.data.worlds.new("MG_StudioWorld")
-    scene.world.use_nodes = True
+    _enable_nodes(scene.world)
     wnt = scene.world.node_tree
     wnt.nodes.clear()
     w_out = wnt.nodes.new("ShaderNodeOutputWorld")
@@ -295,6 +308,18 @@ def setup_blender52_studio_lighting_and_compositor(
             pass
 
 
+def _load_image_safe(path: str, colorspace: str = "sRGB") -> Optional[bpy.types.Image]:
+    if not path or not os.path.isfile(path):
+        return None
+    img = bpy.data.images.load(os.path.abspath(path), check_existing=True)
+    try:
+        if hasattr(img, "colorspace_settings"):
+            img.colorspace_settings.name = colorspace
+    except Exception:
+        pass
+    return img
+
+
 def apply_dual_scale_stylized_pbr(
     mesh_objs: Sequence[bpy.types.Object],
     micro_ao_dist: float = 0.09,
@@ -302,10 +327,20 @@ def apply_dual_scale_stylized_pbr(
     cavity_rough_lift: float = 0.22,
     metallic_default: float = 0.35,
     roughness_default: float = 0.36,
+    pbr_maps: Optional[Dict[str, str]] = None,
+    auto_synthesize_maps: bool = False,
+    maps_out_dir: Optional[str] = None,
+    enable_emissive: bool = True,
+    emission_strength: float = 2.8,
+    bump_strength: float = 0.035,
+    out_generated_maps: Optional[List[Dict[str, object]]] = None,
 ) -> int:
-    """Upgrade mesh materials in-place with Dual-Scale Colored AO (Micro 0.09m x Macro 0.48m)
+    """Upgrade mesh materials in-place with Dual-Scale Colored AO (Micro 0.09m x Macro 0.48m),
+    optional multi-channel PBR maps (`T_Metallic`/`T_Roughness`/`T_Bump`/`T_Emissive`),
     and cavity roughness lift while preserving existing Base Color image textures!
     """
+    from atomic_blender_mcp.pbr_map_generator import save_rgb_u8, synthesize_pbr_maps_from_albedo
+
     upgraded = 0
     seen = set()
     for obj in mesh_objs:
@@ -319,7 +354,7 @@ def apply_dual_scale_stylized_pbr(
             if not mat or mat in seen:
                 continue
             seen.add(mat)
-            mat.use_nodes = True
+            _enable_nodes(mat)
             nt = mat.node_tree
 
             # Extract any existing Base Color texture or color value before rebuilding cleanly
@@ -328,7 +363,7 @@ def apply_dual_scale_stylized_pbr(
             existing_metal = metallic_default
             existing_rough = roughness_default
             for n in nt.nodes:
-                if n.type == "TEX_IMAGE" and n.image is not None and existing_img is None:
+                if n.type == "TEX_IMAGE" and getattr(n, "image", None) is not None and existing_img is None:
                     existing_img = n.image
                 if n.type == "BSDF_PRINCIPLED":
                     try:
@@ -337,6 +372,31 @@ def apply_dual_scale_stylized_pbr(
                         existing_rough = float(n.inputs["Roughness"].default_value)
                     except Exception:
                         pass
+
+            resolved_maps = dict(pbr_maps) if pbr_maps else {}
+            if not resolved_maps and auto_synthesize_maps and existing_img is not None:
+                m_out = maps_out_dir or tempfile.mkdtemp(prefix="mg_pbr_maps_")
+                os.makedirs(m_out, exist_ok=True)
+                safe_prefix = "".join(c if c.isalnum() or c in "_-" else "_" for c in mat.name)[:48] or f"mat_{upgraded}"
+                src_alb = bpy.path.abspath(existing_img.filepath) if existing_img.filepath else ""
+                if not src_alb or not os.path.isfile(src_alb):
+                    w_i, h_i = int(existing_img.size[0]), int(existing_img.size[1])
+                    ch_i = int(getattr(existing_img, "channels", 4) or 4)
+                    if w_i > 0 and h_i > 0:
+                        px_buf = np.empty(w_i * h_i * ch_i, dtype=np.float32)
+                        existing_img.pixels.foreach_get(px_buf)
+                        arr_u8 = np.clip(np.round(px_buf.reshape((h_i, w_i, ch_i))[::-1, :, :3] * 255.0), 0, 255).astype(np.uint8)
+                        src_alb = os.path.join(m_out, f"T_Albedo_{safe_prefix}.png")
+                        save_rgb_u8(arr_u8, src_alb)
+                if src_alb and os.path.isfile(src_alb):
+                    resolved_maps = synthesize_pbr_maps_from_albedo(
+                        albedo_path=src_alb,
+                        out_dir=m_out,
+                        prefix=safe_prefix,
+                        enable_emissive=enable_emissive,
+                    )
+                    if out_generated_maps is not None:
+                        out_generated_maps.append(resolved_maps)
 
             nt.nodes.clear()
             out = nt.nodes.new("ShaderNodeOutputMaterial")
@@ -390,11 +450,19 @@ def apply_dual_scale_stylized_pbr(
             nt.links.new(ao_ramp.outputs["Color"], mix_albedo.inputs[7])
             nt.links.new(mix_albedo.outputs[2], bsdf.inputs["Base Color"])
 
+            # Optional Metallic map
+            met_img = _load_image_safe(str(resolved_maps.get("metallic") or ""), colorspace="Non-Color")
+            if met_img is not None:
+                tex_met = nt.nodes.new("ShaderNodeTexImage")
+                tex_met.image = met_img
+                tex_met.location = (-260, -20)
+                nt.links.new(tex_met.outputs["Color"], bsdf.inputs["Metallic"])
+
             # Cavity roughness lift (crevices get matte while exposed bevels gleam)
             inv_ao = nt.nodes.new("ShaderNodeMath")
             inv_ao.operation = "SUBTRACT"
             inv_ao.inputs[0].default_value = 1.0
-            inv_ao.location = (-260, -120)
+            inv_ao.location = (-260, -160)
             nt.links.new(ao_mul.outputs["Value"], inv_ao.inputs[1])
 
             r_lift = nt.nodes.new("ShaderNodeMath")
@@ -402,19 +470,53 @@ def apply_dual_scale_stylized_pbr(
             r_lift.inputs[1].default_value = float(cavity_rough_lift)
             r_lift.inputs[2].default_value = float(existing_rough)
             r_lift.use_clamp = True
-            r_lift.location = (80, -120)
+            r_lift.location = (80, -160)
+            rgh_img = _load_image_safe(str(resolved_maps.get("roughness") or ""), colorspace="Non-Color")
+            if rgh_img is not None:
+                tex_rgh = nt.nodes.new("ShaderNodeTexImage")
+                tex_rgh.image = rgh_img
+                tex_rgh.location = (-260, -320)
+                nt.links.new(tex_rgh.outputs["Color"], r_lift.inputs[2])
             nt.links.new(inv_ao.outputs["Value"], r_lift.inputs[0])
             nt.links.new(r_lift.outputs["Value"], bsdf.inputs["Roughness"])
 
-            # Subtle Bevel normal softening
+            # Optional Emissive map
+            if enable_emissive:
+                ems_img = _load_image_safe(str(resolved_maps.get("emissive") or ""), colorspace="sRGB")
+                if ems_img is not None and "Emission Color" in bsdf.inputs:
+                    tex_ems = nt.nodes.new("ShaderNodeTexImage")
+                    tex_ems.image = ems_img
+                    tex_ems.location = (80, -340)
+                    nt.links.new(tex_ems.outputs["Color"], bsdf.inputs["Emission Color"])
+                    if "Emission Strength" in bsdf.inputs:
+                        bsdf.inputs["Emission Strength"].default_value = float(emission_strength)
+
+            # Subtle Bevel + optional micro Bump normal chain
+            bevel_sock = None
             try:
                 bevel = nt.nodes.new("ShaderNodeBevel")
                 bevel.samples = 4
                 bevel.inputs["Radius"].default_value = 0.003
-                bevel.location = (120, -280)
-                nt.links.new(bevel.outputs["Normal"], bsdf.inputs["Normal"])
+                bevel.location = (-60, -460)
+                bevel_sock = bevel.outputs["Normal"]
             except Exception:
-                pass
+                bevel_sock = None
+
+            bmp_img = _load_image_safe(str(resolved_maps.get("bump") or ""), colorspace="Non-Color")
+            if bmp_img is not None and float(bump_strength) > 0.0:
+                tex_bmp = nt.nodes.new("ShaderNodeTexImage")
+                tex_bmp.image = bmp_img
+                tex_bmp.location = (-260, -560)
+                bump_node = nt.nodes.new("ShaderNodeBump")
+                bump_node.inputs["Strength"].default_value = float(bump_strength)
+                bump_node.inputs["Distance"].default_value = 0.004
+                bump_node.location = (180, -520)
+                nt.links.new(tex_bmp.outputs["Color"], bump_node.inputs["Height"])
+                if bevel_sock is not None:
+                    nt.links.new(bevel_sock, bump_node.inputs["Normal"])
+                nt.links.new(bump_node.outputs["Normal"], bsdf.inputs["Normal"])
+            elif bevel_sock is not None:
+                nt.links.new(bevel_sock, bsdf.inputs["Normal"])
             upgraded += 1
     return upgraded
 
@@ -447,29 +549,151 @@ def ensure_compact_uv_lookdev(mesh_objs: Sequence[bpy.types.Object], island_marg
         obj.select_set(False)
 
 
+def _prepare_outline_safe_view_numpy(rgb_01: np.ndarray, alpha: np.ndarray, expand_steps: int = 8) -> Tuple[np.ndarray, np.ndarray]:
+    """Strip outer 1px anti-aliased dark ink border (when hi-res) while keeping thin features,
+    then expand interior foreground colors outward via pure NumPy 3x3 dilation (zero cv2 dependency).
+    """
+    h, w = alpha.shape
+    if min(h, w) >= 384:
+        pad_a = np.pad(alpha, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+        eroded = np.ones((h, w), dtype=bool)
+        for dy in (0, 1, 2):
+            for dx in (0, 1, 2):
+                eroded &= pad_a[dy : dy + h, dx : dx + w]
+        # Protect thin lines/antennas that erosion would completely eliminate
+        pad_e2 = np.pad(eroded, ((2, 2), (2, 2)), mode="constant", constant_values=False)
+        near_eroded = np.zeros((h, w), dtype=bool)
+        for dy in range(5):
+            for dx in range(5):
+                near_eroded |= pad_e2[dy : dy + h, dx : dx + w]
+        safe_fg = eroded | (alpha & (~near_eroded))
+        if int(safe_fg.sum()) < max(16, int(alpha.sum() * 0.25)):
+            safe_fg = alpha
+    else:
+        safe_fg = alpha
+
+    rgb_work = np.where(safe_fg[:, :, None], rgb_01, 0.0).astype(np.float32)
+    conf = np.where(safe_fg, 1.0, 0.0).astype(np.float32)
+    cur_mask = safe_fg.copy()
+
+    for step in range(1, max(1, expand_steps) + 1):
+        pad_c = np.pad(rgb_work, ((1, 1), (1, 1), (0, 0)), mode="constant", constant_values=0.0)
+        pad_m = np.pad(cur_mask, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+        acc_rgb = np.zeros((h, w, 3), dtype=np.float32)
+        acc_cnt = np.zeros((h, w), dtype=np.float32)
+        for dy in (0, 1, 2):
+            for dx in (0, 1, 2):
+                if dy == 1 and dx == 1:
+                    continue
+                m_s = pad_m[dy : dy + h, dx : dx + w]
+                acc_rgb += pad_c[dy : dy + h, dx : dx + w] * m_s[:, :, None]
+                acc_cnt += m_s
+        fill = (~cur_mask) & (acc_cnt > 0)
+        if not np.any(fill):
+            break
+        rgb_work[fill] = acc_rgb[fill] / acc_cnt[fill, None]
+        # Stripped foreground rim stays strong (0.88), outer bleed falls off smoothly
+        ring_w = np.float32(0.74 ** step)
+        conf[fill] = np.where(alpha[fill], np.float32(0.88), ring_w)
+        cur_mask |= fill
+
+    return rgb_work, conf
+
+
+def _is_pt_visible(bvh: Optional[BVHTree], pt: Vector, fn: Vector, cam_dir: Vector, max_dim: float) -> bool:
+    if bvh is None:
+        return True
+    origin = pt + fn * 0.0025
+    hit_loc, _, _, hit_dist = bvh.ray_cast(origin, cam_dir, max_dim * 4.0)
+    return not (hit_loc is not None and hit_dist > 0.003)
+
+
+def _sample_view_bilinear(
+    pts_w: np.ndarray,
+    vname: str,
+    vmin_np: np.ndarray,
+    dims_np: np.ndarray,
+    vdata: dict,
+) -> Tuple[np.ndarray, np.ndarray]:
+    nx = (pts_w[:, 0] - vmin_np[0]) / max(1e-4, float(dims_np[0]))
+    ny = (pts_w[:, 1] - vmin_np[1]) / max(1e-4, float(dims_np[1]))
+    nz = (pts_w[:, 2] - vmin_np[2]) / max(1e-4, float(dims_np[2]))
+    if vname == "front":
+        fu, fv = nx, 1.0 - nz
+    elif vname == "back":
+        fu, fv = 1.0 - nx, 1.0 - nz
+    elif vname == "left":
+        fu, fv = ny, 1.0 - nz
+    elif vname in ("right", "side"):
+        fu, fv = 1.0 - ny, 1.0 - nz
+    elif vname == "top":
+        fu, fv = nx, 1.0 - ny
+    elif vname == "bottom":
+        fu, fv = nx, ny
+    else:
+        fu, fv = nx, 1.0 - nz
+
+    x0, y0, x1, y1 = vdata["bbox"]
+    bw = max(1, x1 - x0)
+    bh = max(1, y1 - y0)
+    w_img, h_img = int(vdata["w"]), int(vdata["h"])
+    fx = np.clip(x0 + np.clip(fu, 0.0, 1.0) * bw, 0.0, float(w_img - 1))
+    fy = np.clip(y0 + np.clip(fv, 0.0, 1.0) * bh, 0.0, float(h_img - 1))
+
+    ix0 = np.floor(fx).astype(np.int32)
+    iy0 = np.floor(fy).astype(np.int32)
+    ix1 = np.minimum(w_img - 1, ix0 + 1)
+    iy1 = np.minimum(h_img - 1, iy0 + 1)
+    tx = (fx - ix0).astype(np.float32)
+    ty = (fy - iy0).astype(np.float32)
+
+    w00 = (1.0 - tx) * (1.0 - ty)
+    w10 = tx * (1.0 - ty)
+    w01 = (1.0 - tx) * ty
+    w11 = tx * ty
+
+    rgb = vdata["rgb_exp"]
+    conf = vdata["conf"]
+    c_out = (
+        rgb[iy0, ix0] * w00[:, None]
+        + rgb[iy0, ix1] * w10[:, None]
+        + rgb[iy1, ix0] * w01[:, None]
+        + rgb[iy1, ix1] * w11[:, None]
+    )
+    k_out = (
+        conf[iy0, ix0] * w00
+        + conf[iy0, ix1] * w10
+        + conf[iy1, ix0] * w01
+        + conf[iy1, ix1] * w11
+    )
+    return c_out, k_out
+
+
 def project_multiview_albedo_texture(
     mesh_objs: Sequence[bpy.types.Object],
     ref_view_paths: Dict[str, str],
     out_png_path: str,
     tex_size: int = 1024,
 ) -> Optional[str]:
-    """Stage 2 Coloring: Project upstream multi-view RGBA blueprints onto `UV_LookDev` via 3D Z-buffer
-    visibility raycasting (`BVHTree`) + directional normal weighting to synthesize `T_Albedo_<part>.png`.
+    """Stage 2 Coloring: Per-texel barycentric multi-view Z-buffer projection onto `UV_LookDev`
+    with pure-NumPy + `bpy.data.images` (zero PIL/cv2 dependency inside Blender Python).
     """
-    from PIL import Image, ImageDraw
+    from atomic_blender_mcp.pbr_map_generator import load_image_rgba_u8, save_rgb_u8
 
     loaded_views = {}
     for vname, vpath in ref_view_paths.items():
         if vname not in ORTHO_VIEW_DIRS or not vpath or not os.path.isfile(vpath):
             continue
-        arr = np.array(Image.open(vpath).convert("RGBA"), dtype=np.uint8)
+        arr = load_image_rgba_u8(vpath)
         alpha = arr[:, :, 3] > 28
         ys, xs = np.where(alpha)
         if len(xs) < 16:
             continue
+        rgb_01 = arr[:, :, :3].astype(np.float32) / 255.0
+        rgb_exp, conf = _prepare_outline_safe_view_numpy(rgb_01, alpha, expand_steps=8)
         loaded_views[vname] = {
-            "rgb": arr[:, :, :3].astype(np.float32) / 255.0,
-            "alpha": alpha,
+            "rgb_exp": rgb_exp,
+            "conf": conf,
             "bbox": (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())),
             "h": arr.shape[0],
             "w": arr.shape[1],
@@ -478,8 +702,10 @@ def project_multiview_albedo_texture(
         return None
 
     ensure_compact_uv_lookdev(mesh_objs, island_margin=0.002)
-    vmin, vmax, center, max_dim = compute_meshes_world_bounds(mesh_objs)
+    vmin, vmax, _, max_dim = compute_meshes_world_bounds(mesh_objs)
     dims = vmax - vmin
+    vmin_np = np.array([vmin.x, vmin.y, vmin.z], dtype=np.float32)
+    dims_np = np.array([max(1e-4, dims.x), max(1e-4, dims.y), max(1e-4, dims.z)], dtype=np.float32)
 
     # Build combined world-space BVH for self-occlusion checks
     deps = bpy.context.evaluated_depsgraph_get()
@@ -490,31 +716,23 @@ def project_multiview_albedo_texture(
         if obj.type != "MESH":
             continue
         ev = obj.evaluated_get(deps)
-        me = ev.to_mesh()
-        me.calc_loop_triangles()
+        me_ev = ev.to_mesh()
+        me_ev.calc_loop_triangles()
         mw = ev.matrix_world
-        for v in me.vertices:
+        for v in me_ev.vertices:
             all_verts.append(mw @ v.co)
-        for lt in me.loop_triangles:
+        for lt in me_ev.loop_triangles:
             all_tris.append((lt.vertices[0] + v_off, lt.vertices[1] + v_off, lt.vertices[2] + v_off))
-        v_off += len(me.vertices)
+        v_off += len(me_ev.vertices)
         ev.to_mesh_clear()
 
     bvh = BVHTree.FromPolygons(all_verts, all_tris) if all_tris else None
 
-    # Sample per-polygon world center & normal and paint onto UV canvas
     tex_acc = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     tex_wt = np.zeros((tex_size, tex_size), dtype=np.float32)
-
-    def _project_point_to_view_uv(pt: Vector, vname: str) -> Tuple[float, float]:
-        # Map object bounding box proportionally to reference foreground bbox
-        dx = max(1e-4, dims.x)
-        dy = max(1e-4, dims.y)
-        dz = max(1e-4, dims.z)
-        nx = (pt.x - vmin.x) / dx
-        ny = (pt.y - vmin.y) / dy
-        nz = (pt.z - vmin.z) / dz
-        return project_norm_coords_to_view_uv(nx, ny, nz, vname)
+    tri_mask = np.zeros((tex_size, tex_size), dtype=bool)
+    view_dirs = {vn: Vector(ORTHO_VIEW_DIRS[vn][0]).normalized() for vn in loaded_views}
+    uv_scale = float(tex_size - 1)
 
     for obj in mesh_objs:
         if obj.type != "MESH":
@@ -523,75 +741,153 @@ def project_multiview_albedo_texture(
         uv_layer = me.uv_layers.get("UV_LookDev") or me.uv_layers.active
         if uv_layer is None:
             continue
+        me.calc_loop_triangles()
         mw = obj.matrix_world
         n_mat = mw.to_3x3().inverted_safe().transposed()
+        w_verts = [mw @ v.co for v in me.vertices]
 
-        for poly in me.polygons:
-            wc = mw @ poly.center
-            wn = (n_mat @ poly.normal).normalized()
-            col_sum = np.zeros(3, dtype=np.float32)
-            w_sum = 0.0
+        for lt in me.loop_triangles:
+            i0, i1, i2 = lt.vertices
+            l0, l1, l2 = lt.loops
+            v0, v1, v2 = w_verts[i0], w_verts[i1], w_verts[i2]
+            poly_n = n_mat @ me.polygons[lt.polygon_index].normal
+            if poly_n.length > 1e-8:
+                fn = poly_n.normalized()
+            else:
+                fn = (v1 - v0).cross(v2 - v0)
+                if fn.length <= 1e-8:
+                    continue
+                fn.normalize()
+
+            uv0 = uv_layer.data[l0].uv
+            uv1 = uv_layer.data[l1].uv
+            uv2 = uv_layer.data[l2].uv
+            ax = max(0.0, min(1.0, float(uv0.x))) * uv_scale
+            ay = (1.0 - max(0.0, min(1.0, float(uv0.y)))) * uv_scale
+            bx = max(0.0, min(1.0, float(uv1.x))) * uv_scale
+            by = (1.0 - max(0.0, min(1.0, float(uv1.y)))) * uv_scale
+            cx = max(0.0, min(1.0, float(uv2.x))) * uv_scale
+            cy = (1.0 - max(0.0, min(1.0, float(uv2.y)))) * uv_scale
+
+            bx0 = max(0, int(math.floor(min(ax, bx, cx))))
+            bx1 = min(tex_size - 1, int(math.ceil(max(ax, bx, cx))))
+            by0 = max(0, int(math.floor(min(ay, by, cy))))
+            by1 = min(tex_size - 1, int(math.ceil(max(ay, by, cy))))
+            if bx1 < bx0 or by1 < by0:
+                continue
+
+            denom = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            vc = (v0 + v1 + v2) * (1.0 / 3.0)
+            if abs(denom) <= 1e-5:
+                gx_i = max(0, min(tex_size - 1, int(round((ax + bx + cx) / 3.0))))
+                gy_i = max(0, min(tex_size - 1, int(round((ay + by + cy) / 3.0))))
+                gy_arr = np.array([gy_i], dtype=np.int32)
+                gx_arr = np.array([gx_i], dtype=np.int32)
+                pts_w = np.array([[vc.x, vc.y, vc.z]], dtype=np.float32)
+            else:
+                inv_d = 1.0 / denom
+                xs_g = np.arange(bx0, bx1 + 1, dtype=np.float32)[None, :]
+                ys_g = np.arange(by0, by1 + 1, dtype=np.float32)[:, None]
+                w0_p = ((bx - xs_g) * (cy - ys_g) - (by - ys_g) * (cx - xs_g)) * inv_d
+                w1_p = ((cx - xs_g) * (ay - ys_g) - (cy - ys_g) * (ax - xs_g)) * inv_d
+                w2_p = 1.0 - w0_p - w1_p
+                inside = (w0_p >= -0.05) & (w1_p >= -0.05) & (w2_p >= -0.05)
+                if not np.any(inside):
+                    gx_i = max(0, min(tex_size - 1, int(round((ax + bx + cx) / 3.0))))
+                    gy_i = max(0, min(tex_size - 1, int(round((ay + by + cy) / 3.0))))
+                    gy_arr = np.array([gy_i], dtype=np.int32)
+                    gx_arr = np.array([gx_i], dtype=np.int32)
+                    pts_w = np.array([[vc.x, vc.y, vc.z]], dtype=np.float32)
+                else:
+                    py_l, px_l = np.where(inside)
+                    w0 = np.clip(w0_p[py_l, px_l], 0.0, 1.0)
+                    w1 = np.clip(w1_p[py_l, px_l], 0.0, 1.0)
+                    w2 = np.clip(w2_p[py_l, px_l], 0.0, 1.0)
+                    wsum = np.maximum(1e-6, w0 + w1 + w2)
+                    w0 /= wsum
+                    w1 /= wsum
+                    w2 /= wsum
+                    pts_w = (
+                        w0[:, None] * np.array([v0.x, v0.y, v0.z], dtype=np.float32)
+                        + w1[:, None] * np.array([v1.x, v1.y, v1.z], dtype=np.float32)
+                        + w2[:, None] * np.array([v2.x, v2.y, v2.z], dtype=np.float32)
+                    ).astype(np.float32)
+                    gy_arr = by0 + py_l
+                    gx_arr = bx0 + px_l
+
+            tri_mask[gy_arr, gx_arr] = True
+            anchors = (v0, v1, v2, vc)
 
             for vname, vdata in loaded_views.items():
-                cam_dir = Vector(ORTHO_VIEW_DIRS[vname][0]).normalized()
-                ndot = float(wn.dot(cam_dir))
+                cam_dir = view_dirs[vname]
+                ndot = float(fn.dot(cam_dir))
                 if ndot <= 0.12:
                     continue
                 if bvh is not None:
-                    origin = wc + wn * 0.0025
-                    hit_loc, _, _, hit_dist = bvh.ray_cast(origin, cam_dir, max_dim * 4.0)
-                    if hit_loc is not None and hit_dist > 0.003:
+                    vis_anchors = [_is_pt_visible(bvh, pt, fn, cam_dir, max_dim) for pt in anchors]
+                    if not any(vis_anchors):
                         continue
-                fu, fv = _project_point_to_view_uv(wc, vname)
-                x0, y0, x1, y1 = vdata["bbox"]
-                px = int(round(x0 + max(0.0, min(1.0, fu)) * max(1, x1 - x0)))
-                py = int(round(y0 + max(0.0, min(1.0, fv)) * max(1, y1 - y0)))
-                px = max(0, min(vdata["w"] - 1, px))
-                py = max(0, min(vdata["h"] - 1, py))
-                if not vdata["alpha"][py, px]:
-                    continue
-                wt = ndot ** 2.2
-                col_sum += vdata["rgb"][py, px] * wt
-                w_sum += wt
-
-            if w_sum <= 1e-5:
-                continue
-            avg_col = col_sum / w_sum
-            uv_pts = []
-            for li in poly.loop_indices:
-                uv = uv_layer.data[li].uv
-                ux = int(round(max(0.0, min(1.0, uv.x)) * (tex_size - 1)))
-                uy = int(round((1.0 - max(0.0, min(1.0, uv.y))) * (tex_size - 1)))
-                uv_pts.append((ux, uy))
-            if len(uv_pts) >= 3:
-                xs_p = [pt[0] for pt in uv_pts]
-                ys_p = [pt[1] for pt in uv_pts]
-                bx0, bx1 = max(0, min(xs_p)), min(tex_size - 1, max(xs_p))
-                by0, by1 = max(0, min(ys_p)), min(tex_size - 1, max(ys_p))
-                bw, bh = bx1 - bx0 + 1, by1 - by0 + 1
-                if bw <= 0 or bh <= 0:
-                    continue
-                if bw == 1 and bh == 1:
-                    tex_acc[by0, bx0] += avg_col
-                    tex_wt[by0, bx0] += 1.0
+                    if all(vis_anchors):
+                        vis_mask = np.ones(len(pts_w), dtype=bool)
+                    else:
+                        vis_mask = np.array(
+                            [_is_pt_visible(bvh, Vector(p), fn, cam_dir, max_dim) for p in pts_w],
+                            dtype=bool,
+                        )
+                        if not np.any(vis_mask):
+                            continue
                 else:
-                    local_pts = [(pt[0] - bx0, pt[1] - by0) for pt in uv_pts]
-                    poly_im = Image.new("L", (bw, bh), 0)
-                    ImageDraw.Draw(poly_im).polygon(local_pts, fill=1, outline=1)
-                    sel = np.asarray(poly_im, dtype=np.uint8) > 0
-                    tex_acc[by0:by1 + 1, bx0:bx1 + 1][sel] += avg_col
-                    tex_wt[by0:by1 + 1, bx0:bx1 + 1][sel] += 1.0
+                    vis_mask = np.ones(len(pts_w), dtype=bool)
 
-    # Dilate painted islands slightly to prevent UV seam bleeding (pure NumPy, zero cv2 dependency in Blender Python)
+                pts_vis = pts_w[vis_mask]
+                rgb_s, conf_s = _sample_view_bilinear(pts_vis, vname, vmin_np, dims_np, vdata)
+                valid_s = conf_s > 0.05
+                if not np.any(valid_s):
+                    continue
+                wt = (ndot ** 2.2) * conf_s[valid_s]
+                ty_v = gy_arr[vis_mask][valid_s]
+                tx_v = gx_arr[vis_mask][valid_s]
+                tex_acc[ty_v, tx_v] += rgb_s[valid_s] * wt[:, None]
+                tex_wt[ty_v, tx_v] += wt
+
+    # Fill occluded UV pockets inside triangles first, then dilate outward UV seam margins (pure NumPy)
     valid = tex_wt > 0
     rgb_out = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     if np.any(valid):
         rgb_out[valid] = tex_acc[valid] / tex_wt[valid, None]
         mean_fg = rgb_out[valid].mean(axis=0)
         rgb_out[~valid] = mean_fg
-        # 6-pass neighbor-averaged seam padding
-        u8 = np.clip(rgb_out * 255.0, 0, 255).astype(np.uint8)
+        u8 = np.clip(np.round(rgb_out * 255.0), 0, 255).astype(np.uint8)
         v_mask = valid.copy()
+
+        # Pass 1: propagate colors smoothly into partially/fully occluded mesh crevices
+        for _ in range(12):
+            if np.all(v_mask[tri_mask]):
+                break
+            pad_rgb = np.pad(u8, ((1, 1), (1, 1), (0, 0)), mode="edge")
+            pad_v = np.pad(v_mask, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+            acc_sum = np.zeros((tex_size, tex_size, 3), dtype=np.int32)
+            acc_cnt = np.zeros((tex_size, tex_size), dtype=np.int32)
+            for dy_k in (-1, 0, 1):
+                for dx_k in (-1, 0, 1):
+                    if dy_k == 0 and dx_k == 0:
+                        continue
+                    nv_s = pad_v[1 + dy_k : 1 + dy_k + tex_size, 1 + dx_k : 1 + dx_k + tex_size]
+                    acc_sum += pad_rgb[1 + dy_k : 1 + dy_k + tex_size, 1 + dx_k : 1 + dx_k + tex_size] * nv_s[:, :, None]
+                    acc_cnt += nv_s
+            fill = (~v_mask) & tri_mask & (acc_cnt > 0)
+            if not np.any(fill):
+                break
+            u8[fill] = (acc_sum[fill] // acc_cnt[fill, None]).astype(np.uint8)
+            v_mask[fill] = True
+
+        # Fallback for any completely hidden pocket triangle
+        still_unpainted = tri_mask & (~v_mask)
+        if np.any(still_unpainted):
+            u8[still_unpainted] = np.clip(np.round(mean_fg * 255.0), 0, 255).astype(np.uint8)
+            v_mask[still_unpainted] = True
+
+        # Pass 2: 6-pass outer UV seam dilation
         for _ in range(6):
             pad_rgb = np.pad(u8, ((1, 1), (1, 1), (0, 0)), mode="edge")
             pad_v = np.pad(v_mask, ((1, 1), (1, 1)), mode="constant", constant_values=False)
@@ -601,8 +897,8 @@ def project_multiview_albedo_texture(
                 for dx_k in (-1, 0, 1):
                     if dy_k == 0 and dx_k == 0:
                         continue
-                    nv_s = pad_v[1 + dy_k:1 + dy_k + tex_size, 1 + dx_k:1 + dx_k + tex_size]
-                    acc_sum += pad_rgb[1 + dy_k:1 + dy_k + tex_size, 1 + dx_k:1 + dx_k + tex_size] * nv_s[:, :, None]
+                    nv_s = pad_v[1 + dy_k : 1 + dy_k + tex_size, 1 + dx_k : 1 + dx_k + tex_size]
+                    acc_sum += pad_rgb[1 + dy_k : 1 + dy_k + tex_size, 1 + dx_k : 1 + dx_k + tex_size] * nv_s[:, :, None]
                     acc_cnt += nv_s
             fill = (~v_mask) & (acc_cnt > 0)
             if not np.any(fill):
@@ -612,13 +908,12 @@ def project_multiview_albedo_texture(
     else:
         u8 = np.full((tex_size, tex_size, 3), 186, dtype=np.uint8)
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_png_path)), exist_ok=True)
-    Image.fromarray(u8, mode="RGB").save(out_png_path)
+    abs_tex = save_rgb_u8(u8, out_png_path)
 
     # Bind texture cleanly to all target meshes
-    img = bpy.data.images.load(os.path.abspath(out_png_path), check_existing=True)
+    img = bpy.data.images.load(abs_tex, check_existing=True)
     mat = bpy.data.materials.get("MG_ProjectedAlbedo") or bpy.data.materials.new("MG_ProjectedAlbedo")
-    mat.use_nodes = True
+    _enable_nodes(mat)
     nt = mat.node_tree
     nt.nodes.clear()
     out = nt.nodes.new("ShaderNodeOutputMaterial")
@@ -635,13 +930,13 @@ def project_multiview_albedo_texture(
             continue
         obj.data.materials.clear()
         obj.data.materials.append(mat)
-    return os.path.abspath(out_png_path)
+    return abs_tex
 
 
 def _build_flat_albedo_override_material(src_mat: Optional[bpy.types.Material], idx: int) -> bpy.types.Material:
     """Temporary unlit Emission(1.0) material preserving Base Color texture or RGB for `coloring` audit renders."""
     tmp = bpy.data.materials.new(f"_MG_FlatAlbedoTmp_{idx}")
-    tmp.use_nodes = True
+    _enable_nodes(tmp)
     nt = tmp.node_tree
     nt.nodes.clear()
     out = nt.nodes.new("ShaderNodeOutputMaterial")
@@ -651,7 +946,7 @@ def _build_flat_albedo_override_material(src_mat: Optional[bpy.types.Material], 
 
     tex_img = None
     base_col = (0.72, 0.72, 0.75, 1.0)
-    if src_mat is not None and src_mat.use_nodes and src_mat.node_tree is not None:
+    if src_mat is not None and getattr(src_mat, "node_tree", None) is not None:
         for n in src_mat.node_tree.nodes:
             if n.type == "TEX_IMAGE" and getattr(n, "image", None) is not None and tex_img is None:
                 tex_img = n.image
@@ -790,6 +1085,8 @@ def _cli_main() -> None:
     ap.add_argument("--resolution", type=int, default=512)
     ap.add_argument("--samples", type=int, default=24)
     ap.add_argument("--tex_size", type=int, default=1024)
+    ap.add_argument("--embed_textures", action="store_true")
+    ap.add_argument("--auto_pbr_maps", action="store_true")
     args = ap.parse_args(argv)
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -813,15 +1110,33 @@ def _cli_main() -> None:
         tex_out = os.path.join(args.out_dir, "T_Albedo_projected.png")
         result["albedo_texture"] = project_multiview_albedo_texture(meshes, ref_map, tex_out, tex_size=args.tex_size)
         if args.out_fbx:
-            bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
+            bpy.ops.export_scene.fbx(
+                filepath=os.path.abspath(args.out_fbx),
+                use_selection=False,
+                path_mode="COPY",
+                embed_textures=bool(args.embed_textures),
+            )
             result["out_fbx"] = os.path.abspath(args.out_fbx)
         result["rendered_views"] = render_orthographic_stage_views(
             meshes, args.out_dir, stage="coloring", views=view_list, resolution=args.resolution, samples=args.samples
         )
     elif args.mode == "apply_material":
-        result["upgraded_materials"] = apply_dual_scale_stylized_pbr(meshes)
+        gen_maps: List[Dict[str, object]] = []
+        result["upgraded_materials"] = apply_dual_scale_stylized_pbr(
+            meshes,
+            auto_synthesize_maps=bool(args.auto_pbr_maps),
+            maps_out_dir=args.out_dir,
+            out_generated_maps=gen_maps,
+        )
+        if gen_maps:
+            result["pbr_maps"] = gen_maps
         if args.out_fbx:
-            bpy.ops.export_scene.fbx(filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY", embed_textures=False)
+            bpy.ops.export_scene.fbx(
+                filepath=os.path.abspath(args.out_fbx),
+                use_selection=False,
+                path_mode="COPY",
+                embed_textures=bool(args.embed_textures),
+            )
             result["out_fbx"] = os.path.abspath(args.out_fbx)
         result["rendered_views"] = render_orthographic_stage_views(
             meshes, args.out_dir, stage="material", views=view_list, resolution=args.resolution, samples=args.samples
