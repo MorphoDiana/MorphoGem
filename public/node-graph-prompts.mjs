@@ -6,11 +6,14 @@ import {
   ensureGraphProportionSpec,
   getNode,
   incomingEdges,
+  outgoingEdges,
   nodeStatus,
   resolveGraphHeadBodyRatio,
   resolveNumericHeadBodyRatio,
 } from './node-graph.mjs';
-import {normalizeLocale} from './i18n.mjs';
+import {normalizeLocale, live2dMorphologyLabel} from './i18n.mjs';
+
+const AI_GENERATION_NODE_TYPES = new Set(['part_views', 'balance_views', 'live2d_layers', 'live2d_rig']);
 
 const GENERIC_PART_NAMES = new Set([
   '新部件',
@@ -98,12 +101,175 @@ function craftRulesForPart(node, isEn) {
   return rules;
 }
 
-export function computeLockedNodesForViews(graph, targetNodeIds = null) {
-  const candidates = (graph?.nodes || []).filter(n => n.type === 'part_views' || n.type === 'balance_views');
+function resolveAiTargets(graph, targetNodeIds = null) {
+  const candidates = (graph?.nodes || []).filter(n => AI_GENERATION_NODE_TYPES.has(n.type));
   let targets = Array.isArray(targetNodeIds) && targetNodeIds.length
     ? candidates.filter(n => targetNodeIds.includes(n.id))
     : candidates.filter(n => nodeStatus(graph, n.id).state === 'dirty');
   if (!targets.length) targets = candidates;
+
+  // Expand paired live2d_layers <-> live2d_rig so both nodes stay locked & hot-reload together
+  const expandedMap = new Map();
+  for (const t of targets) expandedMap.set(t.id, t);
+  for (const t of [...targets]) {
+    if (t.type === 'live2d_layers') {
+      for (const oe of outgoingEdges(graph, t.id, 'layers2d')) {
+        const rn = getNode(graph, oe.toNode);
+        if (rn?.type === 'live2d_rig') expandedMap.set(rn.id, rn);
+      }
+    } else if (t.type === 'live2d_rig') {
+      for (const ie of incomingEdges(graph, t.id, 'layers2d')) {
+        const ln = getNode(graph, ie.fromNode);
+        if (ln?.type === 'live2d_layers') expandedMap.set(ln.id, ln);
+      }
+    }
+  }
+  return [...expandedMap.values()];
+}
+
+function collectLive2DPairs(graph, targets) {
+  const pairs = [];
+  const seenKey = new Set();
+  for (const n of targets) {
+    if (n.type === 'live2d_layers') {
+      const rEdge = outgoingEdges(graph, n.id, 'layers2d')[0];
+      const rNode = rEdge ? getNode(graph, rEdge.toNode) : null;
+      const validRig = rNode?.type === 'live2d_rig' ? rNode : null;
+      const key = `${n.id}|${validRig?.id || ''}`;
+      if (!seenKey.has(key)) {
+        seenKey.add(key);
+        pairs.push({layersNode: n, rigNode: validRig});
+      }
+    } else if (n.type === 'live2d_rig') {
+      const lEdge = incomingEdges(graph, n.id, 'layers2d')[0];
+      const lNode = lEdge ? getNode(graph, lEdge.fromNode) : null;
+      const validLayers = lNode?.type === 'live2d_layers' ? lNode : null;
+      const key = `${validLayers?.id || ''}|${n.id}`;
+      if (!seenKey.has(key)) {
+        seenKey.add(key);
+        pairs.push({layersNode: validLayers, rigNode: n});
+      }
+    }
+  }
+  return pairs;
+}
+
+function appendLive2DPromptSection(lines, {g, live2dPairs, normRoot, cliScript, isEn, isHybrid}) {
+  const live2dScriptsDir = `${normRoot}/scripts/live2d`;
+  const headingPrefix = isHybrid
+    ? (isEn ? '### Part B: 2.5D Live2D Pixel-Locked Layering, Optical-Flow Morph & Rigging' : '### 第二部分：2.5D Live2D 像素锁定分层、光流转头与皮套绑骨')
+    : (isEn ? '### Step 3: 2.5D Live2D Layering, Morph & Rigging Contracts' : '### 第 3 步：按节点契约执行 2.5D Live2D 像素锁定分层与绑骨');
+  lines.push(headingPrefix);
+  if (isEn) {
+    lines.push(`- **Mandatory Skill**: Read \`${normRoot}/skills/morphogem-live2d-25d/SKILL.md\` thoroughly before slicing or rigging.`);
+    lines.push('- **Pixel-Lock Principle**: Keep 100% alignment between the neutral master illustration (`generated/base_neutral.png`), sliced RGBA layers (`layers/*.png`), and expression variants so there is zero drift or seam tear during animation.');
+  } else {
+    lines.push(`- **必读 2.5D 技能规范**：动手前请完整阅读 \`${normRoot}/skills/morphogem-live2d-25d/SKILL.md\`，严格遵守像素锁定拆层、Cubism 命名与物理骨骼规范。`);
+    lines.push('- **像素锁定铁律**：所有独立分层（`layers/*.png`）与表情差分必须与中性主图（`generated/base_neutral.png`）保持 100% 像素坐标锁死对齐，避免动图接缝错位或撕裂。');
+  }
+  lines.push('');
+
+  live2dPairs.forEach((pair, idx) => {
+    const ln = pair.layersNode;
+    const rn = pair.rigNode;
+    const charId = (ln?.params?.characterId || 'my-character').replace(/[^a-zA-Z0-9_-]/g, '_') || 'my-character';
+    const morph = ln?.params?.morphology || 'humanoid';
+    const morphLbl = live2dMorphologyLabel(morph, isEn ? 'en' : 'zh-CN');
+    const cw = ln?.params?.canvasWidth || 1024;
+    const ch = ln?.params?.canvasHeight || 1024;
+    const exprs = Array.isArray(ln?.params?.expressions) && ln.params.expressions.length
+      ? ln.params.expressions
+      : ['happy', 'surprised', 'angry', 'shy'];
+    const wantMultiView = ln ? ln.params?.enableMultiView !== false : true;
+    const wantLighting = Boolean(ln?.params?.enableLighting);
+    const srcEdge = ln ? incomingEdges(g, ln.id, 'source')[0] : null;
+    const styleEdge = ln ? incomingEdges(g, ln.id, 'style')[0] : null;
+    const srcNode = srcEdge ? getNode(g, srcEdge.fromNode) : null;
+    const styleNode = styleEdge ? getNode(g, styleEdge.fromNode) : null;
+    const charDir = `<directory>/work/live2d_${charId}`;
+
+    if (isEn) {
+      lines.push(`${idx + 1}. **Character ID**: \`${charId}\` | **Layers Node**: \`${ln?.id || 'none'}\` | **Rig Node**: \`${rn?.id || 'none'}\``);
+      lines.push(`   - Morphology: **${morph}** (${morphLbl}) | Canvas: \`${cw}×${ch}\` px RGBA`);
+      lines.push(`   - Expressions to generate: ${exprs.map(e => `\`${e}\``).join(', ')}`);
+      lines.push(`   - 9-View Optical-Flow Head Turn (\`multiview/\`): **${wantMultiView ? 'ENABLED (build head_morph.json + 9 views)' : 'disabled'}**`);
+      lines.push(`   - Dynamic Normal/Depth Lighting (\`lighting/\`): **${wantLighting ? 'ENABLED (generate normal/depth maps)' : 'disabled'}**`);
+      if (rn) {
+        lines.push(`   - Rig Options: Physics=\`${rn.params?.enablePhysics !== false}\`, LipSync=\`${rn.params?.enableLipSync !== false}\`, AutoBlink=\`${rn.params?.enableAutoBlink !== false}\`${rn.params?.presetNotes ? ` | Notes: ${rn.params.presetNotes}` : ''}`);
+      }
+      if (ln?.params?.promptHint) lines.push(`   - User Note: ${ln.params.promptHint}`);
+      lines.push(`   - Source Concept: \`${srcNode?.id || 'unconnected'}\` (${srcNode?.data?.image?.filename || 'none'})`);
+      if (styleNode?.data?.image) {
+        lines.push(`   - Style Reference: \`${styleNode.id}\` (${styleNode.data.image.filename}) — ${styleNode.params?.note || 'match linework & shading only'}`);
+      }
+      lines.push(`   - Character Output Directory: \`${charDir}\``);
+    } else {
+      lines.push(`${idx + 1}. **角色 ID**: \`${charId}\` | **拆层节点**: \`${ln?.id || '未连接'}\` | **绑骨节点**: \`${rn?.id || '未连接'}\``);
+      lines.push(`   - 角色形态: **${morph}**（${morphLbl}） | 画布尺寸: \`${cw}×${ch}\` px 透明底 RGBA`);
+      lines.push(`   - 需生成的表情差分: ${exprs.map(e => `\`${e}\``).join('、')}`);
+      lines.push(`   - 九宫格光流转头（\`multiview/\`）: **${wantMultiView ? '已开启（生成 9 视角并构建 head_morph.json）' : '未开启'}**`);
+      lines.push(`   - 动态法线/深度打光（\`lighting/\`）: **${wantLighting ? '已开启（生成法线图/深度图）' : '未开启'}**`);
+      if (rn) {
+        lines.push(`   - 绑骨选项: 物理模拟=\`${rn.params?.enablePhysics !== false}\`、口型同步=\`${rn.params?.enableLipSync !== false}\`、自动眨眼=\`${rn.params?.enableAutoBlink !== false}\`${rn.params?.presetNotes ? ` | 备注: ${rn.params.presetNotes}` : ''}`);
+      }
+      if (ln?.params?.promptHint) lines.push(`   - 用户补充要求: ${ln.params.promptHint}`);
+      lines.push(`   - 主立绘输入: \`${srcNode?.id || '未连接'}\` (${srcNode?.data?.image?.filename || '未上传'})`);
+      if (styleNode?.data?.image) {
+        lines.push(`   - 画风参考输入: \`${styleNode.id}\` (${styleNode.data.image.filename}) — ${styleNode.params?.note || '严格对齐线条与上色质感'}`);
+      }
+      lines.push(`   - 角色资产输出目录: \`${charDir}\``);
+    }
+    lines.push('');
+
+    if (isEn) {
+      lines.push(`#### Deterministic 2.5D Pipeline Scripts for \`${charId}\``);
+      lines.push('Run the deterministic Live2D Python toolchain in order:');
+    } else {
+      lines.push(`#### \`${charId}\` 确定性 2.5D 脚本处理链路（按序执行）`);
+      lines.push('依次调用以下 Python 确定性工具脚本完成对齐质检、分层切图、转头/打光构建、Cubism PSD 打包与 Rig 审计：');
+    }
+    lines.push('```bash');
+    lines.push(`# 1. Pixel-lock alignment verification`);
+    lines.push(`python "${live2dScriptsDir}/align_check.py" --base "${charDir}/generated/base_neutral.png" "${charDir}/generated/variant_*.png" --regions "${charDir}/generated/regions.json"`);
+    lines.push(`# 2. Slice RGBA layers & backfill rig.json`);
+    lines.push(`python "${live2dScriptsDir}/slice_layers.py" --character-dir "${charDir}" --plan "${charDir}/cut_plan.json" --update-rig`);
+    if (wantMultiView) {
+      lines.push(`# 3. Build 9-view optical-flow head morph (multiview/head_morph.json)`);
+      lines.push(`python "${live2dScriptsDir}/build_morph.py" --character-dir "${charDir}" --bbox auto --front "${charDir}/generated/mv_front.png" --left "${charDir}/generated/mv_left.png" --right "${charDir}/generated/mv_right.png" --up "${charDir}/generated/mv_up.png" --down "${charDir}/generated/mv_down.png" --update-rig`);
+    }
+    if (wantLighting) {
+      lines.push(`# 4. Build dynamic normal/depth lighting maps (lighting/)`);
+      lines.push(`python "${live2dScriptsDir}/build_lighting.py" --character-dir "${charDir}" --normal "${charDir}/generated/normal_raw.png" --depth "${charDir}/generated/depth_raw.png" --update-rig`);
+    }
+    lines.push(`# ${wantMultiView || wantLighting ? '5' : '3'}. Pack Cubism-ready layered PSD`);
+    lines.push(`python "${live2dScriptsDir}/pack_cubism_psd.py" --character-dir "${charDir}" --out "${charDir}/export/${charId}-cubism.psd"`);
+    lines.push(`# ${wantMultiView || wantLighting ? '6' : '4'}. Run rig & layer quality audit (updates manifest.json)`);
+    lines.push(`python "${live2dScriptsDir}/audit_rig.py" --character-dir "${charDir}" --json`);
+    lines.push('```');
+    lines.push('');
+
+    const cfgName = live2dPairs.length === 1 ? 'register-live2d.json' : `register-live2d-${idx + 1}.json`;
+    if (isEn) {
+      lines.push(`#### Hot Write-Back into \`.mgem\` (\`${cfgName}\`)`);
+      lines.push(`Write \`<directory>/work/${cfgName}\` and register all layers, rig, morph, lighting & audit results back into the active project:`);
+    } else {
+      lines.push(`#### 将 2.5D 分层与绑骨结果热写回 \`.mgem\`（\`${cfgName}\`）`);
+      lines.push(`准备 \`<directory>/work/${cfgName}\`，并执行写回命令使画布节点与 2.5D 视口无损热刷新：`);
+    }
+    lines.push('```json');
+    lines.push(JSON.stringify({
+      layersNodeId: ln?.id || '',
+      rigNodeId: rn?.id || '',
+      characterDir: charDir,
+    }, null, 2));
+    lines.push('```');
+    lines.push(`node "${cliScript}" register-live2d "<directory>/work/${cfgName}" "<path>"`);
+    lines.push('');
+  });
+}
+
+export function computeLockedNodesForViews(graph, targetNodeIds = null) {
+  const targets = resolveAiTargets(graph, targetNodeIds);
   const locked = new Set();
   for (const t of targets) {
     locked.add(t.id);
@@ -125,20 +291,79 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
   const cliScript = `${normRoot}/scripts/node-graph-cli.mjs`;
   const alignScript = `${normRoot}/scripts/align_views.py`;
 
-  const candidates = g.nodes.filter(n => n.type === 'part_views' || n.type === 'balance_views');
-  let targets = Array.isArray(targetNodeIds) && targetNodeIds.length
-    ? candidates.filter(n => targetNodeIds.includes(n.id))
-    : candidates.filter(n => nodeStatus(g, n.id).state === 'dirty');
-  if (!targets.length) targets = candidates;
+  const resolvedTargets = resolveAiTargets(g, targetNodeIds);
+  const targets = resolvedTargets.filter(n => n.type === 'part_views' || n.type === 'balance_views');
+  const live2dPairs = collectLive2DPairs(g, resolvedTargets);
+  const has3D = targets.length > 0;
+  const hasLive2D = live2dPairs.length > 0;
+  const isHybrid = has3D && hasLive2D;
 
   const lines = [];
+  if (hasLive2D && !has3D) {
+    // Pure 2.5D Live2D session prompt
+    if (isEn) {
+      lines.push('Please complete the **2.5D Live2D Pixel-Locked Layering, Optical-Flow Morph & Rigging** task for the MorphoGem Node-Graph workflow. Report progress and results in **English**.');
+      lines.push('');
+      lines.push('### Required MorphoGem Skill (MUST read before generating any assets!)');
+      lines.push(`1. **2.5D Live2D Layering, Morph & Rigging Contract**: \`${normRoot}/skills/morphogem-live2d-25d/SKILL.md\``);
+      lines.push('');
+      lines.push('### Step 1: Begin Session & Sync Latest `.mgem` Canvas State (Run First)');
+      lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
+      lines.push('Confirm the JSON output includes `"saved": true` and record `path` (active `project.mgem`) and `directory` (project work folder).');
+      lines.push('');
+      lines.push('### Step 2: Export Reference Inputs (`source_image` & optional `style_ref`)');
+      lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
+      lines.push('Inspect the exported `source_image` (and optional `style_ref`) with your vision tool to preserve 100% character design fidelity.');
+      lines.push('');
+    } else {
+      lines.push('请完成 MorphoGem 节点蓝图工作流中的「2.5D Live2D 像素锁定分层、光流转头与可动皮套绑骨」任务。请全程使用**简体中文**向用户汇报进度与结果。');
+      lines.push('');
+      lines.push('### 必读技能规范（动手拆层/生图前必须先阅读！）');
+      lines.push(`1. **2.5D Live2D 像素锁定分层、光流转头与绑骨规范（必读）**：\`${normRoot}/skills/morphogem-live2d-25d/SKILL.md\``);
+      lines.push('');
+      lines.push('### 第 1 步：开始会话并同步最新 `.mgem` 画布状态（必须最先执行）');
+      lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
+      lines.push('确认输出包含 `"saved": true` 并记录返回的 `path`（主 `project.mgem` 路径）与 `directory`（项目工作目录）。');
+      lines.push('');
+      lines.push('### 第 2 步：导出画布输入参考图（主立绘与可选画风参考）');
+      lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
+      lines.push('解包后请务必调用读图工具检视导出的主立绘与画风参考图，严格锁定角色的外观设定、配色与服饰细节。');
+      lines.push('');
+    }
+
+    appendLive2DPromptSection(lines, {g, live2dPairs, normRoot, cliScript, isEn, isHybrid: false});
+
+    if (isEn) {
+      lines.push('### Final Step: Complete Session & Hot-Reload Canvas / 2.5D Viewport');
+    } else {
+      lines.push('### 最终步骤：完成会话并通知前端无损热刷新');
+    }
+    lines.push(`node "${sessionScript}" complete ${origin} ${request.id}`);
+    lines.push('');
+    if (isEn) {
+      lines.push(`Progress update: node "${sessionScript}" progress ${origin} ${request.id} "Slicing 2.5D layers & building rig..."`);
+      lines.push(`Abort & unlock on error: node "${sessionScript}" fail ${origin} ${request.id} "Reason"`);
+    } else {
+      lines.push(`进度汇报：node "${sessionScript}" progress ${origin} ${request.id} "正在拆解 2.5D 图层并构建绑骨..."`);
+      lines.push(`异常中止（务必调用以解锁节点）：node "${sessionScript}" fail ${origin} ${request.id} "失败原因"`);
+    }
+    return lines.join('\n');
+  }
+
   if (isEn) {
-    lines.push('Please complete the **AI Orthographic Multi-View Part Decomposition & Painting** task for the MorphoGem Node-Graph workflow. Report progress and results in **English**.');
+    lines.push(
+      isHybrid
+        ? 'Please complete BOTH the **3D Orthographic Multi-View Part Decomposition** AND the **2.5D Live2D Pixel-Locked Layering & Rigging** tasks for this hybrid MorphoGem Node-Graph workflow. Report progress and results in **English**.'
+        : 'Please complete the **AI Orthographic Multi-View Part Decomposition & Painting** task for the MorphoGem Node-Graph workflow. Report progress and results in **English**.'
+    );
     lines.push('');
     lines.push('### Required MorphoGem Skills (MUST read before generating any images!)');
     lines.push(`1. **Orthographic Projection & Part Contracts**: \`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\``);
     lines.push(`2. **Pure Albedo & Ambient Shading Rules**: \`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\``);
     lines.push(`3. **RGBA Pocket Cutout, Pixel Alignment & Lock Protocol**: \`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
+    if (hasLive2D) {
+      lines.push(`4. **2.5D Live2D Layering, Morph & Rigging Contract**: \`${normRoot}/skills/morphogem-live2d-25d/SKILL.md\``);
+    }
     lines.push('');
     lines.push('### Step 1: Begin Session & Sync Latest `.mgem` Canvas State (Run First)');
     lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
@@ -148,17 +373,28 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
     lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
     lines.push('Inspect every exported image (including any auto-generated `proportion_ruler_<R>H.png` and `<nodeId>_mask_overlay.png`) with your vision tool. Strictly separate **Source Concept** (100% design identity), **Mask Overlay** (exact pixel extraction region), and **Style Reference** (brushwork/coloring transfer ONLY).');
     lines.push('');
-    lines.push('### Step 3: Generate Orthographic Views per Node Contract (Front Anchor First -> Left / Right / Back)');
+    lines.push(
+      isHybrid
+        ? '### Part A (Step 3): Generate 3D Orthographic Views per Node Contract (Front Anchor First -> Left / Right / Back)'
+        : '### Step 3: Generate Orthographic Views per Node Contract (Front Anchor First -> Left / Right / Back)'
+    );
     lines.push('- **Orientation & Mirror Law**: `front` 0°; `left` **character-left profile facing left (`<--`)**; `right` **character-right profile facing right (`-->`)**; `back` 180° (**horizontally mirrored** relative to `front` for asymmetric accessories!). In T-Pose profiles, the near arm points straight toward the camera — never draw an extra forward-pointing arm.');
     lines.push('- **Pure Albedo & Interior Cutout Law**: Zero perspective, uniform ambient flat lighting (no cast drop-shadows or harsh white specular hotspots), closed dark outer linework on white garments, and punch out enclosed white background pockets inside hair loops, ribbons, and armpit/shoe gaps.');
     lines.push('');
   } else {
-    lines.push('请完成 MorphoGem 节点蓝图工作流中的「AI 自定义部件正交多视图拆解与绘制」。请全程使用**简体中文**向用户汇报进度与结果。');
+    lines.push(
+      isHybrid
+        ? '请完成 MorphoGem 混合双管线工作流中的「第一部分：3D 正交多视图拆件绘制」与「第二部分：2.5D Live2D 像素锁定分层与绑骨」。请全程使用**简体中文**向用户汇报进度与结果。'
+        : '请完成 MorphoGem 节点蓝图工作流中的「AI 自定义部件正交多视图拆解与绘制」。请全程使用**简体中文**向用户汇报进度与结果。'
+    );
     lines.push('');
     lines.push('### 必读技能规范（动手生图前必须先阅读！）');
     lines.push(`1. **正交投影与独立部件拆解契约（必读）**：\`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\``);
     lines.push(`2. **纯净固有色（Albedo）与均匀平光规范**：\`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\``);
     lines.push(`3. **透明内孔镂空、像素对齐与局部节点锁协议**：\`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
+    if (hasLive2D) {
+      lines.push(`4. **2.5D Live2D 像素锁定分层、光流转头与绑骨规范**：\`${normRoot}/skills/morphogem-live2d-25d/SKILL.md\``);
+    }
     lines.push('');
     lines.push('### 第 1 步：开始会话并同步最新 `.mgem` 画布状态（必须最先执行）');
     lines.push(`node "${sessionScript}" begin ${origin} ${request.id}`);
@@ -168,7 +404,11 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
     lines.push(`node "${cliScript}" export-inputs "<path>" "<directory>/work/graph_inputs"`);
     lines.push('解包后请务必调用读图工具逐张检视（包括自动生成的 `proportion_ruler_<R>H.png` 分格标尺图与 `<nodeId>_mask_overlay.png` 遮罩高亮合成图），严格遵守「主立绘继承外观设定」、「Mask 决定像素级拆件边界」、「参数化头身比决定解剖长宽比」。');
     lines.push('');
-    lines.push('### 第 3 步：按节点契约逐一绘制正交多方向视图（先立正面基准，再推左/右/背）');
+    lines.push(
+      isHybrid
+        ? '### 第一部分（第 3 步）：按节点契约逐一绘制 3D 正交多方向视图（先立正面基准，再推左/右/背）'
+        : '### 第 3 步：按节点契约逐一绘制正交多方向视图（先立正面基准，再推左/右/背）'
+    );
     lines.push('- **方向与镜像铁律**：`front` 正面 0°；`left` **角色/物件自身左侧面**（面朝画面左方 `<--`）；`right` **角色/物件自身右侧面**（面朝画面右方 `-->`）；`back` 背面 180°（左右不对称装饰必须与正面严格水平镜像！）。侧面 T-Pose 近端手臂朝镜头方向平伸，严禁多画一条向前伸出的手臂。');
     lines.push('- **纯净光影与内孔镂空铁律**：无透视平行投影（Orthographic），360° 均匀漫射平光（无硬边落影/强高光白斑），浅色衣物保持闭合深色外轮廓线；抠为 RGBA 透明底时务必同步清理发环、蝴蝶结、颈侧发隙与双鞋之间的闭合纯白背景孤岛。');
     lines.push('');
@@ -363,6 +603,15 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
   }, null, 2));
   lines.push('```');
   lines.push(`node "${cliScript}" register-views "<directory>/work/register-views.json" "<path>"`);
+  if (hasLive2D) {
+    lines.push('');
+    appendLive2DPromptSection(lines, {g, live2dPairs, normRoot, cliScript, isEn, isHybrid: true});
+    if (isEn) {
+      lines.push('### Final Step: Complete Session & Hot-Reload Both 3D & 2.5D Nodes');
+    } else {
+      lines.push('### 最终步骤：完成会话并通知前端无损热刷新（3D 与 2.5D 节点同步解锁）');
+    }
+  }
   lines.push(`node "${sessionScript}" complete ${origin} ${request.id}`);
   lines.push('');
   if (isEn) {

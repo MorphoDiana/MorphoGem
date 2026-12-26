@@ -1,0 +1,191 @@
+---
+name: morphogem-live2d-25d
+description: MorphoGem 2.5D/Live2D 角色拆层、骨骼网格绑定、多视角光流转头、动态打光、Cubism PSD 打包与 .mgem 工程写回全流程规范（兼容 Kinetic2D Rig Contract v1.0）
+---
+
+# MorphoGem 2.5D / Live2D 拆层与绑骨协同工作流 (Live2D 2.5D Studio)
+
+本规范面向 **MorphoGem 节点画布 + Antigravity / AI Agent** 协同，将任意形态的角色立绘（`humanoid` 人形、`chibi` Q 版、`mascot-blob` 团子、`quadruped` 四足宠物、`mecha` 机甲、`floating-object` 漂浮物）转化为完整可驱动的 2.5D Live2D 资产包（直通 RGBA `layers/`、`rig.json`、可选 `multiview/head_morph.json` 与 `lighting/`、分组 Cubism `.psd`、`manifest.json`），并无损注册回当前 `.mgem` 工程。
+
+> **核心原则**：所有图像处理、锚区校验、切层、光流计算、法线/深度校准、PSD 打包与 11 项审计均由 `<MorphoGemRoot>/scripts/live2d/` 下的确定性 Python 脚本执行，严禁跳过校验或放宽阈值。
+
+---
+
+## 参考文档与模板导航
+
+| 阶段 | 文件 | 内容 |
+|---|---|---|
+| Stage 1 & 2 | `references/pixel-locked-art.md` | 像素锁定多轮出图提示词、底层补全、多视角/法线/深度与 `align_check.py` 门禁 |
+| Stage 1 ~ 5 | `references/layer-protocol.md` | 4 选 1 Nano Banana 3 生图路线、纯白/RGBA 双模式与假棋盘格拦截、17→36 自动切分、`eyelid_skin`、`purify_sclera`、ECC 差分、PSD2Live 与 CDP 验收 |
+| Stage 3 | `references/morphology-archetypes.md` | 6 种角色形态的分层、骨骼树、网格密度 `meshGrid`、视差与物理阻尼配方 |
+| Stage 3 & 4 | `references/rig-contract.md` | `rig.json`、`head_morph.json`、`manifest.json` 与 `register-live2d.json` 完整契约 |
+| QA 排障 | `references/live2d-16-terms.md` | 16 条 Live2D 拆层/绑骨/物理排障术语速查表（现象 → 术语 → 参数修法） |
+| 起步模板 | `templates/rig.skeleton.humanoid.json` | 标准人形 2.5D `rig.json` 骨架模板 |
+| 起步模板 | `templates/rig.skeleton.mascot.json` | 团子/吉祥物 2.5D `rig.json` 骨架模板 |
+| 起步模板 | `templates/cut_plan.example.json` | `slice_layers.py` 多掩膜/减法/去空腔切层计划示例 |
+
+---
+
+## 确定性 Python 与 CDP 脚本管线（`<MorphoGemRoot>/scripts/live2d/`）
+
+| 脚本 | 职责 |
+|---|---|
+| `doctor.py` | 环境自检（Python ≥ 3.10、Pillow、NumPy、OpenCV、psd-tools、SciPy 状态与能力矩阵 JSON） |
+| `align_check.py` | FFT 相位相关平移漂移（`< 1.0px`）与锚区 MAE（`< 3.0`）校验，可选输出对比图与 `align_report.json` |
+| `slice_layers.py` | 支持「纯白底 0px 泛洪抠图 + 原生 RGBA 直通（自动拦截假棋盘格）」双模式；支持 `splitSide` 17→36 左右自动切分、`purifySclera` 眼白净化、`diffFrom`+`diffRoi` 锁外部 ECC 差分提取、去空腔与 `--update-rig` |
+| `build_morph.py` | 从多视角图（最多 9 视角，支持 AI 图与 MorphoGem 3D 视口渲染）构建 `multiview/head_morph.json`（TPS+DIS 或纯 DIS 光流） |
+| `build_lighting.py` | 生成单位化 `normal_map.png`（轮廓外严格 `(128,128,255)`）、`specular_mask.png`、校准 `depth_base.png`（轮廓外严格为 0） |
+| `pack_cubism_psd.py` | 支持 `--preset standard`（Cubism 分组 PSD）与 `--preset psd2live`（扁平规范英文层名 + `--all-visible` + 隐藏层警告），自动读回校验 |
+| `export_psd2live.py` | 一键打包 PSD2Live 规范 PSD，自动检测本机 `psd2live` CLI 编译 `.moc3`/`.cmo3`/`.model3.json`/`.physics3.json` 进 VTube Studio（无 CLI 时优雅输出 PSD + 安装/命令指引） |
+| `audit_rig.py` | 11 项 0..100 自动打分审计器，生成/更新 `manifest.json`（同时写入 `cubismAudit` 与 `audit`），支持 `--strict --json` |
+| `qa_render_studio.mjs` | 零 npm 依赖无头 Edge/Chrome CDP 动态验收：输出 3×3 极限转头九宫格、全快捷表情网格、3D 亚克力拆层图、轮廓裁剪网格图与 `qa_report.json` |
+
+---
+
+## 角色工作目录规范（`<charDir>`）
+
+建议建在当前工程工作区 `<directory>/work/live2d/<characterId>/`（`characterId` 使用小写 kebab-case，如 `sakura-mage-01`）：
+
+```text
+<charDir>/
+├── generated/
+│   ├── base_neutral.png            # 唯一像素锁定母版（尺寸 = rig.json.canvas）
+│   ├── underlayer_*.png            # 被遮挡底层（脸底、眼白、躯干核心等）
+│   ├── variant_*.png / viseme_*.png# 表情与 AEIOU 口型变体
+│   ├── view_*.png                  # 可选：多视角转头/转身图（AI 或 3D 视口渲染）
+│   ├── regions.json                # 变体允许改动区域，供 align_check.py 使用
+│   └── align_report.json           # align_check.py 输出报告
+├── cut_plan.json                   # slice_layers.py 切层计划
+├── layers/                         # 紧裁 + 4px bleed 的直通 RGBA 图层 PNG
+├── multiview/                      # 可选：head_morph.json + head_*.png + landmarks.json
+├── lighting/                       # 可选：normal_map.png / specular_mask.png / depth_*.png / lighting.json
+├── rig.json                        # Kinetic2D Rig Contract v1.0 骨骼与参数配置
+├── manifest.json                   # audit_rig.py 自动生成，禁止手写
+└── export/<characterId>-cubism.psd # Live2D Cubism 分组 PSD
+```
+
+---
+
+## 端到端协作流程（配合 `mgem-session.mjs` 与 `node-graph-cli.mjs`）
+
+### Step 0 · 启动会话锁 & 环境自检
+
+1. 启动 MorphoGem 局部节点锁会话并获取最新的 `path`（`project.mgem`）与 `directory`：
+   ```bash
+   node "<MorphoGemRoot>/scripts/mgem-session.mjs" begin <origin> <requestId>
+   ```
+   确认返回 `"saved": true`。
+2. 导出上游参考图与画布中的 `live2d_layers` / `live2d_rig` 节点参数（`live2dNodes` 列表）：
+   ```bash
+   node "<MorphoGemRoot>/scripts/node-graph-cli.mjs" export-inputs "<path>" "<directory>/work/graph_inputs"
+   ```
+3. 静默检查 Python 依赖：
+   ```bash
+   python "<MorphoGemRoot>/scripts/live2d/doctor.py" --json
+   ```
+   若缺少 `scipy` 或 `psd-tools`，提示执行 `python -m pip install scipy psd-tools`（缺少 `scipy` 时 `build_morph.py` 会自动降级为 OpenCV DIS 光流）。
+
+> **安全锁铁律**：任何阶段遇到阻塞、报错或需要暂停向用户确认，退出前**必须**立即执行：
+> `node "<MorphoGemRoot>/scripts/mgem-session.mjs" fail <origin> <requestId> "<原因>"` 释放画布节点锁！
+
+### Step 1 · 形态识别与切层蓝图
+
+1. 用读图工具查看 `export-inputs` 导出的主立绘 `sourcePath`（及可选 `stylePath`），按 `references/morphology-archetypes.md` 确定 `morphology`（或继承节点参数 `live2dNodes[0].morphology`）。
+2. 向用户确认白话蓝图（部件分组、默认表情/口型、是否开启多视角转头 `enableMultiView` 与动态打光 `enableLighting`）。
+3. 汇报进度：`node "<MorphoGemRoot>/scripts/mgem-session.mjs" progress <origin> <requestId> "正在生成像素锁定母版与表情变体..."`
+
+### Step 2 · 四选一生图接入、纯白/RGBA 双模式与画布锁门禁
+
+先阅读 `references/pixel-locked-art.md` 与 `references/layer-protocol.md`：
+1. **选择生图接入路线（4 选 1）**：Google AI Studio API / Google Flow + Pond（0 积分路线）/ 浏览器自动化（MCP/Playwright）/ 手工提示词导出无损 PNG 进 `generated/`。
+2. **双模式与画布锁**：支持「纯白 `#FFFFFF` 四件套（母版 + 底层 + 变体 + 对称底件）」与「原生 RGBA 真透明直通」无缝混用；严禁接受 AI 画出的**伪灰白棋盘格**（`slice_layers.py` 自动运行 `detect_fake_checkerboard` 并在 `warnings` 报警）。全部底件必须与 `canvasWidth × canvasHeight` 1:1 像素锁死、四边留白 `>= 6%`。
+3. **17 底件→36 层高效率备料**：双臂/双耳/双侧发/双马尾/双眼/双眉等对称部位只需出 1 张对称底件，同时准备 `eyelid_skin` 眼皮遮挡帘与干净眼白底件。
+4. 编写 `generated/regions.json` 并运行漂移门禁：
+   ```bash
+   python "<MorphoGemRoot>/scripts/live2d/align_check.py" \
+     --base "<charDir>/generated/base_neutral.png" \
+     "<charDir>/generated/variant_"*.png "<charDir>/generated/underlayer_"*.png \
+     --regions "<charDir>/generated/regions.json" \
+     --contact-sheet "<charDir>/generated/_contact_sheet.png" \
+     --out "<charDir>/generated/align_report.json"
+   ```
+   任何 `MAE >= 3.0` 或 `|shift| >= 1.0px` 的变体必须重绘或按 `suggestedIntegerShift` 修正后复验通过。
+
+### Step 3 · 确定性切层（17→36 / 眼白净化 / ECC 差分）、绑骨、PSD / PSD2Live 与 100 分审计
+
+先阅读 `references/rig-contract.md` 与 `references/layer-protocol.md`，基于 `templates/rig.skeleton.<humanoid|mascot>.json` 起草 `rig.json`：
+
+1. 编写 `cut_plan.json`（支持 `"splitSide": "right"|"left"` + `"splitCenterX"` 左右连通域自动拆件、`"purifySclera": true` 眼白净化、`"diffFrom"` + `"diffRoi"` 锁外部 ECC 表情差分提取、`"punchCavities": true` 去空腔），执行切层并回填 `bbox`：
+   ```bash
+   python "<MorphoGemRoot>/scripts/live2d/slice_layers.py" \
+     --character-dir "<charDir>" --plan "<charDir>/cut_plan.json" --update-rig --preview
+   ```
+   检查输出 JSON 的 `warnings`（确保无假棋盘格报警），并打开 `export/_slice_preview.png` 核验深色背景下无白边光晕、无封闭空腔、眼白无残彩边、表情差分无刘海重影。
+2. （可选，开启多视角时）构建 `multiview/head_morph.json`（兼容 AI 多视角图与 MorphoGem 3D 视口渲染图）：
+   ```bash
+   python "<MorphoGemRoot>/scripts/live2d/build_morph.py" \
+     --character-dir "<charDir>" --bbox X,Y,W,H \
+     --views front=generated/base_neutral.png,left=generated/view_left.png,right=generated/view_right.png \
+     --landmarks "<charDir>/multiview/landmarks.json" \
+     --baked face_base,hair_front --overlay eye_l_white,eye_l_iris,eye_r_white,eye_r_iris,mouth_closed \
+     --update-rig
+   ```
+   > 若使用 MorphoGem 3D 视口渲染的透明多视角图，可直接传 `--bbox auto --front ... --left ... --right ...`。
+3. （可选，开启打光/景深时）归一化法线与深度图：
+   ```bash
+   python "<MorphoGemRoot>/scripts/live2d/build_lighting.py" \
+     --character-dir "<charDir>" --normal generated/normal_raw.png \
+     --depth generated/depth_raw.png --focus-box X,Y,W,H --update-rig
+   ```
+4. 打包标准 Cubism 分组 PSD（必填，供 11 项审计校验）与可选 PSD2Live 一键编译 `.moc3`（进 VTube Studio）：
+   ```bash
+   python "<MorphoGemRoot>/scripts/live2d/pack_cubism_psd.py" --character-dir "<charDir>"
+   # 可选：直出 VTube Studio (.moc3 / .model3.json / .physics3.json) 或 PSD2Live 规范扁平 PSD
+   python "<MorphoGemRoot>/scripts/live2d/export_psd2live.py" \
+     --character-dir "<charDir>" --out-dir "<charDir>/export/vts_bundle" --all-visible
+   ```
+   > Web 工作台同样提供一键接口 `POST /api/node-graph/live2d/export-vts`（头 `x-node-id`、`x-vts-mode: auto|psd-only`）。
+5. 执行 11 项严格审计，直到拿到 **100/100**：
+   ```bash
+   python "<MorphoGemRoot>/scripts/live2d/audit_rig.py" --character-dir "<charDir>" --strict --json
+   ```
+   若任一项未通过，按返回 JSON 中该项的 `detail` 与 `references/live2d-16-terms.md` 修复并重新打包/审计。
+
+### Step 4 · 写回 `.mgem` 并执行 CDP 9 宫格动态验收（必过关）
+
+1. 编写 `<directory>/work/register-live2d.json`：
+   ```json
+   {
+     "input": "../project.mgem",
+     "layersNodeId": "<live2d_layers nodeId>",
+     "rigNodeId": "<live2d_rig nodeId>",
+     "characterDir": "./live2d/<characterId>"
+   }
+   ```
+2. 注册 2.5D/Live2D 全部资产（`layers/`、`rig.json`、`multiview/`、`lighting/`、`manifest.json`）回 `.mgem`：
+   ```bash
+   node "<MorphoGemRoot>/scripts/node-graph-cli.mjs" register-live2d "<directory>/work/register-live2d.json" "<path>"
+   ```
+3. **执行零依赖无头 Edge/Chrome CDP 动态验收门禁**（必过关）：
+   ```bash
+   node "<MorphoGemRoot>/scripts/live2d/qa_render_studio.mjs" \
+     --project "<path>" --out "<charDir>/export/qa"
+   ```
+   核验返回退出码 `0`、`qa_report.json` 中 `runtimeExceptions` 与 `consoleErrors` 均为 `[]`，并读图复核 `qa_turn_9grid.png`（3×3 极限转头）、`qa_expressions_grid.png`（全快捷表情）、`qa_exploded_cel.png`（3D 亚克力拆层）与 `qa_live_mesh.png`（轮廓裁剪网格）无穿帮/撕裂/重影。
+4. 验收通过后立即完成会话并释放节点锁：
+   ```bash
+   node "<MorphoGemRoot>/scripts/mgem-session.mjs" complete <origin> <requestId>
+   ```
+
+---
+
+## 视觉 QA 快速排错清单（完整 16 条见 `references/live2d-16-terms.md`）
+
+- **深色背景白边**：纯白底确认 `slice_layers.py` 开启 `"decontaminate": true`；原生 RGBA 确认透明扩边且未被假棋盘格污染。
+- **假棋盘格背景**：出现 `detect_fake_checkerboard` 警告时必须重绘为真透明 PNG 或纯 `#FFFFFF` 白底。
+- **四肢/发丝间死白块**：在 `cut_plan.json` 对对应层开启 `"punchCavities": true`，白色部位加 `"cavityKeep"`。
+- **眼白残留彩边 / 眨眼穿帮**：眼白层加 `"purifySclera": true`，虹膜上方睫毛下方增设 `eyelid_skin_r/l` 眼皮遮挡帘。
+- **差分表情重影/带出刘海**：表情层改用 `"diffFrom": "base"` + `"diffRoi": [x0, y0, x1, y1]` 走外部锁 ECC 提取。
+- **默认姿态出现接缝**：底层（`face_base`、`torso`）需由 `underlayer_*` 向内多补 15~30px，确保 `seamless_composite` 通过。
+- **眼球越出眼白**：确认虹膜层声明 `"clipTo": "eye_l_white"` / `"eye_r_white"` 且眼白层 `zIndex` 更小。
+- **循环待机跳帧 / 物理发散**：`loop: true` 首尾关键帧严格一致；`damping ≈ (0.5~0.7) * 2 * sqrt(stiffness)`，禁止物理反馈环。
