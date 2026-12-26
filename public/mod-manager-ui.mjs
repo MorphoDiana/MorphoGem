@@ -1054,6 +1054,7 @@ export function initModAndSystemUI(hooks) {
 
   skillPaneCtrl = mountSkillManagerPane(paneSkills, {
     getProject: () => hooks.getProject?.(),
+    onGroupChange: () => hooks.onGroupChange?.(),
     download: (blob, filename) => hooks.download?.(blob, filename),
     toast: msg => hooks.toast?.(msg),
     importMgmodFile,

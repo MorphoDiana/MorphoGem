@@ -1162,6 +1162,43 @@ export async function createCliRuntime(profile,options={}) {
   return createAgentRuntime({...profile,model:agent.model,track:'cli'},{capabilities,run,respond,cancel,kill:cancel,close:cancel});
 }
 
+// One structured response, with the same capability checks, empty working
+// directory and tool-free invocation that isolated audit turns use. No
+// master conversation, project access or worker bridge is created.
+export async function workshopCliText(route,prompt,signal,findAgy) {
+  const agent = await subscriptionClient({...route,role:'audit'},findAgy);
+  const row = await cliCapability(agent,'audit',{});
+  check(row.status==='enabled');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(),'mg-workshop-turn-'));
+  let child,stopping,exit;
+  const stop = () => { if (child) stopping ??= terminateClient(child); };
+  try {
+    const turn = {role:'audit',tools:[],messages:[{role:'user',content:[{type:'text',text:prompt}]}]};
+    const {call,launch,verifyWorkspace} = await prepareCliCall(agent,turn,root,null,{});
+    signal.throwIfAborted();
+    child = launch();
+    exit = new Promise(resolve=>{
+      child.once('error',()=>resolve(-1));
+      child.once('close',code=>resolve(code));
+    });
+    signal.addEventListener('abort',stop,{once:true});
+    const parse = cliOutput(child,call,stop);
+    child.stdin.end(call.stdin);
+    const code = await exit;
+    signal.throwIfAborted();
+    check(code===0 && !stopping);
+    await verifyWorkspace();
+    const {response, usage} = parse();
+    check(text(response) && !usage?.costMicros);
+    return response;
+  } finally {
+    signal.removeEventListener('abort',stop);
+    if (child && child.exitCode===null) stop();
+    await stopping;
+    await fs.rm(root,{recursive:true,force:true,maxRetries:4});
+  }
+}
+
 export async function runApiAudit(route,request,signal,options) {
   const {role,prompt,blocks}=request;
   guard(['audit','blind_audit'].includes(role) && !request.tools?.length && blocks?.length,'AUDIT_INVALID');

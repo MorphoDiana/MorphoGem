@@ -81,6 +81,7 @@ import {
 } from './mask-color-analyzer.mjs';
 import {tr, onLocaleChange, isEn, LIVE2D_MORPHOLOGY_OPTIONS} from './i18n.mjs';
 import {createPartModelPreviewController} from './part-model-preview.mjs';
+import {createLive2DQueue} from './live2d-workshop.mjs';
 
 const KIND_COLORS = {
   image: '#38bdf8',
@@ -1019,7 +1020,7 @@ export function initNodeCanvas(hooks) {
   let userPresets = {version: 1, templates: [], branches: []};
 
   let pendingUploadTarget = null; // { nodeId, viewKey? }
-  let activeMode = 'canvas'; // 'canvas' | 'viewport' | 'viewport2d'
+  let activeMode = 'canvas';
   let pendingCanvasRender = false;
   let canvasLeftTool = 'box'; // 'box' (Blender default left-drag marquee) | 'pan'
   let frontNodeId = '';
@@ -1146,6 +1147,42 @@ export function initNodeCanvas(hooks) {
   const tripoExecutingIds = new Set();
   const tripoLockedIds = new Set();
   const live2dBusyIds = new Set();
+  const modelingBusy = () => Boolean(hooks.session?.()?.isModelingBusy?.());
+  const canDispatchLive2D = () => !live2dBusyIds.size && !agentBusy() && !modelingBusy()
+    && (hooks.session?.()?.canDispatchLive2D?.() ?? true);
+  let live2dQueueTimer;
+  const live2dQueue = createLive2DQueue({
+    getProject: () => hooks.get().project,
+    canDispatch: canDispatchLive2D,
+    dispatch: ids => hooks.requestGraphViews(ids, {stage: 'views', forceNewSession: true}),
+    notify: message => hooks.toast(message, 5200),
+    onChange: jobs => {
+      clearTimeout(live2dQueueTimer);
+      if (jobs[0]?.status === 'queued') live2dQueueTimer = setTimeout(drainLive2DQueue, 500);
+      window.dispatchEvent(new CustomEvent('morphogem-live2d-queue-change', {detail: jobs}));
+      render();
+    },
+  });
+
+  async function drainLive2DQueue() {
+    try {
+      await live2dQueue.tick();
+    } finally {
+      clearTimeout(live2dQueueTimer);
+      if (live2dQueue.list()[0]?.status === 'queued') live2dQueueTimer = setTimeout(drainLive2DQueue, 750);
+    }
+  }
+
+  function requestLive2D(ids) {
+    try {
+      const immediate = canDispatchLive2D() && !live2dQueue.list().length;
+      live2dQueue.enqueue(ids);
+      if (immediate) return drainLive2DQueue();
+      hooks.toast(tr('2.5D 已排队。当前任务结束并同步后自动派发，可在任务中心取消。', '2.5D queued. It will start after the current task syncs. Cancel it in the task center.'), 6000);
+    } catch (error) {
+      hooks.toast(error.message || String(error), 5200);
+    }
+  }
 
   function getAgentLockState() {
     return hooks.session?.()?.getNodeLockState?.() || {active: false, status: 'idle', lockedNodeIds: [], targetNodeIds: []};
@@ -1847,9 +1884,14 @@ export function initNodeCanvas(hooks) {
       dBtn.disabled = !hasUnlockedSel;
     }
     if (reqBtn) {
-      reqBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
       const mode = live2DToolbarMode(currentGraph());
-      if (mode === 'selected') reqBtn.textContent = tr('🎭 派发选中 Live2D', '🎭 Dispatch Selected Live2D');
+      const live2d = mode === 'selected' || mode === 'live2d';
+      const queueOnly = live2d && (!canDispatchLive2D() || live2dQueue.list().length > 0);
+      reqBtn.disabled = !live2d && Boolean(hooks.session?.()?.isRequestingViews?.());
+      if (queueOnly) reqBtn.textContent = mode === 'selected'
+        ? tr('选中 Live2D 加入队列', 'Queue Selected Live2D')
+        : tr('2.5D 加入队列', 'Queue Live2D');
+      else if (mode === 'selected') reqBtn.textContent = tr('🎭 派发选中 Live2D', '🎭 Dispatch Selected Live2D');
       else if (mode === 'live2d') reqBtn.textContent = tr('🎭 派发主控 · 2.5D', '🎭 Dispatch Live2D');
       else if (mode === 'hybrid') reqBtn.textContent = tr('🎭 派发主控 · 多视图 + 2.5D', '🎭 Dispatch Views + Live2D');
       else reqBtn.textContent = tr('✨ 全自动建模', '✨ Automatic build');
@@ -2819,8 +2861,9 @@ export function initNodeCanvas(hooks) {
       const g = currentGraph();
       const targets = [...selectedNodeIds].map(id => getNode(g, id)).filter(n => n && isAiPipelineNode(n));
       if (targets.length) {
-        const options = targets.every(n => isLive2DNodeType(n.type)) ? {stage: 'views'} : undefined;
-        void hooks.requestGraphViews(targets.map(n => n.id), options);
+        const ids = targets.map(n => n.id);
+        if (targets.every(n => isLive2DNodeType(n.type))) void requestLive2D(ids);
+        else void hooks.requestGraphViews(ids);
       }
     } else if (act === 'confirm-clay-assembly') {
       const g = currentGraph();
@@ -7713,9 +7756,19 @@ export function initNodeCanvas(hooks) {
       requestBtn.type = 'button';
       requestBtn.className = 'ng-btn primary';
       requestBtn.style.justifyContent = 'center';
-      requestBtn.textContent = tr('🎭 派发主控 · 2.5D 拆层与绑骨', '🎭 Dispatch Live2D Layers & Rig to Master AI');
-      requestBtn.disabled = Boolean(hooks.session?.()?.isRequestingViews?.());
-      requestBtn.onclick = () => void hooks.requestGraphViews([node.id], {stage: 'views'});
+      const queued = live2dQueue.list().find(job => job.targetNodeIds.includes(node.id));
+      if (queued) {
+        requestBtn.disabled = queued.status !== 'queued';
+        requestBtn.textContent = requestBtn.disabled
+          ? tr('2.5D 正在派发…', 'Dispatching Live2D…')
+          : tr('已排队 · 取消 2.5D 任务', 'Queued · Cancel Live2D');
+        requestBtn.onclick = () => live2dQueue.cancel(queued.id);
+      } else {
+        requestBtn.textContent = canDispatchLive2D() && !live2dQueue.list().length
+          ? tr('🎭 派发主控 · 2.5D 拆层与绑骨', '🎭 Dispatch Live2D Layers & Rig to Master AI')
+          : tr('排队 · 2.5D 拆层与绑骨', 'Queue Live2D Layers & Rig');
+        requestBtn.onclick = () => void requestLive2D([node.id]);
+      }
 
       summaryCard.dataset.compactKeep = requestBtn.dataset.compactKeep = '1';
       body.append(topRow, dimRow, optsBox, hintField, summaryCard, requestBtn);
@@ -7952,6 +8005,7 @@ export function initNodeCanvas(hooks) {
   }
 
   function render() {
+    live2dQueue.discardOtherProjects();
     agentReference?.sync();
     if (!flowPanel.hidden) void agentFlow.refresh();
     if (activeMode !== 'canvas' && nodesLayer.childElementCount > 0) {
@@ -9290,7 +9344,8 @@ export function initNodeCanvas(hooks) {
       if (mode === 'selected') ids = selectedLive2DTargets(g);
       else if (mode === 'live2d') ids = g.nodes.filter(n => isLive2DNodeType(n.type) && isAiPipelineNode(n)).map(n => n.id);
       else ids = selectAgyStageExecution(g, null, 'views').targets.map(n => n.id);
-      void hooks.requestGraphViews(ids, {stage: 'views'});
+      if (mode === 'hybrid') void hooks.requestGraphViews(ids, {stage: 'views'});
+      else void requestLive2D(ids);
       return;
     }
     hooks.openAutoProduction?.();
@@ -9355,7 +9410,13 @@ export function initNodeCanvas(hooks) {
     const g = currentGraph();
     const sourceId = g.nodes.find(n => n.type === 'source_image' && selectedNodeIds.has(n.id))?.id;
     const branch = planLive2DBranch(g, sourceId);
-    if (branch.changed && (hasAnyLockedNode() || agentBusy() || live2dBusyIds.size)) {
+    // The modeling host stages independent edits. Keep every existing node and
+    // locked input intact; only append the Live2D branch and its own input links.
+    const safeToStage = modelingBusy() && branch.graph.edges
+      .filter(e => !g.edges.includes(e))
+      .every(e => !isNodeLocked(e.toNode) && isLive2DNodeType(getNode(branch.graph, e.toNode)?.type))
+      && g.edges.every(e => branch.graph.edges.includes(e));
+    if (branch.changed && (live2dBusyIds.size || (!safeToStage && (hasAnyLockedNode() || agentBusy())))) {
       hooks.toast(tr('请等当前任务结束，再添加 Live2D 制作节点。', 'Wait for the active task to finish before adding Live2D nodes.'));
       return;
     }
@@ -9382,9 +9443,10 @@ export function initNodeCanvas(hooks) {
 
   function setWorkspaceMode(mode) {
     const prevMode = activeMode;
-    activeMode = (mode === 'viewport' || mode === 'viewport2d') ? mode : 'canvas';
+    const workshop = ['rig', 'motion', 'expression'].includes(mode);
+    activeMode = (workshop || mode === 'viewport' || mode === 'viewport2d') ? mode : 'canvas';
     const g = currentGraph();
-    g.activeWorkspace = activeMode;
+    if (!workshop) g.activeWorkspace = activeMode;
     document.body.classList.toggle('node-graph-active', activeMode === 'canvas');
     document.body.classList.toggle('viewport-3d-active', activeMode === 'viewport');
     document.body.classList.toggle('viewport-2d-active', activeMode === 'viewport2d');
@@ -9404,8 +9466,9 @@ export function initNodeCanvas(hooks) {
       closeQuickMenu();
       closeCtxMenu();
       if (activeMode === 'viewport2d') hooks.onEnterViewport2D?.();
-      else hooks.onEnterViewport?.();
+      else if (activeMode === 'viewport') hooks.onEnterViewport?.();
     }
+    hooks.workshopMode?.(activeMode);
   }
 
   modeBar.onclick = ev => {
@@ -9425,6 +9488,7 @@ export function initNodeCanvas(hooks) {
 
   const modUI = initModAndSystemUI({
     getProject: () => hooks.get().project,
+    onGroupChange: () => hooks.changed(),
     getSelectedNodeIds: () => [...selectedNodeIds],
     download: (blob, filename) => hooks.download?.(blob, filename),
     toast: msg => hooks.toast(msg),
@@ -9470,6 +9534,8 @@ export function initNodeCanvas(hooks) {
     resolveOverlaps: opts => resolveCanvasOverlaps(opts),
     setWorkspaceMode,
     openLive2DGraph,
+    getLive2DQueue: live2dQueue.list,
+    cancelLive2DJob: live2dQueue.cancel,
     getWorkspaceMode: () => activeMode,
   };
 }

@@ -2758,10 +2758,14 @@ export async function handleNodeGraphRequest(req, res, pathname) {
             rigNode.data.manifestDoc = manifestDoc;
           }
           pruneUnusedGraphDocuments(p, files);
-          const activePath = await findActiveSessionProjectPath(p.id);
-          if (activePath) {
-            const packed = await packProject(p, files);
-            await atomicWrite(activePath, Buffer.from(packed.bytes));
+          // Standalone Live2D audits contain only the selected branch. Their
+          // caller checks that branch before merging the audit and manifest.
+          if (req.headers['x-live2d-snapshot'] !== '1') {
+            const activePath = await findActiveSessionProjectPath(p.id);
+            if (activePath) {
+              const packed = await packProject(p, files);
+              await atomicWrite(activePath, Buffer.from(packed.bytes));
+            }
           }
         }
 

@@ -8,6 +8,9 @@ import {zipStoreBytes} from '../public/mgem-project.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const stages=MASTER_CANONICAL_SCHEMA.$defs.stage.enum;
+// Workshop planners consume advisory skills only. These are not modeling
+// stages and must never become implicit stages in a production plan.
+export const workshopStages=['rigging','motion'];
 const enums={
   assetCategory:['character','prop','building','weapon','vehicle'],
   topology:['auto','quad'],surfaceType:['organic','hard_surface']
@@ -119,7 +122,7 @@ export function normalizeSkill(raw,source) {
   key(meta.skillId);
   if (meta.groupId!==undefined) key(meta.groupId);
   guard(!/[\r\n]|\$\{|\{\{/.test(text(meta.title,200)));
-  meta.stage=choices(meta.stage,stages);
+  meta.stage=choices(meta.stage,meta.kind==='experience'?[...stages,...workshopStages]:stages);
   if (meta.appliesWhen!==undefined) {
     closed(meta.appliesWhen,Object.keys(enums));
     meta.appliesWhen=Object.fromEntries(Object.entries(meta.appliesWhen).map(([k,v])=>[k,choices(v,enums[k])]));

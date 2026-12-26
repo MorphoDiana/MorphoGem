@@ -15,6 +15,8 @@ const ALL_STAGES = [
   ['assembly', '整模装配', 'Assembly'],
   ['final', '成品验收', 'Final'],
   ['lowpoly', '低模派生', 'Low-Poly'],
+  ['rigging', '角色绑定 · Agent 经验', 'Character rig · Agent guidance'],
+  ['motion', '动作编排 · Agent 经验', 'Motion · Agent guidance'],
 ];
 
 const ASSET_CATEGORIES = [
@@ -104,7 +106,8 @@ export function mountSkillManagerPane(container, hooks = {}) {
     try {
       const proj = hooks.getProject?.();
       const q = [];
-      if (state.activeGroupId) q.push(`groupId=${encodeURIComponent(state.activeGroupId)}`);
+      // The selected group is scoped to this project. A cached group from a
+      // previous project must not determine the inventory shown after a switch.
       if (proj?.id) q.push(`projectId=${encodeURIComponent(proj.id)}`);
       const data = await callSkillsApi(null, q.join('&'));
       state.activeGroupId = data.activeGroupId || state.activeGroupId || 'default-studio';
@@ -623,7 +626,10 @@ export function mountSkillManagerPane(container, hooks = {}) {
         const diff = await callSkillsApi({action: 'select-group', groupId: groupSel.value});
         state.activeGroupId = diff.activeGroupId || groupSel.value;
         const proj = hooks.getProject?.();
-        if (proj) proj.projectGroupId = state.activeGroupId;
+        if (proj) {
+          proj.projectGroupId = state.activeGroupId;
+          hooks.onGroupChange?.();
+        }
         const diffNote = (diff.added?.length || diff.removed?.length)
           ? tr(`（新增适用 ${diff.added?.length || 0} 条 / 移除 ${diff.removed?.length || 0} 条，仅影响新计划）`, ` (+${diff.added?.length || 0} / -${diff.removed?.length || 0}, applies to new plans only)`)
           : tr('（仅影响新计划）', ' (applies to new plans)');
@@ -692,6 +698,12 @@ export function mountSkillManagerPane(container, hooks = {}) {
         try {
           await callSkillsApi({action: 'save-group', groupId: gid, name: gname, setActive: true});
           state.activeGroupId = gid;
+          const proj = hooks.getProject?.();
+          if (proj) {
+            proj.projectGroupId = gid;
+            hooks.onGroupChange?.();
+          }
+          window.dispatchEvent(new CustomEvent('morphogem-skills-changed'));
           state.creatingGroup = false;
           await refresh();
         } catch (err) {

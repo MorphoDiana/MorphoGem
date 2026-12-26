@@ -5,7 +5,7 @@
 
 import { unzipSync } from './vendor/fflate.module.js';
 import { LIVE2D_STUDIO_I18N, onLocaleChange, tr } from './i18n.mjs';
-import { packProject, sha256 } from './mgem-project.mjs';
+import { captureLive2D } from './live2d-workshop.mjs';
 import { connectedLive2DRigNode, ensureNodeGraph, registerGraphDocument } from './node-graph.mjs';
 import {
   auditRigDocument,
@@ -2240,48 +2240,38 @@ export function initViewport2D(hooks = {}) {
     let savedInProject = false;
     if (project && files instanceof Map && !userLoadedCustom) {
       const g = ensureNodeGraph(project);
-      const nodes = g.nodes || [];
-      const rigNode = (activeProjectSource?.nodeId
-        ? nodes.find(n => n.id === activeProjectSource.nodeId && n.type === 'live2d_rig')
-        : null)
-        || connectedLive2DRigNode(g)?.rigNode
-        || nodes.find(n => n.type === 'live2d_rig')
-        || null;
+      const rigNode = connectedLive2DRigNode(g, activeProjectSource?.nodeId)?.rigNode;
 
       if (rigNode) {
-        rigNode.data ??= {};
-        const rigPath = activeProjectSource?.rigPath || rigNode.data.rigDoc?.path || rigNode.data.rigFile?.path || '';
-        if (rigPath) {
-          const digest = await sha256(rigBytes);
-          files.set(rigPath, rigBytes);
-          if (rigNode.data.rigDoc && typeof rigNode.data.rigDoc === 'object') {
-            rigNode.data.rigDoc.sha256 = digest;
+        // Stage first, then commit only this rig against its current branch. A
+        // duplicated character can still refer to the original document.
+        const snapshot = captureLive2D(hooks.get, rigNode.id, () => destroyed);
+        const pending = {documents: []}, stagedFiles = new Map();
+        const source = activeBundle;
+        const current = () => {
+          const lock = hooks.session?.()?.getNodeLockState?.();
+          if (lock?.active && lock.lockedNodeIds?.includes(rigNode.id)) throw Error(tr('当前角色正在绑骨，请稍后保存。', 'This rig is being built. Save when it finishes.'));
+          const live = snapshot.check();
+          if (activeBundle !== source || (activeProjectSource && findProjectLive2DSource(live.project, live.files)?.stamp !== lastProjectStamp)) {
+            throw Error(tr('当前皮套已更新，请重新加载。', 'The avatar changed. Reload it before saving.'));
           }
-          if (rigNode.data.rigFile && typeof rigNode.data.rigFile === 'object') {
-            rigNode.data.rigFile.sha256 = digest;
-          }
-          const docs = Array.isArray(project.documents) ? project.documents : [];
-          const docRec = docs.find(d => d.path === rigPath);
-          if (docRec) docRec.sha256 = digest;
-          else {
-            project.documents ??= [];
-            project.documents.push({ path: rigPath, sha256: digest });
-          }
-          const updatedFound = findProjectLive2DSource(project, files);
-          if (updatedFound) lastProjectStamp = updatedFound.stamp;
-          savedInProject = true;
-        } else if (typeof registerGraphDocument === 'function') {
-          const newDoc = await registerGraphDocument(project, files, 'rig.json', rigBytes, `live2d-rig-${rigNode.id}`);
-          rigNode.data.rigDoc = newDoc;
-          activeProjectSource = { ...(activeProjectSource || {}), nodeId: rigNode.id, kind: 'rig_file', rigPath: newDoc.path };
-          const updatedFound = findProjectLive2DSource(project, files);
-          if (updatedFound) lastProjectStamp = updatedFound.stamp;
-          savedInProject = true;
+          return live;
+        };
+        current();
+        const newDoc = await registerGraphDocument(pending, stagedFiles, 'rig.json', rigBytes, `live2d-rig-${rigNode.id}`);
+        const live = current();
+        live.project.documents.push(...pending.documents);
+        live.files.set(newDoc.path, rigBytes);
+        const data = live.rigNode.data ??= {};
+        data.rigDoc = newDoc;
+        if (data.rigFile?.path) data.rigFile = {...newDoc};
+        if (data.rig && typeof data.rig === 'object') {
+          data.rig = JSON.parse(dec.decode(rigBytes));
         }
-        if (rigNode.data.rig && typeof rigNode.data.rig === 'object') {
-          rigNode.data.rig = structuredClone(activeBundle.rig);
-          savedInProject = true;
-        }
+        activeProjectSource = { nodeId: rigNode.id, kind: 'rig_file', rigPath: newDoc.path };
+        const updatedFound = findProjectLive2DSource(live.project, live.files);
+        if (updatedFound) lastProjectStamp = updatedFound.stamp;
+        savedInProject = true;
       }
     }
 
@@ -2560,7 +2550,9 @@ export function initViewport2D(hooks = {}) {
         8000
       );
 
-      const packed = await packProject(project, files);
+      const snapshot = captureLive2D(hooks.get, targetNodeId, () => destroyed);
+      const packed = await snapshot.pack();
+      snapshot.check();
       const res = await fetch('/api/node-graph/live2d/export-vts', {
         method: 'POST',
         headers: {
@@ -2592,6 +2584,7 @@ export function initViewport2D(hooks = {}) {
       }
 
       const zipBlob = await res.blob();
+      snapshot.check();
       const safeName = (project.name || activeBundle?.rig?.name || 'character')
         .replace(/[\\/:*?"<>|\x00-\x1f\s]+/g, '_')
         .slice(0, 48) || 'character';
@@ -2993,7 +2986,7 @@ export function initViewport2D(hooks = {}) {
     rebuildLayerListOnly();
   };
 
-  saveRigTweaksBtn.onclick = () => void saveRigTweaksToProject({ silent: false });
+  saveRigTweaksBtn.onclick = () => void saveRigTweaksToProject({ silent: false }).catch(err => notify(err.message || String(err), 4800));
 
   // Live Layer Depth / Pivot / ZIndex Tweak Controls (instant 60fps feedback)
   const applyLayerTweak = ({ resort = false } = {}) => {
@@ -3264,7 +3257,7 @@ export function initViewport2D(hooks = {}) {
     }
 
     try {
-      let rigObj = found.rig;
+      let rigObj = structuredClone(found.rig);
       let baseDir = found.baseDir || '';
       if (found.kind === 'rig_file') {
         rigObj = JSON.parse(dec.decode(found.rigBytes));
@@ -3280,6 +3273,8 @@ export function initViewport2D(hooks = {}) {
         audit: found.audit,
         sourceLabel: found.label,
       });
+      const newest = hooks.get?.();
+      if (destroyed || newest?.project?.id !== project.id || findProjectLive2DSource(newest.project, newest.files)?.stamp !== found.stamp) return;
       userLoadedCustom = false;
       activeProjectSource = {
         nodeId: found.nodeId,

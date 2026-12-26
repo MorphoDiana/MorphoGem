@@ -37,6 +37,10 @@ import {initViewport3D} from './viewport-3d.mjs';
 import {initViewport2D} from './viewport-2d.mjs';
 import {initAgySessionsUI} from './agy-sessions-ui.mjs';
 import {showProductionDialog} from './automatic-production.mjs';
+import {createLive2DOperations} from './live2d-workshop.mjs';
+import {initWorkshops} from './workshops.mjs';
+import {mergeLibrary, pruneLibrary} from './workshop-assets.mjs';
+import {saveDraft, clearDraft, recoverDraft, getDraft} from './workshop-drafts.mjs';
 
 const UI_STRINGS = {
   menuFile: ['文件', 'File'],
@@ -206,6 +210,41 @@ let hasUnsavedLocalEdits = false;
 let externalSyncPromise = null;
 let projectRevision = 0;
 let switchingProject = false;
+let workshops = null;
+let draftPending = false;
+let waitingForAgentSync = false;
+let stagingDraft = null;
+
+function isModelingBusy() {
+  return viewsRequestInFlight || waitingForAgentSync || state.lockState.active || !!agyUiCtrl?.getSessionsState?.()?.running;
+}
+
+async function stageWhileBusy() {
+  const id = state.project.id;
+  if (hasUnsavedLocalEdits) {
+    draftPending = true;
+    const pending = saveDraft(state.project, state.files, lastSyncedProjectSnap);
+    stagingDraft = pending;
+    try { await pending; }
+    finally { if (stagingDraft === pending) stagingDraft = null; }
+    if (state.project.id === id && draftPending) setSaveBadge('idle', tr('已暂存 · 等待合并','Staged · waiting to merge'));
+  }
+}
+
+async function restoreWorkshopDraft() {
+  const id = state.project.id;
+  const draft = await getDraft(id);
+  if (!draft || state.project.id !== id) return;
+  if (!window.confirm(tr('检测到未合并的工坊草稿，恢复角色资产和 Live2D 修改？',
+    'Restore staged character assets and Live2D edits from the previous session?'))) return;
+  const restored = await recoverDraft(state.project, state.files, draft);
+  validateProject(restored.project);
+  if (state.project.id !== id) return;
+  Object.assign(state, restored);
+  draftPending = true;
+  canvasCtrl.render();
+  scheduleSave();
+}
 
 function projectToken() {
   return {id: state.project.id, revision: projectRevision};
@@ -263,8 +302,9 @@ function hasAnyNodeOutput(n) {
   return false;
 }
 
-async function flushSaveNow() {
+async function flushSaveNow(preflight = false) {
   if (savingPromise) return savingPromise;
+  if (!preflight && isModelingBusy()) return stageWhileBusy();
   const pending = drainSaves();
   savingPromise = pending;
   try {
@@ -280,6 +320,9 @@ async function flushSaveNow() {
 
 async function drainSaves() {
   if (externalSyncPromise) await externalSyncPromise;
+  // Let the last local write finish before clearing its IndexedDB record. A
+  // failed draft write still leaves the complete in-memory edits to save.
+  if (stagingDraft) await stagingDraft.catch(() => {});
   do {
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -288,7 +331,14 @@ async function drainSaves() {
     // A change during packing or either HTTP request needs its own acknowledged write.
     hasUnsavedLocalEdits = revision !== projectRevision;
   } while (hasUnsavedLocalEdits);
-  setSaveBadge('saved');
+  if (draftPending) {
+    draftPending = false;
+    // The server has already acknowledged the merge. A blocked local store
+    // must not leave the queue waiting for another project write.
+    try { await clearDraft(state.project.id); }
+    catch (err) { console.warn('Could not remove the merged workshop draft:', err); }
+  }
+  if (!hasUnsavedLocalEdits) setSaveBadge('saved');
 }
 
 async function saveSnapshot() {
@@ -510,6 +560,11 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
       // Share the pruning traversal for Live2D layers, rigs, lighting, and historical
       // audit boards. Reconcile unchanged nodes too, without replacing local-only files.
       const referenced = collectReferencedGraphPaths(liveGraph);
+      if (state.project.workshop || baseProj?.workshop || diskProj.workshop) {
+        mergeLibrary(state.project,baseProj,diskProj);
+        pruneLibrary(state.project,state.files);
+        for (const item of state.project.workshop.assets) referenced.add(item.path);
+      }
       const documents = state.project.documents ??= [];
       const byPath = new Map(documents.map(doc => [doc.path, doc]));
       for (const doc of diskProj.documents) {
@@ -525,6 +580,7 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
         }
       }
       pruneUnusedGraphDocuments(state.project, state.files);
+      workshops?.sync();
       if (diskSha) {
         lastSyncedDiskSha256 = diskSha;
         if (state.activeMeta) state.activeMeta.sha256 = diskSha;
@@ -588,6 +644,26 @@ async function syncExternalDiskChangesFromServer({sessionData = null, fromSaveCo
   return externalSyncPromise;
 }
 
+// A completed HTTP request alone does not mean the local project contains
+// the result. Hold pending edits and queued dispatches until a confirmed read.
+async function syncAgentResult() {
+  waitingForAgentSync = true;
+  if (externalSyncPromise) await externalSyncPromise;
+  const data = await fetch('/api/session', {cache: 'no-store'})
+    .then(res => res.ok ? res.json() : null).catch(() => null);
+  const synced = data?.active?.id === state.project.id && await syncExternalDiskChangesFromServer({sessionData: data});
+  waitingForAgentSync = !synced;
+  await agyUiCtrl?.refreshSessions?.();
+  if (!synced) {
+    setSaveBadge('idle', tr('等待工程同步', 'Waiting for project sync'));
+    showToast(tr('暂未读取到最新工程。将自动重试同步，已排队的任务会继续等待。',
+      'Could not read the latest project. Sync will retry before queued jobs start.'), 5000);
+  } else if (draftPending || hasUnsavedLocalEdits) {
+    setSaveBadge('idle', tr('等待合并本地修改', 'Waiting to merge edits'));
+  }
+  return synced;
+}
+
 async function handleSessionSnapshot(data) {
   if (switchingProject || !data || typeof data !== 'object') return;
   if (data.active && data.active.id !== state.project.id) return;
@@ -602,12 +678,25 @@ async function handleSessionSnapshot(data) {
   );
   const reqCompleted = Boolean(req?.status === 'completed' && req.projectId === state.project.id);
 
-  if ((diskChanged || reqCompleted) && !savingPromise) {
-    await syncExternalDiskChangesFromServer({sessionData: data});
+  const retryResult = waitingForAgentSync && !viewsRequestInFlight && !externalSyncPromise && data.active?.id === state.project.id;
+  if ((diskChanged || reqCompleted || retryResult) && !savingPromise) {
+    const synced = await syncExternalDiskChangesFromServer({sessionData: data});
+    if (retryResult && synced) {
+      waitingForAgentSync = false;
+      canvasCtrl.render();
+    } else if (reqCompleted && !synced && !viewsRequestInFlight) {
+      waitingForAgentSync = true;
+    }
     return;
   }
   if ('request' in data) {
+    const wasLocked = state.lockState.active;
     updateLockStateFromRequest(req || null);
+    // On cancel/unlock, flush the staged revision as soon as the host releases
+    // it. Completed jobs follow the verified disk merge path above.
+    if (wasLocked && !isModelingBusy() && hasUnsavedLocalEdits && !savingPromise && !externalSyncPromise) {
+      await flushSaveNow().catch(reportError);
+    }
   }
 }
 
@@ -616,6 +705,14 @@ async function pollSessionStatus() {
   if (pollBusy) return;
   pollBusy = true;
   try {
+    // A dropped completion event can leave a stale "running" snapshot. Only
+    // ask again while the renderer has no in-flight job of its own.
+    if (!viewsRequestInFlight && agyUiCtrl?.getSessionsState?.()?.running) {
+      const sessions = await agyUiCtrl.refreshSessions({withMasterStatus: false});
+      // A stopped background session can still have written to disk. Close the
+      // gap between refreshing the AI session and reading the finished archive.
+      if (sessions && !sessions.running) waitingForAgentSync = true;
+    }
     const res = await fetch('/api/session', {cache: 'no-store'});
     if (!res.ok) return;
     const data = await res.json();
@@ -651,7 +748,7 @@ window.addEventListener('beforeunload', () => {
 });
 
 setInterval(() => {
-  if (state.lockState.active || document.visibilityState !== 'hidden') {
+  if (isModelingBusy() || document.visibilityState !== 'hidden') {
     void pollSessionStatus();
   }
 }, 2200);
@@ -774,18 +871,6 @@ async function runLocalLookdevOp(nodeId, endpoint, busyZh, busyEn, onSuccessToas
   }
 }
 
-async function postLive2DArchive(url, nodeId, token) {
-  requireCurrentProject(token);
-  await flushSaveNow();
-  requireCurrentProject(token);
-  const packed = await packProject(state.project, state.files);
-  requireCurrentProject(token, packed.project);
-  return fetch(url, {
-    method: 'POST',
-    headers: {'Content-Type': 'application/octet-stream', 'X-Node-Id': nodeId},
-    body: packed.bytes,
-  });
-}
 
 // Hash generated documents off-project. An edit or switch during an async operation
 // must not leave partial Live2D assets in the active project or its next autosave.
@@ -815,6 +900,7 @@ const hooks = {
     nameInput.value = state.project.name || '';
     scheduleSave();
   },
+  workshopMode: mode => workshops?.modeChanged(mode),
   commit: async (nextProject, nextFiles) => {
     requireCurrentProject({id: nextProject?.id, revision: projectRevision});
     markEdited();
@@ -844,7 +930,7 @@ const hooks = {
     const token = projectToken();
     viewsRequestInFlight = true;
     try {
-      if (savingPromise || saveTimer || hasUnsavedLocalEdits) await flushSaveNow();
+      if (savingPromise || saveTimer || hasUnsavedLocalEdits) await flushSaveNow(true);
       requireCurrentProject(token);
       const res = await fetch('/api/agy/low-poly',{
         method:'POST', headers:{'Content-Type':'application/json'},
@@ -887,65 +973,11 @@ const hooks = {
   },
   onEnterViewport2D: () => syncViewport2D(),
   onLeaveViewport2D: () => viewport2DCtrl?.pause(),
-  auditLive2DRig: async (rigNodeId = '') => {
-    const g = ensureNodeGraph(state.project);
-    const token = projectToken();
-    const rigNode = connectedLive2DRigNode(g, rigNodeId || null)?.rigNode;
-    if (!rigNode) {
-      throw Error(tr('画布中尚未找到「2.5D 绑骨」节点。', 'No 2.5D Rig node found on the canvas.'));
-    }
-    showToast(tr('🔍 正在运行 11 项 Live2D Cubism 自动审计…', '🔍 Running 11-point Live2D Cubism audit...'), 6000);
-    const res = await postLive2DArchive('/api/node-graph/live2d/audit', rigNode.id, token);
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.ok) {
-      throw Error(data.error || `Audit failed (${res.status})`);
-    }
-    const docs = stageLive2DDocuments();
-    const manifestDoc = data.manifest
-      ? await docs.register('manifest.json', new TextEncoder().encode(JSON.stringify(data.manifest, null, 2)), `live2d-manifest-${rigNode.id}`)
-      : null;
-    docs.publish(token);
-    rigNode.data.audit = data.audit || null;
-    if (manifestDoc) rigNode.data.manifestDoc = manifestDoc;
-    canvasCtrl?.render?.();
-    syncViewport2D();
-    await flushSaveNow();
-    const score = data.audit?.score ?? '--';
-    showToast(tr(`✓ 2.5D 绑定审计完成：${score}/100 分`, `✓ 2.5D rig audit finished: ${score}/100`), 4800);
-    return data;
-  },
-  exportLive2DAssets: async (exportNodeId = '') => {
-    const token = projectToken();
-    const g = ensureNodeGraph(state.project);
-    const conn = connectedLive2DRigNode(g, exportNodeId || null);
-    const targetNodeId = exportNodeId || conn?.exportNode?.id || conn?.rigNode?.id || '';
-    if (!targetNodeId) {
-      throw Error(tr('当前项目尚未包含已绑定的 2.5D 皮套节点。', 'No rigged 2.5D avatar node found in the current project.'));
-    }
-    showToast(tr('⏳ 正在打包 Live2D Cubism 分组 PSD 与完整 2.5D 资产包…', '⏳ Packing Live2D Cubism grouped PSD & 2.5D asset bundle...'), 10000);
-    const res = await postLive2DArchive('/api/node-graph/live2d/export-psd', targetNodeId, token);
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw Error(err.error || `Cubism PSD export failed (${res.status})`);
-    }
-    const zipBlob = await res.blob();
-    requireCurrentProject(token);
-    const safeName = (state.project.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim() || 'character';
-    triggerDownload(zipBlob, `${safeName}-live2d-cubism.zip`);
-    const expNode = conn?.exportNode;
-    if (expNode) {
-      markEdited();
-      expNode.data.exportRecord = {
-        sourceStamp: nodeInputStamp(g, expNode.id),
-        exportedAt: new Date().toISOString(),
-        psdFilename: `${safeName}-cubism.psd`,
-        auditScore: conn?.rigNode?.data?.audit?.score ?? null,
-      };
-      canvasCtrl?.render?.();
-      await flushSaveNow();
-    }
-    showToast(tr(`✓ 已成功导出 Cubism PSD 与皮套包 ${safeName}-live2d-cubism.zip！`, `✓ Exported ${safeName}-live2d-cubism.zip!`), 5200);
-  },
+  ...createLive2DOperations({
+    get: () => ({project: state.project, files: state.files}),
+    isSwitching: () => switchingProject, download: triggerDownload, toast: showToast,
+    changed: () => { hooks.changed(); canvasCtrl.render(); syncViewport2D(); },
+  }),
   exportLive2DPsd: async () => hooks.exportLive2DAssets(''),
   capture3DMultiView: async () => {
     let token = projectToken();
@@ -1130,6 +1162,9 @@ const hooks = {
   },
   session: () => ({
     getNodeLockState: () => state.lockState,
+    isModelingBusy,
+    canDispatchLive2D: () => !switchingProject && !isModelingBusy() && !externalSyncPromise &&
+      !savingPromise && !draftPending && !hasUnsavedLocalEdits,
     isRequestingViews: () => viewsRequestInFlight,
     reopenPromptDialog: () => {
       if (agyUiCtrl) {
@@ -1195,13 +1230,14 @@ const hooks = {
     maxGoalRounds = undefined,
     freshWorkers = undefined,
   } = {}) => {
-    if (viewsRequestInFlight) {
+    if (isModelingBusy()) {
       if (refinement) throw Error(tr('已有任务正在运行','A task is already running'));
       showToast(tr('主控会话正在执行调度，请稍候或先点击停止', 'Master Studio session is already running.'));
       return;
     }
     viewsRequestInFlight = true;
     canvasCtrl?.render?.();
+    let dispatched = false;
     try {
       await pollSessionStatus();
       const validIntent = AGY_STAGE_IDS.includes(intentStage) ? intentStage : null;
@@ -1281,7 +1317,7 @@ const hooks = {
       if (autoProduction) {
         if (!useBlenderAgent || switchingProject || autoProduction.projectId!==state.project.id || canvasCtrl.agentInputPending())
           throw Error(tr('请等图片保存后在当前工程重新开始。','Wait for images to save and start in the current project.'));
-        if (savingPromise || saveTimer || hasUnsavedLocalEdits) await flushSaveNow();
+        if (savingPromise || saveTimer || hasUnsavedLocalEdits) await flushSaveNow(true);
         if (switchingProject || hasUnsavedLocalEdits || autoProduction.projectId!==state.project.id)
           throw Error(tr('当前工程已变更，请重新打开全自动建模。','Project changed. Reopen automatic modeling.'));
       } else if (resumeTaskId) {
@@ -1290,8 +1326,9 @@ const hooks = {
         }
       } else if (!refinement) {
         pruneUnusedGraphDocuments(state.project, state.files);
+        const revision = projectRevision;
         packed = await packProject(state.project, state.files);
-        hasUnsavedLocalEdits = false;
+        hasUnsavedLocalEdits = revision !== projectRevision;
         lastSavedDocsKey = computeProjectDocsKey(packed.project);
         recordSyncedSnapshot(packed.project);
       } else if (!useBlenderAgent || refinement.projectId !== state.project.id || switchingProject || hasUnsavedLocalEdits) {
@@ -1313,6 +1350,7 @@ const hooks = {
       if (useBlenderAgent) headers['x-blender-agent'] = '1';
       if (forceNewSession) headers['X-Force-New'] = '1';
 
+      dispatched = true;
       const res = await fetch('/api/agy/master/run', autoProduction ? {
         method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({autoProduction,userMessage:trimmedMsg,blenderAgent:true,locale:getLocale(),goalMode:true,forceNewSession:true}),
@@ -1335,12 +1373,7 @@ const hooks = {
       }
 
       if (data.session?.lastPrompt) state.lastPromptText = data.session.lastPrompt;
-      const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
-      await syncExternalDiskChangesFromServer({sessionData: sessJson});
-      await fetch('/api/session/ack', {method: 'POST'}).catch(() => {});
-      updateLockStateFromRequest(null);
-      await agyUiCtrl?.refreshSessions?.();
-      setSaveBadge('saved');
+      if (!await syncAgentResult()) return;
       const rounds = data.goalRoundsRan || 1;
       const status = data.goalStatus || 'completed';
       if (status === 'tripo_auth_required') {
@@ -1363,9 +1396,7 @@ const hooks = {
       showToast(statuses[status] || tr(`✓ 执行完成（状态：${status}）`, `✓ Finished (${status})`), 5000);
     } catch (err) {
       setSaveBadge('idle');
-      const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
-      await syncExternalDiskChangesFromServer({sessionData: sessJson}).catch(() => {});
-      await agyUiCtrl?.refreshSessions?.();
+      if (dispatched) await syncAgentResult().catch(reportError);
       showToast(err?.message || String(err), 5200);
       if (refinement) throw err;
     } finally {
@@ -1374,12 +1405,13 @@ const hooks = {
     }
   },
   runAgyStage: async (stageId = null, targetNodeIds = null, options = {}) => {
-    if (viewsRequestInFlight) {
+    if (isModelingBusy()) {
       showToast(tr('已有 agy 会话任务正在执行，请稍候或先点击停止', 'An agy session run is already in progress.'));
       return;
     }
     viewsRequestInFlight = true;
     canvasCtrl?.render?.();
+    let dispatched = false;
     try {
       await pollSessionStatus();
       const g = ensureNodeGraph(state.project);
@@ -1460,8 +1492,9 @@ const hooks = {
       agyUiCtrl?.openDrawer?.(selection.stage);
       setSaveBadge('saving', tr('正在调度 agy 会话…', 'Launching agy session...'));
       pruneUnusedGraphDocuments(state.project, state.files);
+      const revision = projectRevision;
       const packed = await packProject(state.project, state.files);
-      hasUnsavedLocalEdits = false;
+      hasUnsavedLocalEdits = revision !== projectRevision;
       lastSavedDocsKey = computeProjectDocsKey(packed.project);
       recordSyncedSnapshot(packed.project);
 
@@ -1480,6 +1513,7 @@ const hooks = {
         headers['X-Force-New'] = '1';
       }
 
+      dispatched = true;
       const res = await fetch('/api/agy/run-stage', {
         method: 'POST',
         headers,
@@ -1498,21 +1532,14 @@ const hooks = {
       if (data.session?.lastPrompt) {
         state.lastPromptText = data.session.lastPrompt;
       }
-      const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
-      await syncExternalDiskChangesFromServer({sessionData: sessJson});
-      await fetch('/api/session/ack', {method: 'POST'}).catch(() => {});
-      updateLockStateFromRequest(null);
-      await agyUiCtrl?.refreshSessions?.();
-      setSaveBadge('saved');
+      if (!await syncAgentResult()) return;
       showToast(
         tr(`✓ 「${selection.stage}」独立 agy 会话本轮执行完成！`, `✓ [${selection.stage}] isolated agy session finished!`),
         4200
       );
     } catch (err) {
       setSaveBadge('idle');
-      const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
-      await syncExternalDiskChangesFromServer({sessionData: sessJson}).catch(() => {});
-      await agyUiCtrl?.refreshSessions?.();
+      if (dispatched) await syncAgentResult().catch(reportError);
       showToast(err?.message || String(err), 5200);
     } finally {
       viewsRequestInFlight = false;
@@ -1520,16 +1547,18 @@ const hooks = {
     }
   },
   runAgyClosedLoop: async targetNodeId => {
-    if (viewsRequestInFlight) {
+    if (isModelingBusy()) {
       showToast(tr('已有 agy 会话任务正在执行，请稍候或先点击停止', 'An agy session run is already in progress.'));
       return;
     }
     viewsRequestInFlight = true;
     canvasCtrl?.render?.();
+    let dispatched = false;
     try {
-      await flushSaveNow();
+      await flushSaveNow(true);
       agyUiCtrl?.openDrawer?.('master');
       setSaveBadge('saving', tr('正在运行每次新会话 Goal 闭环…', 'Running fresh-session closed loop...'));
+      dispatched = true;
       const res = await fetch('/api/agy/run-closed-loop', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -1544,12 +1573,7 @@ const hooks = {
         }
         throw Error(data.error || `Closed loop failed (${res.status})`);
       }
-      const sessJson = await fetch('/api/session').then(r => (r.ok ? r.json() : null)).catch(() => null);
-      await syncExternalDiskChangesFromServer({sessionData: sessJson});
-      await fetch('/api/session/ack', {method: 'POST'}).catch(() => {});
-      updateLockStateFromRequest(null);
-      await agyUiCtrl?.refreshSessions?.();
-      setSaveBadge('saved');
+      if (!await syncAgentResult()) return;
       const scoreTrail = Array.isArray(data.history) && data.history.length > 1
         ? data.history.filter(h => h.score != null).map(h => `${h.score}%`).join(' → ')
         : '';
@@ -1562,8 +1586,7 @@ const hooks = {
       );
     } catch (err) {
       setSaveBadge('idle');
-      await syncExternalDiskChangesFromServer().catch(() => {});
-      await agyUiCtrl?.refreshSessions?.();
+      if (dispatched) await syncAgentResult().catch(reportError);
       showToast(err?.message || String(err), 5200);
     } finally {
       viewsRequestInFlight = false;
@@ -1839,7 +1862,7 @@ const hooks = {
     }
   },
   isRigExporting: () => rigExportInFlight,
-  exportRiggedAssets: async (assemblyNodeId = '') => {
+  exportRiggedAssets: async (assemblyNodeId = '', onRigged = null) => {
     if (rigExportInFlight) {
       return;
     }
@@ -1908,6 +1931,7 @@ const hooks = {
       stopProgress();
       const safeName = (state.project.name || 'character').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim() || 'character';
       triggerDownload(zipBlob, `${safeName}-vrm-rigged.zip`);
+      if (typeof onRigged === 'function') void onRigged(zipBlob);
       if (rigEngine === 'offline' && !fallbackReason) {
         showToast(tr(`✓ 已使用本地 Blender 完成 VRM 绑骨并导出 ${safeName}-vrm-rigged.zip。`,
           `✓ Local Blender rigging complete. Exported ${safeName}-vrm-rigged.zip.`));
@@ -2088,6 +2112,7 @@ async function saveManually() {
   if (switchingProject) return;
   try {
     await flushSaveNow();
+    if (draftPending || hasUnsavedLocalEdits) return;
     showToast(tr('✓ 工程已保存', '✓ Project saved'), 1800);
   } catch (err) {
     reportError(err);
@@ -2200,7 +2225,7 @@ nameInput.onchange = () => {
 // until both the old project's final write and the new session are confirmed.
 async function switchProject(load, successMessage, {fresh = false, recent = false} = {}) {
   if (switchingProject) return;
-  if (state.lockState.active || viewsRequestInFlight) {
+  if (isModelingBusy()) {
     showToast(tr('请先结束当前 AI 任务再切换工程', 'Finish the active AI task before switching projects'));
     return;
   }
@@ -2223,6 +2248,7 @@ async function switchProject(load, successMessage, {fresh = false, recent = fals
     recordSyncedSnapshot(project, active.sha256);
     updateLockStateFromRequest(null);
     nameInput.value = project.name;
+    workshops?.reset();
     canvasCtrl.clearBlobUrls();
     if (fresh) canvasCtrl.setWorkspaceMode('canvas');
     canvasCtrl.render();
@@ -2395,6 +2421,15 @@ document.querySelector('#copyAiPromptBtn').onclick = async () => {
 document.querySelector('#cancelAiLockBtn').onclick = () => hooks.session().cancelActiveRequest();
 
 // --- Initial Session Restore ---
+workshops = initWorkshops({
+  hooks,canvas:canvasCtrl,agent:agyUiCtrl,isSwitching:()=>switchingProject,
+  taskState:()=>({busy:isModelingBusy(),lock:state.lockState,rigExportInFlight,draftPending}),
+});
+setInterval(()=>{
+  if (draftPending && !isModelingBusy() && !switchingProject && !savingPromise && !externalSyncPromise) {
+    void flushSaveNow().catch(reportError);
+  }
+},1000);
 async function bootstrap() {
   applyLocaleToDOM();
   try {
@@ -2434,7 +2469,8 @@ async function bootstrap() {
 
 switchingProject = true;
 document.body.inert = true;
-void bootstrap().catch(reportError).finally(() => {
+void bootstrap().then(restoreWorkshopDraft).catch(reportError).finally(() => {
   switchingProject = false;
   document.body.inert = false;
+  workshops.reset();
 });

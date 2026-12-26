@@ -1751,7 +1751,7 @@ app.whenReady().then(async () => {
         const ws = document.getElementById('nodeGraphWorkspace');
         const wsRect = ws ? ws.getBoundingClientRect() : { width: 0, height: 0 };
         const centerRect = document.getElementById('headerCenterSlot')?.getBoundingClientRect() || { left: 0, right: 0 };
-        const actionsFirstBtn = document.querySelector('.header-actions .hdr-btn')?.getBoundingClientRect() || { left: 9999 };
+        const actionsFirstBtn = document.querySelector('.header-actions')?.getBoundingClientRect() || { left: 9999 };
         const start=document.getElementById('ngRequestViews');
         start?.click();
         const auto=document.querySelector('#autoProductionDialog[open]');
@@ -1773,7 +1773,7 @@ app.whenReady().then(async () => {
           hasViewportSection: !!document.getElementById('viewport3DWorkspace'),
           nodeGraphActive: document.body.classList.contains('node-graph-active'),
           canvasVisibleHeight: Math.round(wsRect.height),
-          headerNoOverlap: centerRect.right <= actionsFirstBtn.left,
+          headerNoOverlap: centerRect.right <= actionsFirstBtn.left || centerRect.top >= actionsFirstBtn.bottom,
           renderedNodeCardsBefore: beforeCount,
           renderedNodeCardsAfterAdd: afterCount,
         };
@@ -2353,7 +2353,15 @@ app.whenReady().then(async () => {
         method: 'POST',
         headers: { host: new URL(workbenchSrv.url).host },
       });
-      await new Promise(r => setTimeout(r, 180));
+      // Settle edits staged under the lock before taking the baseline for
+      // the independent agent-write / user-rename race below.
+      await workbenchView.webContents.executeJavaScript(`(async () => {
+        for (let i=0;i<100;i++) {
+          if (document.querySelector('#saveStatusPill.saved') && !document.querySelector('#workshopJobs.is-busy')) return;
+          await new Promise(r=>setTimeout(r,50));
+        }
+        throw Error('Staged edits did not finish saving after session cancellation');
+      })()`);
       const preExtSess = await (await fetch(`${workbenchSrv.url}/api/session`, {
         headers: { host: new URL(workbenchSrv.url).host },
       })).json();
@@ -2518,6 +2526,27 @@ app.whenReady().then(async () => {
         }
       })()`);
 
+      wbCheck.characterWorkshop = await workbenchView.webContents.executeJavaScript(`(async () => {
+        const tab = name => document.querySelector('[data-ws-mode="'+name+'"]').click();
+        const ready = async selector => {
+          for(let i=0;i<80;i++){
+            if (document.querySelector('#workshopPlayer '+selector)) return true;
+            await new Promise(r=>setTimeout(r,50));
+          }
+          return false;
+        };
+        tab('motion');
+        const playable = await ready('canvas') && await ready('.mgcp-exports');
+        tab('rig');
+        const inspect = await ready('.mgcp-bone');
+        tab('expression');
+        const morphs = await ready('.mgcp-morph input[type=range]');
+        document.querySelector('#workshopJobs').click();
+        const tasks = !!document.querySelector('.mgw-tasks[open]');
+        document.querySelector('#workshopJobs').click();
+        tab('canvas');
+        return playable && inspect && morphs && tasks && document.getElementById('characterWorkshop').hidden;
+      })()`);
       const sessRes = await fetch(`${workbenchSrv.url}/api/session`, { headers: { host: new URL(workbenchSrv.url).host } });
       const sessJson = await sessRes.json();
       const smokeResult = {
@@ -2535,7 +2564,7 @@ app.whenReady().then(async () => {
       if (
         !wbCheck.hasModsBtn || !wbCheck.autoProductionOk || !wbCheck.agentFlowReadOnly || !wbCheck.live2DEntryOk ||
         wbCheck.canvasVisibleHeight < 300 ||
-        !wbCheck.headerNoOverlap ||
+        !wbCheck.headerNoOverlap || !wbCheck.characterWorkshop ||
         wbCheck.renderedNodeCardsAfterAdd <= wbCheck.renderedNodeCardsBefore ||
         wbCheck.deluxeTemplateNodes !== 16 ||
         !wbCheck.deluxeZeroOverlap ||

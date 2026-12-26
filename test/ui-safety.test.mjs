@@ -62,7 +62,7 @@ test('master request runs unified hybrid pipeline by default and handles tripo_a
     state: {}, viewsRequestInFlight: false, canvasCtrl: null, agyUiCtrl: null,
     pollSessionStatus: noop, setSaveBadge: noop, pruneUnusedGraphDocuments: noop,
     packProject: async () => ({}), computeProjectDocsKey: noop, recordSyncedSnapshot: noop,
-    syncExternalDiskChangesFromServer: noop, updateLockStateFromRequest: noop,
+    isModelingBusy: () => false, syncAgentResult: async () => true, projectRevision: 0,
     showToast: text => { toast = text; },
     fetch: async (url, options) => {
       if (url !== '/api/agy/master/run') return Response.json({});
@@ -100,7 +100,7 @@ test('flow feedback starts a direct refinement branch and never uploads the canv
   Object.assign(ctx, {
     state:{project:{id:'demo'}},switchingProject:false,hasUnsavedLocalEdits:false,viewsRequestInFlight:false,
     canvasCtrl:null,agyUiCtrl:null,pollSessionStatus:noop,setSaveBadge:noop,showToast:noop,
-    syncExternalDiskChangesFromServer:async()=>{},updateLockStateFromRequest:noop,
+    isModelingBusy: () => false, syncAgentResult: async () => true,
     fetch:async (url,options) => {
       if (url === '/api/agy/master/run') sent = options;
       return Response.json({goalStatus:'completed'});

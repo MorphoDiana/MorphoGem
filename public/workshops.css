@@ -1,0 +1,103 @@
+body.character-workshop-active #viewport3DWorkspace { display:none !important; }
+#characterWorkshop {
+  display:grid;
+  grid-template-columns:clamp(222px,19vw,280px) minmax(0,1fr);
+  height:100%;
+  background:var(--bg-deep);
+  font-size:12px;
+}
+#workshopPlayer { min-width:0; min-height:0; }
+#workshopLibrary {
+  background:var(--bg-surface);
+  border-right:1px solid var(--border-dark);
+  overflow:auto;
+  scrollbar-width:thin;
+}
+#workshopLibrary section, .mgw-preset form {
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+  padding:13px;
+  border-bottom:1px solid var(--border-dark);
+}
+#workshopLibrary h3, .mgw-preset h3 { margin:0 0 3px; font-size:13px; font-weight:600; }
+#workshopLibrary small,.mgw-tasks :is(small,p) {
+  color:#b5b5b5;
+  overflow-wrap:anywhere;
+  line-height:1.55;
+  font-size:11.5px;
+}
+.mgw-row { display:flex; gap:6px; min-width:0; }
+.mgw-row > * { min-width:0; flex:1; }
+.mgw-row > .narrow { flex:0 0 auto; }
+:is(#workshopLibrary,.mgw-tasks,.mgw-preset) :is(button,select,textarea,input) {
+  min-height:29px;
+  color:var(--text-main);
+  border:1px solid #474747;
+  border-radius:4px;
+  padding:5px 8px;
+  background:#191919;
+  font:inherit;
+  min-width:0;
+  max-width:100%;
+}
+:is(#workshopLibrary,.mgw-tasks,.mgw-preset) :is(button,select) {
+  cursor:pointer;
+  overflow:hidden;
+  white-space:nowrap;
+  text-overflow:ellipsis;
+}
+#workshopLibrary textarea { resize:vertical; line-height:1.5; }
+:is(#workshopLibrary,.mgw-tasks,.mgw-preset) button { background:#353535; }
+:is(#workshopLibrary,.mgw-tasks,.mgw-preset) button.primary { color:white; background:#375e96; border-color:#4974b5; }
+:is(#workshopLibrary,.mgw-tasks,.mgw-preset) button:disabled { opacity:.47; cursor:default; }
+:is(#workshopLibrary,.mgw-tasks,.mgw-preset) button:enabled:hover { filter:brightness(1.23); }
+.mgw-tasks,.mgw-preset {
+  color:var(--text-main);
+  background:var(--bg-panel);
+  border:1px solid var(--border-strong);
+  border-radius:7px;
+  box-shadow:0 10px 36px #0008;
+  padding:0;
+  width:340px;
+  font-size:12px;
+}
+.mgw-tasks {
+  position:fixed;
+  inset:calc(var(--header-h) + 6px) 12px auto auto;
+  z-index:1800;
+  width:min(394px,95vw);
+  max-height:calc(100vh - var(--header-h) - 24px);
+  margin:0;
+  scrollbar-width:thin;
+}
+.mgw-tasks p { margin:12px 15px; }
+.mgw-tasks :is(header,article) {
+  display:flex;
+  align-items:center;
+  gap:7px;
+  padding:12px 15px;
+  border-bottom:1px solid var(--border-dark);
+  flex-wrap:wrap;
+}
+.mgw-tasks header {
+  position:sticky;
+  top:0;
+  background:var(--bg-surface);
+  justify-content:space-between;
+  font-size:13px;
+  font-weight:600;
+}
+.mgw-tasks header button { font-size:12px; font-weight:400; }
+.mgw-tasks strong { flex:1; min-width:0; overflow-wrap:anywhere; }
+.mgw-tasks small { flex:0 0 100%; white-space:pre-wrap; }
+.mgw-tasks article span { color:#a5caff; font-variant-numeric:tabular-nums; }
+#workshopJobs.is-busy { color:#abd6fc; border-color:var(--accent-blue); }
+.studio-header .workspace-mode-btn { padding-inline:9px; }
+@media (max-width:1510px) {
+  :root { --header-h:70px; }
+  .studio-header { align-items:flex-start; }
+  .studio-header :is(.bl-topbar-left,.header-actions) { height:35px; }
+  .bl-topbar-left .header-center-slot { position:absolute; inset:auto auto 0 10px; height:35px; max-width:calc(100% - 20px); }
+  .studio-header .header-divider { display:none; }
+}

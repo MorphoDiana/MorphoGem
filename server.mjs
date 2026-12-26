@@ -30,6 +30,8 @@ import {createMcpHost} from './server/server-mcp-host.mjs';
 import {guard,publicError,MASTER_ERROR_CODES,parseFrame} from './scripts/master-schema.mjs';
 import {loadAllMods,handleModsRequest} from './server/server-mods.mjs';
 import {handleNodeGraphRequest} from './server/server-node-graph.mjs';
+import {createWorkshopJobs} from './server/server-workshop-jobs.mjs';
+import {workshopHandlers} from './server/workshop-planner.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, 'public');
@@ -81,16 +83,22 @@ export async function startMorphoGemServer({
   });
 
   const mcp=createMcpHost({active:()=>sessionMgr.getState().active,dispatch:agyMgr.externalMaster});
+  const workshops = createWorkshopJobs({sessionMgr,...workshopHandlers({
+    findAgy:findAgyCliExecutable,
+    // A queued job owns its original project identity even after the user opens
+    // another project. Re-read the original archive before submitting to AI.
+    archivedGroup:active=>archivedGroup(active,true),
+  })});
   let groupCache;
-  async function archivedGroup(active) {
+  async function archivedGroup(active,fresh=false) {
     if (!active?.path) return;
-    if (groupCache?.path===active.path && groupCache.sha256===active.sha256) return groupCache.id;
+    if (!fresh && groupCache?.path===active.path && groupCache.sha256===active.sha256) return groupCache.id;
     const bytes=await fs.readFile(active.path);
     const manifest=unzipSync(bytes,{filter:entry=>entry.name==='project.json'})['project.json'];
     const project=JSON.parse(new TextDecoder().decode(manifest));
     guard(project.id===active.id,'SCOPE_DENIED');
-    groupCache={path:active.path,sha256:active.sha256,id:project.projectGroupId};
-    return groupCache.id;
+    if (!fresh) groupCache={path:active.path,sha256:active.sha256,id:project.projectGroupId};
+    return project.projectGroupId;
   }
 
   const server = http.createServer(async (req, res) => {
@@ -105,6 +113,12 @@ export async function startMorphoGemServer({
     try {
       const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = decodeURIComponent(parsedUrl.pathname);
+      if (pathname.startsWith('/api/workshop/')) {
+        if (req.method==='POST' && pathname==='/api/workshop/jobs' &&
+          (parsedUrl.searchParams.get('kind')==='motion' || parsedUrl.searchParams.get('profile')==='agent') &&
+          req.headers['x-workshop-agent']!=='confirm-once') return sendJson(403,{error:'Agent confirmation required'});
+        if (await workshops.handle(req,res,parsedUrl)) return;
+      }
 
       if (pathname==='/api/project-skills' || pathname==='/api/mcp-host') {
         if (!sameOrigin(req) || !['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
@@ -440,6 +454,7 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
   server.timeout = 0;
   server.keepAliveTimeout = 65000;
   server.on('close', () => {
+    workshops.close();
     mcp.close();
     agyMgr.close?.();
     sessionMgr.close?.();

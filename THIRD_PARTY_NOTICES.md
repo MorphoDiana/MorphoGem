@@ -20,7 +20,8 @@ MorphoGem bundles or depends on the following open-source libraries under permis
 - **License**: MIT License / Apache License 2.0
 - **Homepage**: https://modelcontextprotocol.io/ | https://playwright.dev/
 
-## 5. MediaPipe Tasks Vision & Face Landmarker (`public/vendor/mediapipe/`)
+## 5. MediaPipe Tasks Vision, Face Landmarker & Pose Landmarker (`public/vendor/mediapipe/`)
+- **Motion workshop** uses Google's [MediaPipe Pose Landmarker Lite, float16 v1](https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task) for local single-person video input. See [Pose Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker). SHA-256 is recorded in the same bundle manifest.
 - **License**: Apache License 2.0 (`public/vendor/mediapipe/LICENSE-APACHE-2.0.txt`)
 - **Copyright**: Copyright © Google LLC
 - **Homepage**: https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker

@@ -75,7 +75,8 @@ export function createMasterController(options) {
   const registry=options.skillStore??createProjectSkills({projectDir,projectId,projectGroupId:options.projectGroupId,now});
   const automatic=policy.automaticProduction===true && policy.deliveryAuthorized===true;
   const hostWake=Symbol('production wake');
-  const catalog=()=>[...registry.catalog(),...skills];
+  const catalog=()=>[...registry.catalog(),...skills].filter(item=>
+    !item.stage || item.stage.some(stage=>stage!=='rigging' && stage!=='motion'));
   const feedback=(s,data)=>{
     try { registry.feedback(s.plan?.constraints?.groupId,s.skillVersions,data); }
     catch (error) { options.onSkillError?.(error); }

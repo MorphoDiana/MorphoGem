@@ -4,6 +4,8 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import * as graph from '../public/node-graph.mjs';
 import * as archiveIO from '../public/mgem-project.mjs';
+import {createLive2DOperations} from '../public/live2d-workshop.mjs';
+import {mergeLibrary,pruneLibrary} from '../public/workshop-assets.mjs';
 
 // Exercise the real handlers, replacing browser/Blender I/O and skipping startup restore.
 const source = readFileSync(new URL('../public/studio-app.mjs', import.meta.url), 'utf8');
@@ -25,7 +27,7 @@ function studio(fetch, overrides = {}) {
   let seq = 0;
   const project = id => ({id, name: id, node: {data: {}}});
   const timers = new Set();
-  const app = vm.runInNewContext(`${controller}\n({hooks, state, saveManually, openRecentProjectsModal, syncExternalDiskChangesFromServer, recordSyncedSnapshot})`, {
+  const app = vm.runInNewContext(`${controller}\n({hooks, state, saveManually, openRecentProjectsModal, syncExternalDiskChangesFromServer, recordSyncedSnapshot, pollSessionStatus})`, {
     document: {body: {}, querySelector: select, querySelectorAll: () => [], createElement: element, addEventListener: noop},
     window: {addEventListener: noop, dispatchEvent: noop}, CustomEvent: class {},
     setInterval: noop, clearTimeout: timer => timers.delete(timer),
@@ -37,7 +39,8 @@ function studio(fetch, overrides = {}) {
     createNewProject: () => project(++seq === 1 ? 'A' : 'B'),
     packProject: async p => ({project: structuredClone(p), bytes: JSON.stringify(p)}),
     unpackProject: async bytes => ({project: project(String.fromCharCode(new Uint8Array(bytes)[0])), files: new Map()}),
-    fetch, structuredClone, requestAnimationFrame: noop, ...overrides,
+    fetch, structuredClone, createLive2DOperations, mergeLibrary, pruneLibrary,
+    requestAnimationFrame: noop, ...overrides,
   });
   return {...app, select, timers, toast: () => select('#studioToast').textContent,
     fresh: () => select('#newProjectBtn').onclick(),
@@ -48,6 +51,113 @@ function studio(fetch, overrides = {}) {
     },
   };
 }
+
+test('failed completion sync holds the queue, retries the read and keeps Live2D edits made while packing', async () => {
+  const packing = Promise.withResolvers(), resume = Promise.withResolvers();
+  let disk, staged, submitted = false, available = false, ackCount = 0, saved, firstPack = true;
+  const app = studio(async (url, options) => {
+    const active = {id: app.state.project.id};
+    if (url === '/api/session') return Response.json({active,
+      request: submitted && !ackCount ? {status: 'completed', projectId: active.id} : null});
+    if (url === '/api/agy/master/run') {
+      disk = options.body;
+      submitted = true;
+      return Response.json({ok: true, goalStatus: 'completed'});
+    }
+    if (url === '/api/session/file') return available ? new Response(disk) : failed();
+    if (url === '/api/session/ack') {ackCount++; return ok(active.id);}
+    if (url === '/api/session/save') {
+      saved = (await archiveIO.unpackProject(options.body)).project;
+      return ok(active.id);
+    }
+    if (url === '/api/session/save-manifest') {saved = JSON.parse(options.body); return ok(active.id);}
+    throw Error('Unexpected ' + url);
+  }, {...graph, ...archiveIO, Uint8Array, console,
+    saveDraft: async project => {staged = structuredClone(project);},
+    clearDraft: async () => {staged = null;},
+    packProject: async (...args) => {
+      const packed = await archiveIO.packProject(...args);
+      if (firstPack) {firstPack = false; packing.resolve(); await resume.promise;}
+      return packed;
+    },
+  });
+  app.state.project = archiveIO.createNewProject({preset: 'hybrid_3d_and_25d'});
+  app.state.activeMeta = {id: app.state.project.id};
+  app.recordSyncedSnapshot(app.state.project);
+  const pending = app.hooks.runAgyMaster({userMessage: 'build', blenderAgent: true});
+  await packing.promise;
+  const layers = p => p.nodeGraph.nodes.find(n => n.type === 'live2d_layers');
+  layers(app.state.project).params.promptHint = 'a local edit';
+  app.hooks.changed();
+  resume.resolve();
+  await pending;
+  assert.equal(ackCount, 0);
+  assert.equal(app.hooks.session().canDispatchLive2D(), false);
+  await app.saveManually();
+  assert.equal(layers(staged).params.promptHint, 'a local edit');
+  assert.equal(saved, undefined);
+  available = true;
+  await app.pollSessionStatus();
+  assert.equal(ackCount, 1);
+  assert.equal(app.hooks.session().isModelingBusy(), false);
+  assert.equal(app.hooks.session().canDispatchLive2D(), false, 'wait for draft merge');
+  await app.saveManually();
+  assert.equal(layers(saved).params.promptHint, 'a local edit');
+  assert.equal(staged, null);
+  assert.equal(app.hooks.session().canDispatchLive2D(), true);
+});
+
+test('a missed agent completion event is reconciled before switching projects or dispatching', async () => {
+  let running = true, refreshes = 0;
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers();
+  const app = studio(async url => {
+    if (url === '/api/session') {reading.resolve(); await resume.promise; return ok('A');}
+    if (url === '/api/session/file') return archive('A');
+    return ok('B');
+  }, {
+    ensureNodeGraph: p => p.nodeGraph ??= {nodes: [], edges: []},
+    collectReferencedGraphPaths: () => new Set(),
+    unpackProject: async () => ({project: {id: 'A', documents: []}, files: new Map()}),
+    console,
+    initAgySessionsUI: () => ({
+      getSessionsState: () => ({running}),
+      refreshSessions: async () => {refreshes++; running = false; return {running};},
+    }),
+  });
+  await app.fresh();
+  assert.equal(app.state.project.id, 'A');
+  assert.equal(app.hooks.session().canDispatchLive2D(), false);
+  const poll = app.pollSessionStatus();
+  await reading.promise;
+  assert.equal(app.hooks.session().canDispatchLive2D(), false, 'still waiting for the active archive');
+  resume.resolve();
+  await poll;
+  assert.equal(refreshes, 1);
+  assert.equal(app.hooks.session().canDispatchLive2D(), true);
+  await app.fresh();
+  assert.equal(app.state.project.id, 'B');
+});
+
+test('unavailable local draft storage preserves edits and does not block the queue after a confirmed merge', async () => {
+  let saved;
+  const unavailable = async () => {throw Error('draft quota');};
+  const app = studio(async (url, opts) => {
+    assert.equal(url, '/api/session/save');
+    saved = JSON.parse(opts.body);
+    return ok('A');
+  }, {saveDraft: unavailable, clearDraft: unavailable, console: {warn: noop}});
+  app.state.lockState.active = true;
+  app.state.project.name = 'new name';
+  app.hooks.changed();
+  await app.saveManually();
+  assert.equal(app.toast(), 'draft quota');
+  assert.equal(saved, undefined);
+  assert.equal(app.hooks.session().canDispatchLive2D(), false);
+  app.state.lockState.active = false;
+  await app.saveManually();
+  assert.equal(saved.name, 'new name');
+  assert.equal(app.hooks.session().canDispatchLive2D(), true);
+});
 
 test('CLI audit hot sync preserves current and historical boards through confirmation, save and reopen', async () => {
   const disk = archiveIO.createNewProject({preset: 'blender_mcp_auto_pipeline'});

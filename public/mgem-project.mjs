@@ -2,6 +2,7 @@
 import {zipSync, unzipSync} from './vendor/fflate.module.js';
 import {ensureNodeGraph, validateNodeGraph} from './node-graph.mjs';
 import {normalizeLocale} from './i18n.mjs';
+import {validateLibrary} from './workshop-assets.mjs';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -238,6 +239,7 @@ export function validateProject(p) {
   }
   ensureNodeGraph(p);
   validateNodeGraph(p);
+  validateLibrary(p);
   return p;
 }
 
