@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import {observeDelivery} from './agent-refinement.test.mjs?fixture';
+import {readReceipt} from '../scripts/agent-route.mjs';
+import {readPolicy,requiredAudits,writeStageAudit} from '../scripts/agent-quality.mjs';
+import {stageRubric,evaluateBlindCriticResponse} from '../scripts/agent-critic.mjs';
+import {digest} from '../scripts/master-schema.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {createNewProject,packProject,unpackProject,unzip} from '../public/mgem-project.mjs';
 import {createBlenderRun} from '../server/server-blender-agent.mjs';
@@ -15,7 +20,7 @@ const plan = {stage:'bom',parts:Object.entries(names).map(([id,name])=>({id,name
 const whole = {stage:'whole_views',images:{front:'view.png'}};
 const design = partId => ({stage:'part_design',partId,partName:names[partId],images:{design:'view.png'}});
 const views = partId => ({stage:'part_views',partId,partName:names[partId],images:{left:'view.png',front:'view.png'}});
-async function fixture(t) {
+async function fixture(t,{reference=png,rightViews=views('b')}={}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(),'mg-2d-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true,maxRetries:4}));
   const projectPath = path.join(root,'test.mgem');
@@ -26,7 +31,7 @@ async function fixture(t) {
   const {key,run} = initial, dir = initial.env.MORPHOGEM_AGENT_DIR;
   const add = async (job,item,value=100) => {
     const base = job===initial ? dir : path.join(dir,'refine-'+job.run);
-    await fs.writeFile(path.join(base,'view.png'),png(value));
+    await fs.writeFile(path.join(base,'view.png'),reference(value));
     await fs.writeFile(path.join(base,'stage.json'),JSON.stringify(item));
     return agentCommand(dir,job.run,'record','stage.json');
   };
@@ -37,7 +42,7 @@ async function fixture(t) {
   const av=await add(initial,views('a'));
   await agentCommand(dir,run,'select',full.id);
   const b=await add(initial,design('b'));
-  const bv=await add(initial,views('b'));
+  const bv=await add(initial,rightViews);
   return {dir,initial,add,start,key,bom,full,a,a2,av,b,bv,bytes,projectPath};
 }
 
@@ -123,22 +128,53 @@ test('legacy reference image mapping is read-only and cannot expose outside path
   await assert.rejects(readAgentTraceImage(dir,step.id,'ref_left.png'));
 });
 
+// A cube projects to a square in every orthographic view. The tiny solid
+// images used by the history-only tests cannot be scored by the real gate.
+function cubeReference(value) {
+  const rgba=new Uint8Array(256*256*4).fill(255);
+  for (let y=32;y<224;y++) for (let x=32;x<224;x++) rgba.set([value,136,168,255],4*(y*256+x));
+  return encodeRgbaPng(256,256,rgba);
+}
+const cubeViews=()=>({...views('b'),images:Object.fromEntries(
+  ['front','left','right','back','top'].map(role=>[role,'view.png']))});
+
+// Stub the external reviewer only. Use the real receipt, measured score,
+// render, immutable review writer and delivery checks.
+async function reviewCube(dir,folder,run,mesh) {
+  const receipt=await readReceipt(dir,mesh.id);
+  const settings=await readPolicy(folder,run);
+  assert.ok(receipt.score>=settings.clayThreshold,JSON.stringify(receipt.warnings));
+  const board=await fs.readFile(path.join(dir,mesh.id,'render_iso.png'));
+  const rubric=Object.fromEntries(stageRubric('clay').keys.map(k=>[k,9]));
+  const verdict=evaluateBlindCriticResponse('clay','123456',{proof:'123456',rubric,defects:[]});
+  const reviews=Object.fromEntries(requiredAudits(receipt).map(role=>[role,
+    {model:'fixture',track:'cli',board,...(role==='blind_audit'?{verdict}:{passed:true})}]));
+  const q=await writeStageAudit(dir,receipt,settings,{policyDigest:digest(settings),
+    gateDigest:digest([receipt.viewId,null]),reviews});
+  assert.ok(q.passed,JSON.stringify(q));
+}
+
 test('real Blender: historical 2D part → revised views → mesh → final, preserving original and isolated previews', {skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
-  const {dir,initial,start,key,a,add,projectPath}=await fixture(t);
-  await fs.writeFile(path.join(dir,'build.py'),'bpy.ops.mesh.primitive_cube_add(size=1)');
+  const {dir,initial,start,key,a,add,projectPath}=await fixture(t,{reference:cubeReference,rightViews:cubeViews()});
+  await fs.writeFile(path.join(dir,'build.py'),'bpy.ops.mesh.primitive_cube_add(size=1,location=(0,0,0.5))');
   const mesh=await agentCommand(dir,initial.run,'build','clay','b');
+  await assert.rejects(agentCommand(dir,initial.run,'final'),/Missing required blind 3D audit/i);
+  await reviewCube(dir,dir,initial.run,mesh);
   const final=await agentCommand(dir,initial.run,'final');
   assert.equal(final.parent,mesh.id);
   await initial.finishTurn();
   const source=(await readAgentTrace(dir)).steps.find(s=>s.id===mesh.parent);
   assert.equal(source.partId,'b');
   const revision=await start({key,checkpointId:source.id,partId:'b',fromStage:'part_views',throughStage:'final'});
-  const fresh=await add(revision,views('b'),155);
+  const fresh=await add(revision,cubeViews(),155);
   const edited=await agentCommand(dir,revision.run,'build','clay','b');
   assert.equal(edited.viewId,fresh.id);
   assert.equal(edited.parent,fresh.id);
+  await reviewCube(dir,path.join(dir,'refine-'+revision.run),revision.run,edited);
   const out=await agentCommand(dir,revision.run,'final');
-  assert.equal((await revision.finishTurn()).deliverable,true);
+  assert.equal((await readSelection(dir)).id,final.id);
+  const delivery=await observeDelivery(revision,projectPath);
+  await delivery.publish();
   const archive=await unzip(await readAgentTraceModel(dir,edited.id));
   assert.ok(archive['model.fbx']);assert.equal(archive['build.py'],undefined);
   const {project}=await unpackProject(await fs.readFile(projectPath));
