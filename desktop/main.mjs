@@ -2714,6 +2714,14 @@ app.whenReady().then(async () => {
         tab('expression');
         if (draft.value || !draft.offsetWidth) return false;
         const morphs = await ready('.mgcp-morph input[type=range]');
+        tab('spine');
+        if (draft.value || !draft.offsetWidth || !await ready('.mgw-spine-stage canvas')) return false;
+        document.querySelector('#workshopLibrary section:first-child button:nth-of-type(2)').click();
+        for (let i=0;i<100 && !document.querySelector('.mgw-spine-name');i++) {
+          await new Promise(r=>setTimeout(r,50));
+        }
+        const parts = [...document.querySelectorAll('.mgw-spine-name')].map(n=>n.title);
+        if (parts.join(',')!=='tail,body,fin,lure' || !document.querySelector('#workshopLibrary textarea')?.value) return false;
         tab('motion');
         if (draft.value!=='motion draft') return false;
         document.getElementById('workshopMasterToggle').click();

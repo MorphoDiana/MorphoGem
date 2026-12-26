@@ -141,7 +141,7 @@ export async function startMorphoGemServer({
       }
       if (pathname.startsWith('/api/workshop/')) {
         if (req.method==='POST' && pathname==='/api/workshop/jobs' &&
-          (['motion','expression'].includes(parsedUrl.searchParams.get('kind')) || parsedUrl.searchParams.get('profile')==='agent') &&
+          (['motion','expression','spine'].includes(parsedUrl.searchParams.get('kind')) || parsedUrl.searchParams.get('profile')==='agent') &&
           req.headers['x-workshop-agent']!=='confirm-once') return sendJson(403,{error:'Agent confirmation required'});
         if (await workshops.handle(req,res,parsedUrl)) return;
       }

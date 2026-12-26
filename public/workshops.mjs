@@ -7,8 +7,9 @@ import {trackVideo} from './workshop-video.mjs';
 import {assembleForWorkshop,extractRigFromZip} from './workshop-assembly.mjs';
 import {createTaskCenter} from './workshop-tasks.mjs';
 import {createWorkshopMaster,validExpressionPreset,workshopNotice} from './workshop-master.mjs';
+import {createSpineWorkshop} from './workshop-spine.mjs';
 
-const modes={rig:['绑定','Rig'],expression:['表情','Expressions'],motion:['动作','Motion']};
+const modes={rig:['绑定','Rig'],expression:['表情','Expressions'],motion:['动作','Motion'],spine:['Spine','Spine']};
 const defaults=()=>({model:'',motion:'',assembly:'',profile:'humanoid22',facing:'+Z',ratio:'',instructions:'',prompt:'',expression:''});
 const elem=(parent,tag,text='',cls='')=>{
   const node=document.createElement(tag);
@@ -40,11 +41,18 @@ export function initWorkshops({hooks,canvas,isSwitching,taskState}) {
   const find=id=>db().assets.find(a=>a.id===id);
   const file=item=>item && {...item,bytes:hooks.get().files.get(item.path)};
   const report=err=>hooks.toast(err.message || String(err),6500);
-  const tasks=createTaskCenter({hooks,canvas,taskState,scope,valid,accept,acceptExpression});
+  const tasks=createTaskCenter({hooks,canvas,taskState,scope,valid,accept,acceptExpression,
+    async previewSpine(current,job,bytes) {
+      if (!valid(current)) return;
+      if (mode!=='spine') canvas.setWorkspaceMode('spine');
+      await spine.preview(job,bytes);
+    },
+  });
   const submitMaster=createWorkshopMaster({
     scope,valid,submit:tasks.submit,confirmEachStage:hooks.confirmEachStage,
     selection(kind) {
       if (kind!==mode) throw Error(tr('工作区已切换，请在对应工坊发送。','Workspace changed. Send from the matching workshop.'));
+      if (kind==='spine') return {spine:spine.source()};
       return {form,model:kind==='rig' && file(find(form.model)),
         keys:kind==='expression' && player?.expressionKeys(form.model)};
     },
@@ -68,6 +76,8 @@ export function initWorkshops({hooks,canvas,isSwitching,taskState}) {
   };
   const note=(parent,text)=>elem(parent,'small',text);
   const row=parent=>elem(parent,'div','','mgw-row');
+  const spine=createSpineWorkshop({root,elem,button,section,note,row,scope,valid,render,report,
+    send:prompt=>submitMaster('spine',prompt,{showJobs:true}),openJobs:tasks.open});
   function select(parent,label,key,pairs,change){
     const input=elem(parent,'select');
     input.setAttribute('aria-label',label);
@@ -119,7 +129,7 @@ export function initWorkshops({hooks,canvas,isSwitching,taskState}) {
       }
       else form.motion=item.id;
       const where=role==='motion'?'motion':'rig';
-      if (mode!==where && (role==='motion'||!mode)) canvas.setWorkspaceMode(where);
+      if (mode!==where && (role==='motion'||!mode||mode==='spine')) canvas.setWorkspaceMode(where);
       else update();
     } else {
       render();
@@ -330,6 +340,11 @@ export function initWorkshops({hooks,canvas,isSwitching,taskState}) {
     if (!mode) return;
     const scroll=sidebar.scrollTop;
     sidebar.replaceChildren();
+    if (mode==='spine') {
+      spine.render();
+      sidebar.scrollTop=scroll;
+      return;
+    }
     models();
     if(mode==='rig') rig();
     else if(mode==='motion') motion();
@@ -366,6 +381,7 @@ export function initWorkshops({hooks,canvas,isSwitching,taskState}) {
   const libraryId = globalThis.morphogemDesktop?.libraryScope;
   const selectionKey=()=>'mgem.workshop.selection.'+(libraryId ? libraryId+'.' : '')+scope().id;
   function update(){
+    if (mode==='spine') return render();
     normalize();
     try { localStorage.setItem(selectionKey(),JSON.stringify([form.model,form.motion])); } catch {}
     render();
@@ -373,6 +389,7 @@ export function initWorkshops({hooks,canvas,isSwitching,taskState}) {
     delete form.previewPreset;
   }
   function sync(){
+    if (mode==='spine') return;
     const {model,motion}=form;
     normalize();
     if(model!==form.model || motion!==form.motion) return update();
@@ -383,12 +400,20 @@ export function initWorkshops({hooks,canvas,isSwitching,taskState}) {
     mode=Object.hasOwn(modes,next)?next:'';
     panel.hidden=!mode;
     document.body.classList.toggle('character-workshop-active',!!mode);
-    if(!mode) {
+    if (mode===previous) return;
+    if (previous==='spine') {
+      spine.leave();
+      sidebar.replaceChildren();
+    }
+    if(!mode || mode==='spine') {
       player?.dispose();
       player=null;
+      if (mode==='spine') {
+        render();
+        sidebar.scrollTop=0;
+      }
       return;
     }
-    if (mode===previous) return;
     player??=createCharacterPlayer({root,toast:hooks.toast,onPreset:savePreset,onJointMap:saveJointMap});
     normalize();
     if(mode==='motion' && form.model==='@demo' && !form.motion) form.motion=items('motion').at(-1)?.id || '@test';
@@ -404,6 +429,7 @@ export function initWorkshops({hooks,canvas,isSwitching,taskState}) {
   translate();
   return {modeChanged,sync,submitMaster,masterJobs:tasks.masterJobs,openJobs:tasks.open,reset(){
     generation++;
+    spine.reset();
     form=defaults();
     try {
       const [model,motion]=JSON.parse(localStorage.getItem(selectionKey()) || '[]');

@@ -63,6 +63,8 @@ You can edit channels, models and routes while CLI role status and 3D health che
 
 While modeling runs, switch to **Motion**, **Expressions** or **Rig** and open the corresponding Master at the top left. Each keeps its own draft and job history. Load finished results from **Jobs**. Return to the canvas to follow the original modeling task.
 
+For 2D skeletal animation, select **Spine → Load lanternfish example → Generate with Spine Master**. Preview or download the ZIP in **Jobs**. You can also use your own aligned PNG layers. See the [Spine 3.8.75 import and atlas guide](SPINE.md).
+
 ## 3. Build a desk lamp in 3D
 
 ### Let the Master run the build

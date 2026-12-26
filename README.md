@@ -12,7 +12,8 @@
 | --- | --- |
 | 交给 AI 主控建模 | 在 **建模主控** 中描述需求，或点 **全自动建模** 单独设置预算。默认自动推进，在 **CLI · API Keys** 可开启 **每阶段确认**。 |
 | 在画布上逐步制作 3D | **高级节点** 串起部件设计、多视图、白模、UV 上色与 PBR 材质。可用 Blender 或 Tripo 生成网格，在 3D 视口对位后导出 FBX、GLB、Blend。 |
-| 只做绑定、表情或动作 | 在[角色工坊](docs/CHARACTER_WORKSHOPS.zh-CN.md)打开对应主控。三个工坊各自保留输入和任务记录，可与建模并行。 |
+| 只做绑定、表情或动作 | 在[角色工坊](docs/CHARACTER_WORKSHOPS.zh-CN.md)打开对应主控。各工坊独立记录任务，可与建模并行。 |
+| 制作 Spine 骨骼动画 | 打开 [Spine 工坊](docs/SPINE.md)，载入分层 PNG 或灯笼鱼示例。描述动作，由主控规划骨骼和蒙皮。可预览并导出 Spine 3.8 数据。 |
 | 分层、绑定和预览 | **2.5D Live2D 皮套与 Cubism PSD** 支持分层、转头、物理、表情与口型预览。制作分层 PSD 和导出可运行模型的要求不同，见[教程](docs/TUTORIAL.zh-CN.md)。 |
 | 一份原画，两套资产 | **一图双出** 共用参考图，分开处理 3D 和 2.5D 节点。可以单独派发分层与绑定，3D 建模仍需另行执行。 |
 
@@ -22,7 +23,7 @@
 
 默认上限为 256 个作业、180 分钟运行时间、0 美元应用可计量费用和 0 次 Tripo 调用。Tripo 为 0 时所有部件用本地 Blender 建模和上色。美元为 0 时只用显式配置的 CLI 生图，仍可能向外部服务发送图片并消耗订阅额度。收费 API 需要费用预算。详见[建模与预算说明](docs/BLENDER_AGENT.zh-CN.md)。
 
-Modeling chat advances production by default. To review each stage, enable **Confirm each stage** in **CLI · API Keys**. Choose **Automatic build** to set limits for a new run. Supply the main reference and an optional part mask. The host saves the model to `.mgem` after verification. The rigging, expression and motion workspaces have separate assistants that can run alongside modeling. See the [English guide](docs/TUTORIAL.en.md).
+Modeling chat advances production by default. To review each stage, enable **Confirm each stage** in **CLI · API Keys**. Choose **Automatic build** to set limits for a new run. Supply the main reference and an optional part mask. The host saves the model to `.mgem` after verification. Rigging, expressions, motion and [Spine animation](docs/SPINE.md) have separate assistants that can run alongside modeling. See the [English guide](docs/TUTORIAL.en.md).
 
 ## 从源码启动 / Run from source
 

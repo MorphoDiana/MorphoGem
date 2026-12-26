@@ -16,6 +16,7 @@ import {createWorkshopJobs} from '../server/server-workshop-jobs.mjs';
 import {findBlender} from '../server/server-blender.mjs';
 import {validateJointPlan} from '../server/workshop-rig.mjs';
 import {workshopHandlers} from '../server/workshop-planner.mjs';
+import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {createProjectSkills} from '../server/server-project-skills.mjs';
 import {assembleForWorkshop,extractRigFromZip} from '../public/workshop-assembly.mjs';
 import {createNewProject,zipStore,packProject} from '../public/mgem-project.mjs';
@@ -282,6 +283,42 @@ test('Expression planner uses only submitted targets, restores the JSON preset a
   for (weights of [[],[[1,.7],[1,.1]],[[2,.1]],[[1,'0']],[[0,-.5]],[[1,1.1]]])
     assert.equal((await h.until(await submit())).status,'failed');
   assert.equal(prompts.length,7);
+});
+
+test('Spine jobs validate before inference, preserve scope, restore ZIPs and never retry a bad plan',async t=>{
+  const png=encodeRgbaPng(8,8,new Uint8Array(256).fill(255)).toString('base64');
+  const payload={width:16,height:16,prompt:'nod',layers:[{name:'mask',x:2,y:2,png,extra:'never-send'}]};
+  const prompts=[];
+  const h=await harness(t,workshopHandlers({
+    tracks:async()=>({master:{track:'cli'}}),
+    cli:async(_,prompt)=>{
+      prompts.push(prompt);
+      return prompts.length===1 ? JSON.stringify({
+        bones:[{name:'head',parent:'root',x:6,y:8}],bindings:[{bone:'head'}],
+        animations:[{name:'nod',tracks:[{bone:'head',keys:[[0,0],[1,-15]]}]}]
+      }) : '{}';
+    },
+  }));
+  const run=async data=>h.until(await h.submit('spine','nod.json',JSON.stringify(data)));
+  assert.equal((await run({...payload,width:6})).status,'failed');
+  assert.equal(prompts.length,0);
+  const job=await run(payload);
+  assert.equal(job.status,'completed',job.error);
+  assert.equal(job.metadata.bones,2);
+  assert.match(prompts[0],/mask/);
+  assert.doesNotMatch(prompts[0],/never-send|iVBOR/);
+  const path='/'+job.id+'/result';
+  const zip=await h.request(path);
+  assert.equal(zip.toString('ascii',0,2),'PK');
+  h.select('b');
+  await h.request(path,'GET',{},undefined,404);
+  await h.restart();
+  h.select('a');
+  assert.deepEqual(await h.request(path),zip);
+  const failure=await run(payload);
+  assert.equal(failure.status,'failed');
+  await h.request('/'+failure.id+'/result','GET',{},undefined,409);
+  assert.equal(prompts.length,2);
 });
 
 test('Planner sees only approved, matching group and stage and rechecks before inference',async t=>{

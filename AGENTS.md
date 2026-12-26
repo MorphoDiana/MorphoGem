@@ -7,6 +7,7 @@ MorphoGem is an MIT-licensed, node-based 3D and 2.5D studio by MorphoDiana × Ge
 | Entry point | How to proceed |
 | --- | --- |
 | AI 助手 / MorphoGem AI, free-form 3D requests | Use the host's Master controller and the tools granted for this turn. Read [Blender Agent](docs/BLENDER_AGENT.zh-CN.md) for setup and recovery. |
+| Spine 3.8 skeletal animation | Use **Spine** with aligned RGBA layers and a motion brief. Follow [Spine workflow](docs/SPINE.md). Only the local, explicitly invoked conversion tool can create an editable project with the user's own editor. |
 | Node-targeted generation | Follow the requested node IDs and stage. Preserve upstream approvals, existing versions and unrelated branches. Use the graph commands below only when the host supplies a node task. |
 | 2.5D 皮套 / 2.5D Live2D | Follow the [Live2D skill](skills/morphogem-live2d-25d/SKILL.md) and the generated per-character instructions. A 3D production plan does not register a rig. |
 | Source maintenance | Start at `server.mjs`, `server/`, `public/` and `scripts/`. Use `dev` for development. See [README](README.md) for setup. |
@@ -23,7 +24,7 @@ The desktop assistant can use the embedded API runtime or a signed-in local CLI.
 
 **全自动建模 / Automatic build** requires a main reference. Starting it authorizes one new task to plan all parts, produce the required views, build and review the model, and publish to `.mgem` after verification. Ordinary modeling chat also advances production by default within the requested scope. Use `modelingSettings` throughout planning and repairs. Honor explicit part counts, including mirrored instances. The host handles **每阶段确认 / Confirm each stage** when enabled. Respect analysis-only requests, the supplied budget and unresolved gates. Resume a paused task against its remaining budget. Start a separate task to change its limits.
 
-The rigging, expression and motion workspaces submit independent jobs. Keep these separate from the modeling ledger. Their job results are loaded from **任务中心 / Jobs**.
+Rigging, expression, motion and Spine workspaces submit independent jobs. Keep these separate from the modeling ledger. Their job results are available from **任务中心 / Jobs**.
 
 Default automatic limits are 256 jobs, 180 active minutes, USD 0 in metered charges and 0 Tripo calls. At USD 0, explicitly configure a CLI image route. Paid APIs need available budget. Each image API attempt reserves USD 0.50. With Tripo set to 0, Blender models and colors all parts locally. Configured model and image providers, including CLIs, can still receive data.
 

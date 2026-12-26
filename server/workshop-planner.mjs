@@ -6,6 +6,7 @@ import {workshopCliText} from './server-agent-runtime.mjs';
 import {parseFrame,guard} from '../scripts/master-schema.mjs';
 import {compilePoses,jointNames} from '../public/workshop-motion.mjs';
 import {validExpressionKeys} from '../public/workshop-master.mjs';
+import {spineHandler} from './workshop-spine.mjs';
 
 const msg=(job,zh,en)=>job.locale==='en'?en:zh;
 
@@ -110,6 +111,7 @@ function expressionPreset(job,{keys,modelId},plan) {
 export function workshopHandlers(options={}) {
   const ask=task=>callModel(task,options);
   return {planRig:ask,...(options.archivedGroup && {resolveScope:args=>projectScope(args,options)}),handlers:{
+    spine:spineHandler(ask,parseGroup),
     motion:{
       resource:'motion',extensions:['.json'],maxBytes:12*1024,parse:parseGroup,
       async run({job,inputPath,outputPath,progress,signal,verifyScope,account}){

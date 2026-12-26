@@ -9444,7 +9444,7 @@ export function initNodeCanvas(hooks) {
 
   function setWorkspaceMode(mode) {
     const prevMode = activeMode;
-    const workshop = ['rig', 'motion', 'expression'].includes(mode);
+    const workshop = ['rig', 'motion', 'expression', 'spine'].includes(mode);
     activeMode = (workshop || mode === 'viewport' || mode === 'viewport2d') ? mode : 'canvas';
     const g = currentGraph();
     if (!workshop) g.activeWorkspace = activeMode;

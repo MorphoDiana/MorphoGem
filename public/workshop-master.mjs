@@ -1,6 +1,7 @@
 import {tr} from './i18n.mjs';
 
 const disclosures={
+  spine:['动作与绑定描述、图层名称、位置和尺寸（图片留在本机）','rig and animation instructions, layer names, positions and dimensions (images stay local)'],
   motion:['动作描述和已批准的动作经验','the motion description and approved choreography guidance'],
   rig:['几何统计、绑定要求和已批准的绑定经验','geometry statistics, rig requirements and approved rigging guidance'],
   expression:['表情描述和形态键名称','the expression description and blend shape names'],
@@ -14,7 +15,7 @@ export function workshopNotice(kind) {
 
 // Snapshot the current selection and bytes before awaiting settings or group
 // information. Other workspaces may remain active while this job is admitted.
-function prepare(kind,text,{form,model,keys}) {
+function prepare(kind,text,{form,model,keys,spine}) {
   const prompt=text.trim();
   if (kind==='rig') {
     if (!model?.bytes || !/\.(glb|fbx)$/i.test(model.name))
@@ -25,10 +26,15 @@ function prepare(kind,text,{form,model,keys}) {
     if (prompt.length>2000) throw Error(tr('绑定要求最多 2000 个字。','Rig instructions are limited to 2,000 characters.'));
     return {params:{kind,name:model.name,profile:'agent',facing,headRatio:ratio,instructions:prompt},body:model.bytes};
   }
-  if (!['motion','expression'].includes(kind)) throw Error(tr('请先选择工坊。','Select a workshop first.'));
+  if (!['motion','expression','spine'].includes(kind)) throw Error(tr('请先选择工坊。','Select a workshop first.'));
   if (!prompt || prompt.length>1600) throw Error(tr('请输入 1–1600 个字的描述。','Enter a description in 1–1,600 characters.'));
   const name=Array.from(prompt).slice(0,36).join('').replace(/[\\/:*?"<>|\x00-\x1f]/g,'_')+'.json';
   const data={prompt};
+  if (kind==='spine') {
+    if (!spine?.layers.length) throw Error(tr('请先选择分层 PNG 或载入示例。','Choose layered PNGs or load the example first.'));
+    const {width,height,layers}=spine;
+    Object.assign(data,{width,height,layers:layers.map(({name,x,y,png})=>({name,x,y,png}))});
+  }
   if (kind==='expression') {
     if (!keys) throw Error(tr('请等待角色预览加载完成。','Wait for the character preview to load.'));
     if (!keys.length) throw Error(tr('当前角色没有形态键。请切换到含 BlendShape 的角色。','Choose a character with blend shapes.'));
@@ -36,7 +42,10 @@ function prepare(kind,text,{form,model,keys}) {
       throw Error(tr('形态键无效或超过 512 个。','Invalid blend shapes or more than 512 targets.'));
     Object.assign(data,{modelId:form.model,keys});
   }
-  return {params:{kind,name},body:JSON.stringify(data)};
+  const body=JSON.stringify(data);
+  if (kind==='spine' && new Blob([body]).size>64*1024*1024)
+    throw Error(tr('任务数据超过 64 MiB，请缩小图层。','Job exceeds 64 MiB. Reduce the layer sizes.'));
+  return {params:{kind,name},body};
 }
 
 export function createWorkshopMaster({scope,valid,selection,confirmEachStage,submit}) {

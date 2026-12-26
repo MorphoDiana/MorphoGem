@@ -11,6 +11,7 @@
 | 怎么选择 API 或 CLI，体检后如何继续任务？ | [Blender Agent 使用与排错](BLENDER_AGENT.zh-CN.md) |
 | 怎样准备分层素材、绑定文件和审计结果？ | [2.5D 制作流程](../skills/morphogem-live2d-25d/SKILL.md) · [图层协议](../skills/morphogem-live2d-25d/references/layer-protocol.md) · [绑定协议](../skills/morphogem-live2d-25d/references/rig-contract.md) |
 | 怎样从选中的横边生成发片、裙片骨链？ | [Blender 横边建链](BLENDER_CROSS_EDGE_CHAIN.md) |
+| 怎样让 Agent 给分层 PNG 绑骨、蒙皮并制作动画？ | [Spine 3.8.75 工坊与本地转换 / Spine workshop](SPINE.md) |
 | 怎么换工程目录、安装或升级？ | [Windows 桌面端](../desktop/README.md) |
 | 怎样复测配置窗口响应和多目录切换？ | [桌面配置性能与工程隔离](DESKTOP_SETTINGS.zh-CN.md) |
 | 内嵌 Tripo 怎样与外部工具配合？ | [Tripo 集成](../tripo_mcp/README.md) |

@@ -2,6 +2,7 @@ import {tr,onLocaleChange} from './i18n.mjs';
 import {workshopNotice} from './workshop-master.mjs';
 
 const modes={
+  spine:['Spine 主控','Spine Master','先选择分层 PNG，再描述骨骼连接、需要弯曲的部位和动画节奏。','Choose layered PNGs, then describe the joints, bending parts and timing.'],
   motion:['动作主控','Motion Master','描述动作、节奏和时长，例如用右手挥两下，持续 4 秒。','Describe the motion and timing, e.g. wave twice with the right hand over four seconds.'],
   rig:['绑定主控','Rigging Master','选好未蒙皮的 T 姿角色后，描述肩、肘等部位的绑定要求。','Select an unskinned T-pose character and describe the rigging requirements.'],
   expression:['表情主控','Expression Master','描述当前角色的表情，例如嘴角微微上扬，双眼轻眯。','Describe an expression, e.g. a subtle smile with slightly narrowed eyes.'],
@@ -72,12 +73,14 @@ export function initWorkshopAssistant({workshops,hooks,modeling}) {
       node.textContent=text;
       log.append(node);
     };
-    if (!jobs.length) add('empty',tr('在这里发送要求，完成后从任务中心载入结果。可与建模同时运行。',
+    if (!jobs.length) add('empty',mode==='spine'
+      ? tr('发送绑定与动画要求。完成后在任务中心预览或下载 Spine ZIP。','Send rig and animation instructions. Preview or download the Spine ZIP from Jobs.')
+      : tr('在这里发送要求，完成后从任务中心载入结果。可与建模同时运行。',
       'Send instructions here and load the result from Jobs. Modeling can run in parallel.'));
     for (const job of jobs.slice(0,50).reverse()) {
       add('user',job.prompt || job.name);
       const status={queued:tr('排队中','Queued'),running:tr('执行中','Running')+' '+job.progress+'%',
-        completed:tr('已完成，可从任务中心载入','Ready to load from Jobs'),failed:tr('失败','Failed'),
+        completed:mode==='spine'?tr('已完成，在任务中心预览或下载','Preview or download from Jobs'):tr('已完成，可从任务中心载入','Ready to load from Jobs'),failed:tr('失败','Failed'),
         cancelled:tr('已取消','Cancelled')}[job.status] || job.status;
       add(job.error?'error':'sys',[status,job.error].filter(Boolean).join(' · '));
     }

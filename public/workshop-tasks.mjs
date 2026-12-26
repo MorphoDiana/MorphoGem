@@ -15,7 +15,7 @@ async function request(path, params, options) {
   return res;
 }
 
-export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept,acceptExpression}) {
+export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept,acceptExpression,previewSpine}) {
   const toggle=document.getElementById('workshopJobs');
   const panel=document.createElement('dialog');
   panel.className='mgw-tasks';
@@ -42,7 +42,7 @@ export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept,acce
     if (toggle.textContent!==text) toggle.textContent=text;
     toggle.classList.toggle('is-busy',!!count);
     if (!panel.open) return;
-    const key=JSON.stringify([text,draftPending,busy,lock?.stage,rigExportInFlight,local,video?.percent,warning,
+    const key=JSON.stringify([getLocale(),text,draftPending,busy,lock?.stage,rigExportInFlight,local,video?.percent,warning,
       jobs.map(j=>[j.id,j.status,j.progress,j.usage?.state])]);
     if (prev===key) return;
     prev=key;
@@ -79,8 +79,8 @@ export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept,acce
     if (!count && !jobs.length && !warning) add(list,'p',tr('暂无任务','No jobs yet'));
     const current=scope();
     for (const j of jobs) {
-      const rig=j.kind==='rig', expression=j.kind==='expression';
-      const prefix=rig ? tr('绑定','Rig') : expression ? tr('表情','Expression') : tr('动作','Motion');
+      const rig=j.kind==='rig', expression=j.kind==='expression', spine=j.kind==='spine';
+      const prefix=spine ? 'Spine' : rig ? tr('绑定','Rig') : expression ? tr('表情','Expression') : tr('动作','Motion');
       const input=rig ? j.sourceHash?.slice(0,6) : '';
       const revisions=Array.isArray(j.skillSnapshot) && j.skillSnapshot.map(s=>s?.skillId+'@'+String(s?.version).slice(0,6)).join(', ');
       const cost=j.usage?.state==='reported' ? tr('估算费用 ','Estimated cost ')+'$'+(j.usage.costMicros/1e6).toFixed(4)
@@ -92,21 +92,37 @@ export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept,acce
           await refresh();
         }:null);
       if(j.status!=='completed') continue;
+      if (spine) {
+        const meta=j.metadata;
+        if (Array.isArray(meta?.animations)) add(card,'small',[
+          meta.layers+tr(' 图层',' layers'),meta.bones+tr(' 骨骼',' bones'),meta.meshes+tr(' 网格',' meshes'),
+          ...meta.animations,
+        ].join(' · '));
+        add(card,'small',tr('解压 ZIP，在 Spine 3.8 中用「导入数据」选择 skeleton.json。保留旁边的 images 文件夹。',
+          'Unzip, then use Import Data in Spine 3.8 to select skeleton.json. Keep images beside it.'));
+      }
       const result=async open=>{
         const res=await request('/'+j.id+'/result',{projectId:current.id});
+        if (!valid(current)) return;
         if (expression && open) {
           await acceptExpression(current,j,await res.json());
           panel.close();
           return;
         }
         const file=await res.blob();
-        const name=j.name.replace(/\.[^.]+$/,'')+(expression?'-expression.json':rig?'-rigged.glb':'-motion.glb');
+        if (!valid(current)) return;
+        const name=j.name.replace(/\.[^.]+$/,'')+(spine?'-spine.zip':expression?'-expression.json':rig?'-rigged.glb':'-motion.glb');
         if (!open) return hooks.download(file,name);
+        if (spine) {
+          await previewSpine(current,j,new Uint8Array(await file.arrayBuffer()));
+          if (valid(current)) panel.close();
+          return;
+        }
         await accept(current,rig?'model':'motion',name,new Uint8Array(await file.arrayBuffer()),true);
         panel.close();
       };
-      add(card,'button',tr('载入项目','Add to project'),()=>result(true)).className='primary';
-      add(card,'button',tr('下载','Download'),()=>result(false));
+      add(card,'button',spine?tr('预览动画','Preview'):tr('载入项目','Add to project'),()=>result(true)).className='primary';
+      add(card,'button',spine?tr('下载 ZIP','Download ZIP'):tr('下载','Download'),()=>result(false));
     }
     panel.replaceChildren(list);
     panel.setAttribute('aria-label',title);
@@ -128,7 +144,9 @@ export function createTaskCenter({hooks,canvas,taskState,scope,valid,accept,acce
         // still stores only the short filename for text-generated assets.
         if (prior?.prompt) job.prompt=prior.prompt;
         if (!prior || !ongoing(prior)) continue;
-        if (job.status==='completed') hooks.toast(job.name+tr(' 已完成，可从任务中心载入。',' is ready in Jobs.'),5000);
+        if (job.status==='completed') hooks.toast(job.name+(job.kind==='spine'
+          ? tr(' 已完成，可在任务中心预览或下载。',' is ready to preview or download in Jobs.')
+          : tr(' 已完成，可从任务中心载入。',' is ready in Jobs.')),5000);
         if (job.status==='failed') hooks.toast(job.error,6000);
       }
       setJobs(data.jobs);

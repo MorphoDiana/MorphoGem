@@ -50,7 +50,7 @@ function checkPartId(id) {
 }
 
 // Validate the compressed raster too: an IHDR, filename or signature alone is not evidence.
-function validatePng(buf) {
+export function validatePng(buf) {
   const valid = ok => check(ok, 'PNG');
   valid(buf.length >= 45 && buf.toString('hex',0,8) === '89504e470d0a1a0a');
   const width = buf.readUInt32BE(16), height = buf.readUInt32BE(20);
