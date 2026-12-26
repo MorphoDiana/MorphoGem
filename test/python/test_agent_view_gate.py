@@ -46,6 +46,78 @@ class GateTests(unittest.TestCase):
     def gate(self):
         return evaluate_view_gate(self.refs(), self.root)
 
+    def whole_gate(self):
+        return evaluate_view_gate(self.refs(), self.root, part_id='whole', whole_views=True)
+
+    def test_whole_requires_three_independent_primary_axes_even_with_perfect_hull(self):
+        self.images = {v: Image.new('RGB', (100, 100), 'gray') for v in ('front', 'left', 'back', 'right')}
+        part = self.gate()
+        self.assertIsNone(part['closure_error_pct'])
+        self.assertFalse(part['closure_verified'])
+        self.assertFalse(part['needs_view_repair'])
+        self.assertEqual(part['geometry_ceiling'], 100)
+        self.images['bottom'] = self.images['front']
+        refs = self.root / 'refs.json'
+        refs.write_text(json.dumps(self.refs()))
+        cmd = [sys.executable, '-B', str(ROOT/'atomic_blender_mcp'/'agent_view_gate.py'),
+               '--refs', str(refs), '--out-dir', str(self.root), '--part-id', 'whole', '--whole-views']
+        gate = json.loads(subprocess.check_output(cmd, cwd=self.root))
+        self.assertTrue(gate['whole_views'])
+        self.assertFalse(gate['closure_verified'])
+        self.assertIsNone(gate['closure_error_pct'])
+        self.assertTrue(gate['needs_view_repair'])
+        self.assertEqual(gate['repair_views'], ['top'])
+        self.assertIn('missing', gate['repair_notes']['top'])
+
+    def test_whole_matches_width_depth_and_height_across_different_zooms(self):
+        sizes = dict(front=(120, 100), left=(160, 100), top=(60, 80), back=(180, 150), right=(80, 50))
+        self.images = {v: Image.new('RGB', size, 'gray') for v, size in sizes.items()}
+        gate = self.whole_gate()
+        self.assertTrue(gate['closure_verified'])
+        self.assertFalse(gate['needs_view_repair'])
+        for pair, target in [('front_back', 1.2), ('front_top', 1.2), ('left_right', 1.6), ('left_top', 1.6)]:
+            self.assertEqual(gate['axis_checks'][pair], dict(expected=target, actual=target, deviation_pct=0))
+        demoted = apply_audit_demotions(self.root/'view_gate.json', [{'view': 'left', 'reason': 'wrong mount'}])
+        self.assertFalse(demoted['closure_verified'])
+        self.assertTrue(demoted['needs_view_repair'])
+        self.assertEqual(demoted['repair_views'], ['left'])
+
+    def test_whole_repairs_only_the_conflicting_view_even_when_an_alternate_fits(self):
+        for v, ratio in [('front', 'width/height'), ('left', 'depth/height'), ('top', 'width/depth'),
+                         ('back', 'width/height'), ('right', 'depth/height')]:
+            with self.subTest(view=v):
+                self.images = {k: Image.new('RGB', (115 if k == v else 100, 100), 'gray')
+                               for k in ('front', 'left', 'top', 'back', 'right')}
+                gate = self.whole_gate()
+                self.assertEqual(gate['repair_views'], [v])
+                self.assertIn(ratio+' from 1.150 to 1.000', gate['repair_notes'][v])
+                self.assertEqual(gate['closure_verified'], v in ('back', 'right'))
+
+    def test_whole_detects_wrong_side_and_interior_levels(self):
+        self.images['right'] = self.images['left'].copy()
+        gate = self.whole_gate()
+        self.assertEqual(gate['repair_views'], ['right'])
+        self.assertIn('front at right', gate['repair_notes']['right'])
+        self.assertTrue(any(78 < z < 85 for z in gate['levels_z_pct']['front']))
+
+    def test_whole_flags_tilted_elevation_instead_of_correct_plan(self):
+        plan = Image.new('RGB', (160, 160), 'gray')
+        draw = ImageDraw.Draw(plan)
+        draw.rectangle((58, 35, 104, 139), fill='navy')
+        for x in (14, 116):
+            draw.rectangle((x, 18, x+28, 52), fill='cyan', outline='black', width=4)
+        for v, angle in [('front', 0), ('left', -90), ('right', 90), ('back', 180)]:
+            for pole, sign, y, tilt in [('top', 1, 0, 'down'), ('bottom', -1, 80, 'up')]:
+                with self.subTest(view=v, plan=pole):
+                    self.images = {k: Image.new('RGB', plan.size, 'gray') for k in ('front', 'left', 'top', v)}
+                    self.images[pole] = plan
+                    self.images[v].paste(plan.rotate(angle*sign).resize((160, 80)), (0, y))
+                    gate = self.whole_gate()
+                    self.assertEqual(gate['closure_error_pct'], 0)
+                    self.assertEqual(gate['repair_views'], [v])
+                    self.assertEqual(gate['views'][v]['reason'], 'elevation_looks_'+tilt)
+                    self.assertIn('tilt', gate['repair_notes'][v])
+
     def test_orthographic_and_holdout(self):
         gate = self.gate()
         self.assertEqual(gate['trusted_geometry_views'], ['front', 'left', 'top'])

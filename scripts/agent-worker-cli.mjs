@@ -106,7 +106,7 @@ function checkAgyTool(step,allowed,previews) {
   }
 }
 
-function roleInvocation({id,model},prompt,{role,mcpBinding,sessionPolicy='fresh',tempDir,cwd,
+function roleInvocation({id,model},prompt,{role,mcpBinding,sessionPolicy='fresh',tempDir,cwd,whole=false,
   settingsPath='settings.json',previewPaths=[],tools}) {
   const audit=['audit','blind_audit'].includes(role);
   guard((audit || ['builder','scheduler'].includes(role)) && sessionPolicy==='fresh' &&
@@ -131,9 +131,8 @@ function roleInvocation({id,model},prompt,{role,mcpBinding,sessionPolicy='fresh'
         permissions:{allow,deny}};
       if (!audit) {
         const {MG_PIPE,MG_CAP}=mcpBinding.env??{};
-        // A single builder call may generate four views in sequence. The
-        // host still owns the turn deadline and cancellation.
-        workspaceMcp={mcpServers:{morphogem:{...servers.morphogem,timeoutSeconds:role==='builder'?900:180,
+        // A whole-model tool call includes serial generation and inspection.
+        workspaceMcp={mcpServers:{morphogem:{...servers.morphogem,timeoutSeconds:whole?2700:role==='builder'?900:180,
           tools:Object.fromEntries([...allowed].map(name=>[name,{eager:true}])),
           env:{MG_PIPE,MG_CAP,...(process.versions.electron && {ELECTRON_RUN_AS_NODE:'1'})}}}};
       }
@@ -147,6 +146,7 @@ function roleInvocation({id,model},prompt,{role,mcpBinding,sessionPolicy='fresh'
       const server=servers.morphogem;
       const cli=server?['-c','mcp_servers.morphogem.command='+JSON.stringify(server.command),
         '-c','mcp_servers.morphogem.args='+JSON.stringify(server.args),
+        ...(whole?['-c','mcp_servers.morphogem.tool_timeout_sec=2700']:[]),
         '-c','mcp_servers.morphogem.default_tools_approval_mode="approve"',
         '-c','mcp_servers.morphogem.env_vars='+JSON.stringify(['MG_PIPE','MG_CAP',
           ...(process.versions.electron?['ELECTRON_RUN_AS_NODE']:[])])]:[];

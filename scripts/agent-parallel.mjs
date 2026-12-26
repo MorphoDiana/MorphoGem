@@ -2,7 +2,9 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import {randomUUID} from 'node:crypto';
-import {normalizePlacementScale} from './agent-artifacts.mjs';
+import {wholeViewOrder} from '../public/production-budget.mjs';
+import {bomPartGeometry,mirrorPlacement,normalizePlacementScale} from './agent-artifacts.mjs';
+export {mirrorPlacement};
 import {digest, guard, matchesDefinition, publicError} from './master-schema.mjs';
 import {activeTime, debit, effectiveParallel, reserveBudget, settleWorkerBudget} from '../server/server-master-ledger.mjs';
 import {
@@ -93,17 +95,6 @@ export async function readDraftPlacement(folder) {
     if (error.code !== 'ENOENT') throw error;
     return {position:[0,0,0],rotation:[0,0,0],scale:1};
   }
-}
-
-export function mirrorPlacement(placement, axis = 'x') {
-  const [x, y, z] = placement?.position || [0, 0, 0];
-  const [rx, ry, rz] = placement?.rotation || [0, 0, 0];
-  const scale = normalizePlacementScale(placement?.scale);
-  const neg = n => (Object.is(n, 0) || n === 0 ? 0 : -n);
-  const a = String(axis || 'x').toLowerCase();
-  if (a === 'y') return {position: [x, neg(y), z], rotation: [neg(rx), ry, neg(rz)], scale};
-  if (a === 'z') return {position: [x, y, neg(z)], rotation: [neg(rx), neg(ry), rz], scale};
-  return {position: [neg(x), y, z], rotation: [rx, neg(ry), neg(rz)], scale};
 }
 
 async function readViewGate(dir, viewId) {
@@ -1001,7 +992,7 @@ function sourceDigest(s,job) {
     job.dependencies.map(k=>s.bindings[k] ?? null),s.bindings[stageKey(job.partId,job.stage)] ?? null]);
 }
 
-export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({})}={}) {
+export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({}),wholeRoles=wholeViewOrder}={}) {
   guard(s.bom.parts.every(p=>p.surfaceType),'ROUTE_INVALID');
   const jobs=[];
   function enqueue(partId,stage,dependencies,mirrorOf=null) {
@@ -1011,6 +1002,7 @@ export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({})}
     if (!dependencies.every(k=>s.heads[s.bindings[k]]?.passed)) return;
     const job={jobId:allocate(),operationId:op.operationId,epoch:s.epoch,stage,partId,kind,
       dependencies,mirrorOf,sourceId:audit ? prior.id : s.bindings[dependencies.at(-1)] ?? s.activeBomId,status:'queued'};
+    if (stage==='whole_views') job.roles=[...wholeRoles];
     job.baseDigest=sourceDigest(s,job);
     job.upperBound=estimateJob(job);
     guard(job.upperBound,'BUDGET_EXHAUSTED');
@@ -1102,6 +1094,8 @@ export function settleJob(s,token,result,{now=performance.now()}={}) {
     (audit ? head.id!==job.sourceId || head.digest!==s.heads[job.sourceId]?.digest : !!s.heads[head.id]) ||
     (job.kind==='mirror' && result.mirroredFrom!==job.sourceId))) code='LINEAGE_INVALID';
   if (!code && audit && result.missingAudit) code='AUDIT_MISSING';
+  if (!code && job.stage==='whole_views' && head.passed && !result.missingAudit &&
+      (job.roles??wholeViewOrder).some(role=>!result.views?.some(v=>v.role===role))) code='QUALITY_FAILED';
   const excess=settleWorkerBudget(s,job.jobId,result.usage || {},code==='OUTCOME_UNKNOWN');
   if (excess) {
     job.budgetOverrun=excess;
@@ -1125,7 +1119,7 @@ export function settleJob(s,token,result,{now=performance.now()}={}) {
     }
     if (job.stage==='whole_views' && passed) {
       op.wholeViews={kind:'WHOLE_VIEWS_READY',bomId:s.activeBomId,viewId:head.id,
-        views:result.views || [],required:result.required || ['front','left','right','back'],
+        views:result.views || [],required:job.roles??result.required??wholeViewOrder,
         conflicts:result.conflicts || [],rulerDigest:result.rulerDigest ?? null};
       const v=op.wholeViews;
       v.missing=v.required.filter(role=>!v.views.some(x=>x.role===role));
@@ -1179,7 +1173,7 @@ export function evaluateMilestone(s,op,options={}) {
     if (complete && s.target!=='whole_views') {
       const components=s.plan.partIds.map(id=>{
         const p=s.bom.parts.find(p=>p.id===id),head=bound(s,id,s.plan.routes[id].at(-1));
-        return {partId:id,name:p.name,head,source:head.stage,placement:p.placement || {position:[0,0,0]},
+        return {partId:id,name:p.name,head,source:head.stage,placement:bomPartGeometry(p,s.bom.parts).placement ?? {position:[0,0,0]},
           ...(p.mirrorOf && {mirrorOf:p.mirrorOf}),faces:0,quadRatio:null};
       });
       const single=components.length===1,assembly=bound(s,null,'assembly'),final=bound(s,null,'final');

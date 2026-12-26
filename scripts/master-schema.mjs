@@ -510,6 +510,13 @@ function expand(node) {
   return Object.fromEntries(Object.entries(deref(node)).map(([k,v])=>[k,expand(v)]));
 }
 const nested = node => ['object','array'].includes(deref(node).type);
+// Prompt metadata belongs to the provider adapter. Keep the signed v1 wire
+// schema unchanged, including on routes that require JSON strings.
+export const modelAxes='Blender Z-up, front -Y, back +Y, object left +X (screen right in front view), object right -X. '+
+  'Use metres and XYZ dimensions [width, depth, height].';
+export const placementAxes='placement.position is the world XYZ location of the local bottom-center origin. '+
+  'placement.rotation is XYZ Euler in degrees, yaw around Z. Apply uniform scale once.';
+
 export function buildProviderToolSchemas({flatStrings=false}={}) {
   return MASTER_ACTIONS.map(action=>{
     const def = schema.$defs[action];
@@ -521,6 +528,9 @@ export function buildProviderToolSchemas({flatStrings=false}={}) {
       for (const [k,node] of Object.entries(branch.properties)) {
         const json = flatStrings && nested(node), name = json ? k+'Json' : k;
         properties[name] = json ? {type:'string'} : expand(node);
+        if (action==='plan' && k==='proposedBom' || action==='revise' && k==='parts')
+          properties[name].description=modelAxes+' '+placementAxes;
+        if (action==='revise' && k==='dimensions') properties[name].description=modelAxes;
         if (branch.required.includes(k)) required.push(name);
       }
       return {...expand(branch),properties,required};

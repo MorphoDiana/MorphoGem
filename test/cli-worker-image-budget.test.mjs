@@ -11,7 +11,8 @@ import {digest} from '../scripts/master-schema.mjs';
 import {productionBudget} from '../public/production-budget.mjs';
 
 const estimate=job=>estimateWorkerJob(job,{},'cli');
-const whole={kind:'produce',stage:'whole_views'};
+const legacyRoles=['front','left','right','back'];
+const whole={kind:'produce',stage:'whole_views',roles:legacyRoles};
 
 async function runBuilder(job,produce,track='cli',start=true) {
   const roles=['front','left','right','back'];
@@ -47,7 +48,7 @@ test('only an actually launched CLI image builder charges a failed turn and iden
 
 test('CLI allowance includes the builder only for image stages that run it',()=>{
   for (const [stage,localRepaint,cli,api] of [
-    ['whole_views',false,13,8],['part_views',false,13,8],['part_design',false,6,5],
+    ['whole_views',false,26,20],['part_views',false,13,8],['part_design',false,6,5],
     ['coloring',true,37,16],['coloring',false,16,16],['clay',false,4,4],['assembly',false,4,4],
   ]) {
     const job={kind:'produce',stage,localRepaint};
@@ -79,7 +80,7 @@ for (const attempts of [8,12]) test(`four views with ${attempts} image attempts 
   const scope={projectId:'fixture',taskId:uuid()};
   const budget=productionBudget({jobs:32,minutes:30,usd:20,tripo:0});
   let held,sent=0;
-  const controller=createMasterController({projectDir,...scope,budget,policy:{feeAuthorized:true},
+  const controller=createMasterController({projectDir,...scope,budget,policy:{feeAuthorized:true},wholeRoles:legacyRoles,
     accountApi:true,workerTrack:'cli',estimateJob:estimate,executors:{produce:async(job,{effect})=>{
       const generate=workerImageEffect(job,'cli',effect);
       for (let i=1;i<=attempts;i++) {

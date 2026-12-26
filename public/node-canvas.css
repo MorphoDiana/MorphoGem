@@ -1516,11 +1516,16 @@ dialog#ngImagePreviewDialog {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
+.mv-sheet-grid.cols-5 {
+  grid-template-columns: repeat(5, minmax(170px, 1fr));
+}
+
 .mv-sheet-grid.cols-6 {
   grid-template-columns: repeat(6, minmax(170px, 1fr));
 }
 
 @media (max-width: 1200px) {
+  .mv-sheet-grid.cols-5,
   .mv-sheet-grid.cols-6 {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }

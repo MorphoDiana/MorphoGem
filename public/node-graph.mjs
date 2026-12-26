@@ -11,6 +11,7 @@ import {
 export {PROPORTION_ARCHETYPES, createProportionSpecFromArchetype, normalizeProportionSpec, proportionSpecStamp};
 
 export const GRAPH_VIEWS_6 = Object.freeze(['front', 'left', 'right', 'back', 'top', 'bottom']);
+export const GRAPH_VIEWS_5 = Object.freeze(GRAPH_VIEWS_6.slice(0, 5));
 export const GRAPH_VIEWS_4 = Object.freeze(['front', 'left', 'right', 'back']);
 export const GRAPH_VIEWS_3 = Object.freeze(['front', 'side', 'back']);
 export const BLENDER_MODEL_STAGES = Object.freeze(['clay', 'clay_assembly', 'coloring', 'material']);
@@ -51,6 +52,7 @@ export function getViewKeysForNode(node) {
   if (node?.type === 'balance_views') {
     const vc = Number(node.params?.viewCount);
     if (vc === 6) return GRAPH_VIEWS_6;
+    if (vc === 5) return GRAPH_VIEWS_5;
     if (vc === 4) return GRAPH_VIEWS_4;
     return GRAPH_VIEWS_3;
   }
@@ -614,12 +616,12 @@ export function createNode(type, x = 80, y = 80, overrides = {}) {
       completedStamp: '',
     };
   } else if (type === 'balance_views') {
-    const viewCount = Number(overrides.viewCount) === 6 ? 6 : Number(overrides.viewCount) === 4 ? 4 : 3;
-    const keys = viewCount === 6 ? GRAPH_VIEWS_6 : viewCount === 4 ? GRAPH_VIEWS_4 : GRAPH_VIEWS_3;
+    const keys = getViewKeysForNode({type, params: overrides});
+    const viewCount = keys.length;
     base.params = {
-      partName: overrides.partName || '全身比例参考三视图',
-      promptHint: overrides.promptHint || '用于最终 3D 合体时的全身比例对齐参考',
-      pose: overrides.pose || 't',
+      partName: overrides.partName || (viewCount === 5 ? '整机正交视图 / Whole-Model Views' : '全身比例参考三视图'),
+      promptHint: overrides.promptHint || (viewCount === 5 ? '' : '用于最终 3D 合体时的全身比例对齐参考'),
+      pose: overrides.pose || (viewCount === 5 ? 'natural' : 't'),
       viewCount,
       resolution: overrides.resolution === 2048 ? 2048 : 1024,
       requireConfirm: Boolean(overrides.requireConfirm),
@@ -785,7 +787,7 @@ export function estimateNodeSize(node, {compact = false} = {}) {
     }
     if (type === 'balance_views') {
       const vaExtra = node?.data?.viewsAudit ? 120 : (node?.params?.enableViewsAudit ? 48 : 0);
-      return {width, height: (Number(node?.params?.viewCount) === 6 ? 375 : 325) + vaExtra};
+      return {width, height: (getViewKeysForNode(node).length >= 5 ? 375 : 325) + vaExtra};
     }
     if (type === 'blender_model') return {width, height: 245};
     if (type === 'model_scorer') return {width, height: node?.data?.boardImage ? 335 : 225};
@@ -817,7 +819,7 @@ export function estimateNodeSize(node, {compact = false} = {}) {
   }
   if (type === 'balance_views') {
     const vc = Number(node?.params?.viewCount);
-    const baseH = vc === 6 ? 745 : vc === 4 ? 635 : 610;
+    const baseH = vc === 6 || vc === 5 ? 745 : vc === 4 ? 635 : 610;
     const vaExtra = node?.data?.viewsAudit ? 185 : (node?.params?.enableViewsAudit ? 105 : 0);
     return {width, height: baseH + (node?.params?.requireConfirm ? 48 : 0) + vaExtra};
   }
@@ -2888,7 +2890,7 @@ export function nodeStatus(graph, nodeId) {
     const srcNode = srcEdge ? getNode(graph, srcEdge.fromNode) : null;
     const srcImg = srcEdge ? resolveUpstreamSourceImageDoc(graph, srcEdge.fromNode) : null;
     const readyLabel = isWhole
-      ? (keys.length === 6 ? '整机六视图已就绪' : keys.length === 4 ? '整机四视图已就绪' : '整机三视图已就绪')
+      ? `整机${['三','四','五','六'][keys.length - 3]}视图已就绪`
       : (keys.length === 6 ? '六视图已就绪' : '视图已就绪');
     if (!srcImg?.sha256) {
       return hasAll

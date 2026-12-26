@@ -1,0 +1,117 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {wholeStructure,wholePrompt} from '../scripts/whole-view-prompts.mjs';
+
+const source={stage:'bom',dimensions:[8,6,2],parts:[
+  {id:'base',name:'Chassis',dimensions:[8,6,1],placement:{position:[0,0,0]}},
+  {id:'pipe',name:'Copper pipe',dimensions:[1,2,1],mountBase:'base',
+    placement:{position:[2,-3,1],rotation:[0,0,30],scale:0.8}},
+  {id:'pair',name:'Paired pipe',mountBase:'base',mirrorOf:'pipe'},
+  {id:'dial',name:'Dial',description:'Flush printed decals only'},
+]};
+function structure(text) {
+  return JSON.parse(text.split('\n').find(line=>line.startsWith('{"dimensions"')));
+}
+
+test('the same complete assembly and mirror placements reach each camera without changing the approved BOM',()=>{
+  const original=structuredClone(source);
+  const data=structure(wholeStructure(source));
+  assert.deepEqual(data.parts[1],source.parts[1]);
+  assert.deepEqual(data.parts[2],{...source.parts[2],mirrorAxis:'x',dimensions:[1,2,1],
+    placement:{position:[-2,-3,1],rotation:[0,0,-30],scale:0.8}});
+  assert.equal(data.parts[3].placement,undefined);
+  for (const [role,aspect,anchor,other] of [
+    ['front','4.000',[2,1,3],[-2,1,3]],
+    ['left','3.000',[-3,1,2],[-3,1,-2]],
+    ['top','1.333',[2,-3,1],[-2,-3,1]],
+    ['back','4.000',[-2,1,-3],[2,1,-3]],
+    ['right','3.000',[3,1,-2],[3,1,2]],
+    ['bottom','1.333',[2,3,-1],[-2,3,-1]],
+  ]) {
+    const text=wholePrompt({source,role});
+    assert.deepEqual(structure(text),data);
+    assert.ok(text.includes('width / height '+aspect));
+    assert.equal(text.match(/camera at /g).length,1);
+    const rows=JSON.parse(text.split('\n').find(line=>line.startsWith('[[')));
+    assert.deepEqual(rows.find(([id])=>id==='pipe'),['pipe',...anchor]);
+    assert.deepEqual(rows.find(([id])=>id==='pair'),['pair',...other]);
+    assert.equal(rows.length,3,'do not guess missing positions');
+    assert.ok(rows.every((row,i)=>!i || rows[i-1][3]>=row[3]));
+    if (role==='left') assert.ok(text.includes('superimposed') && text.includes('[["pipe","pair"]]'));
+    else if (role==='right') assert.ok(text.includes('superimposed') && text.includes('[["pair","pipe"]]'));
+    else assert.doesNotMatch(text,/superimposed/);
+    assert.match(text,/end-on.+profile/);
+    if (role==='top'||role==='bottom') {
+      assert.match(text,/Exactly vertical/);
+      assert.doesNotMatch(text,/eye-level/);
+    } else assert.match(text,/eye-level.*Zero downward or upward tilt/);
+  }
+  assert.deepEqual(source,original);
+});
+
+test('only the requested composition, concrete fixes and ordered accepted references reach the generator',()=>{
+  const identity='Orthographic turnaround (front, left, right, back). Neutral mid-grey background, even lighting.\nMaterials: blue-grey steel and copper.\n- FRONT (-Y): keep-front\n- LEFT (+X; front points screen LEFT): leak-left\n- BACK (+Y): leak-back';
+  const strategy='Front: leak-front\nLeft: leak-left\nRight: keep-right\nBack: leak-back';
+  const feedback='Move the pipe mount up to Z=1 m. Keep the original copper finish.';
+  const text=wholePrompt({source,role:'right',identity,strategy,feedback,
+    description:'中灰色背景，遮住远侧管道。',references:['artwork','front','left','top','back']});
+  assert.doesNotMatch(text,/mid-grey|中灰|turnaround|left, right, back|leak-|keep-front/i);
+  assert.match(text,/blue-grey steel and copper/);
+  assert.match(text,/遮住远侧管道/);
+  assert.match(text,/keep-right/);
+  assert.ok(text.includes(feedback));
+  assert.match(text,/Pure white #FFFFFF background/);
+  assert.match(text,/saturation.+outline-free 3D/);
+  assert.match(text,/Reference 1 .*original artwork.*\nReference 2 .*generated FRONT.*\nReference 3 .*LEFT.*\nReference 4 .*TOP.*\nReference 5 .*BACK/);
+  assert.throws(()=>wholePrompt({source,role:'iso'}),{code:'INVALID_REQUEST'});
+  assert.throws(()=>wholePrompt({source,role:'bottom',references:['artwork','front','left','top','back','right']}),{code:'INVALID_REQUEST'});
+  const dial={parts:[{id:'dial',description:'Front: bronze handle.\nBack: white latch.'}]};
+  assert.match(wholeStructure(dial),/bronze handle.*white latch/);
+  const back=wholePrompt({source:dial,role:'back'});
+  assert.match(back,/white latch/);
+  assert.doesNotMatch(back,/bronze handle/);
+});
+
+test('subject-specific constraints distinguish horizontal elevations, plans and characters',()=>{
+  const building={summary:'Stone building with roof-mounted wing panels.'};
+  const elevation=wholePrompt({source:building,role:'front'});
+  assert.match(elevation,/horizontal roofs/);
+  assert.doesNotMatch(elevation,/limbs/);
+  assert.doesNotMatch(wholePrompt({source:building,role:'top'}),/horizontal roofs/);
+  const human=wholePrompt({source:{},identity:'A character in red silk.',role:'left'});
+  assert.match(human,/Freeze the pose/);
+  assert.doesNotMatch(human,/roof|axial parts|NaN|undefined/);
+});
+
+test('backdrop removal retains adjacent material details and review text stays in a JSON evidence record',()=>{
+  const text=wholePrompt({source,role:'front',
+    identity:'Cobalt enamel with brass trim on a neutral mid-grey background. Preserve the gloss.',
+    description:'青色金属置于中灰色背景上。',strategy:'Keep the dial flush.',
+    feedback:'[front] dial too high → Position at Z=0.3 m.\nHinge "A" offset -> Align with its mount.'});
+  assert.match(text,/Cobalt enamel with brass trim\. Preserve the gloss/);
+  assert.match(text,/青色金属/);
+  assert.doesNotMatch(text,/mid-grey|灰色背景/);
+  const evidence=text.split('\n').find(line=>line.startsWith('{"view":'));
+  assert.deepEqual(JSON.parse(evidence),{view:'front',goal:'Keep the dial flush.',defects:[
+    {observed:'[front] dial too high',target:'Position at Z=0.3 m.'},
+    {observed:'Hinge "A" offset',target:'Align with its mount.'},
+  ]});
+  assert.doesNotMatch(text.replace(evidence,''),/dial too high|Align with its mount/);
+});
+
+test('all parts survive long prose and the transport cap is enforced before sending',()=>{
+  for (const count of [15,64]) {
+    const parts=Array.from({length:count},(_,i)=>({...source.parts[1],id:'p'+i,
+      name:'Port '+i,description:'A polished silver cover. '.repeat(19)+'mark '+i}));
+    const model={dimensions:source.dimensions,parts};
+    const text=wholePrompt({source:model,role:'top',references:['artwork','front','left']});
+    assert.ok(text.length<=32000);
+    const actual=structure(text).parts;
+    assert.equal(actual.length,count);
+    for (const [index,p] of actual.entries()) {
+      const {description,...part}=parts[index];
+      assert.deepEqual(p,count===15?parts[index]:part);
+    }
+    assert.throws(()=>wholeStructure(model,500),{code:'INVALID_REQUEST',field:'whole_view_structure'});
+  }
+});

@@ -1254,6 +1254,12 @@ export function initNodeCanvas(hooks) {
     return 'png';
   }
 
+  function guideLabel(node, filename = false) {
+    const count = getViewKeysForNode(node).length;
+    if (count === 3) return filename ? tr('全身比例三视图', 'full_body_guide') : tr('全身合体比例三视图', 'Full-Body 3-View Guide');
+    return tr(`整机正交视图（${count} 张）`, filename ? `whole_${count}_views` : `Whole Model · ${count} Views`);
+  }
+
   function exportViewNodesZip(nodeIds = null, {includeInputs = false} = {}) {
     const {project: p, files} = hooks.get();
     const g = ensureNodeGraph(p);
@@ -1278,7 +1284,7 @@ export function initNodeCanvas(hooks) {
     readyChosen.forEach((vn, idx) => {
       const keys = getViewKeysForNode(vn);
       const rawLabel = vn.type === 'balance_views'
-        ? tr('全身比例三视图', 'full_body_guide')
+        ? guideLabel(vn, true)
         : (vn.params?.partName || `part_${idx + 1}`);
       const safePart = sanitizeZipSeg(rawLabel, `part_${idx + 1}`);
       let folderName = `${String(idx + 1).padStart(2, '0')}_${safePart}`;
@@ -1353,7 +1359,7 @@ export function initNodeCanvas(hooks) {
     if (singleFlatMode) {
       const vn = readyChosen[0];
       const rawLabel = vn.type === 'balance_views'
-        ? tr('全身比例三视图', 'full_body_guide')
+        ? guideLabel(vn, true)
         : (vn.params?.partName || 'part');
       zipName = `${safeProj}_${sanitizeZipSeg(rawLabel, 'part')}_views.zip`;
     } else {
@@ -1474,7 +1480,7 @@ export function initNodeCanvas(hooks) {
         const titleSpan = document.createElement('span');
         titleSpan.style.cssText = 'font-size:12.5px;font-weight:600;color:#f8fafc;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
         titleSpan.textContent = vn.type === 'balance_views'
-          ? `📐 ${tr('全身合体比例三视图', 'Full-Body 3-View Guide')}`
+          ? `📐 ${guideLabel(vn)}`
           : `✂️ ${vn.params?.partName || vn.id}`;
 
         left.append(chk, titleSpan);
@@ -3417,6 +3423,7 @@ export function initNodeCanvas(hooks) {
     const locked = isNodeLocked(node.id);
     gridEl.dataset.bg = activeBg;
     gridEl.classList.toggle('cols-3', keys.length === 3);
+    gridEl.classList.toggle('cols-5', keys.length === 5);
     gridEl.classList.toggle('cols-6', keys.length === 6);
     gridEl.replaceChildren();
 
@@ -3721,7 +3728,7 @@ export function initNodeCanvas(hooks) {
         primaryNode: bn,
         designNode: null,
         viewsNode: bn,
-        label: tr('全身合体比例三视图', 'Full-Body 3-View Guide'),
+        label: guideLabel(bn),
         loadedCnt,
         totalSlots: keys.length,
         hasDesignImg: false,
@@ -3783,7 +3790,7 @@ export function initNodeCanvas(hooks) {
       stackEl.hidden = true;
       gridEl.hidden = false;
       const partLabel = targetSingle.type === 'balance_views'
-        ? tr('全身合体比例三视图', 'Full-Body Proportion 3-View Sheet')
+        ? guideLabel(targetSingle)
         : (targetSingle.params?.partName || tr('部件四视图', 'Part 4-View Sheet'));
       previewDlg.querySelector('#ngPreviewTitle').textContent = tr(
         `🔍 多视图同屏展开对比 · ${partLabel}`,
@@ -6172,8 +6179,9 @@ export function initNodeCanvas(hooks) {
         const vcField = document.createElement('label');
         vcField.className = 'ng-field';
         if (node.type === 'balance_views') {
-          vcField.innerHTML = `<span>${tr('视图数量（整机六视 / 四视 / 比例三视）', 'View Layout (6 / 4 / 3 Views)')}</span><select class="ng-viewcount-select">
+          vcField.innerHTML = `<span>${tr('视图数量（整机或比例参考）', 'View Layout (Whole Model or Scale Guide)')}</span><select class="ng-viewcount-select">
             <option value="6">${tr('正交六视图（含顶视/底视 · 复杂建筑与拆件推荐）', '6-Views (+ Top / Bottom · Recommended for Splitting)')}</option>
+            <option value="5">${tr('正交五视图（正 / 左 / 右 / 背 / 顶）', '5 Views (Front / Left / Right / Back / Top)')}</option>
             <option value="4">${tr('正交四视图（正 / 左 / 右 / 背）', '4-Views (Front / Left / Right / Back)')}</option>
             <option value="3">${tr('全身三视图（正 / 侧 / 背 · 比例参考尺）', '3-Views (Front / Side / Back · Scale Guide)')}</option>
           </select>`;
@@ -6187,7 +6195,7 @@ export function initNodeCanvas(hooks) {
         vcSel.value = String(getViewKeysForNode(node).length);
         vcSel.onchange = () => {
           const nextVc = Number(vcSel.value);
-          node.params.viewCount = nextVc === 6 ? 6 : (node.type === 'balance_views' && nextVc === 3) ? 3 : 4;
+          node.params.viewCount = getViewKeysForNode({type: node.type, params: {viewCount: nextVc}}).length;
           const nextKeys = getViewKeysForNode(node);
           node.data.views ??= {};
           for (const k of nextKeys) {
@@ -6202,7 +6210,7 @@ export function initNodeCanvas(hooks) {
       const keys = getViewKeysForNode(node);
       let loadedViewCount = 0;
       const grid = document.createElement('div');
-      grid.className = 'ng-views-grid' + (keys.length === 3 ? ' cols-3' : keys.length === 6 ? ' cols-6' : '');
+      grid.className = 'ng-views-grid' + (keys.length === 3 ? ' cols-3' : keys.length >= 5 ? ' cols-6' : '');
       grid.dataset.compactKeep = '1';
       for (const k of keys) {
         const cell = document.createElement('div');
@@ -6264,11 +6272,10 @@ export function initNodeCanvas(hooks) {
       expandAllBtn.dataset.allowWhenLocked = '1';
       expandAllBtn.dataset.compactKeep = '1';
       expandAllBtn.style.justifyContent = 'center';
-      expandAllBtn.textContent = keys.length === 3
-        ? tr(`🔍 同屏展开三视图对比 (${loadedViewCount}/3)`, `🔍 Inspect All 3 Views (${loadedViewCount}/3)`)
-        : keys.length === 6
-          ? tr(`🔍 同屏展开六视图对比 (${loadedViewCount}/6)`, `🔍 Inspect All 6 Views (${loadedViewCount}/6)`)
-          : tr(`🔍 同屏展开四视图对比 (${loadedViewCount}/4)`, `🔍 Inspect All 4 Views (${loadedViewCount}/4)`);
+      expandAllBtn.textContent = tr(
+        `🔍 同屏展开${['三','四','五','六'][keys.length - 3]}视图对比 (${loadedViewCount}/${keys.length})`,
+        `🔍 Inspect All ${keys.length} Views (${loadedViewCount}/${keys.length})`
+      );
       expandAllBtn.onclick = () => openMultiViewInspector(node.id, null);
 
       const isWholeBlueprint = node.type === 'balance_views' && isUpstreamWholeViewsNode(g, node.id);

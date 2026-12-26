@@ -7,14 +7,21 @@ import {unpackProject} from '../public/mgem-project.mjs';
 import {highModels,isQuadTopology,modelSettings,projectSettings,QUAD_MIN_PCT} from '../public/agent-model-settings.mjs';
 import {buildLowPoly,checkpoint,quadIssue} from './blender-agent.mjs';
 import {publishAgentAsset} from './agent-projection.mjs';
+import {modelAxes,placementAxes} from './master-schema.mjs';
 
 export const quadPrompt = `Quad topology: ≥${QUAD_MIN_PCT}% quads, 0 N-gons. Use even segment counts for rings and bevels, ao.cap_ring_quads or quad_caps=True, ao.add_quad_sphere and ao.quadrangulate_bmesh. Clean up Boolean N-gons. Check receipt.json topologyStats against geometry/scene_bounds.json (total_faces, quad_faces, tri_faces, ngon_faces, quad_pct) after FBX export.`;
+
+const bomCoordinates=[modelAxes,placementAxes,
+  'For a new or revised BOM give overall dimensions and each part’s local dimensions, placement and mounting part ID (mountBase) where attached. Use mirrorOf only for true reflections.',
+  'Center the footprint at X=Y=0 with the bottom at Z=0. Check the assembled extents, support contacts and symmetry before submitting. Higher parts increase Z, forward offsets decrease Y. Describe world directions separately from image positions.'
+].join(' ');
 
 // Only forward project modeling fields. Runtime policies and unrelated host
 // options can coexist in the controller's settings object.
 export function masterModelingContext(settings={},refining=false) {
   const cfg={topology:'auto',...modelSettings(settings),localModelingOnly:settings.localModelingOnly===true};
   const rules=['Honor modelingSettings throughout planning, revisions and repairs. Blank targets are automatic.'];
+  rules.push(refining ? modelAxes+' '+placementAxes : bomCoordinates);
   if (refining) rules.push('Preserve the existing BOM. Work only on the authorized parts and stages.');
   else if (cfg.parts) rules.push(`Use exactly ${cfg.parts} BOM entries, including mirrored instances. Keep that count on every BOM revision.`);
   if (cfg.faces) rules.push(`The whole high model must have ${cfg.faces} polygons ±10% across all instances. Allocate geometry across parts.`);
@@ -26,7 +33,8 @@ export function masterModelingContext(settings={},refining=false) {
 }
 
 export function clayModelingBrief({settings={},modelPartCount,limits={}}) {
-  const lines=[];
+  const lines=[modelAxes,
+    'Build in local coordinates about the bottom-center origin with X in [-W/2,W/2], Y in [-D/2,D/2], Z in [0,H]. Leave placement translation, rotation and scale to assembly.'];
   if (settings.faces && modelPartCount) {
     const share=Math.round(settings.faces/modelPartCount);
     const target=Math.max(limits.minFaces??1,Math.min(share,limits.maxFaces??Infinity));
@@ -37,8 +45,15 @@ export function clayModelingBrief({settings={},modelPartCount,limits={}}) {
   return lines.join('\n');
 }
 
+export function assemblyModelingBrief() {
+  return [modelAxes,placementAxes,
+    'Read the components with worker_get_context. Start from their supplied placements, keeping locked transforms unchanged. Check mounting heights, facing directions and contacts. The host already mirrored mirrorOf meshes. Never flip them again or bake world offsets twice.'
+  ].join(' ');
+}
+
 export function planPrompt({parts,faces,lowPoly,automatic,topology},refining) {
   const lines = [
+    refining ? modelAxes+' '+placementAxes : bomCoordinates,
     'Check repeated and mirrored structures in their local frames. Compare count, mounting, signed elevation and outward direction. A downward screen vector in perspective is NOT proof of negative elevation. Verify exceptions against independent evidence, not later views derived from the same guess. Flag unresolved differences explicitly.',
     'Build silhouette changes, recesses, openings, bevels and load-bearing details in geometry before painting. Check untextured oblique views. Never substitute albedo lines for structure or pad the polygon count with invisible subdivisions.',
     'Before changing UV0 check every texture channel, including emission. If textures depend on the old UV layout, preserve those objects or rebake all affected maps together. Check the exported FBX, not just the color render.'

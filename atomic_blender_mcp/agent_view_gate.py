@@ -23,6 +23,7 @@ SIDE = ('left', 'right', 'side')
 PLAN = ('top', 'bottom')
 GROUPS = (FRONT, SIDE, PLAN)
 ORTHO = FRONT + SIDE + PLAN
+PRIMARY = ('front', 'left', 'top')
 ALGO_VERSION = 2
 
 
@@ -233,8 +234,10 @@ def _narrow_facade(front, top):
 def _oblique_top(front, top, excess_depth):
     # A tilted camera compresses the facade into the near end of the plan.
     # Compare internal details at several foreshortenings, ignoring silhouettes.
+    # A full-strip match (2) outranks a partial edge match (1) in the reverse
+    # direction: the elevation itself may be showing the plan from above.
     if front[3].sum() < 64 or top[3][96:].sum() < 64:
-        return _narrow_facade(front, top)
+        return int(_narrow_facade(front, top))
     for start in range(48, 129, 8):
         rows = np.linspace(start, 191, 192).round().astype(int)
         strip = [channel[rows] for channel in top]
@@ -242,12 +245,47 @@ def _oblique_top(front, top, excess_depth):
             continue
         corr, edges, chroma, delta = _compare(front, strip, None)
         if corr >= .70 and edges >= .50 and (delta < 24 or chroma >= .45):
-            return True
+            return 2
         # Weaker texture matches need independent evidence of excess depth
         # on a tall part, where height leaks substantially into the plan.
         if excess_depth and corr >= .25 and edges >= .60 and delta < 40:
-            return True
-    return _narrow_facade(front, top)
+            return 1
+    return int(_narrow_facade(front, top))
+
+
+def _check_tilt(gate, features, name, plan, turns, excess_depth=False):
+    # Rotate the plan into the elevation's horizontal frame. On the underside
+    # the near edge is at the top, so invert both Y axes for the strip test.
+    def flip_y(channels):
+        return [c[::-1] for c in channels]
+    wall = features[name]
+    roof = [np.rot90(c, turns if plan == 'top' else -turns) for c in features[plan]]
+    if plan == 'bottom':
+        wall, roof = flip_y(wall), flip_y(roof)
+    oblique = _oblique_top(wall, roof, excess_depth)
+    tilted = _oblique_top(flip_y(roof), flip_y(wall), False)
+    if tilted > oblique:
+        _demote(gate, name, 'elevation_looks_down' if plan == 'top' else 'elevation_looks_up', repair=True)
+    elif oblique:
+        _demote(gate, plan, plan+'_oblique_perspective', repair=True)
+
+
+def _levels_z_pct(features):
+    # Strong, long interior horizontal edges are landmarks for the visual
+    # reviewer. They need not be visible from the opposite side of a solid.
+    _, inside, rgb, edges, _ = features
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    dx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0))
+    dy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1))
+    horizontal = inside & edges & (dy > 2*dx)
+    strength = np.convolve(horizontal.mean(1), np.ones(3), 'same')
+    rows = []
+    for y in np.argsort(-strength):
+        if strength[y] < .15 or len(rows) == 6:
+            break
+        if all(abs(y-other) > 5 for other in rows):
+            rows.append(int(y))
+    return sorted(round(100*(1-(y+.5)/len(strength)), 1) for y in rows)
 
 
 def _check_geometry(gate, masks, features):
@@ -301,7 +339,9 @@ def _check_geometry(gate, masks, features):
     if 'front' in core and 'top' in core and views['top']['reason'] != 'top_orientation_wrong':
         excess_depth = (error is not None and error > 16 and _ratio(core[side]) < 1
                         and _ratio(core['top']) * _ratio(core[side]) < _ratio(core['front']))
-        if _oblique_top(features['front'], features['top'], excess_depth):
+        if gate.get('whole_views'):
+            _check_tilt(gate, features, 'front', 'top', 0, excess_depth)
+        elif _oblique_top(features['front'], features['top'], excess_depth):
             _demote(gate, 'top', 'top_oblique_perspective', 'rejected', repair=True)
 
     if side in gate['repair_views'] and 'top' in gate['repair_views']:
@@ -362,6 +402,102 @@ def _check_geometry(gate, masks, features):
     deviation = min(100, error or 0)
     penalty = .3*deviation + .7*max(0., deviation-12)
     gate['geometry_ceiling'] = round(max(0., ceiling - penalty), 2)
+    return core
+
+
+def _axis_checks(views):
+    # Independent image zoom cancels out of these ratios. Constrain plan width
+    # given the side depth, then depth given front width, in units of height.
+    ratios = {v: row['aspect'] for v, row in views.items()}
+    checks = {}
+
+    def measure(key, expected, actual):
+        checks[key] = dict(expected=round(expected, 5), actual=round(actual, 5),
+                           deviation_pct=round(100*(actual/expected-1), 4))
+
+    for a, b in (FRONT, ('left', 'right'), PLAN):
+        if a in ratios and b in ratios:
+            measure(a+'_'+b, ratios[a], ratios[b])
+    if all(v in ratios for v in PRIMARY):
+        x, y, plan = (ratios[v] for v in PRIMARY)
+        measure('front_top', x, plan*y)
+        measure('left_top', y, x/plan)
+    return checks
+
+
+def _closure_verified(gate):
+    checks = gate['axis_checks']
+    return (all(v in gate['views'] and gate['views'][v]['geometry'] == 'trusted' for v in PRIMARY)
+            and all(abs(checks[k]['deviation_pct']) <= 12 for k in ('front_top', 'left_top')))
+
+
+def _whole_geometry(gate, refs, features, core):
+    # A valid alternate camera can make the best hull score excellent even
+    # when one of the actual generation anchors is wrong. Check both members
+    # of every supplied pair and report the primary triad's own closure.
+    views = gate['views']
+    checks = gate['axis_checks']
+    notes = gate['repair_notes'] = {}
+    gate['levels_z_pct'] = {v: _levels_z_pct(features[v]) for v in FRONT+SIDE if v in features}
+    gate['closure_error_pct'] = (round(abs(checks['front_top']['deviation_pct']), 2)
+                                 if 'front_top' in checks else None)
+    for a, b, ratio, flip in [('front', 'back', 'width/height', 1),
+                              ('left', 'right', 'depth/height', 1),
+                              ('top', 'bottom', 'width/depth', 0)]:
+        if a not in features or b not in features:
+            continue
+        anchor, suspect = (b, a) if b in core else (a, b)
+        if views[anchor]['geometry'] != 'trusted':
+            anchor, suspect = suspect, anchor
+        source, target = views[anchor]['aspect'], views[suspect]['aspect']
+        if round(100*(max(source/target, target/source)-1), 6) > 12:
+            notes[suspect] = (f'{suspect}: change foreground {ratio} from {target:.3f} to '
+                              f'{source:.3f} to match {anchor}. Keep the camera orthographic.')
+            if views[suspect]['geometry'] == 'trusted':
+                _demote(gate, suspect, 'aspect_conflict')
+        first, second = features[a][0], features[b][0]
+        if (views[suspect]['geometry'] == 'trusted'
+                and _iou(first, second) > _iou(first, np.flip(second, flip)) + .08):
+            _demote(gate, suspect, 'opposite_orientation_suspect')
+
+    if all(v in features for v in PRIMARY):
+        if all(views[v]['geometry'] == 'trusted' for v in PRIMARY) and not _closure_verified(gate):
+            _demote(gate, 'top', 'orthographic_closure_conflict')
+        if views['top']['reason'] == 'orthographic_closure_conflict':
+            ratio = views['front']['aspect']/views['left']['aspect']
+            notes['top'] = (f"top: change foreground width/depth from {views['top']['aspect']:.3f} "
+                            f"to {ratio:.3f}. Match front width X and left depth Y, front at bottom.")
+
+    for plan in PLAN:
+        for v, turns in [('front', 0), ('left', -1), ('right', 1), ('back', 2)]:
+            if plan not in features or views[plan]['geometry'] != 'trusted':
+                break
+            if plan == 'top' and v == 'front' and plan in core and v in core:
+                continue
+            if v in features and views[v]['geometry'] == 'trusted':
+                _check_tilt(gate, features, v, plan, turns)
+
+    fixes = {
+        'top_orientation_wrong': 'Look straight down from +Z. Put front (-Y) at bottom and +X at right.',
+        'top_oblique_perspective': 'Look straight down from +Z. Remove vertical facade details from the near edge.',
+        'bottom_oblique_perspective': 'Look straight up from -Z. Remove vertical facade details from the near edge.',
+        'elevation_looks_down': 'Remove visible upper horizontal surfaces. Use zero downward tilt.',
+        'elevation_looks_up': 'Remove visible undersides. Use zero upward tilt.',
+        'back_janus_clone': 'Show the rear surfaces. Hide front details occluded by the body.',
+        'bottom_occlusion_inversion': 'Show the underside. Hide all occluded upper features.',
+        'visual_hull_conflict': 'Match the silhouette and mounting heights to the other projections.',
+        'missing': 'Provide the missing orthographic projection with an isolated, visible subject.',
+    }
+    direction = {'left': 'front at left', 'right': 'front at right', 'back': '+X at left',
+                 'front': '+X at right', 'top': 'front at bottom', 'bottom': 'front at top'}
+    for v in dict.fromkeys((*PRIMARY, *(v for v in ORTHO if v in refs))):
+        if v in views and views[v]['geometry'] == 'trusted':
+            continue
+        if v not in gate['repair_views']:
+            gate['repair_views'].append(v)
+        reason = views[v]['reason'] if v in views else 'missing'
+        fix = fixes.get(reason, f"Restore the correct camera with {direction.get(v, 'front at right')}.")
+        notes.setdefault(v, f'{v}: {fix}')
 
 
 def _trusted_hash(gate):
@@ -440,8 +576,12 @@ def _save(path, gate):
 def _board(gate):
     board = Image.new('RGB', (900, 56 + 255 * max(1, (len(gate['views'])+2)//3)), '#15202d')
     draw = ImageDraw.Draw(board)
-    draw.text((14, 14), f"ORTHOGRAPHIC CHECK    Closure error {gate['closure_error_pct']}%    "
-              f"Geometry ceiling {gate['geometry_ceiling']}%", fill='white')
+    error = gate['closure_error_pct']
+    closure = 'unverified' if error is None else f'{error}%'
+    if error is not None and not gate.get('closure_verified'):
+        closure += ' (primary axes unverified)'
+    draw.text((14, 14), f"ORTHOGRAPHIC CHECK    Closure error {closure}    "
+              f"Hull ceiling {gate['geometry_ceiling']}%    Internal structure needs visual review", fill='white')
     for i, (v, info) in enumerate(gate['views'].items()):
         x, y = 300*(i%3)+12, 56+255*(i//3)
         with Image.open(info['aligned_path']) as im:
@@ -456,12 +596,14 @@ def _board(gate):
 
 
 def evaluate_view_gate(refs: dict[str, str], out_dir: str | Path, design_path: str | None = None,
-                       part_id: str = 'part') -> dict:
+                       part_id: str = 'part', *, whole_views: bool = False) -> dict:
     out = Path(out_dir).resolve()
     aligned = out / 'aligned_refs'
     aligned.mkdir(parents=True, exist_ok=True)
     gate = dict(schema_version=1, algo_version=ALGO_VERSION, part_id=part_id, views={}, repair_views=[], warnings=[],
                 board_path=str(out / 'view_gate_board.png'))
+    if whole_views:
+        gate['whole_views'] = True
     masks, features = {}, {}
     for name in ORTHO + ('iso',):
         path = refs.get(name) or (design_path if name == 'iso' else None)
@@ -479,7 +621,11 @@ def evaluate_view_gate(refs: dict[str, str], out_dir: str | Path, design_path: s
             features[name] = _features(crop)
             masks[name] = crop[..., 3] > 28
     _occlusion(gate, features)
-    _check_geometry(gate, masks, features)
+    core = _check_geometry(gate, masks, features)
+    gate['axis_checks'] = _axis_checks(gate['views'])
+    if whole_views:
+        _whole_geometry(gate, refs, features, core)
+    gate['closure_verified'] = _closure_verified(gate)
     _board(gate)
     return _save(out / 'view_gate.json', gate)
 
@@ -496,7 +642,9 @@ def apply_audit_demotions(gate_json_path: str | Path, rejected_views: list[dict]
                 if len(remaining) <= 1:
                     continue
                 remaining.remove(v)
-            _demote(gate, v, item.get('reason') or 'audit_rejected')
+            _demote(gate, v, item.get('reason') or 'audit_rejected', repair=gate.get('whole_views', False))
+            if v in PRIMARY:
+                gate['closure_verified'] = False
     if previous == json.dumps(gate, allow_nan=False) and gate.get('trusted_hash') == _trusted_hash(gate):
         return gate
     if gate.get('board_path') and all(Path(row['aligned_path']).is_file() for row in gate['views'].values()):
@@ -510,6 +658,8 @@ if __name__ == '__main__':
     parser.add_argument('--out-dir', type=Path, required=True)
     parser.add_argument('--design')
     parser.add_argument('--part-id', default='part')
+    parser.add_argument('--whole-views', action='store_true',
+                        help='Require front/left/top closure and check every supplied opposite view.')
     parser.add_argument('--demote-json', type=Path)
     args = parser.parse_args()
     target = args.out_dir / 'view_gate.json'
@@ -517,7 +667,7 @@ if __name__ == '__main__':
         if not args.refs:
             parser.error('provide --refs to evaluate a new gate')
         result = evaluate_view_gate(json.loads(args.refs.read_text(encoding='utf-8-sig')),
-                                    args.out_dir, args.design, args.part_id)
+                                    args.out_dir, args.design, args.part_id, whole_views=args.whole_views)
     if args.demote_json:
         items = json.loads(args.demote_json.read_text(encoding='utf-8-sig'))
         result = apply_audit_demotions(target, items if isinstance(items, list) else items['rejected_views'])

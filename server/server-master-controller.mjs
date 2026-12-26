@@ -11,7 +11,7 @@ import {exportTraceCheckpoints,selectCheckpointsForExport,normalizeExportOptions
 import {buildProviderToolSchemas,digest,guard,MASTER_ACTIONS,matchesDefinition,normalizeAdapterEnvelope,
   parseFrame,publicError,validateCanonicalRequest} from '../scripts/master-schema.mjs';
 import {createMasterLedger,eventPage,activeTime,consumeWake,debit,effectiveParallel,exceedsWorkerLimits,releaseReservation,
-  reserveBudget,settleBudget,tightenBudget} from './server-master-ledger.mjs';
+  reserveBudget,settleBudget,settleWorkerBudget,tightenBudget} from './server-master-ledger.mjs';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createInputTurn,createPreviewStore} from './server-agent-runtime.mjs';
 import {compileJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey} from '../scripts/agent-parallel.mjs';
@@ -126,7 +126,7 @@ export function createMasterController(options) {
   let currentInputs=inputs;
   let exportTail=Promise.resolve();
   const workspace=s=>path.join(projectDir,'work','blender-agent',s.workspaceKey);
-  const schedule={uuid,estimateJob:options.estimateJob,projectDigest:options.projectDigest};
+  const schedule={uuid,estimateJob:options.estimateJob,projectDigest:options.projectDigest,wholeRoles:options.wholeRoles};
   let retired=false;
   function auth(ctx,s,trusted=false) {
     ctx?.checkAuthorization?.();
@@ -220,7 +220,7 @@ export function createMasterController(options) {
     const final=s.target==='final' || s.plan.requireFinal;
     const finishCount=Number((!!final || s.target==='assembly') && s.plan.partIds.length>1 && !boundHead(s,null,'assembly')?.passed)
       + Number(!!final && !boundHead(s,null,'final')?.passed);
-    const quote=options.estimatePlan?.(s.plan) ?? {...estimateProduction(stages,!!options.verifyJob,finishCount),
+    const quote=options.estimatePlan?.(s.plan) ?? {...estimateProduction(stages,!!options.verifyJob,finishCount,options.wholeRoles),
       tripoCalls:parts.filter(p=>!p.mirrorOf && s.plan.partIds.includes(p.id))
         .flatMap(p=>p.route.filter(k=>!boundHead(s,p.id,k)?.passed))
         .flatMap(k=>tripoSteps(k,s.settings)).length,
@@ -1344,6 +1344,7 @@ export function createMasterController(options) {
     const effectId=uuid();
     const api=options.accountApi && (step.startsWith('review-')?options.track:options.workerTrack)!=='cli' && /^(builder|review)-\d+$/.test(step);
     const builder=api && step.startsWith('builder-');
+    const viewReview=job.stage==='whole_views' && job.kind==='produce' && /^review-\d+$/.test(step);
     if(api) upper={...upper,tokens:Math.max(upper.tokens??0,32768)};
     const imageApi=options.accountApi && /^image-\d+$/.test(step);
     const feeId=api||imageApi?uuid():null;
@@ -1369,6 +1370,7 @@ export function createMasterController(options) {
     await ledger.transaction(async ({s,commit})=>{
       guard(!retired && job.epoch===s.epoch && s.activeOperationId===job.operationId && s.state==='RUNNING' &&
         s.operations[job.operationId].jobs.some(j=>j.jobId===job.jobId && j.status==='running'),'STALE_EPOCH');
+      guard(s.meter.used.activeMs<s.meter.limit.maxActiveMs,'BUDGET_EXHAUSTED');
       assertProjectWritable(projectDir);
       guard(!Object.values(s.externalEffects).some(e=>e.jobId===job.jobId && e.step===step),'IDEMPOTENCY_CONFLICT');
       if (builder) {
@@ -1399,7 +1401,11 @@ export function createMasterController(options) {
     try {
       outcome=api?await apiPermits.run(take,send,effectId,submitted):await send(effectId,submitted);
       if (outcome?.createdOpId) await submitted(outcome.createdOpId);
-    } catch (e) { outcome=api && !used ? {notSent:true,code:e.code} : {unknown:true}; }
+    } catch (e) {
+      if (!api && job.stage==='whole_views' && step.startsWith('review-') && e.code==='AUDIT_INVALID' && e.reviewUsage)
+        outcome={failed:true,code:e.code,usage:e.reviewUsage};
+      else outcome=api && !used ? {notSent:true,code:e.code} : {unknown:true};
+    }
     await ledger.transaction(({s,commit})=>{
       guard(!retired && job.epoch===s.epoch,'STALE_EPOCH');
       const e=s.externalEffects[effectId];
@@ -1413,12 +1419,19 @@ export function createMasterController(options) {
         if(used) settleBudget(s,feeId,{costMicros:Math.min(cost,maxCostMicros)},!!unknown);
         if(!used) outcome={notSent:true,code:outcome.code};
         else if(unknown) outcome={unknown:true};
-        else outcome={...outcome,failed:!!(outcome.unknown||reported.failed),unknown:false,
+        else outcome={...outcome,failed:!!(outcome.failed||outcome.unknown||reported.failed),unknown:false,
           usage:{modelRequests:1,tokens,images:reported.images}};
       }
       if (outcome.notSent && !builder) releaseReservation(s,effectId);
+      else if (!api && job.stage==='whole_views' && step.startsWith('review-') &&
+          outcome.usage?.tokens>upper.tokens && !outcome.unknown) {
+        // A native reviewer can report more than the turn allowance after
+        // it has run. Charge the entire actual use and stop before another send.
+        settleWorkerBudget(s,effectId,outcome.usage,false);
+        outcome={...outcome,failed:true,code:'BUDGET_EXHAUSTED'};
+      }
       else settleBudget(s,effectId,outcome.usage ?? (outcome.unknown || outcome.notSent ? {} : upper),
-        !!outcome.unknown,{reuseParent:builder});
+        !!outcome.unknown,{reuseParent:builder || viewReview});
       e.status=outcome.unknown?'unknown':outcome.notSent?'not_sent':outcome.failed?'failed':'settled';
       e.resultDigest=digest(outcome.value??null);
       e.providerRef=outcome.providerRef??null;

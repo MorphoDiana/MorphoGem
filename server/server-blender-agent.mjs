@@ -4,6 +4,7 @@ import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {checkSkillMetrics} from './server-project-skills.mjs';
 import {unpackProject,unzip,zipStoreBytes} from '../public/mgem-project.mjs';
+import {isUpstreamWholeViewsNode} from '../public/node-graph.mjs';
 import {atomicWrite} from './server-blender.mjs';
 import {fileState,withProjectTransaction,registerWorkspace,withTargets} from './server-project-tx.mjs';
 import {summarizeExportableCheckpoints,exportTraceCheckpoints,normalizeExportOptions} from '../scripts/agent-export.mjs';
@@ -11,11 +12,13 @@ import {normalizeProportionSpec,renderProportionMannequinRgba} from '../public/p
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {buildLowPoly, checkpoint, meshSourceIssue, quadIssue, readSelection} from '../scripts/blender-agent.mjs';
 import {buildAgentAsset,buildUnifiedParts} from '../scripts/agent-projection.mjs';
+import {bomPartGeometry} from '../scripts/agent-artifacts.mjs';
 import {prepareBranch, refinementSpec, refinementProgress} from '../scripts/agent-refinement.mjs';
 import {productionSettings} from '../public/production-budget.mjs';
 import {resolveActiveBinding,resolveEffectiveViews,boundHead,assertBindingProof,allMeshStages,tripoStages,readManifest,resolveRoute,artifactStages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,modelStages,orderedStages,readReceipt,uuid,verifyJoin,verifyAssemblyMirrorConsistency} from '../scripts/agent-route.mjs';
 import {digest,guard} from '../scripts/master-schema.mjs';
 import {auditCheckpoint} from '../scripts/agent-studio-workers.mjs';
+import {wholeGatePassed,reviewedDraft} from '../scripts/whole-view-sequence.mjs';
 import {stageKey,detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
 import {validateCommittedGateSchema,computeGateTrustedHashAndDigestsFromDisk,stageAuditStatus,resolveCheckpointGateKey,effectiveAsset,qualityIssue,qualityMessage,qualityPrompt,savePolicy,stageBudget} from '../scripts/agent-quality.mjs';
 
@@ -57,7 +60,9 @@ async function inputs(projectPath) {
     digest.update(name).update(data);
     images.push({name,data,label:'Humanoid proportions'});
   }
-  return {proportionSpec,projectGroupId:project.projectGroupId,skillSnapshot:project.skillSnapshot,
+  const wholeBottom=project.nodeGraph.nodes.some(n=>n.type==='balance_views' && n.data?.unifiedPartId==null &&
+    Number(n.params?.viewCount)===6 && isUpstreamWholeViewsNode(project.nodeGraph,n.id));
+  return {proportionSpec,wholeBottom,projectGroupId:project.projectGroupId,skillSnapshot:project.skillSnapshot,
     assetCategory:project.assetCategory??project.nodeGraph.assetCategory,archiveDigest:createHash('sha256').update(archive).digest('hex'),key:digest.digest('hex').slice(0,16), images,settings:projectSettings(project.nodeGraph),projectId:project.id};
 }
 
@@ -305,13 +310,14 @@ const gateFor=async(dir,rec,crossBom)=>{
   if (visual && !state.bytes) {
     // P0 same-base audit records predate view-gate pinning. They can be
     // inspected and finished in place but can never authorize a new branch.
-    guard(!crossBom,'QUALITY_FAILED');
+    guard(!crossBom && !rec.wholeViewProtocol,'QUALITY_FAILED');
     return null;
   }
   if (state.bytes) {
     const g=JSON.parse(state.bytes);
     if (visual) {
       const schema=validateCommittedGateSchema(g);
+      if (rec.wholeViewProtocol===1) guard(wholeGatePassed(g,Object.keys(rec.images)),'QUALITY_FAILED');
       guard(schema.ok && schema.gateTrustedHash && !g.needs_view_repair &&
         ['front','left','right','back'].every(k=>g.views[k] && g.views[k].geometry!=='rejected'),'QUALITY_FAILED');
       const files=await computeGateTrustedHashAndDigestsFromDisk(path.dirname(file),g);
@@ -423,6 +429,28 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
         const refs=await resolveEffectiveViews(ctx,j.partId,j.stage);
         j.viewId=refs.views?.id??null;
       }
+      if (j.stage==='whole_views' && j.kind==='produce') {
+        const prior=bound(s,null,j.stage);
+        const remaining=Math.min(s.settings.maxIterations??Infinity,s.meter.limit.maxAttemptsPerStage)-
+          (s.meter.used.attempts[stageKey(null,j.stage)]??0);
+        j.viewRepairLimit=remaining>1?1:0;
+        const partial=await reviewedDraft(dirFor(s),s,j);
+        if (partial) {
+          j.reviewedDraft=partial;
+          j.viewRepairs=partial.defects;
+        } else if (prior?.hardVeto && s.audits[prior.id]==='failed' && s.auditRefs?.[prior.id]) {
+          // Strategy revisions change the binding proof. Verify the previous
+          // receipt and pinned audit directly, never adopt the vetoed head.
+          const a=await checkpoint(dirFor(s),prior.id);
+          guard(a.stage===j.stage && a.parent===j.sourceId && digest(a)===prior.digest,'QUALITY_FAILED');
+          const gate=await gateFor(dirFor(s),a,false);
+          const q=await stageAuditStatus(dirFor(s),a,s.settings,s.policyDigest,gate,s.auditRefs[prior.id]);
+          if (q.hardVeto && q.repairs?.length) {
+            j.reuseViews={id:a.id,digest:prior.digest};
+            j.viewRepairs=q.repairs;
+          }
+        }
+      }
       if (j.kind==='audit_only') {
         const {q,r,gate}=await read(s,s.heads[j.sourceId],{allowMissing:true});
         guard(q.missingAudit && !q.hardVeto,'AUDIT_INVALID');
@@ -439,7 +467,10 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
       j.settings=s.settings;
       if (j.stage==='clay' && s.settings.faces) j.modelPartCount=s.bom.parts.length;
       j.strategy=s.strategies[stageKey(j.partId,j.stage)]??'';
-      if (j.stage==='assembly') j.components=parts(s).map(c=>({...c,placement:s.bom.parts.find(p=>p.id===c.partId).placement??{position:[0,0,0]}}));
+      if (j.stage==='assembly') j.components=parts(s).map(c=>{
+        const geometry=bomPartGeometry(s.bom.parts.find(p=>p.id===c.partId),s.bom.parts);
+        return {...c,...geometry,placement:geometry.placement??{position:[0,0,0]}};
+      });
     } catch (e) { guard(false,['AUDIT_INVALID','QUALITY_FAILED','INPUT_CHANGED','CONSTRAINT_CONFLICT'].includes(e.code)?e.code:'ARTIFACT_CORRUPT'); }
   }
   async function verifyJob(s,j,result,tx) {
@@ -546,8 +577,12 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
     const dir=dirFor(job);
     let ordinal=0;
     const invoke=async request=>{
-      const upper={modelRequests:1,images:request.blocks?.length??1};
-      return effect('review-'+(++ordinal),upper,async()=>({value:await review.invoke({...request,taskId:job.taskId,epoch:job.epoch},signal)}));
+      const whole=job.stage==='whole_views' && job.roles?.includes('top');
+      const upper={modelRequests:1,images:request.blocks?.length??1,...(whole && {tokens:262144})};
+      return effect('review-'+(++ordinal),upper,async()=>{
+        const value=await review.invoke({...request,taskId:job.taskId,epoch:job.epoch},signal);
+        return {value,...(whole && {usage:value.usage??{modelRequests:1,images:upper.images}})};
+      });
     };
     await auditCheckpoint({dir,job,settings:job.settings,policyDigest:job.policyDigest,gateDigest:job.gateDigest,
       referenceBlocks:typeof referenceBlocks==='function'?referenceBlocks():referenceBlocks,capabilities:review.capabilities,
@@ -565,7 +600,7 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
         return [{name:'evidence',passed:true}];
       } catch { return [{name:'evidence',passed:false,code:'LINEAGE_INVALID'}]; }
     },
-    estimateJob:j=>j.kind==='audit_only'?{modelRequests:3,images:11}:
+    estimateJob:j=>j.kind==='audit_only'?{modelRequests:3,images:11,...(j.stage==='whole_views' && {tokens:262144})}:
       j.kind==='produce' && tripoStages.includes(j.stage)?{tripoCalls:1}:{}};
 }
 
@@ -701,7 +736,7 @@ ${cmd} inspect — inspect the selected exported FBX without re-running its scri
 For refinement preserve the established layout, dimensions, anchors and correct parts. Inventory named components with real counts, proportions, openings, tiers, depths, bevels and material boundaries in notes.md. Zoom the original at each component, not just the generated views. Work on one related group per pass, editing its local builder only. Check visible faces from at least two directions; do not turn paint into relief or rely on texture to mimic physical recesses. Cyan marks reference edges lacking nearby surface breaks, NOT confirmed defects; pink marks local color differences. Never optimize line count or overall score at the cost of a correct component. Verify changed parts in clay before repainting, then check albedo, occluded surfaces and an oblique lit view separately. Report regressions. The host compares and restores the best compatible checkpoint.
 Choose the modeling strategy autonomously. For a complex multi-part subject prefer an explicit BOM, whole-object views, separate part design and views, named part builds, assembly, inspection and final. For a simple subject a direct build is fine. Never invent a stage, view, part or score. When a step actually produces a new version, record it immediately with the CLI below, even if you revise it again this turn. Do not use the node scheduler or Tripo.
 ${cmd} record step.json — immutable version of an actual 2D result, selects it for the next command. Write step.json in the draft folder, with one of the following shapes (examples, not templates to fabricate):
-{"stage":"bom","summary":"analysis and dimensions","dimensions":[2.4,2.0,1.8],"units":"m","parts":[{"id":"turret_left","name":"Left Turret","surfaceType":"hard_surface","description":"shape, contacts and mounting","mountBase":"left deck socket","dimensions":[0.5,1.1,0.45],"placement":{"position":[-0.85,-0.2,1.1]}},{"id":"turret_right","name":"Right Turret","surfaceType":"hard_surface","mirrorOf":"turret_left","mirrorAxis":"x"}]}
+{"stage":"bom","summary":"analysis and dimensions","dimensions":[2.4,2.0,1.8],"units":"m","parts":[{"id":"turret_left","name":"Left Turret","surfaceType":"hard_surface","description":"shape, contacts and mounting","mountBase":"left deck socket","dimensions":[0.5,1.1,0.45],"placement":{"position":[0.85,-0.2,1.1]}},{"id":"turret_right","name":"Right Turret","surfaceType":"hard_surface","mirrorOf":"turret_left","mirrorAxis":"x","placement":{"position":[-0.85,-0.2,1.1]}}]}
 {"stage":"whole_views","images":{"front":"front.png","left":"left.png","top":"top.png","back":"back.png"}}
 {"stage":"part_design","partId":"turret_left","partName":"Left Turret","images":{"design":"turret.png"}}
 {"stage":"part_views","partId":"turret_left","partName":"Left Turret","images":{"front":"views-front.png","left":"views-left.png","right":"views-right.png","back":"views-back.png"}}

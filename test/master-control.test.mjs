@@ -575,7 +575,7 @@ test('P0-13 whole views, mirror dependency, Tripo block and limited handoff',asy
   const c=await fixture(t,{policy:{feeAuthorized:true},executors:{
     produce:j=>{
       routes.push(j.stage);
-      if (j.stage==='whole_views') return success(j,{views:['front','left','right','back'].map(role=>({role}))});
+      if (j.stage==='whole_views') return success(j,{views:['front','left','top','back','right'].map(role=>({role}))});
       if (j.stage==='tripo_mesh') return {ok:false,code:'TRIPO_AUTH_REQUIRED',tripo:{login:'required'}};
       return success(j);
     },

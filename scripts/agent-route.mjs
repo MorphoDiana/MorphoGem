@@ -121,6 +121,10 @@ function dependencies(s,part,stage) {
 // Do not include placement in local coordinates, or a downstream paint mode
 // in the clay recipe. Unknown model settings are compared conservatively.
 export function bindingProof(s,h,origin=s.activeBomId) {
+  return computeBindingProof(s,h,origin,true);
+}
+
+function computeBindingProof(s,h,origin,bindWholePlacements) {
   const {stage,partId:part=null}=h, p=getPart(s,part);
   const {hardSurfaceColoring,concurrency,maxIterations,parts,lowPoly,automatic,lowFaces,
     clayThreshold,coloringThreshold,materialThreshold,...model}=s.settings;
@@ -128,9 +132,10 @@ export function bindingProof(s,h,origin=s.activeBomId) {
     x.mountBase??null,x.mirrorOf??null,x.mirrorOf?x.mirrorAxis??'x':null];
   const layout=s.bom.parts.map(geometry).sort(([a],[b])=>a.localeCompare(b));
   const interfaces=layout.filter(([id,,,,,mount])=>id!==part && (mount===part || id===p?.mountBase));
+  const placed=stage==='assembly'||stage==='final'||stage==='whole_views' && bindWholePlacements;
   const semanticDigest=digest([s.semanticDigest,s.bom.dimensions??null,s.bom.summary??'',stage,
     p?[geometry(p),interfaces]:layout,
-    stage==='assembly'||stage==='final'?layout.map(([id])=>getPart(s,id).placement??null):null,
+    placed?layout.map(([id])=>getPart(s,id).placement??null):null,
     allMeshStages.includes(stage)?[p.surfaceType,model,['clay','tripo_mesh'].includes(stage)?null:hardSurfaceColoring??'tripo']:null,
     s.strategies[bindingKey(part,stage)]??'',s.skillVersions??[],s.proportionStamp??'keep']);
   const refs=dependencies(s,part,stage);
@@ -143,8 +148,13 @@ export function bindingProof(s,h,origin=s.activeBomId) {
 
 export function assertBindingProof(s,h) {
   const proof=s.bindingProofs?.[h.id];
-  valid(proof?.baseHash && s.heads[proof.origin]?.stage==='bom' &&
-    digest(proof)===digest(bindingProof(s,h,proof.origin)));
+  valid(proof?.baseHash && s.heads[proof.origin]?.stage==='bom');
+  const recorded=digest(proof);
+  // Pre-placement whole views remain readable against their original signed
+  // BOM. They cannot be rebound to a different layout on a later revision.
+  valid(recorded===digest(bindingProof(s,h,proof.origin)) ||
+    (h.stage==='whole_views' && proof.origin===s.activeBomId &&
+      recorded===digest(computeBindingProof(s,h,proof.origin,false))));
   return proof;
 }
 

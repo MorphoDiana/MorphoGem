@@ -648,6 +648,12 @@ for (const id of ['antigravity','codex']) {
         const reply=fence+'json\r\n'+JSON.stringify(review)+'\r\n'+fence;
         assert.deepEqual(await run(reply),review);
         await assert.rejects(run('comment\n'+reply));
+        if (role==='audit') {
+          const {runApiAudit}=await import('../server/server-agent-runtime.mjs');
+          const prompt=JSON.stringify({prefix:'Return only',reply:'comment\n'+reply});
+          await assert.rejects(runApiAudit({...client,track:'cli'},{role,prompt,blocks:[image]},undefined,{client,...options}),
+            e=>e.code==='AUDIT_INVALID' && e.reviewUsage?.tokens>0 && e.reviewUsage.images===1);
+        }
       }
     }
     assert.ok(!(await fs.readdir(options.directory)).some(f=>f.startsWith('mg-turn-')));

@@ -10,6 +10,7 @@ import {cliCapability,resolveCliRoutes,resolveTracks,subscriptionClient,subscrip
 import {privateMcpPipe} from '../scripts/master-mcp-bridge.mjs';
 import {bindProvider,aiKeys} from './server-ai-keys.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {wholeViewOrder} from '../public/production-budget.mjs';
 import {buildProviderToolSchemas,MASTER_CANONICAL_SCHEMA,digest, guard, MASTER_ERROR_CODES, matchesDefinition, parseFrame, sha256Hex} from '../scripts/master-schema.mjs';
 
 const uuid = v=>matchesDefinition('uuid',v);
@@ -20,6 +21,9 @@ const exact = (v,fields)=>record(v) && Object.keys(v).length===fields.length && 
 const check = ok=>guard(ok,'RUNTIME_INCOMPATIBLE');
 const roles=['scheduler','builder','audit','blind_audit'];
 const views=['front','left','right','back','top','bottom','iso','design'];
+const imageRoles=job=>job.roles??(job.stage==='part_design'?['design']:job.stage==='whole_views'?wholeViewOrder:views.slice(0,4));
+// A previously issued four-view ticket still has the original input schema.
+const individualBriefs=job=>job.stage==='whole_views' && imageRoles(job).includes('top')?imageRoles(job):[];
 const list = (v,allowed,max=allowed.length)=>Array.isArray(v) && v.length>0 && v.length<=max &&
   new Set(v).size===v.length && v.every(x=>allowed.includes(x));
 const productionTool = {
@@ -35,10 +39,11 @@ export function validateWorkerCall(job,name,a) {
   }
   guard(Object.hasOwn(productionTool,job.stage) && name===productionTool[job.stage] && job.kind!=='audit_only' && job.kind!=='mirror','SCOPE_DENIED');
   if (name==='worker_generate_views') {
-    const required=job.roles || (job.stage==='part_design' ? ['design'] : views.slice(0,4));
+    const required=imageRoles(job),individual=individualBriefs(job);
     if(job.stage==='part_views') guard(views.slice(0,4).every(r=>required.includes(r)));
     const allowed=job.stage==='part_design' ? ['design'] : views.slice(0,job.stage==='whole_views'?6:7);
-    guard(exact(a,['kind','brief','roles']) && a.kind===job.stage && matchesDefinition('message',a.brief) &&
+    guard(exact(a,['kind','brief','roles',...individual]) && individual.every(k=>matchesDefinition('message',a[k]) && a[k].trim()) &&
+      a.kind===job.stage && matchesDefinition('message',a.brief) &&
       a.brief.trim() && list(a.roles,allowed) && a.roles.length===required.length && required.every(r=>a.roles.includes(r)));
   } else if (name==='worker_run_clay_script') {
     guard(exact(a,['script']) && text(a.script) && a.script.trim() && Buffer.byteLength(a.script)<=256*1024);
@@ -681,8 +686,11 @@ export function workerTools(job) {
   const context=objectTool('worker_get_context',{include:strings({enum:['references','previous','repair','meshes']},4)},[]);
   let production;
   if(name==='worker_generate_views') {
-    const roles=job.roles??(job.stage==='part_design'?['design']:views.slice(0,4));
-    production=objectTool(name,{kind:{enum:[job.stage]},brief:{type:'string',minLength:1,maxLength:2000},
+    const roles=imageRoles(job),individual=individualBriefs(job);
+    const note={type:'string',minLength:1,maxLength:2000};
+    production=objectTool(name,{kind:{enum:[job.stage]},
+      brief:individual.length?{...note,description:'Shared identity, palette, materials and finishes only. No scene, background or view instructions.'}:note,
+      ...Object.fromEntries(individual.map(role=>[role,{...note,description:'Only the '+role+' projection. Name visible and occluded parts, order, heights, axes and asymmetric mounts.'}])),
       roles:{...strings({enum:roles},roles.length),minItems:roles.length}});
   } else if(name==='worker_run_clay_script') production=objectTool(name,{script:{type:'string',minLength:1,maxLength:262144}});
   else if(name==='worker_repaint_meshes') {
@@ -730,7 +738,7 @@ export function createWorkerExecutor(ticket,{context={},route,produce,assertCurr
         const {part,dimensions,brief='',shots=[],previousScript,repairActions=[],blocks=[]}=context;
         const withRefs=include.includes('references');
         return {result:{ok:true,kind:'context',context:{
-          stage:job.stage,baseDigest:job.baseDigest,remainingCalls,brief:String(brief).slice(0,2000),
+          stage:job.stage,baseDigest:job.baseDigest,remainingCalls,brief:job.stage==='whole_views'?String(brief):String(brief).slice(0,2000),
           ...(withRefs && initialBlocks.length && {referencesInPrompt:initialBlocks.length}),
           ...(job.partId && {partId:job.partId}),...(part && {part}),...(dimensions && {dimensions}),
           shots:withRefs?shots:[],components:job.components??[],
@@ -809,7 +817,8 @@ async function prepareCliCall(agent,turn,root,pipe,options) {
   if (role==='blind_audit') check(images===1 && turn.messages.filter(m=>m.role==='user').length===1 &&
     turn.messages.every(m=>m.role!=='system' || m.content.every(b=>b.type==='text')));
   const prompt=id==='claude'?content:content.map(b=>b.text).join('\n');
-  const call=workerInvocation(agent,prompt,{role,tools,cwd,tempDir,settingsPath,previewPaths,mcpBinding:pipe});
+  const whole=role==='builder' && individualBriefs(turn.job??{}).length>0;
+  const call=workerInvocation(agent,prompt,{role,tools,cwd,tempDir,settingsPath,previewPaths,mcpBinding:pipe,whole});
   const write=(file,data)=>fs.writeFile(file,data,{flag:'wx',mode:0o600});
   if (call.workspaceMcp) {
     await fs.mkdir(path.join(cwd,'.agents'),{mode:0o700});
@@ -1203,6 +1212,7 @@ export async function runApiAudit(route,request,signal,options) {
   const {role,prompt,blocks}=request;
   guard(['audit','blind_audit'].includes(role) && !request.tools?.length && blocks?.length,'AUDIT_INVALID');
   const runtime=await createRouteRuntime({...route,role},options);
+  let usage;
   try {
     const caps=await runtime.capabilities(signal);
     guard(caps.vision.tested,'VISION_REQUIRED');
@@ -1210,9 +1220,16 @@ export async function runApiAudit(route,request,signal,options) {
       deadlineAt:new Date(Date.now()+120000).toISOString(),
       messages:[{role:'user',content:[{type:'text',text:prompt},...blocks]}]};
     for await(const e of runtime.run(turn,signal)) {
+      if(e.type==='usage' && caps.track==='cli') usage={tokens:e.inputTokens+e.outputTokens,modelRequests:1,images:blocks.length};
       if(e.type==='error') guard(false,e.code);
-      if(e.type==='end' && e.reason==='stop') return {response:JSON.stringify(e.result)};
+      if(e.type==='end' && e.reason==='stop') return {response:JSON.stringify(e.result),...(usage && {usage})};
     }
     guard(false,'AUDIT_INVALID');
+  } catch (error) {
+    // Native usage is emitted after a verified exit but before parsing the
+    // critic's JSON. A malformed verdict still has a known bill.
+    if (usage && !signal?.aborted && ['INVALID_REQUEST','RUNTIME_INCOMPATIBLE'].includes(error.code))
+      throw Object.assign(Error('AUDIT_INVALID'),{code:'AUDIT_INVALID',reviewUsage:usage});
+    throw error;
   } finally {await runtime.close();}
 }

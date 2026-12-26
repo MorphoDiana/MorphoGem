@@ -16,6 +16,9 @@ from PIL import Image, ImageDraw, ImageFont
 VERSION = 1
 ALGO_VERSION = 2
 AXES = 'xyz'
+# Keep the historical front-screen "right" key distinct from anatomical right.
+MODEL_AXES = dict(right='+X', front_screen_right='+X', object_left='+X',
+                  object_right='-X', front='-Y', back='+Y', up='+Z')
 # Screen right, screen up. Array rows initially run down the screen.
 CAMERAS = {
     'front': ('+x', '+z'), 'back': ('-x', '+z'),
@@ -537,6 +540,7 @@ def generate_metric_rulers(view_gate_path, out_dir, *, dimensions=None, size_m=N
                 )
             )
             if (cached.get('frame_hash') == frame_hash
+                    and cached.get('axes') == MODEL_AXES
                     and isinstance(cached.get('blockout_zones'), list)
                     and cached_contours.get('frame_hash') == frame_hash
                     and int(cached.get('gate_revision') or 0) == gate_revision
@@ -598,7 +602,7 @@ def generate_metric_rulers(view_gate_path, out_dir, *, dimensions=None, size_m=N
     result = dict(ok=True, schema_version=VERSION, algo_version=ALGO_VERSION, part_id=part_id, frame_hash=frame_hash,
                   gate_revision=gate_revision, trusted_hash=trusted_hash, rulers_png_sha256=png_sha256, units='m',
                   scale_source=scale_source, origin_mode=origin_mode, origin=[0., 0., 0.],
-                  axes=dict(right='+X', front='-Y', up='+Z'), dimensions=dims, bounds=bounds,
+                  axes=MODEL_AXES.copy(), dimensions=dims, bounds=bounds,
                   bulk_bounds=core, registration_mode=mode, trusted_views=list(views), views=views,
                   sections=tables, hull_stats=stats, blockout_zones=_blockout_zones(hull, bounds),
                   warnings=warnings, paths=paths)

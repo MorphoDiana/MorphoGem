@@ -142,12 +142,12 @@ class AlignViewsTests(unittest.TestCase):
                 # Aspect ratio preserved (original 80x50 -> wider than tall)
                 self.assertGreater(x1 - x0, y1 - y0)
 
-    def test_six_view_orthographic_xz_scale_alignment(self):
+    def test_six_view_orthographic_xy_scale_alignment(self):
         script = SCRIPTS_DIR / 'align_views.py'
         cases = [
-            # (label, X_width, Y_height, Z_depth)
-            ('wide_shield', 60, 120, 30),
-            ('deep_blade', 16, 120, 56),
+            # (label, X_width, Y_depth, Z_height)
+            ('wide_shield', 60, 30, 120),
+            ('deep_blade', 16, 56, 120),
         ]
         for label, wx, wy, wz in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
@@ -160,13 +160,13 @@ class AlignViewsTests(unittest.TestCase):
                     im.save(p)
                     return p
 
-                raw_front = write_rect('front.png', wx, wy)
-                raw_back = write_rect('back.png', int(wx * 1.5), int(wy * 1.5))
-                raw_left = write_rect('left.png', int(wz * 0.75), int(wy * 0.75))
-                raw_right = write_rect('right.png', int(wz * 1.25), int(wy * 1.25))
+                raw_front = write_rect('front.png', wx, wz)
+                raw_back = write_rect('back.png', int(wx * 1.5), int(wz * 1.5))
+                raw_left = write_rect('left.png', int(wy * 0.75), int(wz * 0.75))
+                raw_right = write_rect('right.png', int(wy * 1.25), int(wz * 1.25))
                 # Raw top & bottom zoomed 2x larger than world scale
-                raw_top = write_rect('top.png', wx * 2, wz * 2)
-                raw_bottom = write_rect('bottom.png', int(wx * 1.5), int(wz * 1.5))
+                raw_top = write_rect('top.png', wx * 2, wy * 2)
+                raw_bottom = write_rect('bottom.png', int(wx * 1.5), int(wy * 1.5))
 
                 out_dir = root / 'out'
                 proc = subprocess.run(
@@ -196,16 +196,25 @@ class AlignViewsTests(unittest.TestCase):
                     self.assertAlmostEqual(aligned[k]['topY'], ref_top, delta=1)
                     self.assertAlmostEqual(aligned[k]['bottomY'], ref_bot, delta=1)
 
-                # 2. Top & bottom must match front's X-width and left/right's Z-depth (NOT stretched to Y!)
+                # 2. Both plans must match X width and Y depth under the same world scale.
                 front_w = aligned['front']['rightX'] - aligned['front']['leftX']
-                side_z = aligned['left']['rightX'] - aligned['left']['leftX']
+                side_y = aligned['left']['rightX'] - aligned['left']['leftX']
                 front_h = ref_bot - ref_top
                 for k in ('top', 'bottom'):
                     tw = aligned[k]['rightX'] - aligned[k]['leftX']
                     th = aligned[k]['bottomY'] - aligned[k]['topY']
                     self.assertAlmostEqual(tw, front_w, delta=2)
-                    self.assertAlmostEqual(th, side_z, delta=2)
-                    self.assertLess(th, front_h - 40, f'{k} must not stretch to standing height Y')
+                    self.assertAlmostEqual(th, side_y, delta=2)
+                    self.assertLess(th, front_h - 40, f'{k} must not stretch to standing height Z')
+
+    def test_bad_plan_is_never_stretched_into_artificial_closure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            views = {v: Image.new('RGBA', size, 'navy') for v, size in
+                     [('front', (100, 100)), ('left', (60, 100)), ('top', (100, 80))]}
+            aligned = align_orthographic_views(views, tmp, size=200, margin=0)
+            x0, y0, x1, y1 = aligned['top']['bbox']
+            self.assertAlmostEqual((x1-x0)/(y1-y0), 100/80, delta=.01)
+            self.assertGreater(y1-y0, aligned['left']['rightX']-aligned['left']['leftX']+30)
 
     def test_antialiased_enclosed_truss_white_pockets_are_punched(self):
         # Synthesize a dark metallic truss frame (RGB 60,72,88) on white bg with:

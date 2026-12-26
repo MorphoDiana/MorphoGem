@@ -1,0 +1,306 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID as uuid} from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {wholeViewOrder as roles,productionBudget,estimateProduction} from '../public/production-budget.mjs';
+import {digest,sha256Hex} from '../scripts/master-schema.mjs';
+import {recordArtifact,artifactCheckpoint} from '../scripts/agent-artifacts.mjs';
+import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {prepareWorkerReferences,workerImageEffect,estimateWorkerJob,viewAuditPrompt} from '../scripts/agent-studio-workers.mjs';
+import {generateWholeViews,wholeInspector,wholeGatePassed,measureWhole,reviewedDraft} from '../scripts/whole-view-sequence.mjs';
+import {createWorkerExecutor,validateWorkerCall} from '../server/server-agent-runtime.mjs';
+import {createMasterController,reserveApiEffect} from '../server/server-master-controller.mjs';
+import {agentWorkspace,createMasterBackend} from '../server/server-blender-agent.mjs';
+import {createNewProject,packProject} from '../public/mgem-project.mjs';
+import {agentCommand} from '../scripts/blender-agent.mjs';
+
+const png=encodeRgbaPng(4,4,Buffer.alloc(64,255));
+const artwork={type:'image',mimeType:'image/png',data:png.toString('base64'),sha256:sha256Hex(png)};
+const source={stage:'bom',dimensions:[3,2,1],parts:Array.from({length:15},(_,i)=>({
+  id:'mount_'+i,name:'Tube '+i,description:'Cyan steel fitting '+i+' with two end openings. '+('bolt '.repeat(25)),
+  surfaceType:'hard_surface',dimensions:[0.1,0.1,0.5],placement:{position:[i/10,-0.5,0.2]}}))};
+const jobFor=(overrides={})=>({kind:'produce',stage:'whole_views',roles,epoch:0,jobId:uuid(),sourceId:uuid(),
+  baseDigest:digest(source),...overrides});
+const inputFor=job=>({kind:job.stage,roles:job.roles,brief:'Cyan steel. Neutral mid-grey background.',
+  ...Object.fromEntries(job.roles.map(role=>[role,'composition_'+role]))});
+const visual=prepareWorkerReferences({stage:'whole_views',source,primary:[artwork],upstream:[]});
+const gateFor=keys=>({whole_views:true,closure_verified:true,closure_error_pct:1,needs_view_repair:false,
+  trusted_geometry_views:keys,views:Object.fromEntries(keys.map(k=>[k,{geometry:'trusted'}]))});
+const measure=async(_,frames)=>({images:Object.fromEntries(frames.map(p=>[p.role,p.file])),
+  gate:gateFor(frames.map(p=>p.role))});
+const defect={area:'alignment',issue:'[front] mount_14 above hinge',fix:'Lower mount_14 to Z=0.2.',severity:'major'};
+async function tmp(t) {
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-sequence-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true,maxRetries:4}));
+  return dir;
+}
+async function run(folder,job,options={}) {
+  const requests=[],checked=[];
+  await fs.writeFile(path.join(folder,'ref0.png'),png);
+  const images=await generateWholeViews({job,folder,artwork:'ref0.png',visual,input:inputFor(job),check(){},measure,
+    async generate(_,file) {
+      const req=JSON.parse(await fs.readFile(file,'utf8'));
+      for (const ref of req.references) await fs.access(path.join(folder,ref));
+      requests.push(req);
+      await fs.writeFile(path.join(folder,req.output),png,{flag:'wx'});
+    },
+    async inspect(role,frame,prior) {
+      checked.push([role,frame.file,prior.map(p=>p.file)]);
+      return options.reject?.(role,checked.length);
+    },...options});
+  return {requests,checked,images};
+}
+
+test('whole builder schema and full BOM agree on CLI/API, including optional underside',async()=>{
+  for(const keys of [roles,[...roles,'bottom']]) for(const track of ['cli','api']) {
+    const job=jobFor({roles:keys}),input=inputFor(job);
+    const w=createWorkerExecutor(job,{context:{brief:visual.guide,blocks:[artwork]},route:{track},produce:async()=>{}});
+    const tool=w.tools[1],ctx=await w.execute({name:'worker_get_context',callId:uuid(),args:{include:['references']}});
+    assert.ok(ctx.result.context.brief.includes('mount_14'));
+    assert.equal(ctx.result.context.brief,visual.guide);
+    assert.deepEqual(tool.inputSchema.properties.roles.items.enum,keys);
+    for (const k of keys) assert.ok(tool.inputSchema.required.includes(k));
+    validateWorkerCall(job,tool.name,input);
+    assert.throws(()=>validateWorkerCall(job,tool.name,{...input,roles:keys.filter(k=>k!=='top')}));
+    assert.throws(()=>validateWorkerCall(job,tool.name,{...input,top:' '}));
+    assert.throws(()=>validateWorkerCall({...job,stage:'part_views'},tool.name,input));
+    assert.equal(estimateProduction([job.stage],true,0,keys).images,keys.length);
+  }
+});
+
+test('no rejected front reaches any downstream manifest, including the five-reference cap',async t=>{
+  const folder=await tmp(t),job=jobFor({roles:[...roles,'bottom']});
+  const {requests,checked}=await run(folder,job,{reject:(_,n)=>n===1?defect.fix:null});
+  assert.deepEqual(checked.map(row=>row[0]),['front',...job.roles]);
+  const outputs=['raw-front-v2.png','raw-left.png','raw-top.png','raw-back.png','raw-right.png','raw-bottom.png'];
+  assert.deepEqual(requests.map(r=>r.output),['raw-front.png',...outputs]);
+  for (const [i,{references,prompt}] of requests.slice(1).entries()) {
+    assert.deepEqual(references,['ref0.png',...outputs.slice(0,Math.min(4,i))]);
+    assert.ok(prompt.includes('composition_'+job.roles[i]));
+    assert.equal(prompt.match(/composition_/g).length,1);
+    assert.ok(prompt.includes('mount_14') && prompt.includes('#FFFFFF'));
+    assert.doesNotMatch(prompt,/mid-grey/);
+    assert.equal(prompt.includes(defect.fix),i===0);
+  }
+  assert.equal(checked.at(-1)[2].length,5);
+});
+
+test('geometry veto repairs the named baseline and rechecks every descendant without repainting them',async t=>{
+  const folder=await tmp(t),job=jobFor();
+  const {requests,checked}=await run(folder,job,{measure:async (dir,frames,n)=>{
+    const r=await measure(dir,frames);
+    if (!n) Object.assign(r.gate,{needs_view_repair:true,repair_views:['left'],repair_notes:{left:'Shorten depth from 2.8 to 2.'}});
+    return r;
+  }});
+  assert.deepEqual(checked.map(row=>row[0]),[...roles,...roles.slice(1)]);
+  assert.equal(requests.length,6);
+  assert.match(requests.at(-1).prompt,/Shorten depth/);
+  assert.deepEqual(checked.at(-1)[2],['raw-front.png','raw-left-v2.png','raw-top.png','raw-back.png']);
+  const gate=gateFor(roles);
+  for(const overrides of [{closure_error_pct:null},{closure_verified:false},{trusted_geometry_views:roles.slice(1)},
+    {needs_view_repair:true},{views:{}},{closure_error_pct:25}])
+    assert.equal(wholeGatePassed({...gate,geometry_ceiling:100,...overrides},roles),false);
+  assert.match(viewAuditPrompt({stage:'whole_views',images:gate.views},1,true,source,gate),/internal drift.+outlines/);
+});
+
+test('only the vetoed view is generated from a verified prior checkpoint, with targeted evidence',async t=>{
+  const dir=await tmp(t),job=jobFor({viewRepairs:[{...defect,role:'back',issue:'[back] mount_14 above hinge'}]});
+  const folder=path.join(dir,'refine-'+job.jobId);
+  await fs.mkdir(folder);
+  await fs.writeFile(path.join(dir,'old.png'),png);
+  const manifest={stage:'whole_views',wholeViewProtocol:1,images:Object.fromEntries(roles.map(k=>[k,'old.png']))};
+  const {top,...four}=manifest.images;
+  await assert.rejects(recordArtifact(dir,uuid(),{...manifest,images:four}),/whole view set/);
+  const receipt=await recordArtifact(dir,uuid(),manifest),previous=await artifactCheckpoint(dir,receipt.id);
+  assert.equal(previous.wholeViewProtocol,1);
+  const {requests,checked}=await run(folder,job,{previous});
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].output,'raw-back.png');
+  assert.deepEqual(requests[0].references,['ref0.png','reuse-front.png','reuse-left.png','reuse-top.png']);
+  assert.ok(requests[0].prompt.includes(defect.fix));
+  assert.deepEqual(checked.map(r=>r[0]),roles);
+});
+
+test('a repeated defect stops before any downstream generation',async t=>{
+  for (const limit of [0,1]) {
+    const folder=await tmp(t);
+    await assert.rejects(run(folder,jobFor({viewRepairLimit:limit}),{reject:()=>defect.fix}),{code:'QUALITY_FAILED'});
+    const files=await fs.readdir(folder);
+    assert.equal(files.filter(f=>f.startsWith('image-')).length,1+limit);
+    assert.ok(!files.includes('raw-left.png'));
+  }
+});
+
+test('a resumed partial job rechecks only ledger-pinned pixels and carries the failed view correction',async t=>{
+  const dir=await tmp(t),job=jobFor({viewRepairLimit:0}),folder=path.join(dir,'refine-'+job.jobId);
+  await fs.mkdir(folder);
+  const state={inputDigest:digest('source'),branches:{'root:whole_views':{jobIds:[job.jobId]}},
+    operations:{op:{jobs:[{...job,status:'failed',errorCode:'QUALITY_FAILED'}]}},externalEffects:{}};
+  const effect=async(step,upper,send)=>{
+    const {value}=await send();
+    state.externalEffects[step]={step,jobId:job.jobId,status:'settled',inputDigest:state.inputDigest,resultDigest:digest(value)};
+    return value;
+  };
+  const review={capabilities:{model:'fixture',vision:{tested:true}},async invoke({blocks}) {
+    const bad=blocks.length===4;
+    return {response:JSON.stringify({role:'audit',recommendation:bad?'repair':'accept',defects:bad?[{
+      ...defect,issue:'[top] mount_14 off centre',fix:'Centre mount_14 at X=0.'}]:[]})};
+  }};
+  const inspect=wholeInspector({job,taskId:uuid(),review,artwork,effect,source,folder});
+  await assert.rejects(run(folder,job,{inspect}),{code:'QUALITY_FAILED'});
+  assert.equal(await reviewedDraft(dir,state,jobFor()),undefined);
+  const next=jobFor({sourceId:job.sourceId}),draft=await reviewedDraft(dir,state,next);
+  assert.deepEqual(Object.keys(draft.images),['front','left']);
+  const after=path.join(dir,'refine-'+next.jobId);
+  await fs.mkdir(after);
+  const {requests,checked}=await run(after,{...next,viewRepairs:draft.defects},{previous:draft});
+  assert.deepEqual(checked.map(x=>x[0]),roles);
+  assert.deepEqual(requests.map(x=>x.output),['raw-top.png','raw-back.png','raw-right.png']);
+  assert.match(requests[0].prompt,/Centre mount_14/);
+  await fs.writeFile(path.join(folder,'review-1.json'),'{}');
+  await assert.rejects(reviewedDraft(dir,state,next),{code:'AUDIT_INVALID'});
+});
+
+test('real vision pipeline pins aligned gate, isolated whole review and a targeted retry to the same BOM',
+  {skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
+  const projectDir=await tmp(t),projectPath=path.join(projectDir,'whole.mgem');
+  await fs.writeFile(projectPath,(await packProject(createNewProject())).bytes);
+  const {dir,projectId,workspaceKey,settings,inputDigest,inputVersion}=await agentWorkspace(projectPath,{initialize:true});
+  const taskId=uuid(),budget=productionBudget({jobs:20,minutes:30,tripo:0,usd:0});
+  const attempts=[];
+  const review={capabilities:{protocol:1,track:'cli',model:'fixture',vision:{tested:true,input:'blocks'}},
+    async invoke(req) {
+      assert.equal(req.blocks.length,6);
+      assert.deepEqual(req.tools,[]);
+      assert.match(req.prompt,/front_top/);
+      assert.match(req.prompt,/mount_14/);
+      const bad=attempts.length===1;
+      return {response:JSON.stringify({role:'audit',summary:'checked',defects:bad?[defect]:[],recommendation:bad?'repair':'accept'})};
+    }};
+  const backend=createMasterBackend({projectPath,review,referenceBlocks:[artwork],executors:{async produce(job,{signal}){
+    const folder=path.join(dir,'refine-'+job.jobId);
+    await fs.mkdir(folder);
+    const write=(file,value)=>fs.writeFile(path.join(folder,file),JSON.stringify(value));
+    await write('branch.json',{checkpointId:job.sourceId,partId:'',sequence:[job.stage]});
+    await write('selected.json',{id:job.sourceId,stage:'bom',partId:''});
+    const outputs=[];
+    attempts.push(outputs);
+    const previous=job.reuseViews && await artifactCheckpoint(dir,job.reuseViews.id);
+    const images=await generateWholeViews({job,folder,visual,input:inputFor(job),artwork:'ref0.png',signal,previous,
+      measure:measureWhole,inspect:async()=>null,check(){},async generate(_,file) {
+        const {prompt,output}=JSON.parse(await fs.readFile(file,'utf8'));
+        if (previous) assert.ok(prompt.includes(defect.fix));
+        outputs.push(output);
+        const size=128,rgba=Buffer.alloc(size*size*4,255);
+        for(let y=16;y<112;y++) for(let x=16;x<112;x++) rgba.set([35,100,120],4*(y*size+x));
+        await fs.writeFile(path.join(folder,output),encodeRgbaPng(size,size,rgba));
+      }});
+    await write('views.json',{stage:job.stage,wholeViewProtocol:1,images});
+    const asset=await agentCommand(dir,job.jobId,'record','views.json');
+    return {ok:true,head:{id:asset.id}};
+  }}});
+  const c=createMasterController({...backend,projectDir,projectId,taskId,workspaceKey,settings,inputVersion,inputDigest,budget});
+  const call=async(action,args)=>{
+    const {epoch,revision}=await c.ledger.state();
+    const result=await c.handle({projectId,taskId,epoch,role:'scheduler',turnId:uuid()},
+      {v:1,action,args,projectId,taskId,expectedRevision:revision,idempotencyKey:uuid()});
+    assert.ok(result.ok,result.error?.code);
+    return result.data;
+  };
+  const advance=async()=>{
+    const {pendingDecision,planId}=await c.ledger.state();
+    const {operation}=await call('advance',{planId,until:'one_stage',maxJobs:1,
+      ...(pendingDecision && {decisionId:pendingDecision.decisionId})});
+    await c.runOperation(operation.operationId);
+    return c.ledger.state();
+  };
+  await call('plan',{goal:'Assembly',wholeViews:'required',target:'whole_views',intent:'production',
+    proposedBom:{parts:source.parts},budget,bomConfirmation:'auto'});
+  const first=await advance(),id=first.bindings['root:whole_views'];
+  assert.equal(first.audits[id],'missing',JSON.stringify(first.pendingReasons));
+  const veto=await advance();
+  assert.equal(veto.audits[id],'failed');
+  assert.ok(veto.auditRefs[id]);
+  await call('revise',{kind:'strategy',stage:'whole_views',reason:'Height mismatch',brief:'Align the mount with the hinge.'});
+  const repaired=await advance();
+  assert.deepEqual(attempts[1],['raw-front.png']);
+  assert.equal(repaired.audits[repaired.bindings['root:whole_views']],'missing');
+  const second=await advance();
+  assert.equal(second.pendingDecision.kind,'WHOLE_VIEWS_READY');
+  assert.equal(second.audits[id],'failed');
+  assert.notEqual(second.bindings['root:whole_views'],id);
+  assert.deepEqual(second.reservations,{});
+});
+
+for (const [track,fault] of [['cli'],['api'],['cli','overrun'],['api','invalid'],['cli','invalid']])
+test(track+(fault?' closes a failed review and stops at the first frame: '+fault:
+  ' pays once per image, isolated inspection and builder through the ledger'),async t=>{
+  const projectDir=await tmp(t),folder=path.join(projectDir,'draft');
+  await fs.mkdir(folder);
+  const ctx={taskId:uuid(),projectId:'local'},budget=productionBudget({jobs:12,minutes:30,tripo:0,usd:track==='cli'?0:10});
+  const inspections=[];
+  const controller=createMasterController({...ctx,projectDir,track,workerTrack:track,policy:{feeAuthorized:true},budget,
+    accountApi:true,estimateJob:j=>estimateWorkerJob(j,{},track),executors:{produce:async(job,{effect,signal})=>{
+      const pay=async images=>{
+        if (track==='cli') return;
+        const permit=await reserveApiEffect({images,tokens:80000,costMicros:5000});
+        await permit.settle({usage:{inputTokens:90,outputTokens:10,costMicros:2500}});
+      };
+      if (track==='api') await effect('builder-1',{modelRequests:1,tokens:262144,images:1},async()=>{
+        await pay(0);return {value:'builder'};
+      });
+      const image=workerImageEffect(job,track,effect);
+      const review={capabilities:{model:'fixture',vision:{tested:true}},async invoke(req) {
+        assert.deepEqual(req.tools,[]);
+        assert.equal(req.role,'audit');
+        assert.ok(req.prompt.includes('mount_14'));
+        inspections.push(req.blocks.length);
+        await pay(req.blocks.length);
+        if (track==='cli' && fault==='invalid')
+          throw Object.assign(Error('AUDIT_INVALID'),{code:'AUDIT_INVALID',reviewUsage:{tokens:100,images:2,modelRequests:1}});
+        if (fault==='invalid') return {response:'invalid'};
+        const bad=inspections.length===1;
+        return {response:JSON.stringify({role:'audit',summary:'observed',recommendation:bad?'repair':'accept',
+          defects:bad?[defect]:[]}),...(track==='cli' && {usage:{modelRequests:1,images:req.blocks.length,tokens:fault?262145:100}})};
+      }};
+      const inspect=wholeInspector({job,source,folder,signal,artwork,effect,review,taskId:ctx.taskId});
+      const {images}=await run(folder,job,{inspect,generate:async(_,request)=>{
+        const data=JSON.parse(await fs.readFile(request,'utf8'));
+        await image(track,async()=>({value:{generated:true}}));
+        await fs.writeFile(path.join(folder,data.output),png);
+      }});
+      return {ok:true,head:{id:uuid(),digest:digest(job.jobId),stage:job.stage,passed:true},
+        views:Object.keys(images).map(role=>({role})),usage:track==='cli'?{modelRequests:1,tokens:100}:{}};
+    }}});
+  const call=async(action,args)=>{
+    const {epoch,revision}=await controller.ledger.state();
+    const result=await controller.handle({...ctx,epoch,role:'scheduler',turnId:uuid()},
+      {v:1,action,args,...ctx,expectedRevision:revision,idempotencyKey:uuid()});
+    assert.ok(result.ok,result.error?.code);
+    return result.data;
+  };
+  const plan=await call('plan',{goal:'Whole assembly',wholeViews:'required',target:'whole_views',intent:'production',
+    proposedBom:{parts:source.parts},budget,bomConfirmation:'auto'});
+  const {operation}=await call('advance',{planId:plan.planId,decisionId:plan.decision.decisionId,until:'one_stage',maxJobs:1});
+  await controller.runOperation(operation.operationId);
+  const s=await controller.ledger.state();
+  if (fault) {
+    assert.deepEqual(inspections,[2]);
+    assert.equal(Object.values(s.externalEffects).find(e=>e.step==='review-1').status,'failed');
+    assert.deepEqual(s.reservations,{});
+    assert.equal(s.meter.used.tokens,track==='api'?200:fault==='overrun'?262145:100);
+    assert.equal(s.meter.used.costMicros,track==='cli'?0:505000);
+    assert.equal(s.operations[operation.operationId].jobs[0].errorCode,fault==='overrun'?'BUDGET_EXHAUSTED':'AUDIT_INVALID');
+    return;
+  }
+  assert.deepEqual(inspections,[2,2,3,4,5,6]);
+  assert.equal(s.pendingDecision?.kind,'WHOLE_VIEWS_READY');
+  assert.deepEqual(s.pendingDecision.evidence.required,roles);
+  assert.deepEqual(s.reservations,{});
+  assert.equal(s.meter.used.modelRequests,13);
+  assert.equal(s.meter.used.images,28);
+  assert.equal(s.meter.used.tokens,700);
+  assert.equal(s.meter.used.costMicros,track==='cli'?0:3017500);
+});

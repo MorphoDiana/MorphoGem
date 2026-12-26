@@ -106,6 +106,18 @@ export const viewAuditIssues=Object.freeze([
   'identity','scale','orientation','silhouette','color','occlusion','alignment','missing_views','handedness',
 ]);
 const issueCodes=issues=>Array.isArray(issues)?[...new Set(issues.filter(code=>viewAuditIssues.includes(code)))]:[];
+// Keep free-form observations out of scheduler instructions. Only a pinned
+// review for this exact image set may supply bounded data to a repair.
+export function viewRepairs(defects,roles,defaultRole) {
+  if (!Array.isArray(defects)) return [];
+  const clean=s=>typeof s==='string'?Array.from(s.replace(/[\u0000-\u001f]+/gu,' ').trim()).slice(0,480).join(''):'';
+  return defects.flatMap(d=>{
+    if (!viewAuditIssues.includes(d?.area)) return [];
+    const issue=clean(d.issue),fix=clean(d.fix);
+    const role=defaultRole??d.role??issue.match(/^\[?(front|left|right|top|back|bottom)\b/i)?.[1]?.toLowerCase();
+    return roles.includes(role) && issue && fix?[{role,area:d.area,issue,fix}]:[];
+  }).slice(0,16);
+}
 const auditHash=bytes=>createHash('sha256').update(bytes).digest('hex');
 async function immutable(dir,name,bytes) {
   const file=path.join(dir,name);
@@ -143,7 +155,8 @@ export async function stageAuditStatus(dir,receipt,settings,policyDigest,gateDig
         Object.entries(auditBinding(receipt,policyDigest,gateDigest)).every(([k,v])=>record[k]===v) &&
         kinds.every(k=>record.boards?.[k] && record.reviewers?.[k]?.model && record.reviewers[k].track)) {
       const issues=issueCodes(record.reviewIssues);
-      if (issues.length) return {...veto,issues,auditRef:record.snapshotDigest};
+      const repairs=viewRepairs(record.viewRepairs,Object.keys(receipt.images??{})).filter(d=>issues.includes(d.area));
+      if (issues.length) return {...veto,issues,auditRef:record.snapshotDigest,...(repairs.length && {repairs})};
     }
     return veto;
   }
@@ -185,6 +198,10 @@ export async function writeStageAudit(dir,receipt,settings,{policyDigest,gateDig
         snapshot.hardVeto ||= !review.passed;
         const issues=review.passed?[]:issueCodes(review.issues);
         if (issues.length) snapshot.reviewIssues=issues;
+        if (receipt.stage==='whole_views' && issues.length) {
+          const repairs=viewRepairs(review.defects,Object.keys(receipt.images??{})).filter(d=>issues.includes(d.area));
+          if (repairs.length) snapshot.viewRepairs=repairs;
+        }
       } else {
         const v=review.verdict;
         guard(v?.ok && v.proofVerified,'AUDIT_INVALID');

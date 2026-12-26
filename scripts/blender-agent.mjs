@@ -974,13 +974,13 @@ export async function withViewGateLock(dir, gateKey, fn) {
   return withFileWriteLock(lockTarget, fn, {coordinationOnly: true});
 }
 
-async function ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries) {
+async function ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries, wholeViews=false) {
   const gateDir = path.join(dir, 'view-gates', gateKey);
   const gatePath = path.join(gateDir, 'view_gate.json');
   let priorManualDemotions = [];
   try {
     const existing = await load(gatePath);
-    if (existing?.schema_version === 1 && existing?.algo_version === 2) {
+    if (existing?.schema_version === 1 && existing?.algo_version === 2 && (!wholeViews || existing.whole_views===true)) {
       const existingSchema = validateCommittedGateSchema(existing);
       if (existingSchema.ok && existingSchema.gateTrustedHash) {
         const liveHash = await computeGateTrustedHashAndDigestsFromDisk(gateDir, existing);
@@ -993,6 +993,8 @@ async function ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries
       const autoReasons = new Set([
         'observation_only', 'bottom_occlusion_inversion', 'back_janus_clone',
         'side_orientation_suspect', 'top_orientation_wrong', 'orthographic_closure_conflict',
+        'top_oblique_perspective', 'bottom_oblique_perspective', 'elevation_looks_down',
+        'elevation_looks_up', 'opposite_orientation_suspect',
         'visual_hull_conflict', 'aspect_conflict', '',
       ]);
       priorManualDemotions = Object.entries(existing.views)
@@ -1008,7 +1010,7 @@ async function ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries
     const demotePath = priorManualDemotions.length ? path.join(gateDir, 'migrate-demote.json') : '';
     if (demotePath) await save(demotePath, {rejected_views: priorManualDemotions});
     const cliArgs = ['-B', path.join(root, 'agent_view_gate.py'), '--refs', inputPath, '--out-dir', gateDir,
-      '--part-id', partId || 'whole', ...(designPath ? ['--design', designPath] : []),
+      '--part-id', partId || 'whole', ...(wholeViews ? ['--whole-views'] : []), ...(designPath ? ['--design', designPath] : []),
       ...(demotePath ? ['--demote-json', demotePath] : [])];
     try {
       await execute(await findVisionPython(), cliArgs);
@@ -1022,11 +1024,11 @@ async function ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries
   }
 }
 
-export async function ensureViewGate(dir, viewId, partId, refs) {
+export async function ensureViewGate(dir, viewId, partId, refs, wholeViews=false) {
   const orthoEntries = Object.entries(refs || {}).filter(([k]) => angles.includes(k));
   if (!orthoEntries.length) return null;
   const gateKey = await computeViewGateKey(viewId, orthoEntries);
-  return withViewGateLock(dir, gateKey, () => ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries));
+  return withViewGateLock(dir, gateKey, () => ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries, wholeViews));
 }
 
 export async function resolveMetricFrame(dir, viewId, partId, current = null) {
@@ -1923,7 +1925,7 @@ async function runAgentCommand(dir, run, cmd, arg, projectionViews, host) {
       try {
         if (['part_views','whole_views'].includes(item.stage)) {
           const itemRefs = Object.fromEntries(Object.entries(item.images || {}).map(([k, f]) => [k, path.join(dir, item.id, f)]));
-          const gate = await ensureViewGate(dir, item.id, partId, itemRefs);
+          const gate = await ensureViewGate(dir, item.id, partId, itemRefs, item.wholeViewProtocol===1);
           if (gate && !gate.needs_view_repair) await ensureMetricRulers(dir, gate, item.id, partId, liveCurrent);
         }
         const selRes = await select(dir, item.id, run, {returnCommitMeta: true});

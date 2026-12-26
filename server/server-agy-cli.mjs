@@ -18,7 +18,7 @@ import {createMasterController,reserveApiEffect,recoverProjectPublication} from 
 import {apiProduction,estimateWorkerJob,renderAuditViews} from '../scripts/agent-studio-workers.mjs';
 import {productionImageChannel} from '../scripts/agent-image.mjs';
 import {createRouteRuntime,runApiAudit,createPreviewStore,imageInfo} from './server-agent-runtime.mjs';
-import {productionBudget,productionSettings} from '../public/production-budget.mjs';
+import {productionBudget,productionSettings,wholeViewOrder} from '../public/production-budget.mjs';
 import {guard,digest,publicError,parseFrame,matchesDefinition,MASTER_ERROR_CODES} from '../scripts/master-schema.mjs';
 import {detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
 import {TripoPausedError,ensureTripoReady} from '../scripts/agent-tripo.mjs';
@@ -660,12 +660,12 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       .map(i=>({block:imageBlock(i.data,'builder'),legend:i.instruction.slice(0,2000)}));
     const managedWorker=managed && !!runtime;
     const cliImagesOnly=automaticRun && budget.maxCostMicros===0;
-    const workerOptions={...ctx,route:route(tracks.worker),assertCurrent:()=>check(a),cliImagesOnly,
+    const review=options.review??(managedWorker?{capabilities:caps,renderViews:renderAuditViews,invoke:(request,signal)=>runApiAudit(route(tracks.master),
+      request,signal,runtimeOptions)}:null);
+    const workerOptions={...ctx,route:route(tracks.worker),assertCurrent:()=>check(a),cliImagesOnly,review,
       references:referenceBlocks,partMasks,runtimeOptions,callTripo:options.callTripo};
     const executors=typeof options.executors==='function'?options.executors(workerOptions):
       options.executors??(managedWorker?apiProduction(workerOptions):{});
-    const review=options.review??(managedWorker?{capabilities:caps,renderViews:renderAuditViews,invoke:(request,signal)=>runApiAudit(route(tracks.master),
-      request,signal,runtimeOptions)}:null);
     const backend=createMasterBackend({projectPath:a.path,assertCurrent:()=>check(a),executors,review,referenceBlocks});
     const skillStore=createProjectSkills({...ctx,projectGroupId:w.projectGroupId??summary.projectGroupId,
       mods:(await loadAllMods()).mods});
@@ -673,6 +673,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const controller=createMasterController({...ctx,...backend,skillStore,requireUserDelivery:!policy.deliveryAuthorized || !!policy.confirmEachStage,
       queryEffect:options.queryEffect??(options.callTripo && (e=>options.callTripo('query_effect',
         {effectId:e.effectId,createdOpId:e.createdOpId,step:e.step}))),proportionSpec:w.proportionSpec,assetCategory:w.assetCategory,
+      wholeRoles:w.wholeBottom?[...wholeViewOrder,'bottom']:wholeViewOrder,
       ...(managedWorker && {accountApi:true,workerTrack:tracks.worker.track,prepareTicket:(job,s)=>{
         if(job.partId) job.part=s.bom.parts.find(p=>p.id===job.partId);
         if(job.stage==='coloring' && job.refineFrom && s.forkScope?.sequence[0]==='coloring') {
@@ -681,7 +682,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         }
         if(job.kind==='mirror') job.parentId=s.bindings[job.dependencies.at(-2)]??s.activeBomId;
         if(job.stage==='part_design') job.roles=['design'];
-        if(['whole_views','part_views'].includes(job.stage)) job.roles=['front','left','right','back'];
+        if(job.stage==='part_views') job.roles=['front','left','right','back'];
       },estimateJob:j=>j.kind==='audit_only'?{...backend.estimateJob(j),tokens:262144}:estimateWorkerJob(
         j.stage==='coloring' && saved?.forkScope?.sequence[0]==='coloring'?{...j,localRepaint:true}:j,
         taskSettings,tracks.worker.track)}),

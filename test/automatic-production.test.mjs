@@ -15,7 +15,7 @@ test('job estimate includes delivery, image targets and mirror work, and validat
   const stages=['whole_views'];
   for(let i=0;i<11;i++) stages.push('part_design','part_views','clay','coloring','material');
   for(let i=0;i<3;i++) stages.push('clay','coloring','material');
-  assert.deepEqual(estimateProduction(stages,true,2),{jobs:134,images:59,imageStages:23,finishingStages:2});
+  assert.deepEqual(estimateProduction(stages,true,2),{jobs:134,images:60,imageStages:23,finishingStages:2});
   assert.equal(productionBudget(productionDefaults).maxCostMicros,0);
   assert.equal(productionBudget({...productionDefaults,usd:1.25}).maxCostMicros,1250000);
   assert.equal(matchesDefinition('budget',productionBudget({...productionDefaults,jobs:4096,tripo:120})),true);
@@ -46,7 +46,7 @@ async function scenario(t,overrides={},onProduce) {
       },
       audit_only:j=>{
         jobs.push('audit '+j.stage);
-        return {ok:true,head:{...heads.get(j.sourceId),passed:true},views:['front','left','right','back'].map(role=>({role}))};
+        return {ok:true,head:{...heads.get(j.sourceId),passed:true},views:['front','left','top','back','right'].map(role=>({role}))};
       },
     },...overrides});
   const parts=['a','b'].map(id=>({id,name:id,surfaceType:id==='a'?'organic':'hard_surface'}));

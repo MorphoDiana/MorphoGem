@@ -144,6 +144,32 @@ export function normalizePlacementScale(value = 1) {
   return value;
 }
 
+// A mirrored FBX already contains the local reflection S. Its world rotation
+// must be S R S, which reverses the two Euler angles perpendicular to S.
+export function mirrorPlacement(placement, axis = 'x') {
+  const [x, y, z] = placement?.position || [0, 0, 0];
+  const [rx, ry, rz] = placement?.rotation || [0, 0, 0];
+  const scale = normalizePlacementScale(placement?.scale);
+  const neg = n => (n === 0 ? 0 : -n);
+  const a = String(axis || 'x').toLowerCase();
+  if (a === 'y') return {position: [x, neg(y), z], rotation: [neg(rx), ry, neg(rz)], scale};
+  if (a === 'z') return {position: [x, y, neg(z)], rotation: [neg(rx), neg(ry), rz], scale};
+  return {position: [neg(x), y, z], rotation: [rx, neg(ry), neg(rz)], scale};
+}
+
+// Resolve omitted mirror fields identically for whole views and assembly,
+// without modifying the approved BOM or guessing an unspecified position.
+export function bomPartGeometry(part, parts) {
+  const {mirrorOf,mirrorAxis='x',mountBase}=part;
+  const primary=mirrorOf && parts.find(p=>p.id===mirrorOf);
+  const dimensions=part.dimensions ?? primary?.dimensions;
+  const placement=part.placement ?? (primary?.placement && mirrorPlacement(primary.placement,mirrorAxis));
+  return {
+    ...(dimensions && {dimensions}),...(placement && {placement}),
+    ...(mountBase && {mountBase}),...(mirrorOf && {mirrorOf,mirrorAxis})
+  };
+}
+
 function checkPlacement(value, preserveScale) {
   check(value && typeof value === 'object' && !Array.isArray(value), 'placement');
   const keys = Object.keys(value);
@@ -227,7 +253,10 @@ function metadata(manifest, parent, preserveScale = false) {
   const keys = Object.keys(images).sort();
   const allowed = stage === 'bom' ? [] : stage === 'part_design' ? ['design'] : stage === 'part_views' ? partViewDirections : directions;
   check((stage === 'bom' || keys.length) && keys.every(k => allowed.includes(k)), 'image roles');
+  if (manifest.wholeViewProtocol!==undefined) check(stage==='whole_views' && manifest.wholeViewProtocol===1 &&
+    ['front','left','top','back','right'].every(k=>keys.includes(k)), 'whole view set');
   return {parent,parents:lineage,stage,partId,partName,parts:bom,
+    ...(manifest.wholeViewProtocol && {wholeViewProtocol:manifest.wholeViewProtocol}),
     ...(bomDims !== undefined ? {dimensions:bomDims} : {}),
     ...(units !== undefined ? {units} : {}),
     summary,

@@ -243,7 +243,7 @@ export function resolveWorkspace(projectId,inputVersion,tx) {
   const dir=safeDirectory(path.join(tx.root,'work','blender-agent',workspaceKey));
   return {workspaceKey,key,dir,inputDigest,semanticDigest};
 }
-export function registerWorkspace(tx,{projectId,projectPath,key,images,proportionSpec,stamp=proportionSpecStamp(proportionSpec)}) {
+export function registerWorkspace(tx,{projectId,projectPath,key,images,proportionSpec,wholeBottom=false,stamp=proportionSpecStamp(proportionSpec)}) {
   check(tx,0);
   child(tx.root,projectPath);
   guard(stamp===proportionSpecStamp(proportionSpec) && /^[a-f0-9]{16}$/.test(key),'INPUT_CHANGED');
@@ -252,7 +252,7 @@ export function registerWorkspace(tx,{projectId,projectPath,key,images,proportio
   const table=readRegistry(tx.root,projectId);
   const refs=images.map(({name,data,role,view,primary,label,instruction})=>({
     name,sha256:sha256Hex(data),role:role??'proportion_ruler_guide',view:view??'',primary:!!primary,label:label??'',instruction:instruction??''}));
-  const semanticDigest=digest({stamp,refs:refs.map(({name,...v})=>v)});
+  const semanticDigest=digest({stamp,refs:refs.map(({name,...v})=>v),...(wholeBottom && {wholeBottom:true})});
   const inputDigest=digest({projectId,path:norm(projectPath),semanticDigest,stamp,refs});
   let inputVersion=table.current;
   if (table.versions[inputVersion]?.inputDigest!==inputDigest) {

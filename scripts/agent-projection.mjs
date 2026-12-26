@@ -4,7 +4,7 @@ import path from 'node:path';
 import {withProjectTransaction,stagePublication,commitPublication,clearPublication,deterministicId,
   fileState,syncReplace,assertActiveWorkspace,assertProjectWritable,recoverPublicationBarrier} from '../server/server-project-tx.mjs';
 import {checkFBX, inspectImage, sha256, unzip, validateProject, zipStoreBytes} from '../public/mgem-project.mjs';
-import {autoLayoutNodeGraph, connectPorts, createNode, nodeInputStamp, registerGraphDocument} from '../public/node-graph.mjs';
+import {autoLayoutNodeGraph, connectPorts, createNode, GRAPH_VIEWS_5, nodeInputStamp, registerGraphDocument} from '../public/node-graph.mjs';
 import {allMeshStages, partKey} from './agent-route.mjs';
 
 // Builders only read sources. All IDs are fixed before the intent becomes durable.
@@ -158,10 +158,10 @@ export async function publishUnifiedPartsToGraph(projectPath, {parts,wholeViews,
   if (!Array.isArray(parts) || !parts.length || parts.length > 64) throw Error('Expected 1–64 parts');
   return updateProject(projectPath,{...scope,assertCurrent,reuseDocuments:true},async (project,add,allocate) => {
     const graph = project.nodeGraph;
-    const upsert = (type,partId) => {
+    const upsert = (type,partId,defaults) => {
       let node = graph.nodes.find(n => n.type === type && n.data?.unifiedPartId === partId);
       if (!node) {
-        node = createNode(type);
+        node = createNode(type,undefined,undefined,defaults);
         node.data.unifiedPartId = partId;
         graph.nodes.push(node);
       }
@@ -178,13 +178,17 @@ export async function publishUnifiedPartsToGraph(projectPath, {parts,wholeViews,
       for (const key of ['front','left','right','back','top','bottom','side','iso']) {
         if (paths[key]) views[key] = await add(paths[key],'view');
       }
-      node.params.viewCount = views.top && views.bottom ? 6 : views.side && node.type === 'balance_views' ? 3 : 4;
+      if (node.type === 'part_views') node.params.viewCount = views.top && views.bottom ? 6 : 4;
       node.data.views = views;
       node.data.confirmed = true;
       node.data.completedStamp = nodeInputStamp(graph,node.id);
     };
     if (wholeViews && Object.keys(wholeViews).length) {
-      const guide = upsert('balance_views','');
+      const viewCount = wholeViews.top && wholeViews.bottom ? 6
+        : GRAPH_VIEWS_5.every(k => wholeViews[k]) ? 5
+        : wholeViews.side ? 3 : 4;
+      const guide = upsert('balance_views','',{viewCount});
+      guide.params.viewCount = viewCount;
       await writeViews(guide,wholeViews);
       connectPorts(graph,guide.id,'guide',assembly.id,'guide');
     }

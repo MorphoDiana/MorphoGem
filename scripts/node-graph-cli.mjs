@@ -1926,7 +1926,7 @@ async function main() {
       if (node.type === 'part_views' && Number(item.viewCount) === 6) {
         node.params.viewCount = 6;
       }
-      if (node.type === 'balance_views' && [3, 4, 6].includes(Number(item.viewCount))) {
+      if (node.type === 'balance_views' && [3, 4, 5, 6].includes(Number(item.viewCount))) {
         node.params.viewCount = Number(item.viewCount);
       }
       const requiredKeys = getViewKeysForNode(node);

@@ -468,9 +468,10 @@ def align_orthographic_views(
     anchor_w, anchor_h = raw_sizes.get(anchor_key, (1, 1))
 
     # Step 1: Unified 3D orthographic world-scale normalization:
-    # - Horizontal elevation views (front/back/left/right/side) share vertical world height Y (`anchor_h`).
-    # - Axial plan views (top/bottom) project onto the horizontal XZ plane (width = X matching `front`,
-    #   height = Z matching `left`/`right`). Infer missing dimensions from the plan aspect.
+    # - Elevations (front/back/left/right/side) share Blender world height Z (`anchor_h`).
+    # - Plans (top/bottom) project onto XY: width X matches front/back, depth Y
+    #   matches left/right. Use one isotropic scale so bad proportions remain
+    #   measurable by the view gate. Never stretch a plan to fit both axes.
     norm_dims = {}
     if anchor_key not in ('top', 'bottom'):
         for key, (cw, ch) in raw_sizes.items():
@@ -481,14 +482,14 @@ def align_orthographic_views(
 
         side_keys = [k for k in ('left', 'right', 'side') if k in norm_dims]
         world_x = float(anchor_w)
-        world_z = (sum(norm_dims[k][0] for k in side_keys) / len(side_keys)) if side_keys else None
+        world_y = (sum(norm_dims[k][0] for k in side_keys) / len(side_keys)) if side_keys else None
 
         for key in ('top', 'bottom'):
             if key not in raw_sizes:
                 continue
             cw, ch = raw_sizes[key]
-            if world_z is not None and (anchor_key not in ('front', 'back') or world_z > world_x):
-                rel_scale = world_z / max(1, ch)
+            if world_y is not None and (anchor_key not in ('front', 'back') or world_y > world_x):
+                rel_scale = world_y / max(1, ch)
             else:
                 rel_scale = world_x / max(1, cw)
             norm_dims[key] = (cw * rel_scale, ch * rel_scale)

@@ -72,7 +72,18 @@ function fileExtOrPng(filePath) {
   return m ? m[1].toLowerCase() : '.png';
 }
 
+function alignViewsCommand(script, dir, node) {
+  const inputs = getViewKeysForNode(node).map(key => `--${key} "${dir}/work/${node.id}_raw_${key}.png"`);
+  return `python "${script}" ${inputs.join(' ')} --out-dir "${dir}/images" --size ${node.params?.resolution || 1024} --prefix "${node.id}"`;
+}
+
+const isFiveViewGuide = n => n.type === 'balance_views' && getViewKeysForNode(n).length === 5;
+const fiveViewRule = isEn => isEn
+  ? 'Generate one orthographic image per direction in order front, left, top, back, right. Check each before using it as a reference. Keep the source colors, materials and outline-free 3D finish. Rotate the camera around one fixed object. Left (+X) shows the front facing screen left, right (-X) facing screen right. In top (+Z), front (-Y) faces down. Match the front width and side depth. Preserve real occlusion and asymmetric mounts.'
+  : '按 front、left、top、back、right 逐面生成正交图，每面检查通过再作为参考。保持原画色彩、材质和无描边立体质感，仅旋转相机。左视（+X）正面朝画面左方，右视（-X）朝右方。顶视（+Z）中正面（-Y）朝下，宽度对齐正面，深度对齐侧面。保持真实遮挡和非对称安装点。';
+
 function craftRulesForPart(node, isEn) {
+  if (isFiveViewGuide(node)) return [fiveViewRule(isEn)];
   if (node.type === 'balance_views') {
     const viewKeys = getViewKeysForNode(node);
     if (viewKeys.length >= 4 || node.params?.pose === 'natural') {
@@ -774,6 +785,8 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
         lines.push(`- **Staged Gate**: ${selection.deferredViewCount} downstream multi-view node(s) are intentionally deferred to Stage 2 so the user can review and iteratively refine these split parts first.`);
       }
       lines.push('');
+    } else if (targets.every(isFiveViewGuide)) {
+      lines.push('### Step 3. Generate each node’s listed orthographic views in the order specified below');
     } else {
       lines.push(hasSixViewTargets
         ? '### Step 3: Generate Orthographic Views per Node Contract (Front Anchor First -> Left / Right / Back -> Top / Bottom)'
@@ -827,6 +840,8 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
         lines.push(`- **分阶段把关**：下游 ${selection.deferredViewCount} 个多视图节点已自动暂缓至阶段二；本轮写回后请展示拆件/细化效果供用户审阅，待用户满意后再一键生成正交四视图。`);
       }
       lines.push('');
+    } else if (targets.every(isFiveViewGuide)) {
+      lines.push('### 第 3 步　按各节点指定的方向和顺序生成正交图');
     } else {
       lines.push(hasSixViewTargets
         ? '### 第 3 步：按节点契约逐一绘制正交多方向视图（先立正面基准，再推左/右/背，六视图再补顶/底）'
@@ -1116,26 +1131,22 @@ export function buildNodeGraphViewsPrompt(request, appRoot, origin, p, targetNod
       : '### Step 4: Run Mandatory Pixel-Exact Baseline Alignment (`align_views.py`)');
     lines.push(hasDesignTargets && !hasViewTargets
       ? 'Run `align_views.py --single` on every split/refined design image to remove white backgrounds, punch enclosed white pockets, and center onto a clean RGBA square canvas:'
-      : 'Run `align_views.py` on every node\'s raw outputs so all images have clean RGBA alpha and identical orthographic scale (`topY` / `bottomY`):');
+      : 'Run `align_views.py` on all raw outputs for clean RGBA alpha. Match elevation baselines, then align plan width to front width and plan depth to side width.');
   } else {
     lines.push(hasDesignTargets && !hasViewTargets
       ? '### 第 4 步：强制执行单图透明去底与画布居中（必跑 `align_views.py --single`！）'
       : '### 第 4 步：强制执行像素级上下基准线对齐（必跑 `align_views.py`！）');
     lines.push(hasDesignTargets && !hasViewTargets
       ? '对每个拆分/细化部件的原始图运行单图对齐模式，自动完成外围抠图、闭合白斑清理与标准正方形居中排布：'
-      : '对每个节点的原始图运行对齐脚本，自动完成外围抠图、闭合白斑清理，并确保所有方向视图的 `topY` 与 `bottomY` 像素坐标严格一致：');
+      : '对每个节点的原始图运行对齐脚本，清除背景及闭合白斑，对齐各立面图的上下基线。俯视与仰视的宽度对齐正面，深度对齐侧面。');
   }
   lines.push('```bash');
   for (const n of targets) {
     const res = n.params?.resolution || 1024;
     if (n.type === 'part_design') {
       lines.push(`python "${alignScript}" --single "<directory>/work/${n.id}_raw_design.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
-    } else if (n.type === 'balance_views' && getViewKeysForNode(n).length === 3) {
-      lines.push(`python "${alignScript}" --front "<directory>/work/${n.id}_raw_front.png" --side "<directory>/work/${n.id}_raw_side.png" --back "<directory>/work/${n.id}_raw_back.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
-    } else if (getViewKeysForNode(n).length === 6) {
-      lines.push(`python "${alignScript}" --front "<directory>/work/${n.id}_raw_front.png" --left "<directory>/work/${n.id}_raw_left.png" --right "<directory>/work/${n.id}_raw_right.png" --back "<directory>/work/${n.id}_raw_back.png" --top "<directory>/work/${n.id}_raw_top.png" --bottom "<directory>/work/${n.id}_raw_bottom.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
     } else {
-      lines.push(`python "${alignScript}" --front "<directory>/work/${n.id}_raw_front.png" --left "<directory>/work/${n.id}_raw_left.png" --right "<directory>/work/${n.id}_raw_right.png" --back "<directory>/work/${n.id}_raw_back.png" --out-dir "<directory>/images" --size ${res} --prefix "${n.id}"`);
+      lines.push(alignViewsCommand(alignScript, '<directory>', n));
     }
   }
   lines.push('```');
@@ -1579,7 +1590,7 @@ export function buildStageSessionPrompt({
       lines.push(`- Active \`.mgem\` Project: \`${normPath}\``);
       lines.push(`- Pre-Exported Reference Inputs Directory: \`${inputsDir}\``);
       lines.push(`- Required Skills: \`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\`, \`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\`, \`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
-      lines.push('- **Orthographic Laws**: `front` 0° anchor first; `left` subject-left `<--`; `right` subject-right `-->`; `back` 180° horizontally mirrored vs `front`. Pure flat albedo, closed outer contours on light materials, punch enclosed white pockets.');
+      if (!viewTargets.every(isFiveViewGuide)) lines.push('- **Orthographic Laws**: `front` 0° anchor first; `left` subject-left `<--`; `right` subject-right `-->`; `back` 180° horizontally mirrored vs `front`. Pure flat albedo, closed outer contours on light materials, punch enclosed white pockets.');
       if (hasSix) {
         lines.push('- **6-View Blender NumPad 7 Law**: Both `top` (front faces `↓`) and `bottom` (front faces `↑`) keep X-axis identical to `front` without horizontal flip. Make `top` clearly show spatial footprint separation between turrets/towers/sub-assemblies.');
       }
@@ -1596,7 +1607,7 @@ export function buildStageSessionPrompt({
       lines.push(`- 当前活跃工程文件（\`.mgem\`）：\`${normPath}\``);
       lines.push(`- 预导出参考输入目录：\`${inputsDir}\``);
       lines.push(`- 必读技能规范：\`${normRoot}/skills/morphogem-orthographic-views/SKILL.md\`、\`${normRoot}/skills/morphogem-albedo-shading/SKILL.md\`、\`${normRoot}/skills/morphogem-alpha-alignment/SKILL.md\``);
-      lines.push('- **正交投影铁律**：先生成 `front` 0° 基准；`left` 自身左侧面（朝左 `<--`）；`right` 自身右侧面（朝右 `-->`）；`back` 180°（不对称结构必须与正面水平镜像）。均匀平光固有色，闭合深色外轮廓，清理闭合白斑孤岛。');
+      if (!viewTargets.every(isFiveViewGuide)) lines.push('- **正交投影铁律**：先生成 `front` 0° 基准；`left` 自身左侧面（朝左 `<--`）；`right` 自身右侧面（朝右 `-->`）；`back` 180°（不对称结构必须与正面水平镜像）。均匀平光固有色，闭合深色外轮廓，清理闭合白斑孤岛。');
       if (hasSix) {
         lines.push('- **六视图 Blender `NumPad 7` 铁律**：`top`（正面朝下 `↓`）与 `bottom`（正面朝上 `↑`）的左右 X 轴均与 `front` 严格同向、绝不左右翻转！请把顶视 `top` 中各子建筑/炮塔/天线的独立占地边界交代清晰，避免后续拆件误把隔离件焊在同一底座。');
       }
@@ -1687,17 +1698,7 @@ export function buildStageSessionPrompt({
     lines.push('');
     lines.push(isEn ? '### Align & Register Views via Local CLI' : '### 对齐基准线并注册写回 `.mgem`');
     lines.push('```bash');
-    for (const n of viewTargets) {
-      const res = n.params?.resolution || 1024;
-      const vKeys = getViewKeysForNode(n);
-      if (n.type === 'balance_views' && vKeys.length === 3) {
-        lines.push(`python "${alignScript}" --front "${normDir}/work/${n.id}_raw_front.png" --side "${normDir}/work/${n.id}_raw_side.png" --back "${normDir}/work/${n.id}_raw_back.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
-      } else if (vKeys.length === 6) {
-        lines.push(`python "${alignScript}" --front "${normDir}/work/${n.id}_raw_front.png" --left "${normDir}/work/${n.id}_raw_left.png" --right "${normDir}/work/${n.id}_raw_right.png" --back "${normDir}/work/${n.id}_raw_back.png" --top "${normDir}/work/${n.id}_raw_top.png" --bottom "${normDir}/work/${n.id}_raw_bottom.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
-      } else {
-        lines.push(`python "${alignScript}" --front "${normDir}/work/${n.id}_raw_front.png" --left "${normDir}/work/${n.id}_raw_left.png" --right "${normDir}/work/${n.id}_raw_right.png" --back "${normDir}/work/${n.id}_raw_back.png" --out-dir "${normDir}/images" --size ${res} --prefix "${n.id}"`);
-      }
-    }
+    for (const n of viewTargets) lines.push(alignViewsCommand(alignScript, normDir, n));
     lines.push('```');
     lines.push('```json');
     lines.push(JSON.stringify({

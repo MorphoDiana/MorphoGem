@@ -109,6 +109,12 @@ class RulerTests(unittest.TestCase):
             self.add(name, mask)
         result = self.build(dimensions=[1, 1, 1], write_hull_obj=False)
         self.assertEqual(result['warnings'], [])
+        self.assertEqual(result['axes']['object_left'], '+X')
+        self.assertEqual(result['axes']['object_right'], '-X')
+        self.assertEqual(result['axes']['right'], result['views']['front']['u'])
+        self.assertEqual(result['axes']['front_screen_right'], result['views']['front']['u'])
+        self.assertEqual(result['axes']['up'], result['views']['front']['v'])
+        self.assertEqual(result['axes']['back'], result['views']['top']['v'])
         self.assertTrue(result['hull_stats']['multi_axis_carved'])
         for axis in 'xyz':
             rows = result['sections']['by_'+axis]

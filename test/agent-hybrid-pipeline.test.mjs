@@ -256,7 +256,8 @@ test('P0-03 P0-10 fanOut hands off both routes with verified views and placement
     target:'final',budget,proposedBom:{parts:bom}});
   const base=(await state()).bom;
   await agentCommand(dir,job.run,'select',base.id);
-  const images = Object.fromEntries(angles.map(k=>[k,k+'.png']));
+  await fs.writeFile(path.join(dir,'top.png'),png);
+  const images = Object.fromEntries([...angles,'top'].map(k=>[k,k+'.png']));
   const whole = await recordArtifact(dir,job.run,{stage:'whole_views',images},{parent:base.id});
   await agentCommand(dir,job.run,'select',whole.id);
   const built=await runParallelParts({...options,async execute(args) {
@@ -320,6 +321,7 @@ test('P0-03 P0-10 fanOut hands off both routes with verified views and placement
   const updated = (await unpackProject(await fs.readFile(config.projectPath))).project;
   const graph=updated.nodeGraph,meshes=connectedAssemblyMeshes(graph);
   assert.ok(connectedAssemblyGuide(graph).front.sha256);
+  assert.ok(connectedAssemblyGuide(graph).top.sha256);
   assert.deepEqual(meshes.map(m=>m.sourceType),['tripo_mesh','tripo_retexture']);
   assert.equal(graph.nodes.filter(n=>n.type==='part_views' && n.data.views.back).length,2);
   assert.equal(await agentWorkspaceKey(config.projectPath),job.key);

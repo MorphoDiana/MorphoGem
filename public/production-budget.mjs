@@ -20,12 +20,13 @@ export function productionBudget(values) {
 
 // Per-stage production plus audit, including the final assembly and delivery checkpoints.
 // Image targets are distinct from the image counter, which also includes review inputs.
-export function estimateProduction(stages,verify,extraStages=0) {
+export const wholeViewOrder=Object.freeze(['front','left','top','back','right']);
+export function estimateProduction(stages,verify,extraStages=0,wholeRoles=wholeViewOrder) {
   const imageStages=stages.filter(k=>['part_design','part_views','whole_views'].includes(k));
   return {
     jobs:(stages.length+extraStages)*(verify?2:1),
     imageStages:imageStages.length,
-    images:imageStages.reduce((n,k)=>n+(k==='part_design'?1:4),0),
+    images:imageStages.reduce((n,k)=>n+(k==='part_design'?1:k==='whole_views'?wholeRoles.length:4),0),
     finishingStages:extraStages,
   };
 }
