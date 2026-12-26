@@ -424,7 +424,7 @@ def render(name):
     bpy.ops.render.render(write_still=True)
     assert os.path.getsize(scene.render.filepath)>128
     os.remove(scene.render.filepath)
-backend=_enable_fast_render_engine(scene,samples=1,prefer_cycles=True)
+backend=_enable_fast_render_engine(scene,samples=1,prefer_cycles=True,agent_snapshot=True)
 scene.cycles.samples=1
 device=scene.cycles.device
 if backend!='CYCLES_CPU':

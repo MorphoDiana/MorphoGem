@@ -22,7 +22,7 @@ import {detectResumableParallelBatch,mirrorPlacement,runParallelParts,runPartPoo
 import {beforeBuild,qualityPrompt,readPolicy,requiredAudits,resolveQuality,writeStageAudit} from '../scripts/agent-quality.mjs';
 import {createStudioWorkers, formatBuilderRepairNote} from '../scripts/agent-studio-workers.mjs';
 import {agentCommand,readSelection,checkpoint} from '../scripts/blender-agent.mjs';
-import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {decodePngToRgba,encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 
 const png = encodeRgbaPng(8,8,new Uint8Array(256).fill(255));
 const parts = Array.from({length:6},(_,i)=>({id:`p${i}`,name:`Part ${i}`,surfaceType:'hard_surface'}));
@@ -691,6 +691,18 @@ test('real Blender: two concurrent part pipelines join once and publish one fina
   assert.equal(materials.size,2);
   for (const id of materials.values()) {
     const receipt=await readReceipt(dir,id);
+    const size=Number(process.env.MORPHOGEM_AUDIT_RESOLUTION || 1024);
+    const pixels=createHash('sha256');
+    for (const view of ['front','iso','iso_back','underside','back','left','right','top']) {
+      const png=await fs.readFile(path.join(dir,id,`render_${view}.png`));
+      const {width,height,rgba}=decodePngToRgba(png);
+      assert.deepEqual([width,height],[size,size],view);
+      assert.equal(png[25],6,'Expected an RGBA PNG');
+      assert.ok(rgba.some((value,i)=>i%4===3 && value===0),`Opaque material background: ${view}`);
+      assert.ok(rgba.some((value,i)=>i%4===3 && value>0),`Empty material view: ${view}`);
+      pixels.update(rgba);
+    }
+    t.diagnostic(`${receipt.partId} · 8 material views · ${size}² RGBA SHA-256 ${pixels.digest('hex')}`);
     const configured=await resolveQuality(dir,receipt,settings);
     const standard=await resolveQuality(dir,receipt,modelSettings());
     assert.equal(configured.target,75);

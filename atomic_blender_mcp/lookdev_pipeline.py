@@ -104,7 +104,8 @@ def _enable_nodes(datablock) -> None:
         datablock.use_nodes = True
 
 
-def _enable_fast_render_engine(scene: bpy.types.Scene, samples: int = 24, prefer_cycles: bool = False) -> str:
+def _enable_fast_render_engine(scene: bpy.types.Scene, samples: int = 24, prefer_cycles: bool = False,
+                               *, agent_snapshot: bool = False) -> str:
     if prefer_cycles:
         scene.render.engine = "CYCLES"
         scene.cycles.samples = max(12, int(samples))
@@ -117,7 +118,11 @@ def _enable_fast_render_engine(scene: bpy.types.Scene, samples: int = 24, prefer
         scene.cycles.device = "CPU"
         try:
             prefs = bpy.context.preferences.addons["cycles"].preferences
-            for dev_type in ("OPTIX", "CUDA"):
+            # Each Windows Agent job has a fresh LOCALAPPDATA. OptiX recompiles
+            # the AO/bevel ray-tracing kernel there, even for concurrent parts.
+            # Prefer Cycles' bundled CUDA kernels without sharing sandbox state.
+            backends = ("CUDA", "OPTIX") if agent_snapshot and sys.platform == "win32" else ("OPTIX", "CUDA")
+            for dev_type in backends:
                 try:
                     prefs.compute_device_type = dev_type
                     prefs.get_devices()
@@ -1017,6 +1022,16 @@ def _build_flat_albedo_override_material(src_mat: Optional[bpy.types.Material], 
     return tmp
 
 
+def _can_offload_oidn(scene) -> bool:
+    """Move the existing OpenImageDenoise pass only if an active GPU supports it."""
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        return (scene.cycles.denoiser == 'OPENIMAGEDENOISE' and not scene.cycles.denoising_use_gpu
+                and prefs.has_oidn_gpu_devices())
+    except (AttributeError, KeyError, RuntimeError):
+        return False
+
+
 def render_orthographic_stage_views(
     mesh_objs: Sequence[bpy.types.Object],
     out_dir: str,
@@ -1030,7 +1045,8 @@ def render_orthographic_stage_views(
     os.makedirs(out_dir, exist_ok=True)
     scene = bpy.context.scene
     eff_samples = max(32, int(samples)) if stage == "clay" else samples
-    _enable_fast_render_engine(scene, samples=eff_samples, prefer_cycles=(stage == "material"))
+    backend = _enable_fast_render_engine(scene, samples=eff_samples, prefer_cycles=(stage == "material"),
+                                         agent_snapshot=agent_snapshot)
 
     vmin, vmax, center, max_dim = compute_meshes_world_bounds(mesh_objs)
     setup_blender52_studio_lighting_and_compositor(scene, center, max_dim, stage=stage, agent_snapshot=agent_snapshot)
@@ -1093,7 +1109,16 @@ def render_orthographic_stage_views(
 
     cam_dist = max(2.0, max_dim * 3.5)
     rendered: Dict[str, str] = {}
+    # Only the camera changes between these stills. Reuse the CUDA scene in
+    # this job, then restore the setting before saving the editable snapshot.
+    agent_cuda = agent_snapshot and sys.platform == "win32" and backend == "CYCLES_CUDA"
+    reuse_scene = agent_cuda and len(views) > 1 and not scene.render.use_persistent_data
+    offload_oidn = agent_cuda and _can_offload_oidn(scene)
     try:
+        if reuse_scene:
+            scene.render.use_persistent_data = True
+        if offload_oidn:
+            scene.cycles.denoising_use_gpu = True
         for vname in views:
             if vname in ("iso", "iso_back", "underside"):
                 # Observation only: never use this camera as a UV projection basis.
@@ -1112,9 +1137,27 @@ def render_orthographic_stage_views(
                 continue
             out_png = os.path.abspath(os.path.join(out_dir, f"render_{vname}.png"))
             scene.render.filepath = out_png
-            bpy.ops.render.render(write_still=True)
+            try:
+                status = bpy.ops.render.render(write_still=True)
+            except RuntimeError as error:
+                # Concurrent parts may exhaust VRAM. Retry this view once with
+                # CPU OIDN, keeping Cycles on the GPU and every quality setting.
+                if not (offload_oidn and scene.cycles.denoising_use_gpu and
+                        any(s in str(error).lower() for s in ('out of memory', 'denois', 'oidn'))):
+                    raise
+                print(f"GPU denoising unavailable, retrying {vname} with CPU OIDN: {error}", flush=True)
+                scene.cycles.denoising_use_gpu = False
+                if reuse_scene:
+                    scene.render.use_persistent_data = False
+                status = bpy.ops.render.render(write_still=True)
+            if 'FINISHED' not in status:
+                raise RuntimeError(f"Render did not finish: {vname}")
             rendered[vname] = out_png
     finally:
+        if offload_oidn:
+            scene.cycles.denoising_use_gpu = False
+        if reuse_scene:
+            scene.render.use_persistent_data = False
         scene.camera = prev_cam
         bpy.data.objects.remove(cam_obj, do_unlink=True)
         bpy.data.cameras.remove(cam_data, do_unlink=True)

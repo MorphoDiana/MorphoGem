@@ -143,3 +143,5 @@ python -B test/python/test_agent_diagnostics.py -v
 ```
 
 需要真实 Blender 回归时，将 `BLENDER` 设为可执行文件路径，设置 `MG_AGENT_REAL=1` 与 `MG_AGENT_LOOKDEV=1`，再运行 `node --test test/blender-agent.test.mjs`，检查构建、投色、材质、发布与回退。该测试使用模拟会话，外部服务和真实订阅还需分别验收。
+
+排查 Windows 并行建模的材质首图耗时，参见[冷暖启动、八视图像素对比和离线回归](BLENDER_MATERIAL_RENDER.zh-CN.md)。
