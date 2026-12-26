@@ -890,6 +890,8 @@ const hooks = {
     userMessage = '',
     blenderAgent = false,
     refinement = null,
+    resumeTaskId = null,
+    expectedProjectId = null,
     forceNewSession = false,
     goalMode = undefined,
     maxGoalRounds = undefined,
@@ -907,8 +909,8 @@ const hooks = {
       const validIntent = AGY_STAGE_IDS.includes(intentStage) ? intentStage : null;
       const trimmedMsg = String(userMessage || '').trim();
 
-      // Skip strict gate checks during freeform chat so the user can always converse with Master Studio
-      if (!trimmedMsg) {
+      // Skip strict gate checks during freeform chat or explicit pending-task resume
+      if (!trimmedMsg && !resumeTaskId) {
         const g = ensureNodeGraph(state.project);
         const selection = selectAgyStageExecution(g, targetNodeIds, validIntent);
         if (!validIntent && selection.awaitConfirm && selection.pendingConfirmNodes?.length) {
@@ -966,7 +968,7 @@ const hooks = {
         }
       }
 
-      const useBlenderAgent = blenderAgent !== false && trimmedMsg !== '' && intentStage == null && targetNodeIds == null;
+      const useBlenderAgent = blenderAgent !== false && (trimmedMsg !== '' || Boolean(resumeTaskId)) && intentStage == null && targetNodeIds == null;
       const effGoalMode = typeof goalMode === 'boolean' ? goalMode : true;
       const effMaxRounds = Number(maxGoalRounds || 12) || 12;
       const effFreshWorkers = typeof freshWorkers === 'boolean' ? freshWorkers : true;
@@ -975,7 +977,11 @@ const hooks = {
       agyUiCtrl?.openDrawer?.('master');
       setSaveBadge('saving', tr('综合建模流程执行中…', 'Hybrid pipeline running...'));
       let packed;
-      if (!refinement) {
+      if (resumeTaskId) {
+        if (!useBlenderAgent || (expectedProjectId && state.project?.id && expectedProjectId !== state.project.id) || switchingProject || hasUnsavedLocalEdits) {
+          throw Error(tr('工程或待续任务已变更，请重新发送指令。', 'Project or pending task changed; please resend your message.'));
+        }
+      } else if (!refinement) {
         pruneUnusedGraphDocuments(state.project, state.files);
         packed = await packProject(state.project, state.files);
         hasUnsavedLocalEdits = false;
@@ -1000,7 +1006,11 @@ const hooks = {
       if (useBlenderAgent) headers['x-blender-agent'] = '1';
       if (forceNewSession) headers['X-Force-New'] = '1';
 
-      const res = await fetch('/api/agy/master/run', refinement ? {
+      const res = await fetch('/api/agy/master/run', resumeTaskId ? {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({resumeTaskId, blenderAgent: true, locale: getLocale(), goalMode: effGoalMode, maxGoalRounds: effMaxRounds}),
+      } : refinement ? {
         method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({refinement,userMessage:trimmedMsg,blenderAgent:true,locale:getLocale(),goalMode:true,maxGoalRounds:effMaxRounds}),
       } : {method: 'POST', headers, body: packed.bytes});
@@ -1033,6 +1043,7 @@ const hooks = {
         waiting_user: tr('⏸ 已暂停，等待你的回复或确认', '⏸ Paused, waiting for your reply'),
         stalled: tr('⚠ 进展停滞已暂停，请查看对话详情', '⚠ Progress stalled; check conversation details'),
         max_rounds: tr(`ℹ 已达到 ${rounds} 轮上限，可在对话中继续推进`, `ℹ Reached ${rounds} round limit; continue in chat`),
+        runtime_incompatible: tr('⚠ 当前 CLI 尚未完成私有 MCP 与视觉体检，请在对话面板点击「⚡ 一键实测并继续」', '⚠ CLI MCP & vision probe required; click "⚡ Probe CLI & Continue" in chat'),
         single_turn: tr('✓ 本轮已完成', '✓ Turn finished'),
         aborted: tr('⏹ 已停止', '⏹ Stopped'),
         error: tr('✖ 执行失败', '✖ Run failed'),

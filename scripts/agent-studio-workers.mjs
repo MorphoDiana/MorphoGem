@@ -2000,10 +2000,10 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     const generate=async(_,file)=>{
       check();
       await runtimeOptions.assertRoute?.();
-      return effect('image-'+(++images),{images:1,modelRequests:1},async()=>{
-        const value=await generateImage('configured',file,{root:dir,signal});
-        return {value:{output:value.output,channel:value.channel}};
+      const {output,channel}=await generateImage('configured',file,{root:dir,signal,
+        effect:(kind,fn)=>effect((kind==='cli'?'image_cli-':'image-')+(++images),{images:1,modelRequests:1},fn)
       });
+      return {output,channel};
     };
     async function build(ticket,input) {
       check();
@@ -2062,7 +2062,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
       ...(job.limits?[JSON.stringify(job.limits)]:[])].join('\n'),
       repairActions:job.repairActions,previousScript:source.scriptPath?await fs.readFile(source.scriptPath,'utf8'):undefined};
     const worker=createWorkerExecutor(job,{context,produce:build,assertCurrent:check});
-    const executeRequest=send=>effect('builder-'+(++models),{modelRequests:1,tokens:32768,images:8},async()=>{
+    const executeRequest=send=>effect('builder-'+(++models),{modelRequests:1,tokens:262144,images:8},async()=>{
       return {value:await send(runtimeOptions.reserve)};
     });
     const runtime=await createRouteRuntime({...route,role:'builder',job},{...runtimeOptions,executeRequest});

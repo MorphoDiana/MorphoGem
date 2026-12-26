@@ -81,13 +81,13 @@ export async function writeFixtureCli(bin,handler,config={}) {
   async function client(handle,config) {
     const {spawn}=await import('node:child_process');
     const {createInterface}=await import('node:readline');
-    const {readdirSync}=await import('node:fs');
+    const {readdirSync,readFileSync}=await import('node:fs');
     const {default:assert}=await import('node:assert/strict');
     const argv=process.argv;
     const codex=argv[2]==='exec';
     assert.equal(codex,config.cli==='codex');
     assert.equal(argv[argv.indexOf('--model')+1],config.model??'planner');
-    assert.deepEqual(readdirSync('.'),[]);
+    assert.deepEqual(readdirSync('.'),codex?[]:['.agents']);
     assert.deepEqual(readdirSync(process.env.TEMP),[]);
     for (const key of ['MORPHOGEM_AGENT_DIR','MORPHOGEM_AGENT_RUN','MORPHOGEM_PART_ID','MORPHOGEM_SETTINGS_FILE','NODE_OPTIONS'])
       assert.equal(process.env[key],undefined);
@@ -95,10 +95,10 @@ export async function writeFixtureCli(bin,handler,config={}) {
     let input='';
     for await (const chunk of process.stdin) input+=chunk;
     assert.doesNotMatch(input,/selected\.json|master-ledger|ai-keys\.json|\.mgem|build\.py/);
-    const prompt=JSON.parse(codex?input:JSON.parse(input).message.content.at(-1).text);
+    const prompt=JSON.parse((codex?input:JSON.parse(input).message.content).split('\n').at(-1));
     const setting=k=>JSON.parse(argv.find(x=>x.startsWith('mcp_servers.morphogem.'+k+'=')).split('=').slice(1).join('='));
     const server=codex?{command:setting('command'),args:setting('args')}:
-      JSON.parse(argv[argv.indexOf('--mcp-config')+1]).mcpServers.morphogem;
+      JSON.parse(readFileSync('.agents/mcp_config.json')).mcpServers.morphogem;
     const relay=spawn(server.command,server.args,{windowsHide:true,stdio:['pipe','pipe','ignore']});
     const lines=createInterface({input:relay.stdout})[Symbol.asyncIterator]();
     let seq=0;
@@ -137,7 +137,8 @@ export async function writeFixtureCli(bin,handler,config={}) {
       response='CLI fixture failed: '+e.message;
     } finally { relay.stdin.end(); }
     if (codex) console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:response}}));
-    console.log(JSON.stringify({type:'turn.completed',response,usage:{input_tokens:12,output_tokens:8}}));
+    const usage={input_tokens:config.tokens??12,output_tokens:8};
+    console.log(JSON.stringify(codex?{type:'turn.completed',usage}:{event:'result',result:{status:'SUCCESS',response,usage}}));
   }
   await fs.writeFile(bin,'await ('+client+')('+handler+','+JSON.stringify(config)+');');
 }
@@ -316,7 +317,7 @@ test('scheduler exports unfinished parts or waits without workers, selection cha
     const result=await call('master_export',{mode:'top_n',count:1,formats:['fbx']});
     assert.deepEqual(result.frozenIds,[config.id]);
     return 'Export accepted';
-  },{id});
+  },{id,tokens:42000});
   await write(path.join(projectDir,'agent-cli.json'),{activeCli:'antigravity',profiles:{antigravity:{path:bin,model:'planner'}}});
   const workers=[];
   const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},masterOptions:{

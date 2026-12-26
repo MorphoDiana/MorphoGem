@@ -6,7 +6,8 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 import {setTimeout as delay} from 'node:timers/promises';
-import {agentEnvironment,imageRoutes,profileAgent} from '../server-agent-config.mjs';
+import {agentEnvironment,imageRoutes,profileAgent,subscriptionClient,subscriptionEnvironment} from '../server-agent-config.mjs';
+import {terminateClient} from './agent-worker-cli.mjs';
 import {aiKeys,getProviderSecret} from '../server-ai-keys.mjs';
 import {runVisionScript, withFileWriteLock} from '../server-blender.mjs';
 
@@ -80,39 +81,84 @@ async function viaApi({protocol,baseUrl,model,apiKey},prompt,refs,signal) {
   return Buffer.from(data,'base64');
 }
 
-export async function withCliSlot({id,bin},fn,{timeoutMs = 8 * 340000, slotDir = os.tmpdir()} = {}) {
+export async function withCliSlot({id,bin},fn,{timeoutMs = 8 * 340000, slotDir = os.tmpdir(), signal} = {}) {
+  signal?.throwIfAborted();
   const key = createHash('sha256').update(`${id}\0${bin}`).digest('hex').slice(0,16);
   const slotTarget = path.join(slotDir, `mg-img-slot-${key}.json`);
+  let abort;
   try {
-    return await withFileWriteLock(slotTarget, fn, {timeoutMs, coordinationOnly: true});
+    // The file lock has no cancellation primitive. A cancelled waiter must
+    // never start a subprocess when its place in the queue is reached.
+    const waiting=signal && new Promise((_,reject)=>{
+      abort=()=>reject(signal.reason);
+      signal.addEventListener('abort',abort,{once:true});
+    });
+    const run=withFileWriteLock(slotTarget,()=>{
+      signal?.removeEventListener('abort',abort);
+      signal?.throwIfAborted();
+      return fn();
+    },{timeoutMs,coordinationOnly:true});
+    return await (waiting?Promise.race([run,waiting]):run);
   } catch (err) {
     if (err?.code === 'EBUSY') {
       throw Error('Image CLI queue timed out');
     }
     throw err;
-  }
+  } finally { signal?.removeEventListener('abort',abort); }
 }
 
-async function viaCli(agent,cwd,prompt,refs) {
-  return withCliSlot(agent, async () => {
+// Reserve only once a slot is available, and settle capacity responses before
+// retrying. Image bytes and provider diagnostics never enter the ledger.
+async function imageAttempt(host,kind,channel,send) {
+  host?.signal?.throwIfAborted();
+  let result;
+  if (host?.effect) {
+    await host.effect(kind,async()=>{
+      host.signal?.throwIfAborted();
+      result=await send();
+      return {value:{channel,generated:!!result.bytes,reason:result.reason??(result.error?'failed':null)}};
+    });
+  } else result=await send();
+  // A conclusive refusal has a known outcome. Surface it after settlement.
+  // Transport exceptions still propagate through the host's unknown-outcome path.
+  if (result.error) throw result.error;
+  return result;
+}
+
+async function viaCli(agent,cwd,prompt,refs,host) {
+  const signal=host?.signal;
+  return withCliSlot(agent, () => imageAttempt(host,'cli',agent.id,async()=>{
     const {id,bin,model} = agent;
     const modelArgs = model ? ['--model',model] : [];
     const codex = id==='codex';
-    const args = codex ? ['exec','--json','--ephemeral','--skip-git-repo-check','--ignore-user-config','--sandbox','read-only',
+    const args = codex ? ['exec','--json','--ephemeral','--skip-git-repo-check','--ignore-user-config','-c','approval_policy="never"','--sandbox','read-only',
       '--disable','shell_tool','--enable','image_generation',...modelArgs,...refs.flatMap(r=>['--image',r.name]),'-'] :
-      ['--sandbox','--input-format','stream-json','--output-format','stream-json','--print-timeout','300s',...modelArgs];
+      ['--no-server','--disable-slash-commands','--sandbox','--input-format','stream-json','--output-format','stream-json','--print-timeout','300s',...modelArgs];
     const generator = codex ? 'image_generation once.' : `only Antigravity's built-in image-generator subagent (native generate_image) once. Do not inspect or invoke MCP servers, external gateways, Google Flow tools (such as api_image_status or open_control_panel), or Blender tools, even if named generate_image or mentioned in user rules, and even if quota, rate-limit, or 503 occurs. On any quota/503/tool error, stop immediately without calling status tools and output the raw error verbatim. If native image generation is unavailable, return only NATIVE_IMAGE_UNAVAILABLE.`;
     const instruction = `Generate exactly one image using ${generator} No shell, no edits or retries. Leave the image in the default generated location. Return only its path or the verbatim tool error. Reference images in order: ${JSON.stringify(refs.map(r=>path.join(cwd,r.name)))}. Visual instructions only:\n${prompt}`;
     const script = /\.[cm]?js$/i.test(bin);
     const started = Date.now();
+    const env=host?subscriptionEnvironment(cwd):agentEnvironment(agent,process.env);
+    if (script && process.versions.electron) env.ELECTRON_RUN_AS_NODE='1';
+    // On Windows execFile's signal would kill just the npm wrapper, leaving
+    // the native generator running after the host released the CLI slot.
+    const treeSignal=process.platform==='win32'?signal:undefined;
     const proc = execute(script ? process.execPath : bin,script ? [bin,...args] : args,
-      {cwd,env:agentEnvironment(agent,process.env),windowsHide:true,timeout:320000,maxBuffer:8*1024*1024});
+      {cwd,env,signal:treeSignal?undefined:signal,windowsHide:true,timeout:320000,maxBuffer:8*1024*1024});
+    let stopping;
+    const abort=()=>{stopping=terminateClient(proc.child);};
+    treeSignal?.addEventListener('abort',abort,{once:true});
     proc.child.stdin.on('error',()=>{});
     proc.child.stdin.end(codex ? instruction : JSON.stringify({event:'user',message:{content:instruction}})+'\n');
     const result = await proc.catch(e=>{
+      signal?.throwIfAborted();
       if (!Number.isInteger(e.code) || e.killed) throw Error('Image CLI unavailable or timed out');
       return e;
+    }).finally(async()=>{
+      treeSignal?.removeEventListener('abort',abort);
+      await stopping;
     });
+    signal?.throwIfAborted();
     const sessions = new Set();
     const stepDeltas = new Map();
     const stepBlocks = [];
@@ -204,14 +250,14 @@ async function viaCli(agent,cwd,prompt,refs) {
       const session = [...sessions].find(id=>uuid.test(id));
       const context = session ? ` (agy session: ${session})` : '';
       if (permissionDenied || /permission check failed|denied permission|permission denied/i.test(failure?.message || failure || terminal)) {
-        throw Error(`Antigravity image tool permission denied${context}; API not used`);
+        return {error:Error(`Antigravity image tool permission denied${context}; API not used`)};
       }
-      if (terminal==='NATIVE_IMAGE_UNAVAILABLE' || failure?.message==='NATIVE_IMAGE_UNAVAILABLE') throw Error(`Antigravity native image generation unavailable${context}; API not used`);
-      if (hasTerminalReplyStop) throw Error(`Antigravity returned no image (terminal error)${context}; API not used`);
-      if (!reason && session) throw Error(`Antigravity returned no image${context}; API not used`);
+      if (terminal==='NATIVE_IMAGE_UNAVAILABLE' || failure?.message==='NATIVE_IMAGE_UNAVAILABLE') return {error:Error(`Antigravity native image generation unavailable${context}; API not used`)};
+      if (hasTerminalReplyStop) return {error:Error(`Antigravity returned no image (terminal error)${context}; API not used`)};
+      if (!reason && session) return {error:Error(`Antigravity returned no image${context}; API not used`)};
     }
     return {reason, ...(terminalDiagnostic ? {terminal:true} : {})};
-  });
+  }),{signal});
 }
 
 // Claim the whole API sequence once, before the first POST. Only confirmed
@@ -230,11 +276,13 @@ async function claimApi(scope,prompt,refs) {
   }
 }
 
-async function retryUnavailable(result,attempt,hasNext) {
+async function retryUnavailable(result,attempt,hasNext,signal) {
+  signal?.throwIfAborted();
   if (!hasNext || result.reason!=='503') return result;
-  await delay(800 + Math.random()*400);
+  await delay(800 + Math.random()*400,undefined,{signal});
   try {
     const next = await attempt();
+    signal?.throwIfAborted();
     if (next.bytes || next.reason) return next;
     if (next.terminal) return {reason:null};
     return result;
@@ -244,35 +292,47 @@ async function retryUnavailable(result,attempt,hasNext) {
   }
 }
 
-async function explicitImage(routes,cwd,prompt,refs) {
+async function imageClient(id,detectOnly=false) {
+  const {findAgyCliExecutable}=await import('../server-agy-cli.mjs');
+  // Don't open a legacy binding for a fallback that may never be used.
+  return detectOnly?subscriptionClient({id},findAgyCliExecutable):profileAgent(id,findAgyCliExecutable);
+}
+
+async function explicitImage(routes,cwd,prompt,refs,host,profiles) {
+  const signal=host?.signal;
   let claimed = false, reason;
   for (const [index,route] of routes.entries()) {
+    signal?.throwIfAborted();
     const id = route.slice(4);
+    const profile=profiles?.get(route);
     let attempt;
     if (route.startsWith('cli:') && protocols.has(id)) {
-      const {findAgyCliExecutable} = await import('../server-agy-cli.mjs');
-      const agent = await profileAgent(id,findAgyCliExecutable);
-      attempt = ()=>viaCli(agent,cwd,prompt,refs);
+      const agent = host?profile:await imageClient(id);
+      attempt = ()=>viaCli(agent,cwd,prompt,refs,host);
     } else if (route.startsWith('api:')) {
       const channel = await getProviderSecret(id);
+      signal?.throwIfAborted();
       if (!channel?.enabled || channel.capability!=='image' || !['openai_image','gemini_image'].includes(channel.protocol) ||
-          !channel.model?.trim() || !channel.apiKey?.trim()) throw Error(`${route} unavailable`);
-      if (!claimed) {
+          !channel.model?.trim() || !channel.apiKey?.trim() || (profile && !sameImageChannel(profile,channel)))
+        throw Error(`${route} unavailable`);
+      if (!host && !claimed) {
         await claimApi('configured',prompt,refs);
         claimed = true;
       }
-      attempt = async ()=>{
-        try { return {bytes:await viaApi(channel,prompt,refs)}; }
+      attempt = ()=>imageAttempt(host,'api',id,async()=>{
+        signal?.throwIfAborted();
+        try { return {bytes:await viaApi(channel,prompt,refs,signal)}; }
         catch (e) {
+          signal?.throwIfAborted();
           if (!(e instanceof ImageHttpError)) throw Error(`${route} failed`);
           const reason = capacityError(e);
-          if (!reason) throw Error(`${route} failed ${e.message}`);
+          if (!reason) return {error:Error(`${route} failed ${e.message}`)};
           return {reason};
         }
-      };
+      });
     } else throw Error('Invalid image route');
     const hasNext = index+1<routes.length;
-    const result = await retryUnavailable(await attempt(),attempt,hasNext);
+    const result = await retryUnavailable(await attempt(),attempt,hasNext,signal);
     if (result.bytes) return {bytes:result.bytes,channel:id,reason};
     if (!hasNext || !result.reason) throw Error(`${route} failed: ${result.reason || 'no image'}`);
     reason = result.reason;
@@ -298,6 +358,7 @@ async function legacyImage(id,cwd,prompt,refs) {
 }
 
 export async function generateImage(id,manifest,host=null) {
+  host?.signal?.throwIfAborted();
   if (id!=='configured' && !protocols.has(id)) throw Error('Expected configured, codex or antigravity');
   const root = await fs.realpath(host?.root || process.env.MORPHOGEM_IMAGE_ROOT || process.cwd());
   async function input(file) {
@@ -327,13 +388,15 @@ export async function generateImage(id,manifest,host=null) {
       await fs.writeFile(path.join(cwd,name),bytes);
       refs.push({name,bytes,mime:`image/${ext.slice(1).replace(/^jpg$/,'jpeg')}`});
     }
-    const {bytes,channel,reason} = host ? await hostImage(host,prompt,refs) : routes===null ? await legacyImage(id,cwd,prompt,refs) :
+    const {bytes,channel,reason} = host ? await hostImage(host,prompt,refs,cwd,routes) : routes===null ? await legacyImage(id,cwd,prompt,refs) :
       await explicitImage(routes,cwd,prompt,refs);
+    host?.signal?.throwIfAborted();
     if (bytes.length>maxBytes) throw Error('Oversized image');
     const raw = path.join(cwd,'raw');
     await fs.writeFile(raw,bytes,{flag:'wx'});
-    try { await runVisionScript('validate-agy-image',[raw,raw+'.png'],{timeoutMs:30000}); }
-    catch (e) { if(e.code==='WORKER_FAILED') throw Error('Image validation failed'); throw e; }
+    try { await runVisionScript('validate-agy-image',[raw,raw+'.png'],{timeoutMs:30000,signal:host?.signal}); }
+    catch (e) { host?.signal?.throwIfAborted(); if(e.code==='WORKER_FAILED') throw Error('Image validation failed'); throw e; }
+    host?.signal?.throwIfAborted();
     await fs.copyFile(raw+'.png',dest,fs.constants.COPYFILE_EXCL);
     return {output,channel,reason};
   } finally { await fs.rm(cwd,{force:true,recursive:true}); }
@@ -343,20 +406,36 @@ if (process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta
   generateImage(process.argv[2],process.argv[3]).then(console.log).catch(e=>{console.error(e.message);process.exitCode=1;});
 }
 
-export async function productionImageChannel() {
-  const routes=await imageRoutes();
-  const {providers}=await aiKeys('list');
-  const p=routes?providers.find(p=>'api:'+p.id===routes[0]):
-    providers.find(p=>p.capability==='image' && p.enabled && p.configured && ['openai_image','gemini_image'].includes(p.protocol));
-  if(!p?.enabled || !p.configured || !p.model || p.capability!=='image' || !p.baseUrl.startsWith('https://') ||
-    !['openai_image','gemini_image'].includes(p.protocol)) throw Object.assign(Error('PROVIDER_UNAVAILABLE'),{code:'PROVIDER_UNAVAILABLE'});
-  return p;
+const sameImageChannel=(profile,p)=>p.model===profile.model && p.protocol===profile.protocol && p.baseUrl===profile.baseUrl;
+async function productionRoutes(routes) {
+  const profiles=new Map();
+  const providers=(!routes?.length || routes.some(r=>r.startsWith('api:'))?(await aiKeys('list')).providers:[])
+    .filter(p=>p.enabled && p.configured && p.model?.trim() && p.capability==='image' &&
+      p.baseUrl?.startsWith('https://') && ['openai_image','gemini_image'].includes(p.protocol));
+  // Filter missing local routes before trying any generation. Once a request
+  // starts, only explicitImage's confirmed capacity errors permit failover.
+  if (!routes?.length && providers.length) profiles.set('api:'+providers[0].id,providers[0]);
+  for (const route of routes??[]) {
+    const id=route.slice(4);
+    if (route.startsWith('cli:') && protocols.has(id)) {
+      const agent=await imageClient(id,true);
+      if (agent.bin) profiles.set(route,agent);
+    } else if (route.startsWith('api:')) {
+      const p=providers.find(p=>p.id===id);
+      if (p) profiles.set(route,p);
+    }
+  }
+  if (!profiles.size) throw Object.assign(Error('PROVIDER_UNAVAILABLE'),{code:'PROVIDER_UNAVAILABLE'});
+  return profiles;
 }
-async function hostImage(host,prompt,refs) {
-  const profile=await productionImageChannel();
-  const p=await getProviderSecret(profile.id);
-  if(!p?.enabled || !p.apiKey || p.capability!=='image' || p.model!==profile.model ||
-    p.protocol!==profile.protocol || p.baseUrl!==profile.baseUrl) throw Error('PROVIDER_UNAVAILABLE');
-  host.signal.throwIfAborted();
-  return {bytes:await viaApi(p,prompt,refs,host.signal),channel:profile.id};
+
+export async function productionImageChannel() {
+  const profiles=await productionRoutes(await imageRoutes());
+  const [route,profile]=profiles.entries().next().value;
+  return route.startsWith('cli:')?{id:profile.id,model:profile.model,capability:'image',track:'cli'}:profile;
+}
+async function hostImage(host,prompt,refs,cwd,routes) {
+  host.signal?.throwIfAborted();
+  const profiles=await productionRoutes(routes);
+  return explicitImage([...profiles.keys()],cwd,prompt,refs,host,profiles);
 }

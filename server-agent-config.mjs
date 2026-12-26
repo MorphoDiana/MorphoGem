@@ -3,6 +3,7 @@ import {createReadStream} from 'node:fs';
 import {digest,guard,MASTER_ACTIONS,matchesDefinition} from './scripts/master-schema.mjs';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
+import os from 'node:os';
 import {atomicWrite, readSystemSettings, resolveSettingsFilePath} from './server-blender.mjs';
 import {aiKeys,getProviderSecret,importChannels} from './server-ai-keys.mjs';
 
@@ -176,16 +177,18 @@ export async function cliConfig(action, body, findAgy) {
     return {id,label,detectedPath,path:entry.path || '',model:entry.model || '',args:entry.args || [],providerId:entry.providerId || ''};
   }));
   const result = {activeCli:config.activeCli,clis,routes:config.routes ?? null,images:config.images ?? null};
+  const cliRoutes=savedCliRoutes(config);
   result.capabilities={};
   for (const entry of clis) {
     const details=result.capabilities[entry.id]=entry.capabilities={};
     entry.roleStatus={};
     for (const role of roleNames) {
-      const route=config.track?.[role==='builder'?'workerRoute':'masterRoute']??config.routes?.[role==='builder'?'worker':'master'];
+      const selected=role==='builder'?'worker':'master';
+      const route=cliRoutes[selected];
       const model=route?.id===entry.id?route.model:entry.model;
       let row={status:'disabled',model,reason:'Unsupported controlled CLI'};
       if (controlledClients.includes(entry.id)) {
-        const agent=await subscriptionClient({id:entry.id,model},findAgy);
+        const agent=await subscriptionClient({id:entry.id,role,model},findAgy);
         const {status,reason,evidence}=await cliCapability(agent,role);
         row={status,model:agent.model,reason:reason??'',...(evidence && {evidence})};
       }
@@ -283,6 +286,22 @@ function defaultsFor(config,activeLlm) {
   return config.track??{defaultTrack:config.routes||config.profiles[config.activeCli]||!activeLlm?'cli':'api',masterRoute:null,workerRoute:null,
     confirmBeforeProduction:true,maxCostMicros:null,projectGroupId:null};
 }
+function savedCliRoutes(config) {
+  const route=key=>{
+    const selected=config.track?.[key+'Route'];
+    return selected?.track==='cli'?selected:config.routes?.[key];
+  };
+  const master=route('master')??{id:config.activeCli??'antigravity'};
+  return {master,worker:route('worker')??master};
+}
+
+export async function resolveCliRoutes() {
+  const config=await read(),{master,worker}=savedCliRoutes(config);
+  const resolve=async (route,role)=>({...route,track:'cli',role,
+    model:await clientModel(config,{...route,role})});
+  return {master:await resolve(master,'scheduler'),worker:await resolve(worker,'builder')};
+}
+
 export async function resolveTracks() {
   const config=await read(),{activeLlm}=await aiKeys('list');
   const cfg=defaultsFor(config,activeLlm);
@@ -328,12 +347,37 @@ export async function trackConfig(body) {
 
 // Track B never resolves a provider, including when opening a pre-track profile.
 export const controlledClients=['antigravity','codex','claude','gemini','dsh'];
+async function defaultClientModel(id,worker) {
+  if (id==='antigravity') {
+    const settings=await readSystemSettings();
+    return (worker?settings.agyWorkerModel:settings.agyMasterModel) || settings.agyModel || settings.agyMasterModel || '';
+  }
+  if (id==='codex') {
+    const home=process.env.CODEX_HOME || path.join(os.homedir(),'.codex');
+    const toml=await fs.readFile(path.join(home,'config.toml'),'utf8').catch(e=>{
+      if (e.code!=='ENOENT') throw e;
+      return '';
+    });
+    // Only the root model setting is relevant, never a profile or MCP table.
+    return toml.split(/^\s*\[/m,1)[0].match(/^\s*model\s*=\s*(["'])([^"'\r\n]+)\1[ \t]*(?:#.*)?$/m)?.[2]??'';
+  }
+  return '';
+}
+async function clientModel(config,route) {
+  const worker=route.role==='builder';
+  const saved=config.routes?.[worker?'worker':'master']??config.routes?.master;
+  return checkModel(route.model??'') || (saved?.id===route.id && checkModel(saved.model??'')) ||
+    checkModel(config.profiles?.[route.id]?.model??'') || checkModel(await defaultClientModel(route.id,worker));
+}
 export async function subscriptionClient(route,findAgy=async()=>'') {
   guard(controlledClients.includes(route.id),'RUNTIME_INCOMPATIBLE');
-  const config=await read(), profile=config.profiles[route.id]??{};
+  const config=await read(), profile=config.profiles?.[route.id]??{};
   const bin=await locate(route.id,profile.path,specs.find(([id])=>id===route.id).slice(2),findAgy);
-  return {bin,id:route.id,model:checkModel(route.model||profile.model||''),
-    configDigest:digest([config.track??null,profile.path??'',profile.model??'',profile.args??[]])};
+  const model=await clientModel(config,route);
+  // The resolved model and binary are separately pinned. Changing the API
+  // spending cap or the active track does not change a CLI invocation.
+  return {bin,id:route.id,model,
+    configDigest:digest([profile.path??'',profile.model??'',profile.args??[]])};
 }
 
 export function subscriptionEnvironment(temp,parent=process.env) {
@@ -370,7 +414,7 @@ function failure(identity,evidence) {
     (toolRole?evidence.privateRoundTrip!==true || evidence.concurrent!==true:evidence.zeroTools!==true))
     return id+': actual tool inventory or invocation mismatch';
   if (!matchesDefinition('uuid',evidence.probeId) || !['blocks','preview'].includes(evidence.vision) ||
-    (evidence.vision==='blocks' && !['claude','antigravity'].includes(id)) || !toolRole && evidence.vision!=='blocks' ||
+    (evidence.vision==='blocks' && !['claude','antigravity','codex'].includes(id)) || !toolRole && evidence.vision!=='blocks' ||
     role==='blind_audit' && !evidence.singleBoard) return id+': no verified image channel';
   return '';
 }
@@ -390,7 +434,7 @@ export async function cliCapability(agent,role,{directory=path.dirname(configFil
     for await (const bytes of createReadStream(file)) hash.update(bytes);
     binary=hash.digest('hex');
   }
-  const identity={id:agent.id,binary,version:agent.version??null,template:digest([4,template.args,template.stdin,template.systemSettings]),
+  const identity={id:agent.id,binary,version:agent.version??null,template:digest([6,template.args,template.stdin,template.systemSettings,template.agySettings]),
     configuration:agent.configDigest??digest({}),model:agent.model??'',role};
   identity.key=digest(identity);
   const file=path.join(directory,'cli-capabilities',identity.key+'.json');
@@ -402,19 +446,24 @@ export async function cliCapability(agent,role,{directory=path.dirname(configFil
     } catch (e) { if (e.code!=='ENOENT') throw e; }
     return {...identity,status:'untested'};
   }
-  let evidence=null;
+  let evidence=null,probeFailure;
   if (binary && agent.model) {
-    const observed=await Promise.resolve().then(()=>probe(Object.freeze({...identity}))).catch(()=>null);
+    const observed=await Promise.resolve().then(()=>probe(Object.freeze({...identity}))).catch(e=>{
+      if (['launch','timeout','handshake','scope','response','workspace','protocol','vision','usage','cancellation'].includes(e?.probePhase))
+        probeFailure=agent.id+' - CLI probe failed ('+e.probePhase+')';
+      return null;
+    });
     if (observed) {
       const fields=[...proofFields,'privateRoundTrip','concurrent','zeroTools','singleBoard'];
       evidence={...Object.fromEntries(fields.map(k=>[k,observed[k]===true])),
+        ...(Number.isSafeInteger(observed.clientCalls) && {clientCalls:observed.clientCalls}),
         key:observed.key===identity.key?identity.key:null,
         inventory:Array.isArray(observed.inventory)?observed.inventory.slice(0,32).map(k=>typeof k==='string' && /^\w{1,64}$/.test(k)?k:'invalid'):null,
         probeId:matchesDefinition('uuid',observed.probeId)?observed.probeId:null,
         vision:['blocks','preview'].includes(observed.vision)?observed.vision:'none'};
     }
   }
-  const reason=failure(identity,evidence);
+  const reason=probeFailure||failure(identity,evidence);
   const row={...identity,status:reason?'disabled':'enabled',reason,evidence};
   await fs.mkdir(path.dirname(file),{recursive:true,mode:0o700});
   await atomicWrite(file,JSON.stringify(row));

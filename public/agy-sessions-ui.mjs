@@ -92,7 +92,91 @@ export function initAgySessionsUI(hooks = {}) {
   let probeRevision = 0;
   let probeFailed = false;
   let checking = false;
+  let cliProbing = false;
   const expandedTools = new Set();
+
+  function isCliProbePrompt(text) {
+    return /RUNTIME_INCOMPATIBLE|私有 MCP 握手|private CLI MCP handshake|CLI role disabled|CLI 角色已禁用|Unverified CLI role/i.test(String(text || ''));
+  }
+
+  function currentUnverifiedResumeTarget(s = sessionsState.master) {
+    if (sessionsState.running || sessionsState.masterRunning || sessionsState.workerRunning) return null;
+    const pausedOnProbe = s?.goalStatus === 'runtime_incompatible' || s?.traceStatus === 'runtime_incompatible';
+    if (!pausedOnProbe) return null;
+    const planeTaskId = masterPlane.taskId || '';
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(planeTaskId)) return null;
+    if (s?.taskId && s.taskId !== planeTaskId) return null;
+    if (!masterPlane.data || ['COMPLETED', 'FAILED', 'RUNNING', 'PAUSING'].includes(masterPlane.data.state)) return null;
+    if (!masterPlane.projectId || !sessionsState.projectId || masterPlane.projectId !== sessionsState.projectId) return null;
+    if (!Number.isInteger(masterPlane.revision)) return null;
+    const logs = Array.isArray(s?.logs) ? s.logs : [];
+    if (!logs.some(e => e?.kind === 'user' && String(e.text || '').trim())) return null;
+    const lastLog = logs.at(-1);
+    const hasTrailingProbeError = lastLog?.kind === 'error' && isCliProbePrompt(lastLog.text);
+    const isLegacyZeroTurnPause = lastLog?.kind === 'user' && s?.turnCount === 0 && masterPlane.revision === 0;
+    if (!hasTrailingProbeError && !isLegacyZeroTurnPause) return null;
+    return {
+      projectId: masterPlane.projectId,
+      taskId: planeTaskId,
+      revision: masterPlane.revision,
+      logLength: logs.length,
+    };
+  }
+
+  async function runInlineCliProbe({resumeAfter = false} = {}) {
+    if (cliProbing) return;
+    const captured = resumeAfter ? currentUnverifiedResumeTarget() : null;
+    cliProbing = true;
+    renderActiveSession();
+    hooks.toast?.(tr('⏳ 正在实测本机 CLI 四角色私有 MCP 隔离与合成图挑战（约 30~90 秒）…', '⏳ Probing local CLI 4-role private MCP sandbox & synthetic vision challenge (30–90s)…'));
+    try {
+      const res = await fetch('/api/ai-config', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({action: 'vision-probe', track: 'cli', probeRoutes: true}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.ok === false || data?.error) {
+        throw new Error(data?.error || data?.detail || data?.reason || `HTTP ${res.status}`);
+      }
+      if (typeof CustomEvent === 'function') {
+        window.dispatchEvent?.(new CustomEvent('morphogem-ai-config-changed'));
+      }
+      await refreshAgentCli();
+      const [, sessionsFresh] = await refreshSessions({withMasterStatus: false, returnStatus: true});
+      const masterFresh = await refreshMasterStatus({resetCursor: false});
+      if (data.vision && data.tools && data.dialogue) {
+        hooks.toast?.(tr('✓ 本机 CLI 四角色私有 MCP 握手与看图体检全部通过！', '✓ Local CLI 4-role MCP & vision probe passed!'));
+        const nowTarget = captured && sessionsFresh && masterFresh ? currentUnverifiedResumeTarget() : null;
+        const stillBound = Boolean(
+          captured &&
+          nowTarget &&
+          nowTarget.projectId === captured.projectId &&
+          nowTarget.taskId === captured.taskId &&
+          nowTarget.revision === captured.revision &&
+          nowTarget.logLength === captured.logLength
+        );
+        cliProbing = false;
+        renderActiveSession();
+        if (stillBound && hooks.runAgyMaster) {
+          await hooks.runAgyMaster({
+            blenderAgent: true,
+            resumeTaskId: captured.taskId,
+            expectedProjectId: captured.projectId,
+          });
+          await refreshMasterStatus({resetCursor: false});
+        }
+        return;
+      }
+      const detail = data.detail || data.reason || 'RUNTIME_INCOMPATIBLE';
+      hooks.toast?.(tr(`⚠ CLI 体检未全部通过：${detail}`, `⚠ CLI probe incomplete: ${detail}`));
+    } catch (err) {
+      hooks.toast?.(err?.message || String(err));
+    } finally {
+      cliProbing = false;
+      renderActiveSession();
+    }
+  }
   const emptySess = () => ({stage: 'master', conversationId: '', status: 'idle', turnCount: 0, logs: []});
   let sessionsState = {
     projectId: null,
@@ -310,10 +394,10 @@ export function initAgySessionsUI(hooks = {}) {
             masterPlane.eventBuffer = [];
             renderMasterPlane();
           }
-          return;
+          return false;
         }
         const reply = await res.json();
-        if (token !== masterFetchSeq) return;
+        if (token !== masterFetchSeq) return false;
         if (!reply?.ok || !reply.taskId || !reply.data) {
           masterPlane.projectId = reply?.projectId || null;
           masterPlane.taskId = null;
@@ -322,7 +406,7 @@ export function initAgySessionsUI(hooks = {}) {
           masterPlane.lastCursorSeq = 0;
           masterPlane.eventBuffer = [];
           renderMasterPlane();
-          return;
+          return false;
         }
         latestReply = reply;
         if (Array.isArray(reply.data.events)) {
@@ -342,7 +426,7 @@ export function initAgySessionsUI(hooks = {}) {
         cursor = nextCursor;
       }
 
-      if (!latestReply || token !== masterFetchSeq) return;
+      if (!latestReply || token !== masterFetchSeq) return false;
       if (resetCursor || (masterPlane.taskId && masterPlane.taskId !== latestReply.taskId)) {
         masterPlane.draftBomOverrides.clear();
         masterPlane.refreshedBlobs.clear();
@@ -392,8 +476,10 @@ export function initAgySessionsUI(hooks = {}) {
         void refreshMilestoneHandles(masterPlane.milestone.decisionId);
       }
       renderMasterPlane();
+      return true;
     } catch {
       // ignore when no active project or server offline
+      return false;
     }
   }
 
@@ -493,10 +579,25 @@ export function initAgySessionsUI(hooks = {}) {
     };
 
     addPill(`${tr('轨道', 'Track')}: ${trackTxt}`, 'agy-tele-pill accent');
-    addPill(
-      visionOk ? tr('👁 视觉已验 ✓', '👁 Vision ✓') : tr('👁 视觉待检', '👁 Vision Untested'),
-      `agy-tele-pill ${visionOk ? 'ok' : 'warn'}`
+    const visionPill = makeEl(
+      'span',
+      `agy-tele-pill ${visionOk ? 'ok' : 'warn'}`,
+      visionOk
+        ? tr('👁 视觉已验 ✓', '👁 Vision ✓')
+        : cliProbing
+          ? tr('⏳ 正在实测 CLI…', '⏳ Probing CLI…')
+          : tr('👁 视觉待检', '👁 Vision Untested')
     );
+    if (!visionOk && trackTxt === 'CLI') {
+      visionPill.style.cursor = cliProbing ? 'wait' : 'pointer';
+      visionPill.title = rt.reason
+        ? `${rt.reason} · ${tr('点击立即执行四角色 MCP 与看图实测', 'Click to run 4-role MCP & vision probe')}`
+        : tr('点击立即执行四角色 MCP 与看图实测', 'Click to run 4-role MCP & vision probe');
+      visionPill.onclick = () => {
+        if (!cliProbing) void runInlineCliProbe({resumeAfter: false});
+      };
+    }
+    telemetryBar.append(visionPill);
     addPill(`🏷 ${groupTxt}`);
     addPill(`${tr('状态', 'State')}: ${localizeMasterState(d.state)}`, `agy-tele-pill state-${String(d.state || '').toLowerCase()}`);
 
@@ -1422,6 +1523,28 @@ export function initAgySessionsUI(hooks = {}) {
     return /TRIPO_AUTH_REQUIRED|TRIPO_UNAVAILABLE|Tripo.*登录|登录.*Tripo|Tripo.*sign\s*in/i.test(String(text || ''));
   }
 
+  function renderCliProbeActionRow({canResume = false} = {}) {
+    const row = makeEl('div', 'agy-ms-actions');
+    row.style.marginTop = '6px';
+    const probeBtn = document.createElement('button');
+    probeBtn.type = 'button';
+    probeBtn.className = 'ng-btn emerald';
+    probeBtn.disabled = cliProbing;
+    probeBtn.textContent = cliProbing
+      ? tr('⏳ 正在实测四角色 MCP 与视觉…', '⏳ Probing 4-role MCP & vision…')
+      : canResume
+        ? tr('⚡ 一键实测 CLI 并继续', '⚡ Probe CLI & Continue')
+        : tr('🔌 立即实测 CLI 握手与视觉', '🔌 Probe CLI MCP & Vision');
+    probeBtn.onclick = () => void runInlineCliProbe({resumeAfter: canResume});
+    const cfgBtn = document.createElement('button');
+    cfgBtn.type = 'button';
+    cfgBtn.className = 'ng-btn amber';
+    cfgBtn.textContent = 'CLI · API Keys';
+    cfgBtn.onclick = () => hooks.openAiConfig?.();
+    row.append(probeBtn, cfgBtn);
+    return row;
+  }
+
   function renderTripoShortcutButton() {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -1536,6 +1659,12 @@ export function initAgySessionsUI(hooks = {}) {
           box.append(msg);
           if (isTripoAuthPrompt(entry.text)) {
             box.append(renderTripoShortcutButton());
+          } else if (entry.kind === 'error' && isCliProbePrompt(entry.text)) {
+            const isLatestLog = i === logs.length - 1;
+            const liveResume = isLatestLog ? currentUnverifiedResumeTarget(s) : null;
+            if (isLatestLog && (liveResume || masterPlane.runtimeSummary?.visionTested === false)) {
+              box.append(renderCliProbeActionRow({canResume: Boolean(liveResume)}));
+            }
           } else if (entry.kind === 'error' && (unified || agyStatus.installed === false || (agyStatus.installed && !agyStatus.authenticated))) {
             const cfgBtn = document.createElement('button');
             cfgBtn.type = 'button';
@@ -1570,6 +1699,22 @@ export function initAgySessionsUI(hooks = {}) {
         block.className = 'agy-log-text';
         block.textContent = lastResp;
         logView.append(block);
+      }
+      const rt = masterPlane.runtimeSummary || {};
+      const cliUnverified = (s.goalStatus === 'runtime_incompatible' || s.traceStatus === 'runtime_incompatible' ||
+        ((masterPlane.data?.track || rt.track) === 'cli' && rt.visionTested === false && rt.capabilityStatus && rt.capabilityStatus !== 'enabled'));
+      const hasErrorRendered = logs.some(e => e.kind === 'error');
+      if (!anyRunning && cliUnverified && !hasErrorRendered) {
+        const box = document.createElement('div');
+        box.className = 'agy-log-error';
+        const msg = document.createElement('div');
+        const untested = !rt.capabilityStatus || rt.capabilityStatus === 'untested';
+        const reason = rt.reason || 'Unverified CLI role';
+        msg.textContent = untested
+          ? tr('⚠ 当前本机 CLI 尚未完成四角色私有 MCP 握手与看图体检，刚才的指令暂未启动执行。点击下方按钮一键完成实测后即可自动继续。', '⚠ Local CLI 4-role private MCP & vision probe has not run yet, so the request above is paused. Click below to probe and continue automatically.')
+          : tr(`⚠ 当前 CLI 角色未通过体检（${reason}），请重新实测或在「CLI · API Keys」调整模型配置。`, `⚠ Local CLI role blocked (${reason}). Re-probe below or adjust settings in CLI · API Keys.`);
+        box.append(msg, renderCliProbeActionRow({canResume: Boolean(currentUnverifiedResumeTarget(s))}));
+        logView.append(box);
       }
       if (!logs.length && !lastResp && planeEvents.length) {
         for (const ev of planeEvents.slice(-24)) {
@@ -1646,18 +1791,20 @@ export function initAgySessionsUI(hooks = {}) {
     };
   }
 
-  async function refreshSessions() {
+  async function refreshSessions({withMasterStatus = true, returnStatus = false} = {}) {
+    let ok = false;
     try {
       const res = await fetch('/api/agy/sessions', {cache: 'no-store'});
       if (res.ok) {
         applySnapshot(await res.json());
         renderAll();
+        ok = true;
       }
     } catch {
       // ignore offline
     }
-    void refreshMasterStatus({resetCursor: false});
-    return sessionsState;
+    if (withMasterStatus) void refreshMasterStatus({resetCursor: false});
+    return returnStatus ? [sessionsState, ok] : sessionsState;
   }
 
   function handleMasterSseFrame(data) {

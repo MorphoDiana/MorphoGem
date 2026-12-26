@@ -170,7 +170,12 @@ export async function startMorphoGemServer({
           const data = cli ? await cliConfig(action,body,findAgyCliExecutable) : await aiKeys(action,body);
           return sendJson(200,data);
         } catch (err) {
-          if (extended) return sendJson(400,{error:'Invalid configuration request'});
+          if (extended) {
+            // Only fixed validation messages and error codes cross this boundary.
+            const code=/^[A-Z][A-Z0-9_]{1,63}$/.test(err.code)?err.code:'CONFIGURATION_FAILED';
+            const safe=/^Invalid (?:route|model|track settings|template|channels|operation)$/.test(err.message);
+            return sendJson(400,{error:safe?err.message:code});
+          }
           const msg = String(err.message || 'Configuration failed').slice(0,300);
           return sendJson(400,{error:body.apiKey && typeof body.apiKey === 'string' ? msg.replaceAll(body.apiKey,'***') : msg});
         }

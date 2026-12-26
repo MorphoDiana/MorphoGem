@@ -437,6 +437,8 @@ test('Blender rejects an unprobed CLI, keeps node execution isolated and rebinds
   const result = await run('test');
   assert.equal(result.goalStatus,'runtime_incompatible');
   assert.equal(result.goalRoundsRan,0);
+  assert.match(result.session.lastError,/MCP.*CLI · API Keys/);
+  assert.ok(result.session.logs.some(e=>e.kind==='error' && e.text===result.session.lastError));
   assert.deepEqual(result.dispatches,[]);
   await assert.rejects(calls(),{code:'ENOENT'});
   const before=await agentWorkspace(active.path);

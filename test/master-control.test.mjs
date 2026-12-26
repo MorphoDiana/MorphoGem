@@ -245,8 +245,9 @@ test('P0-11 primary/ruler injection, subsequent inspect, lease and image integri
 test('P0-11 scheduler sees input before planning, durable BOM then advance, closed turn and replay',async t=>{
   let workers=0;
   const c=await fixture(t,{inputs,executors:{produce:()=>workers++},modelUpperBound:()=>({tokens:20,costMicros:0})});
-  const context=ctx();
+  const context=ctx(),before=Date.now();
   const rt=createMockAgentRuntime([async function* (turn,responses) {
+    assert.ok(Date.parse(turn.deadlineAt)>=before+300000 && Date.parse(turn.deadlineAt)<=Date.now()+300000);
     assert.equal(turn.messages.at(-1).content.filter(b=>b.type==='image').length,2);
     yield start;
     const status=tool('status',{});
@@ -441,6 +442,41 @@ test('P0-13 missing audit, no duplicate production and budget before each tool c
   assert.equal(reserved.modelRequests,0);
 });
 
+test('image attempts debit subscription usage and authorize each paid fallback separately',async t=>{
+  for (const feeAuthorized of [false,true]) {
+    const limit={...budget,maxCostMicros:1000000};
+    const sent=[];
+    const c=await fixture(t,{budget:limit,policy:{feeAuthorized},accountApi:true,workerTrack:'cli',
+      estimateJob:()=>({images:3,modelRequests:3}),executors:{produce:async (job,{effect})=>{
+        const attempt=step=>effect(step,{images:1,modelRequests:1},async id=>{
+          const s=await c.state();
+          assert.deepEqual(s.reservations[id].amount,{images:1,modelRequests:1});
+          assert.equal(s.meter.reserved.costMicros,step.startsWith('image_cli-')?0:500000);
+          sent.push(step);
+          return {value:{generated:false,reason:'503'}};
+        });
+        await attempt('image_cli-1');
+        if (!feeAuthorized) await assert.rejects(attempt('image-2'),{code:'APPROVAL_REQUIRED'});
+        else {
+          await attempt('image-2');
+          await attempt('image-3');
+        }
+        return success(job);
+      }}});
+    must(await c.call(request('plan',plan({budget:limit}))));
+    await runBatch(c);
+    const state=await c.state(),effects=Object.values(state.externalEffects);
+    assert.equal(state.state,'READY');
+    assert.deepEqual(sent,feeAuthorized?['image_cli-1','image-2','image-3']:['image_cli-1']);
+    assert.equal(effects.length,sent.length);
+    assert.ok(effects.every(e=>e.status==='settled'));
+    assert.equal(state.meter.used.images,sent.length);
+    assert.equal(state.meter.used.modelRequests,sent.length);
+    assert.equal(state.meter.used.costMicros,feeAuthorized?1000000:0);
+    assert.equal(state.meter.reserved.costMicros,0);
+  }
+});
+
 test('P0-13 whole views, mirror dependency, Tripo block and limited handoff',async t=>{
   const routes=[];
   const c=await fixture(t,{policy:{feeAuthorized:true},executors:{
@@ -526,6 +562,25 @@ test('P0-13 strict stream frames, duplicate calls, four roles, cancellation and 
   const abort=new AbortController();
   abort.abort();
   await assert.rejects(run([start,end],{},abort.signal));
+});
+
+test('runtime emits one terminal event on deadline, lease loss or external abort and rejects explicit user cancel',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout']});
+  for (const reason of ['deadline','lease_lost','external','user']) {
+    const external=new AbortController();
+    const turn={...ctx(),tools:[],messages:[],deadlineAt:new Date(Date.now()+1000).toISOString()};
+    const rt=createMockAgentRuntime([[start,end]]);
+    const stream=rt.run(turn,external.signal);
+    assert.equal((await stream.next()).value.type,'start');
+    if (reason==='deadline') t.mock.timers.tick(1000);
+    else if (reason==='external') external.abort();
+    else await rt.cancel(turn.turnId,reason);
+    if (reason==='user') await assert.rejects(Array.fromAsync(stream),{code:'CANCELLED'});
+    else assert.deepEqual(await Array.fromAsync(stream),[
+      {turnId:turn.turnId,epoch:turn.epoch,index:1,type:'end',reason:reason==='deadline'?'timeout':'cancelled'}
+    ]);
+    await rt.close();
+  }
 });
 
 test('P2-05 64 full Chinese parts, flattened requests, scale bounds and legacy raw verification',async t=>{

@@ -342,8 +342,26 @@ export function openAiConfig(opts = {}) {
       }),
       curTrack === 'cli' ? 'primary' : ''
     );
+    const probeCliRoutesBtn = button(tr('🔌 一键实测主/子 CLI 握手与视觉', '🔌 Probe Master/Worker CLI & Vision'), () => run(async () => {
+      const res = await post('vision-probe', {track: 'cli', probeRoutes: true});
+      cliData = await post('cli-list');
+      await fetchOptionalTrackAndHealth();
+      renderDualTrackHero();
+      if (activeTab === 'routes') {
+        sidebar.replaceChildren();
+        editor.replaceChildren();
+        renderRoutes();
+      }
+      window.dispatchEvent?.(new CustomEvent('morphogem-ai-config-changed'));
+      const mInfo = res.routeCapabilities?.master;
+      const wInfo = res.routeCapabilities?.worker;
+      const pairTxt = mInfo ? `${mInfo.cliId}/${mInfo.model}${wInfo && wInfo.model !== mInfo.model ? ` + ${wInfo.cliId}/${wInfo.model}` : ''}` : (res.model || '');
+      return res.vision && res.tools && res.dialogue
+        ? tr(`✓ 四角色私有 MCP 握手与看图体检全部通过（${pairTxt}）`, `✓ 4-role private MCP & vision probe passed (${pairTxt})`)
+        : tr(`⚠ CLI 体检未全部通过：${res.detail || res.reason || 'disabled'}`, `⚠ CLI probe incomplete: ${res.detail || res.reason || 'disabled'}`);
+    }));
     const configCliBtn = button(tr('配置 CLI 路径与登录…', 'CLI Paths & Login…'), () => load('cli'));
-    cliBtnRow.append(useCliBtn, configCliBtn);
+    cliBtnRow.append(useCliBtn, probeCliRoutesBtn, configCliBtn);
     cliCard.append(cliMatrix, cliBtnRow);
 
     cardsGrid.append(apiCard, cliCard);
@@ -827,12 +845,27 @@ export function openAiConfig(opts = {}) {
     }
     draw();
     const actions = el('div', null, 'aic-row aic-actions');
-    actions.append(button(tr('保存会话与生图', 'Save sessions & images'), () => run(async () => {
-      cliData = await post('cli-routes', {master: master(), worker: worker(), images: order.length ? order : null});
-      editor.replaceChildren();
-      renderRoutes();
-      return tr('已保存，下次启动会话时生效。', 'Saved for the next session.');
-    }), 'primary'));
+    actions.append(
+      button(tr('🔌 保存并实测 CLI 路由', '🔌 Save & Probe CLI Routes'), () => run(async () => {
+        cliData = await post('cli-routes', {master: master(), worker: worker(), images: order.length ? order : null});
+        const res = await post('vision-probe', {track: 'cli', probeRoutes: true});
+        cliData = await post('cli-list');
+        await fetchOptionalTrackAndHealth();
+        renderDualTrackHero();
+        editor.replaceChildren();
+        renderRoutes();
+        window.dispatchEvent?.(new CustomEvent('morphogem-ai-config-changed'));
+        return res.vision && res.tools && res.dialogue
+          ? tr('✓ 已保存路由并通过主/子四角色 MCP 与看图体检！', '✓ Saved routes and passed 4-role MCP & vision probe!')
+          : tr(`已保存路由，但体检未全部通过：${res.detail || res.reason || 'disabled'}`, `Saved routes; probe incomplete: ${res.detail || res.reason || 'disabled'}`);
+      })),
+      button(tr('保存会话与生图', 'Save sessions & images'), () => run(async () => {
+        cliData = await post('cli-routes', {master: master(), worker: worker(), images: order.length ? order : null});
+        editor.replaceChildren();
+        renderRoutes();
+        return tr('已保存，下次启动会话时生效。', 'Saved for the next session.');
+      }), 'primary')
+    );
     editor.append(rows, actions);
   }
 
@@ -886,12 +919,18 @@ export function openAiConfig(opts = {}) {
     const actions = el('div', null, 'aic-row aic-actions');
     if (['antigravity', 'codex', 'claude', 'gemini', 'dsh'].includes(current.id) && current.detectedPath) {
       actions.append(button(tr('🔌 实测 MCP 握手与角色封禁', '🔌 Probe MCP & Role Sandbox'), () => run(async () => {
-        const res = await post('vision-probe', {track: 'cli', cliId: current.id, model: model.value.trim() || undefined});
+        const trimmedModel = model.value.trim();
+        const res = await post('vision-probe', {
+          track: 'cli',
+          cliId: current.id,
+          ...(trimmedModel ? {model: trimmedModel} : {probeRoutes: true}),
+        });
         cliData = await post('cli-list');
+        window.dispatchEvent?.(new CustomEvent('morphogem-ai-config-changed'));
         renderCli(current.id);
-        return res.tools
-          ? tr(`✓ ${current.label} 私有 MCP 握手通过（视觉: ${res.vision ? '✓' : '待检'}）`, `✓ ${current.label} MCP handshake passed`)
-          : tr(`未通过角色工具隔离校验：${res.reason || 'disabled'}`, `Role sandbox probe blocked: ${res.reason || 'disabled'}`);
+        return res.vision && res.tools && res.dialogue
+          ? tr(`✓ ${current.label} 四角色私有 MCP 握手与看图体检全部通过`, `✓ ${current.label} 4-role MCP & vision probe passed`)
+          : tr(`未通过四角色隔离或视觉校验：${res.detail || res.reason || 'disabled'}`, `Role sandbox/vision probe blocked: ${res.detail || res.reason || 'disabled'}`);
       })));
     }
     actions.append(button(tr('保存 CLI 配置', 'Save CLI profile'), () => run(async () => {

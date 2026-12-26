@@ -157,6 +157,11 @@ test('P1-11 pi saves the first image-based BOM with no CLI or production runtime
 test('P1-06 four new config actions and redacted group import preserve existing secret',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-config-')),env={...process.env};
   Object.assign(process.env,{MORPHOGEM_SETTINGS_FILE:path.join(dir,'settings.json'),BLENDER:'',MORPHOGEM_TOOLS_DIR:dir});
+  process.env.CODEX_HOME=dir;
+  const cli=path.join(dir,'offline.mjs');
+  await fs.writeFile(cli,'process.exit(1)');
+  await fs.writeFile(path.join(dir,'config.toml'),'model = "offline-fixture"\n');
+  await fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({activeCli:'codex',profiles:{codex:{path:cli}}}));
   t.after(async()=>{for(const k of Object.keys(process.env)) if(!(k in env)) delete process.env[k];
     Object.assign(process.env,env);await fs.rm(dir,{recursive:true,force:true});});
   const {server,url}=await startMorphoGemServer({port:0,sessionOptions:{directory:dir,stateFile:path.join(dir,'session.json')}});
@@ -174,7 +179,10 @@ test('P1-06 four new config actions and redacted group import preserve existing 
   assert.deepEqual(await post('track-config',{op:'save',...routes}),{ok:true,...routes});
   assert.deepEqual(await post('track-config',{op:'get'}),{ok:true,...routes});
   assert.equal((await post('production-health')).code,'BLENDER_REQUIRED');
-  assert.equal((await post('vision-probe',{track:'cli',cliId:'codex'})).vision,false);
+  const probe=await post('vision-probe',{track:'cli',cliId:'codex'});
+  assert.equal(probe.model,'offline-fixture');
+  assert.equal(probe.vision,false);
+  assert.equal((await post('track-config',{op:'save',masterRoute:{track:'other',id:'sk-fake-secret'}})).error,'Invalid route');
   const list=await post('cli-list');
   for (const cli of list.clis) for (const role of ['scheduler','builder','audit','blind_audit']) {
     assert.equal(cli.roleStatus[role],list.capabilities[cli.id][role].status);

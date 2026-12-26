@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {randomUUID as uuid} from 'node:crypto';
 import {spawn} from 'node:child_process';
@@ -20,9 +21,7 @@ import {recordArtifact} from '../scripts/agent-artifacts.mjs';
 import {auditCheckpoint,runIsolatedBlindCritic} from '../scripts/agent-studio-workers.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 
-const base=path.resolve('.codex-tmp');
-fs.mkdirSync(base,{recursive:true});
-const tmp=fs.mkdtempSync(path.join(base,'skills-'));
+const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'mg-skills-'));
 const tmpDir=()=>fs.mkdtempSync(path.join(tmp,'project-'));
 process.env.TEMP=process.env.TMP=process.env.TMPDIR=tmp;
 process.env.MORPHOGEM_USERDATA_DIR=tmpDir();

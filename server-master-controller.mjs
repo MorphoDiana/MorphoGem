@@ -1229,7 +1229,7 @@ export function createMasterController(options) {
   async function effect(job,step,upper,send,details={}) {
     const effectId=uuid();
     const api=options.accountApi && (step.startsWith('review-')?options.track:options.workerTrack)!=='cli' && /^(builder|review)-\d+$/.test(step);
-    if(api) upper={...upper,tokens:32768};
+    if(api) upper={...upper,tokens:Math.max(upper.tokens??0,32768)};
     const imageApi=options.accountApi && /^image-\d+$/.test(step);
     const feeId=api||imageApi?uuid():null;
     let maxCostMicros=0,used=false,reported;
@@ -1536,7 +1536,7 @@ export function createMasterController(options) {
       const promptPlan=s.plan && {...s.plan};
       if (promptPlan) delete promptPlan.constraints;
       const turn={role:'scheduler',taskId,turnId,epoch:s.epoch,tools,allowedActions:allowed,limits:{...budget.limit,maxToolCalls:remainingBudget.toolCalls},
-        deadlineAt:ctx.deadlineAt ?? new Date(Date.now()+60000).toISOString(),
+        deadlineAt:ctx.deadlineAt ?? new Date(Date.now()+300000).toISOString(),
         messages:[...(s.runtimeProfileId && s.epoch>0?[]:ctx.messages || []),{role:'user',content:[{type:'text',text:JSON.stringify({
           v:1,inputs:view.inputs,remaining:view.remaining(),revision:s.revision,decision,
           message:s.messages?.[wake?.eventId] ?? null,scope:ctx.scope,planId:s.planId,taskState:s.state,

@@ -437,7 +437,7 @@ async function readBodyBuffer(req, maxBytes = 1536 * 1024 * 1024) {
 const MAX_DISPATCH_HISTORY = 50;
 
 const defaultBudget={maxDecisionTurns:12,maxModelRequests:96,maxToolCalls:256,maxJobs:128,maxParallel:4,
-  maxAttemptsPerStage:5,maxTokens:200000,maxImages:256,maxTripoCalls:64,maxCostMicros:10000000,maxActiveMs:3600000};
+  maxAttemptsPerStage:5,maxTokens:4194304,maxImages:256,maxTripoCalls:64,maxCostMicros:10000000,maxActiveMs:3600000};
 const routeProfile=tracks=>digest([tracks.master,tracks.worker]);
 
 // Old UI tasks recorded false for a blank cap as well as for an explicit
@@ -513,7 +513,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     broadcast?.('master-event',frame);
     for (const stream of streams) send(stream,frame);
   }
-  async function open(a,taskId,create) {
+  async function open(a,taskId,create,resuming=false) {
     check(a);
     const projectDir=path.dirname(a.path),root=path.join(projectDir,'work','master');
     const projectId=a.id;
@@ -527,14 +527,54 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     // A cap change must not switch runtimes, bump the epoch or enqueue a turn.
     const profileId=routeProfile(tracks);
     const prior=tasks.get(key(a)+taskId);
+    const managed=!options.runtimeFactory && !options.runtime;
+    const api=managed && tracks.master.track==='api';
+    const route=r=>r.track==='cli'?r:{track:'api',providerId:r.id,model:r.model};
+    const assertRoute=async()=>{
+      const live=await resolveTracks();
+      guard(profileId===routeProfile(live),'SCOPE_DENIED');
+    };
+    const runtimeOptions={findAgy:findAgyCliExecutable,...options.runtimeOptions,reserve:reserveApiEffect,assertRoute};
+    async function inspectRuntime(ctx) {
+      let runtime;
+      try {
+        runtime=await (options.runtimeFactory?.(ctx)??options.runtime??(managed?
+          createRouteRuntime({...route(tracks.master),role:'scheduler'},runtimeOptions):null));
+        guard(runtime,'RUNTIME_INCOMPATIBLE');
+        const caps=await runtime.capabilities();
+        guard(caps,'RUNTIME_INCOMPATIBLE');
+        return {runtime,caps,diagnostic:{capabilityStatus:'enabled'}};
+      } catch (e) {
+        if (!runtime && api) throw e;
+        await runtime?.close?.();
+        const reason=safeUi((e.status || runtime) ? e.message : publicError(e).code);
+        const readable=typeof reason==='string' && reason && reason!=='[redacted]' &&
+          !/[\\/]|[\r\n]|(?:api[-_ ]?key|authorization|password|bearer|secret|token)\b/i.test(reason);
+        return {runtime:null,caps:null,diagnostic:{capabilityStatus:e.status||'disabled',
+          reason:readable?reason.slice(0,300):'Unverified CLI role'}};
+      }
+    }
+    let inspected,stale=false;
     if (prior) {
       let s=await prior.controller.ledger.state();
       if (s.state==='RECOVERING' && !s.activeOperationId &&
         Object.values(s.externalEffects).some(e=>e.status==='unknown' && e.createdOpId))
         s=await prior.controller.recover();
       const w=await prior.refresh();
-      if (['COMPLETED','FAILED'].includes(s.state)) return prior;
-      if (prior.profileId===profileId && (prior.runtime || !create)) {
+      if (prior.profileId===profileId && prior.runtime && managed && !api) {
+        // A blank route may resolve to a new native default. Recheck the
+        // pinned binary, configuration and proof before reusing this runtime.
+        try { await prior.runtime.capabilities(); }
+        catch { stale=true; }
+      }
+      if (prior.profileId===profileId && (!prior.runtime || stale)) {
+        // Re-read the host's capability record even on status requests. No
+        // client is launched until an explicit probe has enabled its role.
+        inspected=await inspectRuntime({projectId,taskId,projectDir,projectPath:a.path});
+        if (!inspected.runtime && !prior.runtime) Object.assign(prior.summary,inspected.diagnostic);
+      }
+      if (!stale && !inspected?.runtime && ['COMPLETED','FAILED'].includes(s.state)) return prior;
+      if (prior.profileId===profileId && !stale && !inspected?.runtime) {
         if (['READY','DECISION','PAUSED'].includes(s.state) && s.bom && s.plan && !s.forkScope && !s.activeOperationId && !s.userGate &&
           w.inputDigest===s.inputDigest && w.settings.hardSurfaceColoring!==s.settings.hardSurfaceColoring &&
           digest({...s.settings,hardSurfaceColoring:w.settings.hardSurfaceColoring})===digest(w.settings))
@@ -557,14 +597,12 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       candidates.push({s,at:Date.parse(s.createdAt)||stat.birthtimeMs});
     }
     saved=candidates.sort((x,y)=>y.at-x.at)[0]?.s;
-    if (!saved && taskId) guard(false,'NOT_FOUND');
+    if (!saved && taskId) guard(false,resuming?'SCOPE_DENIED':'NOT_FOUND');
     if (!saved && !create) return null;
     const w=await agentWorkspace(a.path,{initialize:!saved});
     check(a);
     guard(w.projectId===projectId,'SCOPE_DENIED');
     taskId=saved?.taskId??crypto.randomUUID();
-    const managed=!options.runtimeFactory && !options.runtime;
-    const api=managed && tracks.master.track==='api';
     const budget=structuredClone(saved?.meter.limit??create?.budget??defaultBudget);
     // A zero host cap is reversible. A zero task budget or plan limit is not.
     if(!saved && tracks.maxCostMicros>0)
@@ -573,24 +611,8 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const policy=saved?.policy??{allowExport:true,allowVetoed:true,confirmBeforeProduction:create?.confirmBeforeProduction??(managed && tracks.confirmBeforeProduction),
       feeAuthorized:create?.feeAuthorized??(api && budget.maxCostMicros>0),intent:create?.intent??'production'};
     const ctx={projectId,taskId,projectDir,projectPath:a.path};
-    const route=r=>r.track==='cli'?r:{track:'api',providerId:r.id,model:r.model};
-    const assertRoute=async()=>{
-      const live=await resolveTracks();
-      guard(profileId===routeProfile(live),'SCOPE_DENIED');
-    };
-    const runtimeOptions={findAgy:findAgyCliExecutable,...options.runtimeOptions,reserve:reserveApiEffect,assertRoute};
-    let runtime=await (options.runtimeFactory?.(ctx)??options.runtime??(managed?
-      createRouteRuntime({...route(tracks.master),role:'scheduler'},runtimeOptions).catch(e=>{
-        if(api) throw e;
-        return null;
-      }):null));
-    let incompatible;
-    const caps=runtime?await Promise.resolve().then(()=>runtime.capabilities()).catch(e=>{
-      if (e.status==='disabled') incompatible=e.message;
-      return null;
-    }):null;
-    if (!caps && runtime) {await runtime.close();runtime=null;}
-    const summary={...(incompatible && {reason:incompatible}),track:caps?.track??tracks.master.track,
+    const {runtime,caps,diagnostic}=inspected??await inspectRuntime(ctx);
+    const summary={...diagnostic,track:caps?.track??tracks.master.track,
       cli:tracks.master.track==='cli'?tracks.master.id:null,model:caps?.model??null,visionTested:caps?.vision?.tested===true,
       isolationLevel:options.isolationLevel??'unavailable',projectGroupId:options.projectGroupId??tracks.projectGroupId};
     let latest=w;
@@ -621,11 +643,11 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         if(['whole_views','part_views'].includes(job.stage)) job.roles=['front','left','right','back'];
       },estimateJob:j=>{
         if(j.stage.startsWith('tripo_') && j.kind==='produce') return {tripoCalls:6};
-        if(j.kind==='audit_only') return {...backend.estimateJob(j),tokens:98304};
+        if(j.kind==='audit_only') return {...backend.estimateJob(j),tokens:262144};
         if(j.kind!=='produce') return backend.estimateJob(j);
         if(['material','final'].includes(j.stage)) return {};
         const images=j.stage==='coloring'?12:j.stage==='part_design'?1:j.stage.endsWith('views')?4:0;
-        return {modelRequests:images+4,images:images+24,tokens:131072,toolCalls:8};
+        return {modelRequests:images+4,images:images+24,tokens:262144,toolCalls:8};
       }}),
       ...(options.estimateJob && {estimateJob:options.estimateJob}),
       inputs,track:summary.track,runtimeProfileId:profileId,settings:saved?.settings??w.settings,policy,budget,
@@ -634,7 +656,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       workspaceKey:w.workspaceKey,inputVersion:w.inputVersion,inputDigest:w.inputDigest,semanticDigest:w.semanticDigest,stamp:w.stamp,
       resolveInputs:hash=>latest.inputDigest===hash?inputsOf(latest):[],
       authorize:()=>key(a)===key(active()),onEntry:frame=>onEntry(a,frame),skills:options.skills,
-      modelUpperBound:options.modelUpperBound??(managed && !api?s=>({tokens:Math.min(32768,
+      modelUpperBound:options.modelUpperBound??(managed && !api?s=>({tokens:Math.min(262144,
         Math.max(0,s.meter.limit.maxTokens-s.meter.used.tokens-s.meter.reserved.tokens)),costMicros:0}):undefined),estimatePlan:options.estimatePlan,
       checkDispatch:managedWorker?async jobs=>{
         if(jobs.some(j=>j.kind==='produce' && ['part_design','whole_views','part_views'].includes(j.stage)))
@@ -685,7 +707,10 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       if (!['COMPLETED','FAILED','RECOVERING'].includes(state.state) && state.observedDigest!==w.inputDigest)
         await controller.deliverTrustedEvent({...ctxFor(task,state),source:'host'},{type:'InputChangeObserved',
           eventId:crypto.randomUUID(),expectedRevision:state.revision,observedDigest:w.inputDigest});
-      else if (state.wakeQueue.some(w=>w.status==='pending')) kick(task);
+      // Preserve cold recovery, but leave a refreshed task's pending wake
+      // for the explicit resume request and its session callbacks.
+      else if (runtime && !resuming && !inspected && !(prior && !prior.runtime && !create) &&
+        state.wakeQueue.some(w=>w.status==='pending')) kick(task);
     }
     return task;
   }
@@ -894,7 +919,8 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     if (reply.ok && action==='advance') void task.controller.wake(null).catch(e=>{task.summary.lastError=publicError(e).code;});
     return reply;
   }
-  return {handle,start,bindings,external,cancel:task=>action(task,{action:'pause',emergency:true}),submit:(a,b)=>serial(()=>post(a,b,false)),
+  return {handle,start,bindings,external,open:(a,id)=>serial(()=>open(a,id,null,true)),
+    cancel:task=>action(task,{action:'pause',emergency:true}),submit:(a,b)=>serial(()=>post(a,b,false)),
     refine:(a,spec,message,locale)=>serial(async()=>{
       const task=await open(a);
       guard(task,'NOT_FOUND');
@@ -1750,6 +1776,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
 
   async function executeMaster({
     blenderAgent = false,
+    resumeTaskId,
     feeAuthorized,
     refinement = null,
     intentStage = null,
@@ -1777,19 +1804,40 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
       await sessionMgr.syncActiveFromDiskIfChanged?.({broadcast:true,force:true});
     const validIntent = AGY_STAGE_IDS.includes(intentStage) ? intentStage : null;
     const validTargets = Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : [];
-    const trimmedMsg = String(userMessage || '').trim();
+    let trimmedMsg = String(userMessage || '').trim();
     const isGoal = blenderAgent === true ? goalMode !== false : Boolean(goalMode);
     const clampedMaxRounds = isGoal ? Math.max(1, Math.min(20, Math.round(Number(maxGoalRounds) || (blenderAgent === true ? 12 : 8)))) : 1;
     const isFreshWorkers = freshWorkers !== false;
 
     blenderAgent = blenderAgent === true;
-    if (blenderAgent && (intentStage || validTargets.length || !trimmedMsg)) {
+    const resuming=resumeTaskId!==undefined;
+    if (resuming && (!blenderAgent || !isUuid(resumeTaskId) || refinement))
+      throw Object.assign(Error('Invalid master task resume request'),{statusCode:400,code:'INVALID_REQUEST'});
+    if (blenderAgent && (intentStage || validTargets.length || (!resuming && !trimmedMsg))) {
       throw Object.assign(Error('Blender Agent requires a free-form master message without node targets.'), {statusCode:400});
     }
     if (refinement && (!blenderAgent || !isGoal || refinement.projectId !== active.id || typeof refinement !== 'object')) {
       throw Object.assign(Error('本次优化与当前工程不匹配 / Invalid refinement context'), {statusCode:409});
     }
-    if (forceNewSession) masterSession = defaultEmptyStageSession('master');
+    let resumeTask;
+    if (resuming) {
+      resumeTask=await masterHost.open(active,resumeTaskId);
+      guard(resumeTask?.projectId===active.id && resumeTask.taskId===resumeTaskId,'SCOPE_DENIED');
+      const state=await resumeTask.controller.ledger.state();
+      assertRunCurrent(masterRun);
+      const pending=state.wakeQueue.find(w=>w.status==='pending');
+      if (!pending || ['COMPLETED','FAILED'].includes(state.state)) {
+        const goalStatus=state.state==='COMPLETED'?'completed':state.state==='FAILED'?'error':
+          ['WAITING_USER','PAUSING','PAUSED'].includes(state.state)?'waiting_user':
+          masterSession.taskId===resumeTaskId && masterSession.goalStatus || 'stalled';
+        return {ok:true,stage:'master',session:masterSession,dispatches,graphSummary:await readGraphSummaryForPath(active.path),
+          goalMode:isGoal,goalRoundsRan:0,goalStatus,projectId:active.id,taskId:resumeTaskId,taskState:state.state};
+      }
+      const original=state.messages?.[pending.eventId];
+      trimmedMsg=original?.text??'';
+      locale=original?.locale??locale;
+    }
+    if (!resuming && forceNewSession) masterSession = defaultEmptyStageSession('master');
     if (refinement || masterSession.refining) masterSession.conversationId = '';
     masterSession.refining = Boolean(refinement);
     // Do not leak a node scheduler conversation into direct modeling, or vice versa.
@@ -1807,7 +1855,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
           ? (AGY_SESSION_STAGES.find(s => s.id === validIntent)?.en || validIntent)
           : (AGY_SESSION_STAGES.find(s => s.id === validIntent)?.zh || validIntent))
       : '';
-    appendSessionLog('master', {
+    if (!resuming) appendSessionLog('master', {
       kind: 'user',
       text: trimmedMsg
         || (intentLabel
@@ -1841,7 +1889,8 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
         broadcastEvent('goal-round', {round:goalRoundsRan, maxGoalRounds:clampedMaxRounds, goalStatus, freshWorkers:isFreshWorkers});
       }
       await persistSessions();
-      const result = {stage:'master',session:masterSession,dispatches,graphSummary,goalMode:isGoal,goalRoundsRan,goalStatus};
+      const result = {stage:'master',session:masterSession,dispatches,graphSummary,goalMode:isGoal,goalRoundsRan,goalStatus,
+        ...(blenderAgent && {projectId:active.id,taskId:masterRun.taskId})};
       broadcastEvent('run-complete',result);
       return {ok:true,...result};
     }
@@ -1881,10 +1930,10 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
           startedAt:new Date().toISOString(),runId:direct.run,headId:masterRun.traceBase});
         try {
           masterSession.lastPrompt=direct.schedulerPrompt(1,clampedMaxRounds);
-          const {task}=refinement ? await masterHost.refine(active,direct.refinement,trimmedMsg,locale) :
+          const {task}=resumeTask?{task:resumeTask}:refinement ? await masterHost.refine(active,direct.refinement,trimmedMsg,locale) :
             await masterHost.submit(active,{type:'UserMessageReceived',message:trimmedMsg,locale,
               ...(feeAuthorized!==undefined && {feeAuthorized})});
-          masterRun.taskId=task.taskId;
+          masterSession.taskId=masterRun.taskId=task.taskId;
           masterRun.cancelTask=()=>masterHost.cancel(task);
           assertRunCurrent(masterRun);
           if (task.summary.model) {
@@ -1938,6 +1987,16 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
           goalStatus=(settled.state==='COMPLETED' && Boolean(settled.published?.digest))?'completed':
             ['WAITING_USER','PAUSING','PAUSED'].includes(settled.state)?'waiting_user':exported?'exported':!task.runtime?'runtime_incompatible':
             !isGoal?'single_turn':goalRoundsRan>=clampedMaxRounds?'max_rounds':'stalled';
+          if (!task.runtime && goalStatus==='runtime_incompatible') {
+            const untested=task.summary.capabilityStatus==='untested';
+            const reason=task.summary.reason||'Unverified CLI role';
+            masterSession.lastError=locale==='en'?
+              (untested?'The private CLI MCP handshake has not been tested.':'CLI role disabled ('+reason+').')+
+              ' Run the MCP test in the chat panel or CLI · API Keys.':
+              (untested?'尚未完成 CLI 私有 MCP 握手体检。':'CLI 角色已禁用（'+reason+'）。')+
+              '请在对话面板或「CLI · API Keys」执行实测。';
+            appendSessionLog('master',{kind:'error',text:masterSession.lastError});
+          }
           await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast:true});
           return await completeMaster();
         } finally { clear(); }

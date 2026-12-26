@@ -1,6 +1,85 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {workerInvocation} from '../scripts/agent-worker-cli.mjs';
+import path from 'node:path';
+import os from 'node:os';
+
+test('antigravity eagerly registers only the private tools supplied for this turn',()=>{
+  const tools=[{name:'master_status'},{name:'master_select'}];
+  const {workspaceMcp}=workerInvocation({id:'antigravity',model:'fixture'},'prompt',
+    {role:'scheduler',tools,mcpBinding:{command:'node',args:['bridge']}});
+  assert.deepEqual(workspaceMcp.mcpServers.morphogem.tools,{master_status:{eager:true},master_select:{eager:true}});
+});
+
+test('controlled native events allow private tool retries and reject foreign tools, failed turns and invalid reads',()=>{
+  const file=path.join(os.tmpdir(),'mg-role','previews','image-0.png');
+  const invoke=(id,role='scheduler',previewPaths=[file])=>workerInvocation({id,model:'fixture'},'prompt',
+    {role,previewPaths,mcpBinding:role.endsWith('audit')?null:{command:'node',args:['bridge']}});
+  const agy=invoke('antigravity'),blind=invoke('antigravity','blind_audit');
+  const step=(tool_name,parameters={},error)=>({event:'step_update',step_update:{step_type:'tool',tool_name,tool_info:{parameters,error}}});
+  const error={code:'INVALID_REQUEST'};
+  const final={event:'result',result:{status:'SUCCESS',response:'ok',usage:{input_tokens:45000,output_tokens:10}}};
+  const json=(...events)=>events.map(e=>JSON.stringify(e)).join('\n');
+  const rejects=(call,...events)=>assert.throws(()=>call.parse(json(...events)),{code:'RUNTIME_INCOMPATIBLE'});
+  assert.deepEqual(JSON.parse(agy.stdin),{event:'user',message:{content:'prompt'}});
+  assert.ok(invoke('antigravity','scheduler',[]).agySettings.permissions.deny.includes('read_file(*)'));
+  assert.deepEqual(blind.agySettings.permissions.allow,[ 'read_file('+path.dirname(file).replaceAll('\\','/')+')' ]);
+  assert.equal(blind.workspaceMcp,null);
+  for (const tool of ['mcp_morphogem_master_status','mcp__morphogem__master_status','morphogem_master_status','master_status']) {
+    assert.deepEqual(agy.parse(json(step(tool),final)).usage,final.result.usage);
+    rejects(blind,step(tool),final);
+  }
+  const params={ServerName:'morphogem',ToolName:'master_status'};
+  for (const [name,args] of [['mcp_morphogem_master_status',{}],['call_mcp_tool',params]]) {
+    assert.equal(agy.parse(json(step(name,args,error),step(name,args),final)).response,'ok');
+    rejects(blind,step(name,args,error),final);
+  }
+  for (const name of ['read_file','view_file']) rejects(agy,step(name,{Path:file},error),final);
+  rejects(agy,step('mcp_morphogem_worker_get_context',{},error),final);
+  rejects(agy,step('call_mcp_tool',{...params,ServerName:'other'},error),final);
+  rejects(agy,step('call_mcp_tool',{...params,ToolName:'worker_get_context'},error),final);
+  rejects(agy,step('call_mcp_tool',{ServerName:'morphogem'},error),final);
+  blind.parse(json(step('view_file',{AbsolutePath:file}),final));
+  blind.parse(json(step('read_file',{Path:file}),final));
+  rejects(blind,step('read_file',{Path:file+'.bak'}),final);
+  rejects(agy,step('call_mcp_tool',{ServerName:'morphogem',ToolName:'worker_get_context'}),final);
+  for (const tool of ['run_command','write_to_file','mcp_other_master_status','worker_get_context'])
+    rejects(agy,step(tool),final);
+  rejects(agy,step('read_file',{path:file+'.bak'}),final);
+  rejects(blind,step('view_file',{AbsolutePath:path.join(file,'../../image-0.png')}),final);
+  rejects(agy,step('call_mcp_tool',{server:'other'}),final);
+  rejects(agy,{event:'result',result:{...final.result,status:'ERROR'}});
+  const codex=invoke('codex'),call={type:'mcp_tool_call',server:'morphogem',tool:'master_status'};
+  const end={type:'turn.completed',usage:final.result.usage};
+  assert.equal(codex.args[codex.args.indexOf('-i')+1],file);
+  assert.equal(codex.args[codex.args.indexOf('code_mode')-1],'--disable');
+  const item=item=>({type:'item.completed',item});
+  const exec={id:'item_1',type:'tool_call',tool:'exec'};
+  const start={type:'item.started',item:exec};
+  codex.parse(json(start,item(call),item(exec),end));
+  for (const type of ['command_execution','file_change','web_search']) rejects(codex,start,item({type}),item(exec),end);
+  rejects(codex,start,item({...call,server:'other'}),item(exec),end);
+  rejects(codex,item({...exec,status:'failed'}),end);
+  rejects(codex,start,item(call),item({...exec,status:'failed'}),end);
+  rejects(codex,start,item({...call,error}),item({...exec,id:'other',error}),end);
+  rejects(codex,item({...exec,tool:'shell'}),end);
+  rejects(codex,item({...exec,error:'denied'}),end);
+  for(const role of ['audit','blind_audit']) rejects(invoke('codex',role),start,item(exec),end);
+  assert.equal(codex.parse(json({type:'item.started',item:call},item(call),item({type:'agent_message',text:'done'}),end)).response,'done');
+  for (const type of ['command_execution','file_change','web_search']) rejects(codex,item({type}),end);
+  for (const failure of [{result:{isError:true}},{status:'failed',error}]) {
+    const failed=item({...call,...failure});
+    assert.equal(codex.parse(json(failed,item(call),item({type:'agent_message',text:'fixed'}),end)).response,'fixed');
+    const wrapped=[start,failed,item({...exec,...failure}),end];
+    for (const event of wrapped) codex.checkLine(json(event));
+    codex.parse(json(...wrapped));
+    rejects(codex,item({...call,...failure,server:'other'}),end);
+    rejects(codex,item({...call,...failure,tool:'worker_get_context'}),end);
+    for(const role of ['audit','blind_audit']) rejects(invoke('codex',role),failed,end);
+  }
+  rejects(codex,item({...call,server:'other'}),end);
+  for(const role of ['audit','blind_audit']) rejects(invoke('codex',role),item(call),end);
+});
 
 const prompt = '审核 & keep | $(literal)';
 const workspace = 'D:/project with spaces/worker';

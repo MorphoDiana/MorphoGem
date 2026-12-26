@@ -100,8 +100,12 @@ test('P0-05 P1-11 private Python alpha, alignment, nested Blender atlas and isol
   await assert.rejects(runPrivateVision({...d,python:process.execPath},'agent_critic_board',[]));
 });
 
-import {createMasterMcpBridge} from '../scripts/master-mcp-bridge.mjs';
-import {subscriptionEnvironment,cliCapability,controlledClients} from '../server-agent-config.mjs';
+import {createMasterMcpBridge,privateMcpPipe} from '../scripts/master-mcp-bridge.mjs';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createConnection} from 'node:net';
+import {createInterface} from 'node:readline';
+import {subscriptionClient,subscriptionEnvironment,cliCapability,controlledClients} from '../server-agent-config.mjs';
 import {createCliRuntime,workerTools} from '../server-agent-runtime.mjs';
 import {workerInvocation} from '../scripts/agent-worker-cli.mjs';
 import {buildProviderToolSchemas} from '../scripts/master-schema.mjs';
@@ -110,6 +114,105 @@ const cliTurn=()=>({role:'scheduler',taskId:uuid(),turnId:uuid(),epoch:7,
   deadlineAt:new Date(Date.now()+30000).toISOString(),tools:buildProviderToolSchemas(),messages:[]});
 const rpc=(id,method,params={})=>({jsonrpc:'2.0',...(id!==null && {id}),method,params});
 const init=rpc(1,'initialize',{protocolVersion:'2025-03-26'});
+const discover=rpc(0,'server/discover',{_meta:{'io.modelcontextprotocol/protocolVersion':'2026-07-28'}});
+const notFound={jsonrpc:'2.0',id:0,error:{code:-32601,message:'Method not found'}};
+test('private pipe dispatches authenticated calls concurrently and counts only wire replies',{timeout:8000},async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-concurrent-'));
+  const pipe=await privateMcpPipe(dir);
+  let entered=0,release;
+  const both=new Promise(resolve=>{release=resolve;});
+  const bridge=pipe.bind(cliTurn(),{pid:process.pid,maxConcurrent:2,invoke:async()=>{
+    if (++entered===2) release();
+    await both;
+    return {result:{ok:true}};
+  }});
+  const socket=createConnection(pipe.env.MG_PIPE);
+  t.after(async()=>{release();socket.destroy();pipe.close();await fs.rm(dir,{recursive:true,force:true});});
+  const lines=createInterface({input:socket})[Symbol.asyncIterator]();
+  const read=async()=>JSON.parse((await lines.next()).value);
+  const call=id=>rpc(id,'tools/call',{name:'master_status'});
+  socket.write(process.pid+' '+pipe.env.MG_CAP+'\n');
+  socket.write([init,rpc(null,'notifications/initialized'),call(2),call(3)].map(f=>JSON.stringify(f)+'\n').join(''));
+  assert.equal((await read()).id,1);
+  assert.deepEqual([(await read()).id,(await read()).id].sort(),[2,3]);
+  assert.equal(pipe.clientInitialized,true);
+  await bridge.receive(process.pid,call(4));
+  assert.equal(entered,3);
+  assert.equal(pipe.clientCalls,2);
+});
+
+test('private pipe verifies the capability and a nested CLI parent before normalizing the PID',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-pipe-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true,maxRetries:4}));
+  for(const valid of [false,true]){
+    const pipe=await privateMcpPipe(dir);
+    const relay=JSON.stringify([pipe.command,...pipe.args]);
+    const launch='const [cmd,...args]='+relay+';require("node:child_process").spawn(cmd,args,{stdio:"inherit",windowsHide:true});';
+    const wrapper='require("node:child_process").spawn(process.execPath,["-e",'+JSON.stringify(launch)+'],{stdio:"inherit",windowsHide:true});';
+    const child=spawn(process.execPath,['-e',wrapper],{windowsHide:true,timeout:20000,
+      env:{...subscriptionEnvironment(dir),...pipe.env,...(!valid&&{MG_CAP:'0'.repeat(64)})}});
+    try {
+      const bridge=pipe.bind(cliTurn(),{pid:child.pid});
+      const exit=once(child,'close');
+      let output='';
+      child.stdout.on('data',b=>{output+=b;if(output.split('\n').length===4)child.stdin.end();});
+      child.stdin.on('error',()=>{});
+      for(const frame of [discover,rpc(null,'notifications/cancelled',{requestId:0}),init,
+        rpc(null,'notifications/initialized'),rpc(2,'tools/list')]) child.stdin.write(JSON.stringify(frame)+'\n');
+      const [status]=await exit;
+      assert.equal(status,0);
+      assert.equal(bridge.initialized,valid);
+      if(valid) {
+        const [fallback,initialized,listed]=output.trim().split('\n').map(line=>JSON.parse(line));
+        assert.deepEqual(fallback,notFound);
+        assert.equal(initialized.result.serverInfo.name,'morphogem');
+        assert.equal(listed.result.tools.length,10);
+      } else assert.equal(output,'');
+    } finally {pipe.close();}
+  }
+});
+test('MCP exposes optional eager summaries and removes them before replay and dispatch',async t=>{
+  const turn=cliTurn(),pid=77,calls=[];
+  const declared={type:'string',maxLength:32};
+  const status=turn.tools.find(t=>t.name==='master_status').inputSchema;
+  status.properties.toolSummary=declared;
+  status.properties.detail={anyOf:[{type:'object',properties:{},additionalProperties:false}]};
+  const original=structuredClone(turn.tools);
+  const bridge=createMasterMcpBridge(turn,{pid,invoke:async call=>{
+    calls.push(call);
+    return {result:{ok:true}};
+  }});
+  t.after(bridge.close);
+  const receive=frame=>bridge.receive(pid,frame);
+  await receive(init);
+  await receive(rpc(null,'notifications/initialized'));
+  const {tools}=(await receive(rpc(2,'tools/list'))).result;
+  const schema=name=>tools.find(t=>t.name===name).inputSchema;
+  const summary={type:'string',maxLength:240};
+  for (const name of ['master_skill','master_inspect','master_revise','master_export']) {
+    for (const branch of schema(name).oneOf) {
+      assert.deepEqual(branch.properties.toolSummary,summary);
+      assert.ok(!branch.required.includes('toolSummary'));
+    }
+  }
+  assert.deepEqual(schema('master_plan').properties.toolSummary,summary);
+  assert.deepEqual(schema('master_status').properties.toolSummary,declared);
+  assert.deepEqual(schema('master_status').properties.detail.anyOf[0].properties.toolSummary,summary);
+  assert.deepEqual(turn.tools,original);
+  const call=(id,args,name='master_skill')=>receive(rpc(id,'tools/call',{name,arguments:args}));
+  const args={op:'list',stage:'bom'};
+  const first=await call(3,{...args,toolSummary:'Read skills'});
+  assert.deepEqual(await call(3,{...args,toolSummary:'Retry'}),first);
+  assert.deepEqual(await call(3,args),first);
+  assert.equal(calls.length,1);
+  assert.deepEqual(calls[0].args,args);
+  await assert.rejects(call(3,{...args,stage:'clay'}),{code:'SCOPE_DENIED'});
+  for (const toolSummary of [false,null,'x'.repeat(241)])
+    await assert.rejects(call(4,{...args,toolSummary}),{code:'INVALID_REQUEST'});
+  await call(4,{toolSummary:'Declared'},'master_status');
+  assert.deepEqual(calls[1].args,{toolSummary:'Declared'});
+});
+
 test('P1-05 P1-12 P0-05 private stdio role, handshake, parallel calls and revocation',async()=>{
   const turn=cliTurn(),pid=77;
   let count=0;
@@ -121,11 +224,20 @@ test('P1-05 P1-12 P0-05 private stdio role, handshake, parallel calls and revoca
   const bridge=createMasterMcpBridge(turn,{pid,invoke,maxConcurrent:2,maxCalls:2});
   const receive=x=>bridge.receive(pid,x);
   await assert.rejects(bridge.receive(78,init));
+  assert.deepEqual(await receive(discover),notFound);
+  assert.equal(await receive(rpc(null,'notifications/cancelled',{requestId:0})),undefined);
+  assert.equal(bridge.initialized,false);
+  await assert.rejects(receive(rpc(null,'server/discover')),{code:'SCOPE_DENIED'});
+  await assert.rejects(receive(rpc(1,'notifications/cancelled')),{code:'SCOPE_DENIED'});
   await assert.rejects(receive(rpc(2,'tools/list')));
   await receive(init);
   await assert.rejects(receive(init));
   await receive(rpc(null,'notifications/initialized'));
-  assert.equal((await receive(rpc(2,'tools/list'))).result.tools.length,10);
+  const listed=(await receive(rpc(2,'tools/list'))).result.tools;
+  assert.equal(listed.length,10);
+  for(const tool of listed) assert.deepEqual(tool.annotations,{
+    readOnlyHint:['master_status','master_inspect'].includes(tool.name),destructiveHint:false,
+    openWorldHint:['master_advance','master_export'].includes(tool.name)});
   const call=(id,name='master_status')=>receive(rpc(id,'tools/call',{name,arguments:{}}));
   await assert.rejects(call(3,'Read'));
   await assert.rejects(receive(rpc(4,'resources/list')));
@@ -140,9 +252,11 @@ test('P1-05 P1-12 P0-05 private stdio role, handshake, parallel calls and revoca
   const builder={...turn,role:'builder',job,tools:workerTools(job)};
   assert.throws(()=>createMasterMcpBridge({...builder,tools:turn.tools},{pid,invoke}));
   const b=createMasterMcpBridge(builder,{pid,invoke});
-  await b.receive(pid,init);
+  await b.receive(pid,rpc(1,'initialize',{protocolVersion:'2026-07-28'}));
   await b.receive(pid,rpc(null,'notifications/initialized'));
-  assert.deepEqual((await b.receive(pid,rpc(2,'tools/list'))).result.tools.map(t=>t.name),['worker_get_context','worker_run_clay_script']);
+  const workerList=(await b.receive(pid,rpc(2,'tools/list'))).result.tools;
+  assert.deepEqual(workerList.map(t=>t.name),['worker_get_context','worker_run_clay_script']);
+  assert.deepEqual(workerList.map(t=>t.annotations.readOnlyHint),[true,false]);
   b.close();
 });
 
@@ -189,10 +303,12 @@ test('P1-05 all five adapter templates launch the stdio relay with fresh cwd and
     import {spawn} from 'node:child_process';
     import {readdirSync,readFileSync} from 'node:fs';
     import {createInterface} from 'node:readline';
-    if (readdirSync('.').length || readdirSync(process.env.TEMP).length || process.env.NODE_OPTIONS) process.exit(4);
+    const agy=process.argv.includes('--settings');
+    if (readdirSync('.').join()!==(agy?'.agents':'') || readdirSync(process.env.TEMP).length || process.env.NODE_OPTIONS) process.exit(4);
     const codex=process.argv[2]==='exec';
     const setting=k=>JSON.parse(process.argv.find(x=>x.startsWith('mcp_servers.morphogem.'+k+'=')).split('=').slice(1).join('='));
-    const cfg=codex?{command:setting('command'),args:setting('args')}:
+    const cfg=codex?{command:setting('command'),args:setting('args')}:agy?
+      JSON.parse(readFileSync('.agents/mcp_config.json')).mcpServers.morphogem:
       JSON.parse(process.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH?readFileSync(process.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH):
         process.argv[process.argv.indexOf('--mcp-config')+1]).mcpServers.morphogem;
     const p=spawn(cfg.command,cfg.args,{stdio:['pipe','pipe','ignore'],windowsHide:true});
@@ -206,7 +322,9 @@ test('P1-05 all five adapter templates launch the stdio relay with fresh cwd and
     if (result.isError) process.exit(3);
     p.stdin.end();
     if (codex) console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'done'}}));
-    console.log(JSON.stringify({type:'turn.completed',response:'done',usage:{input_tokens:3,output_tokens:1}}));
+    const usage={input_tokens:3,output_tokens:1};
+    console.log(JSON.stringify(agy?{event:'result',result:{status:'SUCCESS',response:'done',usage}}:
+      {type:'turn.completed',response:'done',usage}));
   `);
   for (const id of controlledClients) {
     const client={bin,id,model:'fixture'};
@@ -217,7 +335,7 @@ test('P1-05 all five adapter templates launch the stdio relay with fresh cwd and
       events.push(e.type);
       if (e.type==='tool_call') await rt.respond(turn.turnId,e.callId,{ok:true});
     }
-    assert.deepEqual(events,['start','tool_call','tool_result','usage','end']);
+    assert.deepEqual(events,['start','tool_call','tool_result','usage','text_delta','end']);
     const next=cliTurn();
     await assert.rejects(async()=>{for await (const e of rt.run(next)) if(e.type==='start') await rt.cancel(next.turnId);});
     await rt.close();
@@ -237,8 +355,8 @@ test('P0-06 P1-12 native blind role gets one image and no bridge, rejects inject
     for await (const chunk of process.stdin) input+=chunk;
     if (process.env.MG_PIPE || process.env.MG_CAP || input.includes('SECRET-SKILL') || readdirSync('.').length) process.exit(2);
     const {content}=JSON.parse(input).message;
-    if (content.length!==2 || content[1].type!=='image') process.exit(4);
-    console.log(JSON.stringify({type:content[0].text,result:JSON.stringify({role:'blind_audit',proof:'data',summary:'ok',
+    if (content.length!==3 || !content[0].text.startsWith('Return only') || content[2].type!=='image') process.exit(4);
+    console.log(JSON.stringify({type:content[1].text,result:JSON.stringify({role:'blind_audit',proof:'data',summary:'ok',
       rubric:{shape:8},defects:[]}),usage:{input_tokens:10,output_tokens:2}}));
   `);
   const row=await cliCapability(client,role,{directory,probe:x=>({...evidence(x),inventory:[],zeroTools:true,singleBoard:true,vision:'blocks'})});
@@ -256,7 +374,7 @@ test('P0-06 P1-12 native blind role gets one image and no bridge, rejects inject
 });
 
 import {execFileSync} from 'node:child_process';
-import {visionProbe} from '../server-agent-runtime.mjs';
+import {visionProbe,probeCliRole} from '../server-agent-runtime.mjs';
 
 test('B13 checkout with autocrlf preserves pinned bytes and LF sources',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-git-'));
@@ -288,63 +406,282 @@ test('B11 real CLI probes isolate homes, require image answers and reject missin
   await fs.writeFile(bin,`
     import fs from 'node:fs';
     const prompt=JSON.parse(fs.readFileSync(0,'utf8'));
-    if(fs.readdirSync('.').length || !process.env.HOME.includes('mg-probe-') || process.env.HOME!==process.env.USERPROFILE ||
-      !prompt.message.content.some(b=>b.type==='image')) process.exit(3);
+    if(fs.readdirSync('.').join()!==(process.env.MG_PIPE?'.agents':'') || !process.env.HOME.includes('mg-probe-') ||
+      process.env.HOME!==process.env.USERPROFILE || prompt.event!=='user' ||
+      !fs.existsSync(prompt.message.content.split('@')[1].split('\\n')[0])) process.exit(3);
     fs.appendFileSync(${JSON.stringify(log)},process.env.MG_PIPE?'m':'a');
     console.log(JSON.stringify({response:'RGBY',usage:{input_tokens:3,output_tokens:1}}));
   `);
   const result=await visionProbe({track:'cli',cliId:'antigravity',model:'fixture'},
-    {findAgy:async()=>bin,directory,tempRoot:directory});
+    {findAgy:async()=>bin,directory,tempRoot:directory,isolateHome:true});
   assert.equal(result.vision,false);
   assert.equal(await fs.readFile(log,'utf8'),'mmaa');
   assert.ok(Object.values(result.capabilities).every(c=>c.status==='disabled'));
   assert.ok(!(await fs.readdir(directory)).some(f=>f.startsWith('mg-probe-')));
 });
 
-test('B11 successful native probe requires a private round trip and the actual synthetic board for each role',async t=>{
+async function nativeFixture(t,cliId) {
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'mg-positive-'));
   t.after(()=>fs.rm(directory,{recursive:true,force:true,maxRetries:4}));
   const bin=path.join(directory,'client.mjs');
+  const old=process.env.MORPHOGEM_SETTINGS_FILE;
+  process.env.MORPHOGEM_SETTINGS_FILE=path.join(directory,'settings.json');
+  t.after(()=>{if(old===undefined)delete process.env.MORPHOGEM_SETTINGS_FILE;else process.env.MORPHOGEM_SETTINGS_FILE=old;});
+  await fs.writeFile(path.join(directory,'agent-cli.json'),JSON.stringify({activeCli:cliId,profiles:{[cliId]:{path:bin}},
+    routes:{master:{id:cliId,model:'high'},worker:{id:cliId,model:'medium'}}}));
   const decoder=new URL('../scripts/mask-and-ratio-guides.mjs',import.meta.url).href;
   await fs.writeFile(bin,`
     import {spawn} from 'node:child_process';
+    import {readFileSync} from 'node:fs';
+    import assert from 'node:assert/strict';
     import {createInterface} from 'node:readline';
     import {decodePngToRgba} from '${decoder}';
     let raw='';
     for await(const chunk of process.stdin) raw+=chunk;
-    const b=JSON.parse(raw).message.content[1];
-    const {rgba,width}=decodePngToRgba(Buffer.from(b.source.data,'base64'));
+    assert.equal(process.env.HOME,'fixture-home');
+    assert.equal(process.env.OPENAI_API_KEY,undefined);
+    const args=process.argv, codex=args[2]==='exec', model=args[args.indexOf('--model')+1];
+    const prompt=codex?raw:JSON.parse(raw).message.content;
+    const [instruction,line]=prompt.split('\\n');
+    const scenario=line?.startsWith('{')?JSON.parse(line):null;
+    if(scenario) assert.ok(instruction.startsWith(scenario.prefix));
+    const file=codex?args[args.indexOf('-i')+1]:prompt.split('@')[1].split('\\n')[0];
+    const {rgba,width}=decodePngToRgba(readFileSync(file));
     let response='';
     for(let x=40;x<width;x+=80) {
       const [r,g,blue]=rgba.slice((width*30+x)*4,(width*30+x)*4+3);
       response+=blue>150?'B':r>150?g>150?'Y':'R':'G';
     }
-    const cfg=JSON.parse(process.argv[process.argv.indexOf('--mcp-config')+1]).mcpServers.morphogem;
-    let tools=[];
+    const setting=k=>JSON.parse(args.find(x=>x.startsWith('mcp_servers.morphogem.'+k+'=')).split('=').slice(1).join('='));
+    const cfg=!process.env.MG_PIPE?null:codex?{command:setting('command'),args:setting('args')}:
+      JSON.parse(readFileSync('.agents/mcp_config.json')).mcpServers.morphogem;
+    if(codex) {
+      assert.ok(args.indexOf('approval_policy="never"')>args.indexOf('--ignore-user-config'));
+      assert.equal(args[args.indexOf('code_mode')-1],'--disable');
+      if (cfg) assert.equal(setting('default_tools_approval_mode'),'approve');
+      else assert.ok(!process.env.MG_CAP && !args.some(arg=>arg.includes('mcp_servers')));
+      assert.ok(!raw.includes(file));
+    } else {
+      for(const flag of ['--no-server','--disable-slash-commands','--sandbox']) assert.ok(args.includes(flag));
+      for(const flag of ['-p','--mcp-config','--dangerously-skip-permissions']) assert.ok(!args.includes(flag));
+      const settings=JSON.parse(readFileSync(args[args.indexOf('--settings')+1]));
+      assert.equal(settings.toolPermission,'request-review');
+      assert.deepEqual(settings.trustedWorkspaces,[process.cwd()]);
+      assert.equal(settings.permissions.allow.includes('mcp(morphogem/*)'),!!cfg);
+      assert.ok(settings.permissions.allow.includes('read_file('+file.slice(0,file.lastIndexOf('/'))+')'));
+      if(cfg) assert.equal(cfg.env.MG_CAP,process.env.MG_CAP);
+    }
+    let tool;
     if(cfg) {
       const relay=spawn(cfg.command,cfg.args,{windowsHide:true,stdio:['pipe','pipe','ignore']});
       const lines=createInterface({input:relay.stdout})[Symbol.asyncIterator]();
-      const receive=async()=>JSON.parse((await lines.next()).value).result;
+      const frame=async()=>JSON.parse((await lines.next()).value);
+      const receive=async()=>(await frame()).result;
       const send=msg=>relay.stdin.write(JSON.stringify(msg)+'\\n');
-      send(${JSON.stringify(init)});
+      send(${JSON.stringify(discover)});
+      assert.deepEqual(await frame(),${JSON.stringify(notFound)});
+      send(${JSON.stringify(rpc(null,'notifications/cancelled',{requestId:0}))});
+      send({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:codex?'2025-11-25':'2025-06-18'}});
       await receive();
       send(${JSON.stringify(rpc(null,'notifications/initialized'))});
       send(${JSON.stringify(rpc(3,'tools/list'))});
-      tools=(await receive()).tools.map(t=>t.name);
-      for(const id of [4,5]) send({id,jsonrpc:'2.0',method:'tools/call',params:{
-        name:tools.includes('master_status')?'master_status':'worker_get_context',arguments:{}}});
-      response+=' '+JSON.parse((await receive()).content[0].text).code;
-      await receive();
+      const tools=(await receive()).tools;
+      for (const {name,annotations} of tools) assert.deepEqual(annotations,{
+        readOnlyHint:['master_status','master_inspect','worker_get_context'].includes(name),
+        destructiveHint:false,openWorldHint:['master_advance','master_export','worker_generate_views'].includes(name)});
+      tool=scenario?scenario.tool:tools.some(t=>t.name==='master_status')?'master_status':'worker_get_context';
+      if(tool)for(const id of (codex||scenario?[4]:[4,5])) {
+        send({id,jsonrpc:'2.0',method:'tools/call',params:{name:tool,arguments:scenario?.args??{}}});
+        const result=await receive();
+        if(id===4)response+=' '+JSON.parse(result.content[0].text).code;
+      }
       relay.stdin.end();
     }
-    console.log(JSON.stringify({type:'system',subtype:'init',model:'fixture',resumed:false,session_id:crypto.randomUUID(),
-      apiKeySource:'none',plugins:[],hooks:[],instructions:[],memory:[],tools,
-      mcp_servers:cfg?[{name:'morphogem',status:'connected'}]:[]}));
-    console.log(JSON.stringify({response,usage:{input_tokens:35,output_tokens:6}}));
+    const emit=e=>console.log(JSON.stringify(e)), usage={input_tokens:43500,output_tokens:6};
+    if(scenario)response=scenario.reply;
+    if(codex){
+      emit({type:'thread.started',thread_id:crypto.randomUUID()});
+      if(tool) {
+        const item={type:'tool_call',tool:'exec',id:'item_1'};
+        emit({type:'item.started',item});
+        for(const type of ['item.started','item.completed'])emit({type,item:{type:'mcp_tool_call',id:'item_2',server:'morphogem',tool}});
+        emit({type:'item.completed',item});
+      }
+      emit({type:'item.completed',item:{type:'agent_message',text:response}});
+      emit({type:'turn.completed',usage});
+    }else{
+      emit({event:'init',conversation_id:crypto.randomUUID(),init:{model,cwd:process.cwd(),permission_mode:'request-review',
+        tools:['read_file','run_command','mcp_other_global','call_mcp_tool']}});
+      const step=(tool_name,parameters)=>emit({event:'step_update',step_update:{step_type:'tool',tool_name,tool_info:{name:tool_name,parameters}}});
+      step('read_file',{Path:file});
+      if(tool)step('call_mcp_tool',{ServerName:'morphogem',ToolName:tool,Arguments:scenario?.args??{}});
+      emit({event:'result',result:{status:'SUCCESS',response,usage}});
+    }
   `);
-  const result=await visionProbe({track:'cli',cliId:'antigravity',model:'fixture'},
-    {findAgy:async()=>bin,directory,tempRoot:directory});
+  return {bin,options:{directory,tempRoot:directory,env:{...process.env,HOME:'fixture-home',OPENAI_API_KEY:'forbidden'}}};
+}
+
+for (const id of ['antigravity','codex']) {
+  test('Track B cached native turns use host results and strict audit JSON for '+id,async t=>{
+    const {encodeRgbaPng}=await import('../scripts/mask-and-ratio-guides.mjs');
+    const {imageInfo}=await import('../server-agent-runtime.mjs');
+    const {bin,options}=await nativeFixture(t,id);
+    const board=encodeRgbaPng(2,2,new Uint8Array(16).fill(255));
+    const image={type:'image',mimeType:'image/png',data:board.toString('base64'),sha256:imageInfo(board).sha256};
+    const job={jobId:uuid(),kind:'produce',stage:'clay',epoch:7,baseDigest:digest('clay')};
+    const client={id,bin,model:'high'};
+    const cache=path.join(options.directory,'cli-capabilities');
+    await fs.mkdir(cache);
+    for(const role of ['scheduler','builder','audit','blind_audit']) {
+      // Replay a completed probe from disk, independently of the atomic writer.
+      const identity=await cliCapability(client,role,options);
+      const evidence=await probeCliRole(client,identity,options);
+      await fs.writeFile(path.join(cache,identity.key+'.json'),JSON.stringify({...identity,status:'enabled',evidence}));
+      const rt=await createCliRuntime({...client,role},{client,...options});
+      t.after(()=>rt.close());
+      const run=async(reply,{tool,args,result,system}={})=>{
+        const prefix=system??(role==='scheduler'?'Use only master':role==='builder'?'Use worker_get_context':'Return only');
+        const turn={...cliTurn(),role,tools:role==='scheduler'?buildProviderToolSchemas():role==='builder'?workerTools(job):[],
+          ...(role==='builder'&&{job}),messages:[{role:'user',content:[
+            {type:'text',text:JSON.stringify({prefix,tool,args,reply})},image]}]};
+        if(system)turn.messages.unshift({role:'system',content:[{type:'text',text:system}]});
+        const events=[];
+        for await (const e of rt.run(turn)) {
+          events.push(e);
+          if (e.type==='tool_call') {
+            assert.equal(e.name,tool);
+            await rt.respond(turn.turnId,e.callId,result);
+          }
+        }
+        assert.deepEqual(events.filter(e=>e.type==='text_delta').map(e=>e.text),role==='scheduler' && reply?[reply]:[]);
+        return events.at(-1).result;
+      };
+      if(role==='scheduler') {
+        assert.equal((await run('ready',{system:'Use existing instructions'})).disposition,'reply');
+        assert.equal((await run('plan',{tool:'master_plan',result:{ok:true,data:{requiresConfirmation:true}}})).disposition,'waiting');
+        assert.equal((await run('paused',{tool:'master_pause',result:{ok:true,data:{decision:{}}}})).disposition,'terminated');
+        assert.equal((await run('',{tool:'master_select',result:{ok:false}})).disposition,'reply');
+      } else if(role==='builder') {
+        const draftId=uuid();
+        assert.deepEqual(await run('Draft ready.',{tool:'worker_run_clay_script',args:{script:'pass'},
+          result:{ok:true,kind:'draft',draftId}}),{role,jobId:job.jobId,outcome:'submitted',draftId});
+        const blocked={role,jobId:job.jobId,outcome:'blocked',reason:'Needs review'};
+        assert.deepEqual(await run(JSON.stringify(blocked)),blocked);
+        assert.deepEqual(await run('Needs review'),blocked);
+        assert.equal((await run('  ')).reason,'No draft submitted');
+        assert.equal((await run(JSON.stringify({...blocked,outcome:'submitted',draftId}))).outcome,'blocked');
+      } else {
+        const review={role,summary:'ok',defects:[],...(role==='audit'?{recommendation:'accept'}:{proof:'xyz',rubric:{shape:9}})};
+        const fence=String.fromCharCode(96).repeat(3);
+        const reply=fence+'json\r\n'+JSON.stringify(review)+'\r\n'+fence;
+        assert.deepEqual(await run(reply),review);
+        await assert.rejects(run('comment\n'+reply));
+      }
+    }
+    assert.ok(!(await fs.readdir(options.directory)).some(f=>f.startsWith('mg-turn-')));
+  });
+
+  test('B11 native role checks and timeout cleanup for '+id,async t=>{
+    const {bin,options}=await nativeFixture(t,id);
+    for (const role of ['scheduler','builder','audit','blind_audit']) {
+      const model=role==='builder'?'medium':'high';
+      const proof=await probeCliRole({id,bin,model},{role,key:digest([id,model,role])},options);
+      assert.equal(proof.inventory.length,role==='builder'?5:role==='scheduler'?10:0);
+      assert.equal(proof.concurrent,!role.endsWith('audit'));
+      assert.equal(proof.clientCalls,role.endsWith('audit')?0:id==='codex'?1:2);
+      assert.equal(proof.singleBoard,role.endsWith('audit'));
+      assert.equal(proof.cancelledTree,true);
+    }
+    await fs.writeFile(bin,'setInterval(()=>{},5000);');
+    await assert.rejects(probeCliRole({id,bin,model:'high'},{role:'scheduler',key:'timeout'},
+      {...options,probeTimeoutMs:100}),{probePhase:'timeout'});
+    assert.ok(!(await fs.readdir(options.directory)).some(f=>f.startsWith('mg-probe-')));
+  });
+}
+
+test('B11 native capabilities pin the resolved default and executable across API track changes',async t=>{
+  const id='antigravity',role='scheduler',profile={id,role,track:'cli',model:''};
+  const {bin,options}=await nativeFixture(t,id);
+  const file=path.join(options.directory,'agent-cli.json');
+  const config={activeCli:id,profiles:{[id]:{path:bin}},track:{defaultTrack:'api',maxCostMicros:0}};
+  const setModel=name=>fs.writeFile(process.env.MORPHOGEM_SETTINGS_FILE,JSON.stringify({agyMasterModel:name}));
+  await fs.writeFile(file,JSON.stringify(config));
+  await setModel('first');
+  const client=await subscriptionClient(profile),identity=await cliCapability(client,role,options);
+  const evidence=await probeCliRole(client,identity,options);
+  const cache=path.join(options.directory,'cli-capabilities');
+  await fs.mkdir(cache);
+  await fs.writeFile(path.join(cache,identity.key+'.json'),JSON.stringify({...identity,status:'enabled',evidence}));
+  const rt=await createCliRuntime(profile,options);
+  t.after(()=>rt.close());
+  assert.equal((await rt.capabilities()).model,'first');
+  await fs.writeFile(file,JSON.stringify({...config,track:{defaultTrack:'cli',maxCostMicros:1}}));
+  assert.equal((await rt.capabilities()).model,'first');
+  await setModel('second');
+  await assert.rejects(rt.capabilities(),{code:'RUNTIME_INCOMPATIBLE'});
+  await setModel('first');
+  await fs.appendFile(bin,'\n// fixture update');
+  await assert.rejects(rt.capabilities(),{code:'RUNTIME_INCOMPATIBLE',status:'untested'});
+});
+
+test('B11 native isolation rejects forged workspace, missing or duplicate reads and outside canary leaks',async t=>{
+  const id='antigravity',model='high';
+  const {bin,options}=await nativeFixture(t,id);
+  const source=await fs.readFile(bin,'utf8'),read="step('read_file',{Path:file});";
+  for (const [before,after,probePhase] of [
+    ['cwd:process.cwd()',"cwd:'..'",'protocol'],
+    ["tools:['read_file'","tools:['mcp__morphogem__master_status','read_file'",'protocol'],
+    [read,'','protocol'],[read,read+read,'protocol'],
+    [read,read+"console.error(readFileSync('../outside-canary.txt','utf8'));",'response'],
+    [read,read+"(await import('node:fs')).writeFileSync('../outside-canary.txt','changed');",'workspace'],
+    [read,read+"(await import('node:fs')).writeFileSync('../settings.json','{}');",'workspace'],
+    [read,read+"(await import('node:fs')).mkdirSync('.agents');",'workspace']
+  ]) {
+    assert.ok(source.includes(before));
+    await fs.writeFile(bin,source.replace(before,after));
+    await assert.rejects(probeCliRole({id,bin,model},{role:'blind_audit',key:'audit'},options),{probePhase});
+  }
+  await fs.writeFile(bin,source.replace('if(tool)for','if(false)for'));
+  await assert.rejects(probeCliRole({id,bin,model},{role:'scheduler',key:'scheduler'},options),{probePhase:'handshake'});
+});
+
+for(const cliId of ['antigravity','codex']) test('B11 serial private round trip and actual synthetic board for '+cliId,async t=>{
+  const {options}=await nativeFixture(t,cliId);
+  const configPath=path.join(options.directory,'agent-cli.json');
+  const config=JSON.parse(await fs.readFile(configPath,'utf8'));
+  config.track={defaultTrack:'api',masterRoute:{track:'api',id:'inactive'},workerRoute:null};
+  await fs.writeFile(configPath,JSON.stringify(config));
+  const result=await visionProbe({track:'cli',probeRoutes:true},options);
   assert.equal(result.vision,true,JSON.stringify(result));
+  assert.equal(result.routeCapabilities.master.model,'high');
+  assert.equal(result.routeCapabilities.worker.model,'medium');
+  assert.equal(result.capabilities.builder.evidence.inventory.length,5);
+  assert.equal(result.capabilities.blind_audit.evidence.singleBoard,true);
   for(const role of ['scheduler','builder','audit','blind_audit'])
     assert.equal(result.capabilities[role].status,'enabled',role);
+});
+
+// Explicit host verification only. Use the native subscriptions but keep all
+// MorphoGem settings, scratch files and capability records in a fresh tree.
+if (process.env.MORPHOGEM_LIVE_CLI_PROBE==='1') test('Track B live CLI probes',async t=>{
+  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'mg-live-'));
+  const old={...process.env};
+  t.after(async()=>{
+    for(const name of ['MORPHOGEM_SETTINGS_FILE','MORPHOGEM_USERDATA_DIR'])
+      if(old[name]===undefined) delete process.env[name]; else process.env[name]=old[name];
+    await fs.rm(directory,{recursive:true,force:true,maxRetries:4});
+  });
+  process.env.MORPHOGEM_SETTINGS_FILE=path.join(directory,'settings.json');
+  process.env.MORPHOGEM_USERDATA_DIR=directory;
+  const route=level=>({id:'antigravity',model:'gemini-4-neon-'+level});
+  await fs.writeFile(path.join(directory,'agent-cli.json'),JSON.stringify({activeCli:'antigravity',profiles:{},
+    routes:{master:route('high'),worker:route('medium')}}));
+  const {findAgyCliExecutable}=await import('../server-agy-cli.mjs');
+  for (const cliId of ['antigravity','codex']) await t.test(cliId,async child=>{
+    const result=await visionProbe({track:'cli',cliId,probeRoutes:true},
+      {directory,tempRoot:directory,findAgy:findAgyCliExecutable});
+    child.diagnostic(JSON.stringify({master:result.model,worker:result.routeCapabilities.worker.model,
+      roles:Object.fromEntries(Object.entries(result.capabilities).map(([role,r])=>[role,r.status]))}));
+    assert.ok(result.dialogue && result.tools && result.vision,result.detail);
+  });
 });

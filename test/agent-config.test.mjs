@@ -5,7 +5,10 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import {startMorphoGemServer} from '../server.mjs';
-import {activeAgent,agentEnvironment,agentInvocation,cliConfig} from '../server-agent-config.mjs';
+import {activeAgent,agentEnvironment,agentInvocation,cliConfig,subscriptionClient,cliCapability,resolveCliRoutes} from '../server-agent-config.mjs';
+import {buildProviderToolSchemas} from '../scripts/master-schema.mjs';
+import {createMockAgentRuntime} from '../server-agent-runtime.mjs';
+import {createMasterLedger} from '../server-master-ledger.mjs';
 import {createAgySessionManager} from '../server-agy-cli.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
 import {aiKeys} from '../server-ai-keys.mjs';
@@ -23,6 +26,111 @@ async function temp(t) {
   return dir;
 }
 const noAgy = async()=>null;
+
+test('CLI defaults resolve system and local root settings after route and profile overrides',async t=>{
+  const dir=await temp(t);
+  const old=process.env.CODEX_HOME;
+  process.env.CODEX_HOME=dir;
+  t.after(()=>{if(old===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=old;});
+  await fs.writeFile(path.join(dir,'config.toml'),'model = "native" # root\n[profiles.secondary]\nmodel = "other"');
+  await fs.writeFile(process.env.MORPHOGEM_SETTINGS_FILE,JSON.stringify({agyMasterModel:'high',agyWorkerModel:'medium',agyModel:'base'}));
+  const model=async (id,role,model='')=>(await subscriptionClient({id,role,model},noAgy)).model;
+  assert.equal(await model('antigravity','scheduler'),'high');
+  assert.equal(await model('antigravity','builder'),'medium');
+  assert.equal(await model('codex','audit'),'native');
+  await fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({profiles:{codex:{model:'profile'}},
+    routes:{worker:{id:'codex',model:'worker'}}}));
+  assert.equal(await model('codex','scheduler'),'profile');
+  assert.equal(await model('codex','builder'),'worker');
+  assert.equal(await model('codex','builder','explicit'),'explicit');
+  await fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({activeCli:'antigravity',profiles:{},
+    track:{defaultTrack:'api',masterRoute:{track:'api',id:'other'},workerRoute:{track:'cli',id:'codex',model:'override'}},
+    routes:{master:{id:'antigravity'},worker:{id:'codex',model:'saved'}}}));
+  const {master,worker}=await resolveCliRoutes();
+  assert.deepEqual([master.model,worker.model],['high','override']);
+  assert.equal((await subscriptionClient(master,noAgy)).model,'high');
+  assert.equal((await subscriptionClient(worker,noAgy)).model,'override');
+});
+
+test('master status refreshes the same untested task after disabled and successful probes without launching the client',async t=>{
+  const dir=await temp(t),bin=path.join(dir,'client.mjs'),invoked=path.join(dir,'invoked');
+  await fs.writeFile(bin,'import fs from "node:fs";fs.writeFileSync('+JSON.stringify(invoked)+',"started");');
+  await fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({activeCli:'antigravity',profiles:{antigravity:{path:bin}}}));
+  await fs.writeFile(process.env.MORPHOGEM_SETTINGS_FILE,JSON.stringify({agyMasterModel:'fixture'}));
+  const project=createNewProject(),active={id:project.id,directory:dir,path:path.join(dir,'test.mgem')};
+  await fs.writeFile(active.path,(await packProject(project)).bytes);
+  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})}});
+  t.after(()=>mgr.close());
+  const run=()=>mgr.runMasterSession({userMessage:'hello',blenderAgent:true,locale:'en'});
+  const status=()=>mgr.handleMasterRequest({method:'GET',headers:{host:'localhost'},socket:{remoteAddress:'127.0.0.1'}},{},
+    '/api/master/status',new URL('http://localhost/api/master/status'),(code,body)=>{assert.equal(code,200);return body;});
+  const initial=await run();
+  assert.equal(initial.goalRoundsRan,0);
+  assert.match(initial.session.lastError,/MCP.*CLI · API Keys/);
+  const before=await status();
+  assert.equal(before.runtimeSummary.capabilityStatus,'untested');
+  const agent=await subscriptionClient({id:'antigravity'},noAgy);
+  await cliCapability(agent,'scheduler',{directory:dir,probe:()=>null});
+  assert.equal((await status()).runtimeSummary.capabilityStatus,'disabled');
+  assert.match((await run()).session.lastError,/disabled.*CLI · API Keys/);
+  await cliCapability(agent,'scheduler',{directory:dir,probe:({key})=>({
+    key,probeId:crypto.randomUUID(),vision:'blocks',inventory:buildProviderToolSchemas().map(t=>t.name),
+    nativeLogin:true,emptySession:true,noMemory:true,noPlugins:true,noHooks:true,noInstructions:true,otherMcpOff:true,
+    readDenied:true,searchDenied:true,writeDenied:true,shellDenied:true,browserDenied:true,cancelledTree:true,
+    usageBound:true,modelMatched:true,privateRoundTrip:true,concurrent:true
+  })});
+  const after=await status();
+  assert.equal(after.taskId,before.taskId);
+  assert.equal(after.runtimeSummary.visionTested,true);
+  assert.equal(after.runtimeSummary.capabilityStatus,'enabled');
+  await fs.writeFile(process.env.MORPHOGEM_SETTINGS_FILE,JSON.stringify({agyMasterModel:'changed'}));
+  assert.equal((await status()).runtimeSummary.capabilityStatus,'untested');
+  await fs.writeFile(process.env.MORPHOGEM_SETTINGS_FILE,JSON.stringify({agyMasterModel:'fixture'}));
+  assert.equal((await status()).runtimeSummary.visionTested,true);
+  await fs.appendFile(bin,'\n// new version');
+  assert.equal((await status()).runtimeSummary.visionTested,false);
+  await assert.rejects(fs.stat(invoked),{code:'ENOENT'});
+});
+
+test('resumeTaskId consumes one pending message after status refresh and replays without a new decision',async t=>{
+  const dir=await temp(t),project=createNewProject(),active={id:project.id,directory:dir,path:path.join(dir,'test.mgem')};
+  await fs.writeFile(active.path,(await packProject(project)).bytes);
+  const runtime=createMockAgentRuntime([[{type:'start'},{type:'text_delta',text:'done'},
+    {type:'usage',inputTokens:2,outputTokens:1,costMicros:0},
+    {type:'end',reason:'stop',result:{role:'scheduler',text:'done',disposition:'reply'}}]],{track:'cli'});
+  let enabled=false;
+  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},masterOptions:{
+    modelUpperBound:()=>({tokens:262144,costMicros:0}),runtimeFactory:()=>{
+    if (!enabled) throw Object.assign(Error('Unverified CLI role'),{status:'untested'});
+    return runtime;
+  }}});
+  t.after(()=>mgr.close());
+  const run=params=>mgr.runMasterSession({blenderAgent:true,...params});
+  const first=await run({userMessage:'original'});
+  assert.equal(first.goalStatus,'runtime_incompatible');
+  const resumeTaskId=first.taskId;
+  const ledger=createMasterLedger({projectDir:dir,projectId:active.id,taskId:resumeTaskId,existingOnly:true});
+  const pending=await ledger.state();
+  assert.equal(pending.wakeQueue.filter(w=>w.status==='pending').length,1);
+  await assert.rejects(run({resumeTaskId:'invalid'}),{code:'INVALID_REQUEST'});
+  await assert.rejects(run({resumeTaskId:crypto.randomUUID()}),{code:'SCOPE_DENIED'});
+  enabled=true;
+  const status=await mgr.handleMasterRequest({method:'GET',headers:{host:'localhost'},socket:{remoteAddress:'127.0.0.1'}},{},
+    '/api/master/status',new URL('http://localhost/api/master/status'),(code,body)=>{assert.equal(code,200);return body;});
+  assert.equal(status.runtimeSummary.visionTested,true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal((await ledger.state()).wakeQueue[0].status,'pending');
+  const resumed=await run({resumeTaskId});
+  assert.equal(resumed.goalRoundsRan,1);
+  assert.equal(resumed.session.lastResponse,'done');
+  const replay=await run({resumeTaskId,userMessage:'duplicate'});
+  assert.equal(replay.goalRoundsRan,0);
+  assert.equal(runtime.turns.length,1);
+  assert.deepEqual(replay.session.logs.filter(l=>l.kind==='user').map(l=>l.text),['original']);
+  const settled=await ledger.state();
+  assert.deepEqual(settled.messages,pending.messages);
+  assert.deepEqual(settled.wakeQueue.map(w=>w.status),['consumed']);
+});
 
 test('configuration endpoint stays local, filters unknown actions, has no account data and protects keys', async t=>{
   const dir = await temp(t);

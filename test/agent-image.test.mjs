@@ -5,12 +5,78 @@ import path from 'node:path';
 import os from 'node:os';
 import {createServer} from 'node:http';
 import {aiKeys} from '../server-ai-keys.mjs';
-import {capacityError,generateImage} from '../scripts/agent-image.mjs';
+import {capacityError,generateImage,productionImageChannel} from '../scripts/agent-image.mjs';
+import {useTestVault} from './agent-key-flow.test.mjs?fixture';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 
 test('capacity diagnostics distinguish transport errors from incidental numbers',()=>{
   for (const input of [{status:429},{code:503},'transport error (Unavailable, HTTP 503)','unexpected status 429 Too Many Requests','RESOURCE_EXHAUSTED','quota exceeded','额度不足',"You've hit your usage limit"]) assert.ok(capacityError(input));
   for (const input of [{status:401,message:'quota exceeded'},'HTTP 403','HTTP 500','file 429.png','request_id=503','timeout','quota remaining','content blocked']) assert.equal(capacityError(input),'');
+});
+
+test('production image preflight checks the configured order and cancellation stops host failover',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-host-images-'));
+  const old={...process.env};
+  t.after(async()=>{
+    for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k];
+    Object.assign(process.env,old);
+    await fs.rm(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  process.env.MORPHOGEM_SETTINGS_FILE=path.join(dir,'settings.json');
+  delete process.env.MORPHOGEM_IMAGE_TURN;
+  useTestVault(t);
+  const bin=path.join(dir,'image.mjs'),manifest=path.join(dir,'request.json');
+  await fs.writeFile(bin,'process.exit(1)');
+  await fs.writeFile(manifest,JSON.stringify({prompt:'portrait',output:'host.png'}));
+  const profiles={codex:{path:bin},antigravity:{path:path.join(dir,'absent.mjs')}};
+  const configure=images=>fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({profiles,images,activeCli:'codex'}));
+  await configure(['cli:codex']);
+  const cli=await productionImageChannel();
+  assert.equal(cli.id,'codex');
+  assert.ok(!JSON.stringify(cli).includes(bin));
+  await configure(['cli:antigravity','api:gemini_image']);
+  await assert.rejects(productionImageChannel(),{code:'PROVIDER_UNAVAILABLE'});
+  await aiKeys('save',{id:'gemini_image',enabled:true,apiKey:'fake-gemini'});
+  assert.equal((await productionImageChannel()).id,'gemini_image');
+  await configure(['api:openai_image','cli:codex','api:gemini_image']);
+  assert.equal((await productionImageChannel()).id,'codex');
+  await aiKeys('save',{id:'openai_image',enabled:true,apiKey:'fake-openai'});
+  await configure(['cli:antigravity','api:openai_image','api:gemini_image']);
+  const controller=new AbortController(),calls=[];
+  const host={root:dir,signal:controller.signal};
+  t.mock.method(globalThis,'fetch',async(url,{signal})=>{
+    calls.push(url.includes('generateContent')?'gemini':'openai');
+    if(calls.length===1) return new Response('',{status:429});
+    controller.abort();
+    signal.throwIfAborted();
+  });
+  await assert.rejects(generateImage('configured',manifest,host),{name:'AbortError'});
+  assert.deepEqual(calls,['openai','gemini']);
+  await assert.rejects(generateImage('configured',manifest,host),{name:'AbortError'});
+  assert.equal(calls.length,2);
+  await assert.rejects(fs.stat(path.join(dir,'host.png')),{code:'ENOENT'});
+
+  const attempts=[],settled=[],statuses=[503,429,429];
+  globalThis.fetch.mock.mockImplementation(async()=>{
+    assert.equal(attempts.length,settled.length+1);
+    return new Response('',{status:statuses.shift()});
+  });
+  const metered={root:dir,effect:async(kind,send)=>{
+    attempts.push(kind);
+    const {value}=await send();
+    settled.push([value.channel,value.reason]);
+    return value;
+  }};
+  await assert.rejects(generateImage('configured',manifest,metered),/failed: 429/);
+  assert.deepEqual(attempts,['api','api','api']);
+  assert.deepEqual(settled,[['openai_image','503'],['openai_image','429'],['gemini_image','429']]);
+  await configure(['api:openai_image']);
+  statuses.push(401);
+  await assert.rejects(generateImage('configured',manifest,metered),/HTTP 401/);
+  assert.deepEqual(settled.at(-1),['openai_image','failed']);
+  await assert.rejects(generateImage('configured',manifest,{root:dir,effect:async()=>{
+    throw Object.assign(Error('APPROVAL_REQUIRED'),{code:'APPROVAL_REQUIRED'});
+  }}),{code:'APPROVAL_REQUIRED'});
 });
 
 test('image process uses CLI login first, then at most one matching configured image API',async t=>{
@@ -100,6 +166,7 @@ test('image process uses CLI login first, then at most one matching configured i
 });
 
 test('explicit image routes use only selected profiles and advance only on confirmed capacity failures',async t=>{
+  useTestVault(t);
   const dir = await fs.mkdtemp(path.join(os.tmpdir(),'mg-image-routes-'));
   const env = {...process.env};
   t.after(async()=>{
@@ -120,18 +187,31 @@ test('explicit image routes use only selected profiles and advance only on confi
     let input=''; for await (const chunk of process.stdin) input+=chunk;
     const id=process.argv[2]==='exec'?'codex':'antigravity';
     if (id==='antigravity') {
+      if (!process.argv.includes('--no-server') || !process.argv.includes('--disable-slash-commands')) process.exit(1);
       const text=JSON.parse(input).message.content;
       if (!text.includes('built-in image-generator') || !text.includes('Do not inspect or invoke MCP')) process.exit(1);
-    }
+    } else if (process.argv.indexOf('approval_policy="never"')<=process.argv.indexOf('--ignore-user-config')) process.exit(1);
     if (process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY ||
         process.argv[process.argv.indexOf('--model')+1]!==id+'-model' ||
         !(await fs.readFile('ref0.png')).equals(Buffer.from('${png.toString('base64')}','base64'))) process.exit(1);
     await fs.appendFile(process.env.CODEX_HOME+'/calls',id+' ');
-    if (process.env[id+'_ERROR']==='denied') {
+    const mode=process.env[id+'_ERROR']??await fs.readFile(process.env.CODEX_HOME+'/mode','utf8');
+    if(id==='codex' && mode==='success') {
+      const thread_id=crypto.randomUUID(),dir=process.env.CODEX_HOME+'/generated_images/'+thread_id;
+      await fs.mkdir(dir,{recursive:true});
+      await fs.copyFile('ref0.png',dir+'/generated.png');
+      console.log(JSON.stringify({type:'thread.started',thread_id}));
+      process.exit(0);
+    }
+    if(id==='codex' && mode==='wait') {
+      await fs.writeFile(process.env.CODEX_HOME+'/started',String(process.pid));
+      await new Promise(resolve=>setTimeout(resolve,15000));
+    }
+    if (mode==='denied') {
       console.log(JSON.stringify({event:'init',init:{conversation_id:'430176b0-6a62-47b2-8366-44fb35194a1b'}}));
       console.log(JSON.stringify({event:'step_update',step_update:{tool_info:{error:{message:'permission check failed for mcp: user denied permission'}}}}));
       console.log(JSON.stringify({event:'result',result:{status:'ERROR',response:'HTTP 503'}}));
-    } else console.log(JSON.stringify({type:'turn.failed',error:{message:process.env[id+'_ERROR']}}));`);
+    } else console.log(JSON.stringify({type:'turn.failed',error:{message:mode}}));`);
   const profiles = Object.fromEntries(['codex','antigravity'].map(id=>[id,{path:bin,model:id+'-model'}]));
   await aiKeys('save',{id:'openai_image',enabled:true,apiKey:'fake-openai'});
   await aiKeys('save',{id:'gemini_image',enabled:true,apiKey:'fake-gemini'});
@@ -148,12 +228,15 @@ test('explicit image routes use only selected profiles and advance only on confi
     return Response.json(gemini ? {candidates:[{content:{parts:[{inlineData:{data}}]}}]} : {data:[{b64_json:data}]});
   });
   let n = 0;
-  async function run(images,responses,id='configured') {
+  async function run(images,responses,id='configured',host=null) {
     await fs.writeFile(log,'');
+    if (host) await fs.writeFile(path.join(dir,'mode'),process.env.codex_ERROR);
     statuses.splice(0,statuses.length,...responses);
-    await fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({activeCli:'claude',profiles,images}));
+    const configured=host?{...profiles,codex:{...profiles.codex,providerId:'stale-key-binding',model:'unused'}}:profiles;
+    await fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({activeCli:'claude',profiles:configured,images,
+      ...(host && {routes:{master:{id:'codex',model:'codex-model'}}})}));
     await fs.writeFile(manifest,JSON.stringify({prompt:'portrait',references:['source.png'],output:`out${++n}.png`}));
-    return generateImage(id,manifest);
+    return generateImage(id,manifest,host);
   }
   const calls = async()=> (await fs.readFile(log,'utf8')).trim();
   const apis = ['api:openai_image','api:gemini_image'];
@@ -165,6 +248,31 @@ test('explicit image routes use only selected profiles and advance only on confi
   await assert.rejects(run(['cli:antigravity',...apis],[]),/native image generation unavailable/);
   assert.equal(await calls(),'antigravity');
   process.env.antigravity_ERROR='HTTP 503';
+  process.env.codex_ERROR='quota exceeded';
+  const kinds=[];
+  const host={root:dir,signal:new AbortController().signal,effect:async(kind,send)=>{
+    kinds.push(kind);
+    return (await send()).value;
+  }};
+  assert.equal((await run(['cli:codex','api:gemini_image'],[200],'configured',host)).channel,'gemini_image');
+  assert.deepEqual(kinds.splice(0),['cli','api']);
+  assert.equal(await calls(),'codex gemini');
+  await assert.rejects(run(['cli:codex'],[],'configured',host),/quota/);
+  assert.deepEqual(kinds.splice(0),['cli']);
+  assert.equal(await calls(),'codex');
+  process.env.codex_ERROR='success';
+  assert.equal((await run(['cli:codex'],[],'configured',host)).channel,'codex');
+  assert.deepEqual(kinds.splice(0),['cli']);
+  assert.equal(await calls(),'codex');
+  process.env.codex_ERROR='wait';
+  const stop=new AbortController();
+  const cancelled=assert.rejects(run(['cli:codex',...apis],[],'configured',{root:dir,signal:stop.signal}),{name:'AbortError'});
+  const started=path.join(dir,'started');
+  for(let i=0;i<200 && !await fs.stat(started).catch(()=>null);i++) await new Promise(r=>setTimeout(r,25));
+  stop.abort();
+  await cancelled;
+  assert.ok((await fs.stat(started)).isFile());
+  assert.equal(await calls(),'codex');
   process.env.codex_ERROR='quota exceeded';
   // An empty image order must still honor the saved CLI path and model, not the wrong ambient binary.
   assert.equal((await run(null,[200],'codex')).channel,'openai_image');
@@ -190,6 +298,7 @@ test('explicit image routes use only selected profiles and advance only on confi
 });
 
 test('nested antigravity brain paths and multiline 503 retries preserve failover',async t=>{
+  useTestVault(t);
   const dir = await fs.mkdtemp(path.join(os.tmpdir(),'mg-image-nested-'));
   const env = {...process.env};
   t.after(async()=>{
@@ -210,7 +319,7 @@ test('nested antigravity brain paths and multiline 503 retries preserve failover
     const countFile = path.join(${JSON.stringify(dir)},'attempt-count');
     const c = Number(await fs.readFile(countFile,'utf8').catch(()=>'0')) + 1;
     await fs.writeFile(countFile,String(c));
-    const mode = process.env.NESTED_MODE;
+    const mode = process.env.NESTED_MODE??await fs.readFile(path.join(process.env.CODEX_HOME,'mode'),'utf8');
     console.log(JSON.stringify({event:'init',init:{conversation_id:${JSON.stringify(outerId)}}}));
     if (mode === 'nested_ok') {
       const target = path.join(${JSON.stringify(nestedBrain)},'gen.png');
@@ -250,18 +359,22 @@ test('nested antigravity brain paths and multiline 503 retries preserve failover
     images:['cli:antigravity','api:gemini_image'],
   }));
 
-  process.env.NESTED_MODE = 'nested_ok';
+  await fs.writeFile(path.join(dir,'mode'),'nested_ok');
   const m1 = path.join(dir,'r1.json');
   await fs.writeFile(m1,JSON.stringify({prompt:'view',references:['source.png'],output:'o1.png'}));
-  const r1 = await generateImage('configured',m1);
+  assert.equal((await productionImageChannel()).id,'antigravity');
+  const r1 = await generateImage('configured',m1,{root:dir,signal:new AbortController().signal});
   assert.equal(r1.channel,'antigravity');
 
   await fs.rm(path.join(nestedBrain,'gen.png'),{force:true});
   await fs.writeFile(path.join(dir,'attempt-count'),'0');
-  process.env.NESTED_MODE = '503_then_empty';
+  await fs.writeFile(path.join(dir,'mode'),'503_then_empty');
   const m2 = path.join(dir,'r2.json');
   await fs.writeFile(m2,JSON.stringify({prompt:'view',references:['source.png'],output:'o2.png'}));
-  const r2 = await generateImage('configured',m2);
+  const attempts=[];
+  const r2 = await generateImage('configured',m2,{root:dir,signal:new AbortController().signal,
+    effect:async(kind,send)=>{attempts.push(kind);return (await send()).value;}});
+  assert.deepEqual(attempts,['cli','cli','api']);
   assert.equal(r2.channel,'gemini_image');
 
   process.env.NESTED_MODE = '429_then_401';
