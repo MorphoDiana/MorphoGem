@@ -1745,7 +1745,16 @@ app.whenReady().then(async () => {
         if (!workbenchView.webContents.isLoading()) resolve();
         else workbenchView.webContents.once('did-finish-load', resolve);
       });
-      await new Promise(r => setTimeout(r, 350));
+      // Session restore and workshop drafts can finish after did-finish-load.
+      // Synthetic clicks bypass the inert body, so wait for the editor first.
+      await workbenchView.webContents.executeJavaScript(`(async () => {
+        const deadline = Date.now() + 15000;
+        while (document.body.inert || !document.querySelector('#ngNodesLayer .ng-node') ||
+               !document.querySelector('#agyFollowupForm .agent-reference input')) {
+          if (Date.now() >= deadline) throw Error('Workbench did not finish starting');
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+      })()`);
       const uaCheck = await tripoView.webContents.executeJavaScript('({ ua: navigator.userAgent, webdriver: navigator.webdriver, w: window.innerWidth, h: window.innerHeight })');
       const wbCheck = await workbenchView.webContents.executeJavaScript(`(() => {
         const ws = document.getElementById('nodeGraphWorkspace');
