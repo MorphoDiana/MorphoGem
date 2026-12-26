@@ -4,7 +4,7 @@ import fsSync from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {normalizePlacementScale} from './agent-artifacts.mjs';
 import {digest, guard, matchesDefinition, publicError} from './master-schema.mjs';
-import {activeTime, debit, effectiveParallel, reserveBudget, settleBudget} from '../server/server-master-ledger.mjs';
+import {activeTime, debit, effectiveParallel, reserveBudget, settleWorkerBudget} from '../server/server-master-ledger.mjs';
 import {
   atomicWriteUnlocked,
   atomicWriteWithToken,
@@ -1049,8 +1049,9 @@ export function claimJob(s,token,{settings={},availableSlots=8,stageLimit=Infini
   guard(used.parallel<effectiveParallel(limit,settings,8) && availableSlots>0,'BUSY');
   const key=stageKey(job.partId,job.stage)+(job.kind==='audit_only'?':audit':'');
   const attempts=used.attempts[key] || 0;
-  guard(attempts<Math.min(limit.maxAttemptsPerStage,settings.maxIterations ?? Infinity,stageLimit) &&
-    used.activeMs<limit.maxActiveMs && used.jobs<s.meter.limit.maxJobs,'BUDGET_EXHAUSTED');
+  guard(attempts<Math.min(limit.maxAttemptsPerStage,settings.maxIterations ?? Infinity,stageLimit),
+    'BUDGET_EXHAUSTED','stage_attempts');
+  guard(used.activeMs<limit.maxActiveMs && used.jobs<limit.maxJobs,'BUDGET_EXHAUSTED');
   reserveBudget(s,job.jobId,job.upperBound);
   debit(s,{jobs:1,parallel:1});
   used.attempts[key]=attempts+1;
@@ -1097,22 +1098,9 @@ export function settleJob(s,token,result,{now=performance.now()}={}) {
     (audit ? head.id!==job.sourceId || head.digest!==s.heads[job.sourceId]?.digest : !!s.heads[head.id]) ||
     (job.kind==='mirror' && result.mirroredFrom!==job.sourceId))) code='LINEAGE_INVALID';
   if (!code && audit && result.missingAudit) code='AUDIT_MISSING';
-  try {
-    settleBudget(s,job.jobId,result.usage || {},code==='OUTCOME_UNKNOWN');
-  } catch (e) {
-    // settleBudget validates before moving any counters. Do not leave a completed
-    // worker marked as running if its terminal usage exceeds its remaining ticket.
-    if (e.code!=='BUDGET_EXHAUSTED') throw e;
-    const {amount}=s.reservations[job.jobId];
-    const covered={},excess={};
-    for (const [key,n] of Object.entries(result.usage)) {
-      if (!['images','modelRequests','tokens','toolCalls','costMicros','tripoCalls'].includes(key) ||
-          !Number.isSafeInteger(n) || n<0) throw e;
-      covered[key]=Math.min(n,amount[key]??0);
-      if (n>covered[key]) excess[key]=n-covered[key];
-    }
+  const excess=settleWorkerBudget(s,job.jobId,result.usage || {},code==='OUTCOME_UNKNOWN');
+  if (excess) {
     job.budgetOverrun=excess;
-    settleBudget(s,job.jobId,covered,code==='OUTCOME_UNKNOWN');
     if (code!=='OUTCOME_UNKNOWN') code='BUDGET_EXHAUSTED';
   }
   s.meter.used.parallel--;

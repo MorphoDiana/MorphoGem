@@ -32,7 +32,7 @@ function consoleFixture(probe = () => new Promise(noop), hooks = {}, locale = 'e
   const src = source('agy-sessions-ui');
   const ui = vm.runInNewContext(src.slice(src.indexOf('export function')).replace('export function', 'function') + '\ninitAgySessionsUI(hooks)', ctx);
   ui.openDrawer('master');
-  return {ui, $: ctx.select, emit: payload => stream.onmessage({data: JSON.stringify({stage: 'master', ...payload})})};
+  return {ui, ctx, $: ctx.select, emit: payload => stream.onmessage({data: JSON.stringify({stage: 'master', ...payload})})};
 }
 
 test('unified AI console removes sub-session tabs, Goal controls and mode switcher, and sends hybrid requests directly', async () => {
@@ -66,12 +66,13 @@ test('budget errors explain the applicable limit without a CLI settings shortcut
     assert.equal(log.children[0].children[1].textContent,'CLI · API Keys');
     const en = locale === 'en';
     for (const [issue,expected] of [
+      ['stage',en ? /all production or review attempts/ : /制作或审核次数已用完/],
       ['job',en ? /exceeded its job reservation/ : /单步预留不足/],
       ['task',en ? /remaining task budget/ : /任务剩余额度不足/],
       [null,en ? /task budget and this step/ : /任务总限额和当前作业的单步预留/],
     ]) {
       Object.assign(plane,{taskId:'task',data:{state:'PAUSED',budgetIssue:issue,pendingReasons:['BUDGET_EXHAUSTED'],
-        resumeGate:{kind:'resume',decisionId:null,evidenceDigest:'d'.repeat(64)}}});
+        resumeGate:{kind:'resume',gateId:'44444444-4444-4444-8444-444444444444',decisionId:null,evidenceDigest:'d'.repeat(64)}}});
       error('whole_views · BUDGET_EXHAUSTED');
       assert.equal(log.children[0].children.length,1);
       assert.match(log.children[0].children[0].textContent,/BUDGET_EXHAUSTED/);
@@ -106,6 +107,132 @@ test('automatic banner uses running stages and processed image requests independ
     render();
     assert.equal(banner.hidden,true);
   }
+});
+
+function runningConsole() {
+  const {ctx, ui, $, emit} = consoleFixture();
+  const plane = ui.getMasterPlaneState();
+  const requests = [], timers = new Set();
+  const reply = (seq, jobs, count, stage, taskId = 'first', state = 'RUNNING') => Response.json({
+    ok:true, taskId, seq, revision:seq, data:{state, automaticProduction:true,
+      productionProgress:{stages:[{stage}],imageRequests:count},
+      budget:{limit:{maxJobs:64},used:{jobs},reserved:{}}}
+  });
+  Object.assign(plane,{taskId:'first',data:{state:'RUNNING',automaticProduction:true}});
+  Object.assign(ctx,{
+    setTimeout: fn => { timers.add(fn); return fn; },
+    clearTimeout: fn => timers.delete(fn),
+    fetch(url) {
+      if (!url.startsWith('/api/master/status?')) return new Promise(noop);
+      return new Promise(resolve => requests.push({url,resolve}));
+    },
+  });
+  const frame = (seq,type,state='RUNNING',taskId='first') =>
+    emit({event:'master-event',taskId,seq,revision:seq,state,entry:{type,seq}});
+  function tick() {
+    assert.equal(timers.size,1);
+    const [fn]=timers;
+    timers.delete(fn);
+    return fn();
+  }
+  return {ui,frame,tick,requests,timers,plane,emit,reply,banner:$('#agyRunningBanner')};
+}
+
+test('automatic progress coalesces live SSE bursts and follows concurrent work without rolling back the cursor', async () => {
+  const {frame,tick,requests,timers,plane,reply,banner} = runningConsole();
+  frame(1,'JobReserved');
+  frame(2,'EffectIntent');
+  frame(3,'EffectSettled');
+  const first=tick();
+  assert.equal(requests.length,1);
+  assert.match(requests[0].url,/taskId=first&afterSeq=3/);
+  frame(4,'JobSettled');
+  frame(5,'JobReserved');
+  assert.equal(timers.size,0);
+  requests[0].resolve(reply(3,1,1,'whole_views'));
+  await first;
+  assert.equal(plane.lastCursorSeq,5);
+  assert.match(banner.textContent,/Whole Views.*Jobs used 1\/64.*Image requests processed 1/);
+  const second=tick();
+  frame(6,'EffectSettled');
+  requests[1].resolve(reply(6,2,3,'part_views'));
+  await second;
+  assert.match(banner.textContent,/Part Views.*Jobs used 2\/64.*Image requests processed 3/);
+  assert.equal(plane.seq,6);
+  assert.equal(timers.size,0);
+  assert.equal(requests.length,2);
+});
+
+test('a task change invalidates a slow progress response and a pause cancels scheduled reads', async () => {
+  const {frame,tick,requests,timers,plane,reply,banner} = runningConsole();
+  frame(1,'JobReserved');
+  const old=tick();
+  frame(1,'JobReserved','RUNNING','second');
+  assert.equal(requests.length,2);
+  requests[1].resolve(reply(1,1,0,'part_views','second'));
+  await new Promise(setImmediate);
+  requests[0].resolve(reply(2,9,8,'whole_views'));
+  await old;
+  assert.equal(plane.taskId,'second');
+  assert.match(banner.textContent,/Part Views.*Jobs used 1\/64.*Image requests processed 0/);
+  frame(2,'EffectSettled','RUNNING','second');
+  assert.equal(timers.size,1);
+  frame(3,'JobSettled','PAUSED','second');
+  assert.equal(timers.size,0);
+  requests[2].resolve(reply(3,1,1,'part_views','second','PAUSED'));
+  await new Promise(setImmediate);
+  frame(2,'EffectSettled','RUNNING','second');
+  assert.equal(plane.data.state,'PAUSED');
+  assert.equal(banner.hidden,true);
+  assert.equal(timers.size,0);
+  assert.equal(requests.length,3);
+});
+
+test('an earlier status snapshot cannot undo an automatic job received over SSE', async () => {
+  const {ui,frame,tick,requests,plane,reply,banner}=runningConsole();
+  const pending=ui.refreshMasterStatus();
+  frame(1,'JobReserved');
+  requests[0].resolve(reply(0,0,0,'whole_views','first','READY'));
+  assert.equal(await pending,false);
+  assert.equal(plane.lastCursorSeq,1);
+  const live=tick();
+  requests[1].resolve(reply(1,1,0,'part_views'));
+  await live;
+  assert.match(banner.textContent,/Part Views.*Jobs used 1\/64/);
+});
+
+test('failed progress requests do not poll, and only running automatic jobs schedule reads', async () => {
+  const {frame,tick,requests,timers,plane,emit} = runningConsole();
+  frame(1,'JobReserved');
+  const first=tick();
+  frame(2,'EffectSettled');
+  requests[0].resolve(new Response(null,{status:503}));
+  await first;
+  assert.equal(timers.size,0);
+  frame(3,'JobReserved');
+  assert.equal(timers.size,1);
+  emit({event:'session-state',session:{status:'error',taskId:'first',logs:[]}});
+  assert.equal(timers.size,0);
+  plane.data.automaticProduction=false;
+  frame(4,'JobReserved');
+  assert.equal(timers.size,0);
+  assert.equal(requests.length,1);
+});
+
+test('resume controls require a paused task with a valid resume gate', () => {
+  const {ui,$,emit}=consoleFixture();
+  const plane=ui.getMasterPlaneState(), host=$('#agyMilestoneHost');
+  const gateId='44444444-4444-4444-8444-444444444444';
+  for (const [state,id] of [['RUNNING',gateId],['PAUSING',null],['PAUSED',null],['PAUSED','invalid'],['PAUSED',gateId]]) {
+    Object.assign(plane,{taskId:'task',data:{state,resumeGate:{kind:'resume',gateId:id}}});
+    emit({event:'session-state',session:{taskId:'task',logs:[]}});
+    assert.equal(host.hidden,!(state==='PAUSED' && id===gateId));
+  }
+  // A rejected production decision may still have its original gate queued.
+  plane.data.userGate={kind:'production',gateId:'77777777-7777-4777-8777-777777777777'};
+  emit({event:'session-state',session:{taskId:'task',logs:[]}});
+  assert.equal(host.children.length,1);
+  assert.match(host.children[0].children[0].textContent,/Task Paused/);
 });
 
 test('master request runs unified hybrid pipeline by default and handles tripo_auth_required pause cleanly', async () => {
@@ -494,7 +621,7 @@ test('B07/B08/B10/B12/N01 UI contracts: input-drift null decisionId, PAUSED resu
             },
             userGate: null,
             resumeGate: {
-              gateId: null,
+              gateId: '44444444-4444-4444-8444-444444444444',
               kind: 'resume',
               decisionId: '88888888-8888-4888-8888-888888888888',
               evidenceDigest: 'c'.repeat(64),
@@ -592,6 +719,7 @@ test('B07/B08/B10/B12/N01 UI contracts: input-drift null decisionId, PAUSED resu
   await staleBar.children[0].onclick();
   assert.equal(postedEvents[1].option, 'resume');
   assert.equal(postedEvents[1].scope, 'resume');
+  assert.equal(postedEvents[1].gateId, '44444444-4444-4444-8444-444444444444');
 
   // N01: mixed opposite-direction route edits submit full BOM draft preserving both target surfaceTypes
   mode = 'mixed_bom_routes';

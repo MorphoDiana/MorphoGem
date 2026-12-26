@@ -82,6 +82,31 @@ export function settleBudget(state,id,actual={},unknown=false,{reuseParent=false
     delete state.reservations[id];
   }
 }
+const workerCounters=['images','modelRequests','tokens','toolCalls','costMicros','tripoCalls'];
+export function exceedsWorkerLimits({used,limit}) {
+  return workerCounters.some(k=>used[k]>limit[limits[k]]);
+}
+
+// A legacy ticket can be smaller than the worker's final, already incurred usage.
+// Settle only the covered portion against the ticket. Record the rest as spent
+// without drawing on another worker's reservation or granting a new request.
+export function settleWorkerBudget(state,id,actual,unknown) {
+  try {
+    settleBudget(state,id,actual,unknown);
+    return null;
+  } catch (error) {
+    if (error.code!=='BUDGET_EXHAUSTED') throw error;
+    const {amount}=state.reservations[id],covered={},excess={};
+    for (const [key,n] of Object.entries(actual)) {
+      if (!workerCounters.includes(key) || !count(n) || !count(state.meter.used[key]+n)) throw error;
+      covered[key]=Math.min(n,amount[key]??0);
+      if (n>covered[key]) excess[key]=n-covered[key];
+    }
+    settleBudget(state,id,covered,unknown);
+    add(state.meter.used,excess);
+    return excess;
+  }
+}
 export function releaseReservation(state,id) {
   guard(state.reservations[id] && !state.reservations[id].unknown,'OUTCOME_UNKNOWN');
   settleBudget(state,id);

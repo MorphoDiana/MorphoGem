@@ -210,6 +210,7 @@ export function initAgySessionsUI(hooks = {}) {
     dismissedProposals: new Set(),
   };
   let masterFetchSeq = 0;
+  let progressRefresh = null;
 
   function makeEl(tag, className = '', text = null) {
     const node = document.createElement(tag);
@@ -258,6 +259,9 @@ export function initAgySessionsUI(hooks = {}) {
   }
 
   function budgetNotice(issue) {
+    if (issue === 'stage') return tr(
+      '本阶段的制作或审核次数已用完。恢复任务不会重置次数。如需重试，请新建任务。',
+      'This stage has used all production or review attempts. Resuming keeps the same limit. Start a new task to retry.');
     if (issue === 'job') return tr(
       '当前作业的单步预留不足。任务总额可能仍有剩余，请检查该阶段的请求量和重试次数。',
       'This step exceeded its job reservation. The task may still have budget left. Check requests and retries for this stage.');
@@ -339,6 +343,7 @@ export function initAgySessionsUI(hooks = {}) {
 
   async function refreshMilestoneHandles(decisionId) {
     if (!masterPlane.taskId || !decisionId) return;
+    const taskId = masterPlane.taskId;
     try {
       const res = await fetch('/api/master/action', {
         method: 'POST',
@@ -351,7 +356,8 @@ export function initAgySessionsUI(hooks = {}) {
       });
       if (!res.ok) return;
       const payload = await res.json();
-      if (payload?.ok && payload.data?.decision?.decisionId === decisionId) {
+      if (masterPlane.taskId === taskId && masterPlane.milestone?.decisionId === decisionId &&
+          payload?.ok && payload.data?.decision?.decisionId === decisionId) {
         masterPlane.milestone = payload.data.decision;
         if (masterPlane.data?.decision?.decisionId === decisionId) {
           masterPlane.data.decision = payload.data.decision;
@@ -395,11 +401,61 @@ export function initAgySessionsUI(hooks = {}) {
     return box;
   }
 
+  function resumeGate(d = masterPlane.data) {
+    const gate = d?.resumeGate;
+    return d?.state === 'PAUSED' && gate?.kind === 'resume' &&
+      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(gate.gateId) ? gate : null;
+  }
+
   function activeMasterGate(d = masterPlane.data) {
-    return d?.userGate || d?.resumeGate || null;
+    return d?.state === 'PAUSED' ? resumeGate(d) : d?.userGate;
+  }
+
+  function cancelProgressRefresh() {
+    if (progressRefresh) clearTimeout(progressRefresh.timer);
+    progressRefresh = null;
+  }
+
+  // Running SSE entries omit the counters. Coalesce bursts and update only the
+  // displayed metrics so a slow response cannot roll back a cursor or a gate.
+  function queueProgressRefresh(seq) {
+    const {taskId, data} = masterPlane;
+    if (!data?.automaticProduction || data.state !== 'RUNNING') return;
+    if (progressRefresh && progressRefresh.data !== data) cancelProgressRefresh();
+    if (progressRefresh) {
+      progressRefresh.latest = seq;
+      return;
+    }
+    const batch = progressRefresh = {data, latest: seq};
+    const current = () => progressRefresh === batch && taskId === masterPlane.taskId &&
+      data === masterPlane.data && data.state === 'RUNNING';
+    batch.timer = setTimeout(async () => {
+      let followUp = false;
+      try {
+        if (!current()) return;
+        const cursor = masterPlane.lastCursorSeq;
+        const res = await fetch(`/api/master/status?taskId=${encodeURIComponent(taskId)}&afterSeq=${cursor}&limit=1`, {cache: 'no-store'});
+        if (!res.ok || !current()) return;
+        const reply = await res.json();
+        if (!current() || !reply?.ok || reply.taskId !== taskId || reply.data?.state !== 'RUNNING' ||
+            !Number.isInteger(reply.seq) || reply.seq < cursor) return;
+        followUp = batch.latest > reply.seq;
+        if (reply.data.productionProgress) data.productionProgress = reply.data.productionProgress;
+        if (reply.data.budget) data.budget = reply.data.budget;
+        renderActiveSession();
+      } catch {
+        // A later event or a manual refresh can recover from a failed request.
+      } finally {
+        if (progressRefresh === batch) {
+          progressRefresh = null;
+          if (followUp) queueProgressRefresh(batch.latest);
+        }
+      }
+    }, 200);
   }
 
   async function refreshMasterStatus({taskId = null, resetCursor = false} = {}) {
+    cancelProgressRefresh();
     const token = ++masterFetchSeq;
     try {
       const targetTask = taskId || masterPlane.taskId || '';
@@ -456,6 +512,8 @@ export function initAgySessionsUI(hooks = {}) {
       }
 
       if (!latestReply || token !== masterFetchSeq) return false;
+      if (masterPlane.taskId === latestReply.taskId && masterPlane.data?.state === 'RUNNING' &&
+          latestReply.seq < masterPlane.lastCursorSeq) return false;
       if (resetCursor || (masterPlane.taskId && masterPlane.taskId !== latestReply.taskId)) {
         masterPlane.draftBomOverrides.clear();
         masterPlane.refreshedBlobs.clear();
@@ -517,7 +575,7 @@ export function initAgySessionsUI(hooks = {}) {
     if (masterPlane.decisionPending || !masterPlane.taskId || !masterPlane.data) return;
     const gate = activeMasterGate(masterPlane.data);
     const dec = decisionSnapshot || masterPlane.milestone;
-    if (!gate || (!gate.gateId && gate.kind !== 'resume')) {
+    if (!gate?.gateId || (option === 'resume' && !resumeGate())) {
       hooks.toast?.(tr('当前没有待确认的门禁项，正在刷新最新状态…', 'No pending confirmation gate; refreshing status…'));
       await refreshMasterStatus({resetCursor: false});
       return;
@@ -1058,27 +1116,16 @@ export function initAgySessionsUI(hooks = {}) {
       card.append(box);
     }
 
-    if (!readOnly) {
-      const isAlreadyPaused = masterPlane.data?.state === 'PAUSED';
+    if (!readOnly && !hardStop) {
       appendGateActions(card, dec, [
         {
-          label: hardStop ? tr('🔄 显式恢复并改换策略', '🔄 Resume with New Strategy') : tr('✏️ 修订建模简报或改道', '✏️ Revise Strategy / Reroute'),
+          label: tr('✏️ 修订建模简报或改道', '✏️ Revise Strategy / Reroute'),
           variant: 'emerald',
-          onClick: () => submitTrustedDecision({
-            option: hardStop ? 'resume' : 'revise',
-            scope: hardStop ? 'resume' : undefined,
-            decisionSnapshot: dec,
-          }),
+          onClick: () => submitTrustedDecision({option: 'revise', decisionSnapshot: dec}),
         },
         {
           label: tr('⏸ 保持暂停', '⏸ Keep Paused'),
-          onClick: () => {
-            if (isAlreadyPaused) {
-              hooks.toast?.(tr('⏸ 当前任务保持暂停状态，可随时输入新策略后恢复', '⏸ Task remains paused; enter a new strategy whenever ready to resume'));
-              return;
-            }
-            return submitTrustedDecision({option: 'reject', decisionSnapshot: dec});
-          },
+          onClick: () => submitTrustedDecision({option: 'reject', decisionSnapshot: dec}),
         },
       ]);
     }
@@ -1121,12 +1168,10 @@ export function initAgySessionsUI(hooks = {}) {
           requiresGate: false,
           onClick: () => void refreshMasterStatus({resetCursor: false}),
         },
-        {
-          label: unknownOutcome ? tr('🔒 远端状态未决（禁止重提）', '🔒 Outcome Unknown (Submit Locked)') : tr('▶ 授权续跑当前部件', '▶ Authorize & Resume Part'),
-          variant: 'emerald',
-          disabled: !ev.canResume || unknownOutcome,
-          onClick: () => submitTrustedDecision({option: 'resume', decisionSnapshot: dec}),
-        },
+        ...(unknownOutcome ? [{
+          label: tr('🔒 远端状态未决（禁止重提）', '🔒 Outcome Unknown (Submit Locked)'),
+          disabled: true,
+        }] : []),
         ...(ev.stage === 'tripo_retexture'
           ? [{
               label: tr('🎨 改道本地 Blender 上色', '🎨 Switch to Local Blender Coloring'),
@@ -1245,8 +1290,8 @@ export function initAgySessionsUI(hooks = {}) {
     const activeDec = masterPlane.milestone;
     const completed = masterPlane.data?.state === 'COMPLETED';
     const hasArchived = masterPlane.archivedCards.length > 0;
-    const inputGateOnly = !activeDec && masterPlane.data?.userGate;
-    const resumeGateOnly = !masterPlane.data?.userGate && masterPlane.data?.resumeGate;
+    const inputGateOnly = !activeDec && masterPlane.data?.state === 'WAITING_USER' && masterPlane.data.userGate;
+    const resumeGateOnly = resumeGate();
 
     if (!activeDec && !completed && !hasArchived && !inputGateOnly && !resumeGateOnly) {
       milestoneHost.hidden = true;
@@ -1288,7 +1333,7 @@ export function initAgySessionsUI(hooks = {}) {
     }
 
     if (resumeGateOnly) {
-      const rg = masterPlane.data.resumeGate;
+      const rg = resumeGateOnly;
       const resumeCard = makeEl('section', 'agy-ms-card stale');
       const reasons=masterPlane.data.pendingReasons || [];
       const budgetBlocked = reasons.includes('BUDGET_EXHAUSTED') || activeDec?.reasons?.includes('BUDGET_EXHAUSTED') ||
@@ -1870,6 +1915,7 @@ export function initAgySessionsUI(hooks = {}) {
   function handleMasterSseFrame(data) {
     if (!data || !data.taskId) return;
     const taskChanged = masterPlane.taskId && masterPlane.taskId !== data.taskId;
+    if (masterPlane.taskId === data.taskId && Number.isInteger(data.seq) && data.seq <= masterPlane.lastCursorSeq) return;
     const gapDetected = Number.isInteger(data.seq) && data.seq > masterPlane.lastCursorSeq + 1;
     if (data.entry?.type === 'SkillProposed') {
       const pid = data.entry.proposalId || `prop-${data.seq}`;
@@ -1896,6 +1942,9 @@ export function initAgySessionsUI(hooks = {}) {
     if (masterPlane.data && data.state) masterPlane.data.state = data.state;
     if (masterPlane.data && data.entry) {
       masterPlane.data.events = [...(masterPlane.data.events || []).slice(-63), data.entry];
+      if (['JobReserved', 'EffectSettled', 'JobSettled', 'BudgetExhausted'].includes(data.entry.type)) {
+        queueProgressRefresh(data.seq);
+      }
     }
     renderActiveSession();
   }
@@ -1926,6 +1975,7 @@ export function initAgySessionsUI(hooks = {}) {
             return;
           }
           if (data.event === 'session-state' && data.stage === 'master' && data.session) {
+            if (data.session.status === 'error') cancelProgressRefresh();
             sessionsState.master = data.session;
             sessionsState.masterRunning = data.session.status === 'running';
             sessionsState.running = Boolean(sessionsState.masterRunning || sessionsState.workerRunning);
@@ -1993,6 +2043,7 @@ export function initAgySessionsUI(hooks = {}) {
   }
 
   window.addEventListener('beforeunload', () => {
+    cancelProgressRefresh();
     try { eventSrc?.close(); } catch {}
     eventSrc = null;
   });

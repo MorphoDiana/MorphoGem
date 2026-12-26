@@ -2039,7 +2039,7 @@ export function prepareWorkerReferences({stage,part,primary,upstream,partMasks,s
   // A builder can shorten its brief. Keep the repair strategy and camera contract
   // at the actual image-request boundary as well as in the builder context.
   function prompt(brief,role,frontReference=false) {
-    return [guide,brief,ortho && strategy && !brief.includes(strategy) && 'Approved repair notes: '+strategy,
+    return [guide,brief,(ortho || stage==='part_design') && strategy && !brief.includes(strategy) && 'Approved repair notes: '+strategy,
       frontReference && 'The last reference is the generated FRONT elevation. Use it for scale, vertical levels and feature placement. The primary artwork controls identity and materials.',
       direction(role),'Produce exactly one isolated '+role+' view on a white background. No labels.'].filter(Boolean).join('\n');
   }

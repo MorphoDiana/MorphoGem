@@ -7,6 +7,7 @@ import path from 'node:path';
 import {productionBudget,productionDefaults,estimateProduction} from '../public/production-budget.mjs';
 import {createMasterBackend} from '../server/server-blender-agent.mjs';
 import {createMasterController} from '../server/server-master-controller.mjs';
+import {reserveBudget,settleWorkerBudget} from '../server/server-master-ledger.mjs';
 import {digest,matchesDefinition} from '../scripts/master-schema.mjs';
 import {partStageSequence} from '../scripts/agent-route.mjs';
 
@@ -113,18 +114,81 @@ test('legacy exhausted CLI tickets release their lane, preserve counters and exp
   assert.deepEqual(job.budgetOverrun,{modelRequests:1});
   assert.equal(job.errorCode,'BUDGET_EXHAUSTED');
   assert.equal(s.meter.used.parallel,0);
-  assert.equal(s.meter.used.modelRequests,1);
+  assert.equal(s.meter.used.modelRequests,2);
   assert.equal(s.meter.used.tokens,25);
   assert.deepEqual(s.reservations,{});
   assert.deepEqual(s.activity.running,[]);
   assert.equal(s.published,null);
+  // UUID sort order must not select an unrelated failure after a ledger reload.
+  await c.ledger.transaction(({s,commit})=>{
+    s.operations['ffffffff-ffff-4fff-bfff-ffffffffffff']={jobs:[{stage:'clay',status:'failed',errorCode:'QUALITY_FAILED'}]};
+    commit('OperationSettled');
+  });
   const {projectId,taskId,epoch}=s;
   const status=await c.handle({role:'scheduler',source:'ui',trusted:true,projectId,taskId,epoch,turnId:randomUUID()},
     {v:1,action:'status',args:{},taskId,projectId});
   assert.ok(status.ok,JSON.stringify(status.error));
   assert.equal(status.data.budgetIssue,'job');
+  assert.equal(status.data.resumeGate.gateId,s.pauseGateId);
+  assert.deepEqual(status.data.blockedStages,[{stage:'whole_views',partId:null,code:'BUDGET_EXHAUSTED'}]);
   assert.equal(status.data.productionProgress.imageRequests,1);
   assert.deepEqual(status.data.productionProgress.stages,[]);
+});
+test('settling a legacy overrun preserves sibling and unknown reservations',()=>{
+  const a=randomUUID(),b=randomUUID();
+  const s={meter:{used:{modelRequests:0,tokens:0},reserved:{modelRequests:0,tokens:0},
+    limit:{maxModelRequests:4,maxTokens:50}},reservations:{}};
+  reserveBudget(s,a,{modelRequests:1,tokens:30});
+  reserveBudget(s,b,{modelRequests:2,tokens:20});
+  assert.deepEqual(settleWorkerBudget(s,a,{modelRequests:2,tokens:5},true),{modelRequests:1});
+  assert.deepEqual(s.meter.used,{modelRequests:2,tokens:5});
+  assert.deepEqual(s.meter.reserved,{modelRequests:2,tokens:45});
+  assert.deepEqual(s.reservations[b].amount,{modelRequests:2,tokens:20});
+  assert.equal(s.reservations[a].unknown,true);
+  assert.deepEqual(s.reservations[a].amount,{modelRequests:0,tokens:25});
+  assert.throws(()=>reserveBudget(s,randomUUID(),{modelRequests:1}),{code:'BUDGET_EXHAUSTED'});
+  assert.throws(()=>settleWorkerBudget(s,b,{modelRequests:3,tokens:-1},false),{code:'BUDGET_EXHAUSTED'});
+  assert.deepEqual(s.reservations[b].amount,{modelRequests:2,tokens:20});
+});
+test('incurred usage beyond the task cap is visible and cannot authorize a retry',async t=>{
+  const {c}=await scenario(t,{estimateJob:()=>({modelRequests:1}),
+    executors:{produce:()=>({ok:false,code:'WORKER_FAILED',usage:{modelRequests:2}})}});
+  await c.ledger.transaction(({s,commit})=>{
+    s.meter.limit.maxModelRequests=1;
+    commit('BudgetTightened');
+  });
+  const s=await c.wake(noModel,{maxTurns:0});
+  const {projectId,taskId,epoch,pendingDecision:d}=s;
+  const ui={source:'ui',trusted:true,projectId,taskId,epoch};
+  const status=await c.handle({...ui,role:'scheduler',turnId:randomUUID()},
+    {v:1,action:'status',args:{},taskId,projectId});
+  assert.equal(status.data.state,'PAUSED');
+  assert.equal(status.data.budget.used.modelRequests,2);
+  assert.equal(status.data.budget.limit.maxModelRequests,1);
+  assert.equal(status.data.budgetIssue,'task');
+  assert.equal(status.data.resumeGate,null);
+  await assert.rejects(c.deliverTrustedEvent(ui,{type:'UserDecision',eventId:randomUUID(),
+    option:'resume',scope:'resume',gateId:s.pauseGateId,decisionId:d.decisionId,evidenceDigest:d.evidenceDigest,
+    authorizationId:randomUUID(),expectedRevision:s.revision,expiresAt:new Date(Date.now()+60000).toISOString()}),
+    {code:'BUDGET_EXHAUSTED'});
+  assert.equal((await c.wake(noModel,{maxTurns:0})).revision,s.revision);
+});
+test('a stage at its attempt ceiling pauses before any worker or scheduler call',async t=>{
+  const {c,jobs}=await scenario(t);
+  await c.ledger.transaction(({s,commit})=>{
+    s.meter.used.attempts['root:whole_views']=s.meter.limit.maxAttemptsPerStage;
+    commit('JobSettled');
+  });
+  const s=await c.wake(noModel);
+  const {taskId,projectId,epoch}=s;
+  const status=await c.handle({role:'scheduler',source:'ui',trusted:true,projectId,taskId,epoch,turnId:randomUUID()},
+    {v:1,action:'status',args:{},taskId,projectId});
+  assert.equal(status.data.state,'PAUSED');
+  assert.equal(status.data.budgetIssue,'stage');
+  assert.equal(status.data.blockedStages[0].stage,'whole_views');
+  assert.equal(status.data.budget.used.jobs,0);
+  assert.equal(jobs.length,0);
+  assert.equal((await c.wake(noModel)).revision,s.revision);
 });
 test('automatic runs do not waive review, preflight failure or user delivery gates',async t=>{
   for (const [config,state,reason] of [
