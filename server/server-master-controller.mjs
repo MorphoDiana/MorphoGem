@@ -36,6 +36,21 @@ export function reserveApiEffect(meta) {
   return take(meta);
 }
 
+export function automaticInstructions(s) {
+  const decision=s.pendingDecision;
+  const common='Host advances approved stages, independent audits and final delivery. Never retry an uncertain external operation.';
+  if (!s.plan) return {instruction:'Inspect the primary reference, any part mask and required ruler. Call master_plan with proposedBom, all parts (omit partIds), target final, wholeViews required, intent production, bomConfirmation auto and the supplied budget unchanged. '+common};
+  if (!decision?.reasons?.includes('QUALITY_FAILED') || !decision.allowed?.includes('revise') || decision.requiresUser || s.userGate)
+    return {instruction:'Continue the existing plan within its budget and allowed actions. Respect any approval gates. '+common};
+  const reviewIssues=(decision.evidence?.heads??[]).flatMap(({id})=>{
+    const head=s.heads[id],quality=s.details?.[id]?.quality;
+    if (!head?.hardVeto || !quality?.issues?.length || !s.auditRefs?.[id]) return [];
+    return [{id,stage:head.stage,partId:head.partId??null,issues:quality.issues}];
+  });
+  return {reviewIssues,instruction:'The existing plan failed a quality check. Use the decision evidence and any verified review issues to correct the failed stage within budget. '+
+    'Use master_revise with kind strategy, the affected stage and part if applicable, a specific new brief and a reason. If accepted and allowed, in the same turn call master_advance with the returned revision and planId, omitting the old decisionId. Keep the existing BOM and require independent review. '+common};
+}
+
 function opView(op) {
   if (!op) return null;
   const {operationId,state,headIds,errorCode,exportId}=op;
@@ -382,7 +397,21 @@ export function createMasterController(options) {
     const {events,nextSeq,hasMore}=eventPage(entries,afterSeq,limit);
     const failed=s.pendingDecision?.kind==='BATCH_EXCEPTION'
       ? Object.values(s.operations).reverse().find(op=>op.jobs?.some(j=>j.status==='failed')) : null;
+    const activeJobs=s.operations[s.activeOperationId]?.jobs??[];
+    const progress=ctx.trusted && automatic ? {
+      stages:activeJobs.filter(j=>j.status==='running').map(({stage,kind,partId})=>({stage,kind,partId})),
+      imageRequests:Object.values(s.externalEffects).filter(e=>
+        /^image(?:_cli)?-\d+$/.test(e.step) && ['settled','failed'].includes(e.status)).length,
+    } : null;
+    const issue=s.pendingReasons?.includes('BUDGET_EXHAUSTED')
+      ? failed?.jobs.some(j=>j.budgetIssue==='job') ? 'job'
+        : Object.entries(s.meter.limit).some(([k,limit])=>{
+          const name=k.slice(3,4).toLowerCase()+k.slice(4);
+          return limit>0 && s.meter.used[name]>=limit;
+        }) ? 'task' : null
+      : null;
     return {state:s.state,automaticProduction:automatic,pendingReasons:s.pendingReasons,
+      ...(progress && {productionProgress:progress,budgetIssue:issue}),
       blockedStages:failed?.jobs.filter(j=>j.status==='failed').map(j=>({stage:j.stage,partId:j.partId,code:j.errorCode}))??[],
       inputVersion:s.inputVersion,inputDigest:s.inputDigest,observedDigest:s.observedDigest,
       semanticDigest:s.semanticDigest,inputs:media.get(ctx.turnId)?.inputs || s.inputs,activeBomId:s.activeBomId,
@@ -1592,7 +1621,7 @@ export function createMasterController(options) {
           ...(view.inputs.some(i=>i.role==='mask_ref') && {imageOrder:[...view.injected]}),
           message:s.messages?.[wake?.eventId] ?? null,scope:ctx.scope,planId:s.planId,taskState:s.state,
           ...(automatic && {productionMode:'automatic',localModelingOnly:!!s.settings.localModelingOnly,
-            instruction:'Inspect the primary reference, any part mask and required ruler. Call master_plan with proposedBom, all parts (omit partIds), target final, wholeViews required, intent production, bomConfirmation auto and the supplied budget unchanged. Host advances approved stages, independent audits and final delivery. On quality failures use the evidence to repair within budget. Never retry an uncertain external operation.'}),
+            ...automaticInstructions(s)}),
           target:s.target,plan:promptPlan,skillIndex:skillIndex(catalog()),heads:Object.values(s.bindings).map(id=>s.heads[id]),
           budget,remainingBudget,gate:s.userGate,refinement:s.forkScope??null,observedDigest:s.observedDigest,
           intent:s.startApproved?'production':s.intent??policy.intent,history:s.historyRef?.reason??null,

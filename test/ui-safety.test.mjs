@@ -22,8 +22,9 @@ function browser() {
     window: {addEventListener: noop}, tr: (_, en) => en, getLocale: () => 'en', onLocaleChange: noop};
 }
 
-function consoleFixture(probe = () => new Promise(noop), hooks = {}) {
+function consoleFixture(probe = () => new Promise(noop), hooks = {}, locale = 'en') {
   const ctx = browser();
+  if (locale === 'zh-CN') Object.assign(ctx, {tr: zh => zh, getLocale: () => locale});
   ctx.hooks = hooks;
   ctx.fetch = url => url === '/api/agy/status' ? probe() : new Promise(noop);
   let stream;
@@ -52,6 +53,59 @@ test('unified AI console removes sub-session tabs, Goal controls and mode switch
   const log = $('#agyLogViewport');
   assert.match(log.children[0].children[0].textContent, /TRIPO_AUTH_REQUIRED/);
   assert.match(log.children[0].children[1].textContent, /Tripo/i);
+});
+
+test('budget errors explain the applicable limit without a CLI settings shortcut', async () => {
+  for (const locale of ['en','zh-CN']) {
+    const {ui, $, emit} = consoleFixture(undefined, {}, locale);
+    await ui.refreshStatus({installed:false});
+    const plane = ui.getMasterPlaneState();
+    const log = $('#agyLogViewport');
+    const error = text => emit({event:'session-state',session:{stage:'master',taskId:'task',status:'error',logs:[{kind:'error',text}]}});
+    error('PROVIDER_UNAVAILABLE');
+    assert.equal(log.children[0].children[1].textContent,'CLI · API Keys');
+    const en = locale === 'en';
+    for (const [issue,expected] of [
+      ['job',en ? /exceeded its job reservation/ : /单步预留不足/],
+      ['task',en ? /remaining task budget/ : /任务剩余额度不足/],
+      [null,en ? /task budget and this step/ : /任务总限额和当前作业的单步预留/],
+    ]) {
+      Object.assign(plane,{taskId:'task',data:{state:'PAUSED',budgetIssue:issue,pendingReasons:['BUDGET_EXHAUSTED'],
+        resumeGate:{kind:'resume',decisionId:null,evidenceDigest:'d'.repeat(64)}}});
+      error('whole_views · BUDGET_EXHAUSTED');
+      assert.equal(log.children[0].children.length,1);
+      assert.match(log.children[0].children[0].textContent,/BUDGET_EXHAUSTED/);
+      assert.match(log.children[0].children[0].textContent,expected);
+      assert.match($('#agyMilestoneHost').children.at(-1).children[1].textContent,expected);
+    }
+  }
+});
+
+test('automatic banner uses running stages and processed image requests independently of the image budget', () => {
+  for (const locale of ['en','zh-CN']) {
+    const {ui, $, emit} = consoleFixture(undefined, {}, locale);
+    const banner = $('#agyRunningBanner');
+    const data = {state:'RUNNING',automaticProduction:true,
+      budget:{used:{jobs:3,images:87},reserved:{images:6},limit:{maxJobs:256,maxImages:120}}};
+    Object.assign(ui.getMasterPlaneState(),{taskId:'task',data});
+    const render = () => emit({event:'session-state',session:{stage:'master',taskId:'task',logs:[]}});
+    const en = locale === 'en';
+    render();
+    assert.equal(banner.hidden,false);
+    assert.match(banner.textContent,en ? /Producing and reviewing/ : /正在制作和审核/);
+    assert.doesNotMatch(banner.textContent,/image requests|生图请求|87|120/i);
+    data.productionProgress={stages:[{stage:'whole_views',kind:'produce'}],imageRequests:0};
+    render();
+    assert.match(banner.textContent,en ? /Whole Views.*Jobs used 3\/256.*Image requests processed 0/ : /整机多视图.*已用作业 3\/256.*已处理 0 次生图请求/);
+    data.productionProgress={stages:Array(8).fill({stage:'part_views',kind:'audit_only'}),imageRequests:5};
+    render();
+    assert.match(banner.textContent,en ? /Part Views review.*Image requests processed 5/ : /单件正交图审核.*已处理 5 次生图请求/);
+    assert.equal(banner.textContent.match(/Part Views|单件正交图/g).length,1);
+    assert.doesNotMatch(banner.textContent,/generated|已出图|87|120/i);
+    data.state='PAUSED';
+    render();
+    assert.equal(banner.hidden,true);
+  }
 });
 
 test('master request runs unified hybrid pipeline by default and handles tripo_auth_required pause cleanly', async () => {

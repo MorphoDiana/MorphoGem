@@ -257,6 +257,34 @@ export function initAgySessionsUI(hooks = {}) {
     })[st] || st || '';
   }
 
+  function budgetNotice(issue) {
+    if (issue === 'job') return tr(
+      '当前作业的单步预留不足。任务总额可能仍有剩余，请检查该阶段的请求量和重试次数。',
+      'This step exceeded its job reservation. The task may still have budget left. Check requests and retries for this stage.');
+    if (issue === 'task') return tr(
+      '任务剩余额度不足。请核对已用和已预留的额度。需要提高任务上限时，请按新预算开工。',
+      'The remaining task budget is insufficient. Check usage and reservations. Start a new task to raise the limits.');
+    return tr(
+      '可用额度不足。请检查任务总限额和当前作业的单步预留，任一不足都可能中断执行。',
+      'Check the task budget and this step’s reservation. Either limit can block execution.');
+  }
+
+  function automaticBanner(data) {
+    const progress = data.productionProgress;
+    const labels = [...new Set((progress?.stages || []).filter(row => row.stage).map(row =>
+      localizeStage(row.stage) + (row.kind === 'audit_only' ? tr('审核', ' review') : '')))];
+    const parts = [tr('全自动建模', 'Automatic build')];
+    if (labels.length) parts.push(labels.slice(0, 2).join(' / ') + (labels.length > 2 ? ' +' + (labels.length - 2) : ''));
+    else parts.push(data.state === 'PAUSING' ? localizeMasterState(data.state) : tr('正在制作和审核…', 'Producing and reviewing…'));
+    const used = data.budget?.used?.jobs, limit = data.budget?.limit?.maxJobs;
+    if (Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(limit) && limit > 0)
+      parts.push(tr('已用作业 ', 'Jobs used ') + used + '/' + limit);
+    const count = progress?.imageRequests;
+    if (Number.isSafeInteger(count) && count >= 0)
+      parts.push(tr('已处理 ' + count + ' 次生图请求', 'Image requests processed ' + count));
+    return parts.join(' · ');
+  }
+
   function localizeEntryType(entry) {
     if (!entry || typeof entry !== 'object') return '';
     const map = {
@@ -609,7 +637,7 @@ export function initAgySessionsUI(hooks = {}) {
       addPill(`${tr('请求', 'Reqs')} ${rem('maxModelRequests', 'modelRequests')}`);
       addPill(`${tr('工具', 'Tools')} ${rem('maxToolCalls', 'toolCalls')}`);
       addPill(`${tr('剩余作业', 'Jobs left')} ${rem('maxJobs', 'jobs')}/${meter.limit.maxJobs}`);
-      addPill(`${tr('生图', 'Imgs')} ${rem('maxImages', 'images')}`);
+      addPill(`${tr('图像余量', 'Images left')} ${rem('maxImages', 'images')}`);
       const usedCost = formatUsdMicros(meter.used.costMicros || 0);
       const rsvCost = meter.reserved.costMicros > 0 ? ` (+${formatUsdMicros(meter.reserved.costMicros)})` : '';
       addPill(`${tr('费用', 'Cost')} ${usedCost}${rsvCost}`);
@@ -932,6 +960,8 @@ export function initAgySessionsUI(hooks = {}) {
     card.append(head);
 
     if (reasons.length) card.append(makeEl('div','agy-ms-defect',reasons.join(' · ')));
+    if (!readOnly && (reasons.includes('BUDGET_EXHAUSTED') || blocked.some(row => row.code === 'BUDGET_EXHAUSTED')))
+      card.append(makeEl('p','agy-ms-summary',budgetNotice(masterPlane.data?.budgetIssue)));
     if (reasons.includes('RUNTIME_INCOMPATIBLE')) card.append(makeEl('p','agy-ms-summary',
       tr('制作进程未能完成工具调用。请检查主控与制作模型的工具、看图能力和访问参考图的权限。修复后可恢复该任务。','The worker could not complete a tool call. Check model tools, vision and reference access, then resume.')));
     const cols = makeEl('div', 'agy-ms-status-cols');
@@ -1260,11 +1290,14 @@ export function initAgySessionsUI(hooks = {}) {
     if (resumeGateOnly) {
       const rg = masterPlane.data.resumeGate;
       const resumeCard = makeEl('section', 'agy-ms-card stale');
+      const reasons=masterPlane.data.pendingReasons || [];
+      const budgetBlocked = reasons.includes('BUDGET_EXHAUSTED') || activeDec?.reasons?.includes('BUDGET_EXHAUSTED') ||
+        masterPlane.data.blockedStages?.some(row => row.code === 'BUDGET_EXHAUSTED');
       resumeCard.append(
         makeEl('div', 'agy-ms-head', tr('⏸ 任务已暂停', '⏸ Task Paused')),
-        makeEl('div', 'agy-ms-summary', tr('当前任务处于暂停状态，可显式恢复执行或保持暂停。', 'The task is currently paused. Explicitly resume execution or keep paused.'))
+        makeEl('div', 'agy-ms-summary', budgetBlocked ? budgetNotice(masterPlane.data.budgetIssue) :
+          tr('当前任务处于暂停状态，可显式恢复执行或保持暂停。', 'The task is currently paused. Explicitly resume execution or keep paused.'))
       );
-      const reasons=masterPlane.data.pendingReasons || [];
       if (reasons.length) resumeCard.append(makeEl('div','agy-ms-defect',reasons.join(' · ')));
       appendGateActions(resumeCard, {decisionId: rg.decisionId ?? null, evidenceDigest: rg.evidenceDigest}, [
         {
@@ -1594,7 +1627,7 @@ export function initAgySessionsUI(hooks = {}) {
         ? tr(` · 推进中 (第 ${sessionsState.round} 步)`, ` · Step ${sessionsState.round}`)
         : '';
       runningBanner.textContent = masterPlane.data?.automaticProduction
-        ? tr('全自动建模 · 正在制作和审核…','Automatic build · Producing and reviewing…')
+        ? automaticBanner(masterPlane.data)
         : tr(
         `✨ 综合建模流程执行中${rTxt}（柔体→Tripo · 硬表面→Blender白模+Tripo上色）…`,
         `✨ Hybrid pipeline running${rTxt} (Soft→Tripo · Hard→Blender Clay+Tripo)…`
@@ -1681,7 +1714,10 @@ export function initAgySessionsUI(hooks = {}) {
           const msg = document.createElement('div');
           msg.textContent = `✖ ${entry.text || 'Error'}`;
           box.append(msg);
-          if (isTripoAuthPrompt(entry.text)) {
+          if (/\bBUDGET_EXHAUSTED\b/i.test(entry.text || '') || entry.code === 'BUDGET_EXHAUSTED') {
+            const current = i === logs.length - 1 && (!s.taskId || s.taskId === masterPlane.taskId);
+            msg.textContent += ' · ' + budgetNotice(current ? masterPlane.data?.budgetIssue : null);
+          } else if (isTripoAuthPrompt(entry.text)) {
             box.append(renderTripoShortcutButton());
           } else if (entry.kind === 'error' && isCliProbePrompt(entry.text)) {
             const isLatestLog = i === logs.length - 1;

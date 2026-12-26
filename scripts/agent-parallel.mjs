@@ -1097,7 +1097,24 @@ export function settleJob(s,token,result,{now=performance.now()}={}) {
     (audit ? head.id!==job.sourceId || head.digest!==s.heads[job.sourceId]?.digest : !!s.heads[head.id]) ||
     (job.kind==='mirror' && result.mirroredFrom!==job.sourceId))) code='LINEAGE_INVALID';
   if (!code && audit && result.missingAudit) code='AUDIT_MISSING';
-  settleBudget(s,job.jobId,result.usage || {},code==='OUTCOME_UNKNOWN');
+  try {
+    settleBudget(s,job.jobId,result.usage || {},code==='OUTCOME_UNKNOWN');
+  } catch (e) {
+    // settleBudget validates before moving any counters. Do not leave a completed
+    // worker marked as running if its terminal usage exceeds its remaining ticket.
+    if (e.code!=='BUDGET_EXHAUSTED') throw e;
+    const {amount}=s.reservations[job.jobId];
+    const covered={},excess={};
+    for (const [key,n] of Object.entries(result.usage)) {
+      if (!['images','modelRequests','tokens','toolCalls','costMicros','tripoCalls'].includes(key) ||
+          !Number.isSafeInteger(n) || n<0) throw e;
+      covered[key]=Math.min(n,amount[key]??0);
+      if (n>covered[key]) excess[key]=n-covered[key];
+    }
+    job.budgetOverrun=excess;
+    settleBudget(s,job.jobId,covered,code==='OUTCOME_UNKNOWN');
+    if (code!=='OUTCOME_UNKNOWN') code='BUDGET_EXHAUSTED';
+  }
   s.meter.used.parallel--;
   activeTime(s,Math.floor(now),job.jobId,false);
   const key=stageKey(job.partId,job.stage);
@@ -1127,6 +1144,10 @@ export function settleJob(s,token,result,{now=performance.now()}={}) {
   if (code) {
     op.closed=true;
     job.errorCode=code;
+    if (code==='BUDGET_EXHAUSTED' && (result.budgetIssue==='job' || job.budgetOverrun)) {
+      job.budgetIssue='job';
+      s.pauseMode??='drain';
+    }
     if (code==='OUTCOME_UNKNOWN') op.unknown=true;
     if (tripoStages.includes(job.stage) && !audit && job.kind==='produce') op.tripo={
       kind:'TRIPO_BLOCKED',partId:job.partId,stage:job.stage,sourceId:job.sourceId,
