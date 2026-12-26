@@ -55,12 +55,15 @@ function optionalLstat(p,options) {
     throw error;
   }
 }
-export function fileState(p) {
+function readRegularFile(p) {
   const st=optionalLstat(p,{bigint:true});
-  if (!st) return {hash:null,identity:null};
+  if (!st) return {identity:null};
   guard(st.isFile() && st.nlink===1n && norm(fs.realpathSync.native(p))===norm(p),conflict);
-  const bytes=fs.readFileSync(p);
-  return {hash:sha256Hex(bytes),identity:identity(st),bytes};
+  return {identity:identity(st),bytes:fs.readFileSync(p)};
+}
+export function fileState(p) {
+  const state=readRegularFile(p);
+  return {...state,hash:state.bytes ? sha256Hex(state.bytes) : null};
 }
 export function syncReplace(file,bytes) {
   const tmp=file+'.'+randomUUID()+'.tmp';
@@ -199,18 +202,29 @@ export function withCheckpointTransaction(dir,fn,{tx,...opts}={}) {
 }
 export async function replaceArchive(tx,file,bytes,base,assertCurrent) {
   return withTargets(tx,[],[file],async ()=>{
+    let verified;
     const verifyBeforeRename=()=>{
       child(tx.root,file);
-      const cur=fileState(file);
-      if (cur.hash!==base.hash || cur.identity!==base.identity)
+      // Re-read the disk on every check, including immediately before rename.
+      // Only the first read needs hashing. Subsequent reads must match that
+      // private snapshot byte for byte, even for a same-size in-place edit.
+      const cur=verified ? readRegularFile(file) : fileState(file);
+      const unchanged=verified
+        ? cur.identity===verified.identity && (!cur.bytes || cur.bytes.equals(verified.bytes))
+        : cur.hash===base.hash;
+      if (!unchanged || cur.identity!==base.identity)
         throw Object.assign(Error('Project changed during save'),{code:'INPUT_CHANGED',statusCode:409});
+      verified??=cur;
       assertCurrent?.();
       return true;
     };
     verifyBeforeRename();
     const result=await atomicWriteUnlocked(file,bytes,{verifyBeforeRename});
-    guard(result.committed && fileState(file).hash===sha256Hex(bytes),conflict);
-    return result;
+    verified=null;
+    guard(result.committed,conflict);
+    const written=fileState(file);
+    guard(written.bytes && written.bytes.equals(typeof bytes==='string' ? Buffer.from(bytes) : bytes),conflict);
+    return {...result,archiveSha256:written.hash};
   });
 }
 

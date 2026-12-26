@@ -231,8 +231,9 @@ export function createMasterLedger(options) {
     guard(bytes?.length===ref.bytes && sha256Hex(bytes)===ref.digest,'LEDGER_CORRUPT');
     return JSON.parse(bytes);
   }
-  function put(value) {
-    const data = canonicalJson(value), key = sha256Hex(data);
+  const put = value => putCanonical(canonicalJson(value));
+  function putCanonical(data) {
+    const key = sha256Hex(data);
     const ref = {digest:key,bytes:Buffer.byteLength(data)};
     const file = path.join(evidence,key+'.json');
     if (fs.existsSync(file)) get(ref);
@@ -255,7 +256,7 @@ export function createMasterLedger(options) {
         atomic(log,bytes);
       }
       const sum = sha256Hex(bytes);
-      if (cache?.sum===sum && snap?.equals(cache.snapshot)) return structuredClone(cache.value);
+      if (cache?.sum===sum && snap?.equals(cache.snapshot)) return cache.value;
       let saved;
       if (snap) {
         try { saved=JSON.parse(snap); } catch { /* torn snapshot alone can be rebuilt */ }
@@ -288,8 +289,8 @@ export function createMasterLedger(options) {
       if (!s) return {s:null,entries};
       const data=Buffer.from(canonicalJson(s));
       if (!snap?.equals(data)) atomic(snapshot,data);
-      cache={sum,snapshot:data,value:structuredClone({s,entries})};
-      return {s,entries};
+      cache={sum,snapshot:data,value:{s,entries}};
+      return cache.value;
     } catch (error) {
       if (error.code && !['INVALID_REQUEST','LEDGER_CORRUPT'].includes(error.code)) throw error;
       return {s:{...s,state:'FAILED',errorCode:'LEDGER_CORRUPT'},entries,corrupt:true};
@@ -307,12 +308,14 @@ export function createMasterLedger(options) {
     return withProjectTransaction({projectDir:options.projectDir,recovery:true},async projectTx=>{
       guard(!fs.existsSync(path.join(projectTx.root,'.workspace-frozen')),'WORKSPACE_CONTAMINATED');
       const loaded=replay();
-      let {s,entries}=loaded;
       if (loaded.corrupt) {
         guard(readOnly,'LEDGER_CORRUPT');
-        return fn({s,entries});
+        return fn({s:loaded.s,entries:loaded.entries});
       }
-      let before=structuredClone(s);
+      // Keep verified state and history private. Only clone the draft and any
+      // history actually requested by a caller, even across multiple commits.
+      let before=loaded.s, history=loaded.entries;
+      let s=structuredClone(before), entries;
       function commit(type,production=false,meta={},events=[]) {
         guard(legal(before?.state,s.state),'INVALID_STATE');
         const seq=s.lastSeq+1, at=new Date(now()).toISOString();
@@ -326,7 +329,8 @@ export function createMasterLedger(options) {
         const patch={},refs={};
         for (const [key,value] of Object.entries(s)) {
           if (['lastHash','lastSeq','updatedAt'].includes(key) || isDeepStrictEqual(value,before?.[key])) continue;
-          if (Buffer.byteLength(canonicalJson(value)) > 4096) refs[key]=put(value);
+          const encoded=canonicalJson(value);
+          if (Buffer.byteLength(encoded) > 4096) refs[key]=putCanonical(encoded);
           else patch[key]=value;
         }
         const ev={schemaVersion:1,projectId,taskId,seq,revision:s.revision,eventId:uuid(),at,epoch:s.epoch,
@@ -338,7 +342,9 @@ export function createMasterLedger(options) {
         syncFile(log,canonicalJson(ev)+'\n','a');
         options.fault?.('afterAppend',ev);
         Object.assign(s,{lastSeq:seq,lastHash:ev.hash,updatedAt:at});
-        entries.push(entry(ev,s));
+        const row=entry(ev,s);
+        history=[...history,structuredClone(row)];
+        entries?.push(row);
         before=structuredClone(s);
         const data=Buffer.from(canonicalJson(s));
         options.fault?.('beforeSnapshot',ev);
@@ -349,7 +355,7 @@ export function createMasterLedger(options) {
           options.onEntry?.({projectId,taskId,seq,revision:s.revision,state:s.state,entry:entry(ev,s),
             hasDecision:!!s.pendingDecision,hasGate:!!s.userGate});
         } catch { /* reconnect with afterSeq */ }
-        cache={sum:sha256Hex(read(log)),snapshot:data,value:{s:before,entries:structuredClone(entries)}};
+        cache={sum:sha256Hex(read(log)),snapshot:data,value:{s:before,entries:history}};
       }
       if (!s) {
         guard(!options.existingOnly,'NOT_FOUND');
@@ -371,7 +377,8 @@ export function createMasterLedger(options) {
           guard(!other.activeOperationId || other.inputDigest!==s.inputDigest,'BUSY');
         }
       }
-      return fn({projectTx,s,entries,commit,put,get,tick,now,uuid,assertProductionLease,
+      return fn({projectTx,s,get entries(){return entries??=structuredClone(history);},
+        commit,put,get,tick,now,uuid,assertProductionLease,
         pendingDir:id=>{ guard(matchesDefinition('uuid',id)); return directory(pending,id); }});
     });
   }

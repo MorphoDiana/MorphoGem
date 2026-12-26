@@ -1,4 +1,6 @@
 import fs from 'node:fs/promises';
+import {listZipEntryNamesFromFile, findZipEocdOffset, readUInt64AsSafeNumber} from './server-zip-directory.mjs';
+export {listZipEntryNamesFromFile};
 import crypto, {randomUUID} from 'node:crypto';
 import {createWriteStream} from 'node:fs';
 import {pipeline} from 'node:stream/promises';
@@ -509,86 +511,6 @@ const PSD2LIVE_PLUGIN_MANIFEST_RE = /(?:^|\/)algorithm-plugins\/([^/]+)\/plugin\
 const PSD2LIVE_PLUGIN_RUNTIME_JAR_RE = /(?:^|\/)algorithm-plugins\/([^/]+)\/runtime\.jar$/i;
 const PSD2LIVE_STANDALONE_WORKER_JAR_RE = /^algorithm-worker(?:-[^/]+)?\.jar$/i;
 
-export async function listZipEntryNamesFromFile(filePath, {maxEntries = 100000} = {}) {
-  let fh = null;
-  try {
-    fh = await fs.open(filePath, 'r');
-    const st = await fh.stat();
-    const size = st.size;
-    if (!st.isFile() || !Number.isSafeInteger(size) || size < 22) return null;
-    const read = async (pos, length) => {
-      if (pos < 0 || pos > size - length) throw Error('Invalid ZIP range');
-      const buf = Buffer.alloc(length);
-      for (let off = 0; off < length;) {
-        const {bytesRead} = await fh.read(buf, off, length - off, pos + off);
-        if (!bytesRead) throw Error('Truncated ZIP');
-        off += bytesRead;
-      }
-      return buf;
-    };
-    // Leave room for the ZIP64 locator before a maximum-length EOCD comment.
-    const start = Math.max(0, size - 65557 - 20);
-    const tail = await read(start, size - start);
-    const end = findZipEocdOffset(tail);
-    if (end < 0 || tail.readUInt32LE(end + 4) !== 0) return null;
-    const diskCount = tail.readUInt16LE(end + 8);
-    let totalEntries = tail.readUInt16LE(end + 10);
-    let cdSize = tail.readUInt32LE(end + 12);
-    let cdOffset = tail.readUInt32LE(end + 16);
-    let boundary = start + end;
-    const loc = end - 20;
-    if (loc >= 0 && tail.readUInt32LE(loc) === 0x07064b50) {
-      if (tail.readUInt32LE(loc + 4) !== 0 || tail.readUInt32LE(loc + 16) !== 1) return null;
-      boundary = readUInt64AsSafeNumber(tail, loc + 8, 'offset');
-      if (boundary > start + loc - 56) return null;
-      const z = await read(boundary, 56);
-      if (z.readUInt32LE(0) !== 0x06064b50 || z.readBigUInt64LE(16) !== 0n ||
-          readUInt64AsSafeNumber(z, 4, 'size') !== start + loc - boundary - 12 ||
-          z.readBigUInt64LE(24) !== z.readBigUInt64LE(32)) return null;
-      const merge = (value, sentinel, field) => {
-        const actual = readUInt64AsSafeNumber(z, field, 'directory');
-        if (value !== sentinel && value !== actual) throw Error('Conflicting ZIP64 fields');
-        return actual;
-      };
-      merge(diskCount, 0xffff, 32);
-      totalEntries = merge(totalEntries, 0xffff, 32);
-      cdSize = merge(cdSize, 0xffffffff, 40);
-      cdOffset = merge(cdOffset, 0xffffffff, 48);
-    } else if (diskCount !== totalEntries || totalEntries === 0xffff ||
-               cdOffset === 0xffffffff || cdSize === 0xffffffff) {
-      return null;
-    }
-    if (!Number.isSafeInteger(maxEntries) || totalEntries > Math.min(maxEntries, 100000) ||
-        cdSize > 16 * 1024 * 1024 || cdSize < totalEntries * 47 || cdOffset !== boundary - cdSize) return null;
-    const cdBuf = await read(cdOffset, cdSize);
-
-    const names = [];
-    let cursor = 0;
-    while (cursor < cdSize) {
-      if (names.length >= totalEntries || cursor > cdSize - 46 ||
-          cdBuf.readUInt32LE(cursor) !== 0x02014b50 || cdBuf.readUInt16LE(cursor + 34)) return null;
-      const nameLen = cdBuf.readUInt16LE(cursor + 28);
-      const extraLen = cdBuf.readUInt16LE(cursor + 30);
-      const commentLen = cdBuf.readUInt16LE(cursor + 32);
-      const recordEnd = cursor + 46 + nameLen + extraLen + commentLen;
-      if (!nameLen || nameLen > 4096 || recordEnd <= cursor || recordEnd > cdSize) return null;
-      const local = cdBuf.readUInt32LE(cursor + 42);
-      if (local !== 0xffffffff && local > cdOffset - 30 - nameLen) return null;
-      const name = cdBuf.toString('utf8', cursor + 46, cursor + 46 + nameLen);
-      if (name.includes('\0')) return null;
-      names.push(name);
-      cursor = recordEnd;
-    }
-    return names.length === totalEntries ? names : null;
-  } catch {
-    return null;
-  } finally {
-    if (fh) {
-      await fh.close().catch(() => {});
-    }
-  }
-}
-
 export async function verifyPsd2LiveInstallIntegrity(installDir) {
   try {
     const st = await fs.stat(installDir);
@@ -788,26 +710,6 @@ export async function probeLocalPsd2LiveStatus() {
     releasesUrl: PSD2LIVE_RELEASES_PAGE,
     installState: psd2liveInstallState,
   };
-}
-
-function findZipEocdOffset(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 22) return -1;
-  const minOffset = Math.max(0, buf.length - 65557);
-  for (let off = buf.length - 22; off >= minOffset; off -= 1) {
-    if (buf.readUInt32LE(off) === 0x06054b50) {
-      const commentLen = buf.readUInt16LE(off + 20);
-      if (off + 22 + commentLen === buf.length) return off;
-    }
-  }
-  return -1;
-}
-
-function readUInt64AsSafeNumber(buf, offset, label) {
-  const val = buf.readBigUInt64LE(offset);
-  if (val > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw Error(`ZIP64 字段超出安全整数范围：${label}`);
-  }
-  return Number(val);
 }
 
 function parseZipEntries(buf, {maxEntries, maxTotalBytes, maxFileBytes}) {

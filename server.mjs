@@ -13,8 +13,7 @@ import {
   scanSystemBlenderCandidates,
   getPreviewGlbPath,
 } from './server/server-blender.mjs';
-import {unzipSync} from './public/vendor/fflate.module.js';
-import {createSessionManager} from './server/server-ai-session.mjs';
+import {createSessionManager,readProjectManifestFromFile} from './server/server-ai-session.mjs';
 import {visionProbe} from './server/server-agent-runtime.mjs';
 import {cliConfig,trackConfig} from './server/server-agent-config.mjs';
 import {aiKeys} from './server/server-ai-keys.mjs';
@@ -93,9 +92,7 @@ export async function startMorphoGemServer({
   async function archivedGroup(active,fresh=false) {
     if (!active?.path) return;
     if (!fresh && groupCache?.path===active.path && groupCache.sha256===active.sha256) return groupCache.id;
-    const bytes=await fs.readFile(active.path);
-    const manifest=unzipSync(bytes,{filter:entry=>entry.name==='project.json'})['project.json'];
-    const project=JSON.parse(new TextDecoder().decode(manifest));
+    const project=await readProjectManifestFromFile(active.path);
     guard(project.id===active.id,'SCOPE_DENIED');
     if (!fresh) groupCache={path:active.path,sha256:active.sha256,id:project.projectGroupId};
     return project.projectGroupId;

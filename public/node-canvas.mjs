@@ -1001,6 +1001,8 @@ export function initNodeCanvas(hooks) {
   const worldEl = $('#ngWorld');
   const svgEl = $('#ngEdgesSvg');
   const nodesLayer = $('#ngNodesLayer');
+  // Rebuilt with nodesLayer. Keep DOM references, never screen coordinates, across frames.
+  const nodeElements = new Map();
   const boxSelectEl = $('#ngBoxSelect');
   const footerHintEl = $('#ngFooterHint');
   const navToggleEl = $('#ngNavToggle');
@@ -2057,20 +2059,13 @@ export function initNodeCanvas(hooks) {
     stageEl.style.backgroundSize = `${sz}px ${sz}px`;
   }
 
-  function screenToWorld(clientX, clientY, stageRect = null) {
+  function screenToWorld(clientX, clientY, stageRect = null, viewport = currentGraph().viewport) {
     const rect = stageRect || stageEl.getBoundingClientRect();
-    const vp = currentGraph().viewport || {panX: 0, panY: 0, zoom: 1};
+    const vp = viewport || {panX: 0, panY: 0, zoom: 1};
     return {
       x: (clientX - rect.left - vp.panX) / vp.zoom,
       y: (clientY - rect.top - vp.panY) / vp.zoom,
     };
-  }
-
-  function portCenterInWorld(nodeId, dir, portId, stageRect = null) {
-    const dot = nodesLayer.querySelector(`.ng-node[data-node-id="${nodeId}"] .ng-port.${dir}[data-port-id="${portId}"] .ng-port-dot`);
-    if (!dot) return null;
-    const dr = dot.getBoundingClientRect();
-    return screenToWorld(dr.left + dr.width / 2, dr.top + dr.height / 2, stageRect);
   }
 
   function bezierPath(x1, y1, x2, y2) {
@@ -2080,16 +2075,19 @@ export function initNodeCanvas(hooks) {
 
   function renderEdges() {
     const g = currentGraph();
+    knifeDrag?.cutEdgeIds.clear();
     const stageRect = stageEl.getBoundingClientRect();
     if (!stageRect || stageRect.width < 10 || stageRect.height < 10) return;
 
     // Batch all DOM geometry reads BEFORE mutating svgEl so large graphs never suffer O(E^2) reflow thrashing.
     const portCoordCache = new Map();
     const resolveCachedPort = (nodeId, dir, portId) => {
-      const k = `${nodeId}|${dir}|${portId}`;
-      if (portCoordCache.has(k)) return portCoordCache.get(k);
-      const pt = portCenterInWorld(nodeId, dir, portId, stageRect);
-      portCoordCache.set(k, pt);
+      const dot = nodeElements.get(nodeId)?.[dir].get(portId);
+      if (!dot) return null;
+      if (portCoordCache.has(dot)) return portCoordCache.get(dot);
+      const dr = dot.getBoundingClientRect();
+      const pt = screenToWorld(dr.left + dr.width / 2, dr.top + dr.height / 2, stageRect, g.viewport);
+      portCoordCache.set(dot, pt);
       return pt;
     };
 
@@ -2114,8 +2112,9 @@ export function initNodeCanvas(hooks) {
       const d = bezierPath(p1.x, p1.y, p2.x, p2.y);
 
       const grp = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-      const isCut = knifeDrag?.cutEdgeIds?.has(e.id);
       const edgeLocked = isEdgeLocked(e);
+      const isCut = knifeDrag && !edgeLocked && polylineIntersectsBezier(knifeDrag.pointsWorld, p1.x, p1.y, p2.x, p2.y);
+      if (isCut) knifeDrag.cutEdgeIds.add(e.id);
       grp.setAttribute('class', 'ng-edge-group' + (isCut ? ' cutting' : '') + (edgeLocked ? ' locked' : ''));
       grp.dataset.edgeId = e.id;
       const hit = document.createElementNS('http://www.w3.org/2000/svg', 'path');
@@ -7998,7 +7997,7 @@ export function initNodeCanvas(hooks) {
       if (!tripoExecutingIds.has(n.id) && !live2dBusyIds.has(n.id) && n.data?.runtimeStatus) {
         n.data.runtimeStatus = '';
       }
-      const card = nodesLayer.querySelector(`.ng-node[data-node-id="${n.id}"]`);
+      const card = nodeElements.get(n.id)?.card;
       if (!card) continue;
       const st = nodeStatus(g, n.id);
       if (n.type === 'blender_model') refreshModelSteps(g, n, card);
@@ -8034,6 +8033,7 @@ export function initNodeCanvas(hooks) {
     refreshGlobalRatioSelect();
     applyWorldTransform();
     nodesLayer.replaceChildren();
+    nodeElements.clear();
 
     for (const node of g.nodes) {
       const spec = NODE_SPECS[node.type];
@@ -8041,6 +8041,8 @@ export function initNodeCanvas(hooks) {
       const nodeLocked = isNodeLocked(node.id);
       const isCollapsed = Boolean(node.params?.collapsed);
       const card = document.createElement('div');
+      const elements = {card, in: new Map(), out: new Map()};
+      nodeElements.set(node.id, elements);
       card.className = 'ng-node'
         + (selectedNodeIds.has(node.id) ? ' selected' : '')
         + (nodeLocked ? ' locked' : '')
@@ -8194,6 +8196,7 @@ export function initNodeCanvas(hooks) {
         dot.dataset.kind = inp.kind;
         dot.dataset.nodeId = node.id;
         dot.dataset.portId = inp.id;
+        elements.in.set(inp.id, dot);
         if (inp.kind === 'layers2d' || inp.kind === 'rig2d') {
           dot.style.background = KIND_COLORS[inp.kind];
           dot.style.color = KIND_COLORS[inp.kind];
@@ -8263,6 +8266,7 @@ export function initNodeCanvas(hooks) {
         dot.dataset.kind = out.kind;
         dot.dataset.nodeId = node.id;
         dot.dataset.portId = out.id;
+        elements.out.set(out.id, dot);
         if (out.kind === 'layers2d' || out.kind === 'rig2d') {
           dot.style.background = KIND_COLORS[out.kind];
           dot.style.color = KIND_COLORS[out.kind];
@@ -8487,7 +8491,7 @@ export function initNodeCanvas(hooks) {
         if (!n) continue;
         n.x = orig.x + dx;
         n.y = orig.y + dy;
-        const card = nodesLayer.querySelector(`.ng-node[data-node-id="${id}"]`);
+        const card = nodeElements.get(id)?.card;
         if (card) {
           card.style.left = `${n.x}px`;
           card.style.top = `${n.y}px`;
@@ -8502,16 +8506,6 @@ export function initNodeCanvas(hooks) {
       const last = knifeDrag.pointsWorld[knifeDrag.pointsWorld.length - 1];
       if (!last || Math.hypot(w.x - last[0], w.y - last[1]) > 4) {
         knifeDrag.pointsWorld.push([w.x, w.y]);
-      }
-      const g = currentGraph();
-      knifeDrag.cutEdgeIds.clear();
-      for (const e of g.edges) {
-        if (isEdgeLocked(e)) continue;
-        const p1 = portCenterInWorld(e.fromNode, 'out', e.fromPort);
-        const p2 = portCenterInWorld(e.toNode, 'in', e.toPort);
-        if (p1 && p2 && polylineIntersectsBezier(knifeDrag.pointsWorld, p1.x, p1.y, p2.x, p2.y)) {
-          knifeDrag.cutEdgeIds.add(e.id);
-        }
       }
       renderEdges();
       return;
@@ -8557,7 +8551,7 @@ export function initNodeCanvas(hooks) {
         if (!n) continue;
         n.x = orig.x + dx;
         n.y = orig.y + dy;
-        const card = nodesLayer.querySelector(`.ng-node[data-node-id="${id}"]`);
+        const card = nodeElements.get(id)?.card;
         if (card) {
           card.style.left = `${n.x}px`;
           card.style.top = `${n.y}px`;

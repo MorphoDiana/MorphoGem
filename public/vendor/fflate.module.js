@@ -2268,7 +2268,9 @@ export function zip(data, opts, cb) {
  * @param opts The main options, merged with per-file options
  * @returns The generated ZIP archive
  */
-export function zipSync(data, opts) {
+// MorphoGem: the Node host can supply node:zlib.crc32 for large stored documents.
+// Keep the original JavaScript implementation in browsers.
+export function zipSync(data, opts, nativeCrc32) {
     if (!opts)
         opts = {};
     var r = {};
@@ -2285,11 +2287,17 @@ export function zipSync(data, opts) {
         if (s > 65535)
             err(11);
         var d = compression ? deflateSync(file, p) : file, l = d.length;
-        var c = crc();
-        c.p(file);
+        var checksum;
+        if (nativeCrc32)
+            checksum = nativeCrc32(file);
+        else {
+            var c = crc();
+            c.p(file);
+            checksum = c.d();
+        }
         files.push(mrg(p, {
             size: file.length,
-            crc: c.d(),
+            crc: checksum,
             c: d,
             f: f,
             m: m,

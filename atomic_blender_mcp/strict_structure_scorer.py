@@ -220,18 +220,24 @@ def _segment_opaque_foreground(comp: np.ndarray) -> np.ndarray:
     return fg
 
 
+def _read_rgba_mask(path: str) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """Segment the original pixels once, before any scoring-specific compositing."""
+    with Image.open(path) as image:
+        arr = np.array(image.convert("RGBA"), dtype=np.uint8)
+    has_alpha = (arr[:, :, 3] < 24).mean() > 0.05
+    mask = arr[:, :, 3] > 28 if has_alpha else _segment_opaque_foreground(arr[:, :, :3])
+    return arr, mask, has_alpha
+
+
 def _extract_raw_rgba(path: str) -> Tuple[np.ndarray, np.ndarray]:
     """Load RGBA image and return `(comp_rgb_u8, mask_bool)` composited onto neutral studio gray (236, 238, 244)."""
-    im = Image.open(path).convert("RGBA")
-    arr = np.array(im, dtype=np.uint8)
-    if (arr[:, :, 3] < 24).mean() > 0.05:
-        mask = arr[:, :, 3] > 28
+    arr, mask, has_alpha = _read_rgba_mask(path)
+    if has_alpha:
         a = arr[:, :, 3:4].astype(np.float32) / 255.0
         bg = np.array([236.0, 238.0, 244.0], dtype=np.float32)[None, None, :]
         comp = np.clip(arr[:, :, :3].astype(np.float32) * a + bg * (1.0 - a), 0, 255).astype(np.uint8)
     else:
         comp = arr[:, :, :3]
-        mask = _segment_opaque_foreground(comp)
     return comp, mask
 
 

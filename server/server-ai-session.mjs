@@ -5,20 +5,20 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {setImmediate as yieldToIO} from 'node:timers/promises';
+import {crc32} from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, sha256Hex} from './server-blender.mjs';
 import {unpackProject, validateProject, unzip, zipStoreBytes} from '../public/mgem-project.mjs';
 import {unzipSync} from '../public/vendor/fflate.module.js';
+import {readZipEntryFromFile} from './server-zip-directory.mjs';
 import {computeLockedNodesForViews, buildNodeGraphViewsPrompt} from '../public/node-graph-prompts.mjs';
 import {normalizeLocale} from '../public/i18n.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const textDec = new TextDecoder();
 
-/**
- * Fast O(1) header-only reader for `.mgem` archives: extracts ONLY `project.json` (~4 KB)
- * instead of unpacking & hashing multi-hundred-MB FBX entries on the Electron main thread!
- */
+// For archives already in memory, only inflate the manifest.
 function readProjectManifestFast(rawBuffer) {
   const u8 = rawBuffer instanceof Uint8Array
     ? rawBuffer
@@ -31,16 +31,55 @@ function readProjectManifestFast(rawBuffer) {
   if (!extracted['project.json']) {
     throw Error('Invalid .mgem archive: missing project.json.');
   }
-  const project = JSON.parse(textDec.decode(extracted['project.json']));
+  return parseManifest(extracted['project.json']);
+}
+
+function parseManifest(bytes) {
+  const project = JSON.parse(textDec.decode(bytes));
   if (!project || typeof project.id !== 'string' || !project.id.trim()) {
     throw Error('Invalid project manifest.');
   }
   return project;
 }
 
+export async function readProjectManifestFromFile(file) {
+  // Avoid loading meshes just to show the project picker or resolve a project ID.
+  // Preserve compatibility with larger manifests and less common ZIP layouts.
+  const bytes = await readZipEntryFromFile(file, 'project.json', 8 * 1024 * 1024);
+  return bytes ? parseManifest(bytes) : readProjectManifestFast(await fs.readFile(file));
+}
+
 async function sha256BufferAsync(buf) {
-  const digest = await crypto.subtle.digest('SHA-256', buf);
-  return Buffer.from(digest).toString('hex');
+  // These buffers are private disk reads. Yield between chunks so a large
+  // archive neither stalls desktop IPC nor needs a second full-size WebCrypto copy.
+  const hash = crypto.createHash('sha256');
+  const chunk = 1024 * 1024;
+  for (let i = 0; i < buf.length; i += chunk) {
+    if (i) await yieldToIO();
+    hash.update(buf.subarray(i, i + chunk));
+  }
+  return hash.digest('hex');
+}
+
+function projectReadConflict() {
+  return Object.assign(Error('Project changed during read'), {statusCode: 409, code: 'DISK_UPDATED_EXTERNALLY'});
+}
+
+async function readArchiveSnapshot(file, {validate = false} = {}) {
+  const dir = path.dirname(file);
+  assertProjectWritable(dir);
+  const before = await fs.stat(file);
+  const bytes = await fs.readFile(file);
+  const [archive, sha256] = await Promise.all([validate ? unpackProject(bytes) : null, sha256BufferAsync(bytes)]);
+  const stat = await fs.stat(file);
+  assertProjectWritable(dir);
+  // A writer can replace the file while we yield. Never remember the new
+  // timestamp together with old bytes, or the watcher could miss the edit.
+  if (bytes.length !== stat.size ||
+      ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'birthtimeMs'].some(key => before[key] !== stat[key])) {
+    throw projectReadConflict();
+  }
+  return {bytes, sha256, stat, project: archive?.project};
 }
 
 function sanitizeFolderStem(name) {
@@ -255,7 +294,7 @@ export function createSessionManager(options = {}) {
       if (!entry.isDirectory() || !entry.name.endsWith(`_${shortId}`)) continue;
       const file = path.join(projectsDir, entry.name, 'project.mgem');
       try {
-        if (readProjectManifestFast(await fs.readFile(file)).id === project.id) return file;
+        if ((await readProjectManifestFromFile(file)).id === project.id) return file;
       } catch {
         // An unreadable or incomplete project must not be overwritten either.
       }
@@ -312,6 +351,8 @@ export function createSessionManager(options = {}) {
       rawBuffer=base.bytes;
       ({project}=await unpackProject(rawBuffer));
     }
+    // Only the original identity and digest are needed while the write is staged.
+    delete base.bytes;
     const expected=baseSha || (!recovered && observed?.path===destFile ? observed.sha256 : null);
     const valid=()=>{
       if (observed!==state.active || (expected && expected!==base.hash))
@@ -322,10 +363,11 @@ export function createSessionManager(options = {}) {
     await fs.mkdir(path.join(projFolder, 'work'), {recursive: true});
     await fs.mkdir(path.join(projFolder, 'images'), {recursive: true});
     await fs.mkdir(path.join(projFolder, 'exports'), {recursive: true});
-    if (!recovered) await replaceArchive(tx,destFile,rawBuffer,base,valid);
-    else if (fileState(destFile).hash!==base.hash) throw Object.assign(Error('Project changed'),{statusCode:409});
+    let digest=base.hash;
+    if (!recovered) {
+      ({archiveSha256:digest}=await replaceArchive(tx,destFile,rawBuffer,base,valid));
+    } else if (fileState(destFile).hash!==base.hash) throw Object.assign(Error('Project changed'),{statusCode:409});
     await refreshActiveDiskStat(destFile);
-    const digest = await sha256BufferAsync(rawBuffer);
     if (clearRequest || state.request?.projectId !== project.id) state.request = null;
     state.active = {
       id: project.id,
@@ -351,8 +393,7 @@ export function createSessionManager(options = {}) {
         try {
           const st = await fs.stat(mgemPath);
           if (!st.isFile()) continue;
-          const buf = await fs.readFile(mgemPath);
-          const project = readProjectManifestFast(buf);
+          const project = await readProjectManifestFromFile(mgemPath);
           const nodes = project.nodeGraph?.nodes || [];
           const meshCount = nodes.filter(
             n =>
@@ -459,20 +500,26 @@ export function createSessionManager(options = {}) {
 
       // 2. Read binary bytes of the active .mgem project
       if (pathname === '/api/session/file' && req.method === 'GET') {
-        if (!state.active?.path || !fsSync.existsSync(state.active.path)) {
+        const observed = state.active;
+        if (!observed?.path || !fsSync.existsSync(observed.path)) {
           sendJson(404, {error: 'No active saved project'});
           return true;
         }
-        await recoverProjectPublication(state.active.path,state.active.id);
-        assertProjectWritable(path.dirname(state.active.path));
-        const bytes = await fs.readFile(state.active.path);
-        assertProjectWritable(path.dirname(state.active.path));
-        const fileSha = sha256Hex(bytes);
-        if (state.active && state.active.sha256 !== fileSha) {
-          state.active.sha256 = fileSha;
-          state.active.updatedAt = new Date().toISOString();
-          await refreshActiveDiskStat(state.active.path);
+        const initialSha = observed.sha256;
+        await recoverProjectPublication(observed.path,observed.id);
+        const {bytes, sha256: fileSha, stat} = await readArchiveSnapshot(observed.path);
+        // A switch or another reader may finish while hashing. Never write an
+        // old digest into a different project or overwrite a newer revision.
+        if (state.active?.path !== observed.path ||
+            (state.active.sha256 !== initialSha && state.active.sha256 !== fileSha)) {
+          throw projectReadConflict();
+        }
+        if (state.active.sha256 !== fileSha) {
+          state.active = {...state.active, sha256: fileSha, updatedAt: new Date().toISOString()};
+          lastKnownMtimeMs = stat.mtimeMs;
+          lastKnownSize = stat.size;
           await persistState();
+          if (state.active?.path !== observed.path || state.active.sha256 !== fileSha) throw projectReadConflict();
         }
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
@@ -552,7 +599,8 @@ export function createSessionManager(options = {}) {
           }
         }
         nextEntries['project.json'] = Buffer.from(JSON.stringify(incoming, null, 2), 'utf8');
-        const updatedArchive = Buffer.from(zipStoreBytes(nextEntries));
+        const packed = zipStoreBytes(nextEntries, crc32);
+        const updatedArchive = Buffer.from(packed.buffer, packed.byteOffset, packed.byteLength);
         await syncActiveFromDiskIfChanged({broadcast: false});
         if (state.active !== snapshot) {
           sendJson(409, {error: 'Project changed during save / 保存期间工程已更改', code: 'DISK_UPDATED_EXTERNALLY', active: state.active, request: state.request});
@@ -590,19 +638,19 @@ export function createSessionManager(options = {}) {
         await withProjectSwitch(async () => {
           if (state.active?.path && state.active.path!==targetPath)
             await recoverProjectPublication(state.active.path,state.active.id);
-          const saved=readProjectManifestFast(await fs.readFile(targetPath));
+          const saved=await readProjectManifestFromFile(targetPath);
           await recoverProjectPublication(targetPath,saved.id);
           return withProjectTransaction({projectDir:path.dirname(targetPath),
             others:state.active?.directory?[state.active.directory]:[]},async () => {
-            const raw = await fs.readFile(targetPath);
-            const {project} = await unpackProject(raw);
-            await refreshActiveDiskStat(targetPath);
+            const {project, sha256, stat} = await readArchiveSnapshot(targetPath, {validate: true});
+            lastKnownMtimeMs = stat.mtimeMs;
+            lastKnownSize = stat.size;
             state.active = {
               id: project.id,
               name: project.name,
               path: targetPath,
               directory: path.dirname(targetPath),
-              sha256: sha256Hex(raw),
+              sha256,
               updatedAt: new Date().toISOString(),
             };
             state.request = null;
@@ -787,7 +835,7 @@ export function createSessionManager(options = {}) {
 
         if (nextTargets.length > 0 && state.active?.path && fsSync.existsSync(state.active.path)) {
           try {
-            const project = readProjectManifestFast(await fs.readFile(state.active.path));
+            const project = await readProjectManifestFromFile(state.active.path);
             const recomputed = computeLockedNodesForViews(project.nodeGraph, nextTargets);
             nextLocked = recomputed.lockedNodeIds.filter(id => !unlockSet.has(id));
           } catch {
@@ -814,7 +862,8 @@ export function createSessionManager(options = {}) {
       sendJson(404, {error: 'Unknown session endpoint'});
       return true;
     } catch (err) {
-      sendJson(err?.statusCode || 400, {error: err?.message || String(err)});
+      sendJson(err?.statusCode || 400, {error: err?.message || String(err),
+        ...(err?.code === 'DISK_UPDATED_EXTERNALLY' && {code: err.code})});
       return true;
     }
   }

@@ -126,14 +126,14 @@ export async function inspectImage(inputBytes, fallbackExt = 'png') {
   throw Error(`Unsupported or corrupted image file (${ext || 'unknown'}). Use PNG, JPEG, or WebP.`);
 }
 
-export function zipStoreBytes(entriesObj) {
+export function zipStoreBytes(entriesObj, nativeCrc32) {
   const clean = {};
   for (const [rawKey, rawVal] of Object.entries(entriesObj || {})) {
     const key = safePath(rawKey);
     const u8 = rawVal instanceof Uint8Array ? rawVal : new Uint8Array(rawVal);
     clean[key] = [u8, {level: 0}];
   }
-  return zipSync(clean, {level: 0});
+  return zipSync(clean, {level: 0}, nativeCrc32);
 }
 
 export function zipStore(entriesObj) {

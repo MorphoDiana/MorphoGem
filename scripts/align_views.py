@@ -86,6 +86,18 @@ def _configure_stdio_utf8() -> None:
                 pass
 
 
+def _opaque_labels(opaque):
+    # DIST_LABEL_PIXEL indexes zeroes of the input in scan order, starting at 1.
+    # Keep a compact pixel index instead of expanding RGB values for the entire canvas.
+    _, labels = cv2.distanceTransformWithLabels(
+        1 - opaque, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    pixels = np.flatnonzero(opaque)
+    labels -= 1
+    np.clip(labels, 0, pixels.size - 1, out=labels)
+    return pixels, labels
+
+
 def decontaminate_white(rgb, alpha, opaque_at: float = 0.92):
     """Remove white-background contamination from semi-transparent edges and bleed RGB.
 
@@ -93,28 +105,26 @@ def decontaminate_white(rgb, alpha, opaque_at: float = 0.92):
     pixel via Euclidean distance transform, and fills fully transparent pixels with the
     nearest opaque color to prevent 2D/3D texture filtering halos.
     """
-    src = rgb.astype(np.float32)
     opaque = (alpha >= opaque_at).astype(np.uint8)
-    if int(opaque.sum()) == 0:
+    if not opaque.any():
         return rgb.copy()
-    _, labels = cv2.distanceTransformWithLabels(
-        1 - opaque, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
-    )
-    oy, ox = np.where(opaque > 0)
-    idx = np.clip(labels - 1, 0, len(oy) - 1)
-    nearest = src[oy[idx], ox[idx]]
-
-    a3 = alpha[:, :, None]
-    unmixed = np.clip((src - (1.0 - a3) * 255.0) / np.maximum(a3, 0.08), 0.0, 255.0)
-    w_near = np.clip((opaque_at - alpha) / 0.85, 0.0, 1.0)[:, :, None] * 0.65 + 0.25
-    blended = nearest * w_near + unmixed * (1.0 - w_near)
-
-    out = src.copy()
     edge = (alpha > 0.01) & (alpha < opaque_at)
-    out[edge] = blended[edge]
     clear = alpha <= 0.01
-    out[clear] = nearest[clear]
-    return np.clip(np.round(out), 0, 255).astype(np.uint8)
+    out = rgb.copy()
+    if not (edge.any() or clear.any()):
+        return out
+    pixels, labels = _opaque_labels(opaque)
+    colors = rgb.reshape(-1, 3)
+    out[clear] = colors[pixels[labels[clear]]]
+    # Only the transition band needs floating-point unmixing and blending.
+    a = alpha[edge, None]
+    src = rgb[edge].astype(np.float32)
+    nearest = colors[pixels[labels[edge]]].astype(np.float32)
+    unmixed = np.clip((src - (1.0 - a) * 255.0) / np.maximum(a, 0.08), 0.0, 255.0)
+    w_near = np.clip((opaque_at - a) / 0.85, 0.0, 1.0) * 0.65 + 0.25
+    blended = (nearest * w_near + unmixed * (1.0 - w_near)).astype(np.float32, copy=False)
+    out[edge] = np.clip(np.round(blended), 0, 255)
+    return out
 
 
 def _bleed_transparent_rgba(rgba_img: Image.Image, opaque_at: int = 235) -> Image.Image:
@@ -124,18 +134,15 @@ def _bleed_transparent_rgba(rgba_img: Image.Image, opaque_at: int = 235) -> Imag
     arr = np.asarray(rgba_img.convert('RGBA'), dtype=np.uint8).copy()
     alpha = arr[:, :, 3]
     opaque = (alpha >= opaque_at).astype(np.uint8)
-    if int(opaque.sum()) == 0:
-        opaque = (alpha >= 16).astype(np.uint8)
-        if int(opaque.sum()) == 0:
-            return rgba_img
-    _, labels = cv2.distanceTransformWithLabels(
-        1 - opaque, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
-    )
-    oy, ox = np.where(opaque > 0)
-    idx = np.clip(labels - 1, 0, len(oy) - 1)
-    nearest = arr[:, :, :3][oy[idx], ox[idx]]
     clear = alpha <= 2
-    arr[:, :, :3][clear] = nearest[clear]
+    if not clear.any():
+        return Image.fromarray(arr, mode='RGBA')
+    if not opaque.any():
+        opaque = (alpha >= 16).astype(np.uint8)
+        if not opaque.any():
+            return rgba_img
+    pixels, labels = _opaque_labels(opaque)
+    arr[clear, :3] = arr.reshape(-1, 4)[pixels[labels[clear]], :3]
     return Image.fromarray(arr, mode='RGBA')
 
 
@@ -305,7 +312,8 @@ def _remove_white_background_cv2(rgba: Image.Image, punch_pockets: bool = True, 
     h, w = arr.shape[:2]
     rgb = arr[:, :, :3]
     alpha_u8 = arr[:, :, 3]
-    min_ch = rgb.min(axis=2).astype(np.float32)
+    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    min_ch = np.minimum(np.minimum(r, g), b).astype(np.float32)
 
     corners = (alpha_u8[0, 0], alpha_u8[0, w - 1], alpha_u8[h - 1, 0], alpha_u8[h - 1, w - 1])
     already_transparent = sum(1 for ca in corners if int(ca) < 16) >= 3
@@ -342,14 +350,14 @@ def _remove_white_background_cv2(rgba: Image.Image, punch_pockets: bool = True, 
     # 2. Match the Pillow path's near-white pockets, including small antialiased gaps.
     punched_any = False
     if punch_pockets:
-        white_pocket = (alpha >= (200.0 / 255.0)) & (min_ch >= 234) & (rgb.max(axis=2) - min_ch <= 18)
+        max_ch = np.maximum(np.maximum(r, g), b)
+        white_pocket = (alpha >= (200.0 / 255.0)) & (min_ch >= 234) & (max_ch - min_ch <= 18)
         n_comp, comp_labels, stats, _ = cv2.connectedComponentsWithStats(
             white_pocket.astype(np.uint8), connectivity=4
         )
         pure_core = white_pocket & (min_ch >= 246)
         core_counts = np.bincount(comp_labels[pure_core], minlength=n_comp)
         hole = np.zeros((h, w), dtype=np.uint8)
-        lum_full = rgb.astype(np.float32).mean(axis=2)
         cross3 = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
         rim_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
@@ -370,13 +378,13 @@ def _remove_white_background_cv2(rgba: Image.Image, punch_pockets: bool = True, 
             rx1, ry1 = min(w, x0 + cw + pad), min(h, y0 + ch + pad)
             roi_comp = (comp_labels[ry0:ry1, rx0:rx1] == i).astype(np.uint8)
             roi_alpha = alpha[ry0:ry1, rx0:rx1]
-            roi_lum = lum_full[ry0:ry1, rx0:rx1]
 
             # Probe up to two pixels beyond the ring to see through antialiased rims.
             solid = (roi_comp == 0) & (roi_alpha >= (120.0 / 255.0))
             ring = (cv2.dilate(roi_comp, cross3) > 0) & solid
             if np.count_nonzero(ring) < 6:
                 continue
+            roi_lum = rgb[ry0:ry1, rx0:rx1].astype(np.float32).mean(axis=2)
             valid_lum = np.where(solid, roi_lum, 255.0).astype(np.float32)
             ring_lum = cv2.erode(valid_lum, rim_kernel)[ring]
             req_dark = 0.60 if area >= 36 else 0.72

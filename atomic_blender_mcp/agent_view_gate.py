@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from atomic_blender_mcp.strict_structure_scorer import _extract_raw_rgba, _detect_unpunched_white_pockets
+from atomic_blender_mcp.strict_structure_scorer import _read_rgba_mask, _detect_unpunched_white_pockets
 from scripts.align_views import remove_white_background_and_pockets
 
 FRONT = ('front', 'back')
@@ -28,18 +28,13 @@ ALGO_VERSION = 2
 
 
 def _prepare(path, dest):
-    _, mask = _extract_raw_rgba(str(path))
-    with Image.open(path) as image:
-        rgba = np.array(image.convert('RGBA'))
+    rgba, mask, _ = _read_rgba_mask(str(path))
     _, white = _detect_unpunched_white_pockets(rgba)
     # A studio backdrop can match an enclosed white core exactly. Reuse
     # the aligner's dark-rim test before clearing that core's AA fringe.
     if white:
-        punched = np.array(remove_white_background_and_pockets(Image.fromarray(rgba)))
-        mask &= punched[..., 3] > 28
-        rgba = punched
-    rgba[~mask] = 0
-    mask = rgba[..., 3] > 28
+        rgba = np.array(remove_white_background_and_pockets(Image.fromarray(rgba)))
+    mask &= rgba[..., 3] > 28
     if not mask.any():
         raise ValueError('empty foreground')
     rgba[~mask] = 0
