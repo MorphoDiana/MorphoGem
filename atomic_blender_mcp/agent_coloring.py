@@ -458,23 +458,33 @@ def _projection_views(paths, directions, load, low, high, vertices=None):
 
 def _complete_atlas(atlas, object_ids, covered, observed, downward, height):
     """All buffers are top-down here, including the subprocess exchange."""
-    python = os.environ.get('MORPHOGEM_VISION_PYTHON')
-    if python:
-        try:
-            with tempfile.TemporaryDirectory(prefix='mg-color-') as directory:
-                source = Path(directory) / 'source.npz'
-                result = Path(directory) / 'result.npy'
-                np.savez(source, atlas=atlas, object_ids=object_ids, covered=covered,
-                         observed=observed, downward=downward, height=height)
-                script = Path(__file__).with_name('agent_coloring_complete.py')
-                subprocess.run([python, '-B', str(script), str(source), str(result)],
-                               check=True, timeout=180, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-                completed = np.load(result, allow_pickle=False)
-                if completed.shape != atlas.shape or completed.dtype != atlas.dtype:
-                    raise ValueError('Invalid completion output')
-                return completed, covered & ~observed
-        except (OSError, ValueError, EOFError, subprocess.SubprocessError) as error:
-            print(f'Warning: Vision atlas completion unavailable, using NumPy: {error}')
+    if bpy is not None:
+        import hashlib
+        import json
+        config = json.loads(os.environ['MORPHOGEM_VISION_LAUNCH'])
+        python = Path(config['python']).resolve(strict=True)
+        launcher = Path(config['launcher']).resolve(strict=True)
+        script = Path(__file__).with_name('agent_coloring_complete.py').resolve(strict=True)
+        version = '%d.%d' % bpy.app.version[:2]
+        expected = Path(bpy.app.binary_path).parent / version / 'python' / 'bin' / 'python.exe'
+        if python != expected or launcher != Path(os.environ['TEMP']) / 'complete.py':
+            raise RuntimeError('VISION_RUNTIME_INCOMPATIBLE')
+        for file, key in ((python, 'pythonHash'), (launcher, 'launcherHash'), (script, 'completionHash')):
+            if hashlib.sha256(file.read_bytes()).hexdigest() != config[key]:
+                raise RuntimeError('VISION_RUNTIME_INCOMPATIBLE')
+        with tempfile.TemporaryDirectory(prefix='mg-color-', dir=launcher.parent) as directory:
+            source = Path(directory) / 'source.npz'
+            result = Path(directory) / 'result.npy'
+            np.savez(source, atlas=atlas, object_ids=object_ids, covered=covered,
+                     observed=observed, downward=downward, height=height)
+            env = {k: os.environ[k] for k in ('SystemRoot', 'WINDIR', 'TEMP', 'TMP') if k in os.environ}
+            subprocess.run([str(python), '-I', '-S', '-B', str(launcher), str(source), str(result)],
+                           check=True, timeout=180, env=env, cwd=directory, close_fds=True,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            completed = np.load(result, allow_pickle=False)
+            if completed.shape != atlas.shape or completed.dtype != atlas.dtype:
+                raise ValueError('Invalid completion output')
+            return completed, covered & ~observed
 
     atlas = np.ascontiguousarray(atlas)
     transferred = _transfer_colors(atlas, covered, observed, object_ids, height, downward)

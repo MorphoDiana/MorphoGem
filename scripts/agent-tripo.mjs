@@ -5,6 +5,8 @@ import {fileURLToPath} from 'node:url';
 import {createHash, randomUUID} from 'node:crypto';
 import {modelSettings} from '../public/agent-model-settings.mjs';
 import {checkFBX, inspectImage} from '../public/mgem-project.mjs';
+import {digest,guard} from './master-schema.mjs';
+import {fileState,syncReplace,withProjectTransaction,workspaceProject} from '../server-project-tx.mjs';
 import {partKey} from './agent-route.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -130,6 +132,7 @@ async function snapshot({dir, run, partId, partName, viewId, parent, renderPrevi
   if (!source || !tripoModelId) throw Error('Missing Tripo export FBX or modelId');
   const bytes = await fs.readFile(source);
   checkFBX(bytes);
+  if (result.hashes) guard(hash(bytes)===result.hashes[0],'ARTIFACT_CORRUPT');
   const textures = item.resources ?? item.texturePaths ?? [];
   const hard = stage === 'tripo_retexture';
   if (!Array.isArray(textures) || (hard && !textures.length)) throw Error('Missing Tripo textures');
@@ -150,7 +153,9 @@ async function snapshot({dir, run, partId, partName, viewId, parent, renderPrevi
       }
       names.add(name.toLowerCase());
       const dest = file(path.join('model.fbm',name));
-      await fs.copyFile(src, dest);
+      const data=await fs.readFile(src);
+      if (result.hashes) guard(hash(data)===result.hashes[1+texturePaths.length],'ARTIFACT_CORRUPT');
+      await fs.writeFile(dest,data);
       texturePaths.push(dest);
     }
     // Legacy mesh readers include the recipe and sorted texture basenames in resources.
@@ -176,6 +181,7 @@ async function snapshot({dir, run, partId, partName, viewId, parent, renderPrevi
     const fingerprint = hash(JSON.stringify({stage, sha256, textureHashes}));
     const faces = Number(String(report?.faces ?? item.faces ?? '').replaceAll(',', ''));
     const receipt = {
+      ...(result.effectIds && {effectIds:result.effectIds,resolution:result.resolution,steps:result.steps}),
       id, stage, surfaceType:hard ? 'hard_surface' : 'organic', tripoModelId,
       partId, partName:partName || partId, viewId, parent, parents:[...new Set([parent,viewId].filter(Boolean))],
       faces:Number.isSafeInteger(faces) && faces > 0 ? faces : null, preview,
@@ -193,7 +199,98 @@ async function snapshot({dir, run, partId, partName, viewId, parent, renderPrevi
   }
 }
 
-async function runPart(options, stage) {
+// Jobs outside the master scheduler still require a durable fence per source.
+// Only the controller can release an uncertain reservation.
+function localEffects(options,sourceId) {
+  const root=workspaceProject(options.workspaceDir??options.dir);
+  const key=digest([sourceId,options.partId,options.viewId]);
+  const file=path.join(root,'.tripo-'+key+'.json');
+  const write=fn=>withProjectTransaction({projectDir:root},()=>{
+    const log=JSON.parse(fileState(file).bytes??'[]');
+    fn(log);
+    syncReplace(file,JSON.stringify(log));
+  });
+  return async (step,upper,send,details)=>{
+    const effectId=randomUUID();
+    await write(log=>{
+      guard(!log.some(e=>e.step===step),'OUTCOME_UNKNOWN');
+      log.push({type:'EffectIntent',effectId,step,jobId:options.run,attempt:1,reservation:upper,...details});
+    });
+    const submitted=createdOpId=>write(log=>log.push({type:'EffectSubmitted',effectId,step,createdOpId}));
+    const r=await send(effectId,submitted).catch(()=>({unknown:true}));
+    await write(log=>log.push({type:r.unknown?'OutcomeUnknown':'EffectSettled',effectId,step,
+      status:r.unknown?'unknown':r.failed?'failed':'succeeded',resultDigest:digest(r.value??null),providerRef:r.providerRef??null}));
+    guard(!r.unknown,'OUTCOME_UNKNOWN');
+    guard(!r.failed,'WORKER_FAILED');
+    return r.value;
+  };
+}
+
+async function operations(options,call,params,sourceId,hard,settings) {
+  const effect=options.effect??localEffects(options,sourceId);
+  const effectIds=[],steps=[];
+  const {frontPng,leftPng,rightPng,backPng,textureQuality,pbr,removeLighting,outputDir}=params;
+  const inputDigest=digest(await Promise.all(Object.values(options.refs).map(async p=>hash(await fs.readFile(p)))));
+  let modelId=null,previousOpId=null;
+  async function submit(step,body) {
+    options.assertCurrent?.();
+    const request={...body,modelId,previousOpId};
+    const details={sourceId,selectedModelId:modelId,requiresId:true,requestDigest:digest(JSON.parse(JSON.stringify({
+      ...request,outputDir:undefined,inputDigest,step})))};
+    const upper=options.quoteStep?.(step)??{tripoCalls:1};
+    guard(upper.tripoCalls===1,'BUDGET_EXHAUSTED');
+    const result=await effect(step,upper,async (effectId,submitted)=>{
+      effectIds.push(effectId);
+      options.assertCurrent?.();
+      const reply=await call(step,{...request,effectId,sourceId,requestDigest:details.requestDigest});
+      const opId=reply?.createdOpId??reply?.operator_id??reply?.downloadId;
+      if (typeof opId!=='string'||!opId.trim()) return {unknown:true};
+      await submitted(opId);
+      if (step==='export') {
+        const item=reply.export??reply.items?.[0]??reply;
+        guard(reply.status==='succeeded' && item.modelId===modelId && (!reply.items || reply.items.length===1) &&
+          item.resources?.length && /\.fbx$/i.test(item.fbx),'OUTCOME_UNKNOWN');
+        const files=[item.fbx,...item.resources];
+        const hashes=[];
+        for(const f of files) {
+          guard(path.resolve(f).startsWith(path.resolve(outputDir)+path.sep),'OUTCOME_UNKNOWN');
+          const {bytes,hash}=fileState(f);
+          if (f===item.fbx) checkFBX(bytes); else await inspectImage(bytes);
+          hashes.push(hash);
+        }
+        guard(!item.sha256 || hashes[0]===item.sha256,'OUTCOME_UNKNOWN');
+        return {value:{export:item,hashes},providerRef:{modelId,downloadId:opId,hashes}};
+      }
+      const end=await call('wait',{effectId,createdOpId:opId,modelId,step});
+      if (end?.createdOpId!==opId) return {unknown:true};
+      if (end.status==='failed') return {failed:true};
+      if (!['success','succeeded','completed'].includes(end.status)) return {unknown:true};
+      const ids=end.modelIds??end.models?.filter(m=>!m.status||['succeeded','ready','success'].includes(m.status)).map(m=>m.modelId)??[end.modelId];
+      if (!ids.length || ids.some(i=>typeof i!=='string'||!i.trim()) || new Set(ids).size!==ids.length ||
+        (step!=='generate' && ids.length!==1) || (modelId && ids[0]!==modelId && end.sourceModelId!==modelId)) return {unknown:true};
+      return {value:{ids,opId},providerRef:{ids,opId,credits:end.credits??null}};
+    },details);
+    steps.push({step,status:'succeeded'});
+    if (step==='export') return result;
+    previousOpId=result.opId;
+    return result.ids;
+  }
+  const ids=await submit(hard?'upload_model':'generate',hard?
+    {filePath:params.filePath,rotateX:0,rotateY:0,rotateZ:0}:{...params,outputDir:undefined,smartUV:false,retextureAfterGenerate:false});
+  modelId=options.selectedModelId??[...ids].sort()[0];
+  guard(ids.includes(modelId),'TRIPO_BLOCKED');
+  steps.push({step:'select',modelId,candidates:ids});
+  if(settings.tripoSmartUv) [modelId]=await submit('smart_uv',{});
+  else steps.push({step:'smart_uv',status:'skipped'});
+  if(hard || params.smartMesh || settings.tripoSmartUv) {
+    [modelId]=await submit('retexture',{frontPng:frontPng??params.front,leftPng:leftPng??params.left,
+      rightPng:rightPng??params.right,backPng:backPng??params.back,textureQuality,pbr,removeLighting,smartUV:false});
+  } else steps.push({step:'retexture',status:'skipped'});
+  const result=await submit('export',{outputDir,modelIds:[modelId],format:'FBX',preset:'Blender',textureResolution:textureQuality});
+  return {...result,effectIds,steps,resolution:textureQuality};
+}
+
+export async function runPart(options, stage) {
   const {dir, draftDir = dir, partId, sourceClay, viewId, callTripo = daemonClient()} = options;
   const start = Date.now();
   const settings = modelSettings(options.settings);
@@ -224,7 +321,13 @@ async function runPart(options, stage) {
       smartMesh, retextureAfterGenerate:smartMesh,
     };
     const result = await withTripoQueue(async () => {
-      await invoke(callTripo, 'status', {});
+      const status=await invoke(callTripo,'status',{});
+      if (status.operationProtocol===1 || options.effect || !options.callTripo) {
+        guard(status.operationProtocol===1 || options.effect,'TRIPO_UNAVAILABLE');
+        guard(status.credits!==0 && status.quota!==0,'BUDGET_EXHAUSTED');
+        return operations(options,callTripo,params,parent,hard,settings);
+      }
+      // Explicitly injected legacy adapters only. Never retry a daemon submission.
       return invoke(callTripo, hard ? 'retexture' : 'generate_and_export', params);
     });
     return await snapshot({...options,parent}, stage, result, start);

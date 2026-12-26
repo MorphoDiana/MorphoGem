@@ -1,0 +1,1663 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {artifactCheckpoint,recordArtifact,validateArtifactMetadata} from './scripts/agent-artifacts.mjs';
+import {partStageSequence,bindingProof,assertBindingProof,boundHead} from './scripts/agent-route.mjs';
+import {pendingPublication,assertProjectWritable,clearPublication,commitPublication,stagePublication,bindingContext,resolveWorkspace,currentWorkspace,recoverPublicationBarrier,
+  deterministicId,withTargets} from './server-project-tx.mjs';
+import {exportTraceCheckpoints,selectCheckpointsForExport,normalizeExportOptions,MESH_STAGES,STAGE_PRIORITY} from './scripts/agent-export.mjs';
+import {buildProviderToolSchemas,digest,guard,MASTER_ACTIONS,matchesDefinition,normalizeAdapterEnvelope,
+  parseFrame,publicError,validateCanonicalRequest} from './scripts/master-schema.mjs';
+import {createMasterLedger,eventPage,activeTime,consumeWake,debit,effectiveParallel,releaseReservation,
+  reserveBudget,settleBudget,tightenBudget} from './server-master-ledger.mjs';
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {createInputTurn,createPreviewStore} from './server-agent-runtime.mjs';
+import {compileJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey} from './scripts/agent-parallel.mjs';
+
+import {createProjectSkills,compileSkillConstraints,checkSkillMetrics,skillIndex} from './server-project-skills.mjs';
+
+const reads=['status','inspect','skill'];
+const quiet=['IDLE','READY','PAUSED','DECISION'];
+const terminal=['COMPLETED','FAILED'];
+const id=v=>matchesDefinition('uuid',v);
+const validDigest=v=>matchesDefinition('hash',v);
+const stale=(s,partId)=>Math.max(0,...Object.values(s.progress).filter(g=>partId===undefined || g.partId===partId).map(g=>g.stale));
+const subset=(ids,allowed)=>ids.every(x=>allowed.includes(x));
+const byId=(table,key)=>{ guard(Object.hasOwn(table,key),'NOT_FOUND'); return table[key]; };
+const productionRead=(action,a)=>action==='status' || action==='inspect' || action==='skill' && a.op!=='propose';
+const closing=(action,a)=>['advance','pause'].includes(action) || action==='verify' && a.scope==='delivery';
+// Scope the credential-free reservation to the one in-flight job effect, also
+// when several different parts or reviews are running concurrently.
+const apiPermits=new AsyncLocalStorage();
+export function reserveApiEffect(meta) {
+  const take=apiPermits.getStore();
+  guard(take,'SCOPE_DENIED');
+  return take(meta);
+}
+
+function opView(op) {
+  if (!op) return null;
+  const {operationId,state,headIds,errorCode,exportId}=op;
+  return {operationId,state,headIds,...(errorCode && {errorCode}),...(exportId && {exportId})};
+}
+function stableEvidence(value) {
+  if (Array.isArray(value)) return value.map(stableEvidence);
+  if (!value || typeof value!=='object') return value;
+  if (value.blobId && value.sha256) return {sha256:value.sha256};
+  return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,stableEvidence(v)]));
+}
+function evidenceRecord(s,evidence) {
+  return {taskId:s.taskId,inputVersion:s.inputVersion,inputDigest:s.inputDigest,semanticDigest:s.semanticDigest,
+    planId:s.planId,planDigest:s.planDigest,bomId:s.activeBomId,bindings:s.bindings,selected:s.selected,
+    audits:s.audits,strategies:s.strategies,policyDigest:s.policyDigest,evidence:stableEvidence(evidence)};
+}
+const evidenceDigest=(s,evidence)=>digest(evidenceRecord(s,evidence));
+function stageHead(s,partId) { return s.heads[s.selected[partId || 'root']] || null; }
+
+// Bootstrap recovery without opening (or initializing) an agent workspace.
+// The controller reacquires the lease and matches the entire durable intent.
+export async function recoverProjectPublication(file,projectId) {
+  const projectDir=path.dirname(file);
+  const pending=await pendingPublication(projectDir,file);
+  if (!pending) return false;
+  if (pending.taskId) {
+    const controller=createMasterController({projectDir,projectId,taskId:pending.taskId,existingOnly:true});
+    await controller.recover({publicationOnly:true});
+  }
+  assertProjectWritable(projectDir);
+  return true;
+}
+
+export function createMasterController(options) {
+  const {projectDir,projectId,taskId,settings={},policy={},uuid=randomUUID,now=Date.now,
+    inputs=[],executors={},skills=[],authorize=()=>true}=options;
+  const registry=options.skillStore??createProjectSkills({projectDir,projectId,projectGroupId:options.projectGroupId,now});
+  const catalog=()=>[...registry.catalog(),...skills];
+  const feedback=(s,data)=>{
+    try { registry.feedback(s.plan?.constraints?.groupId,s.skillVersions,data); }
+    catch (error) { options.onSkillError?.(error); }
+  };
+  const inputScope={role:'scheduler',epoch:0,inputVersion:options.inputVersion ?? uuid()};
+  const refs=createInputTurn(inputs,inputScope,{vision:{tested:false}}).inputs;
+  const ledger=createMasterLedger({...options,inputs:refs,inputVersion:inputScope.inputVersion});
+  const media=new Map(),running=new Map(),turns=new Map(),exportsPending=new Set();
+  const previews=options.previewStore ?? createPreviewStore({now});
+  const uiScope=s=>({projectId,taskId,epoch:s.epoch,inputVersion:s.inputVersion,role:'scheduler',ui:true});
+  let currentInputs=inputs;
+  let exportTail=Promise.resolve();
+  const workspace=s=>path.join(projectDir,'work','blender-agent',s.workspaceKey);
+  const schedule={uuid,estimateJob:options.estimateJob,projectDigest:options.projectDigest};
+  let retired=false;
+  function auth(ctx,s,trusted=false) {
+    ctx?.checkAuthorization?.();
+    guard(!retired,'STALE_EPOCH');
+    guard(ctx && ctx.projectId===projectId && ctx.taskId===taskId,'SCOPE_DENIED');
+    guard(ctx.epoch===s.epoch,'STALE_EPOCH');
+    guard((ctx.expiresAt===undefined || Date.parse(ctx.expiresAt)>now()) && authorize(ctx,s)===true,'FORBIDDEN');
+    if (trusted) guard(ctx.trusted===true && ['ui','host'].includes(ctx.source),'FORBIDDEN');
+    else guard(ctx.role==='scheduler' && id(ctx.turnId),'FORBIDDEN');
+  }
+  function scope(ctx,action,a) {
+    guard((ctx.allowedActions || MASTER_ACTIONS).includes(action),'SCOPE_DENIED');
+    const keys=[a.partId,...(a.partIds || []),a.inputId,a.id,a.operationId,a.decisionId,a.checkpointId,
+      ...(a.ids || []),...(a.evidenceIds || [])].filter(Boolean);
+    guard(!ctx.allowedIds || subset(keys,ctx.allowedIds),'SCOPE_DENIED');
+  }
+  function gate(s,kind,question,decision=s.pendingDecision) {
+    const g={gateId:uuid(),kind,decisionId:decision?.decisionId ?? null,
+      evidenceDigest:decision?.evidenceDigest ?? digest([s.inputVersion,s.observedDigest]),question};
+    s.gates.push(g);
+    s.userGate=s.gates[0];
+    if (!s.pauseMode) s.state='WAITING_USER';
+    return g;
+  }
+  // The host can lower or restore its cap at any time. Never write it into
+  // the ledger, where a plan may only tighten the original task budget.
+  async function effectiveMeter(s) {
+    const cap=await options.liveCostLimit?.();
+    if (cap==null) return s.meter;
+    guard(Number.isSafeInteger(cap) && cap>=0,'BUDGET_EXHAUSTED');
+    const {limit}=s.meter;
+    return {...s.meter,limit:{...limit,maxCostMicros:Math.min(limit.maxCostMicros,cap)}};
+  }
+  async function remainingCost(s) {
+    const {used,reserved,limit}=await effectiveMeter(s);
+    return Math.max(0,limit.maxCostMicros-used.costMicros-reserved.costMicros);
+  }
+  async function modelUpperBound(s) {
+    const bound=options.modelUpperBound?.(s);
+    const {limit,used,reserved}=s.meter;
+    return {tokens:Math.min(bound?.tokens??Infinity,limit.maxTokens-used.tokens-reserved.tokens),
+      costMicros:Math.min(bound?.costMicros??Infinity,await remainingCost(s))};
+  }
+  function maySpend(s,costMicros) {
+    return !costMicros || policy.feeAuthorized===true || options.defaultApiFees===true ||
+      s.feeApproval && Date.parse(s.feeApproval.expiresAt)>now() &&
+      s.meter.used.costMicros+s.meter.reserved.costMicros+costMicros<=s.feeApproval.maxCostMicros;
+  }
+  function handoff(tx,evidence,reasons,events,operationId=null) {
+    const {s}=tx;
+    const affected=evidence.kind==='BOM_READY' ? evidence.parts.map(p=>p.id) :
+      evidence.failed || (evidence.partId ? [evidence.partId] : s.plan?.partIds || []);
+    const allowed=['inspect','revise','pause'];
+    if (evidence.phase==='publish') allowed.push('verify');
+    else if (evidence.kind!=='STALE' && evidence.gatePassed!==false && s.target!=='bom' &&
+      !(evidence.kind==='WHOLE_VIEWS_READY' && s.target==='whole_views')) allowed.push('advance');
+    if (evidence.kind==='STALE') allowed.push('select');
+    const decision={decisionId:uuid(),kind:evidence.kind,evidenceDigest:evidenceDigest(s,evidence),
+      evidence,affected,reasons,allowed,requiresUser:false};
+    s.pendingDecision=decision;
+    s.decisions[decision.decisionId]=decision;
+    s.pendingReasons=reasons;
+    if (!s.pauseMode && s.state!=='RECOVERING') s.state='DECISION';
+    if (evidence.requiresConfirmation) {
+      for (const reason of s.confirmationReasons) gate(s,reason.kind,reason.question);
+    }
+    if (evidence.phase==='publish' && (!policy.deliveryAuthorized || options.requireUserDelivery)) gate(s,'delivery','确认发布当前交付候选？');
+    if (s.state!=='RECOVERING' && evidence.kind==='TRIPO_BLOCKED' && (evidence.mayCharge || evidence.login==='required')) gate(s,'fee','请核验远端状态和费用授权。');
+    decision.requiresUser=!!s.userGate;
+    const ref=tx.put(evidenceRecord(s,evidence));
+    events.push({type:'MilestoneReached',decisionId:decision.decisionId,kind:decision.kind,ref});
+    return {decisionId:decision.decisionId,operationId};
+  }
+  function dismiss(s,events) {
+    const decisionId=s.pendingDecision?.decisionId;
+    if (decisionId) {
+      for (const w of s.wakeQueue) if (w.status==='pending' && w.decisionId===decisionId) consumeWake(s,events,w,'handled');
+    }
+    s.pendingDecision=null;
+    s.pendingReasons=[];
+  }
+  function gateBom(tx,events) {
+    const {s}=tx;
+    const {intent,bomConfirmation,routes}=s.plan;
+    const parts=s.bom.parts.map(p=>({...p,route:routes[p.id]}));
+    const stages=parts.filter(p=>s.plan.partIds.includes(p.id)).flatMap(p=>p.route.filter(k=>!boundHead(s,p.id,k)?.passed));
+    if (s.plan.wholeViews==='required' && !boundHead(s,null,'whole_views')?.passed) stages.push('whole_views');
+    const quote=options.estimatePlan?.(s.plan) ?? {jobs:stages.length*(options.verifyJob?2:1),images:stages.filter(k=>['part_views','part_design','whole_views'].includes(k)).length,
+      tripoCalls:parts.filter(p=>!p.mirrorOf && s.plan.partIds.includes(p.id)).flatMap(p=>p.route.filter(k=>!boundHead(s,p.id,k)?.passed)).filter(k=>k.startsWith('tripo_')).length,
+    };
+    const estimate={...quote,costMicros:quote.costMicros??(quote.tripoCalls || policy.paidSteps?s.meter.limit.maxCostMicros:0)};
+    guard(Number.isSafeInteger(estimate.costMicros) && estimate.costMicros>=0,'INVALID_REQUEST');
+    const ambiguities=options.ambiguities?.(s.bom) || policy.ambiguities || [];
+    const feeAuthorized=(!estimate.tripoCalls && !estimate.costMicros && !policy.paidSteps) || policy.feeAuthorized===true;
+    const reasons=[];
+    if (!(s.startApproved && s.productionApprovedBom===s.activeBomId && intent==='production') &&
+        (s.reviewRequested || settings.confirmBeforeProduction || policy.confirmBeforeProduction || intent==='analysis_only' ||
+         bomConfirmation==='required' || policy.userRequestedReview))
+      reasons.push({kind:'production',question:'确认当前拆件方案并开始生产？'});
+    if (ambiguities.length || policy.unresolvedAmbiguity) reasons.push({kind:'clarify',question:'请先澄清拆件歧义。'});
+    if (!feeAuthorized) reasons.push({kind:'fee',question:'确认本次方案的费用上限？'});
+    s.confirmationReasons=reasons;
+    return handoff(tx,{kind:'BOM_READY',bomId:s.activeBomId,parts,units:'m',
+      ...(s.bom.dimensions && {dimensions:s.bom.dimensions}),summary:s.bom.summary,ambiguities,estimate,
+      requiresConfirmation:reasons.length>0},reasons.length?['APPROVAL_REQUIRED']:[],events);
+  }
+  function planFor(a,parts,routeSettings=settings,s) {
+    const ids=parts.map(p=>p.id),partIds=a.partIds || ids;
+    guard(!a.partIds || subset(a.partIds,ids),'ROUTE_INVALID');
+    guard(a.wholeViews!=='skip' || (policy.allowSkip!==false && a.target!=='whole_views'),'ROUTE_INVALID');
+    const routes=Object.fromEntries(parts.map(p=>{
+      let route=partStageSequence(p,routeSettings);
+      if (['bom','whole_views'].includes(a.target)) route=[];
+      else if (!['assembly','final'].includes(a.target)) {
+        guard(!partIds.includes(p.id) || route.includes(a.target),'ROUTE_INVALID');
+        route=route.slice(0,route.indexOf(a.target)+1);
+      }
+      if (p.mirrorOf && route.some(k=>MESH_STAGES.includes(k))) route=route.filter(k=>MESH_STAGES.includes(k));
+      return [p.id,route];
+    }));
+    guard(!parts.length || a.target!=='assembly' || (partIds.length===parts.length && parts.length>1),'ROUTE_INVALID');
+    guard(!parts.some(p=>partIds.includes(p.id) && p.mirrorOf && !partIds.includes(p.mirrorOf)),'ROUTE_INVALID');
+    const {proposedBom,...plan}=a;
+    const compiled={...plan,partIds,routes,allParts:!a.partIds};
+    if (parts.length && a.target==='final') guard(partIds.length===parts.length || partIds.length===1,'ROUTE_INVALID');
+    if (!s?.forkScope && parts.length && !['bom','whole_views','part_design','part_views'].includes(a.target) &&
+        (options.requireFinal || settings.requireFinal) && partIds.length===parts.length) compiled.requireFinal=true;
+    const groupId=registry.current();
+    const constraints=compileSkillConstraints({items:catalog(),groupId,plan:compiled,parts,
+      reads:s?.skillReads??[],settings:{...registry.defaults?.(groupId),...routeSettings,assetCategory:options.assetCategory??routeSettings.assetCategory,
+        proportionSpec:options.proportionSpec??routeSettings.proportionSpec}});
+    delete compiled.constraints;
+    if (constraints.groupId || constraints.skillVersions.length) compiled.constraints=constraints;
+    guard(options.checkConstraints?.(compiled,parts)!==false,'CONSTRAINT_CONFLICT');
+    return compiled;
+  }
+  async function checkBom(s) {
+    if (!s.activeBomId) return;
+    try {
+      const receipt=await artifactCheckpoint(workspace(s),s.activeBomId);
+      guard(receipt.sha256===s.bom.sha256);
+    } catch { guard(false,'ARTIFACT_CORRUPT'); }
+  }
+  async function writeBom(tx,request,meta,manifest) {
+    const {s,commit}=tx, key=request.idempotencyKey, parent=s.activeBomId;
+    let intent=s.idempotency[key];
+    if (!intent) {
+      intent=s.idempotency[key]={requestDigest:meta.requestDigest,operationId:uuid(),preallocatedId:uuid(),
+        replyRef:null,commitSeq:s.lastSeq+1};
+      tx.pendingDir(intent.operationId);
+      commit('ArtifactIntent',false,{...meta,operationId:intent.operationId});
+    }
+    const dir=workspace(s), preallocatedId=intent.preallocatedId;
+    await fs.mkdir(dir,{recursive:true});
+    let receipt;
+    try {
+      try { await fs.lstat(path.join(dir,preallocatedId)); }
+      catch (e) {
+        if (e.code!=='ENOENT') throw e;
+        // Private P0a directories predate shared workspace registration and
+        // are covered by the exclusive project lease.
+        const write=()=>recordArtifact(dir,taskId,manifest,{preallocatedId,parent});
+        if (s.workspaceKey===s.inputDigest) await write();
+        else await withTargets(tx.projectTx,[dir],[],write);
+      }
+      receipt=await artifactCheckpoint(dir,preallocatedId);
+      guard(receipt.createdBy===taskId && receipt.parent===parent &&
+        digest(validateArtifactMetadata(receipt))===digest(validateArtifactMetadata({...manifest,parent})));
+    } catch { guard(false,'ARTIFACT_CORRUPT'); }
+    s.bom=receipt;
+    s.baseId=parent;
+    s.activeBomId=receipt.id;
+    s.feeApproval=null;
+    s.productionApprovedBom=null;
+    s.deliveryApproval=null;
+    s.rootPhase=null;
+    s.heads[receipt.id]={id:receipt.id,stage:'bom',digest:receipt.sha256,passed:true};
+    s.selected={root:receipt.id};
+    s.bindings={};
+  }
+  function manifestFor(parts,dimensions,summary) {
+    const manifest={stage:'bom',units:'m',parts,...(dimensions && {dimensions}),...(summary && {summary})};
+    try {
+      guard(parts.length>=1 && parts.length<=64 && parts.every(p=>p.surfaceType && p.name.trim() && (p.description===undefined || p.description.trim()) &&
+        (p.mountBase===undefined || p.mountBase.trim())));
+      validateArtifactMetadata(manifest);
+    } catch { guard(false,'INVALID_REQUEST'); }
+    return manifest;
+  }
+  function install(s,plan) {
+    s.plan=plan;
+    s.skillVersions=plan?.constraints?.skillVersions??[];
+    s.planId=plan ? uuid() : null;
+    s.planDigest=plan ? digest(plan) : null;
+    s.target=plan?.target ?? null;
+    s.intent=plan?.intent ?? null;
+    s.bomConfirmation=plan?.bomConfirmation ?? null;
+    s.state=s.pauseMode?'PAUSED':plan?'READY':'IDLE';
+  }
+
+  // Rebuild only the active projection in dependency order, leaving old
+  // receipts, audit pins and proofs attached to their original UUIDs.
+  async function rebind(s,old) {
+    const reused=[];
+    s.bindings={};
+    s.selected={root:s.activeBomId};
+    const accept=async(part,stage)=>{
+      const key=stageKey(part,stage), id=old[key], h=s.heads[id];
+      if (!h?.passed || s.audits[id]!=='passed' || !options.verifyBinding) return false;
+      s.bindings[key]=id;
+      try {
+        assertBindingProof(s,h);
+        const verified=await options.verifyBinding(s,h);
+        guard(verified?.production && verified.head.id===id,'LINEAGE_INVALID');
+      } catch {
+        delete s.bindings[key];
+        return false;
+      }
+      s.selected[part || 'root']=id;
+      reused.push(id);
+      return true;
+    };
+    if (s.plan && (s.plan.wholeViews!=='required' || await accept(null,'whole_views'))) {
+      for (const p of [...s.bom.parts].sort((a,b)=>Number(!!a.mirrorOf)-Number(!!b.mirrorOf))) {
+        if (!s.plan.partIds.includes(p.id)) continue;
+        for (const stage of s.plan.routes[p.id]) if (!await accept(p.id,stage)) break;
+      }
+      for (const k of ['assembly','final']) await accept(null,k);
+    }
+    for (const k of Object.keys(old)) if (!s.bindings[k]) {
+      delete s.progress[k];
+      delete s.branches[k];
+    }
+    return {reused,invalidated:Object.values(old).filter(id=>!reused.includes(id))};
+  }
+  function inspect(s,a,ctx) {
+    const {kind}=a;
+    if (kind==='input') {
+      if (ctx.trusted && ctx.source==='ui') {
+        const input=s.inputs.find(i=>i.inputId===a.inputId);
+        const row=currentInputs.find(i=>i.inputId===a.inputId);
+        guard(input && row,'NOT_FOUND');
+        return {kind,input,preview:previews.issue(uiScope(s),input.inputId,row.bytes,input.sha256)};
+      }
+      const view=media.get(ctx.turnId);
+      guard(view,'VISION_REQUIRED');
+      const {input,preview,block}=view.inspect(a.inputId);
+      ctx.blocks?.push(block);
+      return {kind,input,preview};
+    }
+    if (kind==='operation') {
+      const op=byId(s.operations,a.operationId);
+      return {kind,operation:opView(op),...(op.items && {items:op.items})};
+    }
+    if (kind==='milestone') {
+      const decision=byId(s.decisions,a.decisionId);
+      return {kind,decision,candidates:decision.evidence.candidates || []};
+    }
+    if (kind==='part') {
+      const route=byId(s.plan?.routes || {},a.partId);
+      return {kind,partId:a.partId,route,head:stageHead(s,a.partId),
+        pending:route.filter(k=>!s.heads[s.bindings[stageKey(a.partId,k)]]?.passed),stale:stale(s,a.partId)};
+    }
+    const head=byId(s.heads,a.id);
+    const detail=s.details?.[head.id];
+    const data={kind,head,evidenceDigest:evidenceDigest(s,head)};
+    for (const field of a.include || []) {
+      if (field==='receipt') data.receipt=detail?.receipt ?? {id:a.id,stage:head.stage,...(head.partId && {partId:head.partId}),
+        parent:a.id===s.activeBomId?s.bom.parent:null,resourceHashes:[]};
+      if (field==='quality') data.quality=detail?.quality ?? {passed:head.passed,hardVeto:false,score:null,reasons:[]};
+      if (field==='lineage') data.lineage=detail?.lineage ?? (a.id===s.activeBomId?s.bom.parents:[]);
+      if (field==='previews') data.previews=[];
+    }
+    return data;
+  }
+  function allowedActions(s,ctx) {
+    const allowed=terminal.includes(s.state) ? [...reads,'export'] :
+      s.userGate || ['RUNNING','PAUSING'].includes(s.state) ? [...reads,'export','pause'] : MASTER_ACTIONS;
+    return allowed.filter(k=>!ctx.allowedActions || ctx.allowedActions.includes(k));
+  }
+  async function status({s,entries},{afterSeq=0,limit=32},ctx) {
+    const {events,nextSeq,hasMore}=eventPage(entries,afterSeq,limit);
+    return {state:s.state,inputVersion:s.inputVersion,inputDigest:s.inputDigest,observedDigest:s.observedDigest,
+      semanticDigest:s.semanticDigest,inputs:media.get(ctx.turnId)?.inputs || s.inputs,activeBomId:s.activeBomId,
+      userGate:s.userGate,gates:s.gates,resumeGate:s.pauseMode ? {gateId:s.pauseGateId??null,kind:'resume',
+        decisionId:s.pendingDecision?.decisionId??null,evidenceDigest:s.pendingDecision?.evidenceDigest??s.inputDigest}:null,
+      intent:s.intent,target:s.target,planId:s.planId,active:opView(s.operations[s.activeOperationId]),decision:s.pendingDecision,
+      heads:[...new Set(Object.values(s.selected))].map(key=>s.heads[key]),stale:stale(s),budget:await effectiveMeter(s),
+      allowed:allowedActions(s,ctx),events,nextSeq,
+      hasMore,track:s.track,epoch:s.epoch};
+  }
+  function readAction(tx,ctx,{action,args:a}) {
+    if (action==='status') return status(tx,a,ctx);
+    if (action==='inspect') return inspect(tx.s,a,ctx);
+    const items=catalog().filter(item=>!a.stage || item.stage.includes(a.stage));
+    const summary=({skillId,version,title,stage})=>({skillId,version,title,stage});
+    if (a.op==='list') return {op:'list',items:items.map(summary)};
+    const found=items.find(i=>i.skillId===a.skillId && i.version===a.version);
+    guard(found,'NOT_FOUND');
+    const {s}=tx;
+    if (found.kind!=='hard_constraint') {
+      const reads=s.skillReads??=[];
+      const seen=reads.filter(r=>r.turnId===ctx.turnId);
+      if (!seen.some(r=>r.version===found.version)) {
+        guard(seen.length<3,'SCOPE_DENIED');
+        reads.push({skillId:found.skillId,version:found.version,turnId:ctx.turnId});
+        tx.commit('SkillRead');
+      }
+    }
+    return {op:'read',item:summary(found),content:found.body??found.content};
+  }
+
+  async function freezeExport(tx,a,meta) {
+    const {s}=tx;
+    guard(policy.allowExport,'FORBIDDEN');
+    const opts=normalizeExportOptions(a);
+    let rows;
+    if (options.exportIndex) rows=(await options.exportIndex(s)).filter(r=>id(r.id) && validDigest(r.sha256) && MESH_STAGES.includes(r.stage) && r.intact);
+    else {
+      const ws=resolveWorkspace(projectId,s.inputVersion,tx.projectTx);
+      guard(ws.inputDigest===s.inputDigest && ws.workspaceKey===s.workspaceKey,'INPUT_CHANGED');
+      const ctx=bindingContext(tx.projectTx,s,{active:false});
+      rows=await withTargets(tx.projectTx,[ws.dir],[],()=>selectCheckpointsForExport(ws.dir,s.settings,
+        {...opts,includeVetoed:!!policy.allowVetoed && opts.includeVetoed},ctx));
+    }
+    const allowed=row=>!row.hardVeto || opts.includeVetoed && policy.allowVetoed;
+    let frozen;
+    if (!options.exportIndex) frozen=rows;
+    else if (a.mode==='ids') frozen=a.ids.map(key=>{
+      const row=rows.find(r=>r.id===key);
+      guard(row && allowed(row),'NO_EXPORTABLE_ASSET');
+      return row;
+    });
+    else {
+      frozen=rows.filter(r=>allowed(r) && (!a.stages || a.stages.includes(r.stage)) && (!a.partIds || a.partIds.includes(r.partId)))
+        .sort((x,y)=>Number(!!x.hardVeto)-Number(!!y.hardVeto) || (y.score??-Infinity)-(x.score??-Infinity) ||
+          STAGE_PRIORITY[y.stage]-STAGE_PRIORITY[x.stage] || (y.createdAt||'').localeCompare(x.createdAt||'') || x.id.localeCompare(y.id));
+      if (opts.dedupeByPart) {
+        const first=frozen.filter((r,i)=>frozen.findIndex(t=>t.partId===r.partId)===i);
+        frozen=[...first,...frozen.filter(r=>!first.includes(r))];
+      }
+      frozen=frozen.slice(0,a.count);
+    }
+    guard(frozen.length,'NO_EXPORTABLE_ASSET');
+    const exportId=deterministicId([projectId,taskId,meta.idempotencyKey,meta.requestDigest]);
+    const op={operationId:uuid(),exportId,headIds:frozen.map(r=>r.id),state:'accepted',formats:opts.formats,
+      frozen:JSON.parse(JSON.stringify(frozen)),inputVersion:s.inputVersion,requestDigest:meta.requestDigest,options:opts};
+    s.operations[op.operationId]=op;
+    return {operation:opView(op),exportId,frozenIds:op.headIds};
+  }
+  function enqueueExport(operationId) {
+    if (exportsPending.has(operationId)) return;
+    exportsPending.add(operationId);
+    exportTail=exportTail.then(async ()=>{
+      const op=(await ledger.state()).operations[operationId];
+      if (op.state!=='accepted') return;
+      let items;
+      try {
+        if (options.finishExport) items=await options.finishExport(op);
+        else {
+          const ws=await ledger.transaction(tx=>resolveWorkspace(projectId,op.inputVersion,tx.projectTx));
+          const result=await exportTraceCheckpoints({...op.options,projectDir,projectId,taskId,dir:ws.dir,
+            exportsRoot:options.exportsRoot,exportId:op.exportId,inputVersion:op.inputVersion,
+            frozen:op.frozen,requestDigest:op.requestDigest,convertFbxToGlb:options.convertFbxToGlb});
+          items=result.items.map(({id,stage,partId,sourceSha256,passed,hardVeto,score,tripo,files})=>({
+            id,stage,...(partId && {partId}),sourceSha256,passed,hardVeto,score,...(tripo && {tripo}),files}));
+        }
+      } catch { /* fail closed */ }
+      await ledger.transaction(({s,commit})=>{
+        const row=s.operations[operationId];
+        if (row.state!=='accepted') return;
+        const valid=Array.isArray(items) && items.length===row.frozen.length && row.frozen.every((r,i)=>
+          items[i]?.id===r.id && items[i].sourceSha256===r.sha256 && items[i].files?.length===row.formats.length && row.formats.every(f=>
+            items[i].files?.filter(x=>x.format===f && validDigest(x.sha256) && x.bytes>0).length===1));
+        if (valid) { row.state='succeeded'; row.items=items; }
+        else { row.state='failed'; row.errorCode='WORKER_FAILED'; }
+        commit('ExportSettled',false,{operationId});
+      });
+    }).finally(()=>exportsPending.delete(operationId));
+  }
+
+  function pause(s,mode,events) {
+    const op=s.operations[s.activeOperationId];
+    if (s.pauseMode==='cancel' && mode==='drain') return {state:s.state,pending:[],epoch:s.epoch};
+    if (mode==='cancel' && s.pauseMode!=='cancel') {
+      s.epoch++;
+      events.push({type:'LeaseChanged',epoch:s.epoch});
+      for (const entry of media.values()) entry.revoke();
+      for (const turn of turns.values()) turn.abort();
+      for (const [key,turn] of Object.entries(s.turns)) {
+        if(turn.ended) continue;
+        turn.ended=turn.closed=true;
+        s.activity.running=s.activity.running.filter(id=>id!==key);
+        for (const ref of turn.reservations??[]) if (s.reservations[ref]) settleBudget(s,ref,{},true);
+      }
+      for (const wake of s.wakeQueue) if(wake.status==='claimed') consumeWake(s,events,wake,'cancelled');
+      for (const e of Object.values(s.externalEffects)) if (['intent','submitted'].includes(e.status)) {
+        e.status='unknown';
+        settleBudget(s,e.effectId,{},true);
+        if (e.feeId && s.reservations[e.feeId]) settleBudget(s,e.feeId,{},true);
+      }
+    }
+    s.pauseGateId ??= uuid();
+    s.pauseMode=mode;
+    if (op) {
+      op.closed=true;
+      if (mode==='cancel') {
+        for (const j of op.jobs.filter(j=>j.status==='running')) {
+          running.get(j.jobId)?.abort();
+          settleBudget(s,j.jobId,{},true);
+          j.status='cancelled';
+          s.meter.used.parallel--;
+          s.activity.running=s.activity.running.filter(key=>key!==j.jobId);
+        }
+      }
+      const pending=op.jobs.filter(j=>j.status==='running').map(j=>j.jobId);
+      if (pending.length) {
+        s.state='PAUSING';
+        return {state:s.state,pending,epoch:s.epoch};
+      }
+      op.state='cancelled';
+      events.push({type:'OperationSettled',operationId:op.operationId});
+      s.activeOperationId=null;
+    }
+    s.state='PAUSED';
+    events.push({type:'Paused',mode});
+    return {state:s.state,pending:[],epoch:s.epoch};
+  }
+  async function writeAction(tx,ctx,request,meta,events) {
+    const {s}=tx,{action,args:a}=request;
+    const done=(type,data,production=true,wake=null)=>({type,data,production,wake});
+    if (action==='export') return done('ExportAccepted',await freezeExport(tx,a,meta),false);
+    if (action==='skill') {
+      guard(!terminal.includes(s.state) || ctx.scope==='post' && s.postDelivery && !s.postDelivery.proposalId,'INVALID_STATE');
+      guard(a.evidenceIds.every(key=>s.heads[key] || s.decisions[key]),'NOT_FOUND');
+      const proposalId=uuid();
+      const proposal=registry.localProposal({...a,body:a.content,taskId},proposalId);
+      s.proposals[proposalId]=proposal;
+      events.push({type:'SkillProposed',proposalId,title:proposal.title,summary:proposal.summary});
+      if (ctx.scope==='post') s.postDelivery.proposalId=proposalId;
+      return done('SkillProposed',{op:'propose',proposalId,state:'pending_review'},false);
+    }
+    guard(!terminal.includes(s.state) && s.state!=='RECOVERING','INVALID_STATE');
+    if (action==='pause') {
+      const changed=s.state!=='PAUSED' || s.pauseMode!==a.mode;
+      const data=pause(s,a.mode,events);
+      return done(data.state==='PAUSED'?'Paused':'PauseRequested',data,changed);
+    }
+    guard(!s.userGate,'APPROVAL_REQUIRED');
+    guard(quiet.includes(s.state) && !s.activeOperationId,'INVALID_STATE');
+    guard(!s.revisionOnly || action==='revise','APPROVAL_REQUIRED');
+    guard(s.inputDigest===s.observedDigest || action==='revise' && a.kind==='inputs','INPUT_CHANGED');
+    guard(!s.inputApproval || action==='revise' && a.kind==='inputs','INPUT_CHANGED');
+    await checkBom(s);
+    const decision=s.pendingDecision;
+    if (action==='plan') {
+      guard(!decision || decision.kind==='BOM_READY' && s.productionApprovedBom===s.activeBomId,'STALE_DECISION');
+      guard(!a.proposedBom || !s.activeBomId,'INVALID_STATE');
+      const draft=a.proposedBom;
+      if (draft && s.inputs.some(i=>i.role==='source_image')) {
+        const view=media.get(ctx.turnId);
+        guard(view && !view.missingCritical(),'VISION_REQUIRED');
+      }
+      const manifest=draft && manifestFor(draft.parts,draft.dimensions,draft.summary);
+      if (policy.intent==='analysis_only' && !s.startApproved) guard(a.intent==='analysis_only','APPROVAL_REQUIRED');
+      const compiled=planFor(s.forkScope?{...a,wholeViews:s.forkScope.wholeViews}:a,
+        manifest?.parts || s.bom?.parts || [],s.settings,s);
+      if (s.forkScope) {
+        guard(subset(compiled.partIds,s.forkScope.partIds) && compiled.partIds.length===s.forkScope.partIds.length &&
+          a.target===s.forkScope.sequence.at(-1) && !a.proposedBom,'SCOPE_DENIED');
+        compiled.wholeViews=s.forkScope.wholeViews;
+        compiled.requireFinal=false;
+      }
+      tightenBudget({meter:structuredClone(s.meter)},a.budget);
+      if (manifest) await writeBom(tx,request,meta,manifest);
+      tightenBudget(s,a.budget);
+      dismiss(s,events);
+      install(s,compiled);
+      const wake=s.bom ? gateBom(tx,events) : null;
+      const next=!s.bom?['bom']:a.target==='bom'?[]:a.wholeViews==='required'?['whole_views']:
+        [...new Set(compiled.partIds.map(k=>compiled.routes[k][0]).filter(Boolean))];
+      return done('PlanCommitted',{planId:s.planId,target:s.target,budget:s.meter,next,partIds:compiled.partIds,
+        activeBomId:s.activeBomId,decision:s.pendingDecision,requiresConfirmation:!!s.userGate},true,wake);
+    }
+    if (action==='advance') {
+      guard(!s.pauseMode && s.planId===a.planId && s.activeBomId && s.intent==='production' && s.target!=='bom','INVALID_STATE');
+      guard(a.decisionId===decision?.decisionId && (!decision || decision.evidenceDigest===evidenceDigest(s,decision.evidence)),'STALE_DECISION');
+      guard(!decision || decision.allowed.includes('advance'),'INVALID_STATE');
+      guard(!Object.values(s.progress).some(g=>g.blocked),'NO_PROGRESS');
+      tx.assertProductionLease();
+      if (s.feeApproval) guard(Date.parse(s.feeApproval.expiresAt)>now(),'APPROVAL_REQUIRED');
+      const partIds=a.partIds || s.plan.partIds;
+      guard(subset(partIds,s.plan.partIds) && (!ctx.allowedIds || subset(partIds,ctx.allowedIds)),'SCOPE_DENIED');
+      guard(await options.preflight?.(s)!==false,'BLENDER_REQUIRED');
+      const grantedJobs=Math.min(a.maxJobs,s.meter.limit.maxJobs-s.meter.used.jobs-s.meter.reserved.jobs);
+      guard(grantedJobs>0 && s.meter.used.activeMs<s.meter.limit.maxActiveMs,'BUDGET_EXHAUSTED');
+      const op={operationId:uuid(),state:'accepted',partIds,epoch:s.epoch,until:a.until,grantedJobs,claimed:0,
+        headIds:[],closed:false,phase:decision?.evidence.phase ?? null};
+      if (op.phase) guard(partIds.length===s.plan.partIds.length,'SCOPE_DENIED');
+      // A failed or unaudited root stage still belongs to its original, separately granted phase.
+      if (!op.phase && s.rootPhase) op.phase=s.rootPhase;
+      op.jobs=compileJobs(s,op,schedule);
+      await options.checkDispatch?.(op.jobs);
+      if (op.jobs.some(j=>j.kind==='audit_only')) {
+        op.jobs=op.jobs.filter(j=>j.kind==='audit_only');
+        op.until='one_stage';
+      }
+      guard(op.jobs.length || !op.phase && s.plan.partIds.every(id=>s.plan.routes[id].every(k=>boundHead(s,id,k)?.passed)),'ROUTE_INVALID');
+      tx.pendingDir(op.operationId);
+      dismiss(s,events);
+      s.operations[op.operationId]=op;
+      s.activeOperationId=op.operationId;
+      s.state='RUNNING';
+      if (!op.jobs.length) {
+        const wake=await finish(tx,op,events);
+        return done('AdvanceAccepted',{operation:opView(op),planId:s.planId,grantedJobs:0},true,wake);
+      }
+      return done('AdvanceAccepted',{operation:opView(op),planId:s.planId,grantedJobs});
+    }
+    if (action==='revise') {
+      let wake=null,invalidated=[],reused=[];
+      if (s.forkScope) guard(a.kind==='strategy' && (!a.partIds || subset(a.partIds,s.forkScope.partIds)) &&
+        s.forkScope.sequence.includes(a.stage),'SCOPE_DENIED');
+      if (a.kind==='inputs') {
+        guard(s.inputApproval===a.inputDigest && a.inputDigest===s.observedDigest,'APPROVAL_REQUIRED');
+        invalidated=Object.keys(s.heads);
+        const binding=await options.resolveVersion?.(a.inputDigest,tx.projectTx)??currentWorkspace(tx.projectTx,projectId);
+        if (binding) guard(binding.inputDigest===a.inputDigest && id(binding.inputVersion) &&
+          binding.inputVersion!==s.inputVersion && resolveWorkspace(projectId,binding.inputVersion,tx.projectTx).inputDigest===a.inputDigest,'INPUT_CHANGED');
+        s.historyRef={taskId,inputVersion:s.inputVersion,workspaceKey:s.workspaceKey,
+          checkpointId:s.selected.root??Object.values(s.selected)[0]??null,
+          reason:binding && binding.stamp!==(s.proportionStamp??'keep')?'proportion_changed':'references_changed',
+          at:new Date(now()).toISOString()};
+        events.push({type:'PlanRevised',historyRef:s.historyRef});
+        s.inputDigest=a.inputDigest;
+        s.inputVersion=binding?.inputVersion??uuid();
+        s.semanticDigest=binding?.semanticDigest??a.inputDigest;
+        s.workspaceKey=binding?.workspaceKey??a.inputDigest.slice(0,16)+'-'+s.inputVersion;
+        s.proportionStamp=binding?.stamp??'keep';
+        s.branches={}; s.bindingProofs={}; s.retiredParts=[]; s.audits={}; s.progress={}; s.baseId=null; s.verifications={}; s.strategies={};
+        s.feeApproval=null; s.deliveryApproval=null; s.productionApprovedBom=null;
+        s.selectionBaseline='unbound';
+        s.skillReads=[]; s.meshMetrics={};
+        s.inputApproval=null; s.bom=null; s.activeBomId=null; s.bindings={}; s.selected={}; s.heads={};
+        currentInputs=options.resolveInputs?.(a.inputDigest) || [];
+        s.inputs=createInputTurn(currentInputs,{role:'scheduler',epoch:s.epoch,inputVersion:s.inputVersion},
+          {vision:{tested:false}}).inputs;
+        dismiss(s,events);
+        install(s,null);
+      } else {
+        guard(s.bom && s.plan,'INVALID_STATE');
+        if (a.partIds) guard(subset(a.partIds,s.bom.parts.map(p=>p.id)),'SCOPE_DENIED');
+        if (a.kind==='strategy') {
+          const targets=a.partIds || s.plan.partIds;
+          const keys=['whole_views','assembly','final'].includes(a.stage) ? [stageKey(null,a.stage)] : targets.map(k=>stageKey(k,a.stage));
+          for (const key of keys) {
+            const group=s.progress[key];
+            if (group?.blocked) guard(!group.tried.includes(a.brief),'NO_PROGRESS');
+            if (group) { group.tried.push(a.brief); group.blocked=false; }
+            s.strategies[key]=a.brief;
+          }
+          guard(!Object.values(s.progress).some(g=>g.blocked),'NO_PROGRESS');
+          dismiss(s,events);
+          const prior={...s.plan};
+          if (prior.allParts) delete prior.partIds;
+          install(s,planFor(prior,s.bom.parts,s.settings,s));
+          if (s.revisionOnly) wake=gateBom(tx,events);
+        } else {
+          guard(a.kind==='route' || a.baseId===s.activeBomId,'STALE_DECISION');
+          const parts=a.parts || s.bom.parts.map(p=>a.partIds.includes(p.id)?{...p,surfaceType:a.surfaceType}:p);
+          guard(!Object.values(s.externalEffects).some(e=>['intent','submitted','unknown'].includes(e.status)),'OUTCOME_UNKNOWN');
+          tx.assertProductionLease();
+          guard(!parts.some(p=>s.retiredParts?.includes(p.id)),'ROUTE_INVALID');
+          const retiredIds=s.bom.parts.filter(p=>!parts.some(n=>n.id===p.id)).map(p=>p.id);
+          const manifest=manifestFor(parts,a.dimensions ?? s.bom.dimensions,s.bom.summary);
+          const prior={...s.plan};
+          if (prior.allParts) delete prior.partIds;
+          let plan;
+          try { plan=planFor(prior,parts,s.settings,s); } catch (e) { if (e.code!=='ROUTE_INVALID') throw e; plan=null; }
+          const old=s.bindings;
+          await writeBom(tx,request,meta,manifest);
+          dismiss(s,events);
+          install(s,plan);
+          (s.retiredParts??=[]).push(...retiredIds);
+          ({invalidated,reused}=await rebind(s,old));
+          for (const g of Object.values(s.progress)) if (a.kind==='route' && a.partIds.includes(g.partId)) g.blocked=false;
+          if (plan) wake=gateBom(tx,events);
+        }
+      }
+      s.revisionOnly=false;
+      return done('PlanRevised',{planId:s.planId,inputVersion:s.inputVersion,bomId:s.activeBomId,reused,
+        invalidated,pendingParts:s.plan?.partIds.filter(id=>s.plan.routes[id].some(k=>!boundHead(s,id,k)?.passed)) || []},true,wake);
+    }
+    const head=byId(s.heads,a.checkpointId);
+    guard(head.id===s.activeBomId || Object.values(s.bindings).includes(head.id) ||
+      options.validateHead?.(s,head)===true,'LINEAGE_INVALID');
+    if (action==='select') {
+      guard(head.partId===a.partId && head.passed,'LINEAGE_INVALID');
+      if (s.forkScope) guard(s.forkScope.partIds.includes(a.partId) && s.forkScope.sequence.includes(head.stage) &&
+        !s.inherited?.includes(head.id),'SCOPE_DENIED');
+      const previous=stageHead(s,a.partId);
+      const invalidated=[];
+      if (previous?.id!==head.id) {
+        const key=stageKey(a.partId,head.stage);
+        if (s.bindingProofs?.[head.id]) assertBindingProof(s,head);
+        if (s.progress[key]) s.progress[key].blocked=false;
+        const route=s.plan.routes[a.partId] || [];
+        for (const stage of [...route.slice(route.indexOf(head.stage)+1),'assembly','final']) {
+          const k=stageKey(['assembly','final'].includes(stage)?null:a.partId,stage);
+          if (s.bindings[k]) { invalidated.push(s.bindings[k]); delete s.bindings[k]; }
+        }
+        s.selected[a.partId || 'root']=head.id;
+        s.bindings[key]=head.id;
+        dismiss(s,events);
+        s.state=s.pauseMode?'PAUSED':'READY';
+      }
+      return done('HeadSelected',{previous,selected:head,invalidated});
+    }
+    const delivery=a.scope==='delivery';
+    if (delivery) {
+      guard(s.state==='DECISION' && decision?.evidence.phase==='publish' &&
+        decision.evidence.candidate.id===head.id && decision.evidenceDigest===a.evidenceDigest &&
+        evidenceDigest(s,decision.evidence)===a.evidenceDigest,'STALE_DECISION');
+      guard((policy.deliveryAuthorized && !options.requireUserDelivery) || s.deliveryApproval===a.evidenceDigest,'APPROVAL_REQUIRED');
+    } else guard(a.evidenceDigest===evidenceDigest(s,head),'STALE_DECISION');
+    const checks=[{name:'head',passed:head.passed},...(await options.verify?.(s,head,a.scope,tx.projectTx) || [])];
+    const pending=delivery ? [...decision.evidence.pending,...(head.pendingStages??[])] : [];
+    if (delivery) {
+      const {components}=decision.evidence;
+      if (s.plan.constraints) {
+        const fresh=structuredClone(decision.evidence);
+        if (options.deliveryEvidence) await options.deliveryEvidence(s,fresh,tx.projectTx);
+        for (const c of fresh.components) {
+          const metrics=s.meshMetrics?.[c.head.id]??c.head;
+          checkSkillMetrics(s.plan.constraints,c.partId,c.head.stage,options.deliveryEvidence?c:metrics);
+        }
+      }
+      checks.push({name:'scope',passed:components.length===s.plan.partIds.length && s.plan.partIds.every(partId=>{
+        const c=components.find(p=>p.partId===partId);
+        return c?.head.id===s.selected[partId] && s.plan.routes[partId].every(stage=>{
+          const h=s.heads[s.bindings[stageKey(partId,stage)]];
+          return h?.passed && s.audits[h.id]==='passed' && !h.hardVeto && !h.needsReview && !h.pendingStages?.length;
+        }) && (!s.forkScope || !s.inherited.includes(c.head.id));
+      })},{name:'target',passed:(!(s.plan.requireFinal || s.target==='final') || head.stage==='final') &&
+        s.audits[head.id]==='passed' && !head.hardVeto && !head.needsReview});
+    }
+    const passed=checks.every(x=>x.passed===true) && !pending.length;
+    const data={passed,scope:a.scope,head,evidenceDigest:a.evidenceDigest,checks,pending,published:delivery && passed};
+    if (delivery && passed) {
+      guard(options.buildPublication || options.commitPublication,'INVALID_STATE');
+      if (options.buildPublication) {
+        const operationId=deterministicId([taskId,meta.idempotencyKey,meta.requestDigest]);
+        const built=await options.buildPublication(s,decision,{taskId,operationId,tx:tx.projectTx});
+        guard(built.archive.base.hash===decision.evidence.projectDigest,'INPUT_CHANGED');
+        ctx.checkAuthorization?.();
+        const intent=stagePublication(tx.projectTx,{...built,taskId,operationId,evidence:decision.evidenceDigest});
+        s.publication={intent,progress:0,meta:{...meta,operationId},data,turnId:ctx.turnId};
+        s.idempotency[meta.idempotencyKey]={requestDigest:meta.requestDigest,operationId,replyRef:null,commitSeq:s.lastSeq+1};
+        tx.commit('PublishIntent',false,s.publication.meta);
+        return {publication:true};
+      }
+      const published=await options.commitPublication(s,decision);
+      guard(validDigest(published?.digest),'OUTCOME_UNKNOWN');
+      s.published=published;
+      s.state='COMPLETED';
+      dismiss(s,events);
+      events.push({type:'Published',digest:published.digest});
+    }
+    s.verifications[head.id]=data;
+    return done('VerificationRecorded',data);
+  }
+
+  async function finishPublication(tx,requestId) {
+    const {s,commit,projectTx}=tx,{intent,data,meta,turnId}=s.publication;
+    try {
+      s.published=await commitPublication(projectTx,intent,{fault:options.publicationFault,onProgress(i){
+        if (s.publication.progress>i) return;
+        s.publication.progress=i+1;
+        commit('PublishProgress',false,meta);
+      }});
+    } catch (error) {
+      if (error.code==='OUTCOME_UNKNOWN') {
+        s.state='RECOVERING';
+        s.recoveryError='OUTCOME_UNKNOWN';
+        commit('PublicationBlocked',false,meta);
+      }
+      throw error;
+    }
+    const events=[];
+    dismiss(s,events);
+    s.state='COMPLETED';
+    s.verifications[data.head.id]=data;
+    s.turns[turnId]={...s.turns[turnId],closed:true};
+    const result={v:1,requestId,action:'verify',projectId,taskId,revision:s.revision+1,seq:s.lastSeq+1,
+      replayed:false,ok:true,data};
+    Object.assign(s.idempotency[meta.idempotencyKey],{replyRef:tx.put(result),commitSeq:result.seq});
+    s.publication.settled=true;
+    commit('Published',true,meta,events);
+    feedback(s,{positive:true});
+    clearPublication(projectTx,intent);
+    return result;
+  }
+
+  async function handle(context,rawRequest) {
+    const requestId=uuid();
+    let action=null,revision=null,seq=null;
+    try {
+      const answer=await ledger.transaction(async tx=>{
+        const {s,commit}=tx;
+        auth(context,s);
+        if (context.checkAuthorization) tx.commit=(type,...args)=>{
+          // Once the durable publication intent is accepted its progress must
+          // remain recoverable, even if the client loses its response.
+          if (type!=='PublishProgress' && type!=='Published') context.checkAuthorization();
+          commit(type,...args);
+        };
+        if (!context.trusted || context.source!=='ui') {
+          debit(s,{toolCalls:1});
+          commit('ToolCalled');
+        }
+        revision=s.revision; seq=s.lastSeq;
+        const request=context.action ? normalizeAdapterEnvelope(context,rawRequest) : parseFrame(rawRequest);
+        guard(request?.v===1,request?.v===undefined?'INVALID_REQUEST':'UNSUPPORTED_VERSION');
+        guard(validateCanonicalRequest(request));
+        guard(request.projectId===projectId && request.taskId===taskId,'SCOPE_DENIED');
+        action=request.action;
+        const {args,expectedRevision,idempotencyKey:key}=request;
+        scope(context,action,args);
+        const read=productionRead(action,args);
+        const requestDigest=read ? null : digest({v:1,action,expectedRevision,args});
+        const existing=key && s.idempotency[key];
+        if (existing) {
+          guard(context.source!=='mcp' || !existing.replyRef,'IDEMPOTENCY_CONFLICT');
+          guard(existing.requestDigest===requestDigest,'IDEMPOTENCY_CONFLICT');
+          if (existing.replyRef) return {...tx.get(existing.replyRef),requestId,replayed:true};
+        }
+        guard(expectedRevision===undefined || expectedRevision===s.revision,'REVISION_CONFLICT');
+        const reply={v:1,requestId,action,projectId,taskId,revision,seq,replayed:false,ok:true};
+        if (read) {
+          const data=await readAction(tx,context,request);
+          if (args.kind==='checkpoint' && args.include?.includes('previews')) {
+            const scope=context.trusted?uiScope(s):{taskId,epoch:s.epoch,inputVersion:s.inputVersion,role:'scheduler',turnId:context.turnId};
+            const store=context.trusted?previews:context.previewStore;
+            if (store) data.previews=await options.checkpointPreviews?.(s,data.head,store,scope) || [];
+            if (!context.trusted) for (const p of data.previews) context.blocks?.push(store.resolve(scope,data.head.id,p));
+          }
+          if (context.trusted && data.decision && options.decisionPreviews)
+            data.decision=await options.decisionPreviews(s,data.decision,previews,uiScope(s));
+          return {...reply,data};
+        }
+        if (action!=='pause') assertProjectWritable(projectDir);
+        for (const name of ['goal','reason','brief','title','content']) guard(args[name]===undefined || args[name].trim());
+        const turn=s.turns[context.turnId] || {prepared:0,closed:false};
+        const close=closing(action,args),prepare=!close && action!=='export';
+        guard(!turn.closed && !turn.ended,'INVALID_STATE');
+        guard(!prepare || turn.prepared<4,'INVALID_STATE');
+        guard(!['draft','post'].includes(context.scope) || context.scope==='post' && action==='skill' &&
+          s.wakeQueue.some(w=>w.scope==='post' && w.status==='claimed' && w.turnId===context.turnId),'SCOPE_DENIED');
+        guard(!Object.entries(s.idempotency).some(([k,v])=>!v.replyRef && k!==key),'OUTCOME_UNKNOWN');
+        const meta={requestDigest,idempotencyKey:key,actor:'scheduler'},events=[];
+        const baseline=context.checkAuthorization && structuredClone(s);
+        let outcome;
+        try {
+          outcome=await writeAction(tx,context,request,meta,events);
+          context.checkAuthorization?.();
+        } catch (error) {
+          if (error.code==='AUTH_REVOKED' && baseline && s.idempotency[key]?.preallocatedId) {
+            // The receipt can stay unbound. A cancelled intent must not pin the
+            // project in OUTCOME_UNKNOWN or install an unapproved BOM.
+            const {lastHash,lastSeq,updatedAt}=s;
+            for (const k of Object.keys(s)) delete s[k];
+            Object.assign(s,baseline,{lastHash,lastSeq,updatedAt});
+            delete s.idempotency[key];
+            commit('ArtifactCancelled',false,meta);
+          }
+          throw error;
+        }
+        const {type,data,production,wake,publication}=outcome;
+        if (publication) return finishPublication(tx,requestId);
+        if (prepare) turn.prepared++;
+        if (close) turn.closed=true;
+        s.turns[context.turnId]=turn;
+        const result={...reply,revision:s.revision+Number(production),seq:s.lastSeq+1,data};
+        const operationId=data.operation?.operationId ?? s.idempotency[key]?.operationId ?? null;
+        s.idempotency[key]={requestDigest,operationId,replyRef:tx.put(result),commitSeq:result.seq};
+        commit(type,production,{...meta,wake,operationId},events);
+        if (data.published) feedback(s,{positive:true});
+        if (action==='select' && data.previous && data.previous.id!==data.selected.id)
+          feedback(s,{stage:data.previous.stage});
+        return result;
+      });
+      if (answer.ok && answer.action==='export' && !answer.replayed) enqueueExport(answer.data.operation.operationId);
+      return answer;
+    } catch (e) {
+      const error=publicError(e);
+      if (error.code==='REVISION_CONFLICT') error.currentRevision=revision;
+      if (['FORBIDDEN','SCOPE_DENIED','STALE_EPOCH'].includes(error.code)) revision=seq=null;
+      return {v:1,requestId,action,revision,seq,replayed:false,ok:false,error};
+    }
+  }
+
+  async function deliverTrustedEvent(context,event) {
+    const answer=await ledger.transaction(async tx=>{
+      const {s,commit}=tx;
+      auth(context,s,true);
+      const {eventId,type,expectedRevision}=event;
+      guard(id(eventId) && ['UserMessageReceived','InputChangeObserved','UserDecision','TaskForked','PostDeliveryRequested'].includes(type));
+      guard(context.source==='ui' || type==='InputChangeObserved','FORBIDDEN');
+      const hash=event.uiDigest ?? digest(event),prior=s.trustedEvents[eventId];
+      if (prior) {
+        guard(prior.hash===hash,'IDEMPOTENCY_CONFLICT');
+        return {...prior.answer,replayed:true};
+      }
+      guard(expectedRevision===s.revision,'REVISION_CONFLICT');
+      const events=[];
+      let wake,production=false,data={};
+      if (type==='TaskForked' || type==='PostDeliveryRequested') {
+        guard(s.state==='COMPLETED' && s.published?.digest===event.deliveryDigest,'STALE_DECISION');
+        if (type==='TaskForked') {
+          guard(matchesDefinition('budget',event.budget) && event.partIds?.length &&
+            subset(event.partIds,s.plan.partIds) && event.sequence?.length &&
+            event.sequence.every(k=>matchesDefinition('stage',k)),'SCOPE_DENIED');
+          const child=uuid();
+          const start=event.partIds.map(k=>{
+            const route=s.plan.routes[k],offset=route.indexOf(event.sequence[0]);
+            guard(offset>=0 && event.sequence.every((stage,i)=>route[offset+i]===stage),'ROUTE_INVALID');
+            return s.heads[s.bindings[stageKey(k,event.sequence[0])]];
+          });
+          const delivered=Object.values(s.decisions).find(d=>d.evidence.phase==='publish' &&
+            (!s.deliveryApproval || d.evidenceDigest===s.deliveryApproval));
+          const placements=Object.fromEntries((delivered?.evidence.components??[])
+            .filter(c=>event.partIds.includes(c.partId)).map(c=>[c.partId,c.placement]));
+          for (const h of start) guard(h?.passed && await options.validateHead?.(s,h)===true,'LINEAGE_INVALID');
+          s.forks[child]={parent:taskId,deliveryDigest:event.deliveryDigest,start,placements,partIds:event.partIds,
+            sequence:event.sequence,inputVersion:s.inputVersion,inputDigest:s.inputDigest,budget:event.budget,
+            ...(event.reason && {reason:event.reason})};
+          data={taskId:child};
+        } else {
+          guard(event.authorized===true,'FORBIDDEN');
+          if (!s.postDelivery) {
+            s.postDelivery={deliveryDigest:event.deliveryDigest,eventId};
+            wake={eventId,scope:'post'};
+          }
+        }
+      } else {
+        guard(!terminal.includes(s.state),'INVALID_STATE');
+        if (type==='UserMessageReceived') {
+          guard(matchesDefinition('message',event.text) && event.text.trim());
+          (s.messages??={})[eventId]={text:event.text,locale:event.locale??'zh-CN'};
+          if (event.confirmBeforeProduction || event.intent==='analysis_only') {
+            s.startApproved=false;
+            s.reviewRequested=true;
+          }
+          if (s.state==='RUNNING' && event.change) {
+            pause(s,'drain',events);
+            production=true;
+          }
+          wake={eventId,scope:s.userGate?'draft':'production'};
+        } else if (type==='InputChangeObserved') {
+          guard(validDigest(event.observedDigest));
+          production=s.observedDigest!==event.observedDigest;
+          if (production) {
+            if (s.activeOperationId || turns.size) {
+              pause(s,'cancel',events);
+              s.pauseMode=null;
+            } else s.epoch++;
+            s.observedDigest=event.observedDigest;
+            s.inputApproval=null;
+            s.gates=s.gates.filter(g=>g.kind!=='input');
+            s.userGate=s.gates[0] || null;
+            if (event.observedDigest!==s.inputDigest) {
+              gate(s,'input','确认采纳已变更的项目输入？',null);
+            } else if (!s.userGate) s.state=s.pauseMode?'PAUSED':s.pendingDecision?'DECISION':s.plan?'READY':'IDLE';
+            wake={eventId};
+          }
+        } else {
+          const {option,authorizationId,gateId,decisionId,evidenceDigest:proof}=event;
+          let resumeMessageId;
+          guard(id(authorizationId) && !s.userApprovalRefs[authorizationId] && Date.parse(event.expiresAt)>now(),'APPROVAL_REQUIRED');
+          if (option==='resume') {
+            guard(!Object.values(s.externalEffects).some(e=>e.status==='unknown'),'OUTCOME_UNKNOWN');
+            guard(s.state==='PAUSED' && event.scope==='resume' && decisionId===(s.pendingDecision?.decisionId ?? null) &&
+              proof===(s.pendingDecision?.evidenceDigest ?? s.inputDigest),'STALE_DECISION');
+            if (event.uiDigest) guard(gateId===s.pauseGateId,'STALE_DECISION');
+            s.pauseMode=null;
+            s.pauseGateId=null;
+            s.state=s.userGate?'WAITING_USER':s.pendingDecision?'DECISION':s.plan?'READY':'IDLE';
+            events.push({type:'ResumeRequested'});
+          } else {
+            const g=s.userGate;
+            guard(s.state==='WAITING_USER' && g && gateId===g.gateId && g.decisionId===decisionId &&
+              proof===g.evidenceDigest && event.scope===g.kind,'STALE_DECISION');
+            guard(['approve','reject','revise','start'].includes(option));
+            if (option==='reject') pause(s,'drain',events);
+            else {
+              if (option==='revise') {
+                guard(g.kind!=='input' && !s.forkScope,'SCOPE_DENIED');
+                s.revisionOnly=true;
+                s.gates=[];
+              } else {
+                guard(option!=='start' || g.kind==='production','SCOPE_DENIED');
+                if (g.kind==='production') {
+                  guard(s.intent!=='analysis_only' || option==='start','APPROVAL_REQUIRED');
+                  s.productionApprovedBom=s.activeBomId;
+                  if (option==='start') s.startApproved=true;
+                }
+                if (g.kind==='input') { s.inputApproval=s.observedDigest; s.gates=[]; }
+                if (g.kind==='delivery') s.deliveryApproval=proof;
+                if (g.kind==='fee') {
+                  guard(Number.isSafeInteger(event.maxCostMicros) && event.maxCostMicros>=0 &&
+                    event.maxCostMicros<=s.meter.limit.maxCostMicros,'APPROVAL_REQUIRED');
+                  s.feeApproval={proof,maxCostMicros:event.maxCostMicros,expiresAt:event.expiresAt};
+                  resumeMessageId=g.messageEventId;
+                }
+                if (g.kind==='clarify') guard(event.resolved===true,'APPROVAL_REQUIRED');
+                s.gates.shift();
+              }
+              s.userGate=s.gates[0] || null;
+              if (!s.userGate) {
+                s.state=g.kind==='fee' && !s.pendingDecision ? (s.plan?'READY':'IDLE') : 'DECISION';
+                if (s.pendingDecision) s.pendingDecision.requiresUser=false;
+              }
+            }
+          }
+          // A draft requested against a previous gate cannot act after the user's decision.
+          for (const w of s.wakeQueue) {
+            if (w.status==='pending' && w.scope==='draft') consumeWake(s,events,w,'superseded');
+          }
+          s.generation++;
+          s.userApprovalRefs[authorizationId]={eventId,scope:event.scope,proof,option,expiresAt:event.expiresAt};
+          if (event.patch) {
+            guard(option==='revise' && ['bom','route'].includes(event.patch.kind),'SCOPE_DENIED');
+            const request={v:1,action:'revise',projectId,taskId,args:event.patch,expectedRevision:s.revision,idempotencyKey:authorizationId};
+            guard(validateCanonicalRequest(request));
+            const meta={actor:'user',idempotencyKey:authorizationId,requestDigest:digest(request)};
+            const out=await writeAction(tx,context,request,meta,events);
+            delete s.idempotency[authorizationId];
+            data.revisionResult=out.data;
+            // A confirmed edit never doubles as production approval.
+            if (s.pendingDecision && !s.userGate) {
+              gate(s,'production','确认修订后的方案？');
+              s.pendingDecision.requiresUser=true;
+            }
+          }
+          wake={eventId:resumeMessageId??eventId,decisionId:s.pendingDecision?.decisionId};
+          production=true;
+        }
+      }
+      const result={ok:true,eventId,...data,seq:s.lastSeq+1,revision:s.revision+Number(production),replayed:false};
+      s.trustedEvents[eventId]={hash,answer:result};
+      commit(type,production,{wake,actor:context.source==='ui'?'user':'host'},events);
+      return result;
+    });
+    if (event.type==='TaskForked') {
+      const parent=await ledger.state(),fork=parent.forks[answer.taskId];
+      const child=createMasterLedger({...options,taskId:answer.taskId,...fork,inputs:refs});
+      await child.transaction(({s,commit})=>{
+        if (s.historyRef) return;
+        s.forkScope={partIds:fork.partIds,sequence:fork.sequence,wholeViews:parent.plan.wholeViews};
+        s.policy={...parent.policy,feeAuthorized:false,deliveryAuthorized:false};
+        s.policyDigest=digest(s.policy);
+        s.settings=parent.settings;
+        s.settingsDigest=parent.settingsDigest;
+        s.workspaceKey=parent.workspaceKey;
+        s.semanticDigest=parent.semanticDigest;
+        s.bom=parent.bom;
+        s.activeBomId=parent.activeBomId;
+        s.heads[s.activeBomId]=parent.heads[s.activeBomId];
+        s.proportionStamp=parent.proportionStamp;
+        s.skillVersions=parent.skillVersions;
+        s.selected.root=s.activeBomId;
+        for (const [key,id] of Object.entries(parent.bindings)) {
+          const h=parent.heads[id];
+          if (!h.passed || (h.stage!=='whole_views' && !fork.partIds.includes(h.partId))) continue;
+          s.heads[id]=h;
+          const proof=parent.bindingProofs?.[id];
+          if (proof) {
+            (s.bindingProofs??={})[id]=proof;
+            s.heads[proof.origin]=parent.heads[proof.origin];
+          }
+          if (parent.strategies[key]) s.strategies[key]=parent.strategies[key];
+          s.audits[id]=parent.audits[id];
+          if (parent.details?.[id]) (s.details??={})[id]=parent.details[id];
+          if (parent.auditRefs?.[id]) (s.auditRefs??={})[id]=parent.auditRefs[id];
+          const route=parent.plan.routes[h.partId];
+          if (h.stage==='whole_views' || route.indexOf(h.stage)<route.indexOf(fork.sequence[0])) s.bindings[key]=id;
+        }
+        s.inherited=Object.keys(s.heads);
+        s.parentPolicyDigest=parent.policyDigest;
+        s.historyRef=fork;
+        for (const head of fork.start) s.heads[head.id]=head;
+        commit('ForkAttached',true,{wake:{eventId:event.eventId}});
+      });
+    }
+    return answer;
+  }
+
+  async function finish(tx,op,events) {
+    const {s}=tx;
+    const end=evaluateMilestone(s,op,schedule);
+    if (!end) return null;
+    if (s.pauseMode) s.pauseGateId ??= uuid();
+    const e=end.evidence;
+    if (e?.kind==='DELIVERY_READY') {
+      if (['part_design','part_views'].includes(s.target)) end.evidence=null;
+      else {
+        if (s.forkScope || e.components.length<s.bom.parts.length) e.scope='partial';
+        const assembly=s.heads[s.bindings[stageKey(null,'assembly')]];
+        const final=s.heads[s.bindings[stageKey(null,'final')]];
+        const needsFinal=s.target==='final' || s.plan.requireFinal;
+        if (needsFinal && !final?.passed) {
+          delete e.candidate;
+          delete e.projectDigest;
+          if (e.components.length>1 && !assembly?.passed) {
+            Object.assign(e,{phase:'join',expectedPartIds:s.plan.partIds,joinDigest:digest(e.components)});
+            delete e.source;
+          } else Object.assign(e,{phase:'final',source:assembly || e.components[0].head});
+        }
+        if (final?.passed && needsFinal) e.candidate=final;
+        try {
+          guard(e.components.every(c=>c.head.passed && s.selected[c.partId]===c.head.id),'JOIN_MISMATCH');
+          if (options.deliveryEvidence) await options.deliveryEvidence(s,e,tx.projectTx);
+          s.rootPhase=null;
+        } catch (error) {
+          end.reasons=[publicError(error).code];
+          end.evidence={kind:'BATCH_EXCEPTION',succeeded:[],failed:s.plan.partIds,unstarted:[],reusable:[],
+            heads:e.components.map(c=>c.head),comparisons:[],options:['revise','pause']};
+          op.state='failed';
+          op.errorCode=end.reasons[0];
+        }
+      }
+    }
+    events.push({type:'OperationSettled',operationId:op.operationId,state:op.state});
+    return end.evidence ? handoff(tx,end.evidence,end.reasons,events,op.operationId) : {operationId:op.operationId};
+  }
+  async function claim(operationId,token) {
+    return ledger.transaction(async tx=>{
+      const {s,commit}=tx;
+      guard(!retired,'STALE_EPOCH');
+      const op=s.operations[operationId];
+      if (!token && (!op || op.closed || op.claimed>=op.grantedJobs || s.activeOperationId!==operationId)) return null;
+      assertProjectWritable(projectDir);
+      const next=token || op.jobs.find(j=>j.status==='queued');
+      if (!next) return null;
+      guard(next.operationId===operationId,'INVALID_STATE');
+      try {
+        const queued=op.jobs.find(j=>j.jobId===next.jobId);
+        if (queued?.kind==='audit_only') {
+          const h=s.heads[queued.sourceId];
+          guard(h && !h.hardVeto && s.audits[h.id]==='missing','AUDIT_INVALID');
+          queued.auditKey=digest([h.id,h.digest,s.policyDigest,h.auditKind??'audit']);
+        }
+        const bounds=queued && checkSkillMetrics(s.plan.constraints,queued.partId,queued.stage);
+        if (queued && options.beforeClaim) await options.beforeClaim(s,queued,tx.projectTx);
+        if (s.feeApproval) guard(Date.parse(s.feeApproval.expiresAt)>now() &&
+          s.meter.used.costMicros+s.meter.reserved.costMicros+(queued?.upperBound?.costMicros??0)<=s.feeApproval.maxCostMicros,
+          'BUDGET_EXHAUSTED');
+        const job=claimJob(s,next,{settings,availableSlots:options.availableSlots?.() ?? 8,
+          stageLimit:options.stageLimit?.(next),now:tx.tick()});
+        if (bounds && job.kind!=='audit_only') {
+          const {sources,...limits}=bounds;
+          job.limits=limits;
+          if (limits.maxFaces) job.settings={...s.settings,faces:limits.maxFaces};
+        }
+        if(options.prepareTicket) options.prepareTicket(job,s);
+        const branch=s.branches[stageKey(job.partId,job.stage)] ??= {partId:job.partId,runId:uuid(),sequence:[job.stage],
+          headId:null,pending:[job.stage],seen:[],best:null,stale:0,auditRefs:[],jobIds:[]};
+        branch.jobIds.push(job.jobId);
+        commit('JobReserved',true,{operationId,jobId:job.jobId});
+        return job;
+      } catch (e) {
+        if (e.code==='BUSY' && !token) return null;
+        if (!['BUDGET_EXHAUSTED','AUDIT_INVALID','ARTIFACT_CORRUPT','INPUT_CHANGED','QUALITY_FAILED','CONSTRAINT_CONFLICT'].includes(e.code)) throw e;
+        const actual=op.jobs.find(j=>j.jobId===next.jobId);
+        actual.status='failed'; actual.errorCode=e.code; op.closed=true;
+        const events=[],wake=await finish(tx,op,events);
+        commit(e.code==='BUDGET_EXHAUSTED'?'BudgetExhausted':'JobBlocked',true,{operationId,wake},events);
+        if (token) throw e;
+        return null;
+      }
+    });
+  }
+  async function settle(job,result) {
+    return ledger.transaction(async tx=>{
+      const {s,commit}=tx;
+      const op=byId(s.operations,job.operationId);
+      guard(!retired && job.epoch===s.epoch,'STALE_EPOCH');
+      if (Object.values(s.externalEffects).some(e=>e.jobId===job.jobId && e.status==='unknown')) result={unknown:true};
+      if (result.ok && options.verifyJob) {
+        try { result=await options.verifyJob(s,job,result,tx.projectTx); }
+        catch (error) { result={ok:false,code:publicError(error).code,usage:result.usage}; }
+      }
+      const h=result.head;
+      const metrics=result.metrics??(result.faces!=null || result.quadRatio!=null?result:h);
+      if (result.ok && h && job.partId) {
+        try { checkSkillMetrics(s.plan.constraints,job.partId,job.stage,metrics); }
+        catch (e) { result={ok:false,code:publicError(e).code,usage:result.usage}; }
+      }
+      if (result.ok && h && (h.hardVeto || result.hardVeto || h.pendingStages?.length || result.pendingStages?.length)) {
+        result={...result,head:{...h,passed:false},missingAudit:false};
+      }
+      if (result.ok && result.missingAudit && (result.corruptAudit || result.sourceTrusted===false))
+        result={ok:false,code:'AUDIT_INVALID',usage:result.usage};
+      const item=settleJob(s,job,result,{now:tx.tick()});
+      if (item.headId) {
+        const head=s.heads[item.headId];
+        if (s.plan.constraints && (metrics?.faces!=null || metrics?.quadRatio!=null)) (s.meshMetrics??={})[head.id]={faces:metrics.faces??null,quadRatio:metrics.quadRatio??null};
+        if (h.hardVeto || result.hardVeto) head.hardVeto=true;
+        if (result.auditKind) head.auditKind=result.auditKind;
+        if (result.detail) (s.details??={})[head.id]=result.detail;
+        if (result.auditRef) (s.auditRefs??={})[head.id]=result.auditRef;
+        const previous=s.bindingProofs?.[head.id];
+        if (head.passed || result.missingAudit || (previous && result.auditRef))
+          (s.bindingProofs??={})[head.id]=bindingProof(s,head,previous?.origin);
+        if (result.missingAudit) op.until='one_stage';
+      }
+      if (op.phase) s.rootPhase=op.phase;
+      if (result.missingAudit && ['assembly','final'].includes(job.stage)) {
+        op.closed=true;
+        op.until='one_stage';
+      }
+      if (job.kind==='audit_only' && item.status==='failed' && !item.headId) {
+        s.audits[job.sourceId]='failed';
+        s.heads[job.sourceId].passed=false;
+        if (item.errorCode==='AUDIT_INVALID') s.heads[job.sourceId].hardVeto=true;
+      }
+      const key=stageKey(job.partId,job.stage),branch=s.branches[key],g=s.progress[key];
+      branch.headId=item.headId ?? null;
+      if (g) Object.assign(branch,{seen:g.seen,best:g.best,stale:g.stale});
+      if (s.heads[item.headId]?.passed) branch.pending=[];
+      if (result.comparison) (op.comparisons ??=[]).push(result.comparison);
+      const events=[],wake=await finish(tx,op,events);
+      commit('JobSettled',true,{operationId:op.operationId,jobId:job.jobId,wake},events);
+      if (item.stale>=2) feedback(s,{stage:job.stage});
+      return item;
+    });
+  }
+
+  // Reserve each outbound subrequest from its job's bound. Unknown sends remain frozen.
+  async function effect(job,step,upper,send,details={}) {
+    const effectId=uuid();
+    const api=options.accountApi && (step.startsWith('review-')?options.track:options.workerTrack)!=='cli' && /^(builder|review)-\d+$/.test(step);
+    if(api) upper={...upper,tokens:32768};
+    const imageApi=options.accountApi && /^image-\d+$/.test(step);
+    const feeId=api||imageApi?uuid():null;
+    let maxCostMicros=0,used=false,reported;
+    async function reserveFee(s,costMicros) {
+      guard(costMicros<=await remainingCost(s),'BUDGET_EXHAUSTED');
+      guard(maySpend(s,costMicros),'APPROVAL_REQUIRED');
+      reserveBudget(s,feeId,{costMicros});
+      maxCostMicros=costMicros;
+    }
+    async function take({images,tokens,costMicros}) {
+      guard(!used && images<=upper.images && tokens<=upper.tokens,'BUDGET_EXHAUSTED');
+      await ledger.transaction(async ({s,commit})=>{
+        guard(!retired && job.epoch===s.epoch && s.state==='RUNNING' &&
+          s.externalEffects[effectId]?.status==='intent','STALE_EPOCH');
+        await reserveFee(s,costMicros);
+        commit('BudgetReserved',false,meta);
+      });
+      used=true;
+      return {maxCostMicros,settle:outcome=>{reported={...outcome,images};}};
+    }
+    const meta={operationId:job.operationId,jobId:job.jobId};
+    await ledger.transaction(async ({s,commit})=>{
+      guard(!retired && job.epoch===s.epoch && s.activeOperationId===job.operationId && s.state==='RUNNING' &&
+        s.operations[job.operationId].jobs.some(j=>j.jobId===job.jobId && j.status==='running'),'STALE_EPOCH');
+      assertProjectWritable(projectDir);
+      guard(!Object.values(s.externalEffects).some(e=>e.jobId===job.jobId && e.step===step),'IDEMPOTENCY_CONFLICT');
+      reserveBudget(s,effectId,upper,job.jobId);
+      // A production image effect invokes exactly one hosted image request.
+      if(imageApi) await reserveFee(s,500000);
+      s.externalEffects[effectId]={effectId,...(feeId && {feeId}),jobId:job.jobId,step,attempt:1,inputDigest:s.inputDigest,
+        requestDigest:details.requestDigest??digest([step,job.baseDigest]),sourceId:details.sourceId??job.sourceId??null,
+        selectedModelId:details.selectedModelId??null,intentDigest:digest([job.baseDigest,step,upper,details]),
+        status:'intent',createdOpId:null,providerRef:null,resultDigest:null};
+      commit('EffectIntent',false,meta);
+    });
+    const submitted=createdOpId=>ledger.transaction(({s,commit})=>{
+      guard(!retired && s.epoch===job.epoch,'STALE_EPOCH');
+      const e=s.externalEffects[effectId];
+      if (e.createdOpId===createdOpId && e.status==='submitted') return;
+      guard(e.status==='intent' && typeof createdOpId==='string' && createdOpId.trim(),'OUTCOME_UNKNOWN');
+      e.status='submitted'; e.createdOpId=createdOpId;
+      commit('EffectSubmitted',false,meta);
+    });
+    let outcome;
+    try {
+      outcome=api?await apiPermits.run(take,send,effectId,submitted):await send(effectId,submitted);
+      if (outcome?.createdOpId) await submitted(outcome.createdOpId);
+    } catch (e) { outcome=api && !used ? {notSent:true,code:e.code} : {unknown:true}; }
+    await ledger.transaction(({s,commit})=>{
+      guard(!retired && job.epoch===s.epoch,'STALE_EPOCH');
+      const e=s.externalEffects[effectId];
+      if (!outcome || details.requiresId && !e.createdOpId && !outcome.notSent) outcome={unknown:true};
+      if(imageApi) settleBudget(s,feeId,outcome.unknown?{}:{costMicros:maxCostMicros},!!outcome.unknown);
+      if(api) {
+        const u=reported?.usage;
+        const tokens=u?u.inputTokens+u.outputTokens:0;
+        const cost=u?.costMicros??0;
+        const unknown=used && (!reported || reported.unknown || tokens>upper.tokens || cost>maxCostMicros);
+        if(used) settleBudget(s,feeId,{costMicros:Math.min(cost,maxCostMicros)},!!unknown);
+        if(!used) outcome={notSent:true,code:outcome.code};
+        else if(unknown) outcome={unknown:true};
+        else outcome={...outcome,failed:!!(outcome.unknown||reported.failed),unknown:false,
+          usage:{modelRequests:1,tokens,images:reported.images}};
+      }
+      if (outcome.notSent) releaseReservation(s,effectId);
+      else settleBudget(s,effectId,outcome.usage ?? (outcome.unknown ? {} : upper),!!outcome.unknown);
+      e.status=outcome.unknown?'unknown':outcome.notSent?'not_sent':outcome.failed?'failed':'settled';
+      e.resultDigest=digest(outcome.value??null);
+      e.providerRef=outcome.providerRef??null;
+      if (outcome.unknown) s.operations[job.operationId].closed=true;
+      commit(outcome.unknown?'OutcomeUnknown':'EffectSettled',false,meta);
+    });
+    guard(!outcome.unknown,'OUTCOME_UNKNOWN');
+    guard(!outcome.failed && !outcome.notSent,outcome.code??'WORKER_FAILED');
+    return outcome.value;
+  }
+
+  // Explicit startup barrier. Reconciliation never invokes a submission endpoint.
+  // Paint mode comes from project settings, never from an extra model field.
+  async function changeColoring(mode) {
+    guard(['tripo','blender'].includes(mode),'ROUTE_INVALID');
+    return ledger.transaction(async tx=>{
+      const {s,commit}=tx, events=[];
+      guard(!retired && !s.forkScope && !s.activeOperationId && !s.userGate && !turns.size &&
+        quiet.includes(s.state) && s.bom && s.plan && s.inputDigest===s.observedDigest,'INVALID_STATE');
+      tx.assertProductionLease();
+      await checkBom(s);
+      const next={...s.settings,hardSurfaceColoring:mode};
+      const prior={...s.plan};
+      if (prior.allParts) delete prior.partIds;
+      const plan=planFor(prior,s.bom.parts,next,s);
+      dismiss(s,events);
+      s.settings=next;
+      s.settingsDigest=digest(next);
+      s.rootPhase=s.deliveryApproval=s.feeApproval=s.productionApprovedBom=null;
+      install(s,plan);
+      const diff=await rebind(s,s.bindings);
+      const wake=gateBom(tx,events);
+      commit('PlanRevised',true,{wake},events);
+      return diff;
+    });
+  }
+
+  async function retire(runtime) {
+    retired=true;
+    previews.revoke();
+    for (const view of media.values()) view.revoke();
+    for (const control of [...turns.values(),...running.values()]) control.abort('lease_lost');
+    await runtime?.close?.();
+  }
+  async function switchRuntime(runtime,{previous,profileId}={}) {
+    await retire(previous);
+    const caps=await runtime.capabilities();
+    guard(caps.protocol===1 && caps.tools && ['api','cli'].includes(caps.track) && caps.model,'RUNTIME_INCOMPATIBLE');
+    await recover();
+    const result=await ledger.transaction(async tx=>{
+      const {s,commit}=tx;
+      guard(!s.activeOperationId && !terminal.includes(s.state),'INVALID_STATE');
+      if (s.state!=='RECOVERING') {
+        guard(s.inputDigest===s.observedDigest,'INPUT_CHANGED');
+        await options.checkRecovery?.(s,tx.projectTx);
+        for (const id of Object.values(s.bindings)) {
+          const h=s.heads[id];
+          if (h.passed && options.verifyBinding) await options.verifyBinding(s,h);
+        }
+      }
+      s.epoch++;
+      s.track=caps.track;
+      s.runtimeProfileId=profileId??digest([caps.track,caps.model]);
+      s.generation++;
+      if (s.state==='READY' || s.state==='DECISION') {
+        for (const w of s.wakeQueue) if (w.status==='pending') w.status='consumed';
+      }
+      previews.revoke();
+      for (const view of media.values()) view.revoke();
+      const wake=['READY','DECISION'].includes(s.state)?{eventId:uuid(),decisionId:s.pendingDecision?.decisionId??null}:null;
+      commit('LeaseChanged',true,{wake});
+      return s;
+    });
+    retired=false;
+    return result;
+  }
+  async function recover({publicationOnly=false}={}) {
+    const pending=await ledger.transaction(async tx=>{
+      const {s,commit}=tx;
+      await recoverPublicationBarrier(tx.projectTx,taskId,s.publication);
+      if (publicationOnly && (!s.publication || s.publication.settled)) return {effects:[],exports:[]};
+      const effects=Object.values(s.externalEffects).filter(e=>['submitted','intent','unknown'].includes(e.status));
+      const exports=Object.values(s.operations).filter(o=>o.exportId && o.state==='accepted');
+      const op=s.operations[s.activeOperationId];
+      const interrupted=op || s.publication && !s.publication.settled || effects.length || s.activity.running.length;
+      if (interrupted && !terminal.includes(s.state) && s.state!=='RECOVERING') {
+        s.state='RECOVERING'; s.epoch++;
+        s.activity.running=[]; s.activity.since=null;
+        for (const w of s.wakeQueue) if(w.status==='claimed') w.status='consumed';
+        commit('LeaseChanged',true);
+      }
+      if (interrupted && !op && !effects.length && !s.publication && s.state==='RECOVERING' && !s.recoveryError) {
+        for (const row of Object.values(s.turns)) if (!row.ended) {
+          row.ended=row.closed=true;
+          for (const ref of row.reservations??[]) if (s.reservations[ref]) settleBudget(s,ref,{},true);
+        }
+        s.state=s.userGate?'WAITING_USER':s.pendingDecision?'DECISION':s.plan?'READY':'IDLE';
+        commit('Reconciled');
+      }
+      if (s.publication && !s.publication.settled) {
+        if (!s.recoveryError) {
+          try { await finishPublication(tx,uuid()); }
+          catch(error) { if (!s.recoveryError) throw error; }
+        }
+      } else if (op || effects.some(e=>e.status!=='unknown')) {
+        for (const e of effects) {
+          e.status='unknown';
+          settleBudget(s,e.effectId,{},true);
+          if (e.feeId && s.reservations[e.feeId]) settleBudget(s,e.feeId,{},true);
+        }
+        if (op) {
+          op.closed=true;
+          op.state=effects.length?'unknown':'cancelled';
+          for(const j of op.jobs) if(j.status==='running') {
+            j.status='cancelled';
+            settleBudget(s,j.jobId,{},false);
+            s.meter.used.parallel--;
+          }
+          s.activeOperationId=null;
+        }
+        if (!effects.length) { s.state='PAUSED'; s.pauseMode='drain'; s.pauseGateId??=uuid(); }
+        commit('Reconciled',false);
+      }
+      return publicationOnly?{effects:[],exports:[]}:{effects,exports,epoch:s.epoch};
+    });
+    for (const e of pending.effects) {
+      if (!e.createdOpId || !options.queryEffect) continue;
+      const receipt=await Promise.resolve().then(()=>options.queryEffect(structuredClone(e))).catch(()=>null);
+      if (receipt?.createdOpId!==e.createdOpId || !['succeeded','failed'].includes(receipt.status)) continue;
+      await ledger.transaction(({s,commit})=>{
+        guard(s.epoch===pending.epoch,'STALE_EPOCH');
+        const row=s.externalEffects[e.effectId];
+        if(row.status!=='unknown') return;
+        settleBudget(s,e.effectId,receipt.usage??s.reservations[e.effectId].amount);
+        row.status=receipt.status==='succeeded'?'settled':'failed';
+        row.resultDigest=digest(receipt);
+        // Release the unspent parent allocation once every child has a receipt.
+        if (s.reservations[e.jobId]?.unknown && !Object.values(s.externalEffects).some(x=>
+          x.jobId===e.jobId && ['intent','submitted','unknown'].includes(x.status)))
+          settleBudget(s,e.jobId);
+        if (!Object.values(s.externalEffects).some(x=>x.status==='unknown')) {
+          s.state='PAUSED'; s.pauseMode='drain'; s.pauseGateId??=uuid();
+        }
+        commit('EffectSettled');
+      });
+    }
+    for(const op of pending.exports) enqueueExport(op.operationId);
+    await exportTail;
+    return ledger.state();
+  }
+
+  async function runOperation(operationId) {
+    const state=await ledger.state();
+    const concurrency=effectiveParallel(state.meter.limit,settings,options.availableSlots?.() ?? 8);
+    async function lane() {
+      for (;;) {
+        const job=await claim(operationId);
+        if (!job) return;
+        const controller=new AbortController();
+        running.set(job.jobId,controller);
+        try {
+          const result=await executeOneStage(job,executors,{signal:controller.signal,
+            effect:(...args)=>effect(job,...args)});
+          if (!controller.signal.aborted) await settle(job,result);
+        } finally { running.delete(job.jobId); }
+      }
+    }
+    const results=await Promise.allSettled(Array.from({length:concurrency},lane));
+    const error=results.find(r=>r.status==='rejected');
+    if (error) throw error.reason;
+    return opView((await ledger.state()).operations[operationId]);
+  }
+
+  async function runDecisionTurn(runtime,context) {
+    const turnId=context.turnId ?? uuid();
+    const abort=new AbortController();
+    const ctx={...context,turnId,signal:context.signal?AbortSignal.any([context.signal,abort.signal]):abort.signal};
+    const check=s=>auth(ctx,s);
+    const caps=await runtime.capabilities(ctx.signal);
+    const wake=await ledger.claimWake(turnId,check);
+    if (!wake && context.wakeOnly) return null;
+    ctx.scope=wake?.scope || 'production';
+    const turnPreviews=createPreviewStore({now});
+    ctx.previewStore=turnPreviews;
+    const modelIds=[];
+    let completed=false,usage={tokens:0,costMicros:0},last,started=false;
+    function requireFeeApproval(s,commit,costMicros) {
+      if (maySpend(s,costMicros)) return;
+      if (!s.gates.some(g=>g.kind==='fee') && !terminal.includes(s.state) && !s.activeOperationId) {
+        const g=gate(s,'fee','确认本次 API 对话的费用上限？');
+        if (s.messages?.[wake?.eventId]) g.messageEventId=wake.eventId;
+        commit('FeeApprovalRequired',true);
+      }
+      guard(false,'APPROVAL_REQUIRED');
+    }
+    async function reserveModel(s,commit) {
+      const bound=options.modelUpperBound?.(s) ?? {tokens:0,costMicros:0};
+      if (bound.costMicros) {
+        guard(bound.costMicros<=await remainingCost(s),'BUDGET_EXHAUSTED');
+        requireFeeApproval(s,commit,bound.costMicros);
+      }
+      const ref=uuid();
+      reserveBudget(s,ref,{tokens:bound.tokens,costMicros:bound.costMicros});
+      debit(s,{modelRequests:1});
+      modelIds.push(ref);
+      if (s.turns[turnId]) s.turns[turnId].reservations=[...modelIds];
+    }
+    try {
+      const s=await ledger.transaction(async tx=>{
+        const {s,commit}=tx;
+        check(s);
+        guard(!s.turns[turnId] && !s.wakeQueue.some(w=>w.status==='claimed' && w.turnId!==turnId),'BUSY');
+        if (!wake) {
+          guard(['IDLE','READY','DECISION'].includes(s.state),'INVALID_STATE');
+          debit(s,{decisionTurns:1});
+          activeTime(s,tx.tick(),turnId,true);
+        }
+        guard(s.meter.used.activeMs<s.meter.limit.maxActiveMs,'BUDGET_EXHAUSTED');
+        if(!runtime.hostProxy) await reserveModel(s,commit);
+        s.turns[turnId]={prepared:0,closed:false,reservations:[...modelIds]};
+        turns.set(turnId,abort);
+        commit('ModelRequested');
+        started=true;
+        return s;
+      });
+      const view=createInputTurn(currentInputs,{taskId,role:'scheduler',epoch:s.epoch,inputVersion:s.inputVersion,turnId},
+        {vision:caps.vision,rulerEnabled:settings.rulerEnabled!==false,autoInject:caps.vision?.input!=='preview' && ctx.autoInject!==false});
+      media.set(turnId,view);
+      const allowed=allowedActions(s,ctx);
+      const tools=buildProviderToolSchemas({flatStrings:ctx.flatStrings}).filter(t=>
+        allowed.includes(t.name.slice(7)) &&
+        (ctx.scope==='production' || reads.includes(t.name.slice(7))));
+      const decision=s.pendingDecision && options.decisionPreviews?
+        await options.decisionPreviews(s,s.pendingDecision,turnPreviews,{taskId,role:'scheduler',epoch:s.epoch,inputVersion:s.inputVersion,turnId}):s.pendingDecision;
+      const budget=await effectiveMeter(s);
+      const remainingBudget=Object.fromEntries(Object.entries(budget.used).filter(([,n])=>Number.isFinite(n))
+        .map(([k,n])=>[k,Math.max(0,(budget.limit['max'+k[0].toUpperCase()+k.slice(1)]??0)-n-(budget.reserved[k]??0))]));
+      const promptPlan=s.plan && {...s.plan};
+      if (promptPlan) delete promptPlan.constraints;
+      const turn={role:'scheduler',taskId,turnId,epoch:s.epoch,tools,allowedActions:allowed,limits:{...budget.limit,maxToolCalls:remainingBudget.toolCalls},
+        deadlineAt:ctx.deadlineAt ?? new Date(Date.now()+60000).toISOString(),
+        messages:[...(s.runtimeProfileId && s.epoch>0?[]:ctx.messages || []),{role:'user',content:[{type:'text',text:JSON.stringify({
+          v:1,inputs:view.inputs,remaining:view.remaining(),revision:s.revision,decision,
+          message:s.messages?.[wake?.eventId] ?? null,scope:ctx.scope,planId:s.planId,taskState:s.state,
+          target:s.target,plan:promptPlan,skillIndex:skillIndex(catalog()),heads:Object.values(s.bindings).map(id=>s.heads[id]),
+          budget,remainingBudget,gate:s.userGate,refinement:s.forkScope??null,observedDigest:s.observedDigest,
+          intent:s.startApproved?'production':s.intent??policy.intent,history:s.historyRef?.reason??null,
+          bom:s.forkScope?s.bom?.parts:undefined,authorizedStages:s.forkScope?.sequence,selection:s.selected,
+          allowedActions:tools.map(t=>t.name),startApproved:s.startApproved??false})},...view.blocks]}]};
+      // A pi response can contain several tool calls. Reserve at the actual
+      // HTTP boundary, once per request, and settle even if the child exits.
+      if(runtime.hostProxy) turn.reserveRequest=async ({images,tokens,costMicros})=>{
+        const ref=uuid();
+        const maxCostMicros=await ledger.transaction(async ({s,commit})=>{
+          check(s);
+          const limit=await modelUpperBound(s);
+          ctx.signal.throwIfAborted();
+          guard(tokens>0 && tokens<=limit.tokens && costMicros>=0 && costMicros<=limit.costMicros,'BUDGET_EXHAUSTED');
+          requireFeeApproval(s,commit,costMicros);
+          reserveBudget(s,ref,{tokens,costMicros});
+          debit(s,{modelRequests:1,images});
+          s.turns[turnId].reservations.push(ref);
+          commit('ModelRequested');
+          return costMicros;
+        });
+        return {maxCostMicros,settle:({usage:u,unknown})=>ledger.transaction(({s,commit})=>{
+          check(s);
+          const r=s.reservations[ref];
+          guard(r && !r.unknown,'OUTCOME_UNKNOWN');
+          const tokens=u?u.inputTokens+u.outputTokens:0,costMicros=u?.costMicros??0;
+          const over=tokens>r.amount.tokens || costMicros>r.amount.costMicros;
+          settleBudget(s,ref,{tokens:Math.min(tokens,r.amount.tokens),costMicros:Math.min(costMicros,r.amount.costMicros)},unknown||over);
+          if(over) s.state='RECOVERING';
+          commit(unknown||over?'OutcomeUnknown':'ModelSettled',over);
+          guard(!over,'BUDGET_EXHAUSTED');
+        })};
+      };
+      for await (const event of runtime.run(turn,ctx.signal)) {
+        if (event.type==='usage' && !runtime.hostProxy) usage={tokens:event.inputTokens+event.outputTokens,costMicros:event.costMicros};
+        if (event.type==='tool_call') {
+          const blocks=[];
+          const result=await handle({...ctx,blocks,toolName:event.name,action:event.name.slice(7)},event.args);
+          if(!runtime.hostProxy) await ledger.transaction(async ({s,commit})=>{
+            check(s);
+            await reserveModel(s,commit);
+            commit('ModelRequested');
+          });
+          await runtime.respond(turnId,event.callId,result,blocks);
+        }
+        if (event.type==='end' || event.type==='error') {
+          last=event; completed=event.type==='end';
+          if (completed && ctx.legacyAdapter && ctx.scope==='production') {
+            const state=await ledger.state();
+            const proposal=ctx.legacyAdapter(event.result?.text??'',state);
+            if (proposal) {
+              const answer=await handle(ctx,{v:1,projectId,taskId,...proposal,expectedRevision:state.revision,idempotencyKey:uuid()});
+              guard(answer.ok,answer.error?.code);
+            }
+          }
+        }
+      }
+      return last;
+    } finally {
+      turnPreviews.revoke();
+      turns.delete(turnId);
+      media.get(turnId)?.revoke();
+      media.delete(turnId);
+      if (started) await ledger.transaction(({s,commit,tick})=>{
+        if (retired || s.epoch!==ctx.epoch || s.turns[turnId]?.ended) return;
+        const events=[];
+        for (const ref of modelIds) {
+          const bound=s.reservations[ref].amount;
+          const actual={tokens:Math.min(usage.tokens,bound.tokens),costMicros:Math.min(usage.costMicros,bound.costMicros)};
+          usage.tokens-=actual.tokens; usage.costMicros-=actual.costMicros;
+          settleBudget(s,ref,actual,!completed);
+        }
+        s.turns[turnId].ended=true;
+        activeTime(s,tick(),turnId,false);
+        if (wake) consumeWake(s,events,s.wakeQueue.find(w=>w.wakeId===wake.wakeId));
+        const overrun=usage.tokens>0 || usage.costMicros>0;
+        if (overrun && !terminal.includes(s.state)) s.state='RECOVERING';
+        commit('TurnSettled',overrun,{},events);
+        guard(!overrun,'BUDGET_EXHAUSTED');
+      });
+      else if (wake) await ledger.consumeWake(wake.wakeId,turnId);
+    }
+  }
+  let consumer,requested=false;
+  function wake(runtime,context={}) {
+    requested=true;
+    if (consumer) return consumer;
+    consumer=(async()=>{
+      let count=0;
+      let finalState;
+      do {
+        if (retired) return ledger.state();
+        requested=false;
+        const s=finalState=await ledger.state();
+        if (s.activeOperationId && s.state==='RUNNING') {
+          await runOperation(s.activeOperationId);
+          requested=true;
+          continue;
+        }
+        if (!s.wakeQueue.some(w=>w.status==='pending') || !runtime || count>=(context.maxTurns??Infinity)) continue;
+        const end=await runDecisionTurn(runtime,{...context,role:'scheduler',taskId,projectId,epoch:s.epoch,
+          wakeOnly:true,turnId:uuid()});
+        if (end) {
+          count++;
+          requested=true;
+          // The durable gate is the result of this turn. The trusted decision
+          // will wake the original message with a new generation.
+          if (end.type==='error' && end.code==='APPROVAL_REQUIRED' &&
+            (await ledger.state()).userGate?.kind==='fee') continue;
+          context.onTurn?.(end);
+        }
+      } while (requested);
+      return finalState;
+    })().finally(()=>{consumer=null;});
+    return consumer;
+  }
+  async function preview(blobId) { return previews.readForUi(uiScope(await ledger.state()),blobId); }
+  return {handle,recover,switchRuntime,retire,changeColoring,deliverTrustedEvent,runDecisionTurn,runOperation,ledger,wake,preview,effectiveMeter,
+    claimJob:claim,settleJob:settle,claimWake:ledger.claimWake,consumeWake:ledger.consumeWake,
+    waitForExports:()=>exportTail};
+}

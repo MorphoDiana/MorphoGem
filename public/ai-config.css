@@ -1,10 +1,117 @@
 dialog.studio-dialog.ai-config {
-  max-width: 840px;
-  max-height: calc(100dvh - 32px);
+  max-width: 960px;
+  max-height: calc(100dvh - 28px);
   padding: 0;
   overflow: auto;
   font: inherit;
   color-scheme: dark;
+}
+
+.ai-config .aic-dual-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px;
+  background: #1a1d24;
+  border-top: 1px solid var(--border-dark);
+}
+
+.ai-config .aic-track-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ai-config .aic-track-card,
+.ai-config .aic-health-box,
+.ai-config .aic-adv-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 6px;
+  background: #222630;
+  border: 1px solid #373e4f;
+}
+
+.ai-config .aic-track-card.active {
+  border-color: var(--accent-blue-hi);
+  box-shadow: 0 0 0 1px rgba(86, 128, 194, 0.35);
+}
+
+.ai-config .aic-track-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ai-config .aic-pill {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #2b303d;
+  border: 1px solid #41495c;
+  color: #dbe2f0;
+  white-space: nowrap;
+}
+
+.ai-config .aic-pill.ok {
+  background: rgba(61, 153, 112, 0.22);
+  border-color: rgba(61, 153, 112, 0.5);
+  color: #a7f3d0;
+}
+
+.ai-config .aic-pill.warn {
+  background: rgba(230, 157, 59, 0.2);
+  border-color: rgba(230, 157, 59, 0.5);
+  color: #fde68a;
+}
+
+.ai-config .aic-probe-badges,
+.ai-config .aic-cli-matrix {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-config .aic-adv-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: #bfdbfe;
+}
+
+.ai-config .aic-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.ai-config .aic-dual-hero button {
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 5px 10px;
+  background: var(--bg-card);
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  min-height: 28px;
+}
+
+.ai-config .aic-dual-hero button.primary {
+  background: var(--accent-blue);
+  border-color: var(--accent-blue-hi);
+  color: #ffffff;
+}
+
+@media (max-width: 720px) {
+  .ai-config .aic-track-cards {
+    grid-template-columns: 1fr;
+  }
 }
 
 .ai-config .dialog-top { padding: 10px 16px; }

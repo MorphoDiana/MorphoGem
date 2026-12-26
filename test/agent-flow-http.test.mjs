@@ -4,14 +4,15 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {activeAgent} from '../server-agent-config.mjs';
+import {createMockAgentRuntime} from '../server-agent-runtime.mjs';
+import {createStudioWorkers} from '../scripts/agent-studio-workers.mjs';
+import {agentCommand,readSelection} from '../scripts/blender-agent.mjs';
+import {observeDelivery} from './agent-refinement.test.mjs?fixture';
 import {setTimeout as delay} from 'node:timers/promises';
 import {startMorphoGemServer} from '../server.mjs';
 import {createNewProject,packProject,unpackProject,unzip} from '../public/mgem-project.mjs';
-import {agentWorkspaceKey} from '../server-blender-agent.mjs';
+import {agentWorkspace,createBlenderRun} from '../server-blender-agent.mjs';
 
-// The subprocess pretends every turn is complete, even after clay. Only a
-// verified path to the requested stage may satisfy the master's Goal guard.
 async function buildVersion(dir,run,parent,stage,score=95) {
   const fs=await import('node:fs/promises'), path=await import('node:path');
   const {randomUUID,createHash}=await import('node:crypto');
@@ -26,66 +27,84 @@ async function buildVersion(dir,run,parent,stage,score=95) {
   return id;
 }
 
-async function mock(build,commands) {
-  const fs=await import('node:fs/promises'), path=await import('node:path');
-  const {agentCommand}=await import(commands);
-  let input='';for await(const chunk of process.stdin.setEncoding('utf8'))input+=chunk;
-  const text=JSON.parse(input).message.content;
-  const dir=process.env.MORPHOGEM_AGENT_DIR,run=process.env.MORPHOGEM_AGENT_RUN;
-  const resumed=process.argv.includes('--conversation') ? process.argv[process.argv.indexOf('--conversation')+1] : '';
-  if(process.env.MORPHOGEM_AGENT_ROLE==='audit') {
-    if(resumed || !text.includes('Independent read-only') || !process.argv.includes('--sandbox')) throw Error('Leaked auditor context');
-    await fs.appendFile(path.join(dir,'audits'),'audit\n');
-    console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'audit-only',response:'Check the side fins.'}}));
-    return;
+// Use the worker boundary directly for historical checkpoints. An unprobed
+// CLI cannot act as the scheduler, issue decisions or approve publication.
+async function refineBranch({active,workspace,refinement,prior,bytes}) {
+  const userMessage='make fins thinner';
+  const branch=await createBlenderRun({projectPath:active.path,projectDir:active.directory,
+    appRoot:process.cwd(),locale:'en',assertCurrent(){},userMessage,refinement});
+  const {run,env}=branch, folder=path.join(workspace,'refine-'+run);
+  const stages=['clay','clay','clay','clay','coloring','material'];
+  const scores=[42,40,42,95,95,95];
+  let attempt=0, first, audits=0;
+  const workers=createStudioWorkers({dir:workspace,assertCurrent(){},locale:'en',log(){},
+    async invoke({prompt,convId,env}) {
+      if (env.MORPHOGEM_AGENT_ROLE==='audit') {
+        assert.equal(convId,'');
+        assert.match(prompt,/Independent read-only/);
+        assert.doesNotMatch(prompt,/make fins thinner/);
+        audits++;
+        return {response:'Check the side fins.'};
+      }
+      assert.equal(env.MORPHOGEM_AGENT_ROLE,'builder');
+      assert.match(prompt,/Antenna/);
+      assert.match(prompt,/make fins thinner/);
+      assert.equal(convId,['','first','first','','fresh','fresh'][attempt]);
+      if (attempt) assert.match(prompt,/Check the side fins/);
+      if (attempt===1) assert.match(prompt,/Quality threshold not met/);
+      if (attempt===3) assert.match(prompt,/Change strategy/);
+      const {current}=await agentCommand(workspace,run,'status');
+      if ([2,3].includes(attempt)) {
+        assert.equal(current.id,first);
+        assert.equal(await fs.readFile(path.join(folder,'build.py'),'utf8'),'# '+first);
+      }
+      const id=await buildVersion(workspace,run,current.id,stages[attempt],scores[attempt]);
+      first??=id;
+      await agentCommand(workspace,run,'select',id);
+      return {conversationId:attempt<3?'first':'fresh',response:'<!-- MORPHOGEM_GOAL_COMPLETE -->'};
+    }});
+  assert.deepEqual((await branch.finishTurn()).pendingStages,['clay','coloring','material']);
+  await assert.rejects(agentCommand(workspace,run,'select',prior),/outside refinement/);
+  for (;attempt<stages.length;attempt++) {
+    const job=await workers.work({folder,prompt:branch.prompt(attempt+1,6),env});
+    assert.equal(job.rolledBack,attempt===1 || attempt===2);
+    assert.equal(job.rotate,attempt===2);
+    const {result,publish}=await observeDelivery(branch,active.path);
+    // The first three clay attempts are below threshold. Rollback keeps
+    // the best draft for repair, so clay remains a required stage.
+    const completed=Math.max(0,attempt-2);
+    assert.deepEqual(result.pendingStages,['clay','coloring','material'].slice(completed),result.feedback);
+    assert.equal(result.deliverable,attempt===5,result.feedback);
+    assert.equal((await readSelection(workspace)).id,prior);
+    assert.deepEqual(await fs.readFile(active.path),Buffer.from(bytes));
+    if (attempt===5) await publish();
   }
-  if(process.env.MORPHOGEM_AGENT_ROLE!=='builder' || !text.includes('Antenna') || !text.includes('make fins thinner'))throw Error('Missing user feedback');
-  const {current}=await agentCommand(dir,run,'status');
-  const lines=await fs.readFile(path.join(dir,'calls'),'utf8').catch(()=>'');
-  const attempt=lines.trim().split('\n').filter(Boolean).length;
-  const stage=['clay','clay','clay','clay','coloring','material'][attempt];
-  const expected=['','first','first','','fresh','fresh'][attempt];
-  if(resumed!==expected) throw Error(`Wrong builder session ${attempt}: ${resumed}`);
-  if(attempt && !text.includes('Check the side fins.')) throw Error('Missing audit');
-  if([2,3].includes(attempt)) {
-    const best=await fs.readFile(path.join(dir,'first-id'),'utf8');
-    if(current.id!==best || await fs.readFile('build.py','utf8')!==`# ${best}`) throw Error('Rollback failed');
-  }
-  if(attempt===1 && !text.includes('Quality threshold not met')) throw Error('Missing host repair feedback');
-  await fs.appendFile(path.join(dir,'calls'),stage+'\n');
-  if(stage==='clay') {
-    console.log(JSON.stringify({event:'step_update',step_update:{step_type:'tool',tool_name:'edit_file',state:'ACTIVE'}}));
-    for(let i=0;i<100;i++) {
-      if(await fs.stat(path.join(dir,'release')).catch(()=>null))break;
-      await new Promise(resolve=>setTimeout(resolve,40));
-    }
-  }
-  const id=await build(dir,run,current.id,stage,[42,40,42,95,95,95][attempt]);
-  if(!attempt) await fs.writeFile(path.join(dir,'first-id'),id);
-  console.log(JSON.stringify({event:'init',init:{conversation_id:attempt<3?'first':'fresh'}}));
-  await agentCommand(dir,run,'select',id);
-  console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'<!-- MORPHOGEM_GOAL_COMPLETE -->'}}));
+  assert.equal(audits,6);
+  assert.equal(workers.audited.size,6);
+  return {first,attempts:[...workers.audited]};
 }
 
 test('HTTP flow inspection is read-only, busy jobs reject edits, and refinement checks the full branch',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-flow-'));
-  const bin=path.join(dir,'mock-agy.mjs');
-  const settings={MORPHOGEM_SETTINGS_FILE:path.join(dir,'settings.json'),MORPHOGEM_AGY_CLI:bin};
-  const old=Object.fromEntries(Object.keys(settings).map(k=>[k,process.env[k]]));
-  Object.assign(process.env,settings);
-  await fs.writeFile(bin,`await (${mock})(${buildVersion},${JSON.stringify(new URL('../scripts/blender-agent.mjs',import.meta.url).href)});`);
-  await fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({activeCli:'antigravity',profiles:{antigravity:{path:bin}}}));
-  assert.equal((await activeAgent(()=>assert.fail('Never fall back to installed CLI'))).bin,bin);
-  const app=await startMorphoGemServer({port:0,sessionOptions:{directory:dir,stateFile:path.join(dir,'state.json')}});
+  const old=process.env.MORPHOGEM_SETTINGS_FILE;
+  process.env.MORPHOGEM_SETTINGS_FILE=path.join(dir,'settings.json');
+  const release=Promise.withResolvers();
+  const runtime=createMockAgentRuntime([async function* () {
+    yield {type:'start'};
+    await release.promise;
+    yield {type:'end',reason:'stop',result:{role:'scheduler',disposition:'reply',text:'<!-- MORPHOGEM_GOAL_COMPLETE -->'}};
+  }]);
+  const app=await startMorphoGemServer({port:0,sessionOptions:{directory:dir,stateFile:path.join(dir,'state.json')},masterOptions:{runtime}});
   t.after(async()=>{
-    app.agyMgr.close();
+    release.resolve();
+    await app.agyMgr.close();
     await new Promise(r=>{app.server.close(r);app.server.closeAllConnections();});
-    for(const [key,v] of Object.entries(old)) { if(v===undefined)delete process.env[key];else process.env[key]=v; }
+    if(old===undefined) delete process.env.MORPHOGEM_SETTINGS_FILE; else process.env.MORPHOGEM_SETTINGS_FILE=old;
     await fs.rm(dir,{recursive:true,force:true,maxRetries:5});
   });
   const project=createNewProject(), {bytes}=await packProject(project);
   const {active}=await app.sessionMgr.saveArchiveBytes(bytes);
-  const key=await agentWorkspaceKey(active.path),workspace=path.join(active.directory,'work','blender-agent',key);
+  const {workspaceKey:key,dir:workspace}=await agentWorkspace(active.path,{initialize:true});
   const base=await buildVersion(workspace,randomUUID(),null,'clay');
   const coloring=await buildVersion(workspace,randomUUID(),base,'coloring');
   const prior=await buildVersion(workspace,randomUUID(),coloring,'material');
@@ -112,33 +131,45 @@ test('HTTP flow inspection is read-only, busy jobs reject edits, and refinement 
   const start=(overrides={})=>fetch(app.url+'/api/agy/master/run',{method:'POST',headers:{'content-type':'application/json'},
     body:JSON.stringify({blenderAgent:true,goalMode:true,maxGoalRounds:4,userMessage:'make fins thinner',refinement,...overrides})});
   assert.equal((await start({blenderAgent:false})).status,409);
-  const result=start();
-  let live;
-  for(let i=0;i<60;i++){live=await trace();if(live.activity)break;await delay(40);}
-  assert.equal(live.busy,true);assert.equal(live.running,true);assert.equal(live.baseId,base);
+  const unbound=await start();
+  assert.equal(unbound.status,400);
+  assert.equal((await unbound.json()).code,'NOT_FOUND','legacy files alone cannot authorize a fork');
+  assert.equal(runtime.turns.length,0);
+  const result=start({refinement:null});
+  for(let i=0;i<120 && !runtime.turns.length;i++) await delay(40);
+  const live=await trace();
+  assert.equal(live.busy,true);assert.equal(live.running,true);assert.equal(live.baseId,'');
   assert.ok(Number.isFinite(live.serverNow));
   assert.ok(Number.isFinite(Date.parse(live.startedAt)));
   assert.equal(live.activeNodes.length,1);
   const [node]=live.activeNodes;
-  assert.equal(node.role,'builder');
-  assert.equal(node.branchStartedAt,live.startedAt);
-  assert.equal(node.headId,base);
+  assert.equal(node.role,'scheduler');
+  assert.equal(node.runId,live.runId);
+  assert.equal(node.headId,'');
   assert.ok(Date.parse(live.startedAt)<=Date.parse(node.startedAt));
   assert.ok(Date.parse(node.startedAt)<=live.serverNow);
-  assert.match(live.activity,/edit_file/);
   assert.equal((await start()).status,409);
-  await fs.writeFile(path.join(workspace,'release'),'');
+  release.resolve();
   const response=await result, data=await response.json();
   assert.equal(response.status,200,data.error);
-  assert.equal(data.goalStatus,'completed');assert.equal(data.goalRoundsRan,3);
+  assert.equal(data.goalStatus,'stalled');
+  assert.equal(data.goalRoundsRan,1);
   assert.deepEqual(data.dispatches,[]);
-  assert.equal((await fs.readFile(path.join(workspace,'audits'),'utf8')).trim().split('\n').length,6);
-  const after=await trace();assert.equal(after.steps.length,9);assert.equal(after.running,false);
+  assert.equal((await trace()).selectedId,prior);
+  assert.deepEqual(await fs.readFile(active.path),Buffer.from(bytes));
+
+  const {first,attempts}=await refineBranch({active,workspace,refinement,prior,bytes});
+  const after=await trace();
+  // The delivery plan records its own BOM alongside the nine mesh receipts.
+  assert.equal(after.steps.filter(s=>s.stage==='bom').length,1);
+  const meshes=after.steps.filter(s=>s.stage!=='bom');
+  assert.deepEqual(meshes.map(s=>s.id).sort(),[base,coloring,prior,...attempts].sort());
+  assert.equal(after.running,false);
   assert.equal(after.startedAt,null);
   assert.deepEqual(after.activeNodes,[]);
   assert.equal(after.steps.filter(s=>s.audit?.rolledBack).length,2);
   const rotated=after.steps.find(s=>s.audit?.rotate);
-  assert.equal(rotated.audit.bestId,await fs.readFile(path.join(workspace,'first-id'),'utf8'));
+  assert.equal(rotated.audit.bestId,first);
   assert.equal(rotated.audit.critique,'Check the side fins.');
   const chain=[];
   for(let id=after.selectedId;id!==base;){const step=after.steps.find(s=>s.id===id);chain.unshift(step.stage);id=step.parent;}

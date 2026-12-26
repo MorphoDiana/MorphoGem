@@ -8,6 +8,7 @@ import {agentCommand} from '../scripts/blender-agent.mjs';
 import {modelSettings} from '../public/agent-model-settings.mjs';
 import {savePolicy} from '../scripts/agent-quality.mjs';
 import {createStudioWorkers} from '../scripts/agent-studio-workers.mjs';
+import {createMasterController} from '../server-master-controller.mjs';
 import {createBlenderRun} from '../server-blender-agent.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
 
@@ -39,6 +40,24 @@ test('scheduler and audit are read-only; two simultaneous builds cannot use one 
   assert.equal(results.filter(r=>/first complete clay/.test(r.reason?.message)).length,1);
 });
 
+test('P0-03 only the authorized scheduler control plane records a BOM',async t=>{
+  const projectDir=await workspace(t),projectId='local',taskId=randomUUID();
+  const budget={maxDecisionTurns:5,maxModelRequests:8,maxToolCalls:8,maxJobs:5,maxParallel:1,maxAttemptsPerStage:2,
+    maxTokens:200,maxImages:5,maxTripoCalls:0,maxCostMicros:0,maxActiveMs:10000};
+  const c=createMasterController({projectDir,projectId,taskId,budget,authorize:ctx=>ctx.source==='host'});
+  const ctx={projectId,taskId,role:'scheduler',turnId:randomUUID(),epoch:0};
+  const request={v:1,projectId,taskId,idempotencyKey:randomUUID(),expectedRevision:0,action:'plan',args:{
+    budget,goal:'check',intent:'analysis_only',target:'bom',wholeViews:'skip',bomConfirmation:'required',
+    proposedBom:{parts:[{id:'body',name:'Body',surfaceType:'hard_surface'}]}}};
+  assert.equal((await c.handle(ctx,request)).error.code,'FORBIDDEN');
+  for (const role of ['audit','blind_audit','builder'])
+    assert.equal((await c.handle({...ctx,role,source:'host'},request)).error.code,'FORBIDDEN');
+  assert.equal((await c.ledger.state()).activeBomId,null);
+  const result=await c.handle({...ctx,source:'host'},request);
+  assert.equal(result.data.decision.kind,'BOM_READY');
+  assert.equal((await c.ledger.state()).state,'WAITING_USER');
+});
+
 test('a failed independent review cannot be skipped by a transport retry or a success response',async t=>{
   const projectDir=await workspace(t),projectPath=path.join(projectDir,'source.mgem');
   const {bytes}=await packProject(createNewProject());
@@ -64,7 +83,9 @@ test('a failed independent review cannot be skipped by a transport retry or a su
     await agentCommand(dir,job.run,'select',id);
     return {conversationId:'builder',response:'<!-- MORPHOGEM_GOAL_COMPLETE -->'};
   }});
-  await assert.rejects(workers.work(job.workerTask(1,1)),/audit unavailable/);
+  assert.throws(()=>job.workerTask(1,1),{code:'SCOPE_DENIED'});
+  await assert.rejects(workers.work(job.workerTask({kind:'produce',status:'running',operationId:randomUUID(),
+    jobId:randomUUID(),baseDigest:'a'.repeat(64),stage:'clay'})),/audit unavailable/);
   assert.equal(audits,1);
   await assert.rejects(job.finishTurn(workers.audited),/Missing independent audit/);
   assert.deepEqual(await fs.readFile(projectPath),Buffer.from(bytes));

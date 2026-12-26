@@ -35,7 +35,7 @@ import {
 } from '../public/node-graph-prompts.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {startMorphoGemServer} from '../server.mjs';
-import {findBlender, findVisionPython} from '../server-blender.mjs';
+import {findBlender, runVisionScript} from '../server-blender.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -592,17 +592,20 @@ bpy.context.collection.objects.link(obj)
       ]);
       assert.equal(fsSync.existsSync(cubeFbx), true, 'run-bmesh must export real FBX');
 
-      // Populate upstream 4 views for models[0] with real 64x64 RGBA PNGs before projection coloring
+      // Populate every upstream view for projection coloring and the closed loop.
       const unpacked = await unpackProject(await fs.readFile(mgemPath));
       const {project: p2, files: f2} = unpacked;
       const g2 = ensureNodeGraph(p2);
       const pv = g2.nodes.filter(n => n.type === 'part_views').find(v => g2.edges.some(e => e.fromNode === v.id && e.toNode === models[0].id))
         || g2.nodes.find(n => n.type === 'part_views');
-      for (const k of getViewKeysForNode(pv)) {
-        pv.data.views[k] = await registerGraphDocument(p2, f2, `${pv.id}_${k}.png`, PNG_BOX_64, `${pv.id}-${k}`);
-        pv.data.views[k].width = 64;
-        pv.data.views[k].height = 64;
+      async function populateViews({project,files}) {
+        const views = getNode(project.nodeGraph, pv.id);
+        for (const k of getViewKeysForNode(views)) {
+          const doc = await registerGraphDocument(project, files, `${views.id}_${k}.png`, PNG_BOX_64, `${views.id}-${k}`);
+          views.data.views[k] = {...doc, width:64, height:64};
+        }
       }
+      await populateViews(unpacked);
       await fs.writeFile(mgemPath, (await packProject(p2, f2)).bytes);
 
       const stageCfg = path.join(tmp, 'stage_cfg.json');
@@ -622,11 +625,20 @@ bpy.context.collection.objects.link(obj)
       assert.ok(colModel.data.candidates.length >= 1);
       assert.ok((colModel.data.candidates[0].resources || []).length >= 1, 'apply-uv-coloring must pack albedo PNG resource');
 
-      // Apply Dual-Scale PBR material in real headless Blender 5.2
-      await execFileAsync(process.execPath, [
+      // Cycles can take minutes per material view on a CPU-only host.
+      // Exercise one real PBR view under the normal production timeout.
+      const materialViews = getNode(afterColor.project.nodeGraph,pv.id).data;
+      materialViews.views = {front:materialViews.views.front};
+      await fs.writeFile(mgemPath,(await packProject(afterColor.project,afterColor.files)).bytes);
+      const {stdout: materialOutput} = await execFileAsync(process.execPath, [
         BLENDER_OPS_CLI_PATH, 'apply-pbr-material', mgemPath, models[0].id, path.join(tmp, 'mat_work'),
         '--output', mgemPath,
       ]);
+
+      const material = JSON.parse(materialOutput);
+      assert.equal(material.stage,'material');
+      assert.ok(material.upgradedMaterials > 0);
+      assert.ok((await fs.stat(material.renderedViews.front)).size > 0);
 
       // Run real Blender scorer CLI
       const pairedScorer = afterColor.project.nodeGraph.edges
@@ -638,6 +650,7 @@ bpy.context.collection.objects.link(obj)
       ]);
       const scoreSummary = JSON.parse(scoreStdout.trim());
       assert.ok(typeof scoreSummary.score === 'number' && Number.isFinite(scoreSummary.score));
+      assert.ok((await fs.stat(scoreSummary.board_path)).size > 0);
 
       // Verify /api/agy/run-closed-loop forces brand-new distinct conversationIds on EVERY modeling & scoring iteration!
       const mockAgyPath = path.join(tmp, 'mock-agy.mjs');
@@ -649,6 +662,7 @@ bpy.context.collection.objects.link(obj)
       const prevSettings = process.env.MORPHOGEM_SETTINGS_FILE;
       process.env.MORPHOGEM_AGY_CLI = mockAgyPath;
       process.env.MORPHOGEM_SETTINGS_FILE = path.join(tmp, 'loop_settings.json');
+      await fs.writeFile(process.env.MORPHOGEM_SETTINGS_FILE, JSON.stringify({blenderPath: blenderBin}));
       delete process.env.MORPHOGEM_NO_BLENDER;
       const srv = await startMorphoGemServer({
         port: 0,
@@ -659,6 +673,7 @@ bpy.context.collection.objects.link(obj)
       try {
         // Reset models[0].params.stage back to clay and raise threshold to 99 so loop executes 2 fresh iterations
         const curU = await unpackProject(await fs.readFile(mgemPath));
+        await populateViews(curU);
         getNode(curU.project.nodeGraph, models[0].id).params.stage = 'clay';
         const curSc = getNode(curU.project.nodeGraph, pairedScorer.id);
         curSc.params.usePerStageThresholds = true;
@@ -1285,9 +1300,6 @@ process.stdout.write(JSON.stringify({
 });
 
 test('score_stage_cli.py UTF-8 JSON output preserves non-ASCII Chinese project paths without GBK corruption', async () => {
-  const pyBin = await findVisionPython().catch(() => null);
-  if (!pyBin) return;
-
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-zhpath-'));
   try {
     const zhDir = path.join(tmp, '新角色_编码测试_aa302438', 'work', 'score_model_scorer_ff4b3463', 'render_clay');
@@ -1311,24 +1323,15 @@ test('score_stage_cli.py UTF-8 JSON output preserves non-ASCII Chinese project p
     await fs.writeFile(refJson, JSON.stringify(refMap, null, 2), 'utf8');
     await fs.writeFile(renJson, JSON.stringify(renMap, null, 2), 'utf8');
 
-    const scoreCli = path.join(REPO_ROOT, 'atomic_blender_mcp', 'score_stage_cli.py');
-    // Explicitly strip PYTHONUTF8 / PYTHONIOENCODING to prove ensure_ascii=True + reconfigure works on default Windows codepages!
-    const cleanEnv = {...process.env};
-    delete cleanEnv.PYTHONUTF8;
-    delete cleanEnv.PYTHONIOENCODING;
-    const {stdout} = await execFileAsync(
-      pyBin,
-      [
-        scoreCli,
-        '--stage', 'clay',
-        '--part-name', '后方通讯铁塔与卫星天线组',
-        '--target-score', '90',
-        '--ref-json', refJson,
-        '--render-json', renJson,
-        '--out-dir', zhDir,
-      ],
-      {env: cleanEnv, windowsHide: true}
-    );
+    // The isolated launcher ignores host Python settings and uses the locked pack.
+    const {stdout} = await runVisionScript('score_stage_cli', [
+      '--stage', 'clay',
+      '--part-name', '后方通讯铁塔与卫星天线组',
+      '--target-score', '90',
+      '--ref-json', refJson,
+      '--render-json', renJson,
+      '--out-dir', zhDir,
+    ]);
     const parsed = JSON.parse(stdout.trim().split(/\r?\n/).filter(l => l.trim().startsWith('{')).pop());
     assert.equal(parsed.ok, true);
     assert.ok(parsed.board_path.includes('新角色_编码测试_aa302438'), `Expected intact Chinese folder in board_path, got: ${parsed.board_path}`);
@@ -1573,6 +1576,8 @@ test('Views-first split audit end-to-end: Chinese path BBox crops, local 3-col s
   const sessionFile = path.join(tmp, 'session.json');
   const mockAgyPath = path.join(tmp, 'mock-agy.mjs');
   const logFile = path.join(tmp, 'split-goal.jsonl');
+  // Keep private Python available when the mock disables 3D work and replaces system settings.
+  await fs.writeFile(settingsFile, JSON.stringify({blenderPath: await findBlender()}));
   await fs.mkdir(cnProjDir, {recursive: true});
 
   const {proj, files, autoSplit, designs, views} = await setupSamplePipelineProject(tmp);
@@ -1843,6 +1848,8 @@ test('Views alignment audit end-to-end: Chinese path quant board, SIDE_MIRROR_NO
   const sessionFile = path.join(tmp, 'session.json');
   const mockAgyPath = path.join(tmp, 'mock-agy.mjs');
   const logFile = path.join(tmp, 'views-goal.jsonl');
+  // Keep private Python available when the mock disables 3D work and replaces system settings.
+  await fs.writeFile(settingsFile, JSON.stringify({blenderPath: await findBlender()}));
   await fs.mkdir(cnProjDir, {recursive: true});
 
   const {proj, files, autoSplit, designs, views} = await setupSamplePipelineProject(tmp);

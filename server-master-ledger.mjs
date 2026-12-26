@@ -1,0 +1,380 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
+import {withProjectTransaction} from './server-project-tx.mjs';
+import {canonicalJson, digest, sha256Hex, guard, matchesDefinition} from './scripts/master-schema.mjs';
+
+const ZERO = '0'.repeat(64);
+
+const limits = {
+  decisionTurns:'maxDecisionTurns',modelRequests:'maxModelRequests',toolCalls:'maxToolCalls',
+  jobs:'maxJobs',parallel:'maxParallel',tokens:'maxTokens',images:'maxImages',tripoCalls:'maxTripoCalls',
+  costMicros:'maxCostMicros',activeMs:'maxActiveMs',
+};
+const usage = () => ({...Object.fromEntries(Object.keys(limits).map(k=>[k,0])),attempts:{}});
+const count = n => Number.isSafeInteger(n) && n >= 0;
+export function effectiveParallel(budget,settings,availableSlots=8) {
+  const concurrency = settings.concurrency ?? 1;
+  guard(count(availableSlots) && count(concurrency));
+  return Math.min(budget.maxParallel,concurrency,8,availableSlots);
+}
+
+function checkBudget(meter,amount,limit=meter.limit) {
+  for (const [key,n] of Object.entries(amount)) {
+    guard(Object.hasOwn(limits,key) && count(n));
+    guard(meter.used[key]+meter.reserved[key]+n <= limit[limits[key]],'BUDGET_EXHAUSTED',key);
+  }
+}
+export function tightenBudget(state,limit) {
+  guard(matchesDefinition('budget',limit));
+  const {meter} = state;
+  guard(Object.keys(limit).every(k=>limit[k]<=meter.limit[k]),'FORBIDDEN');
+  checkBudget(meter,Object.fromEntries(Object.keys(limits).map(k=>[k,0])),limit);
+  guard(Object.values(meter.used.attempts).every(n=>n<=limit.maxAttemptsPerStage),'BUDGET_EXHAUSTED');
+  meter.limit = structuredClone(limit);
+}
+function add(target,amount,sign=1) {
+  for (const [k,n] of Object.entries(amount)) target[k] += n*sign;
+}
+export function debit(state,amount) {
+  checkBudget(state.meter,amount);
+  add(state.meter.used,amount);
+}
+
+// These mutations only operate on the transaction's private draft.
+export function reserveBudget(state,id,amount,parentId=null) {
+  guard(matchesDefinition('uuid',id) && !state.reservations[id],'INVALID_STATE');
+  if (parentId) {
+    const parent = state.reservations[parentId];
+    guard(parent && !parent.unknown,'INVALID_STATE');
+    for (const [k,n] of Object.entries(amount)) {
+      guard(Object.hasOwn(limits,k) && count(n) && n <= (parent.amount[k] ?? 0),'BUDGET_EXHAUSTED');
+    }
+    add(parent.amount,amount,-1);
+  } else {
+    checkBudget(state.meter,amount);
+    add(state.meter.reserved,amount);
+  }
+  state.reservations[id] = {amount:{...amount},parentId,unknown:false};
+  return id;
+}
+export function settleBudget(state,id,actual={},unknown=false) {
+  const r = state.reservations[id];
+  guard(r,'INVALID_STATE');
+  for (const [k,n] of Object.entries(actual)) {
+    guard(Object.hasOwn(limits,k) && count(n) && n <= (r.amount[k] ?? 0),'BUDGET_EXHAUSTED');
+  }
+  add(state.meter.used,actual);
+  add(state.meter.reserved,actual,-1);
+  add(r.amount,actual,-1);
+  if (unknown) r.unknown = true;
+  else {
+    add(state.meter.reserved,r.amount,-1);
+    delete state.reservations[id];
+  }
+}
+export function releaseReservation(state,id) {
+  guard(state.reservations[id] && !state.reservations[id].unknown,'OUTCOME_UNKNOWN');
+  settleBudget(state,id);
+}
+
+// running[] is a union of live intervals. A new process never subtracts a foreign clock.
+const clockId = randomUUID();
+export function activeTime(s,now,id,start) {
+  const a = s.activity;
+  if (a.clockId === clockId && a.since !== null) {
+    s.meter.used.activeMs += Math.max(0,now-a.since);
+  }
+  if (id) a.running = start ? [...new Set([...a.running,id])] : a.running.filter(x=>x!==id);
+  a.clockId = clockId;
+  a.since = a.running.length && !['PAUSED','WAITING_USER','RECOVERING','COMPLETED','FAILED'].includes(s.state) ? now : null;
+}
+export function requestWake(s,events,{eventId,decisionId,operationId,scope='production'},uuid=randomUUID) {
+  const key = [s.taskId,decisionId || operationId || eventId,s.generation].join(':');
+  const existing = s.wakeQueue.find(w=>w.key===key);
+  if (existing) return existing;
+  const wake = {key,wakeId:uuid(),causeSeq:s.lastSeq+1,revision:s.revision,scope,
+    ...(decisionId && {decisionId}),...(operationId && {operationId}),...(eventId && {eventId}),status:'pending'};
+  s.wakeQueue.push(wake);
+  events.push({type:'WakeRequested',...wake});
+  return wake;
+}
+export function consumeWake(s,events,wake,reason='handled') {
+  if (wake.status==='consumed') return;
+  wake.status='consumed';
+  wake.reason=reason;
+  events.push({type:'WakeConsumed',wakeId:wake.wakeId,reason});
+}
+function suppression(s,w) {
+  if (w.scope==='post' && s.state==='COMPLETED') return null;
+  if (w.scope==='draft') return s.state==='WAITING_USER' ? null : 'superseded';
+  if (['WAITING_USER','PAUSED','PAUSING','RECOVERING','COMPLETED','FAILED','RUNNING'].includes(s.state)) return s.state;
+  if (w.decisionId && w.decisionId!==s.pendingDecision?.decisionId) return 'superseded';
+  return null;
+}
+
+function initial(o,uuid) {
+  guard(matchesDefinition('budget',o.budget));
+  const inputDigest = o.inputDigest ?? digest(o.inputs || []);
+  guard(matchesDefinition('hash',inputDigest));
+  return {
+    schemaVersion:1,projectId:o.projectId,taskId:o.taskId,state:'IDLE',revision:0,lastSeq:0,lastHash:ZERO,updatedAt:null,
+    epoch:0,ownerInstance:o.ownerInstance ?? null,track:o.track ?? 'api',runtimeProfileId:o.runtimeProfileId??null,leaseExpiresAt:null,pauseMode:null,
+    inputVersion:o.inputVersion ?? uuid(),inputDigest,observedDigest:inputDigest,semanticDigest:o.semanticDigest ?? inputDigest,
+    proportionStamp:o.stamp??'keep',inputs:o.inputs || [],workspaceKey:o.workspaceKey ?? inputDigest,historyRef:null,settingsDigest:digest(o.settings || {}),
+    policyDigest:digest(o.policy || {}),policy:o.policy || {},settings:o.settings || {},planId:null,planDigest:null,plan:null,activeBomId:null,bom:null,intent:null,
+    bomConfirmation:null,baseId:null,target:null,skillVersions:[],activeOperationId:null,operations:{},branches:{},
+    selected:{},bindings:{},bindingProofs:{},retiredParts:[],wakeQueue:[],generation:0,userGate:null,gates:[],pendingDecision:null,pendingReasons:[],
+    decisions:{},userApprovalRefs:{},published:null,meter:{limit:o.budget,used:usage(),reserved:usage(),currency:'USD'},
+    activity:{running:[],since:null,clockId:null},reservations:{},idempotency:{},externalEffects:{},trustedEvents:{},
+    turns:{},proposals:{},progress:{},heads:{},audits:{},strategies:{},verifications:{},forks:{},postDelivery:null,
+  };
+}
+
+function syncFile(file,bytes,flag) {
+  const fd = fs.openSync(file,flag,0o600);
+  try { fs.writeFileSync(fd,bytes); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+}
+function atomic(file,bytes) {
+  const tmp = file+'.'+randomUUID()+'.tmp';
+  syncFile(tmp,bytes,'wx');
+  fs.renameSync(tmp,file);
+  if (process.platform !== 'win32') {
+    const fd = fs.openSync(path.dirname(file),'r');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  }
+}
+function read(file) {
+  try {
+    const stat = fs.lstatSync(file);
+    guard(stat.isFile() && stat.nlink===1,'LEDGER_CORRUPT');
+    return fs.readFileSync(file);
+  } catch (e) { if (e.code!=='ENOENT') throw e; return null; }
+}
+function directory(parent,name) {
+  const dir = path.join(parent,name);
+  try { fs.mkdirSync(dir,{mode:0o700}); } catch (e) { if (e.code!=='EEXIST') throw e; }
+  guard(fs.lstatSync(dir).isDirectory(),'LEDGER_CORRUPT');
+  return dir;
+}
+
+const transitions = {
+  IDLE:['READY','DECISION','WAITING_USER','PAUSED'],
+  READY:['IDLE','DECISION','WAITING_USER','RUNNING','PAUSED'],
+  DECISION:['READY','IDLE','WAITING_USER','RUNNING','PAUSED','COMPLETED'],
+  WAITING_USER:['DECISION','PAUSED','READY','IDLE'],
+  RUNNING:['READY','DECISION','WAITING_USER','PAUSING','PAUSED'],
+  PAUSING:['PAUSED','WAITING_USER'],
+  PAUSED:['READY','IDLE','DECISION','WAITING_USER'],
+  RECOVERING:['IDLE','READY','PAUSED','DECISION','WAITING_USER','COMPLETED'],
+  COMPLETED:[],FAILED:[],
+};
+function legal(from,to) {
+  return !from ? to==='IDLE' : from===to || transitions[from]?.includes(to) ||
+    (!['COMPLETED','FAILED'].includes(from) && ['RECOVERING','FAILED'].includes(to));
+}
+
+export function eventPage(entries,afterSeq=0,limit=32) {
+  guard(count(afterSeq) && afterSeq<=entries.length && count(limit) && limit>0 && limit<=100,'CURSOR_INVALID');
+  const events=entries.slice(afterSeq,afterSeq+limit),nextSeq=events.at(-1)?.seq??afterSeq;
+  return {events,nextSeq,hasMore:nextSeq<entries.length};
+}
+
+export function createMasterLedger(options) {
+  const {projectId,taskId,uuid=randomUUID,now=Date.now,monotonic=()=>performance.now()} = options;
+  guard(matchesDefinition('key',projectId) && matchesDefinition('uuid',taskId) &&
+    (options.workspaceKey===undefined || matchesDefinition('key',options.workspaceKey)));
+  const root = directory(directory(fs.realpathSync(options.projectDir),'work'),'master');
+  const dir = directory(root,taskId);
+  const evidence = directory(dir,'evidence'), pending = directory(dir,'pending');
+  const log = path.join(dir,'master-ledger.jsonl'), snapshot = path.join(dir,'master-state.json');
+  const tick = ()=>Math.floor(monotonic());
+  const paths = {dir,log,snapshot,evidence,pending};
+  function get(ref) {
+    guard(matchesDefinition('hash',ref.digest),'LEDGER_CORRUPT');
+    const bytes = read(path.join(evidence,ref.digest+'.json'));
+    guard(bytes?.length===ref.bytes && sha256Hex(bytes)===ref.digest,'LEDGER_CORRUPT');
+    return JSON.parse(bytes);
+  }
+  function put(value) {
+    const data = canonicalJson(value), key = sha256Hex(data);
+    const ref = {digest:key,bytes:Buffer.byteLength(data)};
+    const file = path.join(evidence,key+'.json');
+    if (fs.existsSync(file)) get(ref);
+    else atomic(file,data);
+    return ref;
+  }
+
+  // Verify the whole prefix even if a snapshot exists. Cache only identical verified bytes.
+  let cache;
+  function replay() {
+    const entries = [];
+    let s = null;
+    try {
+      let bytes = read(log) || Buffer.alloc(0);
+      const snap = read(snapshot);
+      if (bytes.length && bytes.at(-1)!==10) {
+        const end = bytes.lastIndexOf(10)+1;
+        atomic(log+'.'+randomUUID()+'.partial',bytes.subarray(end));
+        bytes=bytes.subarray(0,end);
+        atomic(log,bytes);
+      }
+      const sum = sha256Hex(bytes);
+      if (cache?.sum===sum && snap?.equals(cache.snapshot)) return structuredClone(cache.value);
+      let saved;
+      if (snap) {
+        try { saved=JSON.parse(snap); } catch { /* torn snapshot alone can be rebuilt */ }
+      }
+      let prevHash=ZERO;
+      for (const line of new TextDecoder('utf8',{fatal:true}).decode(bytes).split('\n').slice(0,-1)) {
+        const {hash,...ev}=JSON.parse(line);
+        const seq=entries.length+1;
+        guard(ev.schemaVersion===1 && ev.projectId===projectId && ev.taskId===taskId && ev.seq===seq &&
+          ev.prevHash===prevHash && hash===digest(ev) && line===canonicalJson({...ev,hash}) &&
+          matchesDefinition('uuid',ev.eventId) && count(ev.epoch) && ev.epoch >= (s?.epoch ?? 0) &&
+          (s ? ev.type!=='TaskCreated' && ev.revision===s.revision+Number(ev.payload.production)
+             : ev.type==='TaskCreated' && ev.revision===0),'LEDGER_CORRUPT');
+        const patch={...ev.payload.patch};
+        for (const [key,ref] of Object.entries(ev.payload.refs)) patch[key]=get(ref);
+        const next={...s,...patch,lastSeq:seq,lastHash:hash,updatedAt:ev.at,revision:ev.revision,epoch:ev.epoch};
+        guard(legal(s?.state,next.state) && next.projectId===projectId && next.taskId===taskId &&
+          next.schemaVersion===1 && (!saved || saved.lastSeq!==seq || saved.lastHash===hash),'LEDGER_CORRUPT');
+        for (const sub of ev.payload.events) if (sub.ref) get(sub.ref);
+        if (patch.plan?.constraints || patch.skillVersions && next.plan?.constraints) {
+          const {digest:hash,...compiled}=next.plan.constraints;
+          guard(digest(compiled)===hash && digest(next.plan)===next.planDigest &&
+            digest(compiled.skillVersions)===digest(next.skillVersions),'LEDGER_CORRUPT');
+        }
+        entries.push(entry(ev,next));
+        prevHash=hash;
+        s=next;
+      }
+      guard(!saved || count(saved.lastSeq) && saved.lastSeq<=entries.length,'LEDGER_CORRUPT');
+      if (!s) return {s:null,entries};
+      const data=Buffer.from(canonicalJson(s));
+      if (!snap?.equals(data)) atomic(snapshot,data);
+      cache={sum,snapshot:data,value:structuredClone({s,entries})};
+      return {s,entries};
+    } catch (error) {
+      if (error.code && !['INVALID_REQUEST','LEDGER_CORRUPT'].includes(error.code)) throw error;
+      return {s:{...s,state:'FAILED',errorCode:'LEDGER_CORRUPT'},entries,corrupt:true};
+    }
+  }
+  function entry(e,s) {
+    const proposal=e.payload.events.find(x=>x.type==='SkillProposed');
+    const milestone=e.payload.events.find(x=>x.type==='MilestoneReached');
+    return {seq:e.seq,state:s.state,...(proposal && {proposalId:proposal.proposalId,title:proposal.title,summary:proposal.summary}),hasGate:!!s.userGate,hasDecision:!!s.pendingDecision,
+      ...(milestone && {decisionId:milestone.decisionId,kind:milestone.kind}),revision:e.revision,at:e.at,type:e.type,...(e.operationId && {operationId:e.operationId})};
+  }
+
+  // commit() may be called several times under one lock (meter, durable intent, outcome).
+  async function transaction(fn,{readOnly=false}={}) {
+    return withProjectTransaction({projectDir:options.projectDir,recovery:true},async projectTx=>{
+      guard(!fs.existsSync(path.join(projectTx.root,'.workspace-frozen')),'WORKSPACE_CONTAMINATED');
+      const loaded=replay();
+      let {s,entries}=loaded;
+      if (loaded.corrupt) {
+        guard(readOnly,'LEDGER_CORRUPT');
+        return fn({s,entries});
+      }
+      let before=structuredClone(s);
+      function commit(type,production=false,meta={},events=[]) {
+        guard(legal(before?.state,s.state),'INVALID_STATE');
+        const seq=s.lastSeq+1, at=new Date(now()).toISOString();
+        s.revision += Number(production);
+        activeTime(s,tick());
+        if (meta.wake) {
+          const w=requestWake(s,events,meta.wake,uuid);
+          const reason=suppression(s,w);
+          if (reason) consumeWake(s,events,w,reason);
+        }
+        const patch={},refs={};
+        for (const [key,value] of Object.entries(s)) {
+          if (['lastHash','lastSeq','updatedAt'].includes(key) || isDeepStrictEqual(value,before?.[key])) continue;
+          if (Buffer.byteLength(canonicalJson(value)) > 4096) refs[key]=put(value);
+          else patch[key]=value;
+        }
+        const ev={schemaVersion:1,projectId,taskId,seq,revision:s.revision,eventId:uuid(),at,epoch:s.epoch,
+          actor:meta.actor ?? 'host',type,operationId:meta.operationId ?? null,jobId:meta.jobId ?? null,
+          idempotencyKey:meta.idempotencyKey ?? null,requestDigest:meta.requestDigest ?? null,
+          prevHash:s.lastHash,payload:{production,events,patch,refs}};
+        ev.hash=digest(ev);
+        options.fault?.('beforeAppend',ev);
+        syncFile(log,canonicalJson(ev)+'\n','a');
+        options.fault?.('afterAppend',ev);
+        Object.assign(s,{lastSeq:seq,lastHash:ev.hash,updatedAt:at});
+        entries.push(entry(ev,s));
+        before=structuredClone(s);
+        const data=Buffer.from(canonicalJson(s));
+        options.fault?.('beforeSnapshot',ev);
+        atomic(snapshot,data);
+        options.fault?.('afterSnapshot',ev);
+        // A subscriber can never roll back a durable commit or see the internal patch.
+        try {
+          options.onEntry?.({projectId,taskId,seq,revision:s.revision,state:s.state,entry:entry(ev,s),
+            hasDecision:!!s.pendingDecision,hasGate:!!s.userGate});
+        } catch { /* reconnect with afterSeq */ }
+        cache={sum:sha256Hex(read(log)),snapshot:data,value:{s:before,entries:structuredClone(entries)}};
+      }
+      if (!s) {
+        guard(!options.existingOnly,'NOT_FOUND');
+        s=initial(options,uuid);
+        s.createdAt=new Date(now()).toISOString();
+        commit('TaskCreated');
+      }
+      if (!readOnly) activeTime(s,tick());
+      function assertProductionLease() {
+        for (const name of fs.readdirSync(root)) {
+          if (name===taskId || !matchesDefinition('uuid',name)) continue;
+          const file=path.join(root,name,'master-state.json');
+          const bytes=read(file);
+          if (!bytes) {
+            guard(!read(path.join(root,name,'master-ledger.jsonl'))?.length,'BUSY');
+            continue;
+          }
+          const other=JSON.parse(bytes);
+          guard(!other.activeOperationId || other.inputDigest!==s.inputDigest,'BUSY');
+        }
+      }
+      return fn({projectTx,s,entries,commit,put,get,tick,now,uuid,assertProductionLease,
+        pendingDir:id=>{ guard(matchesDefinition('uuid',id)); return directory(pending,id); }});
+    });
+  }
+  const state=()=>transaction(({s})=>s,{readOnly:true});
+  const mutate=(type,fn)=>transaction(({s,commit})=>{ const out=fn(s); commit(type); return out; });
+  function claimWake(turnId=uuid(),check=()=>{}) {
+    return transaction(({s,commit})=>{
+      check(s);
+      if (s.wakeQueue.some(w=>w.status==='claimed')) return null;
+      const events=[];
+      for (const w of s.wakeQueue.filter(w=>w.status==='pending')) {
+        const reason=suppression(s,w);
+        if (reason) { consumeWake(s,events,w,reason); continue; }
+        try { debit(s,{decisionTurns:1}); }
+        catch { consumeWake(s,events,w,'BUDGET_EXHAUSTED'); continue; }
+        Object.assign(w,{status:'claimed',turnId,epoch:s.epoch});
+        activeTime(s,tick(),turnId,true);
+        commit('WakeClaimed',false,{},[...events,{type:'WakeClaimed',turnId,wakeId:w.wakeId}]);
+        return w;
+      }
+      if (events.length) commit('WakeConsumed',false,{},events);
+      return null;
+    });
+  }
+  return {paths,state,transaction,claimWake,
+    consumeWake:(wakeId,turnId)=>transaction(({s,commit})=>{
+      const w=s.wakeQueue.find(x=>x.wakeId===wakeId);
+      guard(w && w.turnId===turnId && w.status!=='pending','INVALID_STATE');
+      if (w.status==='consumed') return;
+      const events=[];
+      consumeWake(s,events,w);
+      activeTime(s,tick(),turnId,false);
+      commit('WakeConsumed',false,{},events);
+    }),
+    reserveBudget:(id,amount)=>mutate('BudgetReserved',s=>reserveBudget(s,id,amount)),
+    settleBudget:(id,actual,unknown)=>mutate('BudgetSettled',s=>settleBudget(s,id,actual,unknown)),
+    releaseReservation:id=>mutate('ReservationReleased',s=>releaseReservation(s,id)),
+  };
+}

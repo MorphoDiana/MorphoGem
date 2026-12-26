@@ -1029,6 +1029,7 @@ const hooks = {
       }
       const statuses = {
         completed: tr(`✓ 综合流程已完成（共 ${rounds} 轮），部件已同步至「合并模型」视口`, `✓ Pipeline completed in ${rounds} round(s); parts synced to 3D Assembly`),
+        exported: tr('📤 已导出所选检查点（生产流程与选区未变更）', '📤 Exported checkpoints (production state & selection unchanged)'),
         waiting_user: tr('⏸ 已暂停，等待你的回复或确认', '⏸ Paused, waiting for your reply'),
         stalled: tr('⚠ 进展停滞已暂停，请查看对话详情', '⚠ Progress stalled; check conversation details'),
         max_rounds: tr(`ℹ 已达到 ${rounds} 轮上限，可在对话中继续推进`, `ℹ Reached ${rounds} round limit; continue in chat`),
@@ -1276,6 +1277,29 @@ const hooks = {
       userMessage: options?.userMessage || '',
       forceNewSession: Boolean(options?.forceNewSession),
     });
+  },
+  sendMasterUserMessage: async message => {
+    const plane = agyUiCtrl?.getMasterPlaneState?.();
+    if (!plane?.taskId) {
+      return hooks.runAgyMaster({userMessage: message, blenderAgent: true});
+    }
+    if (savingPromise || saveTimer || hasUnsavedLocalEdits) await flushSaveNow();
+    const res = await fetch('/api/master/event', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        type: 'UserMessageReceived',
+        taskId: plane.taskId,
+        message,
+        locale: getLocale(),
+      }),
+    });
+    const reply = await res.json().catch(() => ({}));
+    if (!res.ok || reply?.ok === false) {
+      showToast(reply?.error?.message || reply?.error?.code || `HTTP ${res.status}`, 4600);
+      return;
+    }
+    showToast(tr('✓ 已发送修改指令到当前主控任务', '✓ Sent revision note to active Master task'), 2800);
   },
   runLocalScorer: async scorerNodeId => {
     const g = ensureNodeGraph(state.project);
@@ -1855,6 +1879,30 @@ async function switchProject(load, successMessage, {fresh = false, recent = fals
     canvasCtrl.fitCanvas();
     void viewportCtrl.sync();
     void agyUiCtrl?.refreshSessions?.();
+    if (project.projectGroupId || project.skillSnapshot?.length) {
+      void fetch('/api/project-skills', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          action: 'check-project',
+          projectGroupId: project.projectGroupId || '',
+          skillSnapshot: Array.isArray(project.skillSnapshot) ? project.skillSnapshot : [],
+        }),
+      })
+        .then(r => (r.ok ? r.json() : null))
+        .then(chk => {
+          if (chk && (!chk.groupExists || chk.missingSkills?.length)) {
+            showToast(
+              tr(
+                `📦 该工程关联了项目组「${project.projectGroupId || 'team'}」（缺 ${chk.missingSkills?.length || 0} 条规范快照），可在「社区 Mod 扩展 → 项目组 Skill 规范」导入对应 .mgmod 包。`,
+                `📦 Project uses group "${project.projectGroupId || 'team'}" (${chk.missingSkills?.length || 0} skill snapshot(s) missing). Import its .mgmod in Mods → Project-Group Skills.`
+              ),
+              6800
+            );
+          }
+        })
+        .catch(() => {});
+    }
     if (recent) recentDlg.close();
     setSaveBadge('saved');
     showToast(successMessage(project));

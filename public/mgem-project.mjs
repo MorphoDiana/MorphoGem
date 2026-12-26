@@ -171,7 +171,7 @@ export async function unzip(input, {maxBytes = 1536 * 1024 * 1024, maxEntries = 
   return out;
 }
 
-export function createNewProject({name = '', locale = 'zh-CN', preset = 'unified_hybrid_pipeline'} = {}) {
+export function createNewProject({name = '', locale = 'zh-CN', preset = 'unified_hybrid_pipeline', projectGroupId = undefined, skillSnapshot = undefined} = {}) {
   const normLoc = normalizeLocale(locale);
   const now = new Date().toISOString();
   const project = {
@@ -185,6 +185,12 @@ export function createNewProject({name = '', locale = 'zh-CN', preset = 'unified
     documents: [],
     placements: {},
   };
+  if (typeof projectGroupId === 'string' && projectGroupId.trim()) {
+    project.projectGroupId = projectGroupId.trim();
+  }
+  if (Array.isArray(skillSnapshot)) {
+    project.skillSnapshot = skillSnapshot;
+  }
   ensureNodeGraph(project, preset);
   return project;
 }
@@ -208,6 +214,28 @@ export function validateProject(p) {
     }
   }
   p.placements = (p.placements && typeof p.placements === 'object') ? p.placements : {};
+  if (p.projectGroupId != null && p.projectGroupId !== '') {
+    const gid = String(p.projectGroupId).trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(gid)) {
+      throw Error(`Invalid projectGroupId in project.json: ${gid}`);
+    }
+    p.projectGroupId = gid;
+  } else if ('projectGroupId' in p) {
+    delete p.projectGroupId;
+  }
+  if (p.skillSnapshot != null) {
+    if (!Array.isArray(p.skillSnapshot) || p.skillSnapshot.length > 128) {
+      throw Error('Invalid skillSnapshot in project.json.');
+    }
+    p.skillSnapshot = p.skillSnapshot.map(entry => {
+      const skillId = String(entry?.skillId || '').trim();
+      const version = String(entry?.version || '').trim().toLowerCase();
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(skillId) || !/^[0-9a-f]{64}$/.test(version)) {
+        throw Error(`Invalid skillSnapshot entry: ${skillId}`);
+      }
+      return {skillId, version};
+    });
+  }
   ensureNodeGraph(p);
   validateNodeGraph(p);
   return p;

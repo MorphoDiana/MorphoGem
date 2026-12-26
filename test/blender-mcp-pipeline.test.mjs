@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
+import {findVisionLauncher} from '../server-blender.mjs';
 import {fileURLToPath} from 'node:url';
 import {
   createNewProject,
@@ -161,8 +162,8 @@ test('End-to-end Auto_AI_Model pipeline: whole_views -> confirm -> auto_split ->
   const autoSplit = g.nodes.find(n => n.type === 'auto_split');
 
   // Upload concept art -> Stage 0 prioritizes upstream Whole-Model 6-Views (`balance_views`) while `auto_split` waits!
-  const srcDoc = await registerGraphDocument(proj, files, 'cannon.png', new Uint8Array(PNG_RED_1X1), 'source_image');
-  src.data.image = {...srcDoc, mime: 'image/png', width: 1, height: 1};
+  const srcDoc = await registerGraphDocument(proj, files, 'cannon.png', buildAsymLBracketOrthoPng('front'), 'source_image');
+  src.data.image = {...srcDoc, mime: 'image/png', width: 64, height: 64};
 
   assert.equal(nodeStatus(g, bal0.id).state, 'dirty');
   assert.equal(nodeStatus(g, autoSplit.id).state, 'waiting');
@@ -791,8 +792,11 @@ test('prepare-views-audit & write-views-audit detect and cap BACK_JANUS_MIRROR_C
   const mgemPath = path.join(tmp, 'janus.mgem');
   await fs.writeFile(mgemPath, (await packProject(proj, files)).bytes);
 
+  const {blenderPath} = await findVisionLauncher();
+  await fs.writeFile(path.join(tmp, 'PIL.py'), 'raise RuntimeError("ambient Python path used")');
+  const vision = {env: {...process.env, BLENDER: blenderPath, MORPHOGEM_NO_BLENDER: '1', PYTHONPATH: tmp}};
   const workFail = path.join(tmp, 'audit_janus');
-  const {stdout: prepOut} = await execFileAsync(process.execPath, [CLI_PATH, 'prepare-views-audit', mgemPath, pv.id, workFail]);
+  const {stdout: prepOut} = await execFileAsync(process.execPath, [CLI_PATH, 'prepare-views-audit', mgemPath, pv.id, workFail], vision);
   const prep = JSON.parse(prepOut);
   assert.equal(prep.ok, true);
   assert.ok(prep.quantScore <= 69, `Janus cloned back must cap quantScore <= 69 (got ${prep.quantScore})`);
@@ -830,7 +834,7 @@ test('prepare-views-audit & write-views-audit detect and cap BACK_JANUS_MIRROR_C
   await execFileAsync(process.execPath, [CLI_PATH, 'register-views', regClean, mgemPath]);
 
   const workPass = path.join(tmp, 'audit_clean');
-  const {stdout: prepCleanOut} = await execFileAsync(process.execPath, [CLI_PATH, 'prepare-views-audit', mgemPath, pv.id, workPass]);
+  const {stdout: prepCleanOut} = await execFileAsync(process.execPath, [CLI_PATH, 'prepare-views-audit', mgemPath, pv.id, workPass], vision);
   const prepClean = JSON.parse(prepCleanOut);
   assert.equal(prepClean.autoDefects.some(d => d.code === 'BACK_JANUS_MIRROR_CLONE'), false);
 });

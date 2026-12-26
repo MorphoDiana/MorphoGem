@@ -54,8 +54,7 @@ import {
 } from '../public/node-graph.mjs';
 import {
   findBlender,
-  findBundledPython,
-  findVisionPython,
+  runVisionScript,
   atomicWrite,
   generatePreviewGlbFromBuffer,
   PREVIEW_PROXY_MIN_BYTES,
@@ -159,24 +158,6 @@ with open(out_path, 'w', encoding='utf-8') as fh:
 }
 
 const CLI_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-async function resolvePythonExecutable() {
-  if (process.env.MORPHOGEM_PYTHON) return process.env.MORPHOGEM_PYTHON;
-  try {
-    const py = await findVisionPython();
-    if (py) return py;
-  } catch {
-    // ignore
-  }
-  if (process.env.PYTHON) return process.env.PYTHON;
-  try {
-    const bundled = await findBundledPython();
-    if (bundled) return bundled;
-  } catch {
-    // ignore
-  }
-  return process.platform === 'win32' ? 'python' : 'python3';
-}
 
 export async function registerMeshCandidatesIntoNode(p, files, nodeId, specs, {replace = true, waitPreviewGlb = true} = {}) {
   const g = ensureNodeGraph(p);
@@ -627,38 +608,14 @@ export async function runScoreBlenderNode(projectPath, targetNodeId, workDir, ou
   await fs.writeFile(renJsonPath, JSON.stringify(manifest.rendered_views || {}, null, 2), 'utf8');
 
   // Step B: Score rendered views against reference blueprints via Python scorer
-  const pyBin = await resolvePythonExecutable();
-  const scoreScript = path.join(CLI_REPO_ROOT, 'atomic_blender_mcp', 'score_stage_cli.py');
-  const scoreStdout = await new Promise((resolve, reject) => {
-    const child = spawn(
-      pyBin,
-      [
-        scoreScript,
-        '--stage', stage,
-        '--part-name', partName,
-        '--target-score', String(threshold),
-        '--ref-json', refJsonPath,
-        '--render-json', renJsonPath,
-        '--out-dir', renderDir,
-      ],
-      {
-        windowsHide: true,
-        shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
-      }
-    );
-    const outChunks = [];
-    const errChunks = [];
-    child.stdout.on('data', d => outChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(String(d), 'utf8')));
-    child.stderr.on('data', d => errChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(String(d), 'utf8')));
-    child.on('error', reject);
-    child.on('close', code => {
-      const out = Buffer.concat(outChunks).toString('utf8');
-      const err = Buffer.concat(errChunks).toString('utf8');
-      return code === 0 ? resolve(out) : reject(Error(err || out || `Python scorer failed (${code})`));
-    });
-  });
+  const {stdout: scoreStdout} = await runVisionScript('score_stage_cli', [
+    '--stage', stage,
+    '--part-name', partName,
+    '--target-score', String(threshold),
+    '--ref-json', refJsonPath,
+    '--render-json', renJsonPath,
+    '--out-dir', renderDir,
+  ]);
 
   const jsonLines = scoreStdout.trim().split(/\r?\n/).map(l => l.trim()).filter(l => l.startsWith('{'));
   const scoreJson = JSON.parse(jsonLines.pop() || scoreStdout.trim().split(/\r?\n/).pop());

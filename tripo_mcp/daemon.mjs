@@ -15,78 +15,64 @@ export const DAEMON_STATE_FILE = process.env.TRIPO_DAEMON_STATE_FILE
 const IDLE_TIMEOUT_MS = 45 * 60 * 1000; // 45 min auto-shutdown (disabled in embedded desktop mode)
 
 export function createTripoDispatcher(controller, { onStop } = {}) {
+  const issued=new Set(),completed=new Map(),consumed=new Set(),receipts=new Map();
   return async function dispatch(action, params = {}) {
+    const {effectId,modelId,previousOpId}=params;
+    if (['select_model','generate','upload_model','smart_uv','retexture','export','rig'].includes(action)) {
+      if (!effectId || issued.has(effectId)) throw Error('OUTCOME_UNKNOWN');
+      if (['smart_uv','retexture','export','rig'].includes(action) &&
+        (!modelId || !completed.get(previousOpId)?.has(modelId))) throw Error('OUTCOME_UNKNOWN');
+      if (previousOpId) {
+        if (consumed.has(previousOpId)) throw Error('OUTCOME_UNKNOWN');
+        consumed.add(previousOpId);
+      }
+      issued.add(effectId);
+    }
     switch (action) {
       case 'ping': return { ok: true, pid: process.pid, embedded: Boolean(process.env.TRIPO_EMBEDDED === '1') };
-      case 'status': return controller.status(params);
-      case 'generate': return controller.generate(params);
-      case 'wait': return controller.waitForModels(params);
-      case 'export': return controller.exportModels(params);
-      case 'generate_and_export': {
-        const gen = await controller.generate({ ...params, mode: params.mode || 'multiview', wait: true });
-        const modelIds = gen.models.map(m => m.modelId);
-
-        // Smart Mesh post-pipeline: optional Smart UV Unwrap + Multi-View Retexture before FBX export
-        if (params.smartMesh && (params.smartUV || params.retextureAfterGenerate)) {
-          const exports = [];
-          const updatedModels = [];
-          for (let i = 0; i < modelIds.length; i++) {
-            const sub = Array.isArray(params.subdirs) && params.subdirs[i]
-              ? path.join(path.resolve(params.outputDir), params.subdirs[i])
-              : path.resolve(params.outputDir);
-            if (params.retextureAfterGenerate) {
-              const ret = await runRetexture(controller, {
-                modelId: modelIds[i],
-                smartUV: Boolean(params.smartUV),
-                frontPng: params.front,
-                leftPng: params.left,
-                rightPng: params.right,
-                backPng: params.back,
-                textureQuality: params.textureQuality || '4K',
-                pbr: params.pbr !== false,
-                removeLighting: Boolean(params.removeLighting),
-                outputDir: sub,
-              });
-              updatedModels.push({ ...gen.models[i], modelId: ret.modelId });
-              exports.push({ ...ret.export, modelId: ret.modelId });
-            } else {
-              const uvRes = await runSmartUvOnly(controller, {
-                modelId: modelIds[i],
-                outputDir: sub,
-              });
-              updatedModels.push({ ...gen.models[i], modelId: uvRes.modelId });
-              exports.push({ ...uvRes.export, modelId: uvRes.modelId });
-            }
-          }
-          return {
-            status: 'generated_and_exported',
-            creditsRemaining: gen.creditsRemaining,
-            models: updatedModels,
-            exports,
-          };
-        }
-
-        const exp = await controller.exportModels({
-          modelIds,
-          format: params.format || 'FBX',
-          preset: params.preset || 'Blender',
-          textureResolution: (params.smartMesh && !params.retextureAfterGenerate)
-            ? '4k'
-            : String(params.textureQuality || '4k').toLowerCase(),
-          outputDir: params.outputDir,
-          subdirs: params.subdirs,
-        });
-        const exportsWithIds = (exp.items || []).map((item, idx) => ({
-          ...item,
-          modelId: item.modelId || modelIds[idx] || '',
-        }));
-        return { status: 'generated_and_exported', creditsRemaining: gen.creditsRemaining, models: gen.models, exports: exportsWithIds };
+      case 'status': return {...await controller.status(params),operationProtocol:1};
+      case 'query_op':
+      case 'query_effect': {
+        const {createdOpId}=params;
+        if (typeof createdOpId!=='string' || !createdOpId.trim()) throw Error('OUTCOME_UNKNOWN');
+        const receipt=receipts.get(createdOpId)??await controller.queryOp({createdOpId});
+        if (receipt?.createdOpId!==createdOpId || !['succeeded','failed'].includes(receipt.status))
+          return {createdOpId,status:'unknown'};
+        return {createdOpId,status:receipt.status};
       }
+      case 'select_model': {
+        const snap=await controller.status({maxAssets:0});
+        const ready=snap.assets?.some(a=>a.status==='ready' && a.modelId===modelId) ||
+          snap.exportReady && snap.url?.split(/[/?#]/).includes(modelId);
+        if (!modelId || !ready && !await controller.selectModel?.(modelId)) throw Error('OUTCOME_UNKNOWN');
+        const createdOpId=crypto.randomUUID();
+        completed.set(createdOpId,new Set([modelId]));
+        return {createdOpId,status:'succeeded',modelIds:[modelId]};
+      }
+      case 'generate': return controller.generate({...params,count:1,wait:false});
+      case 'wait': {
+        const result=await controller.waitForModels(params);
+        if (result.createdOpId!==params.createdOpId) throw Error('OUTCOME_UNKNOWN');
+        if (result.status==='succeeded') completed.set(result.createdOpId,new Set(result.modelIds));
+        if (['succeeded','failed'].includes(result.status)) receipts.set(result.createdOpId,result);
+        return result;
+      }
+      case 'export': {
+        const result=await controller.exportModels({...params,format:'FBX',modelIds:[modelId]});
+        if (result.items?.length!==1 || result.items[0].modelId!==modelId) throw Error('OUTCOME_UNKNOWN');
+        const downloadId=crypto.randomUUID();
+        receipts.set(downloadId,{createdOpId:downloadId,status:'succeeded'});
+        return {status:'succeeded',downloadId,export:result.items[0]};
+      }
+      case 'generate_and_export': throw Error('Separate operation intents required');
       case 'upload_model': return controller.uploadModel(params);
       case 'segment': return runSegmentation(controller, params);
       case 'smart_uv': return runSmartUvOnly(controller, params);
       case 'retexture': return runRetexture(controller, params);
-      case 'rig': return runRigging(controller, params);
+      case 'rig': {
+        if (params.filePath) throw Error('Separate upload intent required');
+        return runRigging(controller,{...params,submitOnly:true});
+      }
       case 'stop':
         if (onStop) setImmediate(() => onStop());
         return { stopped: true };
@@ -215,7 +201,13 @@ export async function startTripoRpcDaemon({
   }
   resetIdle();
 
-  return { controller, port, token, stateFiles: allStateFiles, close };
+  return { controller, port, token, stateFiles: allStateFiles, close,
+    async dispatch(action,params) {
+      setRpcBusyDelta(1);
+      try { return await dispatch(action,params); }
+      finally { setRpcBusyDelta(-1); }
+    }
+  };
 }
 
 if (import.meta.url === `file:///${(process.argv[1] || '').replace(/\\/g, '/')}` || path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {

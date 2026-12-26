@@ -7,18 +7,25 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {randomUUID,createHash} from 'node:crypto';
 import {createNode} from '../public/node-graph.mjs';
 import {createNewProject,packProject,unpackProject} from '../public/mgem-project.mjs';
-import {createAgySessionManager,findAgyCliExecutable} from '../server-agy-cli.mjs';
-import {cliConfig} from '../server-agent-config.mjs';
+import {createAgySessionManager,createMasterHost,findAgyCliExecutable} from '../server-agy-cli.mjs';
+import {cliConfig,resolveTracks} from '../server-agent-config.mjs';
 import {createBlenderRun} from '../server-blender-agent.mjs';
-import {verifyJoin} from '../scripts/agent-route.mjs';
+import {modelSettings} from '../public/agent-model-settings.mjs';
+import {writeFixtureCli,fixtureRuntimeOptions} from './agent-export.test.mjs?fixture';
+import {observeDelivery} from './agent-refinement.test.mjs?fixture';
+import {createRouteRuntime,createWorkerExecutor} from '../server-agent-runtime.mjs';
+import {recordArtifact} from '../scripts/agent-artifacts.mjs';
+import {stageRubric,evaluateBlindCriticResponse} from '../scripts/agent-critic.mjs';
+import {digest} from '../scripts/master-schema.mjs';
+import {readReceipt,verifyJoin} from '../scripts/agent-route.mjs';
 import {detectResumableParallelBatch,mirrorPlacement,runParallelParts,runPartPool} from '../scripts/agent-parallel.mjs';
-import {beforeBuild} from '../scripts/agent-quality.mjs';
+import {beforeBuild,qualityPrompt,readPolicy,requiredAudits,writeStageAudit} from '../scripts/agent-quality.mjs';
 import {createStudioWorkers, formatBuilderRepairNote} from '../scripts/agent-studio-workers.mjs';
 import {agentCommand,readSelection,checkpoint} from '../scripts/blender-agent.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 
 const png = encodeRgbaPng(8,8,new Uint8Array(256).fill(255));
-const parts = Array.from({length:6},(_,i)=>({id:`p${i}`,name:`Part ${i}`}));
+const parts = Array.from({length:6},(_,i)=>({id:`p${i}`,name:`Part ${i}`,surfaceType:'hard_surface'}));
 test('builder prioritizes major blind defects before bounded metric feedback and review', () => {
   const blindDefects = [
     {severity:'minor', area:'trim', issue:'tiny nick', fix:'polish'},
@@ -44,7 +51,8 @@ async function fixture(t,settings) {
   const projectDir=await fs.mkdtemp(path.join(os.tmpdir(),'mg parallel '));
   const projectPath=path.join(projectDir,'sample.mgem');
   const project=createNewProject({preset:'standard_split'});
-  if (settings) project.nodeGraph.nodes.push(createNode('agent_settings',0,0,settings));
+  settings=modelSettings({hardSurfaceColoring:'blender',...settings});
+  project.nodeGraph.nodes.push(createNode('agent_settings',0,0,settings));
   await fs.writeFile(projectPath,(await packProject(project)).bytes);
   t.after(()=>fs.rm(projectDir,{recursive:true,force:true,maxRetries:5}));
   const start=refinement=>createBlenderRun({projectDir,projectPath,appRoot:process.cwd(),userMessage:'build',assertCurrent(){},refinement});
@@ -52,27 +60,56 @@ async function fixture(t,settings) {
   const dir=job.env.MORPHOGEM_AGENT_DIR;
   const record=async (run,folder,item)=>{
     await fs.writeFile(path.join(folder,'image.png'),png);
+    if (item.stage==='part_views' && process.env.MG_AGENT_REAL!=='1') {
+      // Test the host's branch cursor separately from native image analysis.
+      const view=await recordArtifact(dir,run,item,{baseDir:folder,parent:(await readSelection(folder)).id});
+      await agentCommand(dir,run,'select',view.id);
+      return view;
+    }
     await fs.writeFile(path.join(folder,'step.json'),JSON.stringify(item));
     return agentCommand(dir,run,'record','step.json');
   };
-  return {projectDir,projectPath,job,dir,start,record,active:{id:project.id,path:projectPath,directory:projectDir}};
+  return {projectDir,projectPath,job,dir,start,record,settings,active:{id:project.id,path:projectPath,directory:projectDir}};
 }
 
 async function mockMesh(dir,run,parent,partId,stage,score,extra={}) {
   const id=randomUUID(), output=path.join(dir,id), script='# '+id;
   const mesh=Buffer.alloc(80),hash=b=>createHash('sha256').update(b).digest('hex');
   mesh.write('Kaydara FBX Binary  \0'); mesh.writeUInt32LE(7400,23);
-  const receipt={id,parent,partId,createdBy:run,stage,score,createdAt:new Date().toISOString(),
+  const previous=parent && await readReceipt(dir,parent);
+  const viewId=previous?.stage==='part_views'?previous.id:previous?.viewId;
+  const receipt={id,parent,partId,createdBy:run,stage,score,...(viewId && {viewId}),createdAt:new Date().toISOString(),
     faces:6,sha256:hash(mesh),resources:{'build.py':hash(script)},...extra};
   await fs.mkdir(output);
+  if (viewId) {
+    const diagnostics=JSON.stringify({details:['front','left'].map(view=>({view,
+      metrics:{overall_pct:score,strict_overall_pct:score},clay_gate_pct:score}))});
+    receipt.evidenceHashes={'diagnostics.json':hash(diagnostics)};
+    await fs.writeFile(path.join(output,'diagnostics.json'),diagnostics);
+  }
   await fs.writeFile(path.join(output,'model.fbx'),mesh);
   await fs.writeFile(path.join(output,'build.py'),script);
   await fs.writeFile(path.join(output,'receipt.json'),JSON.stringify(receipt));
   return receipt;
 }
 
+// The host owns the pool, per-run policy, retry feedback and branch cursor.
+// These in-process mesh fixtures never forward folders or environment to a CLI.
+async function runBranches(dir,job,execute,{onState=()=>{},audited,resume,mirror}={}) {
+  const spec=job.refinement,draftDir=spec?path.join(dir,'refine-'+job.run):dir;
+  const settings=await readPolicy(draftDir,job.run);
+  return runParallelParts({dir,draftDir,run:job.run,spec,settings,assertCurrent(){},onState,audited,resume,mirror,execute});
+}
+function runStudio(dir,job,workers,onState) {
+  return runBranches(dir,job,async ({part:{partId,runId},folder,sequence,feedback})=>{
+    const policy=await readPolicy(folder,runId);
+    return workers.work({partId,folder,prompt:[sequence[0],qualityPrompt(policy),feedback].join('\n'),
+      env:{MORPHOGEM_AGENT_RUN:runId,MORPHOGEM_QUALITY_RUN:runId}});
+  },{onState,audited:workers.audited});
+}
+
 test('resume only unfinished stages with fresh budgets, then mirror the reused material and join',async t=>{
-  const settings={clayThreshold:80,coloringThreshold:80,materialThreshold:80,maxIterations:2,concurrency:3};
+  const settings=modelSettings({hardSurfaceColoring:'blender',clayThreshold:80,coloringThreshold:80,materialThreshold:80,maxIterations:2,concurrency:3});
   const {job,dir,record,start}=await fixture(t,settings);
   const base=await record(job.run,dir,{stage:'bom',parts:[...parts.slice(0,3),{...parts[3],mirrorOf:'p1'}]});
   const history={p0:[],p1:[],p2:[]}, summaries=[];
@@ -92,7 +129,7 @@ test('resume only unfinished stages with fresh budgets, then mirror the reused m
     await agentCommand(dir,run,'select',asset.id);
     return {response:'done',conversationId:partId};
   }});
-  await assert.rejects(job.fanOut(workers.work,()=>{},workers.audited),/Assembly blocked: p0: .*2\/2.*p2: .*2\/2/);
+  await assert.rejects(runStudio(dir,job,workers),/Assembly blocked: p0: .*2\/2.*p2: .*2\/2/);
   assert.ok(summaries.some(s=>s.includes('p0 · clay') && s.includes('Try 2/2')));
   const next=await start();
   assert.ok(next.canResumeParallel());
@@ -149,15 +186,9 @@ test('parallel gates retry only the failing part, respect custom limits and prev
       await record(run,folder,{stage:'part_views',partId,partName:partId,images:{front:'image.png'}});
     } else if (partId==='p0') assert.match(prompt,/Quality threshold not met/);
     const build=async (stage,score)=>{
-      const id=randomUUID(), output=path.join(dir,id), parent=(await readSelection(folder)).id;
-      const mesh=Buffer.alloc(80),hash=b=>createHash('sha256').update(b).digest('hex');
-      mesh.write('Kaydara FBX Binary  \0'); mesh.writeUInt32LE(7400,23);
-      await fs.mkdir(output);
-      await fs.writeFile(path.join(output,'model.fbx'),mesh);
-      await fs.writeFile(path.join(output,'build.py'),'# mock');
-      await fs.writeFile(path.join(output,'receipt.json'),JSON.stringify({id,parent,partId,createdBy:run,stage,score,
-        faces:6,sha256:hash(mesh),resources:{'build.py':hash('# mock')}}));
-      await agentCommand(dir,run,'select',id);
+      const asset=await mockMesh(dir,run,(await readSelection(folder)).id,partId,stage,score);
+      await agentCommand(dir,run,'select',asset.id);
+      return asset;
     };
     if (partId==='p0') {
       await build('clay',n===1 ? 46 : 42);
@@ -165,7 +196,7 @@ test('parallel gates retry only the failing part, respect custom limits and prev
     } else await build(['clay','coloring','material'][n-1],[75,80,85][n-1]);
     return {conversationId:partId,response:'done'};
   }});
-  await assert.rejects(job.fanOut(workers.work,state=>{batch=state;},workers.audited),/Assembly blocked: p0: .*2\/2.*best 46/);
+  await assert.rejects(runStudio(dir,job,workers,state=>{batch=state;}),/Assembly blocked: p0: .*2\/2.*best 46/);
   assert.deepEqual(calls,{p0:2,p1:3});
   assert.equal(workers.audited.size,5);
   const saved=await readSelection(path.join(dir,'refine-'+batch.parts[0].runId));
@@ -184,15 +215,9 @@ test('stepwise 2D stage progression continues in-lane without burning retries an
     const run=env.MORPHOGEM_AGENT_RUN;
     const n=++turns[partId];
     const build=async (stage,score)=>{
-      const id=randomUUID(), output=path.join(dir,id), parent=(await readSelection(folder)).id;
-      const mesh=Buffer.alloc(80),hash=b=>createHash('sha256').update(b).digest('hex');
-      mesh.write('Kaydara FBX Binary  \0'); mesh.writeUInt32LE(7400,23);
-      await fs.mkdir(output);
-      await fs.writeFile(path.join(output,'model.fbx'),mesh);
-      await fs.writeFile(path.join(output,'build.py'),'# mock');
-      await fs.writeFile(path.join(output,'receipt.json'),JSON.stringify({id,parent,partId,createdBy:run,stage,score,
-        faces:6,sha256:hash(mesh),resources:{'build.py':hash('# mock')}}));
-      await agentCommand(dir,run,'select',id);
+      const asset=await mockMesh(dir,run,(await readSelection(folder)).id,partId,stage,score);
+      await agentCommand(dir,run,'select',asset.id);
+      return asset;
     };
     // Simulate separate turns for part_design -> part_views -> clay -> coloring -> material
     if (n===1) await record(run,folder,{stage:'part_design',partId,partName:partId,images:{design:'image.png'}});
@@ -206,12 +231,15 @@ test('stepwise 2D stage progression continues in-lane without burning retries an
     } else await build(['clay','coloring','material'][n-3],85);
     return {conversationId:partId,response:'ok'};
   }});
-  const batch=await job.fanOut(workers.work,()=>{},workers.audited);
+  const batch=await runStudio(dir,job,workers);
   assert.equal(batch.assemble,true);
   assert.deepEqual(turns,{p0:5,p1:5});
+  assert.ok(batch.parts.every(p=>p.status==='completed' && !p.retried));
+  assert.equal((await job.fanOut(batch)).phase,'join');
   const join=JSON.parse(await fs.readFile(path.join(dir,'join.json'),'utf8'));
   assert.deepEqual(join.parts.find(p=>p.partId==='p0').position,[0,0.2,4.2]);
   assert.deepEqual(join.parts.find(p=>p.partId==='p0').rotation,[0,0,90]);
+  assert.deepEqual(join.parts.find(p=>p.partId==='p1').position,[-3.1,0,1.5]);
 });
 
 test('six sibling replays overlap four at a time; retry only two failed parts and merge in route order',async t=>{
@@ -229,7 +257,7 @@ test('six sibling replays overlap four at a time; retry only two failed parts an
   let active=0,peak=0;
   const calls=new Map(),folders=new Set();
   const states=[];
-  const batch=await replay.fanOut(async ({env,folder,partId})=>{
+  const execute=async ({folder,part:{runId,partId}})=>{
     folders.add(folder);
     calls.set(partId,(calls.get(partId)||0)+1);
     peak=Math.max(peak,++active);
@@ -238,10 +266,11 @@ test('six sibling replays overlap four at a time; retry only two failed parts an
       if(['p1','p4'].includes(partId) && calls.get(partId)===1) throw Error('temporary');
       assert.equal((await readSelection(folder)).id,base.id);
       const part=parts.find(p=>p.id===partId);
-      const r=await record(env.MORPHOGEM_AGENT_RUN,folder,design(part));
+      const r=await record(runId,folder,design(part));
       assert.equal(r.parent,base.id);
     } finally {active--;}
-  },state=>states.push({...state.parts.find(p=>p.partId==='p1')}));
+  };
+  const batch=await runBranches(dir,replay,execute,{onState:state=>states.push({...state.parts.find(p=>p.partId==='p1')})});
   assert.equal(peak,4);
   const running=states.find(p=>p.status==='running' && p.activeStage==='part_design');
   assert.equal(running.headId,base.id);
@@ -261,7 +290,8 @@ test('six sibling replays overlap four at a time; retry only two failed parts an
   assert.equal(batch.assemble,false);
   assert.deepEqual((await readSelection(draft)).pathIds,[base.id,...batch.parts.map(p=>p.headId)]);
   assert.equal((await replay.finishTurn()).deliverable,true);
-  assert.equal(await replay.fanOut(()=>assert.fail(),()=>assert.fail()),undefined);
+  assert.equal(await runBranches(dir,replay,()=>assert.fail('replayed completed stage')),undefined);
+  await assert.rejects(fs.stat(path.join(draft,'join.json')),{code:'ENOENT'});
 });
 
 test('replaying an earlier BOM does not inherit a later split or revised whole view',async t=>{
@@ -297,108 +327,170 @@ test('stop drains current lanes without dequeuing another part; join rejects par
   }
 });
 
-// Use an isolated, deterministic CLI (never real accounts), but actual host slots,
-// immutable checkpoints and, in the opt-in case, real Blender FBX exports.
+// Both planners and builders run as isolated external processes. The host supplies
+// only deterministic model replies and mesh fixtures. Receipts are verified on disk.
 async function masterFixture(t,mode) {
-  const data=await fixture(t);
-  const {active,projectDir}=data;
-  const file=path.join(projectDir,'mock-agy.mjs');
-  for(const [key,val] of Object.entries({MORPHOGEM_AGY_CLI:file,MORPHOGEM_SETTINGS_FILE:path.join(projectDir,'settings.json')})) {
-    const old=process.env[key];process.env[key]=val;
-    t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old;});
+  const data=await fixture(t,{maxIterations:2});
+  const {active,projectDir,dir}=data;
+  const planner=path.join(projectDir,'planner.mjs'),builder=path.join(projectDir,'worker.mjs');
+  const old=process.env.MORPHOGEM_SETTINGS_FILE;
+  process.env.MORPHOGEM_SETTINGS_FILE=path.join(projectDir,'settings.json');
+  t.after(()=>{if(old===undefined)delete process.env.MORPHOGEM_SETTINGS_FILE;else process.env.MORPHOGEM_SETTINGS_FILE=old;});
+  const refine=mode==='refine';
+  await writeFixtureCli(planner,async ({prompt:s,config,call,assert})=>{
+    const status=await call('master_status');
+    assert.equal(status.state,s.taskState);
+    if (s.refinement) assert.deepEqual(s.authorizedStages,['clay']);
+    if (!s.planId) {
+      await call('master_plan',{intent:'production',goal:'Build parts',wholeViews:'skip',
+        bomConfirmation:'auto',target:config.refine?'clay':'final',budget:s.budget.limit,
+        ...(s.refinement?{partIds:s.refinement.partIds}:{proposedBom:{parts:config.parts}})});
+      return 'Plan ready';
+    }
+    const d=s.decision;
+    if (d?.evidence.phase==='publish') {
+      assert.equal(s.gate,null);
+      const result=await call('master_verify',{scope:'delivery',checkpointId:d.evidence.candidate.id,
+        evidenceDigest:d.evidenceDigest});
+      assert.equal(result.published,true);
+      return 'Verified delivery';
+    }
+    if (d?.kind==='BATCH_EXCEPTION') {
+      assert.ok(!config.refine);
+      assert.equal(d.evidence.heads.length,0);
+      if (s.budget.used.jobs===12) return 'Assembly blocked';
+    } else assert.equal(d?.kind,'BOM_READY');
+    // A failed wave closes its operation. The next decision explicitly grants
+    // the remaining lanes, then retries each failed part once.
+    const ids=config.parts.map(p=>p.id);
+    const group=config.stop?ids:s.budget.used.jobs%6===0?ids.slice(0,4):ids.slice(4);
+    await call('master_advance',{planId:s.planId,decisionId:d.decisionId,until:'next_milestone',
+      maxJobs:12,partIds:group});
+    return 'Advance accepted';
+  },{refine,stop:mode==='stop',parts:refine?parts.slice(0,1):parts});
+  await writeFixtureCli(builder,async ({prompt,call,assert,relayPid,config})=>{
+    const {context}=await call('worker_get_context');
+    assert.equal(context.stage,'part_design');
+    assert.equal(context.partId,prompt.partId);
+    const draft=await call('worker_generate_views',{kind:'part_design',roles:['design'],
+      brief:JSON.stringify({pid:process.pid,relayPid})});
+    if (config.stop) await new Promise(r=>setTimeout(r,60000));
+    return JSON.stringify({role:'builder',jobId:prompt.jobId,outcome:'submitted',draftId:draft.draftId});
+  },{builder:true,model:'worker-2',cli:'codex',stop:mode==='stop'});
+  await cliConfig('cli-save',{id:'antigravity',path:planner,model:'default-planner'},findAgyCliExecutable);
+  await cliConfig('cli-save',{id:'codex',path:builder,model:'base',activate:false},findAgyCliExecutable);
+  await cliConfig('cli-routes',{master:{id:'antigravity',model:'planner'},worker:{id:'codex',model:'worker-2'},
+    images:['cli:codex']},findAgyCliExecutable);
+
+  const options=fixtureRuntimeOptions(projectDir);
+  const events=[],errors=[];
+  const sessionMgr={getState:()=>({active})};
+  const readState=async taskId=>{
+    const root=path.join(projectDir,'work','master');
+    const id=taskId??(await fs.readdir(root)).find(name=>/^[0-9a-f-]{36}$/i.test(name));
+    return JSON.parse(await fs.readFile(path.join(root,id,'master-state.json'),'utf8'));
+  };
+  const runtimeFactory=async()=>createRouteRuntime({...(await resolveTracks()).master,role:'scheduler'},options);
+  async function produce(job,{signal}) {
+    const {taskId,jobId,epoch,partId,stage,sourceId}=job;
+    if (refine) {
+      events.push({stage,partId,sourceId,refineFrom:job.refineFrom});
+      const images=stage==='part_design'?{design:'image.png'}:
+        Object.fromEntries(['front','left','right','back'].map(k=>[k,'image.png']));
+      const {id}=stage==='clay'?await mockMesh(dir,jobId,sourceId,partId,stage,98,{partName:partId}):
+        await recordArtifact(dir,jobId,{stage,partId,partName:partId,images},{parent:sourceId});
+      const receipt=await readReceipt(dir,id),role=requiredAudits(receipt)[0];
+      const review={model:'fixture',track:'cli',board:png,passed:true};
+      if (role==='blind_audit') {
+        const rubric=Object.fromEntries(stageRubric(stage).keys.map(k=>[k,10]));
+        review.verdict=evaluateBlindCriticResponse(stage,'123456',{proof:'123456',rubric,defects:[]});
+      }
+      const {policyDigest}=await readState(taskId);
+      const gateDigest=receipt.viewId?digest([receipt.viewId,null]):null;
+      const q=await writeStageAudit(dir,receipt,job.settings,{policyDigest,gateDigest,reviews:{[role]:review}});
+      assert.equal(q.passed,true);
+      return {ok:true,head:{id}};
+    }
+    const route=(await resolveTracks()).worker;
+    const rt=await createRouteRuntime({...route,role:'builder',job},options);
+    const w=createWorkerExecutor(job,{produce:async (ticket,{brief})=>{
+      // The CLI gets a valid submission reply, but no actual checkpoint exists.
+      // The backend must reject it before issuing a new production lease.
+      const id=randomUUID();
+      events.push({partId,jobId,stage,route,...JSON.parse(brief)});
+      return {id,stage,partId,digest:digest(id)};
+    }});
+    const turn={role:'builder',taskId,epoch,turnId:randomUUID(),job,tools:w.tools,
+      messages:[{role:'user',content:[{type:'text',text:JSON.stringify({jobId,partId})}]}]};
+    try {
+      for await (const e of rt.run(turn,signal)) {
+        if (e.type==='tool_call') {
+          const {result,blocks}=await w.execute(e,signal);
+          await rt.respond(turn.turnId,e.callId,result,blocks);
+        }
+        if (e.type==='end') return w.finish(e.result);
+      }
+      throw Error('Builder did not complete');
+    } finally { await rt.close(); }
   }
-  await fs.writeFile(file,`import {agentCommand,readSelection} from '${new URL('../scripts/blender-agent.mjs',import.meta.url).href}';
-    import fs from 'node:fs/promises';import path from 'node:path';
-    let data='';for await(const chunk of process.stdin)data+=chunk;
-    const prompt=JSON.parse(data).message.content;
-    const {MORPHOGEM_AGENT_DIR:dir,MORPHOGEM_AGENT_RUN:run,MORPHOGEM_PART_ID:id}=process.env;
-    const cmd=(...args)=>agentCommand(dir,run,...args);
-    const mode='${mode}';
-    const log=msg=>fs.appendFile(path.join(dir,'events'),msg+'\\n');
-    const role=process.env.MORPHOGEM_AGENT_ROLE;
-    if(role==='scheduler') {
-      if(!prompt.includes('scheduler ONLY') || prompt.includes('build.py'))throw Error('planner received modeling tools');
-      try { await cmd('build','clay'); throw Error('scheduler can build'); } catch(e) {if(!e.message.includes('only read status'))throw e;}
-      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'master-only',response:'<!-- MORPHOGEM_DISPATCH -->'}}));
-      process.exit(0);
-    }
-    if(role==='audit') {
-      if(process.argv.includes('--conversation'))throw Error('audit inherited a conversation');
-      if(process.env.MORPHOGEM_BLIND_CRITIC==='1') {
-        const {execFileSync}=await import('node:child_process');
-        const {findVisionPython}=await import('${new URL('../server-blender.mjs',import.meta.url).href}');
-        const py=await findVisionPython();
-        const code=execFileSync(py,['-c','import sys,numpy as np;from PIL import Image;from atomic_blender_mcp.agent_critic_board import DIGITS;im=np.asarray(Image.open("critic_sheet.png").convert("RGB"));w=im.shape[1];print("".join(str(DIGITS.index(tuple(sum((16>>c) for c in range(5) if int(im[26+r*6+2,w-260+i*40+c*6+2].sum())<200) for r in range(7)))) for i in range(6)))'],{env:{...process.env,PYTHONPATH:'${process.cwd().replaceAll('\\','\\\\')}'},encoding:'utf8'}).trim();
-        const reply=JSON.stringify({proof:code,rubric:{shape:9,volume:9,palette:9,placement:9,response:9,relief:9,clean:9},defects:[],summary:'ok'});
-        console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'audit',response:reply}}));
-        process.exit(0);
-      }
-      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'audit',response:'reviewed'}}));
-      process.exit(0);
-    }
-    if(mode==='no-marker') {
-      await log('revise bom');
-      await fs.writeFile('bom.json',JSON.stringify({stage:'bom',parts:${JSON.stringify(parts)}.slice(0,2)}));
-      await cmd('record','bom.json');
-      console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:'worker',response:'BOM revised.'}}));
-      process.exit(0);
-    }
-    if(id){
-      if(process.argv.includes('--conversation') && process.argv[process.argv.indexOf('--conversation')+1]!==id)throw Error('worker inherited unrelated session');
-      const current=await readSelection(process.cwd());
-      if(mode==='resume') await log('seed '+id+' '+current.id);
-      if(!process.argv.includes('--conversation')) await log('start '+id);
-      else if(mode!=='real') await log('resume '+id);
-      if(mode==='stop') await new Promise(r=>setTimeout(r,90000));
-      if(mode==='real'){
-        if(current.stage==='clay') await cmd('build','coloring',id);
-        else if(current.stage==='coloring') {await cmd('material');await log('end '+id);}
-        else {
-        await fs.writeFile('image.png',Buffer.from('${Buffer.from(png).toString('base64')}','base64'));
-        for(const [stage,role] of [['part_design','design'],['part_views','front']]){
-          await fs.writeFile('step.json',JSON.stringify({stage,partId:id,partName:id,images:{[role]:'image.png'}}));
-          await cmd('record','step.json');
-        }
-        await fs.writeFile('build.py','bpy.ops.mesh.primitive_cube_add(size=1)');
-        await cmd('build','clay',id);
-        }
-      }
-    }else if((await readSelection(dir))?.stage==='assembly') {
-      await cmd('final');
-    }else if(prompt.includes('HOST BARRIER PASSED')){
-      await log('join');
-      const join=JSON.parse(await fs.readFile(path.join(dir,'join.json')));
-      join.parts[1].position=[1,0,0];
-      await fs.writeFile(path.join(dir,'join.json'),JSON.stringify(join));
-      await cmd('assemble','join.json');
-    }else{
-      if(mode==='resume') throw Error('Unexpected whole-model dispatch before fan-out');
-      await fs.writeFile(path.join(dir,'bom.json'),JSON.stringify({stage:'bom',parts:${JSON.stringify(parts)}.slice(0,mode==='real'?2:6)}));
-      await cmd('record','bom.json');
-    }
-    console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',conversation_id:id||'shared-worker',response:'<!-- MORPHOGEM_GOAL_COMPLETE -->'}}));`);
-  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})}});
+  const masterOptions={runtimeFactory,modelUpperBound:()=>({tokens:256,costMicros:0}),review:{invoke:()=>assert.fail('Unexpected review')},executors:{
+    async produce(...args) {
+      try {return await produce(...args);}
+      catch(e) {if (!args[1].signal.aborted) errors.push(e.message); throw e;}
+    },
+  }};
+  if (refine) {
+    await fs.writeFile(path.join(dir,'image.png'),png);
+    const host=createMasterHost({sessionMgr,options:masterOptions});
+    t.after(()=>host.close());
+    return {...data,host,events,errors};
+  }
+  const mgr=createAgySessionManager({sessionMgr,masterOptions});
   t.after(()=>mgr.close());
-  const events=async()=> (await fs.readFile(path.join(data.dir,'events'),'utf8').catch(()=>'' )).trim().split(/\r?\n/).filter(Boolean);
-  const run=()=>mgr.runMasterSession({blenderAgent:true,goalMode:true,maxGoalRounds:1,userMessage:'build'});
-  return {...data,mgr,run,events};
+  const run=()=>mgr.runMasterSession({blenderAgent:true,goalMode:true,maxGoalRounds:8,userMessage:'build'});
+  return {...data,mgr,run,readState,events,errors};
 }
 
-test('direct goal stops after verified delivery without a completion marker',async t=>{
-  const {mgr,active,job,dir,record,events}=await masterFixture(t,'no-marker');
-  const bom=await record(job.run,dir,{stage:'bom',parts:parts.slice(0,2)});
-  const result=await mgr.runMasterSession({
-    blenderAgent:true,goalMode:true,maxGoalRounds:5,userMessage:'revise BOM',
-    refinement:{projectId:active.id,key:job.key,checkpointId:bom.id,fromStage:'bom',throughStage:'bom'},
-  });
-  assert.equal(result.goalStatus,'completed');
-  assert.equal(result.goalRoundsRan,1);
-  assert.deepEqual(await events(),['revise bom']);
-  assert.notEqual((await readSelection(dir)).id,bom.id);
+test('direct goal stops after verified single-stage refinement without a completion marker',async t=>{
+  const {active,dir,projectPath,host,events,errors}=await masterFixture(t,'refine');
+  async function deliver(task) {
+    const before=await fs.readFile(projectPath);
+    const turns=[];
+    const start=()=>host.start(task,{maxTurns:5,onTurn:e=>turns.push(e.result?.text)});
+    const s=await start();
+    assert.equal(s.state,'WAITING_USER',JSON.stringify([turns,errors,s.pendingReasons]));
+    assert.deepEqual(await fs.readFile(projectPath),before);
+    const {gateId,decisionId,evidenceDigest,kind}=s.userGate;
+    assert.equal(kind,'delivery');
+    const candidate=s.pendingDecision.evidence.candidate;
+    assert.equal(candidate.stage,'clay');
+    await host.submit(active,{type:'UserDecision',taskId:task.taskId,revision:s.revision,
+      gateId,decisionId,evidenceDigest,scope:kind,option:'approve'});
+    turns.length=0;
+    const settled=await start();
+    assert.deepEqual(turns,['Verified delivery']);
+    assert.equal(settled.state,'COMPLETED');
+    assert.equal(settled.published.digest,createHash('sha256').update(await fs.readFile(projectPath)).digest('hex'));
+    assert.equal(settled.selected.p0,candidate.id);
+    return candidate.id;
+  }
+  const {task}=await host.submit(active,{type:'UserMessageReceived',message:'Build clay'});
+  const original=await deliver(task);
+  assert.deepEqual(events.map(e=>e.stage),['part_design','part_views','clay']);
+  const selected=await fs.readFile(path.join(dir,'selected.json'));
+  const spec={partId:'p0',checkpointId:original,sequence:['clay']};
+  const {task:fork}=await host.refine(active,spec,'Revise clay','en');
+  assert.notEqual(fork.taskId,task.taskId);
+  const revised=await deliver(fork);
+  assert.notEqual(revised,original);
+  assert.deepEqual(events.slice(3),[{stage:'clay',partId:'p0',sourceId:events[2].sourceId,refineFrom:original}]);
+  assert.deepEqual(await fs.readFile(path.join(dir,'selected.json')),selected);
+  assert.equal((await task.controller.ledger.state()).selected.p0,original);
+  assert.deepEqual(errors,[]);
 });
 
-test('master restores shared views from an unaudited root and dispatches verified seeds directly',async t=>{
-  const {job,dir,record,run,events,start}=await masterFixture(t,'resume');
+test('resume restores shared views from an unaudited root and dispatches only verified seeds',async t=>{
+  const {job,dir,record,start,settings}=await fixture(t);
   await record(job.run,dir,{stage:'bom',parts:parts.slice(0,2)});
   const base=await record(job.run,dir,{stage:'whole_views',images:{front:'image.png'}});
   const best=await mockMesh(dir,job.run,base.id,'p0','clay',65);
@@ -407,62 +499,124 @@ test('master restores shared views from an unaudited root and dispatches verifie
   await agentCommand(dir,job.run,'select',pending.id);
   const next=await start();
   assert.ok(next.canResumeParallel());
-  assert.match(next.schedulerPrompt(1,2),/resume each part/);
+  const resume=await detectResumableParallelBatch(dir,settings);
+  assert.equal(resume.base.id,base.id);
+  assert.equal(resume.plans.get('p0').seed.id,best.id);
+  assert.match(resume.plans.get('p0').feedback,/fix seams/);
   assert.equal((await readSelection(dir)).id,pending.id);
-  // The mock CLI deliberately saves no new mesh. Both lanes must reach the normal barrier.
-  await assert.rejects(run(),/Assembly blocked/);
+  const seeds=[];
+  await assert.rejects(runBranches(dir,next,async ({part,current,sequence})=>{
+    seeds.push([part.partId,current.id,sequence[0]]);
+  },{resume}),/Assembly blocked/);
   assert.equal((await readSelection(dir)).id,base.id);
-  const log=await events();
-  assert.ok(log.includes('seed p0 '+best.id));
-  assert.ok(log.includes('seed p1 '+base.id));
+  assert.deepEqual(seeds.sort(),[['p0',best.id,'clay'],['p0',best.id,'clay'],
+    ['p1',base.id,'part_design'],['p1',base.id,'part_design']]);
+  await assert.rejects(fs.stat(path.join(dir,'join.json')),{code:'ENOENT'});
 });
 
+async function blockedBatch(f) {
+  const before=await fs.readFile(f.projectPath);
+  const result=await f.run();
+  const s=await f.readState();
+  assert.deepEqual(f.errors,[]);
+  assert.equal(result.session.lastResponse,'Assembly blocked');
+  assert.equal(s.pendingDecision?.kind,'BATCH_EXCEPTION');
+  assert.equal(s.state,'DECISION');
+  assert.deepEqual(s.bindings,{});
+  assert.equal(s.heads[s.activeBomId].stage,'bom');
+  assert.ok(!s.published && !s.activeOperationId);
+  const jobs=Object.values(s.operations).flatMap(op=>op.jobs);
+  assert.equal(jobs.length,12);
+  assert.ok(jobs.every(j=>j.status==='failed' && j.stage==='part_design' && !j.headId));
+  assert.equal(new Set(f.events.map(e=>e.jobId)).size,12);
+  assert.deepEqual(f.events.map(e=>e.partId).sort(),parts.flatMap(p=>[p.id,p.id]));
+  assert.deepEqual(await fs.readFile(f.projectPath),before);
+  for (const file of ['selected.json','join.json']) await assert.rejects(fs.stat(path.join(f.dir,file)),{code:'ENOENT'});
+  return (await f.mgr.getSessionsSnapshot()).master;
+}
+
 test('CLI success without a verified branch cannot trigger assembly or replace master chat',async t=>{
-  const {mgr,run,events,dir}=await masterFixture(t,'missing');
-  await assert.rejects(run(),/Assembly blocked/);
-  assert.equal((await events()).length,12);
-  assert.equal((await readSelection(dir)).stage,'bom');
-  assert.equal((await mgr.getSessionsSnapshot()).master.conversationId,'master-only');
+  const master=await blockedBatch(await masterFixture(t,'missing'));
+  assert.equal(master.conversationId,'');
+  assert.equal(master.lastResponse,'Assembly blocked');
+  assert.doesNotMatch(JSON.stringify(master.logs),/draftId|worker_generate_views/);
 });
 
 test('unified routing isolates Codex part workers from the agy planner and sends the selected model',async t=>{
-  const {run,events,projectDir,mgr}=await masterFixture(t,'missing');
-  const file=path.join(projectDir,'worker.mjs');
-  await fs.writeFile(file,`import fs from 'node:fs/promises';import path from 'node:path';
-    let text='';for await(const c of process.stdin)text+=c;
-    if(process.argv[2]!=='exec'||process.argv[process.argv.indexOf('--model')+1]!=='worker-2'||!text.includes('configured request.json')) throw Error('wrong invocation');
-    const dir=process.env.MORPHOGEM_AGENT_DIR;
-    if(!process.env.MORPHOGEM_PART_ID){
-      const {agentCommand}=await import('${new URL('../scripts/blender-agent.mjs',import.meta.url).href}');
-      await fs.writeFile(path.join(dir,'bom.json'),JSON.stringify({stage:'bom',parts:${JSON.stringify(parts)}}));
-      await agentCommand(dir,process.env.MORPHOGEM_AGENT_RUN,'record','bom.json');
-    }else await fs.appendFile(path.join(dir,'events'),'codex '+process.env.MORPHOGEM_PART_ID+'\\n');
-    console.log('done');`);
-  await cliConfig('cli-save',{id:'codex',path:file,model:'base',activate:false},findAgyCliExecutable);
-  await cliConfig('cli-routes',{master:{id:'antigravity',model:'planner'},worker:{id:'codex',model:'worker-2'},images:['cli:codex']},findAgyCliExecutable);
-  await assert.rejects(run(),/Assembly blocked/);
-  // Missing checkpoints trigger exactly one retry, also on the worker route.
-  assert.deepEqual((await events()).sort(),parts.flatMap(p=>['codex '+p.id,'codex '+p.id]));
-  const {master}=await mgr.getSessionsSnapshot();
+  const f=await masterFixture(t,'missing');
+  const master=await blockedBatch(f);
+  assert.ok(f.events.every(e=>e.route.id==='codex' && e.route.model==='worker-2'));
+  assert.equal(master.lastCli,'antigravity');
   assert.equal(master.lastModel,'planner');
-  assert.equal(master.conversationId,'master-only');
+  assert.equal(master.conversationId,'');
 });
 
 test('stop kills all active part CLIs and leaves queued branches untouched',async t=>{
-  const {mgr,run,events}=await masterFixture(t,'stop');
-  const result=assert.rejects(run(),{code:'AGY_ABORTED'});
-  for(let i=0;i<200 && (await events()).length<4;i++) await sleep(50);
-  await mgr.stopActiveRun();await result;
-  assert.equal((await events()).length,4);
+  const {mgr,run,events,errors,readState}=await masterFixture(t,'stop');
+  const result=run().then(value=>({value}),error=>({error}));
+  for (let i=0;i<300 && events.length<4 && (i<5 || mgr.isRunning());i++) await sleep(50);
+  const alive=pid=>{try {process.kill(pid,0);return true;} catch(e) {if(e.code==='ESRCH')return false;throw e;}};
+  const pids=events.flatMap(e=>[e.pid,e.relayPid]);
+  const running=pids.filter(alive);
+  const stopped=await mgr.stopActiveRun();
+  const {error,value}=await result;
+  assert.equal(error?.code,'AGY_ABORTED',JSON.stringify([value?.session.lastResponse,errors,error?.message]));
+  assert.equal(stopped.stoppedMaster,true);
+  assert.deepEqual(errors,[]);
+  assert.equal(events.length,4);
+  assert.equal(new Set(running).size,8);
+  assert.deepEqual(pids.filter(alive),[]);
+  const s=await readState();
+  assert.equal(s.state,'PAUSED');
+  assert.equal(s.pauseMode,'cancel');
+  const [op]=Object.values(s.operations);
+  assert.deepEqual(op.jobs.map(j=>j.status),['cancelled','cancelled','cancelled','cancelled','queued','queued']);
+  assert.equal(s.meter.used.parallel,0);
+  assert.equal(s.meter.used.jobs,4);
   assert.equal(mgr.isRunning(),false);
 });
 
 test('real Blender: two concurrent part pipelines join once and publish one final asset',{skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
-  const {run,dir,events,projectPath}=await masterFixture(t,'real');
-  const result=await run();
-  assert.equal(result.goalStatus,'completed');
-  const order=await events();
-  assert.deepEqual(order.map(s=>s.split(' ')[0]),['start','start','end','end','join']);
+  const {job,record,dir,projectPath}=await fixture(t);
+  const order=[];
+  await record(job.run,dir,{stage:'bom',parts:parts.slice(0,2)});
+  const workers=createStudioWorkers({dir,assertCurrent(){},log(){},async invoke({env,partId,folder,convId}) {
+    if (env.MORPHOGEM_AGENT_ROLE==='audit') {
+      assert.equal(convId,'');
+      if (!env.MORPHOGEM_BLIND_CRITIC) return {response:'reviewed'};
+      const {execFileSync}=await import('node:child_process');
+      const {findVisionPython}=await import('../server-blender.mjs');
+      const py=await findVisionPython();
+      const code=execFileSync(py,['-c','import sys,numpy as np;from PIL import Image;from atomic_blender_mcp.agent_critic_board import DIGITS;im=np.asarray(Image.open("critic_sheet.png").convert("RGB"));w=im.shape[1];print("".join(str(DIGITS.index(tuple(sum((16>>c) for c in range(5) if int(im[26+r*6+2,w-260+i*40+c*6+2].sum())<200) for r in range(7)))) for i in range(6)))'],{cwd:folder,env:{...process.env,PYTHONPATH:process.cwd()},encoding:'utf8'}).trim();
+      return {response:JSON.stringify({proof:code,rubric:{shape:9,volume:9,palette:9,placement:9,response:9,relief:9,clean:9},defects:[],summary:'ok'})};
+    }
+    const run=env.MORPHOGEM_AGENT_RUN;
+    const current=await readSelection(folder);
+    if (current.stage==='clay') await agentCommand(dir,run,'build','coloring',partId);
+    else if (current.stage==='coloring') {
+      await agentCommand(dir,run,'material');
+      order.push('end');
+    } else {
+      order.push('start');
+      await record(run,folder,{stage:'part_design',partId,partName:partId,images:{design:'image.png'}});
+      await record(run,folder,{stage:'part_views',partId,partName:partId,
+        images:{front:'image.png',back:'image.png',left:'image.png',right:'image.png'}});
+      await fs.writeFile(path.join(folder,'build.py'),'bpy.ops.mesh.primitive_cube_add(size=1)');
+      await agentCommand(dir,run,'build','clay',partId);
+    }
+    return {response:'built',conversationId:partId};
+  }});
+  const batch=await runStudio(dir,job,workers);
+  const join=JSON.parse(await fs.readFile(path.join(dir,'join.json'),'utf8'));
+  join.parts[1].position=[1,0,0];
+  assert.equal((await job.fanOut(batch,join.parts)).phase,'join');
+  order.push('join');
+  await fs.writeFile(path.join(dir,'join.json'),JSON.stringify(join));
+  await agentCommand(dir,job.run,'assemble','join.json');
+  await agentCommand(dir,job.run,'final');
+  const delivery=await observeDelivery(job,projectPath);
+  await delivery.publish();
+  assert.deepEqual(order,['start','start','end','end','join']);
   const final=await checkpoint(dir,(await readSelection(dir)).id);
   assert.equal(final.stage,'final');assert.equal(final.components.length,2);
   const assembly=await checkpoint(dir,final.parent);
@@ -485,6 +639,7 @@ test('view gate rechecks repairs, caps redraws at two, and keeps the blind clay 
   await record(job.run,dir,{stage:'bom',parts:parts.slice(0,2)});
   const turns={p0:0,p1:0};
   let p0ClayAttempts=0;
+  const clay=[];
   const workers=createStudioWorkers({dir,assertCurrent(){},log(){},async invoke({env,partId,folder,prompt}) {
     if (env.MORPHOGEM_AGENT_ROLE==='audit') {
       if (partId==='p0' && prompt.includes('(clay)') && p0ClayAttempts===1) {
@@ -501,15 +656,9 @@ test('view gate rechecks repairs, caps redraws at two, and keeps the blind clay 
     const run=env.MORPHOGEM_AGENT_RUN;
     const n=++turns[partId];
     const build=async (stage,score)=>{
-      const id=randomUUID(), output=path.join(dir,id), parent=(await readSelection(folder)).id;
-      const mesh=Buffer.alloc(80),hash=b=>createHash('sha256').update(b).digest('hex');
-      mesh.write('Kaydara FBX Binary  \0'); mesh.writeUInt32LE(7400,23);
-      await fs.mkdir(output);
-      await fs.writeFile(path.join(output,'model.fbx'),mesh);
-      await fs.writeFile(path.join(output,'build.py'),'# mock '+n);
-      await fs.writeFile(path.join(output,'receipt.json'),JSON.stringify({id,parent,partId,createdBy:run,stage,score,
-        faces:6,sha256:hash(mesh),resources:{'build.py':hash('# mock '+n)}}));
-      await agentCommand(dir,run,'select',id);
+      const asset=await mockMesh(dir,run,(await readSelection(folder)).id,partId,stage,score);
+      await agentCommand(dir,run,'select',asset.id);
+      return asset;
     };
     if (partId==='p0') {
       if (n===1) await record(run,folder,{stage:'part_design',partId,partName:partId,images:{design:'image.png'}});
@@ -524,17 +673,18 @@ test('view gate rechecks repairs, caps redraws at two, and keeps the blind clay 
         const gateDir=path.join(dir,'view-gates',pv.id);
         await fs.mkdir(gateDir,{recursive:true});
         await fs.writeFile(path.join(gateDir,'view_gate.json'),JSON.stringify({
-          schema_version:1,needs_view_repair:true,repair_views:['top'],closure_error_pct:31.5-n,
+          schema_version:1,views:{front:{geometry:'trusted'},left:{geometry:'trusted'},top:{geometry:'rejected'}},
+          needs_view_repair:true,repair_views:['top'],closure_error_pct:31.5-n,
           trusted_geometry_views:['front','left'],warnings:[n===2?'top: top_oblique_perspective':'top: orthographic_closure_conflict'],
         }));
       } else if (n===5) {
         assert.ok(prompt.includes('trusted_geometry_views=["front","left"]'));
         p0ClayAttempts++;
-        await build('clay',92); // High numeric silhouette score, but blind 3D shape audit will veto it!
+        clay.push(await build('clay',92)); // High numeric silhouette score, but blind 3D shape audit will veto it!
       } else if (n===6) {
         p0ClayAttempts++;
         assert.match(prompt,/Blind 3D shape veto/);
-        await build('clay',93); // Volumetric repair passes both numeric and blind 3D shape audit!
+        clay.push(await build('clay',93)); // Volumetric repair passes both numeric and blind 3D shape audit!
       } else if (n===7) await build('coloring',90);
       else if (n===8) await build('material',91);
     } else {
@@ -544,8 +694,12 @@ test('view gate rechecks repairs, caps redraws at two, and keeps the blind clay 
     }
     return {conversationId:partId,response:'ok'};
   }});
-  const batch=await job.fanOut(workers.work,()=>{},workers.audited);
+  const batch=await runStudio(dir,job,workers);
   assert.equal(batch.assemble,true);
   assert.deepEqual(turns,{p0:8,p1:5});
   assert.equal(p0ClayAttempts,2);
+  assert.equal(batch.parts.find(p=>p.partId==='p0').viewRepairCount,2);
+  const vetoes=await Promise.all(clay.map(r=>fs.readFile(path.join(dir,'audit-'+r.id+'.json'),'utf8').then(JSON.parse)));
+  assert.deepEqual(vetoes.map(a=>a.shapeVeto),[true,false]);
+  assert.equal((await job.fanOut(batch)).phase,'join');
 });

@@ -31,7 +31,7 @@ test('library selection keeps legacy state, separates custom sessions and refuse
 test('confirmed quit hides immediately, closes views before windows and resumes updater quit once', async () => {
   const source = fs.readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8');
   const app = new EventEmitter(), events = [];
-  const tasks = Promise.withResolvers();
+  const tasks = Promise.withResolvers(), pi = Promise.withResolvers();
   app.quit = () => events.push('quit');
   const view = name => ({webContents:{isDestroyed:()=>false, close:options=>{
     assert.equal(options.waitForBeforeUnload, false);
@@ -43,6 +43,7 @@ test('confirmed quit hides immediately, closes views before windows and resumes 
     workbenchView:view('workbench'), toolbarView:view('toolbar'), tripoView:view('tripo'),
     tabFocusImmediate:null, tripoSuspendTimer:null, statusPollTimer:null, updateRecheckTimer:null,
     savedNoticeTimer:null, googleHintTimer:null, tripoDaemon:null,
+    piHost:{close:()=>{events.push('pi');return pi.promise;}},
     workbenchSrv:{agyMgr:{close:()=>tasks.promise}, server:{close:cb=>cb(), closeAllConnections:()=>events.push('disconnect')}},
     BaseWindow:{getAllWindows:()=>['main','popup'].map(name=>({isDestroyed:()=>false,
       hide:name === 'main' ? ()=>events.push('hide') : undefined, destroy:()=>events.push(name)}))},
@@ -52,11 +53,14 @@ test('confirmed quit hides immediately, closes views before windows and resumes 
   quit(); quit();
   await new Promise(setImmediate);
   assert.deepEqual(delays, [3500]);
-  assert.deepEqual(events, ['prevent','hide','disconnect','prevent']);
+  assert.deepEqual(events, ['prevent','hide','pi','disconnect','prevent']);
   tasks.resolve();
   await new Promise(setImmediate);
+  assert.ok(!events.includes('quit'), 'quit must wait for piHost shutdown');
+  pi.resolve();
+  await new Promise(setImmediate);
   quit();
-  assert.deepEqual(events, ['prevent','hide','disconnect','prevent','workbench','toolbar','tripo','main','popup','quit']);
+  assert.deepEqual(events, ['prevent','hide','pi','disconnect','prevent','workbench','toolbar','tripo','main','popup','quit']);
 });
 
 test('Tripo shutdown drops idle and active connections even when disconnect stalls', async () => {

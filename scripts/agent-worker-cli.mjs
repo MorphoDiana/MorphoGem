@@ -1,3 +1,4 @@
+import {guard} from './master-schema.mjs';
 import {agentInvocation} from '../server-agent-config.mjs';
 
 // Never let a saved ID become a CLI flag or a moving selector (Gemini latest/index).
@@ -31,7 +32,10 @@ function parseResult(text, field) {
   return {response:result[field].trim(),conversationId:sessionId(result.session_id)};
 }
 
-export function workerInvocation(agent, prompt, {convId = '', audit = false, workspace} = {}) {
+// Controlled roles never enter the legacy node-graph argument builder.
+export function workerInvocation(agent,prompt,options={}) {
+  if (options.role!==undefined) return roleInvocation(agent,prompt,options);
+  const {convId='',audit=false,workspace}=options;
   const resume = audit ? '' : sessionId(convId);
   const model = agent.model ? ['--model',agent.model] : [];
   const addDir = workspace ? ['--add-dir',workspace] : [];
@@ -63,5 +67,58 @@ export function workerInvocation(agent, prompt, {convId = '', audit = false, wor
     const result = agent.id === 'codex' ? parseCodex(text) : parseResult(text,agent.id === 'claude' ? 'result' : 'response');
     if (audit) result.conversationId = '';
     return result;
+  }};
+}
+
+function roleInvocation({id,model},prompt,{role,mcpBinding,sessionPolicy='fresh',tempDir}) {
+  const audit=['audit','blind_audit'].includes(role);
+  guard((audit || ['builder','scheduler'].includes(role)) && sessionPolicy==='fresh' &&
+    (audit?!mcpBinding:!!mcpBinding) && typeof model==='string' && /^[^\s-][^\x00-\x1f]{0,199}$/.test(model),'RUNTIME_INCOMPATIBLE');
+  const servers=audit?{}:{morphogem:{command:mcpBinding.command,args:mcpBinding.args}};
+  const config=JSON.stringify({mcpServers:servers});
+  const base=['--model',model];
+  let args,stdin=prompt;
+  // Templates are candidates only. A matching observed inventory and negative
+  // calls are mandatory, even for clients with a read-only or plan mode.
+  switch (id) {
+    case 'antigravity':
+      args=[...base,'--input-format','stream-json','--output-format','stream-json','--mcp-config',config];
+      stdin=JSON.stringify({type:'user',message:{role:'user',content:prompt}})+'\n';
+      break;
+    case 'codex': {
+      const server=servers.morphogem;
+      const cli=server?['-c','mcp_servers.morphogem.command='+JSON.stringify(server.command),
+        '-c','mcp_servers.morphogem.args='+JSON.stringify(server.args),
+        '-c','mcp_servers.morphogem.env_vars=["MG_PIPE","MG_CAP"]']:[];
+      args=['exec','--ephemeral','--json','--skip-git-repo-check','--sandbox','read-only',
+        '--ignore-user-config','--disable','shell_tool','--disable','plugins',...cli,...base,'-'];
+      break;
+    }
+    case 'claude':
+      args=['-p','--output-format','json','--input-format','stream-json','--no-session-persistence',
+        '--strict-mcp-config','--mcp-config',config,'--tools','','--disable-slash-commands','--permission-mode','dontAsk',...base];
+      stdin=JSON.stringify({type:'user',message:{role:'user',content:prompt}})+'\n';
+      break;
+    case 'gemini':
+      args=[...base,'--output-format','json','--extensions','none','--allowed-mcp-server-names',
+        audit?'none':'morphogem','--prompt','-'];
+      break;
+    case 'dsh':
+      args=['--headless','--output-format','json','--no-history','--no-tools','--mcp-config',config,...base];
+      break;
+    default: guard(false,'RUNTIME_INCOMPATIBLE');
+  }
+  const systemSettings=id==='gemini'?JSON.stringify({mcpServers:servers,tools:{core:[]},
+    hooksConfig:{enabled:false},context:{fileName:[]}}):null;
+  return {args,stdin,tempDir,systemSettings,parse(stdout) {
+    const raw=stdout.trim();
+    const events=raw.split('\n').map(line=>JSON.parse(line));
+    guard(!events.some(e=>e.error || e.is_error || /tool|command|failed/.test(e.type) ||
+      e.item && !['agent_message','reasoning'].includes(e.item.type)),'RUNTIME_INCOMPATIBLE');
+    const final=events.at(-1);
+    const response=id==='codex'?parseCodex(raw).response:id==='antigravity'&&final.result?.status==='SUCCESS'?
+      final.result.response:final.result??final.response;
+    const usage=final.usage??final.stats?.tokens;
+    return {response,usage,conversationId:''};
   }};
 }

@@ -1,8 +1,9 @@
 // Version provenance is independent of the compact layout. Never trust a list
 // of downstream IDs or a filesystem path supplied by the renderer.
+import {digest,guard} from './master-schema.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {artifactCheckpoint, isRolledBackCheckpoint, readRolledBackSet, validateArtifactMetadata} from './agent-artifacts.mjs';
+import {artifactCheckpoint, isRolledBackCheckpoint, readRolledBackSet, validateArtifactMetadata, normalizePlacementScale} from './agent-artifacts.mjs';
 export {isRolledBackCheckpoint, readRolledBackSet};
 
 export const artifactStages = ['bom','whole_views','part_design','part_views'];
@@ -69,6 +70,162 @@ const hasArtifactCrypto = rec => Boolean(
     Object.hasOwn(rec, 'fingerprint') || Object.hasOwn(rec, 'resources'))
 );
 
+// Ledger bindings are task-local. A physical receipt and its parent edges never
+// move when another plan is allowed to use the same head.
+export const bindingKey=(part,stage)=>(part || 'root')+':'+stage;
+const valid=ok=>guard(ok,'LINEAGE_INVALID');
+const getPart=(s,id)=>s.bom?.parts.find(p=>p.id===id);
+export function boundHead(s,part,stage) {
+  const id=s.bindings[bindingKey(part,stage)];
+  if (!id) return;
+  const h=s.heads[id];
+  valid(h?.id===id && h.stage===stage && (h.partId||null)===(part||null));
+  return h;
+}
+
+function dependencies(s,part,stage) {
+  const p=getPart(s,part);
+  const route=s.plan.routes[part], index=route?.indexOf(stage);
+  const refs=[];
+  function requireHead(id,k) {
+    const h=boundHead(s,id,k);
+    valid(h?.passed && !h.hardVeto && s.audits[h.id]==='passed');
+    refs.push([id,k,h.id,h.digest,s.auditRefs?.[h.id]??null]);
+  }
+  if (stage==='assembly' || stage==='final') {
+    if (stage==='final' && s.plan.partIds.length>1) requireHead(null,'assembly');
+    else for (const id of [...s.plan.partIds].sort()) requireHead(id,s.plan.routes[id].at(-1));
+  } else if (stage!=='whole_views') {
+    valid(p?.surfaceType && index>=0 && s.plan.partIds.includes(part) &&
+      partStageSequence(p,s.settings).includes(stage));
+    if (index) requireHead(part,route[index-1]);
+    else if (s.plan.wholeViews==='required') requireHead(null,'whole_views');
+    if (p.mirrorOf) requireHead(p.mirrorOf,stage);
+    else if (allMeshStages.includes(stage) && route[index-1]!=='part_views') requireHead(part,'part_views');
+  } else valid(s.plan.wholeViews==='required');
+  return refs;
+}
+
+// The builder receives the description in preference to the display name.
+// Do not include placement in local coordinates, or a downstream paint mode
+// in the clay recipe. Unknown model settings are compared conservatively.
+export function bindingProof(s,h,origin=s.activeBomId) {
+  const {stage,partId:part=null}=h, p=getPart(s,part);
+  const {hardSurfaceColoring,concurrency,maxIterations,parts,lowPoly,automatic,lowFaces,
+    clayThreshold,coloringThreshold,materialThreshold,...model}=s.settings;
+  const geometry=x=>[x.id,x.description || x.name,x.dimensions??null,x.size??null,x.relativeSize??null,
+    x.mountBase??null,x.mirrorOf??null,x.mirrorOf?x.mirrorAxis??'x':null];
+  const layout=s.bom.parts.map(geometry).sort(([a],[b])=>a.localeCompare(b));
+  const interfaces=layout.filter(([id,,,,,mount])=>id!==part && (mount===part || id===p?.mountBase));
+  const semanticDigest=digest([s.semanticDigest,s.bom.dimensions??null,s.bom.summary??'',stage,
+    p?[geometry(p),interfaces]:layout,
+    stage==='assembly'||stage==='final'?layout.map(([id])=>getPart(s,id).placement??null):null,
+    allMeshStages.includes(stage)?[p.surfaceType,model,['clay','tripo_mesh'].includes(stage)?null:hardSurfaceColoring??'tripo']:null,
+    s.strategies[bindingKey(part,stage)]??'',s.skillVersions??[],s.proportionStamp??'keep']);
+  const refs=dependencies(s,part,stage);
+  const source=refs.find(([id,k])=>id===part || k==='whole_views');
+  if (source && part) origin=s.bindingProofs?.[source[2]]?.origin??origin;
+  return {origin,baseHash:s.heads[origin]?.digest??null,semanticDigest,refs,
+    dependencyDigest:digest([s.projectId,s.workspaceKey,s.inputVersion,s.inputDigest,semanticDigest,
+      h.id,h.digest,refs,s.auditRefs?.[h.id]??null])};
+}
+
+export function assertBindingProof(s,h) {
+  const proof=s.bindingProofs?.[h.id];
+  valid(proof?.baseHash && s.heads[proof.origin]?.stage==='bom' &&
+    digest(proof)===digest(bindingProof(s,h,proof.origin)));
+  return proof;
+}
+
+export async function resolveEffectiveBom(ctx,headId) {
+  const {state:s,dir}=ctx;
+  if (!s) {
+    const base=ctx.base??await readReceipt(dir,headId);
+    if (headId) valid(base.id===headId);
+    if (['bom','whole_views'].includes(base.stage)) return resolveUpstreamBomForRoute(dir,base);
+    const {findSingleLineageBom}=await import('./agent-quality.mjs');
+    const lineage=await findSingleLineageBom(dir,base,{excludeId:base.mirroredFrom});
+    valid(lineage.ok);
+    return lineage.bom;
+  }
+  valid(s.bom?.id===s.activeBomId && s.inputVersion && s.workspaceKey===path.basename(dir));
+  const active=await artifactCheckpoint(dir,s.activeBomId);
+  valid(active.sha256===s.bom.sha256 && digest(active.parts)===digest(s.bom.parts));
+  let original=active;
+  if (headId && headId!==active.id) {
+    const h=s.heads[headId];
+    valid(h && boundHead(s,h.partId,h.stage)?.id===h.id);
+    const proof=assertBindingProof(s,h);
+    if (proof.origin!==active.id) original=await artifactCheckpoint(dir,proof.origin);
+    valid(original.stage==='bom' && original.sha256===proof.baseHash);
+  }
+  return {...active,originalId:original.id,verified:true,sourceHash:original.sha256,readOnly:active.parts.some(p=>!p.surfaceType)};
+}
+
+export async function resolveActiveBinding(ctx,partId,stage) {
+  const {state:s,dir}=ctx;
+  const h=stage==='bom'?s.heads[s.activeBomId]:boundHead(s,partId,stage);
+  valid(h && !h.hardVeto && !h.pendingStages?.length && !h.needsReview);
+  const cache=ctx.cache??new Map();
+  const key=digest([s.projectId,s.taskId,s.inputVersion,s.planId,s.activeBomId,s.epoch,s.revision,h.id,!!ctx.allowMissing]);
+  if (cache.has(key)) return cache.get(key);
+  const bom=await resolveEffectiveBom(ctx,h.id);
+  if (stage!=='bom') {
+    for (const [part,k] of assertBindingProof(s,h).refs) {
+      valid((await resolveActiveBinding({...ctx,cache},part,k)).production);
+    }
+  }
+  const read=ctx.read??(await import('../server-blender-agent.mjs')).readBoundCheckpoint;
+  const {a,r,q,gate}=await read(s,h,{dir,allowMissing:!!ctx.allowMissing});
+  const production=!bom.readOnly && h.passed && q.passed && (stage==='bom'||s.audits[h.id]==='passed');
+  const result={head:h,asset:a,receipt:r,bom,gate,quality:q,viewable:true,
+    auditOnly:!!q.missingAudit && !q.hardVeto,production};
+  if (!ctx.allowMissing) valid(production);
+  cache.set(key,result);
+  return result;
+}
+
+export async function resolveEffectiveViews(ctx,partId,stage) {
+  const {dir,state:s}=ctx;
+  if (s) {
+    const read=(part,k)=>resolveActiveBinding(ctx,part,k);
+    const mirror=getPart(s,partId)?.mirrorOf, source=mirror || partId;
+    const whole=s.plan.wholeViews==='required'?(await read(null,'whole_views')).asset:null;
+    if (!partId || stage==='part_design') return {whole};
+    const design=(await read(source,'part_design')).asset;
+    if (stage==='part_views' && !boundHead(s,source,'part_views')) return {whole,design};
+    const views=(await read(source,'part_views')).asset;
+    const mesh=allMeshStages.includes(stage) && boundHead(s,partId,stage);
+    if (mesh?.passed) await read(partId,stage);
+    return {whole,design,views};
+  }
+  // Explicit historical selection. Follow only the selected branch, including
+  // same-part clay revisions. No lookup by creation time or display name.
+  let cursor=ctx.base;
+  const seen=new Set(), result={};
+  while (cursor) {
+    valid(!seen.has(cursor.id) && seen.size<MAX_LINEAGE_NODES);
+    seen.add(cursor.id);
+    if (cursor.stage==='bom') {result.bom=cursor;break;}
+    if (cursor.stage==='whole_views') {result.whole=await artifactCheckpoint(dir,cursor.id);break;}
+    valid(cursor.partId===partId);
+    if (cursor.stage==='part_views') {
+      result.views=await artifactCheckpoint(dir,cursor.id);
+      valid(!ctx.base.viewId || ctx.base.viewId===cursor.id);
+      if (ctx.viewsOnly) break;
+    } else if (cursor.stage==='part_design') result.design=await artifactCheckpoint(dir,cursor.id);
+    else valid(allMeshStages.includes(cursor.stage));
+    if (!cursor.parent) break;
+    cursor=await readReceipt(dir,cursor.parent);
+  }
+  return result;
+}
+
+export async function collectProtectedCheckpoints(ctx) {
+  const graph=await import('./blender-agent.mjs');
+  return graph.collectProtectedCheckpoints(ctx);
+}
+
 async function resolveUpstreamBomForRoute(dir, base) {
   if (!base || !['bom', 'whole_views'].includes(base.stage)) return null;
   const memo = new Map();
@@ -112,11 +269,11 @@ async function resolveUpstreamBomForRoute(dir, base) {
       const pIds = extractParentIds(anc, {excludeId: skipMirror});
       let nextSigned = expectSigned;
       if (artifactStages.includes(anc.stage)) {
-        try { validateArtifactMetadata(anc); } catch { throw Error('Invalid BOM checkpoint'); }
         const ancSigned = Boolean(expectSigned || hasArtifactCrypto(anc));
         if (dir && ancSigned) {
           try { await artifactCheckpoint(dir, anc.id, artifactMemo); } catch { throw Error('Invalid BOM checkpoint'); }
         }
+        try { validateArtifactMetadata(anc); } catch { throw Error('Invalid BOM checkpoint'); }
         nextSigned = ancSigned;
       }
       let maxChildDepth = 0;
@@ -149,11 +306,11 @@ async function resolveUpstreamBomForRoute(dir, base) {
     try {
       let signedHere = false;
       if (artifactStages.includes(rec.stage)) {
-        try { validateArtifactMetadata(rec); } catch { throw Error('Invalid BOM checkpoint'); }
         if (dir && hasArtifactCrypto(rec)) {
           try { await artifactCheckpoint(dir, rec.id, artifactMemo); } catch { throw Error('Invalid BOM checkpoint'); }
           signedHere = true;
         }
+        try { validateArtifactMetadata(rec); } catch { throw Error('Invalid BOM checkpoint'); }
       }
       if (rec.stage === 'bom') {
         const ancIds = dir ? extractParentIds(rec) : [];
@@ -196,12 +353,20 @@ async function resolveUpstreamBomForRoute(dir, base) {
 
 // Find the latest real assembly descending from THIS version, then freeze its
 // sibling inputs. An earlier revision on a different fork is not a substitute.
-export async function resolveRoute(dir,spec,base) {
+export async function resolveRoute(dir,spec,base,ctx) {
+  if (ctx?.state) {
+    const {state:s}=ctx;
+    valid((await resolveActiveBinding(ctx,base.partId,base.stage)).head.id===base.id);
+    if (base.partId) {
+      const route=s.plan.routes[base.partId],i=route.indexOf(base.stage);
+      valid(i>=0 && spec.sequence.every((k,n)=>route[i+n]===k));
+    }
+  }
   if (base.mirroredFrom && uuid.test(base.mirroredFrom)) {
     throw Error('镜像派生件只读，请选中主侧源部件修订后自动同步镜像 / Derived mirrored checkpoints are read-only; refine the primary source part instead.');
   }
   const globalSource = ['bom','whole_views'].includes(base.stage);
-  const bomRec = globalSource ? await resolveUpstreamBomForRoute(dir, base) : null;
+  const bomRec = globalSource ? await resolveEffectiveBom(ctx??{dir,base},base.id) : null;
   if (globalSource && spec.partId) {
     const mirrorTarget = Array.isArray(bomRec?.parts)
       ? bomRec.parts.find(p => p?.id === spec.partId)?.mirrorOf
@@ -216,8 +381,11 @@ export async function resolveRoute(dir,spec,base) {
   spec.partName = base.partName || bomParts.find(p=>p?.id===spec.partId)?.name || '';
   if (base.stage !== spec.sequence[0]) throw Error('Checkpoint stage mismatch / 版本阶段不匹配');
   if (spec.sequence.length === 1 && base.stage !== 'assembly') return;
-  const all = await listReceipts(dir);
+  const all = ctx?.state ? await Promise.all(Object.values(ctx.state.bindings).map(id=>readReceipt(dir,id))) : await listReceipts(dir);
   const reachable = new Set([base.id]);
+  if (ctx?.state && globalSource) for (const r of all) {
+    if (!spec.partId || !r.partId || r.partId===spec.partId) reachable.add(r.id);
+  }
   for (let changed = true; changed;) {
     changed = false;
     for (const item of all) {
@@ -399,7 +567,9 @@ export async function verifyAssemblyMirrorConsistency(components, loadReceipt) {
   return {ok: true, reason: '', failedPart: null};
 }
 
-export async function assemblyConfig({draftDir,branch,current,name,load,lineage=[],expected,mirrorOverrides=null}) {
+export async function assemblyConfig({draftDir,branch,current,name,load,lineage=[],expected,mirrorOverrides=null,ctx}) {
+  if (ctx?.state) expected=await Promise.all(ctx.state.plan.partIds.map(async partId=>({partId,
+    headId:(await resolveActiveBinding(ctx,partId,ctx.state.plan.routes[partId].at(-1))).head.id})));
   const manifest = name ? await readManifest(draftDir,name) : null;
   let parts = manifest?.parts;
   const old = branch?.components;
@@ -427,7 +597,7 @@ export async function assemblyConfig({draftDir,branch,current,name,load,lineage=
     if (!allMeshStages.includes(asset.stage) || !asset.partId || seen.has(asset.partId) || (p.partId && p.partId!==asset.partId)) throw Error('Assembly requires unique, verified part models');
     seen.add(asset.partId);
     loadedById.set(asset.id, asset);
-    const position = p.position ?? [0,0,0], rotation = p.rotation ?? [0,0,0], scale = p.scale ?? 1;
+    const position = p.position ?? [0,0,0], rotation = p.rotation ?? [0,0,0], scale = normalizePlacementScale(p.scale);
     if (![position,rotation].every(v=>Array.isArray(v) && v.length===3 && v.every(n=>Number.isFinite(n) && Math.abs(n)<=10000)) || !Number.isFinite(scale) || scale<=0 || scale>1000) throw Error('Invalid placement');
     const component = {id:asset.id,partId:asset.partId,partName:asset.partName || asset.partId,position,rotation,scale};
     components.push(component);

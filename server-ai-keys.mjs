@@ -3,6 +3,7 @@ import {createCipheriv, createDecipheriv, randomBytes, randomUUID} from 'node:cr
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+import {digest,guard,parseFrame} from './scripts/master-schema.mjs';
 import {resolveSettingsFilePath} from './server-blender.mjs';
 
 const protocols = {
@@ -178,11 +179,12 @@ function listing(state) {
       id, name, capability, protocol, baseUrl, model, enabled, ...info,
       shortName: name.slice(0, 24), kind: ({dialogue: 'llm', model3d: '3d'})[capability] ?? capability,
       builtin: !!spec, defaultBaseUrl: spec?.baseUrl ?? baseUrl, defaultModel: spec?.model ?? model,
-      configured: !!baseUrl && (info.requiresKey ? !!p.sealed : state.entries.includes(p)),
+      ...(p.pendingKey && {pendingKey:true}),
+      configured: !p.pendingKey && !!baseUrl && (info.requiresKey ? !!p.sealed : state.entries.includes(p)),
       maskedKey: p.sealed ? '••••••••' : null, cachedModels: p.cachedModels ?? [], hint: '',
     };
   });
-  const ready = providers.filter(p => p.capability === 'dialogue' && p.enabled && p.configured);
+  const ready = providers.filter(p => ['dialogue','multimodal'].includes(p.capability) && p.enabled && p.configured);
   const activeLlm = ready.find(p => p.id === state.activeLlm)?.id ?? ready[0]?.id ?? null;
   for (const p of providers) p.isActive = p.id === activeLlm;
   return {providers, templates: structuredClone(templates), activeLlm};
@@ -204,7 +206,7 @@ function draft(state, body) {
   check(name && typeof enabled === 'boolean' && typeof (body.makeActive ?? false) === 'boolean');
   const key = text(body.apiKey ?? '', 4096);
   check(!key || /^[!-~]{4,4096}$/.test(key), '密钥格式无效');
-  const provider = {id, name, capability, protocol, baseUrl, model, enabled};
+  const provider = {id, name, capability, protocol, baseUrl, model, enabled, revision:randomUUID()};
   if (!key && old?.sealed) {
     check(binding(old) === binding(provider), '更换地址或协议时须重新填写密钥，或先删除原配置');
     provider.sealed = old.sealed;
@@ -290,7 +292,7 @@ export async function aiKeys(action, body = {}) {
         const index = state.entries.findIndex(p => p.id === provider.id);
         if (index < 0) state.entries.push(provider);
         else state.entries[index] = provider;
-        if (body.makeActive && provider.capability === 'dialogue') state.activeLlm = provider.id;
+        if (body.makeActive && ['dialogue','multimodal'].includes(provider.capability)) state.activeLlm = provider.id;
       });
     }
     check(action === 'models' || action === 'test', '未知渠道操作');
@@ -316,10 +318,248 @@ export async function getProviderSecret(id) {
   try {
     const file = storePath();
     const p = (await load(file)).entries.find(entry => entry.id === id);
-    if (!p || (!p.sealed && keyInfo(p.protocol).requiresKey)) return null;
+    if (!p || p.pendingKey || (!p.sealed && keyInfo(p.protocol).requiresKey)) return null;
     const {protocol, baseUrl, model, enabled, capability} = p;
-    return {protocol, baseUrl, model, enabled, capability, apiKey: await unseal(file, p)};
+    return {protocol, baseUrl, model, enabled, capability, revision:p.revision??digest(p.sealed??id), apiKey: await unseal(file, p)};
   } catch {
     throw new Error('无法读取渠道密钥');
   }
+}
+
+// Group files only carry public endpoint metadata. Never retarget a credential.
+// A duplicate is a new disabled profile, even if the original is a built-in.
+export async function importChannels(rows) {
+  const ids=new Map();
+  await update(storePath(),state=>{
+    for (const row of rows) {
+      const {name,capability,protocol,baseUrl,model}=row;
+      const {provider}=draft(state,{name,capability,protocol,baseUrl,model,enabled:false});
+      state.entries.push({...provider,pendingKey:true});
+      ids.set(row.id??row.name,provider.id);
+    }
+  });
+  return ids;
+}
+
+const requireProvider=ok=>guard(ok,'PROVIDER_UNAVAILABLE');
+export function modelEndpoint({protocol,baseUrl,model}) {
+  const base=endpoint(baseUrl);
+  const url=new URL(base);
+  requireProvider(url.protocol==='https:' || protocol==='ollama' && ['127.0.0.1','[::1]','localhost'].includes(url.hostname));
+  const versioned=/\/v\d+[\w.-]*$/i.test(url.pathname);
+  if(protocol==='gemini') {
+    requireProvider(/^[a-z0-9][\w.-]*$/i.test(model));
+    return base+(versioned?'':'/v1beta')+'/models/'+model+':generateContent';
+  }
+  const suffix=protocol==='anthropic'?'/messages':'/chat/completions';
+  if(base.endsWith(suffix)) return base;
+  return base+(versioned?'':'/v1')+suffix;
+}
+
+// Host accounting rates (micros). Bound text by the UTF-8 request size
+// without base64 payloads. Images have a separate token and fee allowance.
+const outputLimit=8192;
+const price=(input,output,images)=>10*input+40*output+50000*images;
+function requestBound(payload,images,free) {
+  const bytes=Buffer.byteLength(payload);
+  const input=bytes-images.reduce((n,b)=>n+b.data.length,0)+1024+2048*images.length;
+  return {bytes,images:images.length,tokens:input+outputLimit,
+    costMicros:free?0:price(input,outputLimit,images.length)};
+}
+
+function protocolBody({protocol,model},prompt,messages,tools) {
+  const claude=protocol==='anthropic',google=protocol==='gemini';
+  const content=b=>{
+    if(b.type==='text') return google?{text:b.text}:{type:'text',text:b.text};
+    requireProvider(b.type==='image' && ['image/png','image/jpeg','image/webp'].includes(b.mimeType) &&
+      typeof b.data==='string' && /^[A-Za-z0-9+/]+=*$/.test(b.data));
+    if(claude) return {type:'image',source:{type:'base64',media_type:b.mimeType,data:b.data}};
+    if(google) return {inlineData:{mimeType:b.mimeType,data:b.data}};
+    return {type:'image_url',image_url:{url:'data:'+b.mimeType+';base64,'+b.data}};
+  };
+  const defs=tools.map(({name,inputSchema})=>({name,parameters:inputSchema}));
+  if(google) return {generationConfig:{maxOutputTokens:outputLimit},
+    ...(prompt && {systemInstruction:{parts:[{text:prompt}]}}),
+    contents:messages.map(m=>({role:m.role==='assistant'?'model':'user',parts:m.role==='toolResult'?
+      [{functionResponse:{name:m.toolName,response:JSON.parse(m.content[0].text)}},...m.content.slice(1).map(content)]:
+      m.content.map(b=>b.type==='toolCall'?{functionCall:{name:b.name,args:b.arguments},...(b.signature&&{thoughtSignature:b.signature})}:content(b))})),
+    ...(tools.length && {tools:[{functionDeclarations:defs}]})};
+  if(claude) return {model,max_tokens:outputLimit,...(prompt && {system:prompt}),
+    messages:messages.map(m=>m.role==='toolResult'?{role:'user',content:[{type:'tool_result',tool_use_id:m.toolCallId,
+      content:m.content.map(content)}]}:{role:m.role,content:m.content.map(b=>b.type==='toolCall'?
+      {type:'tool_use',id:b.id,name:b.name,input:b.arguments}:content(b))}),
+    ...(tools.length && {tools:defs.map(d=>({name:d.name,input_schema:d.parameters}))})};
+  // Ollama exposes the OpenAI-compatible streaming API on its configured /v1 route.
+  const mapped=prompt?[{role:'system',content:prompt}]:[];
+  for(const m of messages) {
+    if(m.role==='toolResult') {
+      mapped.push({role:'tool',tool_call_id:m.toolCallId,content:m.content[0].text});
+      if(m.content.length>1) mapped.push({role:'user',content:m.content.slice(1).map(content)});
+    } else if(m.role==='assistant') {
+      const calls=m.content.filter(b=>b.type==='toolCall').map(b=>({type:'function',id:b.id,
+        function:{name:b.name,arguments:JSON.stringify(b.arguments)}}));
+      mapped.push({role:'assistant',content:m.content.filter(b=>b.type==='text').map(b=>b.text).join(''),
+        ...(calls.length && {tool_calls:calls})});
+    } else mapped.push({role:'user',content:m.content.map(content)});
+  }
+  return {model,max_tokens:outputLimit,stream:true,stream_options:{include_usage:true},messages:mapped,
+    ...(tools.length && {tools:defs.map(d=>({type:'function',function:d}))})};
+}
+
+async function readModelResponse(response,{model,protocol},tools,key) {
+  const type=response.headers.get('content-type')??'';
+  requireProvider(response.body && /^(application\/json|text\/event-stream)\b/i.test(type));
+  let wire='',size=0;
+  const decoder=new TextDecoder('utf-8',{fatal:true});
+  for await(const chunk of response.body) {
+    requireProvider((size+=chunk.length)<=2*1024*1024);
+    wire+=decoder.decode(chunk,{stream:true});
+  }
+  wire+=decoder.decode();
+  let inputTokens=0,outputTokens=0,costMicros=0,answer='',finish=false;
+  const calls=new Map();
+  const usage=u=>{
+    if(!u) return;
+    inputTokens=u.prompt_tokens??u.input_tokens??u.promptTokenCount??inputTokens;
+    outputTokens=u.completion_tokens??u.output_tokens??u.candidatesTokenCount??outputTokens;
+    costMicros=u.costMicros??u.cost_micros??(u.cost!=null?Math.ceil(u.cost*1e6):costMicros);
+    requireProvider([inputTokens,outputTokens,costMicros].every(n=>Number.isSafeInteger(n)&&n>=0));
+  };
+  const add=(index,id,name,args,signature)=>{
+    requireProvider(Number.isInteger(index) && index>=0 && index<32);
+    const call=calls.get(index)??{id:'',name:'',raw:''};
+    if(id) {
+      requireProvider(typeof id==='string' && (!call.id || call.id===id));
+      call.id=id;
+    }
+    requireProvider(typeof name==='string' && typeof args==='string');
+    call.name+=name;
+    call.raw+=args;
+    if(signature) call.signature=signature;
+    calls.set(index,call);
+  };
+  const parse=raw=>{
+    const r=parseFrame(raw);
+    requireProvider(!r.error && (!r.model || r.model===model) && (!r.modelVersion || r.modelVersion===model));
+    usage(r.usage??r.usageMetadata);
+    if(protocol==='gemini') {
+      const c=r.candidates[0];
+      requireProvider(c.finishReason==='STOP');
+      for(const b of c.content.parts) {
+        if(b.thought) continue;
+        if(b.functionCall) add(calls.size,b.functionCall.id||randomUUID(),b.functionCall.name,JSON.stringify(b.functionCall.args??{}),b.thoughtSignature);
+        else answer+=b.text??'';
+      }
+      finish=true;
+    } else if(protocol==='anthropic') {
+      requireProvider(['end_turn','tool_use','stop_sequence'].includes(r.stop_reason));
+      for(const b of r.content) {
+        if(b.type==='text') answer+=b.text;
+        if(b.type==='tool_use') add(calls.size,b.id,b.name,JSON.stringify(b.input));
+      }
+      finish=true;
+    } else {
+      if(!r.choices?.length && r.usage) return;
+      requireProvider(!finish && r.choices.length===1);
+      const choice=r.choices[0],m=choice.delta??choice.message;
+      requireProvider(m && !m.function_call && !m.refusal && (!choice.index || choice.index===0));
+      if(m.content!=null) {requireProvider(typeof m.content==='string');answer+=m.content;}
+      for(const [i,t] of (m.tool_calls??[]).entries()) {
+        requireProvider(!t.type || t.type==='function');
+        add(t.index??i,t.id,t.function?.name??'',t.function?.arguments??'');
+      }
+      if(choice.finish_reason) {
+        requireProvider(['stop','tool_calls'].includes(choice.finish_reason) && (choice.finish_reason!=='tool_calls'||calls.size));
+        finish=true;
+      }
+    }
+  };
+  if(/^text\/event-stream/i.test(type)) {
+    let done=false;
+    for(const line of wire.split(/\r?\n/)) {
+      if(!line.trim() || line.startsWith(':')) continue;
+      requireProvider(!done && line.startsWith('data:'));
+      const part=line.slice(5).trim();
+      if(part==='[DONE]') done=true;
+      else parse(part);
+    }
+    requireProvider(done);
+  } else parse(wire);
+  requireProvider(finish && (calls.size || answer.trim()) && !/^\s*<(!doctype|html)/i.test(answer));
+  const content=answer?[{type:'text',text:answer}]:[];
+  for(const {id,name,raw,signature} of calls.values()) {
+    const args=parseFrame(raw);
+    requireProvider(id && tools.some(t=>t.name===name) && args && typeof args==='object' && !Array.isArray(args));
+    content.push({type:'toolCall',id,name,arguments:args,...(signature&&{signature})});
+  }
+  requireProvider(new Set([...calls.values()].map(c=>c.id)).size===calls.size);
+  // Check after aggregation and JSON decoding (including split or escaped echoes).
+  function clean(v) {
+    if(typeof v==='string') return !v.includes(key);
+    if(!v || typeof v!=='object') return true;
+    return Object.entries(v).every(([k,item])=>!k.includes(key) && clean(item));
+  }
+  requireProvider(!key || clean(content));
+  return {content,usage:{inputTokens,outputTokens,costMicros}};
+}
+
+// Only the host binds the endpoint, role and credentials. No caller-supplied
+// URLs, headers, fetch options or schemas are accepted across the process port.
+export async function bindProvider({providerId,model},lookup=getProviderSecret) {
+  let p;
+  try { p=await lookup(providerId); } catch {}
+  requireProvider(p?.enabled===true && ['dialogue','multimodal'].includes(p.capability) &&
+    protocols.dialogue.includes(p.protocol) && (p.protocol==='ollama'||p.apiKey));
+  model=text(model||p.model);
+  requireProvider(model && (!p.apiKey || !model.includes(p.apiKey)));
+  const {protocol,baseUrl,capability,revision}=p;
+  const url=modelEndpoint({protocol,baseUrl,model});
+  const fingerprint=digest([providerId,protocol,baseUrl,model,p.model,capability,revision??null]);
+  const profile={providerId,model,protocol,capability,fingerprint};
+  async function request(frame,{tools=[],signal,reserve,allowImages=false,fetchImpl=fetch}={}) {
+    guard(frame?.model===model && Object.keys(frame).every(k=>['model','systemPrompt','messages'].includes(k)),'SCOPE_DENIED');
+    const images=frame.messages.flatMap(m=>m.content.filter(b=>b.type==='image'));
+    guard(!images.length || (capability==='multimodal' && allowImages),'VISION_REQUIRED');
+    const payload=JSON.stringify(protocolBody(profile,frame.systemPrompt,frame.messages,tools));
+    guard(Buffer.byteLength(payload)<=36*1024*1024 && images.length<=8,'BUDGET_EXHAUSTED');
+    const fresh=await bindProvider({providerId,model},lookup);
+    requireProvider(fresh.fingerprint===fingerprint);
+    const key=p.apiKey;
+    const headers={'content-type':'application/json'};
+    if(protocol==='anthropic') Object.assign(headers,{'x-api-key':key,'anthropic-version':'2023-06-01'});
+    else if(protocol==='gemini') headers['x-goog-api-key']=key;
+    else if(key) headers.Authorization='Bearer '+key;
+    signal?.throwIfAborted();
+    const free=protocol==='ollama' && ['127.0.0.1','[::1]','localhost'].includes(new URL(url).hostname);
+    const bound=requestBound(payload,images,free);
+    const permit=await reserve?.({requestId:randomUUID(),model,providerId,...bound});
+    guard(permit && typeof permit.settle==='function','BUDGET_EXHAUSTED');
+    if (permit.maxCostMicros!=null && (!Number.isSafeInteger(permit.maxCostMicros) || permit.maxCostMicros<bound.costMicros)) {
+      await permit.settle({notSent:true});
+      guard(false,'BUDGET_EXHAUSTED');
+    }
+    let outcome={unknown:true};
+    try {
+      const timeout=AbortSignal.timeout(60000);
+      const res=await fetchImpl(url,{method:'POST',body:payload,headers,redirect:'error',
+        signal:signal?AbortSignal.any([timeout,signal]):timeout});
+      if(!res.ok||res.redirected) {
+        if(res.status<500) outcome={failed:true};
+        await res.body?.cancel();
+        guard(false,res.status===429?'RATE_LIMITED':'PROVIDER_UNAVAILABLE');
+      }
+      const reply=await readModelResponse(res,profile,tools,key);
+      const u=reply.usage;
+      if (!free && !u.costMicros) {
+        u.costMicros=u.inputTokens || u.outputTokens ? price(u.inputTokens,u.outputTokens,images.length) : bound.costMicros;
+        requireProvider(Number.isSafeInteger(u.costMicros) && u.costMicros>0);
+      }
+      outcome={usage:u};
+      guard(permit.maxCostMicros==null || reply.usage.costMicros<=permit.maxCostMicros,'BUDGET_EXHAUSTED');
+      return reply;
+    } catch(e) {
+      guard(false,signal?.aborted?'CANCELLED':['RATE_LIMITED','BUDGET_EXHAUSTED'].includes(e.code)?e.code:'PROVIDER_UNAVAILABLE');
+    } finally { await permit.settle(outcome); }
+  }
+  return {...profile,request};
 }

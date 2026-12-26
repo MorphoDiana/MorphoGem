@@ -647,6 +647,31 @@ export class TripoController {
    * Configures Tripo Generate workspace, uploads 4 multi-view images (or 1 single image),
    * clicks Generate `count` times, and optionally waits for all models to complete.
    */
+  #operations = new Map();
+
+  // Observe the POST response before handing control back to the host. Asset
+  // cards, button readiness and the page URL carry no completion authority.
+  async submitOnce(page,click,{timeoutMs=12000}={}) {
+    let resolveId;
+    const response=new Promise(resolve=>{resolveId=resolve;});
+    const listener=async res=>{
+      if (!res.url().includes('/v2/studio/operation/') || res.request().method()!=='POST') return;
+      const body=await res.json().catch(()=>null);
+      const id=body?.data?.operator_id;
+      if (id) resolveId({createdOpId:String(id),data:body.data});
+    };
+    let timer;
+    page.on('response',listener);
+    try {
+      await click();
+      const hit=await Promise.race([response,new Promise(resolve=>{timer=setTimeout(resolve,timeoutMs);})]);
+      if (!hit) throw Error('OUTCOME_UNKNOWN');
+      this.#operations.set(hit.createdOpId,hit.data);
+      return {status:'submitted',createdOpId:hit.createdOpId};
+    } catch { throw Object.assign(Error('OUTCOME_UNKNOWN'),{code:'OUTCOME_UNKNOWN'}); }
+    finally { clearTimeout(timer); page.off('response',listener); }
+  }
+
   async generate({
     mode = 'multiview', // 'multiview' | 'single'
     front,
@@ -684,7 +709,7 @@ export class TripoController {
       throw new Error(`Unsupported generation mode: ${mode}`);
     }
 
-    const generatedIds = await this.#withLock(async () => {
+    return this.#withLock(async () => {
       const page = await this.getTripoPage({ navigateIfNeeded: true });
       return this.withUiShield(page, '配置参数并提交模型生成', async (ui) => {
       if (!/\/workspace\/generate(\/|$|\?)/.test(page.url())) {
@@ -1155,9 +1180,7 @@ export class TripoController {
       // - When smartMesh=true and count=1 (default), ensure batch size is 4, click Generate ONCE, and return all 4 variants!
       // - When smartMesh=true and count in {2,3,4}, also run a single 4-variant batch (same price!) and return `count` variants.
       await this.#scrollAssetsPanelToTop(page);
-      const beforeSnap = await this.#readWorkspaceSnapshot(page);
-      const knownIds = new Set(beforeSnap.assets.map(a => a.modelId));
-      const newIds = [];
+
 
       if (smartMesh) {
         const batchBtnRect = await page.evaluate(() => {
@@ -1177,15 +1200,10 @@ export class TripoController {
         }
       }
 
-      const runs = smartMesh ? 1 : count;
-      const targetYield = smartMesh ? (count === 1 ? 4 : count) : 1;
-
-      for (let i = 0; i < runs; i++) {
-        // Wait up to 20s for image S3 uploads to finish and the Generate button to become enabled
-        let clicked = false;
+      return this.submitOnce(page,async ()=>{
         const btnDeadline = Date.now() + 20000;
         while (Date.now() < btnDeadline) {
-          clicked = await page.evaluate(() => {
+          const clicked = await page.evaluate(() => {
             const genBtn = [...document.querySelectorAll('button')].find(b => {
               const r = b.getBoundingClientRect();
               const txt = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
@@ -1195,174 +1213,81 @@ export class TripoController {
             genBtn.click();
             return true;
           });
-          if (clicked) break;
+          if (clicked) return;
           await sleep(500);
         }
-        if (!clicked) {
-          throw new Error(`等待 20 秒后 Generate 按钮仍不可点击（第 ${i + 1}/${runs} 次），请检查四视图上传状态及积分是否充足。`);
-        }
-
-        // Wait up to 25s for newly queued task card(s) to appear in Assets
-        let batchCollected = [];
-        const waitDeadline = Date.now() + 25000;
-        while (Date.now() < waitDeadline) {
-          await sleep(1200);
-          await this.#scrollAssetsPanelToTop(page);
-          const snap = await this.#readWorkspaceSnapshot(page);
-          const addedList = snap.assets.filter(a => !knownIds.has(a.modelId));
-          if (addedList.length > 0) {
-            if (smartMesh && addedList.length < targetYield && Date.now() + 3000 < waitDeadline) {
-              // Give Tripo 2.5s to populate all 4 batch cards in Assets
-              await sleep(2500);
-              const snap2 = await this.#readWorkspaceSnapshot(page);
-              batchCollected = snap2.assets.filter(a => !knownIds.has(a.modelId)).slice(0, targetYield).map(a => a.modelId);
-            } else {
-              batchCollected = addedList.slice(0, targetYield).map(a => a.modelId);
-            }
-            for (const id of batchCollected) {
-              knownIds.add(id);
-              newIds.push(id);
-            }
-            break;
-          }
-          // Fallback: check URL UUID if navigated
-          const urlUuid = extractUuid(snap.url);
-          if (urlUuid && !knownIds.has(urlUuid)) {
-            batchCollected = [urlUuid];
-            knownIds.add(urlUuid);
-            newIds.push(urlUuid);
-            break;
-          }
-        }
-        if (batchCollected.length === 0) {
-          throw new Error(`提交第 ${i + 1} 次生成后 25 秒内未在 Tripo Assets 列表中检测到新任务，请检查积分或页面提示。`);
-        }
-        if (i + 1 < runs) await sleep(1200);
-      }
-
-      return newIds;
+        throw Error('Generate unavailable');
       });
-    });
-
-    if (!wait) {
-      const post = await this.status();
-      return {
-        status: 'submitted',
-        modelIds: generatedIds,
-        creditsRemaining: post.credits,
-      };
-    }
-
-    return this.waitForModels({
-      modelIds: generatedIds,
-      pollIntervalMs,
-      timeoutMs,
-      screenshotDir,
+      });
     });
   }
 
-  /**
-   * Polls Tripo Studio locally until all target `modelIds` finish generating (zero LLM tokens spent).
-   */
-  async waitForModels({
-    modelIds = [],
-    pollIntervalMs = 6000,
-    timeoutMs = 600000,
-    screenshotDir,
-  } = {}) {
-    const targets = modelIds.map(id => id.toLowerCase());
-    const deadline = Date.now() + timeoutMs;
-    const missingPolls = new Map();
+  // Only observe the studio's own progress responses. Never open, focus,
+  // reload or navigate a tab for reconciliation, even after daemon restart.
+  async queryOp({createdOpId,timeoutMs=8000}={}) {
+    if (typeof createdOpId!=='string'||!createdOpId.trim()) throw Error('OUTCOME_UNKNOWN');
+    const cached=this.#operations.get(createdOpId);
+    if (cached?.terminal) return cached.terminal;
+    const browser=await this.ensureBrowser();
+    const page=(await browser.pages()).find(p=>p.url().startsWith(TRIPO_ORIGIN+'/'));
+    if (!page) return {createdOpId,status:'unknown'};
+    return this.#observeProgress(page,createdOpId,timeoutMs,true);
+  }
 
-    while (Date.now() < deadline) {
-      const snap = await this.#withLock(async () => {
-        const page = await this.getTripoPage({ navigateIfNeeded: false });
-        let curSnap = await this.#readWorkspaceSnapshot(page);
-        if (targets.some(id => !curSnap.assets.some(a => a.modelId === id))) {
-          await this.#scrollAssetsPanelToTop(page);
-          curSnap = await this.#readWorkspaceSnapshot(page);
-        }
-        return curSnap;
-      });
+  async waitForModels({createdOpId,timeoutMs=600000}={}) {
+    if (!createdOpId) throw Error('OUTCOME_UNKNOWN');
+    const page=await this.getTripoPage({navigateIfNeeded:false});
+    return this.#observeProgress(page,createdOpId,timeoutMs,false);
+  }
 
-      const activeTargets = targets.length > 0
-        ? targets
-        : snap.assets.filter(a => a.status === 'generating').map(a => a.modelId);
+  #observeProgress(page,createdOpId,timeoutMs,query) {
+    return new Promise((resolve,reject)=>{
+      let closed=false;
+      const done=value=>{
+        if (closed) return;
+        closed=true;
+        clearTimeout(timer);
+        page.off('response',listener);
+        if (value) {
+          this.#operations.set(createdOpId,{...this.#operations.get(createdOpId),terminal:value});
+          resolve(value);
+        } else if (query) resolve({createdOpId,status:'unknown'});
+        else reject(Object.assign(Error('OUTCOME_UNKNOWN'),{code:'OUTCOME_UNKNOWN'}));
+      };
+      const inspect=hit=>{
+        const id=hit?.operator_id??hit?.id;
+        if (id==null || String(id)!==createdOpId) return;
+        const status=String(hit.status).toLowerCase();
+        if (['failed','error','cancelled'].includes(status)) return done({createdOpId,status:'failed'});
+        if (!['success','succeeded','completed','done'].includes(status)) return;
+        const op=this.#operations.get(createdOpId);
+        const modelIds=hit.model_ids??hit.output?.model_ids??op?.model_ids??
+          [hit.output?.model_id??hit.model_id??op?.model_id].filter(Boolean);
+        if (modelIds.length || query) done({createdOpId,status:'succeeded',modelIds,
+          sourceModelId:hit.source_model_id??op?.source_model_id});
+      };
+      const listener=async res=>{
+        const url=new URL(res.url());
+        if (url.protocol!=='https:' || !/(^|\.)tripo3d\.ai$/i.test(url.hostname) ||
+            !url.pathname.endsWith('/v2/studio/progress')) return;
+        const json=await res.json().catch(()=>null);
+        if (Array.isArray(json?.data)) json.data.forEach(inspect);
+      };
+      const timer=setTimeout(()=>done(),timeoutMs);
+      page.on('response',listener);
+      inspect(this.#operations.get(createdOpId));
+    });
+  }
 
-      if (activeTargets.length === 0) {
-        return { status: 'complete', models: [], creditsRemaining: snap.credits };
-      }
-
-      const statuses = [];
-      for (const id of activeTargets) {
-        const found = snap.assets.find(a => a.modelId === id);
-        const isCurrentReadyUrl = (snap.url || '').toLowerCase().includes(id) && snap.exportReady;
-        if (found) {
-          missingPolls.set(id, 0);
-          statuses.push({
-            modelId: id,
-            found: true,
-            status: isCurrentReadyUrl ? 'ready' : found.status,
-            info: found,
-          });
-        } else if (isCurrentReadyUrl) {
-          missingPolls.set(id, 0);
-          statuses.push({ modelId: id, found: true, status: 'ready', info: null });
-        } else {
-          const misses = (missingPolls.get(id) || 0) + 1;
-          missingPolls.set(id, misses);
-          if (misses >= 2) {
-            // Right-side Assets panel may be collapsed or virtualized; inspect target URL directly
-            const directSnap = await this.#withLock(async () => {
-              const page = await this.getTripoPage({ navigateIfNeeded: false });
-              return this.#selectAssetOnPage(page, id);
-            }).catch(() => null);
-            if (directSnap?.exportReady) {
-              statuses.push({ modelId: id, found: true, status: 'ready', info: null });
-              continue;
-            }
-          }
-          statuses.push({ modelId: id, found: false, status: 'unknown', info: null });
-        }
-      }
-
-      const allReady = statuses.every(s => s.found && s.status === 'ready');
-      if (allReady) {
-        const results = [];
-        if (screenshotDir) {
-          await fs.mkdir(path.resolve(screenshotDir), { recursive: true });
-        }
-        await this.#withLock(async () => {
-          const page = await this.getTripoPage({ navigateIfNeeded: false });
-          for (const s of statuses) {
-            await this.#selectAssetOnPage(page, s.modelId);
-            const detail = await this.#readWorkspaceSnapshot(page);
-            let screenshotPath = null;
-            if (screenshotDir) {
-              const targetShot = path.join(path.resolve(screenshotDir), `${s.modelId}.png`);
-              screenshotPath = await this.#safeScreenshot(page, targetShot);
-            }
-            results.push({
-              modelId: s.modelId,
-              href: s.info?.href,
-              label: s.info?.text,
-              faces: detail.faces,
-              vertices: detail.vertices,
-              screenshotPath,
-            });
-          }
-        });
-        return {
-          status: 'complete',
-          models: results,
-          creditsRemaining: snap.credits,
-        };
-      }
-
-      await sleep(pollIntervalMs);
-    }
-
-    throw new Error(`等待 Tripo 模型生成超时（>${Math.round(timeoutMs / 1000)} 秒）：${targets.join(', ')}`);
+  // Explicit manual imports can reference older assets outside the visible
+  // card list. Confirm the exact Studio URL and export readiness first.
+  async selectModel(modelId) {
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(modelId)) throw Error('OUTCOME_UNKNOWN');
+    return this.#withLock(async()=>{
+      const page=await this.getTripoPage({navigateIfNeeded:false});
+      const snap=await this.#selectAssetOnPage(page,modelId);
+      return !!snap.exportReady && extractUuid(page.url())?.toLowerCase()===modelId.toLowerCase();
+    });
   }
 
   async #selectAssetOnPage(page, modelId, { forceReload = false } = {}) {
@@ -1442,16 +1367,15 @@ export class TripoController {
           ids = [curUuid];
         }
 
+        if (ids.length!==1) throw Error('One selected model required');
         const exported = [];
         for (let i = 0; i < ids.length; i++) {
           const modelId = ids[i];
           await ui.refresh(`自动导出 ${String(format || 'FBX').toUpperCase()} 模型 (${i + 1}/${ids.length})`);
 
           let verified = null;
-          let lastExportErr = null;
-          for (let exportAttempt = 1; exportAttempt <= 3; exportAttempt++) {
-            try {
-              const snap = await this.#selectAssetOnPage(page, modelId, { forceReload: exportAttempt >= 2 });
+          try {
+              const snap = await this.#selectAssetOnPage(page,modelId);
               await ui.refresh(`自动导出 ${String(format || 'FBX').toUpperCase()} 模型 (${i + 1}/${ids.length})`);
               if (!snap.exportReady) {
                 throw new Error(`模型 ${modelId} 的 Export 按钮尚未就绪，请确认模型已生成完毕。`);
@@ -1529,56 +1453,7 @@ export class TripoController {
                 throw new Error(confirmAction.reason);
               }
 
-              // Track whether clicking Export initiates an export API/file request so we never double-click an in-flight export
-              let exportNetTriggered = false;
-              const onExportReq = (req) => {
-                const u = req.url();
-                if (/export|download|convert|\.(zip|fbx|glb)(\?|$)/i.test(u) || (req.method() === 'POST' && u.includes('tripo3d.ai'))) {
-                  exportNetTriggered = true;
-                }
-              };
-              page.on('request', onExportReq);
-              try {
-                await ui.click(confirmAction.x, confirmAction.y);
-
-                // Fallback: if Export dialog is still completely idle after 2.5s (no download & no export network request),
-                // dismiss any lingering listbox overlay and trigger native button .click() once
-                await sleep(2500);
-                const namesAfterClick = await fs.readdir(downloadsDir).catch(() => []);
-                const anyNewOrTemp = namesAfterClick.some(n => {
-                  if (/\.(crdownload|tmp|part)$/i.test(n)) return !baseline.files.has(n);
-                  return !baseline.files.has(n);
-                });
-                if (!anyNewOrTemp && !exportNetTriggered) {
-                  const lingeringListbox = await page.evaluate(() =>
-                    [...document.querySelectorAll('[role="listbox"]')].some(el => {
-                      if (el.getAttribute('data-state') === 'closed') return false;
-                      const r = el.getBoundingClientRect();
-                      const cs = window.getComputedStyle(el);
-                      return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
-                    })
-                  ).catch(() => false);
-                  if (lingeringListbox) {
-                    await ui.press('Escape').catch(() => {});
-                    await sleep(250);
-                  }
-                  await page.evaluate(() => {
-                    const dlg = [...document.querySelectorAll('[role="dialog"]')].find(
-                      d => d.getAttribute('data-state') !== 'closed' && d.getBoundingClientRect().width > 0 && /Format|格式/i.test(d.innerText || '')
-                    );
-                    const btns = [...(dlg?.querySelectorAll('button') || [])].filter(b => {
-                      if (b.disabled || b.getAttribute('aria-busy') === 'true') return false;
-                      if (b.querySelector('.animate-spin, [class*="spinner"], [class*="loading"]')) return false;
-                      const r = b.getBoundingClientRect();
-                      return r.width > 0 && r.height > 0 && /^(Export|导出)$/i.test((b.innerText || '').trim());
-                    });
-                    btns[btns.length - 1]?.click();
-                  }).catch(() => {});
-                }
-              } finally {
-                page.off('request', onExportReq);
-              }
-
+              await ui.click(confirmAction.x, confirmAction.y);
               const downloadedFile = await waitForCompletedDownload(baseline, {
                 timeoutMs: downloadTimeoutMs,
                 startTimeoutMs: Math.min(downloadTimeoutMs, 60000),
@@ -1598,19 +1473,8 @@ export class TripoController {
                 faces: snap.faces,
                 vertices: snap.vertices,
               });
-              break;
-            } catch (err) {
-              lastExportErr = err;
-              await ui.press('Escape').catch(() => {});
-              await this.#closeAnyOpenModalDialogs(page).catch(() => {});
-              if (exportAttempt < 3) {
-                await sleep(800);
-              }
-            }
-          }
-
-          if (!verified) {
-            throw new Error(`未能安全导出模型 ${modelId}：${lastExportErr?.message || lastExportErr}`);
+          } catch (cause) {
+            throw Object.assign(Error('OUTCOME_UNKNOWN',{cause}),{code:'OUTCOME_UNKNOWN'});
           }
           exported.push(verified);
         }
@@ -1852,7 +1716,7 @@ export class TripoController {
         // activity occurs for consecutive rounds.
         const TOTAL_TIMEOUT_MS = 90000;
         const POLL_INTERVAL_MS = 1500;
-        const MAX_CONFIRM_ATTEMPTS = 8;
+        const MAX_CONFIRM_ATTEMPTS = 1;
         const NO_DIALOG_FAST_FAIL_ROUNDS = fileSizeMB <= 5 ? 10 : 20;
         const POST_CONFIRM_FAST_FAIL_ROUNDS = 20;
 
@@ -1874,14 +1738,7 @@ export class TripoController {
           const snap = await this.#readWorkspaceSnapshot(page);
           const newAssets = snap.assets.filter(a => !knownIds.has(a.modelId));
           const added = newAssets.find(a => a.status === 'ready');
-          if (added) {
-            return {
-              status: 'uploaded',
-              modelId: added.modelId,
-              filePath: absFile,
-              appliedRotation: { x: rotateX, y: rotateY, z: rotateZ },
-            };
-          }
+          if (added) throw Error('OUTCOME_UNKNOWN');
           if (newAssets.length > 0) {
             hasNewAssetActivity = true;
             idleNoDialogRounds = 0;
@@ -2000,8 +1857,7 @@ export class TripoController {
           if (dlgAction.confirmRect) {
             confirmAttempts++;
             lastConfirmText = dlgAction.confirmText || '';
-            await ui.click(dlgAction.confirmRect.x, dlgAction.confirmRect.y);
-            await sleep(1000);
+            return this.submitOnce(page,()=>ui.click(dlgAction.confirmRect.x,dlgAction.confirmRect.y));
           }
         }
 

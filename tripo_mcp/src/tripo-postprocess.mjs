@@ -119,34 +119,19 @@ export async function runSegmentation(controller, {
 }
 
 export async function runSmartUvOnly(controller, {
-  filePath,
-  modelId,
-  rotateX = 0,
-  rotateY = 90,
-  rotateZ = 0,
-  outputDir,
-  pollIntervalMs = 5000,
-  timeoutMs = 600000,
-} = {}) {
-  let activeId = modelId;
-  if (filePath) {
-    const up = await controller.uploadModel({ filePath, rotateX, rotateY, rotateZ });
-    activeId = up.modelId;
-  }
-  if (!activeId) throw new Error('runSmartUvOnly requires either "filePath" or "modelId"');
-
+  modelId,filePath,
+}={}) {
+  if (!modelId || filePath) throw Error('Expected selected modelId');
+  const activeId=modelId;
   const page = await controller.getTripoPage({ navigateIfNeeded: false });
   await page.goto(`${TRIPO_BASE}/smart-uv/${activeId}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await sleep(2500);
   await controller.assertNotBlocked(page);
 
-  const beforeUv = await controller.status();
-  const knownUv = new Set(beforeUv.assets.map(a => a.modelId));
-
-  let clickedUv = false;
-  const uvBtnDeadline = Date.now() + 15000;
-  while (Date.now() < uvBtnDeadline) {
-    clickedUv = await page.evaluate(() => {
+  return controller.submitOnce(page,async ()=>{
+    const deadline=Date.now()+15000;
+    while (Date.now()<deadline) {
+      const clickedUv = await page.evaluate(() => {
       const btn = [...document.querySelectorAll('button')].find(b => {
         if (b.offsetParent === null || b.disabled) return false;
         const r = b.getBoundingClientRect();
@@ -157,49 +142,11 @@ export async function runSmartUvOnly(controller, {
       btn.click();
       return true;
     });
-    if (clickedUv) break;
-    await sleep(1000);
-  }
-  if (!clickedUv) throw new Error('未能在 Smart UV 面板找到可点击的重展开 UV 执行按钮。');
-
-  await sleep(3000);
-  const uvDoneDeadline = Date.now() + timeoutMs;
-  while (Date.now() < uvDoneDeadline) {
-    const snap = await controller.status();
-    const newAsset = snap.assets.find(a => !knownUv.has(a.modelId));
-    if (newAsset) {
-      activeId = newAsset.modelId;
-      if (newAsset.status === 'ready') break;
-    } else {
-      const state = await page.evaluate(() => {
-        const btns = [...document.querySelectorAll('button')].filter(b => b.offsetParent !== null);
-        const hasCancel = btns.some(b => /^(cancel|取消)$/i.test((b.innerText || '').trim()));
-        const uvBtnReady = btns.some(b => {
-          const r = b.getBoundingClientRect();
-          const t = (b.innerText || '').replace(/\s+/g, ' ').trim();
-          return r.x < 500 && r.y > window.innerHeight * 0.58 && /unwrap|free retry|retry|展开|重试|重新/i.test(t) && !b.disabled;
-        });
-        return { hasCancel, uvBtnReady };
-      });
-      if (!state.hasCancel && state.uvBtnReady) break;
+      if (clickedUv) return;
+      await sleep(500);
     }
-    await sleep(pollIntervalMs);
-  }
-
-  // Commit Save if present on Smart UV page
-  const saved = await page.evaluate(() => {
-    const saveBtn = [...document.querySelectorAll('button')].find(b => {
-      if (b.offsetParent === null || b.disabled || b.closest('[role="dialog"]')) return false;
-      return /^(Save|保存)$/i.test((b.innerText || '').replace(/\s+/g, ' ').trim());
-    });
-    if (saveBtn) { saveBtn.click(); return true; }
-    return false;
+    throw Error('Smart UV unavailable');
   });
-  if (saved) await sleep(1800);
-
-  if (!outputDir) return { status: 'smart_uv_done', modelId: activeId };
-  const exp = await controller.exportModels({ modelIds: [activeId], format: 'FBX', preset: 'Blender', outputDir });
-  return { status: 'smart_uv_exported', modelId: activeId, export: exp.items[0] };
 }
 
 export async function runRetexture(controller, {
@@ -220,23 +167,13 @@ export async function runRetexture(controller, {
   pollIntervalMs = 6000,
   timeoutMs = 600000,
 } = {}) {
-  let activeId = modelId;
-  if (filePath) {
-    const up = await controller.uploadModel({ filePath, rotateX, rotateY, rotateZ });
-    activeId = up.modelId;
-  }
-  if (!activeId) throw new Error('runRetexture requires either "filePath" or "modelId"');
+  const activeId=modelId;
+  if (!activeId || filePath) throw Error('Expected selected modelId');
   for (const imgP of [frontPng, leftPng, rightPng, backPng].filter(Boolean)) {
     await fs.access(path.resolve(imgP));
   }
 
   const page = await controller.getTripoPage({ navigateIfNeeded: false });
-
-  // Step A: Optional Smart UV Unwrap before baking textures
-  if (smartUV) {
-    const uvRes = await runSmartUvOnly(controller, { modelId: activeId, pollIntervalMs, timeoutMs });
-    activeId = uvRes.modelId;
-  }
 
   // Step B: 4K/8K Texture generation with Multi-View (Front/Left/Right/Back) reference PNGs
   await page.goto(`${TRIPO_BASE}/texture/${activeId}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
@@ -377,35 +314,7 @@ export async function runRetexture(controller, {
     await sleep(500);
   });
 
-  const beforeTex = await controller.status();
-  const knownTex = new Set(beforeTex.assets.map(a => a.modelId));
-
-  // Track in-place texture_model operation via /v2/studio/operation/ and /v2/studio/progress
-  let createdOpId = null;
-  let opStatus = null;
-  const onResp = async (res) => {
-    const u = res.url();
-    if (u.includes('/v2/studio/operation/')) {
-      try {
-        const j = await res.json();
-        if (j?.data?.operator_id) {
-          createdOpId = j.data.operator_id;
-          opStatus = 'queued';
-        }
-      } catch {}
-    } else if (createdOpId && u.includes('/v2/studio/progress')) {
-      try {
-        const j = await res.json();
-        const hit = (j?.data || []).find(x => (x.operator_id || x.id) === createdOpId);
-        if (hit?.status) opStatus = hit.status;
-      } catch {}
-    }
-  };
-  page.on('response', onResp);
-
-  let texId = activeId;
-  try {
-    for (let attempt = 1; attempt <= 4 && !createdOpId; attempt++) {
+  return controller.submitOnce(page,async ()=>{
       const clickedTex = await page.evaluate(() => {
         const btn = [...document.querySelectorAll('button')].find(b => {
           if (b.offsetParent === null || b.disabled) return false;
@@ -418,37 +327,7 @@ export async function runRetexture(controller, {
         return true;
       });
       if (!clickedTex) throw new Error('未能在 Texture 面板找到可点击的生成按钮。');
-      for (let w = 0; w < 8 && !createdOpId; w++) await sleep(1000);
-    }
-
-    const texDeadline = Date.now() + timeoutMs;
-    while (Date.now() < texDeadline) {
-      if (createdOpId) {
-        if (opStatus === 'success' || opStatus === 'completed' || opStatus === 'done') {
-          await sleep(4000);
-          break;
-        }
-        if (opStatus === 'failed' || opStatus === 'error' || opStatus === 'cancelled') {
-          throw new Error(`Tripo 纹理重生成任务失败 (${createdOpId}: ${opStatus})`);
-        }
-      } else {
-        const snap = await controller.status();
-        const newAsset = snap.assets.find(a => !knownTex.has(a.modelId));
-        if (newAsset) {
-          texId = newAsset.modelId;
-          if (newAsset.status === 'ready') break;
-        }
-      }
-      await sleep(pollIntervalMs);
-    }
-  } finally {
-    page.off('response', onResp);
-  }
-  if (!outputDir) return { status: 'retextured', modelId: texId };
-
-  const expRes = String(textureQuality || '4K').trim().toLowerCase();
-  const exp = await controller.exportModels({ modelIds: [texId], format: 'FBX', preset: 'Blender', textureResolution: expRes, outputDir });
-  return { status: 'retextured_and_exported', modelId: texId, export: exp.items[0] };
+  });
 }
 
 export async function runRigging(controller, {
@@ -458,6 +337,8 @@ export async function runRigging(controller, {
   rotateY = 90,
   rotateZ = 0,
   skeletonPreset = 'VRM',
+  submitOnly = false,
+  // The dispatcher passes only a model selected by a completed operation.
   exportPreset = 'Blender',
   outputDir,
   pollIntervalMs = 6000,
@@ -466,7 +347,9 @@ export async function runRigging(controller, {
   let activeId = modelId;
   if (filePath) {
     const up = await controller.uploadModel({ filePath, rotateX, rotateY, rotateZ });
-    activeId = up.modelId;
+    const uploaded=await controller.waitForModels({createdOpId:up.createdOpId,timeoutMs});
+    if (uploaded.status!=='succeeded' || uploaded.modelIds?.length!==1) throw Error('OUTCOME_UNKNOWN');
+    activeId=uploaded.modelIds[0];
   }
   if (!activeId) throw new Error('runRigging requires either "filePath" or "modelId"');
 
@@ -476,10 +359,7 @@ export async function runRigging(controller, {
   await controller.assertNotBlocked(page);
 
   // Explicitly select VRM skeleton preset per tripo-agent-workflow rule (Radix combobox needs real mouse click)!
-  const beforeRig = await controller.status();
-  const knownRig = new Set(beforeRig.assets.map(a => a.modelId));
-
-  await controller.withUiShield(page, `配置 ${skeletonPreset} 自动绑骨`, async (ui) => {
+  const submitted=await controller.withUiShield(page, `配置 ${skeletonPreset} 自动绑骨`, async (ui) => {
     const presetInfo = await page.evaluate((wantPreset) => {
       const directBtn = [...document.querySelectorAll('button, [role="radio"], [role="option"]')].find(
         el => el.offsetParent !== null && el.getBoundingClientRect().x < 380 && (el.innerText || '').trim().toUpperCase() === wantPreset.toUpperCase()
@@ -541,22 +421,25 @@ export async function runRigging(controller, {
     }
 
     await sleep(500);
-    const clickedRig = await page.evaluate(() => {
-      const btn = [...document.querySelectorAll('button')].find(b => {
-        const r = b.getBoundingClientRect();
-        const t = (b.innerText || '').trim();
-        return r.x < 360 && r.y > window.innerHeight * 0.65 && !b.disabled && /auto-rig|rig|generate|start/i.test(t);
+    return controller.submitOnce(page,async ()=>{
+      const clickedRig = await page.evaluate(() => {
+        const btn = [...document.querySelectorAll('button')].find(b => {
+          const r = b.getBoundingClientRect();
+          const t = (b.innerText || '').trim();
+          return r.x < 360 && r.y > window.innerHeight * 0.65 && !b.disabled && /auto-rig|rig|generate|start/i.test(t);
+        });
+        if (!btn) return false;
+        btn.click();
+        return true;
       });
-      if (!btn) return false;
-      btn.click();
-      return true;
+      if (!clickedRig) throw new Error('未能在 Rig 面板找到可点击的绑骨执行按钮。');
     });
-    if (!clickedRig) throw new Error('未能在 Rig 面板找到可点击的绑骨执行按钮。');
   });
-
-  const rigId = await waitForNewAssetId(controller, knownRig, 25000);
-  const done = await controller.waitForModels({ modelIds: [rigId], pollIntervalMs, timeoutMs });
-  if (!outputDir) return { status: 'rigged', modelId: rigId, skeletonPreset, models: done.models };
+  if (submitOnly) return submitted;
+  const done=await controller.waitForModels({createdOpId:submitted.createdOpId,timeoutMs});
+  if (done.status!=='succeeded' || done.modelIds?.length!==1) throw Error('OUTCOME_UNKNOWN');
+  const [rigId]=done.modelIds;
+  if (!outputDir) return {status:'rigged',modelId:rigId,skeletonPreset,models:done.modelIds};
 
   const exp = await controller.exportModels({ modelIds: [rigId], format: 'FBX', preset: exportPreset, outputDir });
   return { status: 'rigged_and_exported', modelId: rigId, skeletonPreset, export: exp.items[0] };

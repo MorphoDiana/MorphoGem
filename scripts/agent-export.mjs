@@ -2,11 +2,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
+import {runTrustedPipeline} from '../server-sandbox.mjs';
+import fsSync from 'node:fs';
 import {checkFBX, safePath, unzip, zipStoreBytes} from '../public/mgem-project.mjs';
-import {readAgentTrace, readAgentTraceModel} from '../server-agent-trace.mjs';
-import {atomicWrite, findBlender, generatePreviewGlbFromBuffer} from '../server-blender.mjs';
+import {checkWorkspaceVersion,deterministicId,fileState,safeDirectory,syncReplace,withProjectTransaction,withTargets} from '../server-project-tx.mjs';
+import {digest,guard,sha256Hex} from './master-schema.mjs';
+import {readReceipt} from './agent-route.mjs';
+import {readReceiptIndex, readAgentTraceModel} from '../server-agent-trace.mjs';
+import {findBundledPython, findBlender, generatePreviewGlbFromBuffer} from '../server-blender.mjs';
 
 export const MESH_STAGES = Object.freeze(['clay','coloring','material','tripo_mesh','tripo_retexture','assembly','final','lowpoly']);
 export const STAGE_PRIORITY = Object.freeze({final:8,assembly:7,material:6,tripo_retexture:5,coloring:4,tripo_mesh:3,clay:2,lowpoly:1});
@@ -60,8 +63,8 @@ function compare(a,b) {
     b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id);
 }
 
-async function ranked(dir,liveSettings) {
-  const {steps} = await readAgentTrace(dir,liveSettings);
+export async function ranked(dir,liveSettings,ctx) {
+  const steps=await readReceiptIndex(dir,liveSettings,ctx);
   return steps.filter(s=>uuid(s.id) && s.sha256 && !s.legacy && !s.reference && MESH_STAGES.includes(s.stage))
     .map(s=>({id:s.id,partId:s.partId,partName:s.partName,stage:s.stage,score:s.score ?? null,
       scriptScore:s.scriptScore ?? null,passed:s.quality?.passed===true,hardVeto:s.audit?.hardVeto===true,
@@ -85,11 +88,12 @@ export async function summarizeExportableCheckpoints(dir,liveSettings=null,{limi
   return {totalMeshCheckpoints:rows.length,topOverall:compact(rows),topByPart:compact(bestPerPart(rows))};
 }
 
-export async function selectCheckpointsForExport(dir,liveSettings,opts={}) {
+export async function selectCheckpointsForExport(dir,liveSettings,opts={},ctx) {
   const {mode,ids,count,dedupeByPart,stages,partIds,includeVetoed} = normalizeExportOptions(opts);
-  const rows = await ranked(dir,liveSettings);
+  const rows = await ranked(dir,liveSettings,ctx);
   if (mode==='ids') return ids.map(id=>{
     const row = rows.find(s=>s.id===id);
+    if (row?.hardVeto && !includeVetoed) throw Object.assign(Error("Vetoed checkpoint "+id),{code:"NO_EXPORTABLE_ASSET",field:id});
     if (!row) throw Error('Missing, rolled back or non-mesh checkpoint / 检查点不存在、已回滚或非网格: '+id);
     return row;
   });
@@ -133,8 +137,10 @@ async function importGlb({glbBytes}) {
       'if not any(o.type=="MESH" for o in bpy.context.scene.objects): raise RuntimeError("No mesh")',
       'bpy.ops.export_scene.fbx(filepath=sys.argv[-1], path_mode="COPY", embed_textures=True, bake_anim=False)',
     ].join('\n');
-    await promisify(execFile)(blender,['--background','--factory-startup','--disable-autoexec',
-      '--python-exit-code','1','--python-expr',script,'--',input,output],{windowsHide:true,timeout:300000});
+    const scriptPath=path.join(tmp,'import.py');
+    await fs.writeFile(scriptPath,script);
+    await runTrustedPipeline({blender,python:await findBundledPython(),scriptPath,expectedSha256:sha256Hex(script),
+      args:[input,output],timeoutMs:300000});
     return await fs.readFile(output);
   } finally {
     await fs.rm(tmp,{recursive:true,force:true});
@@ -192,50 +198,159 @@ async function addMesh(entries,archiveBytes,stem,item,{formats,convertFbxToGlb,c
   return item;
 }
 
-async function finishExport(projectDir,formats,items,zipEntries) {
-  const stamp = new Date().toISOString().slice(0,19).replace(/[-:]/g,'').replace('T','-');
-  const batchName = 'agent-export-'+stamp+'-'+randomUUID().slice(0,8);
-  const count = items.length;
-  zipEntries['manifest.json'] = Buffer.from(JSON.stringify({batchName,count,formats,items},null,2));
-  let exportDir = '';
-  if (projectDir) {
-    const root = path.resolve(projectDir,'exports');
-    await fs.mkdir(root,{recursive:true});
-    if (!(await fs.lstat(root)).isDirectory()) throw Error('Invalid export directory / 导出目录无效');
-    exportDir = path.resolve(root,batchName);
-    await fs.mkdir(exportDir);
-    for (const [filename,bytes] of Object.entries(zipEntries)) {
-      const dest = path.resolve(exportDir,safePath(filename));
-      if (!dest.startsWith(exportDir+path.sep)) throw Error('Unsafe export path / 导出路径无效');
-      if (path.dirname(dest)!==exportDir) {
-        await fs.mkdir(path.dirname(dest),{recursive:true});
-        if (!(await fs.lstat(path.dirname(dest))).isDirectory()) throw Error('Invalid texture directory');
-      }
-      await atomicWrite(dest,bytes);
+function describe(bytes) { return {bytes:bytes.length,sha256:sha256Hex(bytes)}; }
+function result(manifest,zipEntries,exportDir) {
+  const {count,formats,items}=manifest;
+  let singleFile=null;
+  if (count===1 && formats.length===1 && !items[0].textureFiles.length) {
+    const glb=formats[0]==='glb',filename=glb?items[0].glbFile:items[0].fbxFile;
+    singleFile={filename,contentType:glb?'model/gltf-binary':'application/octet-stream',bytes:zipEntries[filename]};
+  }
+  return {...manifest,exportDir,zipEntries,singleFile};
+}
+function exportFile(dir,name) {
+  const file=path.join(dir,safePath(name));
+  guard(file.startsWith(dir+path.sep),'INVALID_REQUEST');
+  if (path.dirname(file)!==dir) safeDirectory(path.dirname(file),true);
+  return file;
+}
+function reuse(dir,binding) {
+  const raw=fileState(path.join(dir,'manifest.json')).bytes;
+  if (!raw) return null;
+  const manifest=JSON.parse(raw);
+  const {items,formats}=manifest;
+  guard(Object.entries(binding).every(([k,v])=>digest(manifest[k])===digest(v)) &&
+    items.length===manifest.count && items.length>0,'IDEMPOTENCY_CONFLICT');
+  const entries=Object.create(null);
+  for (const item of items) {
+    guard(item.files.length===formats.length,'ARTIFACT_CORRUPT');
+    for (const f of formats) {
+      const artifact=item.files.find(x=>x.format===f);
+      guard(artifact,'ARTIFACT_CORRUPT');
+      const name=item[f+'File'];
+      const data=fileState(exportFile(dir,name));
+      guard(data.hash===artifact.sha256 && data.bytes?.length===artifact.bytes && artifact.bytes>0,'ARTIFACT_CORRUPT');
+      entries[name]=data.bytes;
+    }
+    for (const {name,sha256,bytes} of item.attachments) {
+      const data=fileState(exportFile(dir,name));
+      guard(data.hash===sha256 && bytes>0 && data.bytes?.length===bytes,'ARTIFACT_CORRUPT');
+      entries[name]=data.bytes;
     }
   }
-  let singleFile = null;
-  if (count===1 && formats.length===1 && !items[0].textureFiles.length) {
-    const glb = formats[0]==='glb', filename = glb ? items[0].glbFile : items[0].fbxFile;
-    singleFile = {filename,contentType:glb ? 'model/gltf-binary' : 'application/octet-stream',bytes:zipEntries[filename]};
+  entries['manifest.json']=raw;
+  return result(manifest,entries,dir);
+}
+function restoreExport(dir,binding) {
+  const planFile=path.join(dir,'.export-intent.json');
+  const state=fileState(planFile);
+  if (!state.bytes) return reuse(dir,binding);
+  const plan=JSON.parse(state.bytes);
+  guard(digest(plan.binding)===digest(binding) && plan.files.at(-1)?.name==='manifest.json','IDEMPOTENCY_CONFLICT');
+  for (const [i,item] of plan.files.entries()) {
+    const file=exportFile(dir,item.name);
+    const target=fileState(file);
+    if (target.hash===item.sha256 && target.bytes.length===item.bytes) continue;
+    guard(!target.bytes,'ARTIFACT_CORRUPT');
+    const staged=fileState(path.join(dir,'.staged-'+i));
+    guard(staged.hash===item.sha256 && staged.bytes?.length===item.bytes,'ARTIFACT_CORRUPT');
+    syncReplace(file,staged.bytes);
   }
-  return {exportDir,batchName,count,formats,items,zipEntries,singleFile};
+  const result=reuse(dir,binding);
+  guard(result,'ARTIFACT_CORRUPT');
+  for(let i=0;i<plan.files.length;i++) fsSync.rmSync(path.join(dir,'.staged-'+i),{force:true});
+  fsSync.unlinkSync(planFile);
+  return result;
+}
+async function finishExport(projectDir,formats,items,zipEntries,binding={},exportsRoot) {
+  const batchName=binding.exportId??randomUUID();
+  for (const item of items) {
+    item.id=item.checkpointId;
+    item.sourceSha256=item.sha256;
+    item.files=formats.map(format=>({format,...describe(zipEntries[item[format+'File']])}));
+    item.attachments=item.textureFiles.map(name=>({name,...describe(zipEntries[name])}));
+  }
+  const manifest={batchName,count:items.length,formats,items,...binding};
+  zipEntries['manifest.json']=Buffer.from(JSON.stringify(manifest,null,2));
+  if (!projectDir) return result(manifest,zipEntries,'');
+  return withProjectTransaction({projectDir},()=>{
+    const root=safeDirectory(exportsRoot??path.resolve(projectDir,'exports'),true);
+    const dir=safeDirectory(path.join(root,batchName),true);
+    const prior=restoreExport(dir,binding);
+    if (prior) {
+      guard(prior.zipEntries['manifest.json'].equals(zipEntries['manifest.json']),'IDEMPOTENCY_CONFLICT');
+      return prior;
+    }
+    // An interrupted commit reuses the exact converted bytes.
+    const files=[];
+    for (const [name,bytes] of Object.entries(zipEntries)) {
+      const current=fileState(exportFile(dir,name));
+      guard(!current.bytes || current.bytes.equals(bytes),'IDEMPOTENCY_CONFLICT');
+      syncReplace(path.join(dir,'.staged-'+files.length),bytes);
+      files.push({name,...describe(bytes)});
+    }
+    syncReplace(path.join(dir,'.export-intent.json'),JSON.stringify({binding,files}));
+    return restoreExport(dir,binding);
+  });
 }
 
-export async function exportTraceCheckpoints({dir,projectDir,projectName='model',liveSettings=null,
-  convertFbxToGlb=null,...options}) {
-  if (!projectDir) throw Error('Missing project directory / 缺少项目目录');
-  const formats = outputFormats(options.formats);
-  const rows = await selectCheckpointsForExport(dir,liveSettings,options);
-  const entries = Object.create(null), items = [];
-  for (const {id,...row} of rows) {
-    const rank = items.length+1;
-    const stem = [String(rank).padStart(2,'0'),safeName(row.partName || row.partId || projectName || 'whole'),
-      row.stage,value(row)==null ? 'NA' : 'S'+value(row),id.slice(0,8)].join('_');
-    const archive = await readAgentTraceModel(dir,id);
-    items.push(await addMesh(entries,archive,stem,{rank,checkpointId:id,...row},{formats,convertFbxToGlb}));
+async function provenance(dir,row) {
+  let r=await readReceipt(dir,row.id);
+  if (r.stage==='final' && r.parent && !r.components?.length) {
+    const parent=await readReceipt(dir,r.parent);
+    if (parent.tripoModelId) {
+      guard(parent.sha256===r.sha256 && parent.partId===r.partId &&
+        (!r.tripoModelId || parent.tripoModelId===r.tripoModelId),'ARTIFACT_CORRUPT');
+      r=parent;
+    }
   }
-  return finishExport(projectDir,formats,items,entries);
+  if (!r.tripoModelId) return {};
+  guard(['tripo_mesh','tripo_retexture'].includes(r.stage) && uuid(r.viewId) && uuid(r.parent),'ARTIFACT_CORRUPT');
+  return {tripo:{tripoModelId:r.tripoModelId,stage:r.stage,surfaceType:r.surfaceType ??
+    (r.stage==='tripo_mesh'?'organic':'hard_surface'),partName:r.partName||r.partId,faces:r.faces??null,
+    sourceId:r.parent,viewId:r.viewId,resolution:r.resolution??null,effectIds:r.effectIds??[]}};
+}
+export async function exportTraceCheckpoints({dir,projectDir,projectName='model',liveSettings=null,projectId,
+  taskId='legacy',inputVersion,idempotencyKey=randomUUID(),exportsRoot,
+  exportId,requestDigest,frozen,convertFbxToGlb=null,...options}) {
+  if (!projectDir) throw Error('Missing project directory / 缺少项目目录');
+  const opts=normalizeExportOptions(options),formats=opts.formats;
+  requestDigest??=digest(opts);
+  let binding;
+  const snapshot=await withProjectTransaction({projectDir},tx=>{
+    const ws=checkWorkspaceVersion(tx,dir,projectId,inputVersion);
+    projectId??=ws?.projectId??path.resolve(projectDir);
+    inputVersion??=ws?.inputVersion??deterministicId([projectId,path.basename(dir)]);
+    exportId??=deterministicId([projectId,taskId,idempotencyKey,requestDigest]);
+    guard(uuid(exportId) && uuid(inputVersion),'INVALID_REQUEST');
+    binding={exportId,inputVersion,requestDigest,formats};
+    return withTargets(tx,[dir],[],async ()=>{
+      const root=safeDirectory(exportsRoot??path.resolve(projectDir,'exports'),true);
+      const dest=safeDirectory(path.join(root,exportId),true);
+      const prior=restoreExport(dest,binding);
+      if (prior) {
+        if (frozen) guard(prior.items.length===frozen.length && prior.items.every((it,i)=>it.id===frozen[i].id &&
+          it.sourceSha256===frozen[i].sha256),'IDEMPOTENCY_CONFLICT');
+        return {prior};
+      }
+      const rows=frozen??await selectCheckpointsForExport(dir,liveSettings,opts);
+      const sources=[];
+      for (const row of rows) {
+        const archive=await readAgentTraceModel(dir,row.id);
+        sources.push({row:{...row,...await provenance(dir,row)},archive});
+      }
+      return {sources};
+    });
+  });
+  if (snapshot.prior) return snapshot.prior;
+  const entries=Object.create(null),items=[];
+  for (const {row,archive} of snapshot.sources) {
+    const rank=items.length+1;
+    const stem=[String(rank).padStart(2,'0'),safeName(row.partName || row.partId || projectName || 'whole'),
+      row.stage,value(row)==null?'NA':'S'+value(row),row.id.slice(0,8)].join('_');
+    items.push(await addMesh(entries,archive,stem,{rank,checkpointId:row.id,...row},{formats,convertFbxToGlb}));
+  }
+  return finishExport(projectDir,formats,items,entries,binding,exportsRoot);
 }
 
 export async function exportSingleMeshArchive({archiveBytes,name='model',formats=defaults,sha256='',projectDir='',

@@ -11,7 +11,13 @@ import {recordArtifact} from '../scripts/agent-artifacts.mjs';
 import {agentCommand,checkpoint,meshSourceIssue} from '../scripts/blender-agent.mjs';
 import {detectResumableParallelBatch,runParallelParts} from '../scripts/agent-parallel.mjs';
 import {publishUnifiedPartsToGraph} from '../scripts/agent-projection.mjs';
-import {agentWorkspaceKey,createBlenderRun} from '../server-blender-agent.mjs';
+import {createMasterController} from '../server-master-controller.mjs';
+import {fileState} from '../server-project-tx.mjs';
+import {digest} from '../scripts/master-schema.mjs';
+import {readReceipt} from '../scripts/agent-route.mjs';
+import {requiredAudits,writeStageAudit} from '../scripts/agent-quality.mjs';
+import {stageRubric,evaluateBlindCriticResponse} from '../scripts/agent-critic.mjs';
+import {agentWorkspaceKey,createBlenderRun,agentWorkspace,createMasterBackend} from '../server-blender-agent.mjs';
 import {readAgentTrace,readAgentTraceModel} from '../server-agent-trace.mjs';
 import {createAgySessionManager,findAgyCliExecutable} from '../server-agy-cli.mjs';
 import {TripoPausedError} from '../scripts/agent-tripo.mjs';
@@ -84,7 +90,7 @@ async function fixture(t,parts=bom,host=false) {
       const file = path.join(params.outputDir,'export.fbx'), texture = path.join(params.outputDir,'color.png');
       await fs.writeFile(file,fbx);
       await fs.writeFile(texture,png);
-      return {modelId:action,fbx:file,resources:[texture]};
+      return {modelId:action,faces:6,fbx:file,resources:[texture]};
     }};
   return {dir,options,calls,workers,roles,views,config,project,job,base};
 }
@@ -228,31 +234,41 @@ test('only enabled proportions add a ruler and change workspace identity',async 
   assert.equal((await save({...spec,enabled:false})).key,job.key);
 });
 
-test('fanOut publishes both routes with verified views and placements in the same workspace',async t=>{
-  const {job,dir,config,options,base,calls} = await fixture(t,bom,true);
+test('P0-03 P0-10 fanOut hands off both routes with verified views and placements in the same workspace',async t=>{
+  const {job,dir,config,options,calls} = await fixture(t,bom,true);
+  const before=await fs.readFile(config.projectPath);
+  const w=await agentWorkspace(config.projectPath),taskId=randomUUID(),projectId=w.projectId;
+  const budget={maxDecisionTurns:12,maxModelRequests:60,maxToolCalls:60,maxJobs:60,maxParallel:2,maxAttemptsPerStage:5,
+    maxTokens:10000,maxImages:20,maxTripoCalls:3,maxCostMicros:0,maxActiveMs:60000};
+  const ctx={taskId,projectId,epoch:0};
+  const results=new Map();
+  const backend=createMasterBackend({projectPath:config.projectPath,executors:{produce:j=>({ok:true,head:{id:results.get(j.partId+':'+j.stage)}})}});
+  const controller=createMasterController({...backend,...ctx,workspaceKey:w.workspaceKey,inputVersion:w.inputVersion,
+    settings:w.settings,inputDigest:w.inputDigest,projectDir:config.projectDir,budget,policy:{feeAuthorized:true}});
+  const state=controller.ledger.state;
+  async function call(action,args) {
+    const reply=await controller.handle({...ctx,role:'scheduler',turnId:randomUUID()},
+      {v:1,action,args,taskId,projectId,idempotencyKey:randomUUID(),expectedRevision:(await state()).revision});
+    assert.ok(reply.ok,JSON.stringify(reply.error));
+    return reply.data;
+  }
+  await call('plan',{goal:'mixed',intent:'production',bomConfirmation:'auto',wholeViews:'required',
+    target:'final',budget,proposedBom:{parts:bom}});
+  const base=(await state()).bom;
+  await agentCommand(dir,job.run,'select',base.id);
   const images = Object.fromEntries(angles.map(k=>[k,k+'.png']));
   const whole = await recordArtifact(dir,job.run,{stage:'whole_views',images},{parent:base.id});
   await agentCommand(dir,job.run,'select',whole.id);
-  const batch = await job.fanOut(async ({env,folder,partId,prompt})=>{
-    assert.match(prompt,/surfaceType.*organic.*hard_surface/);
-    assert.match(prompt,/Smart UV/);
-    const runId = env.MORPHOGEM_AGENT_RUN;
-    const current = JSON.parse(await fs.readFile(path.join(folder,'selected.json'),'utf8'));
-    const stage = {whole_views:'part_design',part_design:'part_views',part_views:'clay'}[current.stage];
-    await fs.writeFile(path.join(folder,'placement.json'),JSON.stringify({position:[1,2,3]}));
-    await options.execute({part:{partId,runId},current,sequence:[stage]});
-  },options.onState,options.audited);
+  const built=await runParallelParts({...options,async execute(args) {
+    await fs.writeFile(path.join(args.folder,'placement.json'),JSON.stringify({position:[1,2,3]}));
+    await options.execute(args);
+  }});
+  const batch=await job.fanOut(built);
+  assert.equal(batch.phase,'join');
+  assert.deepEqual(await fs.readFile(config.projectPath),before);
   assert.equal(batch.parts.length,2);
   assert.equal(calls.length,2);
-  const {project} = await unpackProject(await fs.readFile(config.projectPath));
-  const graph = project.nodeGraph;
-  assert.ok(connectedAssemblyGuide(graph).front.sha256);
-  const meshes = connectedAssemblyMeshes(graph);
-  assert.deepEqual(meshes.map(m=>m.sourceType),['tripo_mesh','tripo_retexture']);
-  assert.deepEqual(project.placements[meshes[0].meshNodeId].position,[1,2,3]);
-  assert.equal(graph.nodes.filter(n=>n.type==='part_views' && n.data.views.back).length,2);
-  assert.equal(await agentWorkspaceKey(config.projectPath),job.key);
-
+  assert.deepEqual(batch.components[0].position,[1,2,3]);
   const {parts:components} = JSON.parse(await fs.readFile(path.join(dir,'join.json'),'utf8'));
   components[0].position = [4,5,6];
   const id = randomUUID(), folder = path.join(dir,id);
@@ -267,7 +283,47 @@ test('fanOut publishes both routes with verified views and placements in the sam
   const final = await agentCommand(dir,job.run,'final');
   const result = await job.finishTurn();
   assert.equal(result.deliverable,true,result.feedback);
+  assert.deepEqual(await fs.readFile(config.projectPath),before);
+  const policyDigest=(await state()).policyDigest;
+  // Mock only the visual reviewer. The host still hashes each receipt and verifies the full disk closure.
+  async function bind(id) {
+    if (!id || id===base.id) return;
+    const r=await readReceipt(dir,id);
+    const key=(r.partId||null)+':'+r.stage;
+    if (results.has(key)) return;
+    results.set(key,id);
+    const role=requiredAudits(r)[0];
+    const rubric=Object.fromEntries((stageRubric(r.stage)?.keys??[]).map(k=>[k,10]));
+    const review={model:'mock',track:'api',board:png,passed:true};
+    if (role==='blind_audit') review.verdict=evaluateBlindCriticResponse(r.stage,'123456',{proof:'123456',rubric,defects:[]});
+    const gateDigest=r.viewId?digest([r.viewId,fileState(path.join(dir,'view-gates',r.viewId,'view_gate.json')).hash]):null;
+    await writeStageAudit(dir,r,w.settings,{policyDigest,gateDigest,reviews:{[role]:review}});
+    await bind(r.parent);
+  }
+  await bind(final.id);
+  for (const c of components) await bind(c.id);
+  for (const phase of ['WHOLE_VIEWS_READY','join','final','publish']) {
+    const s=await state();
+    const {operation}=await call('advance',{planId:s.planId,decisionId:s.pendingDecision.decisionId,until:'next_milestone',maxJobs:20});
+    await controller.runOperation(operation.operationId);
+    const next=await state();
+    assert.equal(next.pendingDecision?.evidence.phase??next.pendingDecision?.kind,phase,
+      JSON.stringify([next.pendingReasons,next.operations[operation.operationId].jobs.map(j=>[j.stage,j.errorCode])]));
+    assert.deepEqual(await fs.readFile(config.projectPath),before);
+  }
+  const {revision,userGate:g}=await state();
+  await controller.deliverTrustedEvent({...ctx,trusted:true,source:'ui'},{type:'UserDecision',eventId:randomUUID(),
+    scope:g.kind,option:'approve',authorizationId:randomUUID(),expectedRevision:revision,gateId:g.gateId,
+    decisionId:g.decisionId,evidenceDigest:g.evidenceDigest,expiresAt:new Date(Date.now()+60000).toISOString()});
+  assert.deepEqual(await fs.readFile(config.projectPath),before);
+  assert.ok((await call('verify',{scope:'delivery',checkpointId:final.id,evidenceDigest:g.evidenceDigest})).published);
   const updated = (await unpackProject(await fs.readFile(config.projectPath))).project;
+  const graph=updated.nodeGraph,meshes=connectedAssemblyMeshes(graph);
+  assert.ok(connectedAssemblyGuide(graph).front.sha256);
+  assert.deepEqual(meshes.map(m=>m.sourceType),['tripo_mesh','tripo_retexture']);
+  assert.equal(graph.nodes.filter(n=>n.type==='part_views' && n.data.views.back).length,2);
+  assert.equal(await agentWorkspaceKey(config.projectPath),job.key);
+  assert.equal(fileState(config.projectPath).hash,(await state()).published.digest);
   assert.deepEqual(updated.placements[meshes[0].meshNodeId].position,[4,5,6]);
   assert.equal(connectedAssemblyMeshes(updated.nodeGraph).length,2);
   assert.equal(result.asset.id,final.id);

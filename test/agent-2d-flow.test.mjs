@@ -72,7 +72,10 @@ test('revision starts on the exact historical design and only updates its views'
   const finish=await revision.finishTurn();
   assert.equal(finish.deliverable,true);
   assert.equal(result.parent,next.id);
-  assert.equal((await readSelection(dir)).id,result.id);
+  assert.equal(finish.asset.id,result.id);
+  assert.deepEqual(finish.pendingStages,[]);
+  assert.equal((await readSelection(folder)).id,result.id);
+  assert.equal((await readSelection(dir)).id,bv.id,'observation must not commit a draft selection');
   assert.equal((await checkpoint(dir,bv.id)).fingerprint,bv.fingerprint);
   assert.deepEqual(await fs.readFile(projectPath),Buffer.from(bytes));
 });

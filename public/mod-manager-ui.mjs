@@ -1,4 +1,6 @@
 import {AGY_SESSION_STAGES, serializeGraphAsTemplate, extractBranchPreset, ensureNodeGraph} from './node-graph.mjs';
+import {mountSkillManagerPane} from './skill-manager-ui.mjs';
+import {tr, onLocaleChange} from './i18n.mjs';
 
 const AUTHOR_STORAGE_KEY = 'morphogem.modAuthorName';
 
@@ -175,7 +177,7 @@ export function initModAndSystemUI(hooks) {
           updText.textContent = `✓ 新版本 v${u.version} 已下载就绪，点击右侧按钮重启即可自动升级（工程与 Mod 完整保留）`;
           chkBtn.hidden = true;
         } else if (u.status === 'up-to-date') {
-          updText.textContent = `✓ 当前已是最新版本 (v${st.appVersion || '2.6.0-beta.1'})`;
+          updText.textContent = `✓ 当前已是最新版本 (v${st.appVersion || '2.6.0-beta.2'})`;
           chkBtn.textContent = '🔄 重新检查';
         } else if (u.status === 'error') {
           updText.textContent = `⚠ ${u.message || '检查更新失败，可直接前往 GitHub Releases 查看'}`;
@@ -627,6 +629,7 @@ export function initModAndSystemUI(hooks) {
 
     <div class="mod-tabs">
       <button type="button" class="mod-tab active" data-mod-tab="installed">📦 已安装 Mod 库 <span id="modInstalledCount">0</span></button>
+      <button type="button" class="mod-tab" data-mod-tab="skills"><span id="modSkillsTabLabel">📚 项目组 Skill 规范</span> <span id="modSkillsCount">0</span></button>
       <button type="button" class="mod-tab" data-mod-tab="create">🛠️ 打包制作我的 Mod（分享分发）</button>
     </div>
 
@@ -649,7 +652,10 @@ export function initModAndSystemUI(hooks) {
       <div id="modCardsContainer" class="mod-cards-list"></div>
     </div>
 
-    <!-- Tab 2: Create & Export Shareable .mgmod -->
+    <!-- Tab 2: Project-Group Skill Governance (§8.3) -->
+    <div id="modTabSkills" class="mod-tab-pane" hidden></div>
+
+    <!-- Tab 3: Create & Export Shareable .mgmod -->
     <form id="modTabCreate" class="mod-tab-pane" hidden>
       <div class="ng-row2" style="margin-bottom:10px">
         <label class="ng-field">
@@ -709,12 +715,18 @@ export function initModAndSystemUI(hooks) {
 
   const tabBtns = [...modDlg.querySelectorAll('.mod-tab')];
   const paneInstalled = modDlg.querySelector('#modTabInstalled');
+  const paneSkills = modDlg.querySelector('#modTabSkills');
   const paneCreate = modDlg.querySelector('#modTabCreate');
+  let skillPaneCtrl = null;
 
   function switchModTab(tabName) {
     for (const b of tabBtns) b.classList.toggle('active', b.dataset.modTab === tabName);
     paneInstalled.hidden = tabName !== 'installed';
+    paneSkills.hidden = tabName !== 'skills';
     paneCreate.hidden = tabName !== 'create';
+    if (tabName === 'skills') {
+      void skillPaneCtrl?.refresh?.();
+    }
     if (tabName === 'create') {
       const savedAuthor = localStorage.getItem(AUTHOR_STORAGE_KEY) || '';
       const authorInp = modDlg.querySelector('#modCreateAuthor');
@@ -1033,12 +1045,35 @@ export function initModAndSystemUI(hooks) {
     }
   };
 
+  const syncSkillsTabLocale = () => {
+    const lbl = modDlg.querySelector('#modSkillsTabLabel');
+    if (lbl) lbl.textContent = tr('📚 项目组 Skill 规范', '📚 Project-Group Skills');
+  };
+  syncSkillsTabLocale();
+  onLocaleChange(syncSkillsTabLocale);
+
+  skillPaneCtrl = mountSkillManagerPane(paneSkills, {
+    getProject: () => hooks.getProject?.(),
+    download: (blob, filename) => hooks.download?.(blob, filename),
+    toast: msg => hooks.toast?.(msg),
+    importMgmodFile,
+  });
+
+  window.addEventListener('morphogem-open-skill-manager', ev => {
+    switchModTab('skills');
+    if (!modDlg.open) modDlg.showModal();
+    if (ev?.detail?.proposalId) {
+      void skillPaneCtrl.focusProposal(ev.detail.proposalId);
+    }
+  });
+
   void refreshMods();
 
   return {
     openDialog: (tab = 'installed') => {
       switchModTab(tab);
-      void refreshMods();
+      if (tab === 'skills') void skillPaneCtrl?.refresh?.();
+      else void refreshMods();
       modDlg.showModal();
     },
     refreshMods,

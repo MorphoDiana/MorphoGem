@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash, randomUUID as cryptoRandomUuid} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
-import {atomicWrite} from '../server-blender.mjs';
+import {guard,digest} from './master-schema.mjs';
+import {atomicWrite,atomicWriteUnlocked,withFileWriteLock} from '../server-blender.mjs';
 import {checkFBX} from '../public/mgem-project.mjs';
 import {modelSettings} from '../public/agent-model-settings.mjs';
 import {artifactStages,isRolledBackCheckpoint,listReceipts,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,modelStages,partKey,readManifest,readReceipt,readRolledBackSet,safeCreatedAt,uuid,verifyAssemblyMirrorConsistency} from './agent-route.mjs';
@@ -78,10 +79,111 @@ export async function readAuditRecord(dir, id) {
   }
   try {
     const aud = await readManifest(dir, `audit-${id}.json`);
+    if (aud?.snapshotDigest || aud?.reviewProtocol) await verifySnapshot(dir,aud);
+    if (aud?.snapshotDigest) {
+      const receipt=await readReceipt(dir,id);
+      if (digest(receipt)!==aud.checkpointDigest || receipt.stage!==aud.stage) return {id,corruptAudit:true};
+    }
     return aud?.id === id ? aud : {id, corruptAudit: true};
   } catch {
     return {id, corruptAudit: true};
   }
+}
+
+// D22. The host pins the immutable snapshot digest in the task ledger. An older
+// audit without these bindings remains readable for historical exports only.
+export function requiredAudits(asset) {
+  if (asset.stage==='bom') return [];
+  if (['whole_views','part_design','part_views','lowpoly'].includes(asset.stage)) return ['audit'];
+  guard(stageRubric(asset.stage),'ROUTE_INVALID');
+  return asset.needsReview || asset.review?.needsReview ? ['blind_audit','audit'] : ['blind_audit'];
+}
+export const auditBinding=(receipt,policyDigest,gateDigest=null)=>({
+  id:receipt.id,stage:receipt.stage,checkpointDigest:digest(receipt),policyDigest,gateDigest,
+  qualityProtocol:receipt.qualityProtocol??2,reviewProtocol:1,
+});
+const auditHash=bytes=>createHash('sha256').update(bytes).digest('hex');
+async function immutable(dir,name,bytes) {
+  const file=path.join(dir,name);
+  try { await fs.writeFile(file,bytes,{flag:'wx',mode:0o600}); }
+  catch(e) {
+    if (e.code!=='EEXIST') throw e;
+    guard((await fs.lstat(file)).isFile() && bytes.equals(await fs.readFile(file)),'AUDIT_INVALID');
+  }
+}
+async function verifySnapshot(dir,record) {
+  const {snapshotDigest,...snapshot}=record;
+  guard(digest(snapshot)===snapshotDigest && snapshot.reviewProtocol===1,'AUDIT_INVALID');
+  const saved=await readManifest(dir,'review-'+snapshotDigest+'.json');
+  guard(digest(saved)===snapshotDigest,'AUDIT_INVALID');
+  for (const hash of Object.values(snapshot.boards)) {
+    guard(/^[a-f0-9]{64}$/.test(hash),'AUDIT_INVALID');
+    const file=path.join(dir,'review-'+hash+'.png'),stat=await fs.lstat(file);
+    guard(stat.isFile() && stat.nlink===1 && auditHash(await fs.readFile(file))===hash,'AUDIT_INVALID');
+  }
+}
+export async function stageAuditStatus(dir,receipt,settings,policyDigest,gateDigest=null,pinned=null) {
+  const kinds=requiredAudits(receipt);
+  if (!kinds.length) return {passed:true};
+  const record=await readAuditRecord(dir,receipt.id);
+  const missing={passed:false,missingAudit:true,auditKind:kinds[0]};
+  guard(!record?.corruptAudit && (!pinned || pinned===record?.snapshotDigest),'AUDIT_INVALID');
+  const base=modelStages.includes(receipt.stage) && evaluateQuality(receipt,record,settings);
+  if (receipt.hardVeto || receipt.quality?.hardVeto || record?.hardVeto || base?.hardVeto ||
+      record?.majorDefectVeto || record?.rubricVeto || record?.blindProofFailed)
+    return {passed:false,hardVeto:true,score:base?.effectiveScore??null};
+  if (!record?.snapshotDigest) return missing;
+  const binding=auditBinding(receipt,policyDigest,gateDigest);
+  guard(record.stage===binding.stage && record.checkpointDigest===binding.checkpointDigest &&
+    record.qualityProtocol===binding.qualityProtocol,'AUDIT_INVALID');
+  if (record.policyDigest!==policyDigest || record.gateDigest!==gateDigest) return missing;
+  for (const kind of kinds) {
+    if (!record.boards[kind]) return {...missing,auditKind:kind};
+    guard(record.reviewers[kind]?.model && record.reviewers[kind]?.track,'AUDIT_INVALID');
+  }
+  if (kinds.includes('audit')) guard(record.reviewPassed===true,'AUDIT_INVALID');
+  if (!kinds.includes('blind_audit')) return {passed:true,auditRef:record.snapshotDigest};
+  const rubric=validateBlindRubricStructure(receipt.stage,record,binding.qualityProtocol);
+  guard(rubric && !base?.corruptAudit,'AUDIT_INVALID');
+  const hardVeto=rubric.rubricVeto || rubric.majorDefectVeto || rubric.shapeVeto;
+  const score=base ? base.effectiveScore : rubric.agentScore;
+  return {passed:!hardVeto && (base ? base.passed : score>=80),score,hardVeto,auditRef:record.snapshotDigest};
+}
+
+export async function writeStageAudit(dir,receipt,settings,{policyDigest,gateDigest=null,reviews,assertCurrent}) {
+  const binding=auditBinding(receipt,policyDigest,gateDigest);
+  const name='audit-'+receipt.id+'.json';
+  return withFileWriteLock(path.join(dir,name),async()=>{
+    const prior=await stageAuditStatus(dir,receipt,settings,policyDigest,gateDigest);
+    guard(prior.missingAudit && !prior.hardVeto,'AUDIT_INVALID');
+    const snapshot={...binding,schemaVersion:2,boards:{},reviewers:{},hardVeto:false};
+    for (const kind of requiredAudits(receipt)) {
+      const review=reviews[kind];
+      guard(review?.model && review.track && review.board?.length,'AUDIT_MISSING');
+      const hash=auditHash(review.board);
+      await immutable(dir,'review-'+hash+'.png',Buffer.from(review.board));
+      snapshot.boards[kind]=hash;
+      snapshot.reviewers[kind]={track:review.track,model:review.model};
+      if (kind==='audit') {
+        guard(typeof review.passed==='boolean','AUDIT_INVALID');
+        snapshot.reviewPassed=review.passed;
+        snapshot.hardVeto ||= !review.passed;
+      } else {
+        const v=review.verdict;
+        guard(v?.ok && v.proofVerified,'AUDIT_INVALID');
+        Object.assign(snapshot,{proofVerified:true,rubric:v.rubric,agentScore:v.agentScore,blindDefects:v.defects,
+          rubricVeto:v.rubricVeto,majorDefectVeto:v.majorDefectVeto,shapeVeto:v.shapeVeto});
+        guard(validateBlindRubricStructure(receipt.stage,snapshot,binding.qualityProtocol),'AUDIT_INVALID');
+        snapshot.hardVeto ||= !!(v.rubricVeto || v.majorDefectVeto || v.shapeVeto);
+      }
+    }
+    const snapshotDigest=digest(snapshot);
+    await immutable(dir,'review-'+snapshotDigest+'.json',Buffer.from(JSON.stringify(snapshot)));
+    guard(digest(await readReceipt(dir,receipt.id))===binding.checkpointDigest,'ARTIFACT_CORRUPT');
+    assertCurrent?.();
+    await atomicWriteUnlocked(path.join(dir,name),JSON.stringify({...snapshot,snapshotDigest}));
+    return stageAuditStatus(dir,receipt,settings,policyDigest,gateDigest,snapshotDigest);
+  });
 }
 
 function validateBlindRubricStructure(stage, audit, protocol = 2) {
@@ -1530,6 +1632,14 @@ export async function resolveQuality(dir, asset, settings, seen = new Set(), cac
     }
     const pq = await resolveQuality(dir, primary, settings, seen, activeCache, {requireDisk: primaryDisk});
     if (!pq) return failMirror('invalid_mirror_source');
+    const own=dir?await readAuditCached(dir,asset.id,activeCache):null;
+    if (own?.corruptAudit) return failMirror('corrupt_audit_record');
+    if (own?.snapshotDigest) {
+      const ownQuality=evaluateQuality(asset,own,settings);
+      return finish({...ownQuality,mirroredFrom:asset.mirroredFrom,
+        passed:pq.passed && ownQuality.passed && !own.hardVeto,
+        hardVeto:pq.hardVeto || own.hardVeto || ownQuality.hardVeto});
+    }
     const coloringVeto = pq.coloringVeto || asset.coloringVeto === true || asset.quality?.coloringVeto === true;
     const hardVeto = pq.hardVeto || ownFlat || coloringVeto;
     const rawOwn = Object.hasOwn(asset, 'scriptScore') ? asset.scriptScore : asset.score;

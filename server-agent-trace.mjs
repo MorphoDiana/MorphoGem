@@ -11,7 +11,8 @@ import {
   resolveQuality,
   validateCommittedGateSchema,
 } from './scripts/agent-quality.mjs';
-import {allMeshStages,tripoStages} from './scripts/agent-route.mjs';
+import {guard} from './scripts/master-schema.mjs';
+import {allMeshStages,tripoStages,assertBindingProof,boundHead} from './scripts/agent-route.mjs';
 import {isRolledBackCheckpoint,readRolledBackSet} from './scripts/agent-artifacts.mjs';
 import {modelSettings,normalizeTopologyStats,topologies} from './public/agent-model-settings.mjs';
 
@@ -438,11 +439,17 @@ async function looseViews(dir) {
   return files;
 }
 
-export async function readAgentTrace(dir, liveSettings = null) {
+export async function readReceiptIndex(dir,liveSettings=null,ctx) {
+  return (await traceIndex(dir,liveSettings,false,ctx)).steps;
+}
+export function readAgentTrace(dir,liveSettings=null,ctx) { return traceIndex(dir,liveSettings,true,ctx); }
+async function traceIndex(dir,liveSettings,windowed,ctx) {
+  const state=ctx?.state;
+  if (state) guard(path.resolve(dir)===path.resolve(ctx.dir) && path.basename(dir)===state.workspaceKey,'INPUT_CHANGED');
   if (!await directory(dir)) return {selectedId:'',steps:[]};
   const activePolicy = liveSettings ? modelSettings(liveSettings) : await readLatestWorkspacePolicy(dir);
   const {value:selected} = await json(dir,'selected.json');
-  const rawSelectedId = uuid(selected?.id) ? selected.id : '';
+  const rawSelectedId = state ? state.selected.root : uuid(selected?.id) ? selected.id : '';
   const rolledBack = await readRolledBackSet(dir).catch(() => null);
   const selectedRolledBack = rawSelectedId
     ? (rolledBack ? rolledBack.has(rawSelectedId) : await isRolledBackCheckpoint(dir, rawSelectedId))
@@ -454,6 +461,11 @@ export async function readAgentTrace(dir, liveSettings = null) {
   if (!entries) return {selectedId: '', steps};
   for await (const entry of entries) {
     const id = entry.name, inspection = INSPECTION.test(id);
+    if (state) {
+      const h=state.heads[id];
+      if (!h) continue;
+      if (h.stage!=='bom' && boundHead(state,h.partId,h.stage)?.id===id) assertBindingProof(state,h);
+    }
     if (!entry.isDirectory() || (!uuid(id) && !inspection)) continue;
     if (rolledBack ? rolledBack.has(id) : await isRolledBackCheckpoint(dir, id)) continue;
     const folder = path.join(dir,id);
@@ -515,7 +527,7 @@ export async function readAgentTrace(dir, liveSettings = null) {
     const s = steps[i], group=groupOf(s);
     if (s===selectedStep) { retained.push(s); continue; }
     const count=counts.get(group)||0;
-    if (count >= MAX_STEPS || retained.length >= 512) continue;
+    if (windowed && (count >= MAX_STEPS || retained.length >= 512)) continue;
     counts.set(group,count+1);
     retained.push(s);
   }
@@ -594,6 +606,7 @@ export async function readAgentTraceModel(dir,id) {
     const rootFile = path.join(folder,name);
     if (name.startsWith('T_') && await fs.lstat(rootFile).catch(()=>null)) await add(rootFile,name,digest);
     else if (await directory(fbm)) await add(path.join(fbm,name),name,digest);
+    else throw Error('Checkpoint texture missing');
   }
   return zipStoreBytes(entries);
 }

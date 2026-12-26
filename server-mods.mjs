@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {adaptMod,importGroupSkills,userDataDir} from './server-project-skills.mjs';
 import {sameOrigin} from './server-blender.mjs';
 import {unzip, zipStore} from './public/mgem-project.mjs';
 import {NODE_SPECS} from './public/node-graph.mjs';
@@ -22,13 +23,7 @@ export function resolveBuiltinModsDir() {
 }
 
 function resolveModsStateFile() {
-  if (process.env.MORPHOGEM_USERDATA_DIR) {
-    return path.join(path.resolve(process.env.MORPHOGEM_USERDATA_DIR), 'mods-state.json');
-  }
-  if (path.basename(root) === 'app-core' && path.basename(path.dirname(root)) === 'resources') {
-    return path.resolve(root, '..', '..', 'userdata', 'local', 'mods-state.json');
-  }
-  return path.join(root, 'local', 'mods-state.json');
+  return path.join(userDataDir(),'mods-state.json');
 }
 
 export function sanitizeModId(raw) {
@@ -187,6 +182,7 @@ async function parseModFromDirectory(dirPath, source, disabledSet) {
     folderName: path.basename(dirPath),
     enabled: !disabledSet.has(id),
     promptRules,
+    adaptedSkill:adaptMod({id,name,promptRules}),
     templates: normalizeTemplates(rawManifest.templates, id, name, promptRules),
     branches: normalizeBranches(rawManifest.branches, id, name),
     customNodes: normalizeCustomNodes(rawManifest.customNodes, id, name),
@@ -208,6 +204,7 @@ async function extractMgmodArchiveToModsDir(zipBytes, userModsDir) {
   }
   const modId = sanitizeModId(manifestRaw.id || manifestRaw.name);
   manifestRaw.id = modId;
+  importGroupSkills(entries,prefix,modId);
 
   const targetDir = path.join(userModsDir, modId);
   await fs.rm(targetDir, {recursive: true, force: true}).catch(() => {});

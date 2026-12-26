@@ -1,3 +1,6 @@
+import {withProjectTransaction,checkWorkspaceVersion,assertActiveWorkspace} from '../server-project-tx.mjs';
+import {resolveActiveBinding} from './agent-route.mjs';
+import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import {unpackProject} from '../public/mgem-project.mjs';
@@ -48,7 +51,7 @@ export function autoLowPoly(settings,asset,run,goalStatus) {
 }
 
 // Manual and automatic actions resolve the same immutable, already published high model.
-export async function deriveLowPoly({projectPath,dir,key,request,assertCurrent,automatic=false}) {
+export async function deriveLowPoly({projectPath,dir,key,request,assertCurrent,automatic=false,inputVersion,ctx}) {
   const original = await fs.readFile(projectPath);
   const {project} = await unpackProject(original);
   const settings = projectSettings(project.nodeGraph);
@@ -56,6 +59,16 @@ export async function deriveLowPoly({projectPath,dir,key,request,assertCurrent,a
   const found = highModels(project.nodeGraph).find(({candidate:c}) => c.id === request.candidateId &&
     c.checkpointId === request.checkpointId && c.sha256 === request.sha256);
   if (!found || project.id !== request.projectId) throw Error('高模版本已变更 / High model changed');
+  async function scope() {
+    return withProjectTransaction({projectDir:path.dirname(projectPath)},async tx=>{
+      assertActiveWorkspace(tx,dir,project.id);
+      if (inputVersion) checkWorkspaceVersion(tx,dir,project.id,inputVersion);
+      if (ctx && (ctx.state.inputVersion!==inputVersion || ctx.dir!==dir ||
+        (await resolveActiveBinding({...ctx,cache:new Map()},null,'final')).head.id!==request.checkpointId))
+        throw Error('High model changed');
+    });
+  }
+  await scope();
   const source = await checkpoint(dir,request.checkpointId).catch(()=>null);
   if (!source || source.stage !== 'final' || source.sha256 !== request.sha256 || source.partId) {
     throw Error('当前工作区缺少对应的高模检查点或文件已更改 / Missing or changed high checkpoint');
@@ -63,7 +76,8 @@ export async function deriveLowPoly({projectPath,dir,key,request,assertCurrent,a
   assertCurrent();
   const low = await buildLowPoly(dir,source,settings.lowFaces,randomUUID(),settings.topology || 'auto');
   assertCurrent();
-  const published = await publishAgentAsset(projectPath,{...low,checkpointId:low.id,id:`Blender-${key.slice(0,6)}-Low`,
+  await scope();
+  const published = await publishAgentAsset(projectPath,{...low,workspaceDir:dir,checkpointId:low.id,id:`Blender-${key.slice(0,6)}-Low`,
     expectedProject:original,assertCurrent});
   return {...published,faces:low.faces,sourceFaces:low.sourceFaces,topology:low.topology,topologyStats:low.topologyStats};
 }

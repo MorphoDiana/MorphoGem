@@ -4,6 +4,7 @@ node_modules/
 __pycache__/
 **/__pycache__/
 *.pyc
+resources/vision/*/site-packages/
 
 # Built Desktop Binaries & Release Packages (NEVER commit .exe to Git — publish via GitHub Releases)
 *.exe

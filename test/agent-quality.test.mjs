@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {observeDelivery} from './agent-refinement.test.mjs?fixture';
 import {
   evaluateQuality,
   qualityPrompt,
@@ -14,11 +15,45 @@ import {
 } from '../scripts/agent-quality.mjs';
 import {modelSettings} from '../public/agent-model-settings.mjs';
 
+// Reuse the verified private package bootstrap for both generated fixtures and gate scripts.
+async function runFixturePython({python,bootstrap},args,options) {
+  const {execFile}=await import('node:child_process');
+  const {promisify}=await import('node:util');
+  const [mode,source,...tail]=args;
+  assert.ok(mode==='-B' || mode==='-c');
+  const main=mode==='-c' ? 'sys.path.append('+JSON.stringify(process.cwd())+')\n'+source :
+    'import runpy\nsys.argv.pop(0)\nsys.path.insert(0,os.path.dirname(sys.argv[0]))\nrunpy.run_path(sys.argv[0],run_name="__main__")';
+  if (mode==='-B') tail.unshift(source);
+  return promisify(execFile)(python,['-I','-S','-B','-c',bootstrap+'\n'+main,...tail],options);
+}
+
+// A fake Blender still needs a real, ABI-matched Python next to it. Only copy
+// the binaries and point CPython at its original standard library.
+async function installShimPython(blender) {
+  const {findBundledPython}=await import('../server-blender.mjs');
+  const bin=path.dirname(await findBundledPython());
+  const dest=path.join(path.dirname(blender),'5.2','python','bin');
+  await fs.cp(bin,dest,{recursive:true});
+  await fs.writeFile(path.join(dest,'python313._pth'),
+    [dest,path.resolve(bin,'../Lib'),path.resolve(bin,'../DLLs')].join('\n'));
+}
+
 async function tempDir(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-quality-'));
   t.after(() => fs.rm(dir, {recursive: true, force: true}));
   return dir;
 }
+
+// The trusted pipeline passes a verified Python bootstrap to Blender. Read
+// its __file__ literal as data so the shim can model the actual pipeline.
+const blenderShimArgs = [
+  'const args = process.argv.slice(2);',
+  'const script = args[args.indexOf("--python") + 1];',
+  'const bootstrap = await fs.readFile(script, "utf8");',
+  'const filename = bootstrap.split("\\n").find(line => line.startsWith("__file__="));',
+  'const pyScript = path.basename(JSON.parse(filename.slice("__file__=".length)));',
+  'const tail = args.slice(args.indexOf("--") + 1);',
+];
 
 test('coloring V3 uses half-up 70/30 fusion, validates protocol and recomputes rubric weights', () => {
   const receipt = {stage: 'coloring', qualityProtocol: 3, score: 94};
@@ -333,10 +368,8 @@ test('studio workers run isolated blind critic with 6-digit proof retry, 70/30 f
         assert.ok(!prompt.includes('88'));
 
         // Decode the 6-digit 5x7 pixel badge rendered by agent_critic_board.py!
-        const {findVisionPython} = await import('../server-blender.mjs');
-        const {execFile} = await import('node:child_process');
-        const {promisify} = await import('node:util');
-        const py = await findVisionPython();
+        const {findVisionLauncher} = await import('../server-blender.mjs');
+        const py = await findVisionLauncher();
         const decodeScript = [
           'import sys, numpy as np',
           'from PIL import Image',
@@ -355,7 +388,7 @@ test('studio workers run isolated blind critic with 6-digit proof retry, 70/30 f
           '    code.append(str(DIGITS.index(tuple(rows))))',
           'print("".join(code))',
         ].join('\n');
-        const {stdout} = await promisify(execFile)(py, ['-c', decodeScript, path.join(folder, 'critic_sheet.png')], {cwd: process.cwd()});
+        const {stdout} = await runFixturePython(py, ['-c', decodeScript, path.join(folder, 'critic_sheet.png')], {cwd: process.cwd()});
         const actualProof = stdout.trim();
         // Attempt 1 intentionally returns wrong proof to verify fresh-code retry; Attempt 2 returns exact decoded proof!
         const returnedProof = blindAttempts === 1 ? '999999' : actualProof;
@@ -1467,12 +1500,14 @@ test('review #9 regressions: signed BOM anti-downgrade (NEW-P1-01), corrupt fina
   assert.equal(resDupAsm.deliverable, false);
   assert.equal((await readCandidates()).length, 0);
 
-  // Case C: valid whole-model final -> finishTurn publishes!
+  // Case C: only a verified delivery publishes the observed whole-model final.
   const wsWholeClay = await writeWsMesh(randomUUID(), {stage: 'clay', partId: '', score: 95});
   const goodWsFinal = await writeWsMesh(randomUUID(), {stage: 'final', parent: wsWholeClay.id, parents: [wsWholeClay.id], score: 95});
   await fs.writeFile(path.join(wsDir, 'selected.json'), JSON.stringify({id: goodWsFinal.id, run: rId, stage: 'final', fingerprint: goodWsFinal.fingerprint}));
-  const resGood = await blRun.finishTurn();
+  const {result: resGood, publish} = await observeDelivery(blRun, projectPath);
   assert.equal(resGood.deliverable, true);
+  assert.equal((await readCandidates()).length, 0);
+  await publish();
   assert.equal((await readCandidates()).length, 1);
 });
 
@@ -1690,8 +1725,10 @@ test('review #10 regressions: sole signed BOM anti-downgrade (NEW-P1-01), final 
     stage: 'final', parent: twoCompAsm.id, parents: [twoCompAsm.id], components: twoCompAsm.components, score: 95,
   }, meshA);
   await fs.writeFile(path.join(wsDir, 'selected.json'), JSON.stringify({id: validTwoFinal.id, run: rId, stage: 'final', fingerprint: validTwoFinal.fingerprint}));
-  const resValidTwo = await blRun.finishTurn();
+  const {result: resValidTwo, publish} = await observeDelivery(blRun, projectPath);
   assert.equal(resValidTwo.deliverable, true);
+  assert.equal((await readCandidates()).length, 0);
+  await publish();
   assert.equal((await readCandidates()).length, 1);
 });
 
@@ -1884,8 +1921,10 @@ test('review #11 regressions: forged model components (REG-P1-01-A), missing par
     stage: 'final', parent: postAsmMat.id, parents: [postAsmMat.id], components: realTwoAsm.components, score: 95,
   });
   await fs.writeFile(path.join(wsDir, 'selected.json'), JSON.stringify({id: postAsmFinal.id, run: rId, stage: 'final', fingerprint: postAsmFinal.fingerprint}));
-  const resPostAsm = await blRun.finishTurn();
+  const {result: resPostAsm, publish} = await observeDelivery(blRun, projectPath);
   assert.equal(resPostAsm.deliverable, true);
+  assert.equal((await readCandidates()).length, 0);
+  await publish();
   assert.equal((await readCandidates()).length, 1);
 });
 
@@ -2029,8 +2068,10 @@ test('review #12 regressions: indirect assembly disk integrity (P1-01), post-ass
   assert.equal(realLongFinal.stage, 'final');
   const finalReceipt = JSON.parse(await fs.readFile(path.join(wsDir, realLongFinal.id, 'receipt.json'), 'utf8'));
   assert.ok(Number.isInteger(finalReceipt.durationMs) && finalReceipt.durationMs >= 0);
-  const resLong = await blRun.finishTurn();
+  const {result: resLong, publish} = await observeDelivery(blRun, projectPath);
   assert.equal(resLong.deliverable, true);
+  assert.equal((await readCandidates()).length, 0);
+  await publish();
   assert.equal((await readCandidates()).length, 1);
 });
 
@@ -2505,7 +2546,7 @@ test('review #15 regressions: upstream mirror/primary load failure fail-closed (
   assert.equal(cfgColR2.components.length, 2);
   assert.equal(await qualityIssue(wsDir, revisedColorR2, s90), null);
 
-  // 2b) Mirrored material -> second material pass on wing_r -> assembly -> final -> finishTurn publishes!
+  // 2b) Mirrored material -> second material pass on wing_r -> assembly -> final -> verified publication.
   const mirrorMatR1 = await writeWsMesh(randomUUID(), {
     stage: 'material', partId: 'wing_r', partName: 'Right Wing', parent: bom.id, parents: [bom.id, goodMatL.id], mirroredFrom: goodMatL.id, score: 95,
   });
@@ -2534,8 +2575,10 @@ test('review #15 regressions: upstream mirror/primary load failure fail-closed (
   assert.equal(tr15b.steps.find(s => s.id === finalMatR2.id)?.score, 95);
   assert.equal(st15b.versions.find(v => v.id === finalMatR2.id)?.score, 95);
   await fs.writeFile(path.join(wsDir, 'selected.json'), JSON.stringify({id: finalMatR2.id, run: rId, stage: 'final', fingerprint: finalMatR2.fingerprint}));
-  const resMatR2 = await blRun.finishTurn();
+  const {result: resMatR2, publish} = await observeDelivery(blRun, projectPath);
   assert.equal(resMatR2.deliverable, true);
+  assert.equal((await readCandidates()).length, 0);
+  await publish();
   assert.equal((await readCandidates()).length, 1);
 });
 
@@ -2587,7 +2630,7 @@ test('review #16 regressions: upstream disk integrity when both FBX and sha256 a
       const {project: p} = await unpackProject(await fs.readFile(projectPath));
       return p.nodeGraph.nodes.find(n => n.data?.agentAsset)?.data.candidates || [];
     };
-    return {blRun, wsDir, rId, writeWsMesh, readCandidates};
+    return {blRun, wsDir, rId, writeWsMesh, readCandidates, projectPath};
   };
 
   // 1) P1-01 & P2-01: Modern upstream `clay` with BOTH `model.fbx` AND `sha256` stripped (and even ALL crypto/modern fields stripped!)
@@ -2679,10 +2722,10 @@ test('review #16 regressions: upstream disk integrity when both FBX and sha256 a
   assert.equal((await stageBudget(dir2, r2, 'coloring', 'wing_r', s90)).bestScore, null);
 
   // 3) P2-02: Un-revised direct mirrored `coloring` (`mirrorColorR1`) AND un-revised direct mirrored `material` (`mirrorMatR1`)
-  //    pass `final`, Trace, CLI status, AND `finishTurn()` publication when primary's full upstream chain is valid,
+  //    pass `final`, Trace, CLI status, observation and publication when primary's full upstream chain is valid,
   //    yet fail closed if primary skipped an upstream stage!
   for (const targetStage of ['coloring', 'material']) {
-    const {blRun: run3, wsDir: dir3, rId: r3, writeWsMesh: write3, readCandidates: cands3} = await makeRun(1);
+    const {blRun: run3, wsDir: dir3, rId: r3, writeWsMesh: write3, readCandidates: cands3, projectPath} = await makeRun(1);
     const bom3 = await recordArtifact(dir3, r3, {
       stage: 'bom',
       parts: [
@@ -2726,8 +2769,10 @@ test('review #16 regressions: upstream disk integrity when both FBX and sha256 a
     assert.equal(tr16c.steps.find(s => s.id === badDirectFinal.id)?.score, null);
     assert.equal(st16c.versions.find(v => v.id === badDirectFinal.id)?.score, null);
 
-    const resDirect = await run3.finishTurn();
+    const {result: resDirect, publish} = await observeDelivery(run3, projectPath);
     assert.equal(resDirect.deliverable, true, `Direct mirrored ${targetStage} final must deliver`);
+    assert.equal((await cands3()).length, 0);
+    await publish();
     assert.equal((await cands3()).length, 1);
   }
 });
@@ -2847,7 +2892,7 @@ test('review #17 regressions: stripped-field corrupt checkpoint itself excluded 
 
   // 3) REG-P2-01: Legitimate 64-part assembly where all 64 parts have clay + coloring(75) + coloring(95) + material(95)
   //    (64 * 4 + assembly + final = 258 total mesh checkpoints > 256 per-chain limit) MUST pass assemblyConfig,
-  //    qualityIssue, AND finishTurn() .mgem publication!
+  //    qualityIssue, observation and controlled .mgem publication.
   const projDir = await tempDir(t);
   const projectPath = path.join(projDir, 'r17-64parts.mgem');
   const project = createNewProject({preset: 'standard_split'});
@@ -2899,8 +2944,9 @@ test('review #17 regressions: stripped-field corrupt checkpoint itself excluded 
   await agentCommand(wsDir, rId, 'select', asm64.id);
   const final64 = await agentCommand(wsDir, rId, 'final');
   assert.equal(await qualityIssue(wsDir, final64, s90), null);
-  const res64 = await blRun.finishTurn();
+  const {result: res64, publish} = await observeDelivery(blRun, projectPath);
   assert.equal(res64.deliverable, true, `258-checkpoint 64-part assembly must deliver: ${res64.feedback}`);
+  await publish();
   const {project: outProj} = await unpackProject(await fs.readFile(projectPath));
   const cands64 = outProj.nodeGraph.nodes.find(n => n.data?.agentAsset)?.data.candidates || [];
   assert.equal(cands64.length, 1);
@@ -3081,15 +3127,16 @@ test('review #18 regressions: refine-<run>/quality-<run>.json branch policy form
       await agentCommand(wsDir, rId, 'select', asm.id);
       if (longestLen <= 256) {
         const fin = await agentCommand(wsDir, rId, 'final');
-        const resTurn = await blRun.finishTurn();
-        const {project: outP} = await unpackProject(await fs.readFile(sharedProjectPath));
-        const cands = outP.nodeGraph.nodes.find(n => n.data?.agentAsset)?.data.candidates || [];
+        const {result: resTurn, publish} = await observeDelivery(blRun, sharedProjectPath);
         assert.equal(bomRes.ok, true, `findSingleLineageBom must pass 256 (${order})`);
         assert.equal(bomRes.bom?.id, tplBom.id);
         assert.equal((await resolveQuality(wsDir, mirrorClay, s90)).passed, true);
         assert.equal(await resolveQuality(wsDir, fin, s90), null);
         assert.equal(await qualityIssue(wsDir, fin, s90), null);
         assert.equal(resTurn.deliverable, true, `finishTurn must deliver 256 (${order})`);
+        await publish();
+        const {project: outP} = await unpackProject(await fs.readFile(sharedProjectPath));
+        const cands = outP.nodeGraph.nodes.find(n => n.data?.agentAsset)?.data.candidates || [];
         assert.equal(cands.length, 1);
       } else {
         await assert.rejects(
@@ -3283,8 +3330,9 @@ test('review #19 regressions: strict refine-<run>/quality-<run>.json run-ID & re
   assert.equal(await qualityIssue(wsDir, fin256, s90), null);
   assert.equal((await readAgentTrace(wsDir, s90)).steps.find(s => s.id === fin256.id)?.score, 95);
   assert.equal((await agentCommand(wsDir, run256.run, 'status')).versions.find(v => v.id === fin256.id)?.score, 95);
-  const res256 = await run256.finishTurn();
+  const {result: res256, publish} = await observeDelivery(run256, projectPath);
   assert.equal(res256.deliverable, true);
+  await publish();
 
   // Case 257 (final + 256 = 257): mat256 itself is 256 (valid), while adding final (257) is rejected by CLI `final`
   // AND any on-disk 257-deep `fin257` clears score to null in resolveQuality/Trace/status and pauses finishTurn!
@@ -3421,6 +3469,8 @@ test('review #20 regressions: CLI status rejects symlink/junction branch policy 
   assert.equal((await beforeBuild(ws2, runNoPolicy, 'material', 'p1', m255, s90, 'material')).target, 90);
   await assert.rejects(beforeBuild(ws2, runNoPolicy, 'material', 'p1', m256, s90, 'material'), /损坏|Corrupted/);
 
+  // Clear the deliberately invalid 257-deep selection before resolving assembly views.
+  await agentCommand(ws2, runNoPolicy, 'select', m255.id);
   // (B2) CLI `assemble` on 256-deep component `m256` (which would create 257-deep assembly) rejects BEFORE running Blender
   //      both WITH policy and WITHOUT policy, and leaves no orphan temp UUID directory behind!
   const fakeBlenderDir = await tempDir(t);
@@ -3428,6 +3478,7 @@ test('review #20 regressions: CLI status rejects symlink/junction branch policy 
   await fs.writeFile(fakeBlender, process.platform === 'win32' ? 'MZ-not-a-valid-pe-stub' : '#!/bin/sh\nexit 99\n');
   if (process.platform !== 'win32') await fs.chmod(fakeBlender, 0o755);
   const prevBlenderEnv = process.env.BLENDER;
+  await installShimPython(fakeBlender);
   process.env.BLENDER = fakeBlender;
   t.after(() => {
     if (prevBlenderEnv === undefined) delete process.env.BLENDER;
@@ -3471,6 +3522,7 @@ test('review #21 regressions: low-score component never masks sibling structural
   await fs.writeFile(fakeBlender, process.platform === 'win32' ? 'MZ-not-a-valid-pe-stub' : '#!/bin/sh\nexit 99\n');
   if (process.platform !== 'win32') await fs.chmod(fakeBlender, 0o755);
   const prevBlenderEnv = process.env.BLENDER;
+  await installShimPython(fakeBlender);
   process.env.BLENDER = fakeBlender;
   t.after(() => {
     if (prevBlenderEnv === undefined) delete process.env.BLENDER;
@@ -3644,11 +3696,7 @@ test('review #22 regressions: post-assembly build coloring/material script rebui
     'import path from "node:path";',
     `const state = JSON.parse(await fs.readFile(${JSON.stringify(stateFile)}, "utf8"));`,
     `const png = Buffer.from(${JSON.stringify(png.toString('base64'))}, "base64");`,
-    'const args = process.argv.slice(2);',
-    'const pyIdx = args.indexOf("--python");',
-    'const pyScript = pyIdx >= 0 ? path.basename(args[pyIdx + 1]) : "";',
-    'const sep = args.indexOf("--");',
-    'const tail = sep >= 0 ? args.slice(sep + 1) : [];',
+    ...blenderShimArgs,
     'const fbx = Buffer.alloc(80); fbx.write("Kaydara FBX Binary  \\0"); fbx.writeUInt32LE(7400, 23);',
     'if (pyScript === "agent_mirror_part.py") {',
     '  const outDir = tail[1];',
@@ -3697,6 +3745,7 @@ test('review #22 regressions: post-assembly build coloring/material script rebui
     await fs.chmod(fakeBlender, 0o755);
   }
   const prevBlender = process.env.BLENDER;
+  await installShimPython(fakeBlender);
   process.env.BLENDER = fakeBlender;
   t.after(() => {
     if (prevBlender === undefined) delete process.env.BLENDER;
@@ -3817,8 +3866,10 @@ test('review #22 regressions: post-assembly build coloring/material script rebui
 
   // Failure 1 & Failure 2: `mirrorPartCheckpoint` succeeds, then `agent_assembly.py` fails -> 0 residual mirrors, attempt === 0!
   await fs.writeFile(stateFile, JSON.stringify({failAssemble: true}));
+  const assemblyFailed = error => error.code === 'WORKER_FAILED' &&
+    /Simulated agent_assembly failure/.test(error.stderr);
   for (let i = 0; i < 2; i++) {
-    await assert.rejects(agentCommand(ws2, branchRun, 'assemble'), /42|Simulated agent_assembly|Command failed/i);
+    await assert.rejects(agentCommand(ws2, branchRun, 'assemble'), assemblyFailed);
     assert.deepEqual(await nonLockR22(ws2), ws2Baseline);
     const mirrorBudget = await stageBudget(ws2, branchRun, 'clay', 'wing_r', s90);
     assert.equal(mirrorBudget.attempt, 0);
@@ -3914,7 +3965,7 @@ test('review #22 regressions: post-assembly build coloring/material script rebui
     }
     return origRm(target, opts);
   });
-  await assert.rejects(agentCommand(ws2b, branchRun2b, 'assemble'), /42|Simulated agent_assembly|Command failed/i);
+  await assert.rejects(agentCommand(ws2b, branchRun2b, 'assemble'), assemblyFailed);
   rmMock1.mock.restore();
   assert.deepEqual(await nonLockR22(ws2b), ws2bBaseline);
   assert.equal((await stageBudget(ws2b, branchRun2b, 'clay', 'wing_r', s90)).attempt, 0);
@@ -3933,7 +3984,7 @@ test('review #22 regressions: post-assembly build coloring/material script rebui
     }
     return origRm(target, opts);
   });
-  await assert.rejects(agentCommand(ws2b, branchRun2b, 'assemble'), /42|Simulated agent_assembly|Command failed/i);
+  await assert.rejects(agentCommand(ws2b, branchRun2b, 'assemble'), assemblyFailed);
   rmMock2.mock.restore();
   assert.equal((await stageBudget(ws2b, branchRun2b, 'clay', 'wing_r', s90)).attempt, 0);
   assert.equal((await stageBudget(ws2b, branchRun2b, 'clay', 'wing_r', s90)).bestId, undefined);
@@ -4143,11 +4194,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
     'import fs from "node:fs/promises";',
     'import path from "node:path";',
     `const png = Buffer.from(${JSON.stringify(png.toString('base64'))}, "base64");`,
-    'const args = process.argv.slice(2);',
-    'const pyIdx = args.indexOf("--python");',
-    'const pyScript = pyIdx >= 0 ? path.basename(args[pyIdx + 1]) : "";',
-    'const sep = args.indexOf("--");',
-    'const tail = sep >= 0 ? args.slice(sep + 1) : [];',
+    ...blenderShimArgs,
     'const fbx = Buffer.alloc(80); fbx.write("Kaydara FBX Binary  \\0"); fbx.writeUInt32LE(7400, 23);',
     'if (pyScript === "agent_mirror_part.py") {',
     '  const outDir = tail[1];',
@@ -4190,6 +4237,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
     await fs.chmod(fakeBlender, 0o755);
   }
   const prevBlender = process.env.BLENDER;
+  await installShimPython(fakeBlender);
   process.env.BLENDER = fakeBlender;
   t.after(() => {
     if (prevBlender === undefined) delete process.env.BLENDER;
@@ -4794,10 +4842,22 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
     assert.equal(JSON.parse(await fs.readFile(fx.draftSelected, 'utf8')).id, fx.bomRev2.id);
   }
 
-  // 6b) Row 3: Ownership check initially passes, THEN concurrent `agentCommand(..., 'select', bomRev2.id)` completes
+  // Prepare a genuine CLI selection outside the rollback. The injection runs
+  // under the file lease, where starting a new project transaction is forbidden.
+  // Commit the saved bytes at that boundary to exercise the ownership recheck.
+  const prepareSelectionWrite = async fx => {
+    const {atomicWrite} = await import('../server-blender.mjs');
+    await agentCommand(fx.dir, fx.rRun, 'select', fx.bomRev2.id);
+    const bytes = await fs.readFile(fx.draftSelected);
+    await agentCommand(fx.dir, fx.rRun, 'select', fx.bomRev1.id);
+    return () => atomicWrite(fx.draftSelected, bytes);
+  };
+
+  // 6b) Row 3: Ownership check initially passes, THEN the competing selection commit completes
   //     during `.tmp-*` staging before restore rename -> new selection MUST NOT be overwritten by old `bomRev1` snapshot!
   {
     const fx = await makeReplayRollbackFixture();
+    const commitRev2 = await prepareSelectionWrite(fx);
     let inRollback = false;
     let injectedConcurrentSelect = false;
     const mRen = t.mock.method(fs, 'rename', async (src, dest, ...rest) => {
@@ -4813,7 +4873,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
       if (inRollback && !injectedConcurrentSelect && typeof target === 'string' &&
           path.dirname(target) === fx.draft && path.basename(target).startsWith('.tmp-')) {
         injectedConcurrentSelect = true;
-        await agentCommand(fx.dir, fx.rRun, 'select', fx.bomRev2.id);
+        await commitRev2();
       }
       return origWriteFile5(target, data, ...rest);
     });
@@ -4825,10 +4885,11 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
     assert.equal((await agentCommand(fx.dir, fx.rRun, 'status')).current?.id, fx.bomRev2.id);
   }
 
-  // 6c) Row 4: Ownership check initially passes, THEN concurrent `select(bomRev2.id)` completes AND restore `.tmp-*` write
+  // 6c) Row 4: Ownership check initially passes, THEN the competing selection commit completes AND restore `.tmp-*` write
   //     throws `ENOSPC` -> `unlinkOnWriteFailure` re-verifies ownership and MUST NOT delete `bomRev2`!
   {
     const fx = await makeReplayRollbackFixture();
+    const commitRev2 = await prepareSelectionWrite(fx);
     let inRollback = false;
     let injectedEnospc = false;
     const mRen = t.mock.method(fs, 'rename', async (src, dest, ...rest) => {
@@ -4844,7 +4905,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
       if (inRollback && !injectedEnospc && typeof target === 'string' &&
           path.dirname(target) === fx.draft && path.basename(target).startsWith('.tmp-')) {
         injectedEnospc = true;
-        await agentCommand(fx.dir, fx.rRun, 'select', fx.bomRev2.id);
+        await commitRev2();
         const e = new Error('ENOSPC: restore tmp write failed 6c');
         e.code = 'ENOSPC';
         throw e;
@@ -5180,13 +5241,19 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
     const fx = await makeReplayRollbackFixture();
     const origBranchText = await fs.readFile(path.join(fx.draft, 'branch.json'), 'utf8');
     const prevLockTimeout = process.env.MORPHOGEM_FILE_LOCK_TIMEOUT_MS;
-    process.env.MORPHOGEM_FILE_LOCK_TIMEOUT_MS = '80';
+    const restoreLockTimeout = () => {
+      if (prevLockTimeout === undefined) delete process.env.MORPHOGEM_FILE_LOCK_TIMEOUT_MS;
+      else process.env.MORPHOGEM_FILE_LOCK_TIMEOUT_MS = prevLockTimeout;
+    };
     let releaseExtLock = null;
     let inRollback7d = false;
     let lockedDuringRollback7d = false;
     const mRen = t.mock.method(fs, 'rename', async (src, dest, ...rest) => {
       if (!inRollback7d && dest === fx.joinRun) {
         inRollback7d = true;
+        // Only the rollback contender should time out. Branch creation and
+        // the external writer need their normal lock acquisition deadline.
+        process.env.MORPHOGEM_FILE_LOCK_TIMEOUT_MS = '80';
         const e = new Error('EACCES: original join-run failure 7d');
         e.code = 'EACCES';
         throw e;
@@ -5200,6 +5267,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
       if (inRollback7d && !lockedDuringRollback7d &&
           target === path.join(fx.draft, '.lock-selected.json.lck')) {
         lockedDuringRollback7d = true;
+        restoreLockTimeout(); // The rollback lock already captured its 80 ms deadline.
         await isolatedSrv.atomicWrite(fx.draftSelected, JSON.stringify({
           id: fx.bomRev2.id, run: fx.rRun, pathIds: [fx.bomRev2.id],
           stage: 'bom', fingerprint: fx.bomRev2.fingerprint, partId: '', partName: '', viewId: null,
@@ -5221,14 +5289,14 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
       err7d = e;
     } finally {
       if (releaseExtLock) releaseExtLock();
-      if (prevLockTimeout === undefined) delete process.env.MORPHOGEM_FILE_LOCK_TIMEOUT_MS;
-      else process.env.MORPHOGEM_FILE_LOCK_TIMEOUT_MS = prevLockTimeout;
+      restoreLockTimeout();
       mRen.mock.restore();
       mMkdir7d.mock.restore();
       await new Promise(r => setTimeout(r, 20));
     }
     assert.ok(err7d);
     assert.match(err7d.message, /original join-run failure 7d/);
+    assert.equal(lockedDuringRollback7d, true);
     assert.ok(Array.isArray(err7d.cleanupErrors) && err7d.cleanupErrors.some(e => e.code === 'EBUSY'));
     assert.equal(JSON.parse(await fs.readFile(fx.draftSelected, 'utf8')).id, fx.bomRev2.id);
     assert.equal(await fs.readFile(path.join(fx.draft, 'branch.json'), 'utf8'), origBranchText);
@@ -7943,11 +8011,11 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
         //    and invalidate stale `rulers.json` / `hull_slices.json` whenever `gate_revision` advances!
         {
           const {ensureViewGate} = await import('../scripts/blender-agent.mjs');
-          const {findVisionPython} = await import('../server-blender.mjs');
-          const pyBin = await findVisionPython();
+          const {findVisionLauncher} = await import('../server-blender.mjs');
+          const pyBin = await findVisionLauncher();
           const wsGateRev = await tempDir(t);
           const imgGateRev = path.join(wsGateRev, 'ortho.png');
-          await execFileAsync(pyBin, [
+          await runFixturePython(pyBin, [
             '-c',
             'import sys; from PIL import Image, ImageDraw; im = Image.new("RGBA", (64, 64), (255, 255, 255, 255)); ImageDraw.Draw(im).rectangle([16, 16, 47, 47], fill=(40, 50, 60, 255)); im.save(sys.argv[1])',
             imgGateRev,
@@ -7970,7 +8038,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
           // MUST regenerate `rulers.json` & `hull_slices.json` bound to `gate_revision === 2`!
           const demoteJson = path.join(gateV1.gateDir, 'demote-top.json');
           await fs.writeFile(demoteJson, JSON.stringify({rejected_views: [{view: 'top', reason: 'audit_occlusion'}]}));
-          await execFileAsync(pyBin, [
+          await runFixturePython(pyBin, [
             '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
             '--out-dir', gateV1.gateDir, '--demote-json', demoteJson,
           ]);
@@ -8067,7 +8135,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
           const {createStudioWorkers, syncCommittedViewGateForAudit} = await import('../scripts/agent-studio-workers.mjs');
           const {savePolicy} = await import('../scripts/agent-quality.mjs');
           const {readAgentTraceImage} = await import('../server-agent-trace.mjs');
-          const {findVisionPython} = await import('../server-blender.mjs');
+          const {findVisionLauncher} = await import('../server-blender.mjs');
 
           // 1) R50-P1-01 & R51-P2-01: In-flight reentrant `atomicWrite` inside `Promise.all([atomicWrite(...), Promise.reject(...)])`
           //    tracks actual settlement (`nestedWriteSettled`) across an explicit contention barrier so Writer B NEVER enters
@@ -8308,10 +8376,10 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
           //    - `readAgentTrace` & `readAgentTraceImage(..., 'rulers.png')` reject mismatched revision-1 rulers while revision 2 is active!
           //    - `captureCheckpointViewGateSnapshot` isolates checkpoint-local gate + rulers from concurrent demotions!
           {
-            const pyBin50 = await findVisionPython();
+            const pyBin50 = await findVisionLauncher();
             const wsMultiDemote = await tempDir(t);
             const imgOrtho50 = path.join(wsMultiDemote, 'box64.png');
-            await execFileAsync(pyBin50, [
+            await runFixturePython(pyBin50, [
               '-c',
               'import sys; from PIL import Image, ImageDraw; im = Image.new("RGBA", (64, 64), (255, 255, 255, 255)); ImageDraw.Draw(im).rectangle([14, 14, 49, 49], fill=(35, 45, 55, 255)); im.save(sys.argv[1])',
               imgOrtho50,
@@ -8351,7 +8419,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
             // `readAgentTrace` and `readAgentTraceImage(..., 'rulers.png')` MUST reject stale revision-1 rulers (`R50-P2-03`)!
             const demoteTopFile = path.join(gateInitial.gateDir, 'demote-top-only.json');
             await fs.writeFile(demoteTopFile, JSON.stringify({rejected_views: [{view: 'top', reason: 'audit_a_top_rejected'}]}));
-            await execFileAsync(pyBin50, [
+            await runFixturePython(pyBin50, [
               '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
               '--out-dir', gateInitial.gateDir, '--demote-json', demoteTopFile,
             ]);
@@ -8449,7 +8517,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
 
             // Full `agent_view_gate.py --refs` regeneration on the same `--out-dir` MUST advance `gate_revision`
             // from `3` to `4` (NEVER resetting to `1`, `R50-P2-02`)!
-            await execFileAsync(pyBin50, [
+            await runFixturePython(pyBin50, [
               '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
               '--refs', path.join(gateInitial.gateDir, 'refs-input.json'),
               '--out-dir', gateInitial.gateDir,
@@ -8509,7 +8577,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
 
           // Round 51 closure regressions (`P1-01`..`P1-07`, `P2-02`..`P2-04`):
           {
-            const pyBin51 = await findVisionPython();
+            const pyBin51 = await findVisionLauncher();
 
             // 1) R51-P1-01: Reentrant `withFileWriteLock` invokes its callback synchronously with ZERO microtask boundary
             //    so a queued microtask retargeting `link -> Y` CANNOT run between `isTargetCoveredByLeaseSync` and callback entry!
@@ -8663,7 +8731,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
             {
               const wsR51Gate = await tempDir(t);
               const img51 = path.join(wsR51Gate, 'b64.png');
-              await execFileAsync(pyBin51, [
+              await runFixturePython(pyBin51, [
                 '-c',
                 'import sys; from PIL import Image, ImageDraw; im = Image.new("RGBA", (64, 64), (255, 255, 255, 255)); ImageDraw.Draw(im).rectangle([14, 14, 49, 49], fill=(35, 45, 55, 255)); im.save(sys.argv[1])',
                 img51,
@@ -8680,7 +8748,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
               // Create Checkpoint 1 (`front=100, top=40` -> raw `70`) with demoted `top` (`postDemotionScore = 100`) at rev 2:
               const demTop51 = path.join(gate51.gateDir, 'dem51.json');
               await fs.writeFile(demTop51, JSON.stringify({rejected_views: [{view: 'top', reason: 'bad_top'}]}));
-              await execFileAsync(pyBin51, ['-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'), '--out-dir', gate51.gateDir, '--demote-json', demTop51]);
+              await runFixturePython(pyBin51, ['-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'), '--out-dir', gate51.gateDir, '--demote-json', demTop51]);
               const gateRev2 = JSON.parse(await fs.readFile(gate51.gatePath, 'utf8'));
               assert.equal(gateRev2.gate_revision, 2);
 
@@ -8718,7 +8786,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
               assert.equal(qAtRev2.passed, true);
 
               // Now full gate regeneration restores `top` to trusted at rev 3 (`R51-P1-04`):
-              await execFileAsync(pyBin51, [
+              await runFixturePython(pyBin51, [
                 '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
                 '--refs', path.join(gate51.gateDir, 'refs-input.json'), '--out-dir', gate51.gateDir, '--part-id', 'hull51',
               ]);
@@ -8728,7 +8796,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
               assert.equal(qAfterRestore.passed, false);
 
               // R51-P1-05: Test ALL FOUR corrupt persisted audit probes across gate reprojection (rev 3 -> rev 4 demotion)!
-              await execFileAsync(pyBin51, ['-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'), '--out-dir', gate51.gateDir, '--demote-json', demTop51]);
+              await runFixturePython(pyBin51, ['-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'), '--out-dir', gate51.gateDir, '--demote-json', demTop51]);
               for (const corruptFieldOverlay of [
                 {gateRevision: 0},
                 {committedTrustedViews: ['invalid']},
@@ -8857,7 +8925,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
               // 6) R51-P2-02: Transient read error on existing `view_gate.json` MUST abort replacement instead of resetting `gate_revision` to 1!
               const prevGateRevBeforeErr = JSON.parse(await fs.readFile(gate51.gatePath, 'utf8')).gate_revision;
               await assert.rejects(
-                execFileAsync(pyBin51, [
+                runFixturePython(pyBin51, [
                   '-c',
                   [
                     'import sys; from pathlib import Path',
@@ -8887,7 +8955,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
               //    - Missing `rulers_png_sha256` or missing `trusted_views` is rejected by Trace!
               const wsComb = await tempDir(t);
               const imgComb = path.join(wsComb, 'comb160.png');
-              await execFileAsync(pyBin51, [
+              await runFixturePython(pyBin51, [
                 '-c',
                 [
                   'import sys; from PIL import Image',
@@ -8941,7 +9009,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
               // Corrupt `rulers.png` with a different valid PNG -> Trace rejects immediately AND Python cache misses & regenerates!
               await fs.writeFile(path.join(gateComb.gateDir, 'rulers.png'), png);
               await assert.rejects(readAgentTraceImage(wsComb, pvComb.id, 'rulers.png'), /Trace image unavailable/);
-              const pyRegenOut = await execFileAsync(pyBin51, [
+              const pyRegenOut = await runFixturePython(pyBin51, [
                 '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_metric_rulers.py'),
                 '--view-gate', gateComb.gatePath, '--out-dir', gateComb.gateDir, '--part-id', 'grille',
                 '--scale-source', 'estimated_default', '--origin-mode', 'bottom_center', '--size-m', '1',
@@ -9141,7 +9209,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
               //      fail closed (`scoringBase = null`, `passed = false`)!
               {
                 // P1-03: Inject `EIO` reading `view_gate.json` and `diagnostics.json` on `cpRestoreRec` (at restored rev 3):
-                await execFileAsync(pyBin51, [
+                await runFixturePython(pyBin51, [
                   '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
                   '--refs', path.join(gate51.gateDir, 'refs-input.json'), '--out-dir', gate51.gateDir, '--part-id', 'hull51',
                 ]);
@@ -9338,7 +9406,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
               // 4) R52-P2-01 & R52-P2-02:
               //    - P2-01: Python `agent_diagnostics.py` rejects trusted view with omitted/null/empty `aligned_path` or missing view record!
               //    - P2-02: Python `agent_view_gate.py` rejects explicit `"gate_revision": null` without resetting revision!
-              await execFileAsync(pyBin51, [
+              await runFixturePython(pyBin51, [
                 '-c',
                 [
                   'import json, sys, tempfile; from pathlib import Path',
@@ -9803,7 +9871,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
 
                   // R53-P1-06: Existing audit record without `gateReconcileVersion: 2` at matching `(gateRevision, gateTrustedHash)`
                   // MUST NOT take the shortcut when `advisory_details` has restored `front=40` (`[front=40, left=100]` -> `70, failed`)!
-                  await execFileAsync(pyBin51, [
+                  await runFixturePython(pyBin51, [
                     '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
                     '--refs', path.join(gate53.gateDir, 'refs-input.json'), '--out-dir', gate53.gateDir, '--part-id', 'pod53',
                   ]);
@@ -10276,11 +10344,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
       'import fs from "node:fs/promises";',
       'import path from "node:path";',
       `const png = Buffer.from(${JSON.stringify(png.toString('base64'))}, "base64");`,
-      'const args = process.argv.slice(2);',
-      'const pyIdx = args.indexOf("--python");',
-      'const pyScript = pyIdx >= 0 ? path.basename(args[pyIdx + 1]) : "";',
-      'const sep = args.indexOf("--");',
-      'const tail = sep >= 0 ? args.slice(sep + 1) : [];',
+      ...blenderShimArgs,
       'const fbx = Buffer.alloc(80); fbx.write("Kaydara FBX Binary  \\0"); fbx.writeUInt32LE(7400, 23);',
       'if (pyScript === "agent_mirror_part.py") {',
       '  await fs.writeFile(path.join(tail[1], "model.fbx"), fbx);',
@@ -10314,6 +10378,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
       await fs.chmod(fakeBlender, 0o755);
     }
     const prevBlender = process.env.BLENDER;
+    await installShimPython(fakeBlender);
     process.env.BLENDER = fakeBlender;
     t.after(() => {
       if (prevBlender === undefined) delete process.env.BLENDER;
@@ -10978,7 +11043,7 @@ test('review #30 regressions (Round 54): initial rollback build.py race (P1-01),
   const {
     atomicWrite,
     atomicWriteUnlocked,
-    findVisionPython,
+    findVisionLauncher,
     readVerifiedCommitStamp,
     resolveLockTicketPrefix,
   } = await import('../server-blender.mjs');
@@ -10999,10 +11064,10 @@ test('review #30 regressions (Round 54): initial rollback build.py race (P1-01),
   mesh.writeUInt32LE(7400, 23);
   const script = '# r54\n';
 
-  const pyBin = await findVisionPython();
+  const pyBin = await findVisionLauncher();
   const pngDir = await tempDir(t);
   const img64 = path.join(pngDir, 'box64.png');
-  await execFileAsync(pyBin, [
+  await runFixturePython(pyBin, [
     '-c',
     'import sys; from PIL import Image, ImageDraw; im = Image.new("RGBA", (64, 64), (255, 255, 255, 255)); ImageDraw.Draw(im).rectangle([12, 10, 51, 53], fill=(40, 60, 90, 255)); im.save(sys.argv[1])',
     img64,
@@ -11446,7 +11511,7 @@ test('review #31 regressions (Round 55): legacy loose-gate provenance (P1-01), l
   const {
     atomicWrite,
     atomicWriteUnlocked,
-    findVisionPython,
+    findVisionLauncher,
   } = await import('../server-blender.mjs');
   const {ensureViewGate} = await import('../scripts/blender-agent.mjs');
   const {createStudioWorkers} = await import('../scripts/agent-studio-workers.mjs');
@@ -11459,11 +11524,11 @@ test('review #31 regressions (Round 55): legacy loose-gate provenance (P1-01), l
   mesh.writeUInt32LE(7400, 23);
   const script = '# r55\n';
 
-  const pyBin = await findVisionPython();
+  const pyBin = await findVisionLauncher();
   const imgDir = await tempDir(t);
   const imgA = path.join(imgDir, 'imgA.png');
   const imgB = path.join(imgDir, 'imgB.png');
-  await execFileAsync(pyBin, [
+  await runFixturePython(pyBin, [
     '-c',
     [
       'import sys; from PIL import Image, ImageDraw',
@@ -11498,7 +11563,7 @@ test('review #31 regressions (Round 55): legacy loose-gate provenance (P1-01), l
     assert.notEqual(gateOrigKey, gateUnrelatedKey);
     const demUnrelFile = path.join(gateUnrelated.gateDir, 'demote-left.json');
     await fs.writeFile(demUnrelFile, JSON.stringify({rejected_views: [{view: 'left', reason: 'bad_left'}]}));
-    await execFileAsync(pyBin, [
+    await runFixturePython(pyBin, [
       '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
       '--out-dir', gateUnrelated.gateDir, '--demote-json', demUnrelFile,
     ]);
@@ -11542,7 +11607,7 @@ test('review #31 regressions (Round 55): legacy loose-gate provenance (P1-01), l
     // Scenario B: Legitimate subsequent demotion of `gateOrig` itself (`left` rejected -> `gate_revision = 2` on same aligned images) -> MUST succeed (`97, Passed`)!
     const demOrigFile = path.join(gateOrig.gateDir, 'demote-orig-left.json');
     await fs.writeFile(demOrigFile, JSON.stringify({rejected_views: [{view: 'left', reason: 'audit_rejected'}]}));
-    await execFileAsync(pyBin, [
+    await runFixturePython(pyBin, [
       '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
       '--out-dir', gateOrig.gateDir, '--demote-json', demOrigFile,
     ]);
@@ -11652,7 +11717,7 @@ test('review #31 regressions (Round 55): legacy loose-gate provenance (P1-01), l
     // On `gate100`, demote `left` ahead of time so only `front` (`100`) is trusted, whereas `gate70` trusts `front` (`100`) + `left` (`40`) = `70`:
     const demLeft100 = path.join(gate100.gateDir, 'dem100.json');
     await fs.writeFile(demLeft100, JSON.stringify({rejected_views: [{view: 'left', reason: 'pre_demoted'}]}));
-    await execFileAsync(pyBin, [
+    await runFixturePython(pyBin, [
       '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
       '--out-dir', gate100.gateDir, '--demote-json', demLeft100,
     ]);
@@ -11807,7 +11872,7 @@ test('review #32 regressions (Round 56): ambiguous legacy gate tie-break rejecti
   const {
     atomicWrite,
     atomicWriteUnlocked,
-    findVisionPython,
+    findVisionLauncher,
     readVerifiedCommitStamp,
   } = await import('../server-blender.mjs');
   const {ensureViewGate} = await import('../scripts/blender-agent.mjs');
@@ -11821,12 +11886,12 @@ test('review #32 regressions (Round 56): ambiguous legacy gate tie-break rejecti
   mesh.writeUInt32LE(7400, 23);
   const script = '# r56\n';
 
-  const pyBin = await findVisionPython();
+  const pyBin = await findVisionLauncher();
   const imgDir = await tempDir(t);
   const img1 = path.join(imgDir, 'img1.png');
   const img1Meta = path.join(imgDir, 'img1_meta.png');
   const img2 = path.join(imgDir, 'img2.png');
-  await execFileAsync(pyBin, [
+  await runFixturePython(pyBin, [
     '-c',
     [
       'import sys; from PIL import Image, ImageDraw, PngImagePlugin',
@@ -11860,7 +11925,7 @@ test('review #32 regressions (Round 56): ambiguous legacy gate tie-break rejecti
     assert.notEqual(path.basename(g1.gateDir), path.basename(g2.gateDir));
     const demG2 = path.join(g2.gateDir, 'dem.json');
     await fs.writeFile(demG2, JSON.stringify({rejected_views: [{view: 'left', reason: 'demoted'}]}));
-    await execFileAsync(pyBin, [
+    await runFixturePython(pyBin, [
       '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
       '--out-dir', g2.gateDir, '--demote-json', demG2,
     ]);
@@ -11960,7 +12025,7 @@ test('review #32 regressions (Round 56): ambiguous legacy gate tie-break rejecti
     const g103 = await ensureViewGate(ws103, null, '', {front: img1, left: img1});
     const demF = path.join(g103.gateDir, 'dem-front.json');
     await fs.writeFile(demF, JSON.stringify({rejected_views: [{view: 'front', reason: 'bad_front'}]}));
-    await execFileAsync(pyBin, [
+    await runFixturePython(pyBin, [
       '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
       '--out-dir', g103.gateDir, '--demote-json', demF,
     ]);
@@ -12323,7 +12388,7 @@ test('review #33 regressions (Round 57): evolved live trusted_hash verification 
   const {
     atomicWrite,
     atomicWriteUnlocked,
-    findVisionPython,
+    findVisionLauncher,
     readVerifiedCommitStamp,
     resolveLockTicketPrefix,
   } = await import('../server-blender.mjs');
@@ -12338,12 +12403,12 @@ test('review #33 regressions (Round 57): evolved live trusted_hash verification 
   mesh.writeUInt32LE(7400, 23);
   const script = '# r57\n';
 
-  const pyBin = await findVisionPython();
+  const pyBin = await findVisionLauncher();
   const imgDir = await tempDir(t);
   const img1 = path.join(imgDir, 'img1.png');
   const img1Meta = path.join(imgDir, 'img1_meta.png');
   const imgCorrupt = path.join(imgDir, 'img_corrupt.png');
-  await execFileAsync(pyBin, [
+  await runFixturePython(pyBin, [
     '-c',
     [
       'import sys; from PIL import Image, ImageDraw, PngImagePlugin',
@@ -12393,7 +12458,7 @@ test('review #33 regressions (Round 57): evolved live trusted_hash verification 
     // Legitimately demote `left` to advance `gate_revision` to 2 (changing `trusted_hash` from `gate.trusted_hash`):
     const demFile = path.join(gate.gateDir, 'dem.json');
     await fs.writeFile(demFile, JSON.stringify({rejected_views: [{view: 'left', reason: 'bad_left'}]}));
-    await execFileAsync(pyBin, [
+    await runFixturePython(pyBin, [
       '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
       '--out-dir', gate.gateDir, '--demote-json', demFile,
     ]);
@@ -12447,7 +12512,7 @@ test('review #33 regressions (Round 57): evolved live trusted_hash verification 
     const g2 = await ensureViewGate(ws102, null, '', {front: refF, left: refL});
     const dem2 = path.join(g2.gateDir, 'dem2.json');
     await fs.writeFile(dem2, JSON.stringify({rejected_views: [{view: 'left', reason: 'demoted'}]}));
-    await execFileAsync(pyBin, [
+    await runFixturePython(pyBin, [
       '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
       '--out-dir', g2.gateDir, '--demote-json', dem2,
     ]);
@@ -14415,7 +14480,7 @@ test('review #37 regressions (Round 61): missing current diagnostics & audit-bac
   const {
     atomicWrite,
     atomicWriteUnlocked,
-    findVisionPython,
+    findVisionLauncher,
     getFileCommitToken,
   } = await import('../server-blender.mjs');
   const {agentCommand, ensureMetricRulers, ensureViewGate} = await import('../scripts/blender-agent.mjs');
@@ -14431,11 +14496,11 @@ test('review #37 regressions (Round 61): missing current diagnostics & audit-bac
   mesh.writeUInt32LE(7400, 23);
   const s90 = modelSettings({clayThreshold: 90, coloringThreshold: 88, materialThreshold: 85});
 
-  const pyBin = await findVisionPython();
+  const pyBin = await findVisionLauncher();
   const imgDir = await tempDir(t);
   const imgA = path.join(imgDir, 'imgA.png');
   const imgB = path.join(imgDir, 'imgB.png');
-  await execFileAsync(pyBin, [
+  await runFixturePython(pyBin, [
     '-c',
     [
       'import sys; from PIL import Image, ImageDraw',
@@ -14625,7 +14690,7 @@ test('review #37 regressions (Round 61): missing current diagnostics & audit-bac
     // Replace `front` reference with `imgB` (different pixels!) and regenerate `view_gate.json` via `agent_view_gate.py` (advancing `gate_revision` -> 3 with valid new `trusted_hash`!):
     const newRefsInput = path.join(gate120.gateDir, 'refs-input.json');
     await fs.writeFile(newRefsInput, JSON.stringify({front: imgB, left: imgA}));
-    await execFileAsync(pyBin, [
+    await runFixturePython(pyBin, [
       '-B', path.join(process.cwd(), 'atomic_blender_mcp', 'agent_view_gate.py'),
       '--refs', newRefsInput, '--out-dir', gate120.gateDir, '--part-id', 'turret',
     ]);
@@ -14718,7 +14783,7 @@ test('review #37 regressions (Round 61): missing current diagnostics & audit-bac
     assert.equal(partialColorProj.waiverEvidence.minor_projection_mismatch, false, 'Missing core_delta_e on one coloring view MUST disable waiver!');
 
     // Also verify Python `_waiver_evidence` directly:
-    const {stdout: pyWaiverOut} = await execFileAsync(pyBin, [
+    const {stdout: pyWaiverOut} = await runFixturePython(pyBin, [
       '-c',
       [
         'import json; from atomic_blender_mcp.agent_diagnostics import _waiver_evidence',
@@ -14855,7 +14920,7 @@ test('review #38 regressions (Round 62): waiver re-verification without demotion
   const {
     atomicWrite,
     atomicWriteUnlocked,
-    findVisionPython,
+    findVisionLauncher,
     getFileCommitToken,
   } = await import('../server-blender.mjs');
   const {agentCommand, ensureMetricRulers, ensureViewGate} = await import('../scripts/blender-agent.mjs');
@@ -14869,11 +14934,11 @@ test('review #38 regressions (Round 62): waiver re-verification without demotion
   mesh.writeUInt32LE(7400, 23);
   const s90 = modelSettings({clayThreshold: 90, coloringThreshold: 88, materialThreshold: 85});
 
-  const pyBin = await findVisionPython();
+  const pyBin = await findVisionLauncher();
   const imgDir = await tempDir(t);
   const imgA = path.join(imgDir, 'imgA62.png');
   const imgB = path.join(imgDir, 'imgB62.png');
-  await execFileAsync(pyBin, [
+  await runFixturePython(pyBin, [
     '-c',
     [
       'import sys; from PIL import Image, ImageDraw',
@@ -15194,7 +15259,7 @@ test('review #38 regressions (Round 62): waiver re-verification without demotion
     );
 
     // P2-02 & P1-06 & P2-01 in Python:
-    const {stdout: pyCheckOut} = await execFileAsync(pyBin, [
+    const {stdout: pyCheckOut} = await runFixturePython(pyBin, [
       '-c',
       [
         'import json, os, pathlib, sys, tempfile',

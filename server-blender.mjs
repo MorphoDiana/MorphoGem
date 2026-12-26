@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import nodeProcess from 'node:process';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {threadId as currentThreadId} from 'node:worker_threads';
-import {spawn, execFile} from 'node:child_process';
+import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 
@@ -3952,6 +3952,10 @@ function trackLeaseInFlightOperation(leaseObj, runOp) {
   return rawResult;
 }
 
+export function hasFileCommitLock() {
+  return [...(heldFileWriteKeys.getStore()?.values() || [])].some(lease=>lease.active && lease.commitLevel);
+}
+
 export async function withFileWriteLock(destPath, fn, {timeoutMs, coordinationOnly = false} = {}) {
   const abs = path.resolve(destPath);
   const key = fileLockKey(abs);
@@ -4005,7 +4009,7 @@ export async function withFileWriteLock(destPath, fn, {timeoutMs, coordinationOn
   let fnResult;
   const isInternalStampLock = isCommitStampFile(abs);
   const activeTokens = getGlobalActiveLockTokens();
-  const lease = {active: true, closing: false, absPath: abs, acquiredMutexKeys: null, inFlight: new Set()};
+  const lease = {active: true, commitLevel: !coordinationOnly, closing: false, absPath: abs, acquiredMutexKeys: null, inFlight: new Set()};
   const nextHeld = new Map(held || []);
   nextHeld.set(key, lease);
   try {
@@ -4440,6 +4444,12 @@ export async function atomicWriteUnlocked(destPath, dataBuffer, {isRollbackResto
 }
 
 export async function atomicWriteWithToken(destPath, dataBuffer) {
+  if (/\.mgem$/i.test(destPath)) {
+    const {fileState,replaceArchive,withProjectTransaction}=await import('./server-project-tx.mjs');
+    const base=fileState(destPath);
+    return withProjectTransaction({projectDir:path.dirname(path.resolve(destPath))},
+      tx=>replaceArchive(tx,destPath,dataBuffer,base));
+  }
   return withFileWriteLock(destPath, () => atomicWriteUnlocked(destPath, dataBuffer));
 }
 
@@ -4512,81 +4522,166 @@ export async function findBlender() {
   return null;
 }
 
-export async function findBundledPython() {
-  if (process.env.PYTHON && fsSync.existsSync(process.env.PYTHON)) {
-    return process.env.PYTHON;
+const visionManifest='3548a3fedba4f13de15c51a4946fac76b831ae551cd93a6c261fa78c0bdb3060';
+const visionRoot=path.resolve(root,path.basename(root)==='app-core'?'../vision':'resources/vision');
+const incompatible='VISION_RUNTIME_INCOMPATIBLE';
+const visionAssert=(condition,code=incompatible)=>{ if(!condition) throw Object.assign(Error(code),{code}); };
+const launchers=new WeakSet();
+export const isVisionLauncher=d=>launchers.has(d);
+export async function findBundledPython(blender) {
+  blender??=await findBlender();
+  visionAssert(blender,'BLENDER_REQUIRED');
+  const base=path.dirname(await fs.realpath(blender));
+  const matches=[];
+  for(const d of await fs.readdir(base,{withFileTypes:true})) {
+    if(!d.isDirectory() || !/^\d+\.\d+$/.test(d.name)) continue;
+    const file=path.join(base,d.name,'python','bin',process.platform==='win32'?'python.exe':'python3');
+    if((await fs.lstat(file).catch(()=>null))?.isFile() && path.relative(file,await fs.realpath(file))==='') matches.push(file);
   }
-  const blenderExe = await findBlender();
-  if (blenderExe) {
-    const blenderDir = path.dirname(blenderExe);
-    try {
-      const entries = await fs.readdir(blenderDir, {withFileTypes: true});
-      for (const ent of entries) {
-        if (!ent.isDirectory() || !/^\d+\.\d+/.test(ent.name)) continue;
-        const pyWin = path.join(blenderDir, ent.name, 'python', 'bin', 'python.exe');
-        if (fsSync.existsSync(pyWin)) return pyWin;
-        const pyPosix = path.join(blenderDir, ent.name, 'python', 'bin', 'python3');
-        if (fsSync.existsSync(pyPosix)) return pyPosix;
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return 'python';
+  visionAssert(matches.length===1);
+  return matches[0];
 }
 
-let cachedVisionPython = null;
-export async function findVisionPython({forceRefresh = false} = {}) {
-  if (process.env.MORPHOGEM_PYTHON && fsSync.existsSync(process.env.MORPHOGEM_PYTHON)) {
-    return process.env.MORPHOGEM_PYTHON;
-  }
-  if (!forceRefresh && cachedVisionPython) return cachedVisionPython;
-
-  const candidates = [];
-  const pushUnique = p => {
-    if (!p) return;
-    const s = String(p).trim();
-    if (s && !candidates.includes(s)) candidates.push(s);
-  };
-  pushUnique(process.env.PYTHON);
-  pushUnique(process.platform === 'win32' ? 'python' : 'python3');
-  if (process.platform === 'win32') {
-    pushUnique('python3');
-    const localPyRoot = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python');
-    try {
-      const dirs = await fs.readdir(localPyRoot, {withFileTypes: true});
-      for (const d of dirs.filter(x => x.isDirectory()).sort((a, b) => b.name.localeCompare(a.name))) {
-        const exe = path.join(localPyRoot, d.name, 'python.exe');
-        if (fsSync.existsSync(exe)) pushUnique(exe);
-      }
-    } catch {
-      // ignore
-    }
-  } else {
-    pushUnique('python');
-  }
-  const bundled = await findBundledPython().catch(() => null);
-  pushUnique(bundled);
-
-  let pilOnlyFallback = null;
-  for (const cand of candidates) {
-    try {
-      await execFileAsync(cand, ['-c', 'import PIL, cv2, numpy'], {timeout: 4000, windowsHide: true});
-      cachedVisionPython = cand;
-      return cand;
-    } catch {
-      if (!pilOnlyFallback) {
-        try {
-          await execFileAsync(cand, ['-c', 'import PIL'], {timeout: 3000, windowsHide: true});
-          pilOnlyFallback = cand;
-        } catch {
-          // ignore
+export async function verifyVisionPack(abi,base=visionRoot) {
+  try {
+    visionAssert(abi==='cp313-win_amd64');
+    const pack=path.resolve(base,abi);
+    const raw=await fs.readFile(path.join(pack,'manifest.json'));
+    visionAssert(sha256Hex(raw)===visionManifest);
+    const m=JSON.parse(raw);
+    visionAssert(m.abi===abi && m.platform==='win32' && m.arch==='AMD64' &&
+      m.packages.pillow.version==='11.2.1' && m.packages.numpy.version==='2.2.6' &&
+      m.packages.opencv_python_headless.version==='4.11.0.86' && Object.keys(m.files).length===m.fileCount);
+    const site=path.join(pack,'site-packages');
+    visionAssert(path.relative(site,await fs.realpath(site))==='');
+    const files=[];
+    async function walk(dir) {
+      for(const d of await fs.readdir(dir,{withFileTypes:true})) {
+        const file=path.join(dir,d.name);
+        if(d.isDirectory()) await walk(file);
+        else {
+          const key=path.relative(pack,file).replaceAll('\\','/');
+          visionAssert(d.isFile() && Object.hasOwn(m.files,key));
+          files.push([file,m.files[key]]);
         }
       }
     }
+    await walk(site);
+    visionAssert(files.length===m.fileCount);
+    for(let i=0;i<files.length;i+=16) await Promise.all(files.slice(i,i+16).map(async ([file,hash])=>{
+      visionAssert((await fs.lstat(file)).nlink===1 && sha256Hex(await fs.readFile(file))===hash);
+    }));
+    return site;
+  } catch {visionAssert(false);}
+}
+
+const abiTest=String.raw`import sys,sysconfig,struct
+assert sys.implementation.name=='cpython' and sys.platform=='win32' and struct.calcsize('P')==8
+assert not sysconfig.get_config_var('Py_GIL_DISABLED')
+print('cp%d%d-%s'%(*sys.version_info[:2],sysconfig.get_platform().replace('-','_')))`;
+const launcherSource=String.raw`
+import os,sys
+assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
+assert sys.version_info[:2]==(3,13)
+sys.path[:]=[p for p in sys.path if os.path.isabs(p) and os.path.normcase(p)!=os.path.normcase(os.getcwd())]
+sys.path.insert(0,site_root)
+_dll_dirs=[os.add_dll_directory(os.path.join(site_root,d)) for d in ('numpy.libs','cv2','PIL')]
+import numpy,cv2,PIL
+for module in (numpy,cv2,PIL):
+    assert os.path.commonpath([site_root,os.path.realpath(module.__file__)])==site_root
+`;
+async function loadLauncher(blenderPath,progress) {
+  const python=await findBundledPython(blenderPath);
+  const env=Object.fromEntries(['SystemRoot','WINDIR','SystemDrive'].map(k=>[k,process.env[k]]));
+  const {stdout}=await execFileAsync(python,['-I','-S','-B','-c',abiTest],
+    {env,cwd:path.dirname(python),windowsHide:true,timeout:6000});
+  const abi=progress.pythonAbi=stdout.trim();
+  const site=await verifyVisionPack(abi);
+  const bootstrap='site_root='+JSON.stringify(site)+'\n'+launcherSource;
+  const hashes=await Promise.all([blenderPath,python,path.join(path.dirname(python),'python313.dll'),
+    path.join(root,'atomic_blender_mcp','agent_coloring_complete.py'),path.join(root,'atomic_blender_mcp','agent_coloring.py'),
+    path.join(root,'scripts','align_views.py'),path.join(root,'server-sandbox.mjs'),path.join(root,'atomic_blender_mcp','lookdev_pipeline.py')
+    ].map(async file=>{
+      const hash=crypto.createHash('sha256');
+      for await(const chunk of fsSync.createReadStream(file)) hash.update(chunk);
+      return hash.digest('hex');
+    }));
+  const fingerprint=sha256Hex(JSON.stringify([blenderPath,python,abi,visionManifest,bootstrap,hashes]));
+  const descriptor=Object.freeze({blenderPath,python,abi,site,bootstrap,fingerprint,pythonHash:hashes[1],completionHash:hashes[3]});
+  launchers.add(descriptor);
+  return descriptor;
+}
+
+let cached;
+export async function findVisionLauncher() {
+  const blender=await findBlender();
+  visionAssert(blender,'BLENDER_REQUIRED');
+  try {return await loadLauncher(blender,{});}
+  catch {visionAssert(false);}
+}
+// Kept for legacy, path-only clients. Production uses the opaque launcher below.
+export async function findVisionPython() {return (await findVisionLauncher()).python;}
+// These graph tools need their original __file__ for app-local imports. Pin
+// their sources at startup, just like the fixed pipelines in server-sandbox.
+const graphVisionScripts = new Map([
+  ['prepare_guides', 'scripts/prepare_guides.py'],
+  ['score_stage_cli', 'atomic_blender_mcp/score_stage_cli.py'],
+].map(([id, relative]) => {
+  const file = path.join(root, relative);
+  return [id, {file, hash: fsSync.existsSync(file) && sha256Hex(fsSync.readFileSync(file))}];
+}));
+
+export async function runVisionScript(id,args,options={}) {
+  const launcher=await findVisionLauncher();
+  const {runPrivateVision, runTrustedPipeline}=await import('./server-sandbox.mjs');
+  const script = graphVisionScripts.get(id);
+  if (script) {
+    const {fileState} = await import('./server-project-tx.mjs');
+    const source = fileState(script.file);
+    visionAssert(script.hash && source.hash === script.hash);
+    visionAssert(Array.isArray(args) && args.every(arg => typeof arg === 'string'));
+    // The trusted runner adds the wrapper directory to sys.path. Remove it
+    // before loading the locked vision pack, then execute the verified bytes.
+    const wrapper = [
+      'sys.path.pop(0)',
+      launcher.bootstrap,
+      `__file__ = sys.argv[0] = ${JSON.stringify(script.file)}`,
+      `exec(compile(${JSON.stringify(source.bytes.toString('utf8'))}, __file__, 'exec'))`,
+    ].join('\n');
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-graph-vision-'));
+    try {
+      const scriptPath = path.join(tmp, 'graph.py');
+      await fs.writeFile(scriptPath, wrapper, {flag: 'wx'});
+      return await runTrustedPipeline({python: launcher.python, scriptPath, args,
+        expectedSha256: sha256Hex(wrapper), timeoutMs: options.timeoutMs ?? 90000, signal: options.signal});
+    } finally {
+      await fs.rm(tmp, {recursive: true, force: true, maxRetries: 3});
+    }
   }
-  cachedVisionPython = pilOnlyFallback || bundled || (process.platform === 'win32' ? 'python' : 'python3');
-  return cachedVisionPython;
+  return runPrivateVision(launcher,id,args,options);
+}
+export async function productionHealth({refresh=false}={}) {
+  const blenderPath=await findBlender();
+  const result={ok:true,blenderFound:!!blenderPath,blenderPath:blenderPath||null,pythonAbi:null,visionPackOk:false,
+    samplePassed:false,isolationLevel:'unavailable',productionReady:false,missingItems:[]};
+  let code=blenderPath?incompatible:'BLENDER_REQUIRED';
+  try {
+    visionAssert(blenderPath,code);
+    const d=await loadLauncher(blenderPath,result);
+    result.visionPackOk=true;
+    const {visionSample}=await import('./server-sandbox.mjs');
+    if(!refresh && cached?.key===d.fingerprint) return structuredClone(cached.result);
+    const status=await visionSample(d,()=>{result.samplePassed=true;code='SANDBOX_UNAVAILABLE';});
+    Object.assign(result,status,{productionReady:true});
+    cached={key:d.fingerprint,result:structuredClone(result)};
+    return result;
+  } catch(e) {
+    cached=null;
+    if(e.code==='SANDBOX_UNAVAILABLE') code=e.code;
+    result.code=code;
+    result.missingItems.push(code);
+    return result;
+  }
 }
 
 export async function scanSystemBlenderCandidates() {
@@ -4687,20 +4782,9 @@ export async function generatePreviewGlbFromBuffer(sha256, fbxBytes, resources =
     ].join('\n');
     await fs.writeFile(pyFile, pyCode, 'utf8');
 
-    await new Promise((resolve, reject) => {
-      const child = spawn(
-        blender,
-        ['--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1', '--python', pyFile, '--', stagedFbx, tmpOut],
-        {
-          windowsHide: true,
-          shell: false,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
-        }
-      );
-      child.on('error', reject);
-      child.on('close', code => (code === 0 ? resolve() : reject(Error(`Preview GLB exit ${code}`))));
-    });
+    const {runTrustedPipeline}=await import('./server-sandbox.mjs');
+    await runTrustedPipeline({blender,python:await findBundledPython(),scriptPath:pyFile,
+      expectedSha256:sha256Hex(Buffer.from(pyCode)),args:[stagedFbx,tmpOut]});
 
     const glbBuf = await fs.readFile(tmpOut);
     await atomicWrite(outGlb, glbBuf);

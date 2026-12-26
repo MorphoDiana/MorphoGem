@@ -9,13 +9,14 @@ import {
   writeSystemSettings,
   validateBlenderExecutable,
   findBlender,
-  findBundledPython,
-  findVisionPython,
+  productionHealth,
   scanSystemBlenderCandidates,
   getPreviewGlbPath,
 } from './server-blender.mjs';
+import {unzipSync} from './public/vendor/fflate.module.js';
 import {createSessionManager} from './server-ai-session.mjs';
-import {cliConfig} from './server-agent-config.mjs';
+import {visionProbe} from './server-agent-runtime.mjs';
+import {cliConfig,trackConfig} from './server-agent-config.mjs';
 import {aiKeys} from './server-ai-keys.mjs';
 import {
   createAgySessionManager,
@@ -24,11 +25,15 @@ import {
   scanSystemAgyCandidates,
 } from './server-agy-cli.mjs';
 import {AGY_STAGE_IDS} from './public/node-graph.mjs';
-import {handleModsRequest} from './server-mods.mjs';
+import {createProjectSkills} from './server-project-skills.mjs';
+import {createMcpHost} from './server-mcp-host.mjs';
+import {guard,publicError,MASTER_ERROR_CODES,parseFrame} from './scripts/master-schema.mjs';
+import {loadAllMods,handleModsRequest} from './server-mods.mjs';
 import {handleNodeGraphRequest} from './server-node-graph.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, 'public');
+const {version} = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'));
 
 const MIME_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -60,17 +65,30 @@ async function readJsonBody(req, maxBytes = 256 * 1024) {
 export async function startMorphoGemServer({
   port = Number(process.env.PORT || 8766),
   host = '127.0.0.1',
-  sessionOptions = {},
+  sessionOptions = {},masterOptions={},callTripo,
   onTaskFinished,
 } = {}) {
   let serverOrigin = '';
   const sessionMgr = createSessionManager({...sessionOptions, isAgyRunning: () => agyMgr.isRunning()});
   const agyMgr = createAgySessionManager({
-    sessionMgr,
+    sessionMgr,masterOptions,callTripo,
     appRoot: root,
     getServerOrigin: () => serverOrigin,
     onTaskFinished,
   });
+
+  const mcp=createMcpHost({active:()=>sessionMgr.getState().active,dispatch:agyMgr.externalMaster});
+  let groupCache;
+  async function archivedGroup(active) {
+    if (!active?.path) return;
+    if (groupCache?.path===active.path && groupCache.sha256===active.sha256) return groupCache.id;
+    const bytes=await fs.readFile(active.path);
+    const manifest=unzipSync(bytes,{filter:entry=>entry.name==='project.json'})['project.json'];
+    const project=JSON.parse(new TextDecoder().decode(manifest));
+    guard(project.id===active.id,'SCOPE_DENIED');
+    groupCache={path:active.path,sha256:active.sha256,id:project.projectGroupId};
+    return groupCache.id;
+  }
 
   const server = http.createServer(async (req, res) => {
     const sendJson = (code, obj) => {
@@ -85,6 +103,50 @@ export async function startMorphoGemServer({
       const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = decodeURIComponent(parsedUrl.pathname);
 
+      if (pathname==='/api/project-skills' || pathname==='/api/mcp-host') {
+        if (!sameOrigin(req) || !['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
+            req.headers.origin && req.headers.origin!=='http://'+req.headers.host || req.headers['sec-fetch-site']==='cross-site')
+          return sendJson(403,{ok:false,error:{code:'FORBIDDEN'}});
+        if (!['GET','POST'].includes(req.method)) return sendJson(405,{ok:false});
+        const skills=pathname==='/api/project-skills';
+        try {
+          let body;
+          if (req.method==='GET') {
+            const {groupId,projectId}=Object.fromEntries(parsedUrl.searchParams);
+            body={action:skills?'list':'status',groupId:groupId||undefined,projectId:projectId||undefined};
+          } else {
+            if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']??'')) return sendJson(415,{ok:false});
+            const chunks=[];
+            let bytes=0;
+            for await (const chunk of req) {
+              guard((bytes+=chunk.length)<512*1024);
+              chunks.push(chunk);
+            }
+            body=parseFrame(Buffer.concat(chunks));
+          }
+          if (!skills) return sendJson(200,await mcp.manage(body));
+          const mods=body.action==='list' || body.action==='select-group'?(await loadAllMods()).mods:[];
+          const active=sessionMgr.getState().active,projectDir=active?.path && path.dirname(active.path);
+          guard(!body.projectId || body.projectId===active?.id,'SCOPE_DENIED');
+          guard(!body.projectDir || projectDir && path.resolve(body.projectDir)===path.resolve(projectDir),'SCOPE_DENIED');
+          const projectGroupId=await archivedGroup(active);
+          guard(sessionMgr.getState().active?.path===active?.path,'SCOPE_DENIED');
+          const result=createProjectSkills({projectId:active?.id,projectDir,projectGroupId,mods}).action(body);
+          if (Buffer.isBuffer(result)) {
+            res.writeHead(200,{'Content-Type':'application/octet-stream','Cache-Control':'no-store',
+              'Content-Disposition':'attachment; filename="project-skills.mgmod"'});
+            return res.end(result);
+          }
+          return sendJson(200,result);
+        } catch(e) {
+          const error=publicError(e);
+          return sendJson(MASTER_ERROR_CODES[error.code].http??400,{ok:false,error});
+        }
+      }
+      if (pathname.startsWith('/api/master/')) {
+        return await agyMgr.handleMasterRequest(req,res,pathname,parsedUrl,sendJson);
+      }
+
       if (pathname === '/api/ai-config') {
         if (req.method !== 'POST') return sendJson(405, {error:'POST required'});
         if (!sameOrigin(req) || !['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
@@ -97,11 +159,18 @@ export async function startMorphoGemServer({
         catch { return sendJson(400, {error:'Invalid configuration request'}); }
         const action = body?.action;
         const cli = ['cli-list','cli-save','cli-routes','cli-models'].includes(action);
-        if (!cli && !['list','save','delete','models','test'].includes(action)) return sendJson(400, {error:'Unknown action'});
+        const extended=['track-config','group-template','vision-probe','production-health'].includes(action);
+        if (!cli && !extended && !['list','save','delete','models','test'].includes(action)) return sendJson(400, {error:'Unknown action'});
         try {
+          if (extended) {
+            const data=action==='vision-probe'?await visionProbe(body,{findAgy:findAgyCliExecutable}):
+              action==='production-health'?await productionHealth({refresh:body.refresh===true}):await trackConfig(body);
+            return sendJson(200,data);
+          }
           const data = cli ? await cliConfig(action,body,findAgyCliExecutable) : await aiKeys(action,body);
           return sendJson(200,data);
         } catch (err) {
+          if (extended) return sendJson(400,{error:'Invalid configuration request'});
           const msg = String(err.message || 'Configuration failed').slice(0,300);
           return sendJson(400,{error:body.apiKey && typeof body.apiKey === 'string' ? msg.replaceAll(body.apiKey,'***') : msg});
         }
@@ -116,7 +185,7 @@ export async function startMorphoGemServer({
         ]);
         return sendJson(200, {
           ok: true,
-          version: '2.6.0-beta.1',
+          version,
           blenderAvailable: Boolean(blenderPath),
           blenderPath: blenderPath || null,
           agyCliAvailable: Boolean(agyCliPath),
@@ -188,8 +257,6 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
               });
             }
             process.env.BLENDER = validated;
-            const py = await findVisionPython();
-            if (py) process.env.PYTHON = py;
             patch.blenderPath = validated;
           }
         }
@@ -365,6 +432,7 @@ const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
   server.timeout = 0;
   server.keepAliveTimeout = 65000;
   server.on('close', () => {
+    mcp.close();
     agyMgr.close?.();
     sessionMgr.close?.();
   });

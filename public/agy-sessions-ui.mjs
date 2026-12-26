@@ -1,4 +1,5 @@
-// MorphoGem Unified Single-Session AI Assistant Console UI (No Sub-Session Tabs, No Goal Mode Toggle)
+// MorphoGem Unified Single-Session AI Assistant Console UI
+// Host Control Plane v1.1: taskId+seq SSE gap recovery, telemetry/input bars, 6 Milestone Cards & trusted UserDecision
 import {tr, getLocale, onLocaleChange} from './i18n.mjs';
 
 export function initAgySessionsUI(hooks = {}) {
@@ -18,6 +19,9 @@ export function initAgySessionsUI(hooks = {}) {
       </div>
       <button type="button" id="agyDrawerCloseBtn" class="agy-icon-btn" title="收起控制台">×</button>
     </div>
+
+    <div id="agyMasterTelemetryBar" class="agy-telemetry-bar" hidden></div>
+    <div id="agyMasterInputsBar" class="agy-inputs-bar" hidden></div>
 
     <div id="agyModelBar" class="agy-model-bar" hidden>
       <div id="agyMasterModelControls" class="agy-model-row">
@@ -45,6 +49,9 @@ export function initAgySessionsUI(hooks = {}) {
 
     <pre id="agyDrawerPromptPre" class="agy-prompt-pre" hidden></pre>
 
+    <div id="agyMilestoneHost" class="agy-milestone-host" hidden></div>
+    <div id="agySkillProposalHost" class="agy-skill-proposal-host" hidden></div>
+
     <div id="agyLogViewport" class="agy-log-view"></div>
 
     <form id="agyFollowupForm" class="agy-followup-bar">
@@ -60,6 +67,10 @@ export function initAgySessionsUI(hooks = {}) {
   `;
   host.append(drawer);
 
+  const telemetryBar = drawer.querySelector('#agyMasterTelemetryBar');
+  const inputsBar = drawer.querySelector('#agyMasterInputsBar');
+  const milestoneHost = drawer.querySelector('#agyMilestoneHost');
+  const skillProposalHost = drawer.querySelector('#agySkillProposalHost');
   const modelBar = drawer.querySelector('#agyModelBar');
   const quickMasterLbl = drawer.querySelector('#agyQuickMasterLbl');
   const quickMasterModelSelect = drawer.querySelector('#agyQuickMasterModelSelect');
@@ -94,6 +105,1181 @@ export function initAgySessionsUI(hooks = {}) {
   };
   let eventSrc = null;
   let showPromptPreview = false;
+
+  // --- Host Control Plane State (taskId + seq cursor, milestone decision, userGate & telemetry) ---
+  let masterPlane = {
+    projectId: null,
+    taskId: null,
+    revision: 0,
+    seq: 0,
+    lastCursorSeq: 0,
+    eventBuffer: [],
+    data: null,
+    runtimeSummary: null,
+    milestone: null,
+    decisionPending: false,
+    draftBomOverrides: new Map(),
+    refreshedBlobs: new Set(),
+    archivedCards: [],
+    skillProposals: [],
+    dismissedProposals: new Set(),
+  };
+  let masterFetchSeq = 0;
+
+  function makeEl(tag, className = '', text = null) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = String(text);
+    if (tag === 'button') node.type = 'button';
+    return node;
+  }
+
+  function formatUsdMicros(micros) {
+    if (!Number.isFinite(micros) || micros < 0) return tr('按实计费', 'Metered');
+    const usd = micros / 1_000_000;
+    return `$${usd >= 1 ? usd.toFixed(2) : usd.toFixed(4)}`;
+  }
+
+  function localizeStage(stage) {
+    return ({
+      bom: tr('拆件清单', 'BOM'),
+      whole_views: tr('整机多视图', 'Whole Views'),
+      part_design: tr('单件设计', 'Part Design'),
+      part_views: tr('单件正交图', 'Part Views'),
+      clay: tr('Blender 白模', 'Clay'),
+      coloring: tr('多视上色', 'Coloring'),
+      material: tr('PBR 材质', 'Material'),
+      tripo_mesh: tr('Tripo 柔体建模', 'Tripo Mesh'),
+      tripo_retexture: tr('Tripo 贴图精修', 'Tripo Retexture'),
+      assembly: tr('整模合体', 'Assembly'),
+      final: tr('最终交付', 'Final'),
+      lowpoly: tr('低模拓扑', 'Low-Poly'),
+    })[stage] || stage || '';
+  }
+
+  function localizeMasterState(st) {
+    return ({
+      IDLE: tr('待命', 'Idle'),
+      READY: tr('计划就绪', 'Ready'),
+      RUNNING: tr('生产中', 'Running'),
+      DECISION: tr('待裁决', 'Decision'),
+      WAITING_USER: tr('待美术确认', 'Waiting Confirmation'),
+      PAUSING: tr('收敛暂停中', 'Pausing'),
+      PAUSED: tr('已暂停', 'Paused'),
+      RECOVERING: tr('恢复对账中', 'Recovering'),
+      COMPLETED: tr('已交付完成', 'Completed'),
+      FAILED: tr('冻结待查', 'Frozen'),
+    })[st] || st || '';
+  }
+
+  function localizeEntryType(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    const map = {
+      TaskCreated: tr('创建主控任务', 'Task created'),
+      PlanCommitted: tr('冻结生产计划', 'Plan committed'),
+      AdvanceAccepted: tr('授权阶段推进', 'Stage advance granted'),
+      JobReserved: tr('预留生产作业', 'Job reserved'),
+      JobSettled: tr('单阶段作业结算', 'Job settled'),
+      OperationSettled: tr('批次操作收尾', 'Operation settled'),
+      MilestoneReached: tr('到达里程碑交权点', 'Milestone reached'),
+      UserDecision: tr('已记录美术确认决定', 'User decision recorded'),
+      UserMessageReceived: tr('收到美术指令', 'Artist message received'),
+      InputChangeObserved: tr('检测到原画或比例变更', 'Input drift observed'),
+      PlanRevised: tr('更新计划或拆件绑定', 'Plan revised'),
+      HeadSelected: tr('切换活动检查点版本', 'Checkpoint selected'),
+      VerificationRecorded: tr('完成质量与谱系核验', 'Verification recorded'),
+      PublishIntent: tr('登记原子发布暂存', 'Publish intent staged'),
+      Published: tr('模型已正式入库发布', 'Published to project'),
+      ExportAccepted: tr('独立快照导出已受理', 'Snapshot export queued'),
+      ExportSettled: tr('独立快照导出已完成', 'Snapshot export finished'),
+      SkillProposed: tr('生成项目组经验候选', 'Team skill proposed'),
+      PauseRequested: tr('已请求暂停任务', 'Pause requested'),
+      Paused: tr('任务已安全暂停', 'Task paused'),
+      LeaseChanged: tr('切换运行时租约代次', 'Runtime lease rotated'),
+      Reconciled: tr('断线对账恢复完成', 'State reconciled'),
+      TaskForked: tr('已派生局部精修任务', 'Scoped refinement forked'),
+      Failed: tr('账本或环境异常冻结', 'Task frozen on error'),
+    };
+    const label = map[entry.type] || entry.type || 'event';
+    const ref = entry.operationId ? ` · op:${String(entry.operationId).slice(0, 8)}` : '';
+    const code = entry.code ? ` [${entry.code}]` : '';
+    return `#${entry.seq} ${label}${ref}${code}`;
+  }
+
+  function previewSrc(preview, taskId = masterPlane.taskId) {
+    if (!preview?.blobId || !taskId) return '';
+    return `/api/master/preview/${encodeURIComponent(preview.blobId)}?taskId=${encodeURIComponent(taskId)}`;
+  }
+
+  function zoomShots(shots, startIndex = 0) {
+    const items = (shots || [])
+      .filter(s => s?.preview?.blobId)
+      .map(s => ({
+        url: previewSrc(s.preview),
+        label: [s.partId, s.role].filter(Boolean).join(' · ') || tr('预览图', 'Preview'),
+      }));
+    if (!items.length) return;
+    import('./image-zoom.mjs')
+      .then(mod => mod.openImageZoom?.(items, Math.max(0, Math.min(startIndex, items.length - 1))))
+      .catch(() => {});
+  }
+
+  async function refreshMilestoneHandles(decisionId) {
+    if (!masterPlane.taskId || !decisionId) return;
+    try {
+      const res = await fetch('/api/master/action', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          taskId: masterPlane.taskId,
+          action: 'inspect',
+          args: {kind: 'milestone', decisionId},
+        }),
+      });
+      if (!res.ok) return;
+      const payload = await res.json();
+      if (payload?.ok && payload.data?.decision?.decisionId === decisionId) {
+        masterPlane.milestone = payload.data.decision;
+        if (masterPlane.data?.decision?.decisionId === decisionId) {
+          masterPlane.data.decision = payload.data.decision;
+        }
+        renderMasterPlane();
+      }
+    } catch {
+      // ignore offline
+    }
+  }
+
+  function createPreviewThumb(shotOrPreview, labelText, decisionId, shotList = null, shotIdx = 0) {
+    const preview = shotOrPreview?.preview || shotOrPreview;
+    const box = makeEl('div', 'agy-ms-shot');
+    if (!preview?.blobId || !masterPlane.taskId) {
+      box.className = 'agy-ms-shot missing';
+      box.append(
+        makeEl('div', 'agy-ms-shot-missing', tr('缺图', 'Missing')),
+        makeEl('span', 'agy-ms-shot-lbl', labelText || tr('未生成', 'Unavailable'))
+      );
+      return box;
+    }
+    const btn = makeEl('button', 'agy-ms-shot-btn');
+    const img = makeEl('img', 'agy-ms-shot-img');
+    img.alt = labelText || 'preview';
+    img.src = previewSrc(preview);
+    img.onerror = () => {
+      if (decisionId && !masterPlane.refreshedBlobs.has(preview.blobId)) {
+        masterPlane.refreshedBlobs.add(preview.blobId);
+        void refreshMilestoneHandles(decisionId);
+      } else {
+        btn.replaceChildren(makeEl('div', 'agy-ms-shot-missing', tr('预览已过期', 'Preview expired')));
+      }
+    };
+    btn.append(img);
+    btn.onclick = () => {
+      if (Array.isArray(shotList) && shotList.length) zoomShots(shotList, shotIdx);
+      else zoomShots([{preview, role: labelText}], 0);
+    };
+    box.append(btn, makeEl('span', 'agy-ms-shot-lbl', labelText || ''));
+    return box;
+  }
+
+  function activeMasterGate(d = masterPlane.data) {
+    return d?.userGate || d?.resumeGate || null;
+  }
+
+  async function refreshMasterStatus({taskId = null, resetCursor = false} = {}) {
+    const token = ++masterFetchSeq;
+    try {
+      const targetTask = taskId || masterPlane.taskId || '';
+      let cursor = resetCursor ? 0 : masterPlane.lastCursorSeq;
+      let latestReply = null;
+      let hasRemainingPages = false;
+      const collectedEvents = [];
+
+      for (let page = 0; page < 2048; page++) {
+        const qsParts = [];
+        if (targetTask) qsParts.push(`taskId=${encodeURIComponent(targetTask)}`);
+        qsParts.push(`afterSeq=${encodeURIComponent(String(cursor))}`, 'limit=100');
+        const res = await fetch(`/api/master/status?${qsParts.join('&')}`, {cache: 'no-store'});
+        if (!res.ok) {
+          if (res.status === 404) {
+            if (token !== masterFetchSeq) return;
+            masterPlane.taskId = null;
+            masterPlane.data = null;
+            masterPlane.milestone = null;
+            masterPlane.lastCursorSeq = 0;
+            masterPlane.eventBuffer = [];
+            renderMasterPlane();
+          }
+          return;
+        }
+        const reply = await res.json();
+        if (token !== masterFetchSeq) return;
+        if (!reply?.ok || !reply.taskId || !reply.data) {
+          masterPlane.projectId = reply?.projectId || null;
+          masterPlane.taskId = null;
+          masterPlane.data = null;
+          masterPlane.milestone = null;
+          masterPlane.lastCursorSeq = 0;
+          masterPlane.eventBuffer = [];
+          renderMasterPlane();
+          return;
+        }
+        latestReply = reply;
+        if (Array.isArray(reply.data.events)) {
+          for (const ev of reply.data.events) collectedEvents.push(ev);
+        }
+        const nextCursor = Number.isInteger(reply.data.nextSeq)
+          ? reply.data.nextSeq
+          : (Array.isArray(reply.data.events) && reply.data.events.length
+              ? Math.max(cursor, ...reply.data.events.map(e => Number(e?.seq) || 0))
+              : cursor);
+        hasRemainingPages = Boolean(reply.data.hasMore);
+        if (!hasRemainingPages) {
+          cursor = nextCursor;
+          break;
+        }
+        if (nextCursor <= cursor) break;
+        cursor = nextCursor;
+      }
+
+      if (!latestReply || token !== masterFetchSeq) return;
+      if (resetCursor || (masterPlane.taskId && masterPlane.taskId !== latestReply.taskId)) {
+        masterPlane.draftBomOverrides.clear();
+        masterPlane.refreshedBlobs.clear();
+        masterPlane.archivedCards = [];
+        masterPlane.eventBuffer = [];
+      }
+      if (
+        masterPlane.milestone &&
+        (!latestReply.data.decision || latestReply.data.decision.decisionId !== masterPlane.milestone.decisionId)
+      ) {
+        const prev = masterPlane.milestone;
+        if (!masterPlane.archivedCards.some(c => c.decisionId === prev.decisionId)) {
+          masterPlane.archivedCards.push(prev);
+          if (masterPlane.archivedCards.length > 6) masterPlane.archivedCards.shift();
+        }
+        masterPlane.draftBomOverrides.clear();
+      }
+
+      if (collectedEvents.length) {
+        const bySeq = new Map(masterPlane.eventBuffer.map(ev => [ev.seq, ev]));
+        for (const ev of collectedEvents) {
+          if (Number.isInteger(ev?.seq)) bySeq.set(ev.seq, ev);
+          if (ev?.type === 'SkillProposalRecorded' && ev.proposalId && !masterPlane.skillProposals.some(p => p.proposalId === ev.proposalId)) {
+            masterPlane.skillProposals.push({
+              proposalId: ev.proposalId,
+              title: ev.title || ev.skillId || '',
+              summary: ev.summary || '',
+              stage: ev.stage || '',
+            });
+          }
+        }
+        masterPlane.eventBuffer = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-2000);
+        latestReply.data = {...latestReply.data, events: masterPlane.eventBuffer};
+      }
+
+      masterPlane.projectId = latestReply.projectId;
+      masterPlane.taskId = latestReply.taskId;
+      masterPlane.revision = latestReply.revision;
+      masterPlane.seq = latestReply.seq;
+      // Never skip unpaginated sequence ranges if page cap stopped while hasMore was still true
+      masterPlane.lastCursorSeq = hasRemainingPages ? cursor : Math.max(cursor, latestReply.seq || 0);
+      masterPlane.data = latestReply.data;
+      masterPlane.runtimeSummary = latestReply.runtimeSummary || null;
+      masterPlane.milestone = latestReply.data.decision || null;
+
+      if (masterPlane.milestone?.decisionId) {
+        void refreshMilestoneHandles(masterPlane.milestone.decisionId);
+      }
+      renderMasterPlane();
+    } catch {
+      // ignore when no active project or server offline
+    }
+  }
+
+  async function submitTrustedDecision({option, scope, maxCostMicros, patch, decisionSnapshot}) {
+    if (masterPlane.decisionPending || !masterPlane.taskId || !masterPlane.data) return;
+    const gate = activeMasterGate(masterPlane.data);
+    const dec = decisionSnapshot || masterPlane.milestone;
+    if (!gate || (!gate.gateId && gate.kind !== 'resume')) {
+      hooks.toast?.(tr('当前没有待确认的门禁项，正在刷新最新状态…', 'No pending confirmation gate; refreshing status…'));
+      await refreshMasterStatus({resetCursor: false});
+      return;
+    }
+    const effScope = scope || gate.kind;
+    const effMaxCost = Number.isSafeInteger(maxCostMicros)
+      ? maxCostMicros
+      : effScope === 'fee'
+        ? (Number.isSafeInteger(masterPlane.data?.budget?.limit?.maxCostMicros) ? masterPlane.data.budget.limit.maxCostMicros : 0)
+        : undefined;
+    masterPlane.decisionPending = true;
+    renderMasterPlane();
+    try {
+      const body = {
+        type: 'UserDecision',
+        taskId: masterPlane.taskId,
+        ...(gate.gateId ? {gateId: gate.gateId} : {}),
+        decisionId: gate.decisionId ?? dec?.decisionId ?? null,
+        evidenceDigest: gate.evidenceDigest || dec?.evidenceDigest || masterPlane.data.inputDigest,
+        revision: masterPlane.revision,
+        option,
+        ...(effScope ? {scope: effScope} : {}),
+        ...(Number.isSafeInteger(effMaxCost) ? {maxCostMicros: effMaxCost} : {}),
+        ...(patch ? {patch} : {}),
+      };
+      const res = await fetch('/api/master/event', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body),
+      });
+      const reply = await res.json().catch(() => ({}));
+      if (!res.ok || reply?.ok === false) {
+        const errCode = reply?.error?.code || `HTTP_${res.status}`;
+        hooks.toast?.(
+          res.status === 409
+            ? tr(`状态已更新 (${errCode})，已自动刷新最新确认卡`, `State updated (${errCode}); refreshed milestone card`)
+            : `${errCode}: ${reply?.error?.message || tr('提交决定失败', 'Decision failed')}`
+        );
+      } else {
+        hooks.toast?.(tr('✓ 已提交确认决定', '✓ Confirmation submitted'));
+        hooks.refreshAgentFlow?.();
+      }
+    } catch (err) {
+      hooks.toast?.(err?.message || String(err));
+    } finally {
+      masterPlane.decisionPending = false;
+      await refreshMasterStatus({resetCursor: false});
+    }
+  }
+
+  async function invokeMasterAction(action, args = {}, extra = {}) {
+    if (!masterPlane.taskId) return null;
+    const res = await fetch('/api/master/action', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        taskId: masterPlane.taskId,
+        action,
+        args,
+        expectedRevision: masterPlane.revision,
+        ...extra,
+      }),
+    });
+    const reply = await res.json().catch(() => ({}));
+    if (!res.ok || reply?.ok === false) {
+      throw new Error(reply?.error?.message || reply?.error?.code || `HTTP ${res.status}`);
+    }
+    return reply;
+  }
+
+  function renderTelemetryBar() {
+    const d = masterPlane.data;
+    if (!d || !masterPlane.taskId) {
+      telemetryBar.hidden = true;
+      telemetryBar.replaceChildren();
+      return;
+    }
+    telemetryBar.hidden = false;
+    telemetryBar.replaceChildren();
+
+    const rt = masterPlane.runtimeSummary || {};
+    const trackTxt = (d.track || rt.track || 'cli').toUpperCase();
+    const visionOk = rt.visionTested === true;
+    const groupTxt = rt.projectGroupId || tr('默认项目组', 'Default Group');
+    const meter = d.budget;
+
+    const addPill = (text, cls = 'agy-tele-pill') => {
+      telemetryBar.append(makeEl('span', cls, text));
+    };
+
+    addPill(`${tr('轨道', 'Track')}: ${trackTxt}`, 'agy-tele-pill accent');
+    addPill(
+      visionOk ? tr('👁 视觉已验 ✓', '👁 Vision ✓') : tr('👁 视觉待检', '👁 Vision Untested'),
+      `agy-tele-pill ${visionOk ? 'ok' : 'warn'}`
+    );
+    addPill(`🏷 ${groupTxt}`);
+    addPill(`${tr('状态', 'State')}: ${localizeMasterState(d.state)}`, `agy-tele-pill state-${String(d.state || '').toLowerCase()}`);
+
+    if (meter?.limit && meter?.used && meter?.reserved) {
+      const rem = (limKey, useKey) => Math.max(0, (meter.limit[limKey] || 0) - (meter.used[useKey] || 0) - (meter.reserved[useKey] || 0));
+      addPill(`${tr('决策轮', 'Turns')} ${rem('maxDecisionTurns', 'decisionTurns')}/${meter.limit.maxDecisionTurns}`);
+      addPill(`${tr('请求', 'Reqs')} ${rem('maxModelRequests', 'modelRequests')}`);
+      addPill(`${tr('工具', 'Tools')} ${rem('maxToolCalls', 'toolCalls')}`);
+      addPill(`${tr('作业', 'Jobs')} ${rem('maxJobs', 'jobs')}`);
+      addPill(`${tr('生图', 'Imgs')} ${rem('maxImages', 'images')}`);
+      const usedCost = formatUsdMicros(meter.used.costMicros || 0);
+      const rsvCost = meter.reserved.costMicros > 0 ? ` (+${formatUsdMicros(meter.reserved.costMicros)})` : '';
+      addPill(`${tr('费用', 'Cost')} ${usedCost}${rsvCost}`);
+    }
+  }
+
+  function renderInputsBar() {
+    const d = masterPlane.data;
+    const list = Array.isArray(d?.inputs) ? d.inputs : [];
+    if (!d || !list.length) {
+      inputsBar.hidden = true;
+      inputsBar.replaceChildren();
+      return;
+    }
+    inputsBar.hidden = false;
+    inputsBar.replaceChildren();
+    const drifted = d.observedDigest && d.inputDigest && d.observedDigest !== d.inputDigest;
+    if (drifted) {
+      inputsBar.append(makeEl('span', 'agy-input-chip drift', tr('⚠ 原画或比例已变更，需确认换版', '⚠ Input changed; confirm revision')));
+    }
+    for (const inp of list) {
+      const isRuler = inp.role === 'proportion_ruler_guide';
+      const isPrimary = inp.primary === true && inp.role === 'source_image';
+      const cls = isPrimary
+        ? 'agy-input-chip primary'
+        : isRuler
+          ? 'agy-input-chip ruler'
+          : inp.injected
+            ? 'agy-input-chip seen'
+            : 'agy-input-chip unseen';
+      const prefix = isPrimary
+        ? tr('🖼 主图', '🖼 Primary')
+        : isRuler
+          ? tr('📏 比例尺', '📏 Ruler')
+          : inp.injected
+            ? tr('✓ 参考', '✓ Ref')
+            : tr('◌ 未看参考', '◌ Unread Ref');
+      const chip = makeEl('span', cls, `${prefix}: ${inp.label || inp.inputId}`);
+      chip.title = `${inp.role} · ${inp.width || 0}×${inp.height || 0}`;
+      inputsBar.append(chip);
+    }
+  }
+
+  function appendGateActions(card, dec, buttons) {
+    const d = masterPlane.data;
+    const gate = activeMasterGate(d);
+    const liveDecId = d?.decision?.decisionId ?? null;
+    const targetDecId = dec ? (dec.decisionId ?? null) : liveDecId;
+    const isLive = Boolean(d) && liveDecId === targetDecId;
+    const bar = makeEl('div', 'agy-ms-actions');
+    if (gate?.question && isLive) {
+      card.append(makeEl('div', 'agy-ms-question', `💬 ${gate.question}`));
+    }
+    for (const spec of buttons) {
+      const btn = makeEl('button', `ng-btn ${spec.variant || ''}`.trim(), spec.label);
+      const stale = !isLive || (spec.requiresGate !== false && !gate);
+      btn.disabled = Boolean(masterPlane.decisionPending || spec.disabled || stale);
+      btn.onclick = spec.onClick;
+      bar.append(btn);
+    }
+    card.append(bar);
+  }
+
+  function renderBomReadyCard(dec, readOnly = false) {
+    const ev = dec.evidence || {};
+    const card = makeEl('section', `agy-ms-card bom ${readOnly ? 'readonly' : ''}`.trim());
+    const head = makeEl('div', 'agy-ms-head');
+    head.append(
+      makeEl('strong', '', tr('📋 拆件清单与工艺确认卡 (BOM_READY)', '📋 Part Breakdown & Route Confirmation (BOM_READY)')),
+      makeEl(
+        'span',
+        `sys-tag ${ev.requiresConfirmation ? 'warn' : 'ok'}`,
+        readOnly
+          ? tr('已归档记录', 'Archived')
+          : ev.requiresConfirmation
+            ? tr('需美术确认', 'Confirmation Required')
+            : tr('自动放行就绪', 'Auto-Ready')
+      )
+    );
+    card.append(head);
+
+    if (ev.summary) card.append(makeEl('p', 'agy-ms-summary', ev.summary));
+
+    const metaRow = makeEl('div', 'agy-ms-kv-row');
+    if (Array.isArray(ev.dimensions)) {
+      metaRow.append(makeEl('span', 'agy-ms-kv', `${tr('整机尺寸', 'Dimensions')}: ${ev.dimensions.join(' × ')} ${ev.units || 'm'}`));
+    }
+    if (ev.estimate) {
+      metaRow.append(
+        makeEl('span', 'agy-ms-kv', `${tr('预计作业', 'Jobs')}: ${ev.estimate.jobs ?? 0}`),
+        makeEl('span', 'agy-ms-kv', `${tr('预计生图', 'Images')}: ${ev.estimate.images ?? 0}`),
+        makeEl('span', 'agy-ms-kv', `${tr('Tripo 调用', 'Tripo')}: ${ev.estimate.tripoCalls ?? 0}`),
+        makeEl('span', 'agy-ms-kv', `${tr('预估费用', 'Est. Cost')}: ${formatUsdMicros(ev.estimate.costMicros)}`)
+      );
+    }
+    card.append(metaRow);
+
+    if (Array.isArray(ev.ambiguities) && ev.ambiguities.length) {
+      const ambBox = makeEl('div', 'agy-ms-alert warn');
+      ambBox.append(makeEl('strong', '', tr('⚠ 待澄清歧义：', '⚠ Ambiguities to clarify:')));
+      for (const item of ev.ambiguities) ambBox.append(makeEl('div', '', `• ${item}`));
+      card.append(ambBox);
+    }
+
+    const wrap = makeEl('div', 'agy-ms-table-wrap');
+    const tbl = makeEl('table', 'agy-ms-table');
+    const thead = makeEl('thead');
+    const htr = makeEl('tr');
+    for (const col of [
+      tr('部件 / 名称', 'Part / Name'),
+      tr('尺寸 / 比例', 'Size / Ratio'),
+      tr('安装与变换', 'Mount & Transform'),
+      tr('镜像', 'Mirror'),
+      tr('表面与路线', 'Surface & Route'),
+    ]) {
+      htr.append(makeEl('th', '', col));
+    }
+    thead.append(htr);
+    const tbody = makeEl('tbody');
+
+    for (const p of ev.parts || []) {
+      const trRow = makeEl('tr');
+      const tdName = makeEl('td');
+      tdName.append(makeEl('strong', '', p.name || p.id), makeEl('div', 'agy-ms-sub', p.id));
+      if (p.description) tdName.append(makeEl('div', 'agy-ms-desc', p.description));
+
+      const tdSize = makeEl('td');
+      const dimTxt = Array.isArray(p.dimensions) ? `${p.dimensions.join('×')}m` : (p.size ? `${p.size}m` : '—');
+      const relTxt = Number.isFinite(p.relativeSize) ? ` (${Math.round(p.relativeSize * 100)}%)` : '';
+      tdSize.textContent = `${dimTxt}${relTxt}`;
+
+      const tdMount = makeEl('td');
+      const posTxt = Array.isArray(p.placement?.position) ? `[${p.placement.position.join(', ')}]` : '[0,0,0]';
+      const sclTxt = Number.isFinite(p.placement?.scale) ? ` ×${p.placement.scale}` : '';
+      tdMount.append(
+        makeEl('div', '', p.mountBase || tr('默认原点', 'Origin')),
+        makeEl('div', 'agy-ms-sub', `${posTxt}${sclTxt}`)
+      );
+
+      const tdMirror = makeEl('td', '', p.mirrorOf ? `${p.mirrorOf} (${p.mirrorAxis || 'x'})` : '—');
+
+      const tdRoute = makeEl('td');
+      const curSurface = masterPlane.draftBomOverrides.get(p.id) || p.surfaceType || 'hard_surface';
+      if (!readOnly && !p.mirrorOf) {
+        const sel = makeEl('select', 'ng-select agy-ms-route-sel');
+        const optOrg = makeEl('option', '', tr('🫧 柔体 → Tripo', '🫧 Organic → Tripo'));
+        optOrg.value = 'organic';
+        const optHard = makeEl('option', '', tr('⚙️ 硬表面 → Blender', '⚙️ Hard → Blender'));
+        optHard.value = 'hard_surface';
+        sel.append(optOrg, optHard);
+        sel.value = curSurface;
+        sel.onchange = () => {
+          if (sel.value === p.surfaceType) masterPlane.draftBomOverrides.delete(p.id);
+          else masterPlane.draftBomOverrides.set(p.id, sel.value);
+          renderMasterPlane();
+        };
+        tdRoute.append(sel);
+      } else {
+        tdRoute.append(makeEl('span', 'agy-ms-badge', curSurface === 'organic' ? tr('🫧 柔体', '🫧 Organic') : tr('⚙️ 硬表面', '⚙️ Hard')));
+      }
+      const routeTxt = (p.route || []).map(localizeStage).join(' → ');
+      if (routeTxt) tdRoute.append(makeEl('div', 'agy-ms-sub', routeTxt));
+
+      trRow.append(tdName, tdSize, tdMount, tdMirror, tdRoute);
+      tbody.append(trRow);
+    }
+    tbl.append(thead, tbody);
+    wrap.append(tbl);
+    card.append(wrap);
+
+    if (!readOnly) {
+      const hasDraftChanges = masterPlane.draftBomOverrides.size > 0;
+      const isAnalysisOnly = masterPlane.data?.userGate?.kind === 'production' &&
+        (masterPlane.data?.intent === 'analysis_only' || !(dec.allowed || []).includes('advance'));
+      appendGateActions(card, dec, [
+        ...(hasDraftChanges
+          ? [{
+              label: tr(`✏️ 提交路线修订草案 (${masterPlane.draftBomOverrides.size} 件)`, `✏️ Submit Route Draft (${masterPlane.draftBomOverrides.size})`),
+              variant: 'amber',
+              onClick: () => {
+                const changedIds = [...masterPlane.draftBomOverrides.keys()];
+                const uniqueSurfaces = new Set(masterPlane.draftBomOverrides.values());
+                const reason = tr('美术在确认卡调整部件表面工艺路线', 'Artist adjusted surface route on BOM card');
+                const patch = uniqueSurfaces.size === 1
+                  ? {
+                      kind: 'route',
+                      partIds: changedIds,
+                      surfaceType: [...uniqueSurfaces][0],
+                      reason,
+                    }
+                  : {
+                      kind: 'bom',
+                      summary: ev.summary || reason,
+                      ...(Array.isArray(ev.dimensions) ? {dimensions: ev.dimensions} : {}),
+                      ...(ev.units ? {units: ev.units} : {}),
+                      parts: (ev.parts || []).map(p => {
+                        const item = {
+                          id: p.id,
+                          name: p.name || p.id,
+                          surfaceType: masterPlane.draftBomOverrides.get(p.id) || p.surfaceType || 'hard_surface',
+                        };
+                        if (p.description) item.description = p.description;
+                        if (p.mountBase) item.mountBase = p.mountBase;
+                        if (Array.isArray(p.dimensions)) item.dimensions = p.dimensions;
+                        if (Number.isFinite(p.size)) item.size = p.size;
+                        if (Number.isFinite(p.relativeSize)) item.relativeSize = p.relativeSize;
+                        if (p.placement) item.placement = p.placement;
+                        if (p.mirrorOf) {
+                          item.mirrorOf = p.mirrorOf;
+                          item.surfaceType = masterPlane.draftBomOverrides.get(p.mirrorOf) || item.surfaceType;
+                        }
+                        if (p.mirrorAxis) item.mirrorAxis = p.mirrorAxis;
+                        return item;
+                      }),
+                      reason,
+                    };
+                return submitTrustedDecision({
+                  option: 'revise',
+                  decisionSnapshot: dec,
+                  patch,
+                });
+              },
+            }]
+          : []),
+        {
+          label: isAnalysisOnly ? tr('🚀 转为生产并开工', '🚀 Convert to Production & Start') : tr('✓ 确认方案并开工', '✓ Approve BOM & Start'),
+          variant: 'emerald',
+          disabled: hasDraftChanges,
+          onClick: () => submitTrustedDecision({
+            option: isAnalysisOnly ? 'start' : 'approve',
+            maxCostMicros: Number.isSafeInteger(ev.estimate?.costMicros)
+              ? ev.estimate.costMicros
+              : (Number.isSafeInteger(masterPlane.data?.budget?.limit?.maxCostMicros) ? masterPlane.data.budget.limit.maxCostMicros : 0),
+            decisionSnapshot: dec,
+          }),
+        },
+        {
+          label: tr('💬 请求修订拆件', '💬 Request Revision'),
+          onClick: () => {
+            followupInput.focus();
+            return submitTrustedDecision({option: 'revise', decisionSnapshot: dec});
+          },
+        },
+      ]);
+    }
+    return card;
+  }
+
+  function renderWholeViewsCard(dec, readOnly = false) {
+    const ev = dec.evidence || {};
+    const card = makeEl('section', `agy-ms-card views ${readOnly ? 'readonly' : ''}`.trim());
+    const head = makeEl('div', 'agy-ms-head');
+    head.append(
+      makeEl('strong', '', tr('🧭 整机正交视图门禁卡 (WHOLE_VIEWS_READY)', '🧭 Whole-Model Orthographic Views (WHOLE_VIEWS_READY)')),
+      makeEl('span', `sys-tag ${ev.gatePassed ? 'ok' : 'warn'}`, ev.gatePassed ? tr('视图门通过 ✓', 'Gate Passed ✓') : tr('存在缺项或冲突', 'Gate Blocked'))
+    );
+    card.append(head);
+
+    const metaRow = makeEl('div', 'agy-ms-kv-row');
+    metaRow.append(
+      makeEl('span', 'agy-ms-kv', `${tr('要求视角', 'Required')}: ${(ev.required || []).join(', ') || '—'}`),
+      makeEl('span', 'agy-ms-kv', `${tr('缺失视角', 'Missing')}: ${(ev.missing || []).length ? ev.missing.join(', ') : tr('无', 'None')}`),
+      makeEl('span', 'agy-ms-kv', `${tr('比例尺摘要', 'Ruler')}: ${ev.rulerDigest ? ev.rulerDigest.slice(0, 10) : tr('未启用', 'Off')}`)
+    );
+    card.append(metaRow);
+
+    if (Array.isArray(ev.conflicts) && ev.conflicts.length) {
+      const box = makeEl('div', 'agy-ms-alert warn');
+      for (const c of ev.conflicts) box.append(makeEl('div', '', `⚠ ${c}`));
+      card.append(box);
+    }
+
+    const grid = makeEl('div', 'agy-ms-shots-grid');
+    const shots = Array.isArray(ev.views) ? ev.views : [];
+    const byRole = new Map(shots.map((s, idx) => [s.role, {s, idx}]));
+    const rolesToShow = [...new Set([...(ev.required || []), ...shots.map(s => s.role)])];
+    for (const role of rolesToShow) {
+      const found = byRole.get(role);
+      grid.append(createPreviewThumb(found?.s || null, role, dec.decisionId, shots, found?.idx || 0));
+    }
+    card.append(grid);
+
+    if (!readOnly) {
+      appendGateActions(card, dec, [
+        {
+          label: tr('✓ 确认整机视图并继续分件', '✓ Approve Views & Continue'),
+          variant: 'emerald',
+          disabled: !ev.gatePassed || (ev.missing || []).length > 0,
+          onClick: () => submitTrustedDecision({option: 'approve', decisionSnapshot: dec}),
+        },
+        {
+          label: tr('🔄 请求重绘视图', '🔄 Request Redraw'),
+          variant: 'amber',
+          onClick: () => submitTrustedDecision({option: 'revise', decisionSnapshot: dec}),
+        },
+      ]);
+    }
+    return card;
+  }
+
+  function renderBatchExceptionCard(dec, readOnly = false) {
+    const ev = dec.evidence || {};
+    const card = makeEl('section', `agy-ms-card exception ${readOnly ? 'readonly' : ''}`.trim());
+    const head = makeEl('div', 'agy-ms-head');
+    head.append(
+      makeEl('strong', '', tr('⚠ 并行批次异常与对照卡 (BATCH_EXCEPTION)', '⚠ Parallel Batch Exception (BATCH_EXCEPTION)')),
+      makeEl('span', 'sys-tag warn', `${(ev.failed || []).length} ${tr('件受阻', 'blocked')}`)
+    );
+    card.append(head);
+
+    const cols = makeEl('div', 'agy-ms-status-cols');
+    for (const [title, list, cls] of [
+      [tr('✓ 已成功', '✓ Succeeded'), ev.succeeded || [], 'ok'],
+      [tr('✖ 失败/缺审', '✖ Failed'), ev.failed || [], 'err'],
+      [tr('⏸ 未启动', '⏸ Unstarted'), ev.unstarted || [], 'muted'],
+      [tr('♻ 可复用', '♻ Reusable'), ev.reusable || [], 'accent'],
+    ]) {
+      const box = makeEl('div', `agy-ms-col ${cls}`);
+      box.append(makeEl('strong', '', `${title} (${list.length})`), makeEl('div', '', list.length ? list.join(', ') : '—'));
+      cols.append(box);
+    }
+    card.append(cols);
+
+    for (const cmp of ev.comparisons || []) {
+      const row = makeEl('div', 'agy-ms-compare-box');
+      const rHead = makeEl('div', 'agy-ms-compare-head');
+      const auditOnlyGap = (cmp.reasons || []).includes('AUDIT_MISSING');
+      rHead.append(
+        makeEl('strong', '', `${cmp.partId || tr('整模合体', 'Whole Join')} · ${localizeStage(cmp.stage)}`),
+        makeEl(
+          'span',
+          `sys-tag ${auditOnlyGap ? ' accent' : 'warn'}`,
+          auditOnlyGap ? tr('仅缺独立审计（无需重建网格）', 'Audit Missing Only') : (cmp.reasons || []).join(', ') || tr('待处置', 'Needs Action')
+        )
+      );
+      row.append(rHead);
+      const strip = makeEl('div', 'agy-ms-shots-grid');
+      if (cmp.reference?.[0]) strip.append(createPreviewThumb(cmp.reference[0], tr('参考', 'Ref'), dec.decisionId, cmp.reference, 0));
+      if (cmp.before?.[0]) strip.append(createPreviewThumb(cmp.before[0], tr('上版', 'Before'), dec.decisionId, cmp.before, 0));
+      if (cmp.after?.[0]) strip.append(createPreviewThumb(cmp.after[0], tr('当前', 'After'), dec.decisionId, cmp.after, 0));
+      if (cmp.board) strip.append(createPreviewThumb(cmp.board, tr('对比板', 'Board'), dec.decisionId));
+      if (strip.children.length) row.append(strip);
+      for (const def of cmp.defects || []) row.append(makeEl('div', 'agy-ms-defect', `• ${def}`));
+      card.append(row);
+    }
+
+    if (!readOnly) {
+      const hasAuditGap = (ev.comparisons || []).some(c => (c.reasons || []).includes('AUDIT_MISSING'));
+      appendGateActions(card, dec, [
+        ...(hasAuditGap
+          ? [{
+              label: tr('🔍 仅派发独立补审', '🔍 Run Audit Backfill Only'),
+              variant: 'cyan',
+              onClick: () => submitTrustedDecision({option: 'approve', scope: 'audit_only', decisionSnapshot: dec}),
+            }]
+          : []),
+        {
+          label: tr('🔧 仅针对故障闭包续跑/重建', '🔧 Rebuild Failed Closure Only'),
+          variant: 'emerald',
+          onClick: () => submitTrustedDecision({option: 'approve', decisionSnapshot: dec}),
+        },
+        {
+          label: tr('✏️ 调整路线或简报', '✏️ Revise Route / Strategy'),
+          variant: 'amber',
+          onClick: () => submitTrustedDecision({option: 'revise', decisionSnapshot: dec}),
+        },
+      ]);
+    }
+    return card;
+  }
+
+  function renderStaleCard(dec, readOnly = false) {
+    const ev = dec.evidence || {};
+    const hardStop = Number(ev.stale) >= 4 || masterPlane.data?.state === 'PAUSED';
+    const card = makeEl('section', `agy-ms-card stale ${readOnly ? 'readonly' : ''}`.trim());
+    const head = makeEl('div', 'agy-ms-head');
+    head.append(
+      makeEl('strong', '', tr('🛑 进展停滞与改道建议卡 (STALE)', '🛑 Progress Stall & Reroute Card (STALE)')),
+      makeEl('span', 'sys-tag warn', tr(`连续停滞 ${ev.stale ?? 2} 次`, `Stalled ×${ev.stale ?? 2}`))
+    );
+    card.append(head);
+
+    if (hardStop) {
+      card.append(makeEl('div', 'agy-ms-alert err', tr('已达 4 次无有效进展上限并强制暂停，严禁原样重发。请选择改道、更换合格检查点或补充策略后显式恢复。', 'Forced pause after 4 stalled attempts. Identical retry is blocked; reroute, select another head, or revise strategy to resume.')));
+    }
+
+    if (Array.isArray(ev.tried) && ev.tried.length) {
+      card.append(makeEl('div', 'agy-ms-sub', `${tr('已尝试策略', 'Tried strategies')}: ${ev.tried.join(' | ')}`));
+    }
+
+    for (const cmp of ev.comparisons || []) {
+      const box = makeEl('div', 'agy-ms-compare-box');
+      const dScore = cmp.scoreDelta != null ? `ΔScore ${cmp.scoreDelta >= 0 ? '+' : ''}${cmp.scoreDelta.toFixed(1)}` : '';
+      const dMiss = cmp.missingDelta != null ? ` · ΔMissing ${cmp.missingDelta.toFixed(1)}` : '';
+      box.append(makeEl('strong', '', `${cmp.partId || tr('整模', 'Root')} · ${localizeStage(cmp.stage)} ${dScore}${dMiss}`));
+      const strip = makeEl('div', 'agy-ms-shots-grid');
+      if (cmp.before?.[0]) strip.append(createPreviewThumb(cmp.before[0], tr('前版', 'Before'), dec.decisionId));
+      if (cmp.after?.[0]) strip.append(createPreviewThumb(cmp.after[0], tr('当前', 'Current'), dec.decisionId));
+      if (cmp.board) strip.append(createPreviewThumb(cmp.board, tr('对比图', 'Compare'), dec.decisionId));
+      if (strip.children.length) box.append(strip);
+      for (const def of cmp.defects || []) box.append(makeEl('div', 'agy-ms-defect', `• ${def}`));
+      card.append(box);
+    }
+
+    if (!readOnly) {
+      const isAlreadyPaused = masterPlane.data?.state === 'PAUSED';
+      appendGateActions(card, dec, [
+        {
+          label: hardStop ? tr('🔄 显式恢复并改换策略', '🔄 Resume with New Strategy') : tr('✏️ 修订建模简报或改道', '✏️ Revise Strategy / Reroute'),
+          variant: 'emerald',
+          onClick: () => submitTrustedDecision({
+            option: hardStop ? 'resume' : 'revise',
+            scope: hardStop ? 'resume' : undefined,
+            decisionSnapshot: dec,
+          }),
+        },
+        {
+          label: tr('⏸ 保持暂停', '⏸ Keep Paused'),
+          onClick: () => {
+            if (isAlreadyPaused) {
+              hooks.toast?.(tr('⏸ 当前任务保持暂停状态，可随时输入新策略后恢复', '⏸ Task remains paused; enter a new strategy whenever ready to resume'));
+              return;
+            }
+            return submitTrustedDecision({option: 'reject', decisionSnapshot: dec});
+          },
+        },
+      ]);
+    }
+    return card;
+  }
+
+  function renderTripoBlockedCard(dec, readOnly = false) {
+    const ev = dec.evidence || {};
+    const unknownOutcome = ev.receipt === 'unknown' || ev.receipt === 'pending';
+    const card = makeEl('section', `agy-ms-card tripo ${readOnly ? 'readonly' : ''}`.trim());
+    const head = makeEl('div', 'agy-ms-head');
+    head.append(
+      makeEl('strong', '', tr('☁️ Tripo 远端协同与对账卡 (TRIPO_BLOCKED)', '☁️ Tripo Status & Reconciliation (TRIPO_BLOCKED)')),
+      makeEl('span', 'sys-tag warn', `${ev.partId || ''} · ${ev.step || ''}`)
+    );
+    card.append(head);
+
+    const kv = makeEl('div', 'agy-ms-kv-row');
+    kv.append(
+      makeEl('span', 'agy-ms-kv', `${tr('阶段', 'Stage')}: ${localizeStage(ev.stage)}`),
+      makeEl('span', 'agy-ms-kv', `${tr('登录态', 'Login')}: ${ev.login || 'unknown'}`),
+      makeEl('span', 'agy-ms-kv', `${tr('远端回执', 'Receipt')}: ${ev.receipt || 'unknown'}`),
+      makeEl('span', 'agy-ms-kv', `${tr('远端单号', 'Op ID')}: ${ev.createdOpId || '—'}`),
+      makeEl('span', 'agy-ms-kv', `${tr('模型 ID', 'Model ID')}: ${ev.modelId || '—'}`),
+      makeEl('span', `agy-ms-kv ${ev.mayCharge ? 'warn' : ''}`, ev.mayCharge ? tr('⚠ 可能产生扣费，禁止盲目重点', '⚠ May incur charge; duplicate submit blocked') : tr('未扣费', 'No charge sent'))
+    );
+    card.append(kv);
+
+    if (ev.login === 'required') {
+      const loginRow = makeEl('div', 'agy-ms-actions');
+      loginRow.append(renderTripoShortcutButton());
+      card.append(loginRow);
+    }
+
+    if (!readOnly) {
+      appendGateActions(card, dec, [
+        {
+          label: tr('🔍 已登录 · 复检并对账', '🔍 Signed In · Recheck & Reconcile'),
+          variant: 'cyan',
+          requiresGate: false,
+          onClick: () => void refreshMasterStatus({resetCursor: false}),
+        },
+        {
+          label: unknownOutcome ? tr('🔒 远端状态未决（禁止重提）', '🔒 Outcome Unknown (Submit Locked)') : tr('▶ 授权续跑当前部件', '▶ Authorize & Resume Part'),
+          variant: 'emerald',
+          disabled: !ev.canResume || unknownOutcome,
+          onClick: () => submitTrustedDecision({option: 'resume', decisionSnapshot: dec}),
+        },
+        ...(ev.stage === 'tripo_retexture'
+          ? [{
+              label: tr('🎨 改道本地 Blender 上色', '🎨 Switch to Local Blender Coloring'),
+              variant: 'amber',
+              disabled: unknownOutcome,
+              onClick: () => submitTrustedDecision({option: 'revise', decisionSnapshot: dec}),
+            }]
+          : []),
+      ]);
+    }
+    return card;
+  }
+
+  function renderDeliveryReadyCard(dec, readOnly = false) {
+    const ev = dec.evidence || {};
+    const phase = ev.phase || 'publish';
+    const card = makeEl('section', `agy-ms-card delivery ${readOnly ? 'readonly' : ''}`.trim());
+    const phaseTitle = phase === 'join'
+      ? tr('🧩 整模合体屏障确认卡 (DELIVERY_READY · join)', '🧩 Assembly Barrier Card (DELIVERY_READY · join)')
+      : phase === 'final'
+        ? tr('✨ 最终成品生成确认卡 (DELIVERY_READY · final)', '✨ Final Deliverable Card (DELIVERY_READY · final)')
+        : tr('🏆 交付验收与入库发布卡 (DELIVERY_READY · publish)', '🏆 Delivery Verification & Publish (DELIVERY_READY · publish)');
+    const head = makeEl('div', 'agy-ms-head');
+    head.append(makeEl('strong', '', phaseTitle), makeEl('span', 'sys-tag ok', `${ev.scope || 'whole'} · ${localizeStage(ev.target)}`));
+    card.append(head);
+
+    const kv = makeEl('div', 'agy-ms-kv-row');
+    if (ev.faces != null) kv.append(makeEl('span', 'agy-ms-kv', `${tr('总面数', 'Faces')}: ${ev.faces}`));
+    if (ev.quadRatio != null) kv.append(makeEl('span', 'agy-ms-kv', `${tr('四边面占比', 'Quad Ratio')}: ${(ev.quadRatio * 100).toFixed(1)}%`));
+    if (ev.source?.id) kv.append(makeEl('span', 'agy-ms-kv', `${tr('来源检查点', 'Source')}: ${ev.source.id.slice(0, 8)} (${localizeStage(ev.source.stage)})`));
+    if (ev.candidate?.id) kv.append(makeEl('span', 'agy-ms-kv', `${tr('待发布候选', 'Candidate')}: ${ev.candidate.id.slice(0, 8)}`));
+    if (kv.children.length) card.append(kv);
+
+    if (Array.isArray(ev.renders) && ev.renders.length) {
+      const strip = makeEl('div', 'agy-ms-shots-grid');
+      ev.renders.forEach((shot, idx) => {
+        strip.append(createPreviewThumb(shot, shot.role, dec.decisionId, ev.renders, idx));
+      });
+      card.append(strip);
+    }
+
+    if (Array.isArray(ev.components) && ev.components.length) {
+      const compList = makeEl('div', 'agy-ms-comp-list');
+      for (const c of ev.components) {
+        const qTxt = c.quadRatio != null ? ` · Quad ${(c.quadRatio * 100).toFixed(0)}%` : '';
+        compList.append(
+          makeEl(
+            'div',
+            'agy-ms-comp-item',
+            `• ${c.name || c.partId} (${localizeStage(c.source)}) — ${c.faces ?? 0} faces${qTxt}${c.mirrorOf ? ` [↔ ${c.mirrorOf}]` : ''}`
+          )
+        );
+      }
+      card.append(compList);
+    }
+
+    if (Array.isArray(ev.checks) && ev.checks.length) {
+      const chkBox = makeEl('div', 'agy-ms-checks');
+      for (const chk of ev.checks) {
+        chkBox.append(
+          makeEl(
+            'div',
+            `agy-ms-check ${chk.passed ? 'ok' : 'err'}`,
+            `${chk.passed ? '✓' : '✖'} ${chk.name}${chk.code ? ` (${chk.code})` : ''}`
+          )
+        );
+      }
+      card.append(chkBox);
+    }
+
+    if (!readOnly) {
+      const allChecksPass = (ev.checks || []).every(c => c.passed !== false) && !(ev.pending || []).length;
+      const confirmLbl = phase === 'join'
+        ? tr('✓ 确认组件变换并执行合体', '✓ Confirm Transforms & Assemble')
+        : phase === 'final'
+          ? tr('✓ 确认生成最终成品', '✓ Confirm Final Generation')
+          : tr('🏆 确认验收并正式入库 (.mgem)', '🏆 Verify & Publish to Project');
+      appendGateActions(card, dec, [
+        {
+          label: confirmLbl,
+          variant: 'emerald',
+          disabled: phase === 'publish' && !allChecksPass,
+          onClick: () => submitTrustedDecision({option: 'approve', decisionSnapshot: dec}),
+        },
+        {
+          label: tr('📦 快照导出 (FBX + GLB)', '📦 Snapshot Export (FBX + GLB)'),
+          requiresGate: false,
+          onClick: async () => {
+            try {
+              const out = await invokeMasterAction('export', {mode: 'top_n', count: 8, formats: ['fbx', 'glb']});
+              hooks.toast?.(tr(`✓ 快照导出已受理 (${out?.data?.exportId?.slice(0, 8) || 'export'})`, `✓ Snapshot export queued`));
+            } catch (err) {
+              hooks.toast?.(err?.message || String(err));
+            }
+          },
+        },
+      ]);
+    }
+    return card;
+  }
+
+  function renderDecisionCard(dec, readOnly = false) {
+    if (!dec?.kind) return null;
+    switch (dec.kind) {
+      case 'BOM_READY': return renderBomReadyCard(dec, readOnly);
+      case 'WHOLE_VIEWS_READY': return renderWholeViewsCard(dec, readOnly);
+      case 'BATCH_EXCEPTION': return renderBatchExceptionCard(dec, readOnly);
+      case 'STALE': return renderStaleCard(dec, readOnly);
+      case 'TRIPO_BLOCKED': return renderTripoBlockedCard(dec, readOnly);
+      case 'DELIVERY_READY': return renderDeliveryReadyCard(dec, readOnly);
+      default: return null;
+    }
+  }
+
+  function renderMilestonePanel() {
+    const activeDec = masterPlane.milestone;
+    const completed = masterPlane.data?.state === 'COMPLETED';
+    const hasArchived = masterPlane.archivedCards.length > 0;
+    const inputGateOnly = !activeDec && masterPlane.data?.userGate;
+    const resumeGateOnly = !activeDec && !inputGateOnly && masterPlane.data?.resumeGate;
+
+    if (!activeDec && !completed && !hasArchived && !inputGateOnly && !resumeGateOnly) {
+      milestoneHost.hidden = true;
+      milestoneHost.replaceChildren();
+      return;
+    }
+    milestoneHost.hidden = false;
+    milestoneHost.replaceChildren();
+
+    if (hasArchived) {
+      const histDetails = makeEl('details', 'agy-ms-history');
+      histDetails.append(makeEl('summary', '', tr(`📜 已通过的里程碑记录 (${masterPlane.archivedCards.length})`, `📜 Passed Milestones (${masterPlane.archivedCards.length})`)));
+      for (const oldDec of masterPlane.archivedCards) {
+        const rendered = renderDecisionCard(oldDec, true);
+        if (rendered) histDetails.append(rendered);
+      }
+      milestoneHost.append(histDetails);
+    }
+
+    if (inputGateOnly) {
+      const g = masterPlane.data.userGate;
+      const gateCard = makeEl('section', 'agy-ms-card input-gate');
+      gateCard.append(
+        makeEl('div', 'agy-ms-head', tr('🖼 输入变更确认门禁', '🖼 Input Drift Confirmation')),
+      );
+      appendGateActions(gateCard, {decisionId: g.decisionId ?? null, evidenceDigest: g.evidenceDigest}, [
+        {
+          label: tr('✓ 采纳新原画/比例并重新规划', '✓ Adopt New Input & Replan'),
+          variant: 'emerald',
+          onClick: () => submitTrustedDecision({option: 'approve', scope: g.kind}),
+        },
+      ]);
+      milestoneHost.append(gateCard);
+    }
+
+    if (resumeGateOnly) {
+      const rg = masterPlane.data.resumeGate;
+      const resumeCard = makeEl('section', 'agy-ms-card stale');
+      resumeCard.append(
+        makeEl('div', 'agy-ms-head', tr('⏸ 任务已暂停', '⏸ Task Paused')),
+        makeEl('div', 'agy-ms-summary', tr('当前任务处于暂停状态，可显式恢复执行或保持暂停。', 'The task is currently paused. Explicitly resume execution or keep paused.'))
+      );
+      appendGateActions(resumeCard, {decisionId: rg.decisionId ?? null, evidenceDigest: rg.evidenceDigest}, [
+        {
+          label: tr('🔄 显式恢复执行', '🔄 Resume Execution'),
+          variant: 'emerald',
+          onClick: () => submitTrustedDecision({option: 'resume', scope: 'resume'}),
+        },
+        {
+          label: tr('⏸ 保持暂停', '⏸ Keep Paused'),
+          onClick: () => hooks.toast?.(tr('⏸ 当前任务保持暂停状态', '⏸ Task remains paused')),
+        },
+      ]);
+      milestoneHost.append(resumeCard);
+    }
+
+    if (activeDec) {
+      const card = renderDecisionCard(activeDec, false);
+      if (card) milestoneHost.append(card);
+    }
+
+    if (completed) {
+      const doneCard = makeEl('section', 'agy-ms-card completed');
+      const head = makeEl('div', 'agy-ms-head');
+      head.append(
+        makeEl('strong', '', tr('✅ 本次主控任务已正式交付入库', '✅ Master Task Verified & Published')),
+        makeEl('span', 'sys-tag ok', 'COMPLETED')
+      );
+      doneCard.append(head);
+      const actions = makeEl('div', 'agy-ms-actions');
+      const forkParts = (masterPlane.data?.heads || []).filter(h => h.partId && h.passed).map(h => h.partId);
+      if (forkParts.length) {
+        const sel = makeEl('select', 'ng-select agy-ms-route-sel');
+        for (const pid of [...new Set(forkParts)]) {
+          const o = makeEl('option', '', pid);
+          o.value = pid;
+          sel.append(o);
+        }
+        const forkBtn = makeEl('button', 'ng-btn cyan', tr('🔧 派生局部精修任务', '🔧 Fork Scoped Refinement'));
+        forkBtn.onclick = async () => {
+          if (!sel.value || !masterPlane.taskId) return;
+          try {
+            const res = await fetch('/api/master/event', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                type: 'TaskForked',
+                parentTaskId: masterPlane.taskId,
+                partIds: [sel.value],
+                reason: followupInput.value.trim() || tr(`局部精修部件 ${sel.value}`, `Refine part ${sel.value}`),
+              }),
+            });
+            const reply = await res.json().catch(() => ({}));
+            if (!res.ok || reply?.ok === false) throw new Error(reply?.error?.message || reply?.error?.code || `HTTP ${res.status}`);
+            hooks.toast?.(tr(`✓ 已派生局部精修子任务 (${String(reply.taskId || '').slice(0, 8)})`, '✓ Forked scoped refinement task'));
+            await refreshMasterStatus({taskId: reply.taskId, resetCursor: true});
+          } catch (err) {
+            hooks.toast?.(err?.message || String(err));
+          }
+        };
+        actions.append(sel, forkBtn);
+      }
+      const distillBtn = makeEl('button', 'ng-btn', tr('💡 提炼项目组经验建议', '💡 Propose Team Skill'));
+      distillBtn.onclick = async () => {
+        if (!masterPlane.taskId) return;
+        try {
+          const res = await fetch('/api/master/event', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({type: 'PostDeliveryRequested', taskId: masterPlane.taskId}),
+          });
+          const reply = await res.json().catch(() => ({}));
+          if (!res.ok || reply?.ok === false) throw new Error(reply?.error?.message || reply?.error?.code || `HTTP ${res.status}`);
+          hooks.toast?.(tr('✓ 已触发经验提炼', '✓ Triggered skill distillation'));
+        } catch (err) {
+          hooks.toast?.(err?.message || String(err));
+        }
+      };
+      actions.append(distillBtn);
+      doneCard.append(actions);
+      milestoneHost.append(doneCard);
+    }
+  }
+
+  function renderSkillProposalBar() {
+    const visible = masterPlane.skillProposals.filter(p => !masterPlane.dismissedProposals.has(p.proposalId));
+    if (!visible.length) {
+      skillProposalHost.hidden = true;
+      skillProposalHost.replaceChildren();
+      return;
+    }
+    skillProposalHost.hidden = false;
+    skillProposalHost.replaceChildren();
+    const item = visible[visible.length - 1];
+    const card = makeEl('div', 'agy-skill-suggest-card');
+    card.append(
+      makeEl('strong', '', tr('💡 经验建议卡片', '💡 Team Experience Suggestion')),
+      makeEl('div', 'agy-ms-summary', item.summary || item.title || tr('刚才的修改有效解决了阶段问题，是否收入当前项目组经验候选？', 'Save this successful adjustment as a candidate rule for your project group?'))
+    );
+    const bar = makeEl('div', 'agy-ms-actions');
+    const acceptBtn = makeEl('button', 'ng-btn emerald', tr('📥 收入本项目组（候选）', '📥 Save to Group Candidates'));
+    acceptBtn.onclick = async () => {
+      try {
+        const res = await fetch('/api/project-skills', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({action: 'promote-candidate', proposalId: item.proposalId, taskId: masterPlane.taskId, title: item.title}),
+        });
+        const reply = await res.json().catch(() => ({}));
+        if (!res.ok || reply?.ok === false) {
+          throw new Error(reply?.error?.message || reply?.error?.code || `HTTP ${res.status}`);
+        }
+        masterPlane.dismissedProposals.add(item.proposalId);
+        hooks.toast?.(tr('✓ 已收入项目组待审核候选区', '✓ Saved to project group candidates'));
+        renderSkillProposalBar();
+        window.dispatchEvent(new CustomEvent('morphogem-skills-changed'));
+      } catch (err) {
+        hooks.toast?.(err?.message || String(err));
+      }
+    };
+    const editBtn = makeEl('button', 'ng-btn', tr('✏️ 编辑文案', '✏️ Edit'));
+    editBtn.onclick = () => {
+      window.dispatchEvent(new CustomEvent('morphogem-open-skill-manager', {detail: {proposalId: item.proposalId}}));
+    };
+    const ignoreBtn = makeEl('button', 'ng-btn', tr('忽略', 'Ignore'));
+    ignoreBtn.onclick = () => {
+      masterPlane.dismissedProposals.add(item.proposalId);
+      renderSkillProposalBar();
+    };
+    bar.append(acceptBtn, editBtn, ignoreBtn);
+    card.append(bar);
+    skillProposalHost.append(card);
+  }
+
+  function renderMasterPlane() {
+    renderTelemetryBar();
+    renderInputsBar();
+    renderMilestonePanel();
+    renderSkillProposalBar();
+  }
 
   function populateQuickModelSelect(selectEl, defaultText, curValue = '') {
     if (!selectEl) return;
@@ -164,6 +1350,12 @@ export function initAgySessionsUI(hooks = {}) {
   }
 
   function renderStatusPill() {
+    if (masterPlane.runtimeSummary?.track === 'api' && masterPlane.runtimeSummary?.model) {
+      statusPill.title = `API · ${masterPlane.runtimeSummary.model}`;
+      statusPill.className = 'sys-tag ok';
+      statusPill.textContent = `✓ API · ${masterPlane.runtimeSummary.model}`;
+      return;
+    }
     if (unified || activeCli) {
       const label = c => c ? `${c.label}${c.model ? ` · ${c.model}` : ''}` : 'CLI · API Keys';
       statusPill.title = label(activeCli);
@@ -248,10 +1440,12 @@ export function initAgySessionsUI(hooks = {}) {
 
   function renderActiveSession() {
     const s = sessionsState.master || emptySess();
-    const anyRunning = Boolean(sessionsState.masterRunning || sessionsState.workerRunning || sessionsState.running);
+    const planeRunning = masterPlane.data?.state === 'RUNNING' || masterPlane.data?.state === 'PAUSING';
+    const anyRunning = Boolean(sessionsState.masterRunning || sessionsState.workerRunning || sessionsState.running || planeRunning);
 
     drawer.querySelector('#agyDrawerTitle').textContent = tr('🧠 MorphoGem AI 助手', '🧠 MorphoGem AI');
     renderStatusPill();
+    renderMasterPlane();
 
     runningBanner.hidden = !anyRunning;
     if (anyRunning) {
@@ -273,7 +1467,11 @@ export function initAgySessionsUI(hooks = {}) {
     );
     followupSendBtn.textContent = tr('发送', 'Send');
 
-    if (s.conversationId) {
+    if (masterPlane.taskId) {
+      convBadge.textContent = `${tr('任务', 'Task')}:${masterPlane.taskId.slice(0, 8)} · r${masterPlane.revision}`;
+      convBadge.title = `taskId: ${masterPlane.taskId} · seq: ${masterPlane.seq}`;
+      convBadge.className = 'agy-conv-badge ready';
+    } else if (s.conversationId) {
       convBadge.textContent = `${tr('会话', 'Chat')}:${s.conversationId.slice(0, 8)}`;
       convBadge.title = `conversation_id: ${s.conversationId}`;
       convBadge.className = 'agy-conv-badge ready';
@@ -301,7 +1499,9 @@ export function initAgySessionsUI(hooks = {}) {
     const wasAtBottom = logView.scrollHeight - logView.scrollTop - logView.clientHeight < 48;
     logView.replaceChildren();
     const logs = Array.isArray(s.logs) ? s.logs : [];
-    if (!logs.length) {
+    const lastResp = String(s.lastResponse || '').trim();
+    const planeEvents = Array.isArray(masterPlane.data?.events) ? masterPlane.data.events : [];
+    if (!logs.length && !lastResp && !planeEvents.length) {
       const empty = document.createElement('div');
       empty.className = 'agy-log-empty';
       empty.textContent = tr(
@@ -310,6 +1510,7 @@ export function initAgySessionsUI(hooks = {}) {
       );
       logView.append(empty);
     } else {
+      let renderedLastResp = false;
       for (let i = 0; i < logs.length; i++) {
         const entry = logs[i];
         if (entry.kind === 'user') {
@@ -318,7 +1519,6 @@ export function initAgySessionsUI(hooks = {}) {
           u.textContent = `🧑 ${entry.text || ''}`;
           logView.append(u);
         } else if (entry.kind === 'dispatch') {
-          // Keep lightweight inline status summary without sub-session navigation tabs
           const note = document.createElement('div');
           note.className = 'agy-log-sys';
           const statusTxt = entry.status === 'completed' ? '✓' : entry.status === 'error' ? '✖' : '⏳';
@@ -343,7 +1543,9 @@ export function initAgySessionsUI(hooks = {}) {
             cfgBtn.style.marginTop = '6px';
             cfgBtn.textContent = 'CLI · API Keys';
             cfgBtn.onclick = () => hooks.openAiConfig?.();
+            logView.append(box);
             box.append(cfgBtn);
+            continue;
           }
           logView.append(box);
         } else if (entry.kind === 'system') {
@@ -355,10 +1557,23 @@ export function initAgySessionsUI(hooks = {}) {
           }
           logView.append(note);
         } else {
+          const txt = String(entry.text || '').trim();
+          if (lastResp && txt === lastResp) renderedLastResp = true;
           const block = document.createElement('div');
           block.className = 'agy-log-text';
           block.textContent = entry.text || '';
           logView.append(block);
+        }
+      }
+      if (lastResp && !renderedLastResp) {
+        const block = document.createElement('div');
+        block.className = 'agy-log-text';
+        block.textContent = lastResp;
+        logView.append(block);
+      }
+      if (!logs.length && !lastResp && planeEvents.length) {
+        for (const ev of planeEvents.slice(-24)) {
+          logView.append(makeEl('div', 'agy-log-sys', localizeEntryType(ev)));
         }
       }
     }
@@ -410,7 +1625,16 @@ export function initAgySessionsUI(hooks = {}) {
 
   function applySnapshot(data) {
     if (!data || typeof data !== 'object') return;
-    if (data.projectId !== sessionsState.projectId) expandedTools.clear();
+    if (data.projectId !== sessionsState.projectId) {
+      expandedTools.clear();
+      masterPlane.taskId = null;
+      masterPlane.data = null;
+      masterPlane.milestone = null;
+      masterPlane.lastCursorSeq = 0;
+      masterPlane.archivedCards = [];
+      masterPlane.draftBomOverrides.clear();
+      void refreshMasterStatus({resetCursor: true});
+    }
     sessionsState = {
       projectId: data.projectId,
       masterRunning: Boolean(data.masterRunning),
@@ -432,7 +1656,39 @@ export function initAgySessionsUI(hooks = {}) {
     } catch {
       // ignore offline
     }
+    void refreshMasterStatus({resetCursor: false});
     return sessionsState;
+  }
+
+  function handleMasterSseFrame(data) {
+    if (!data || !data.taskId) return;
+    const taskChanged = masterPlane.taskId && masterPlane.taskId !== data.taskId;
+    const gapDetected = Number.isInteger(data.seq) && data.seq > masterPlane.lastCursorSeq + 1;
+    if (data.entry?.type === 'SkillProposed') {
+      const pid = data.entry.proposalId || `prop-${data.seq}`;
+      if (!masterPlane.skillProposals.some(p => p.proposalId === pid)) {
+        masterPlane.skillProposals.push({
+          proposalId: pid,
+          title: data.entry.title || '',
+          summary: data.entry.summary || '',
+        });
+      }
+    }
+    if (!masterPlane.taskId || taskChanged || gapDetected || data.hasDecision || data.hasGate ||
+        ['DECISION', 'WAITING_USER', 'PAUSED', 'COMPLETED', 'FAILED', 'RECOVERING'].includes(data.state)) {
+      void refreshMasterStatus({taskId: data.taskId, resetCursor: Boolean(taskChanged || !masterPlane.taskId)});
+      return;
+    }
+    if (Number.isInteger(data.seq)) {
+      masterPlane.seq = data.seq;
+      masterPlane.lastCursorSeq = data.seq;
+    }
+    if (Number.isInteger(data.revision)) masterPlane.revision = data.revision;
+    if (masterPlane.data && data.state) masterPlane.data.state = data.state;
+    if (masterPlane.data && data.entry) {
+      masterPlane.data.events = [...(masterPlane.data.events || []).slice(-63), data.entry];
+    }
+    renderActiveSession();
   }
 
   function connectSse() {
@@ -442,6 +1698,11 @@ export function initAgySessionsUI(hooks = {}) {
       eventSrc.onmessage = ev => {
         try {
           const data = JSON.parse(ev.data);
+          if (data.event === 'master-event') {
+            handleMasterSseFrame(data);
+            hooks.refreshAgentFlow?.();
+            return;
+          }
           if (data.event === 'init') {
             applySnapshot(data);
             renderAll();
@@ -505,12 +1766,17 @@ export function initAgySessionsUI(hooks = {}) {
             sessionsState.master = data.session;
             sessionsState.masterRunning = false;
             sessionsState.running = Boolean(sessionsState.workerRunning);
+            void refreshMasterStatus({resetCursor: false});
             hooks.refreshAgentFlow?.();
             renderAll();
           }
         } catch {
           // ignore malformed SSE
         }
+      };
+      eventSrc.onerror = () => {
+        // Gap-check via afterSeq cursor on transient SSE reconnects
+        if (masterPlane.taskId) void refreshMasterStatus({resetCursor: false});
       };
     } catch {
       eventSrc = null;
@@ -547,10 +1813,18 @@ export function initAgySessionsUI(hooks = {}) {
 
   statusPill.onclick = () => hooks.openAiConfig?.();
   drawer.querySelector('#agentCliSettings').onclick = () => hooks.openAiConfig?.();
-  window.addEventListener('morphogem-ai-config-changed', refreshAgentCli);
+  window.addEventListener('morphogem-ai-config-changed', () => {
+    void refreshAgentCli();
+    void refreshMasterStatus({resetCursor: false});
+  });
 
-  stopBtn.onclick = () => {
-    if (!stopBtn.hidden) void hooks.stopAgyRun?.();
+  stopBtn.onclick = async () => {
+    if (stopBtn.hidden) return;
+    if (masterPlane.taskId) {
+      void invokeMasterAction('pause', {mode: 'cancel', reason: 'Emergency UI stop'}, {emergency: true}).catch(() => {});
+    }
+    await hooks.stopAgyRun?.();
+    void refreshMasterStatus({resetCursor: false});
   };
   resetBtn.onclick = async () => {
     if (resetBtn.disabled) return;
@@ -579,7 +1853,12 @@ export function initAgySessionsUI(hooks = {}) {
     const msg = followupInput.value.trim();
     if (!msg) return;
     followupInput.value = '';
-    await hooks.runAgyMaster?.({userMessage: msg, blenderAgent: true});
+    if (masterPlane.taskId && masterPlane.data?.state === 'WAITING_USER' && hooks.sendMasterUserMessage) {
+      await hooks.sendMasterUserMessage(msg);
+    } else {
+      await hooks.runAgyMaster?.({userMessage: msg, blenderAgent: true});
+    }
+    void refreshMasterStatus({resetCursor: false});
   };
 
   onLocaleChange(() => renderAll());
@@ -594,11 +1873,13 @@ export function initAgySessionsUI(hooks = {}) {
       refreshIfNeeded();
       drawer.hidden = false;
       void refreshAgentCli();
+      void refreshMasterStatus({resetCursor: false});
       renderAll();
     },
     openDrawer: () => {
       refreshIfNeeded();
       drawer.hidden = false;
+      void refreshMasterStatus({resetCursor: false});
       renderAll();
     },
     closeDrawer: () => {
@@ -607,13 +1888,18 @@ export function initAgySessionsUI(hooks = {}) {
     },
     toggleDrawer: () => {
       drawer.hidden = !drawer.hidden;
-      if (!drawer.hidden) refreshIfNeeded();
+      if (!drawer.hidden) {
+        refreshIfNeeded();
+        void refreshMasterStatus({resetCursor: false});
+      }
       renderAll();
     },
     setActiveStage: () => {},
     getGoalOptions: () => ({goalMode: true, maxGoalRounds: 12, freshWorkers: true}),
     refreshSessions,
     refreshStatus,
+    refreshMasterStatus,
+    getMasterPlaneState: () => masterPlane,
     getSessionsState: () => sessionsState,
     getAgyStatus: () => agyStatus,
     isOpen: () => !drawer.hidden,

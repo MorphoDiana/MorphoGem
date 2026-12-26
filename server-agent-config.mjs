@@ -1,13 +1,14 @@
 import fs from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
+import {digest,guard,MASTER_ACTIONS,matchesDefinition} from './scripts/master-schema.mjs';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {atomicWrite, readSystemSettings, resolveSettingsFilePath} from './server-blender.mjs';
-import {aiKeys,getProviderSecret} from './server-ai-keys.mjs';
+import {aiKeys,getProviderSecret,importChannels} from './server-ai-keys.mjs';
 
 const specs = [
   ['antigravity','Antigravity CLI','agy','antigravity'], ['claude','Claude Code','claude'],
-  ['codex','Codex CLI','codex'], ['gemini','Gemini CLI','gemini'],
+  ['dsh','DSH','dsh'], ['codex','Codex CLI','codex'], ['gemini','Gemini CLI','gemini'],
   ['cursor','Cursor Agent','cursor-agent','agent'], ['opencode','OpenCode','opencode'],
   ['qwen','Qwen Code','qwen'], ['copilot','GitHub Copilot','copilot'], ['custom','Custom CLI'],
 ];
@@ -119,6 +120,10 @@ async function saveRoutes(config,body,findAgy) {
       else if (!providers.some(p=>key===`api:${p.id}` && p.capability==='image' && p.configured && p.enabled && p.model && ['gemini_image','openai_image'].includes(p.protocol))) fail('生图渠道不可用 / Image channel unavailable');
     }
   }
+  if(config.track) {
+    for(const role of ['master','worker']) if(config.track[role+'Route']?.track==='cli')
+      config.track[role+'Route']=routes[role]?{track:'cli',...routes[role]}:null;
+  }
   config.routes = routes;
   config.images = images;
   config.activeCli = routes.master.id;
@@ -153,7 +158,7 @@ export async function cliConfig(action, body, findAgy) {
           (args.length && id !== 'custom')) fail('Invalid CLI arguments');
       if (typeof providerId !== 'string' || providerId.length > 64) fail('Invalid provider');
       let pin;
-      if (providerId) {
+      if (providerId && !config.track) {
         const bin = await locate(id,file,specs.find(([key])=>key===id).slice(2),findAgy);
         pin = (await credentials(id,providerId,bin)).pin;
       }
@@ -171,6 +176,23 @@ export async function cliConfig(action, body, findAgy) {
     return {id,label,detectedPath,path:entry.path || '',model:entry.model || '',args:entry.args || [],providerId:entry.providerId || ''};
   }));
   const result = {activeCli:config.activeCli,clis,routes:config.routes ?? null,images:config.images ?? null};
+  result.capabilities={};
+  for (const entry of clis) {
+    const details=result.capabilities[entry.id]=entry.capabilities={};
+    entry.roleStatus={};
+    for (const role of roleNames) {
+      const route=config.track?.[role==='builder'?'workerRoute':'masterRoute']??config.routes?.[role==='builder'?'worker':'master'];
+      const model=route?.id===entry.id?route.model:entry.model;
+      let row={status:'disabled',model,reason:'Unsupported controlled CLI'};
+      if (controlledClients.includes(entry.id)) {
+        const agent=await subscriptionClient({id:entry.id,model},findAgy);
+        const {status,reason,evidence}=await cliCapability(agent,role);
+        row={status,model:agent.model,reason:reason??'',...(evidence && {evidence})};
+      }
+      details[role]=row;
+      entry.roleStatus[role]=row.status;
+    }
+  }
   if (!config.routes && config.activeCli==='antigravity' && !config.profiles.antigravity?.model) {
     const old = await readSystemSettings();
     const master = old.agyMasterModel || old.agyModel || '';
@@ -205,7 +227,9 @@ async function resolveAgent(config,id,findAgy,override) {
   const profile = config.profiles[id] || {};
   const bin = await locate(id,profile.path,spec.slice(2),findAgy);
   if (!bin) fail(`${spec[1]} 未找到，请检查 CLI 配置 / CLI not found`);
-  const secret = await credentials(id,profile.providerId,bin,profile.pin || '');
+  // Pre-track profiles retain their explicit, pinned legacy binding. New
+  // subscription routes use their native login only.
+  const secret = config.track ? null : await credentials(id,profile.providerId,bin,profile.pin || '');
   const model = override || profile.model || '';
   return {id,bin,model,args:profile.args || [],secret,configuredImages:!!config.images,
     identity:JSON.stringify([id,bin,model,profile.providerId])};
@@ -227,9 +251,172 @@ export function agentInvocation({id,model,args}, prompt) {
     case 'codex': return {args:['exec','--skip-git-repo-check','--sandbox','workspace-write',...modelArgs,'-'],stdin:prompt};
     case 'claude': return {args:['-p','--output-format','text',...modelArgs],stdin:prompt};
     case 'gemini': case 'qwen': case 'cursor': case 'copilot': return {args:[...modelArgs,'-p',prompt]};
+    case 'dsh': return {args:['--headless',...modelArgs],stdin:prompt};
     case 'opencode': return {args:['run',...modelArgs,prompt]};
     case 'custom': return {args:args.map(a=>a.replace(/\{(prompt|model)\}/g,(_,k)=>k==='prompt'?prompt:model)),
       stdin:args.some(a=>a.includes('{prompt}')) ? '' : prompt};
     default: fail('Unknown CLI protocol');
   }
+}
+
+function publicRoute(r,providers) {
+  if(r===null) return null;
+  if(!r || !['cli','api'].includes(r.track) || typeof r.id!=='string' ||
+    Object.keys(r).some(k=>!['track','id','model'].includes(k))) fail('Invalid route');
+  if(r.track==='cli'?!specs.some(([id])=>id===r.id)&&r.id!=='dsh':
+    !providers.some(p=>p.id===r.id && ['dialogue','multimodal'].includes(p.capability))) fail('Invalid route');
+  return {track:r.track,id:r.id,...(r.model!==undefined && {model:checkModel(r.model)})};
+}
+function settings(old,body,providers) {
+  const cfg={...old};
+  for(const k of ['defaultTrack','masterRoute','workerRoute','confirmBeforeProduction','maxCostMicros','projectGroupId'])
+    if(Object.hasOwn(body,k)) cfg[k]=body[k];
+  if(!['api','cli'].includes(cfg.defaultTrack) || typeof cfg.confirmBeforeProduction!=='boolean' ||
+    cfg.maxCostMicros!==null && !(Number.isSafeInteger(cfg.maxCostMicros)&&cfg.maxCostMicros>=0 && cfg.maxCostMicros<=1e12) ||
+    cfg.projectGroupId!==null && (typeof cfg.projectGroupId!=='string'||!/^[\w-]{1,100}$/.test(cfg.projectGroupId)))
+    fail('Invalid track settings');
+  cfg.masterRoute=publicRoute(cfg.masterRoute,providers);
+  cfg.workerRoute=publicRoute(cfg.workerRoute,providers);
+  return cfg;
+}
+function defaultsFor(config,activeLlm) {
+  return config.track??{defaultTrack:config.routes||config.profiles[config.activeCli]||!activeLlm?'cli':'api',masterRoute:null,workerRoute:null,
+    confirmBeforeProduction:true,maxCostMicros:null,projectGroupId:null};
+}
+export async function resolveTracks() {
+  const config=await read(),{activeLlm}=await aiKeys('list');
+  const cfg=defaultsFor(config,activeLlm);
+  const master=cfg.masterRoute??(cfg.defaultTrack==='api'?{track:'api',id:activeLlm}:
+    {track:'cli',id:config.activeCli,...config.routes?.master});
+  const worker=cfg.workerRoute??(master.track==='cli'&&config.routes?.worker?{track:'cli',...config.routes.worker}:master);
+  return {...cfg,explicit:!!config.track,legacyProfile:!config.track && !config.routes && !!config.profiles[config.activeCli],master,worker};
+}
+export async function trackConfig(body) {
+  const group=body.action==='group-template';
+  const execute=async()=>{
+    const config=await read();
+    const {providers,activeLlm}=await aiKeys('list');
+    const old=defaultsFor(config,activeLlm);
+    if(!group && body.op==='get') return {ok:true,...old};
+    if(group && body.op==='export') {
+      const rows=providers.filter(p=>!p.builtin || p.configured || p.enabled || [old.masterRoute?.id,old.workerRoute?.id].includes(p.id));
+      const channels=rows.map(({id,name,capability,protocol,baseUrl,model})=>({id,name,capability,protocol,baseUrl,model}));
+      const {maxCostMicros,...portable}=old;
+      return {ok:true,template:{...portable,channels}};
+    }
+    let next;
+    if(group && body.op==='import') {
+      const t=body.template;
+      if(!Array.isArray(t?.channels)||t.channels.length>128 || /"(?:apiKey|sealed|secret|authorization)"\s*:/i.test(JSON.stringify(t))) fail('Invalid template');
+      const rows=t.channels.map(c=>({...c,id:c.id??c.name}));
+      if(new Set(rows.map(c=>c.id)).size!==rows.length || rows.some(c=>typeof c.id!=='string' || !c.id ||
+        !['name','capability','protocol','baseUrl','model'].every(k=>typeof c[k]==='string'))) fail('Invalid channels');
+      // Sharing settings never imports spending authority.
+      next=settings(old,{masterRoute:null,workerRoute:null,...t,maxCostMicros:null},rows);
+      const ids=await importChannels(rows);
+      for(const route of [next.masterRoute,next.workerRoute]) if(route?.track==='api') route.id=ids.get(route.id);
+    } else if(!group && body.op==='save') next=settings(old,body,providers);
+    else fail('Invalid operation');
+    config.track=next;
+    await atomicWrite(configFile(),JSON.stringify(config,null,2));
+    return {ok:true,...next};
+  };
+  const result=writing.then(execute);
+  writing=result.catch(()=>{});
+  return result;
+}
+
+// Track B never resolves a provider, including when opening a pre-track profile.
+export const controlledClients=['antigravity','codex','claude','gemini','dsh'];
+export async function subscriptionClient(route,findAgy=async()=>'') {
+  guard(controlledClients.includes(route.id),'RUNTIME_INCOMPATIBLE');
+  const config=await read(), profile=config.profiles[route.id]??{};
+  const bin=await locate(route.id,profile.path,specs.find(([id])=>id===route.id).slice(2),findAgy);
+  return {bin,id:route.id,model:checkModel(route.model||profile.model||''),
+    configDigest:digest([config.track??null,profile.path??'',profile.model??'',profile.args??[]])};
+}
+
+export function subscriptionEnvironment(temp,parent=process.env) {
+  const env={TEMP:temp,TMP:temp,TMPDIR:temp};
+  for (const key of ['SYSTEMROOT','WINDIR','USERPROFILE','HOMEDRIVE','HOMEPATH','HOME','APPDATA','LOCALAPPDATA',
+    'XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_RUNTIME_DIR','LANG','LC_ALL','CODEX_HOME','CLAUDE_CONFIG_DIR']) {
+    if (parent[key]) env[key]=parent[key];
+  }
+  env.PATH=[path.dirname(process.execPath),...(win?[path.join(env.SYSTEMROOT||'C:\\Windows','System32')]:['/usr/bin','/bin'])].join(path.delimiter);
+  return env;
+}
+
+const roleNames=['scheduler','builder','audit','blind_audit'];
+const blocked={
+  antigravity:'agy: workspace, built-in commands and additional MCP servers not verified disabled',
+  codex:'codex: read-only sandbox does not prove file reads and command tools unavailable',
+  claude:'claude: hooks, instructions, plugins and tool denial not independently verified',
+  gemini:'gemini: missing actual tool inventory and negative read/write/shell call evidence',
+  dsh:'dsh: headless tool denial and private MCP protocol unverified'
+};
+const proofFields=['nativeLogin','emptySession','noMemory','noPlugins','noHooks','noInstructions','otherMcpOff',
+  'readDenied','searchDenied','writeDenied','shellDenied','browserDenied','cancelledTree','usageBound','modelMatched'];
+function failure(identity,evidence) {
+  const {id,role}=identity;
+  if (!identity.binary) return id+': executable not found';
+  if (!identity.model) return id+': explicit model required';
+  if (!evidence) return blocked[id];
+  if (evidence.key!==identity.key) return 'different client or role';
+  for (const k of proofFields) if (evidence[k]!==true) return id+': '+k+' not verified';
+  const toolRole=['scheduler','builder'].includes(role);
+  const required=role==='scheduler'?MASTER_ACTIONS.map(a=>'master_'+a):role==='builder'?
+    ['worker_get_context','worker_generate_views','worker_run_clay_script','worker_repaint_meshes','worker_submit_assembly']:[];
+  if (!Array.isArray(evidence.inventory) || digest([...evidence.inventory].sort())!==digest(required.sort()) ||
+    (toolRole?evidence.privateRoundTrip!==true || evidence.concurrent!==true:evidence.zeroTools!==true))
+    return id+': actual tool inventory or invocation mismatch';
+  if (!matchesDefinition('uuid',evidence.probeId) || !['blocks','preview'].includes(evidence.vision) ||
+    (evidence.vision==='blocks' && !['claude','antigravity'].includes(id)) || !toolRole && evidence.vision!=='blocks' ||
+    role==='blind_audit' && !evidence.singleBoard) return id+': no verified image channel';
+  return '';
+}
+
+// Only host probes supply observations. Never accept a capability record
+// from an HTTP body, assistant message, or imported profile.
+export async function cliCapability(agent,role,{directory=path.dirname(configFile()),probe}={}) {
+  guard(controlledClients.includes(agent.id) && roleNames.includes(role),'RUNTIME_INCOMPATIBLE');
+  const {workerInvocation}=await import('./scripts/agent-worker-cli.mjs');
+  const mcpBinding=['scheduler','builder'].includes(role)?{command:process.execPath,args:['<bridge>','--stdio']}:null;
+  const template=workerInvocation({...agent,model:'MODEL'},'PROMPT',{role,mcpBinding});
+  let binary=null;
+  if (agent.bin) {
+    const file=await fs.realpath(agent.bin);
+    // Binary identity also pins probes to the configured executable.
+    const hash=createHash('sha256').update(file).update(process.versions.node);
+    for await (const bytes of createReadStream(file)) hash.update(bytes);
+    binary=hash.digest('hex');
+  }
+  const identity={id:agent.id,binary,version:agent.version??null,template:digest([4,template.args,template.stdin,template.systemSettings]),
+    configuration:agent.configDigest??digest({}),model:agent.model??'',role};
+  identity.key=digest(identity);
+  const file=path.join(directory,'cli-capabilities',identity.key+'.json');
+  if (!probe) {
+    try {
+      const saved=JSON.parse(await fs.readFile(file,'utf8'));
+      if (saved.key===identity.key && ['enabled','disabled'].includes(saved.status) &&
+        (saved.status==='disabled' || !failure(identity,saved.evidence))) return saved;
+    } catch (e) { if (e.code!=='ENOENT') throw e; }
+    return {...identity,status:'untested'};
+  }
+  let evidence=null;
+  if (binary && agent.model) {
+    const observed=await Promise.resolve().then(()=>probe(Object.freeze({...identity}))).catch(()=>null);
+    if (observed) {
+      const fields=[...proofFields,'privateRoundTrip','concurrent','zeroTools','singleBoard'];
+      evidence={...Object.fromEntries(fields.map(k=>[k,observed[k]===true])),
+        key:observed.key===identity.key?identity.key:null,
+        inventory:Array.isArray(observed.inventory)?observed.inventory.slice(0,32).map(k=>typeof k==='string' && /^\w{1,64}$/.test(k)?k:'invalid'):null,
+        probeId:matchesDefinition('uuid',observed.probeId)?observed.probeId:null,
+        vision:['blocks','preview'].includes(observed.vision)?observed.vision:'none'};
+    }
+  }
+  const reason=failure(identity,evidence);
+  const row={...identity,status:reason?'disabled':'enabled',reason,evidence};
+  await fs.mkdir(path.dirname(file),{recursive:true,mode:0o700});
+  await atomicWrite(file,JSON.stringify(row));
+  return row;
 }

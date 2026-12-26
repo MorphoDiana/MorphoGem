@@ -2,6 +2,9 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import {randomUUID} from 'node:crypto';
+import {normalizePlacementScale} from './agent-artifacts.mjs';
+import {digest, guard, matchesDefinition, publicError} from './master-schema.mjs';
+import {activeTime, debit, effectiveParallel, reserveBudget, settleBudget} from '../server-master-ledger.mjs';
 import {
   atomicWriteUnlocked,
   atomicWriteWithToken,
@@ -14,7 +17,7 @@ import {
 import {
   attachCleanupErrors,
   checkpoint,
-  collectWorkspaceReferencedCheckpoints,
+  collectProtectedCheckpoints,
   executeTripoStageForBranch,
   meshSourceIssue,
   mirrorPartCheckpoint,
@@ -25,7 +28,7 @@ import {
   withWorkspaceCheckpointLock,
 } from './blender-agent.mjs';
 import {prepareBranch,refinementProgress} from './agent-refinement.mjs';
-import {allMeshStages,listReceipts,MAX_LINEAGE_NODES,modelStages,partStageSequence,readManifest,readReceipt,tripoStages,uuid} from './agent-route.mjs';
+import {bindingKey,boundHead,resolveEffectiveBom,resolveActiveBinding,allMeshStages,listReceipts,MAX_LINEAGE_NODES,modelStages,partStageSequence,readManifest,readReceipt,tripoStages,uuid} from './agent-route.mjs';
 import {TripoPausedError} from './agent-tripo.mjs';
 import {compareQuality,createQualityCache,parseJsonWithBom,qualityIssue,qualityMessage,readAuditRecord,resolveQuality,savePolicy,stageBudget} from './agent-quality.mjs';
 
@@ -75,17 +78,7 @@ async function runPartPoolWithState(parts,limit,work,assertCurrent,shouldRetry,o
   if (tripoPausedError) throw tripoPausedError;
 }
 
-async function findBom(dir,base) {
-  let item = base;
-  const seen = new Set();
-  while (item.stage === 'whole_views' && item.parent && !seen.has(item.id)) {
-    seen.add(item.id);
-    item = await readReceipt(dir,item.parent);
-  }
-  return item.stage === 'bom' ? checkpoint(dir,item.id) : null;
-}
-
-async function readDraftPlacement(folder) {
+export async function readDraftPlacement(folder) {
   const vec3 = v => Array.isArray(v) && v.length === 3 && v.every(n => Number.isFinite(n) && Math.abs(n) <= 10000) ? v : null;
   try {
     const raw = await readManifest(folder,'placement.json');
@@ -94,10 +87,10 @@ async function readDraftPlacement(folder) {
     const rad = vec3(sub?.rotationEulerRad) || vec3(raw?.rotationEulerRad);
     const deg = rad ? rad.map(r => Math.round(r * 180 / Math.PI * 1000) / 1000) : null;
     const rotation = vec3(sub?.rotation) || vec3(sub?.rotation_deg) || vec3(raw?.rotation) || vec3(raw?.rotation_deg) || deg || [0,0,0];
-    const s = sub?.scale ?? raw?.scale;
-    const scale = Number.isFinite(s) && s > 0 && s <= 1000 ? s : 1;
+    const scale = normalizePlacementScale(sub?.scale === undefined ? raw?.scale : sub.scale);
     return {position,rotation,scale};
-  } catch {
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
     return {position:[0,0,0],rotation:[0,0,0],scale:1};
   }
 }
@@ -105,7 +98,7 @@ async function readDraftPlacement(folder) {
 export function mirrorPlacement(placement, axis = 'x') {
   const [x, y, z] = placement?.position || [0, 0, 0];
   const [rx, ry, rz] = placement?.rotation || [0, 0, 0];
-  const scale = Number.isFinite(placement?.scale) && placement.scale > 0 ? placement.scale : 1;
+  const scale = normalizePlacementScale(placement?.scale);
   const neg = n => (Object.is(n, 0) || n === 0 ? 0 : -n);
   const a = String(axis || 'x').toLowerCase();
   if (a === 'y') return {position: [x, neg(y), z], rotation: [neg(rx), ry, neg(rz)], scale};
@@ -125,7 +118,26 @@ async function readViewGate(dir, viewId) {
 const partStages = ['part_design','part_views',...allMeshStages];
 
 // Only follow the active split. A different whole_views revision can share its BOM.
-export async function detectResumableParallelBatch(dir,settings) {
+export async function detectResumableParallelBatch(dir,settings,ctx) {
+  if (ctx?.state) {
+    const s=ctx.state;
+    if (s.forkScope || s.published || !s.plan || s.plan.partIds.length<2) return null;
+    const bom=await resolveEffectiveBom(ctx);
+    const base=s.plan.wholeViews==='required'?(await resolveActiveBinding(ctx,null,'whole_views')).asset:bom;
+    const plans=new Map();
+    for (const partId of s.plan.partIds) {
+      if (bom.parts.find(p=>p.id===partId)?.mirrorOf) continue;
+      const route=s.plan.routes[partId], lineage=[];
+      for (const stage of route) {
+        if (!boundHead(s,partId,stage)?.passed) break;
+        lineage.push((await resolveActiveBinding(ctx,partId,stage)).asset);
+      }
+      const sequence=route.slice(lineage.length);
+      plans.set(partId,{seed:lineage.at(-1)??base,lineage,sequence,alreadyCompleted:!sequence.length});
+    }
+    const snapshot=await readOptionalFileSnapshot(path.join(dir,'selected.json'));
+    return {plans,base,snapshot,ctx};
+  }
   const snapshot = await readOptionalFileSnapshot(path.join(dir,'selected.json'));
   if (!snapshot.exists) return null;
   const selected = parseJsonWithBom(snapshot.bytes);
@@ -141,7 +153,7 @@ export async function detectResumableParallelBatch(dir,settings) {
   }
   if (!root || !['bom','whole_views'].includes(root.stage)) return null;
   const base = await checkpoint(dir,root.id).catch(()=>null);
-  const bom = base && await findBom(dir,base).catch(()=>null);
+  const bom = base && await resolveEffectiveBom({dir,base},base.id).catch(()=>null);
   if (!bom || bom.parts.length < 2) return null;
   const candidates = new Map(bom.parts.filter(p=>!p.mirrorOf).map(p=>[p.id,[]]));
   for (const r of receipts) {
@@ -214,7 +226,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
   const offset = choice?.pathIds?.length || 0;
   if (spec && !spec.jobs[offset]?.partId) return; // still waiting for shared views
   const base = await checkpoint(dir,resume?.base.id || choice.id);
-  const bom = await findBom(dir,base);
+  const bom = await resolveEffectiveBom(resume?.ctx??{dir,base},base.id);
   const ids = spec?.partIds || bom?.parts.map(p=>p.id);
   if (!ids || !ids.length || (!spec && ids.length < 2)) return;
   if (spec && bom) {
@@ -688,10 +700,10 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
     }
   };
 
-  const rollbackMirrorRecord = async (rec, cleanupErrors, candidateIds = null) => {
+  const rollbackMirrorRecord = async (rec, cleanupErrors, {candidateIds, workspaceLocked = false} = {}) => {
     let coordinated = false;
     try {
-      await withWorkspaceCheckpointLock(dir, async () => {
+      const compensate = async () => {
         coordinated = true;
         if (rec.folder) {
           branches.delete(rec.runId);
@@ -703,7 +715,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
           }
         }
         const effectiveCandidates = candidateIds || rec.chain.map(m => m.id);
-        const graphRef = await collectWorkspaceReferencedCheckpoints(dir, effectiveCandidates);
+        const graphRef = await collectProtectedCheckpoints({dir,candidateIds:effectiveCandidates});
         for (let idx = rec.chain.length - 1; idx >= 0; idx--) {
           const m = rec.chain[idx];
           if (graphRef.unverifiable || graphRef.reachable.has(m.id)) {
@@ -716,7 +728,10 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
           const rmErr = await rollbackCheckpointDir(dir, m.id);
           if (rmErr) cleanupErrors.push(rmErr);
         }
-      }, {timeoutMs: 1000});
+      };
+      // The batch catch already holds the workspace lock across all targets.
+      if (workspaceLocked) await compensate();
+      else await withWorkspaceCheckpointLock(dir, compensate, {timeoutMs: 1000});
     } catch (coordErr) {
       cleanupErrors.push(coordErr);
       if (!coordinated) {
@@ -959,7 +974,7 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
           await restoreFileSnapshot(fp, entry, pendingCleanupErrors);
         }
         for (const cm of [...committedMirrors].reverse()) {
-          await rollbackMirrorRecord(cm, pendingCleanupErrors, allBatchMirrorIds);
+          await rollbackMirrorRecord(cm, pendingCleanupErrors, {candidateIds: allBatchMirrorIds, workspaceLocked: true});
         }
       }, {timeoutMs: 1000});
     } catch (coordErr) {
@@ -974,4 +989,202 @@ export async function runParallelParts({dir,draftDir,run,spec,settings,assertCur
     attachCleanupErrors(err, pendingCleanupErrors);
     throw err;
   }
+}
+
+// Master scheduling. State mutations run inside the caller's project transaction.
+// Each dependency is an immutable stage head, never the moving batch revision.
+export const stageKey=bindingKey;
+const bound=boundHead;
+const accepted = (s,id,stage)=>bound(s,id,stage)?.passed;
+function sourceDigest(s,job) {
+  return digest([s.inputVersion,s.planId,s.activeBomId,job.partId,job.stage,job.kind,
+    job.dependencies.map(k=>s.bindings[k] ?? null),s.bindings[stageKey(job.partId,job.stage)] ?? null]);
+}
+
+export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({})}={}) {
+  guard(s.bom.parts.every(p=>p.surfaceType),'ROUTE_INVALID');
+  const jobs=[];
+  function enqueue(partId,stage,dependencies,mirrorOf=null) {
+    const prior=bound(s,partId,stage);
+    const audit=prior && s.audits[prior.id]==='missing';
+    const kind=audit ? 'audit_only' : mirrorOf ? 'mirror' : 'produce';
+    if (!dependencies.every(k=>s.heads[s.bindings[k]]?.passed)) return;
+    const job={jobId:allocate(),operationId:op.operationId,epoch:s.epoch,stage,partId,kind,
+      dependencies,mirrorOf,sourceId:audit ? prior.id : s.bindings[dependencies.at(-1)] ?? s.activeBomId,status:'queued'};
+    job.baseDigest=sourceDigest(s,job);
+    job.upperBound=estimateJob(job);
+    guard(job.upperBound,'BUDGET_EXHAUSTED');
+    jobs.push(job);
+  }
+  const whole=s.plan.wholeViews==='required';
+  if (whole && !accepted(s,null,'whole_views')) enqueue(null,'whole_views',[]);
+  else if (op.phase==='join') enqueue(null,'assembly',s.plan.partIds.map(id=>stageKey(id,s.plan.routes[id].at(-1))));
+  else if (op.phase==='final') enqueue(null,'final',[s.plan.partIds.length>1 ? stageKey(null,'assembly') :
+    stageKey(s.plan.partIds[0],s.plan.routes[s.plan.partIds[0]].at(-1))]);
+  else for (const id of op.partIds) {
+    const route=s.plan.routes[id], i=route.findIndex(stage=>!accepted(s,id,stage));
+    if (i<0) continue;
+    const deps=i ? [stageKey(id,route[i-1])] : whole ? [stageKey(null,'whole_views')] : [];
+    const mirror=s.bom.parts.find(p=>p.id===id).mirrorOf;
+    if (mirror) deps.push(stageKey(mirror,route[i]));
+    enqueue(id,route[i],deps,mirror);
+  }
+  jobs.sort((a,b)=>Number(b.kind==='audit_only')-Number(a.kind==='audit_only'));
+  return jobs.filter(j=>op.until!=='one_stage' || j.stage===jobs[0].stage && j.kind===jobs[0].kind);
+}
+
+function lookup(s,token,status) {
+  const op=s.operations[s.activeOperationId];
+  guard(s.epoch===token.epoch,'STALE_EPOCH');
+  guard(op && op.operationId===token.operationId && op.epoch===s.epoch,'INVALID_STATE');
+  const job=op.jobs.find(j=>j.jobId===token.jobId);
+  guard(job && job.status===status && job.baseDigest===token.baseDigest && sourceDigest(s,job)===token.baseDigest,'LINEAGE_INVALID');
+  return {op,job};
+}
+export function claimJob(s,token,{settings={},availableSlots=8,stageLimit=Infinity,now=performance.now()}={}) {
+  const {op,job}=lookup(s,token,'queued');
+  guard(s.state==='RUNNING' && !op.closed && op.claimed<op.grantedJobs,'INVALID_STATE');
+  guard(job.dependencies.every(k=>s.heads[s.bindings[k]]?.passed),'LINEAGE_INVALID');
+  const {used,limit}=s.meter;
+  guard(used.parallel<effectiveParallel(limit,settings,8) && availableSlots>0,'BUSY');
+  const key=stageKey(job.partId,job.stage)+(job.kind==='audit_only'?':audit':'');
+  const attempts=used.attempts[key] || 0;
+  guard(attempts<Math.min(limit.maxAttemptsPerStage,settings.maxIterations ?? Infinity,stageLimit) &&
+    used.activeMs<limit.maxActiveMs && used.jobs<s.meter.limit.maxJobs,'BUDGET_EXHAUSTED');
+  reserveBudget(s,job.jobId,job.upperBound);
+  debit(s,{jobs:1,parallel:1});
+  used.attempts[key]=attempts+1;
+  op.state='running';
+  op.claimed++;
+  job.status='running';
+  activeTime(s,Math.floor(now),job.jobId,true);
+  return structuredClone(job);
+}
+
+// Only the selected host implementation receives the ticket. No stage loop here.
+export async function executeOneStage(job,executors,context={}) {
+  guard(job.status==='running','INVALID_STATE');
+  const execute=executors[job.kind];
+  try {
+    guard(typeof execute==='function','WORKER_FAILED');
+    return await execute(structuredClone(job),context) || {ok:false,code:'NO_PROGRESS'};
+  } catch (error) {
+    return {ok:false,code:publicError(error).code,unknown:error.code==='OUTCOME_UNKNOWN'};
+  }
+}
+
+export function observeProgress(s,job,result) {
+  const key=stageKey(job.partId,job.stage);
+  const g=s.progress[key] ??= {partId:job.partId,stage:job.stage,seen:[],best:null,stale:0,jobIds:[],tried:[]};
+  if (g.jobIds.includes(job.jobId)) return g;
+  g.jobIds.push(job.jobId);
+  const {score,missing}=result, fingerprint=result.fingerprint ?? result.head?.digest;
+  const fresh=fingerprint && !g.seen.includes(fingerprint), best=g.best;
+  const gain=fresh && (!best || !Number.isFinite(score) || !Number.isFinite(best.score) ||
+    score>best.score+0.1 || (missing!=null && missing<(best.missing ?? Infinity)-0.5));
+  if (fresh) g.seen.push(fingerprint);
+  if (gain) g.best={fingerprint,score:Number.isFinite(score)?score:null,missing:Number.isFinite(missing)?missing:null};
+  g.stale=gain || result.advanced ? 0 : g.stale+1;
+  return g;
+}
+
+export function settleJob(s,token,result,{now=performance.now()}={}) {
+  const {op,job}=lookup(s,token,'running');
+  const head=result.head, audit=job.kind==='audit_only';
+  let code=result.unknown ? 'OUTCOME_UNKNOWN' : !result.ok ? result.code || 'WORKER_FAILED' : null;
+  if (!code && (!head || !matchesDefinition('uuid',head.id) || !matchesDefinition('hash',head.digest) ||
+    head.stage!==job.stage || (head.partId ?? null)!==job.partId || typeof head.passed!=='boolean' ||
+    (audit ? head.id!==job.sourceId || head.digest!==s.heads[job.sourceId]?.digest : !!s.heads[head.id]) ||
+    (job.kind==='mirror' && result.mirroredFrom!==job.sourceId))) code='LINEAGE_INVALID';
+  if (!code && audit && result.missingAudit) code='AUDIT_MISSING';
+  settleBudget(s,job.jobId,result.usage || {},code==='OUTCOME_UNKNOWN');
+  s.meter.used.parallel--;
+  activeTime(s,Math.floor(now),job.jobId,false);
+  const key=stageKey(job.partId,job.stage);
+  if (!code) {
+    const passed=head.passed && !result.missingAudit;
+    s.heads[head.id]={id:head.id,digest:head.digest,stage:job.stage,...(job.partId && {partId:job.partId}),passed};
+    s.audits[head.id]=result.missingAudit ? 'missing' : passed ? 'passed' : 'failed';
+    s.bindings[key]=head.id;
+    if (passed) s.selected[job.partId || 'root']=head.id;
+    op.headIds.push(head.id);
+    job.headId=head.id;
+    if (!result.missingAudit) {
+      const group=observeProgress(s,job,{...result,advanced:passed});
+      if (!passed) code=group.stale>=2 ? 'NO_PROGRESS' : 'QUALITY_FAILED';
+      if (group.stale>=2) { job.stale=group.stale; group.blocked=true; }
+    }
+    if (job.stage==='whole_views' && passed) {
+      op.wholeViews={kind:'WHOLE_VIEWS_READY',bomId:s.activeBomId,viewId:head.id,
+        views:result.views || [],required:result.required || ['front','left','right','back'],
+        conflicts:result.conflicts || [],rulerDigest:result.rulerDigest ?? null};
+      const v=op.wholeViews;
+      v.missing=v.required.filter(role=>!v.views.some(x=>x.role===role));
+      v.gatePassed=!v.missing.length && !v.conflicts.length && result.gatePassed!==false;
+      op.closed=true;
+    }
+  }
+  if (code) {
+    op.closed=true;
+    job.errorCode=code;
+    if (code==='OUTCOME_UNKNOWN') op.unknown=true;
+    if (tripoStages.includes(job.stage) && !audit && job.kind==='produce') op.tripo={
+      kind:'TRIPO_BLOCKED',partId:job.partId,stage:job.stage,sourceId:job.sourceId,
+      step:job.stage==='tripo_mesh'?'generate':'retexture',login:'unknown',effectId:null,
+      requestDigest:job.baseDigest,receipt:op.unknown?'unknown':'not_sent',createdOpId:null,
+      modelId:null,mayCharge:!!op.unknown,canResume:false,...result.tripo,
+    };
+  }
+  job.status=code?'failed':'succeeded';
+  return job;
+}
+
+// No other lane can claim between the failure and this handoff.
+export function evaluateMilestone(s,op,options={}) {
+  if (op.jobs.some(j=>j.status==='running')) return null;
+  if (!op.closed && op.claimed<op.grantedJobs && op.jobs.some(j=>j.status==='queued')) return null;
+  const failed=op.jobs.filter(j=>j.status==='failed');
+  const ids=rows=>[...new Set(rows.map(j=>j.partId).filter(Boolean))];
+  const succeeded=ids(op.jobs.filter(j=>j.status==='succeeded'));
+  const heads=op.headIds.map(id=>s.heads[id]);
+  let evidence;
+  if (op.tripo) evidence=op.tripo;
+  else if (failed.some(j=>!j.stale)) evidence={
+    kind:'BATCH_EXCEPTION',succeeded,failed:ids(failed),unstarted:ids(op.jobs.filter(j=>j.status==='queued')),
+    reusable:succeeded,heads,comparisons:op.comparisons || [],options:['revise','advance','pause'],
+  };
+  else if (failed.length) {
+    const worst=failed.sort((a,b)=>b.stale-a.stale)[0];
+    const g=s.progress[stageKey(worst.partId,worst.stage)];
+    evidence={kind:'STALE',stale:worst.stale,candidates:Object.values(s.heads).filter(h=>h.stage===g.stage && (h.partId??null)===g.partId),
+      comparisons:op.comparisons || [],tried:g.tried,options:['revise','select','pause']};
+  } else if (op.wholeViews) evidence=op.wholeViews;
+  else if (!op.closed) {
+    const complete=s.plan.partIds.every(id=>s.plan.routes[id].every(stage=>accepted(s,id,stage)));
+    if (complete && s.target!=='whole_views') {
+      const components=s.plan.partIds.map(id=>{
+        const p=s.bom.parts.find(p=>p.id===id),head=bound(s,id,s.plan.routes[id].at(-1));
+        return {partId:id,name:p.name,head,source:head.stage,placement:p.placement || {position:[0,0,0]},
+          ...(p.mirrorOf && {mirrorOf:p.mirrorOf}),faces:0,quadRatio:null};
+      });
+      const single=components.length===1,assembly=bound(s,null,'assembly'),final=bound(s,null,'final');
+      const source=single ? components[0].head : assembly;
+      const base={kind:'DELIVERY_READY',components,target:s.target,scope:single?'single':
+        components.length===s.bom.parts.length?'whole':'partial',renders:[],faces:null,quadRatio:null,defects:[],pending:[],checks:[]};
+      if (!single && !assembly?.passed && ['assembly','final'].includes(s.target)) {
+        evidence={...base,phase:'join',expectedPartIds:s.plan.partIds,joinDigest:digest(components)};
+      } else if (s.target==='final' && !final?.passed) evidence={...base,phase:'final',source};
+      else evidence={...base,phase:'publish',candidate:final || source || components[0].head,projectDigest:options.projectDigest ?? s.inputDigest};
+    } else if (op.until==='next_milestone' && op.claimed<op.grantedJobs) {
+      const next=compileJobs(s,op,options);
+      if (next.length) { op.jobs.push(...next); return null; }
+    }
+  }
+  op.closed=true;
+  op.state=op.unknown?'unknown':failed.length?'failed':s.pauseMode?'cancelled':'succeeded';
+  if (failed.length) op.errorCode=failed[0].errorCode;
+  s.activeOperationId=null;
+  if (failed.some(j=>j.stale>=4)) s.pauseMode='drain';
+  s.state=op.unknown?'RECOVERING':s.pauseMode?'PAUSED':evidence?'DECISION':'READY';
+  return {evidence,reasons:[...new Set(failed.map(j=>j.errorCode))]};
 }

@@ -701,7 +701,7 @@ export function renderProportionMannequinRgba(rawSpec, {
  */
 export function drawProportionMannequinToCanvas(canvas, rawSpec, opts = {}) {
   if (!canvas) return;
-  const sz = opts.size || canvas.width || 512;
+  const sz = Math.max(160, Math.min(2048, Math.round(opts.size || canvas.width || 512)));
   if (canvas.width !== sz) canvas.width = sz;
   if (canvas.height !== sz) canvas.height = sz;
   const rgba = renderProportionMannequinRgba(rawSpec, {...opts, size: sz});

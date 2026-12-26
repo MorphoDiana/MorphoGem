@@ -1,43 +1,18 @@
 import {randomUUID} from 'node:crypto';
-import {open, readFile, realpath, rename, rm, stat} from 'node:fs/promises';
+import {readFile} from 'node:fs/promises';
 import path from 'node:path';
-import {setTimeout as sleep} from 'node:timers/promises';
+import {withProjectTransaction,stagePublication,commitPublication,clearPublication,deterministicId,
+  fileState,syncReplace,assertActiveWorkspace,assertProjectWritable,recoverPublicationBarrier} from '../server-project-tx.mjs';
 import {checkFBX, inspectImage, sha256, unzip, validateProject, zipStoreBytes} from '../public/mgem-project.mjs';
 import {autoLayoutNodeGraph, connectPorts, createNode, nodeInputStamp, registerGraphDocument} from '../public/node-graph.mjs';
 import {allMeshStages, partKey} from './agent-route.mjs';
 
-async function acquire(lockPath) {
-  const deadline = Date.now() + 30000;
-  for (;;) {
-    try {
-      return await open(lockPath, 'wx');
-    } catch (err) {
-      if (err.code !== 'EEXIST' || Date.now() >= deadline) throw err;
-      await sleep(50);
-    }
-  }
-}
-
-async function replaceProject(file, original, bytes) {
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  const handle = await open(tmp, 'wx', (await stat(file)).mode);
-  try {
-    try {
-      await handle.writeFile(bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    // Other editors do not necessarily participate in the publisher lock.
-    if (!(await readFile(file)).equals(original)) throw Error('Project changed during Agent publication; retry.');
-    await rename(tmp, file);
-  } finally {
-    await rm(tmp, {force: true});
-  }
-}
+// Builders only read sources. All IDs are fixed before the intent becomes durable.
+export const buildAgentAsset=(file,options)=>publishAgentAsset(file,{...options,buildOnly:true});
+export const buildUnifiedParts=(file,options)=>publishUnifiedPartsToGraph(file,{...options,buildOnly:true});
 
 /** Publish a new selectable version on the preview node identified by the Agent asset id. */
-export async function publishAgentAsset(projectPath, {id, stage, faces, topology, topologyStats, expectedProject, assertCurrent, fbxPath, scriptPath, previewPath, score = null, texturePaths, reviewPaths = [], checkpointId, parent, partId, partName, parents}) {
+export async function publishAgentAsset(projectPath, {id, stage, faces, topology, topologyStats, expectedProject, assertCurrent, fbxPath, scriptPath, previewPath, score = null, texturePaths, reviewPaths = [], checkpointId, parent, partId, partName, parents,...scope}) {
   if (typeof id !== 'string' || !id.trim()) throw Error('Agent asset id is required.');
   if (!['clay', 'coloring', 'material', 'assembly', 'final', 'lowpoly'].includes(stage)) throw Error('Invalid Agent stage.');
   if (score !== null && !Number.isFinite(score)) throw Error('Invalid Agent score.');
@@ -45,7 +20,7 @@ export async function publishAgentAsset(projectPath, {id, stage, faces, topology
   if (!Array.isArray(texturePaths) || texturePaths.some(p => typeof p !== 'string' || !path.isAbsolute(p))) {
     throw Error('texturePaths must contain absolute paths.');
   }
-  return updateProject(projectPath, {expectedProject,assertCurrent}, async (project,add) => {
+  return updateProject(projectPath, {...scope,expectedProject,assertCurrent}, async (project,add,allocate) => {
     const mesh = await add(fbxPath, 'mesh');
     const script = await add(scriptPath, 'script');
     const previewImage = previewPath ? await add(previewPath, 'preview') : null;
@@ -60,7 +35,7 @@ export async function publishAgentAsset(projectPath, {id, stage, faces, topology
       nodes.push(node);
     }
     const version = (node.data.candidates?.length ?? 0) + 1;
-    const candidate = {...mesh, id: randomUUID(), version, stage, faces, score, resources, script, previewImage, reviewImages,
+    const candidate = {...mesh, id: allocate('preview',partId||id,checkpointId||mesh.sha256), version, stage, faces, score, resources, script, previewImage, reviewImages,
       ...(topology && {topology}), ...(topologyStats && {topologyStats}),
       ...(checkpointId ? {checkpointId, parentCheckpointId:parent || null, parentCheckpointIds:parents, partId, partName} : {})};
     node.params.title = `Agent · ${id} · ${stage} · v${version}${score === null ? '' : ` · ${score}`}`;
@@ -83,12 +58,39 @@ async function addTextures(paths,add) {
   return resources;
 }
 
-async function updateProject(projectPath,{expectedProject,assertCurrent,reuseDocuments},update) {
-  const file = await realpath(projectPath);
-  const lockPath = `${file}.agent-projection.lock`;
-  const lock = await acquire(lockPath);
-  try {
-    const original = await readFile(file);
+async function updateProject(projectPath,options,update) {
+  const {expectedProject,assertCurrent,reuseDocuments,buildOnly,taskId=randomUUID(),operationId=randomUUID()}=options;
+  const file=path.resolve(projectPath);
+  if (!buildOnly) return withProjectTransaction({projectDir:path.dirname(file),recovery:true},async tx=>{
+    await recoverPublicationBarrier(tx);
+    assertProjectWritable(tx.root);
+    const built=await updateProject(file,{...options,buildOnly:true,taskId,operationId},update);
+    if (options.selection) {
+      const {file:selection,base}=options.selection;
+      const live=fileState(selection);
+      if (live.hash!==base.hash || live.identity!==base.identity) throw Error('Stale Agent selection');
+    }
+    if (options.workspaceDir) assertActiveWorkspace(tx,options.workspaceDir,built.projectId);
+    assertCurrent?.();
+    const intent=stagePublication(tx,{taskId,operationId,...built,evidence:options.evidence??null});
+    const journal=path.join(tx.root,path.dirname(intent.files[0].ref),'publication.json');
+    syncReplace(journal,JSON.stringify({type:'PublishIntent',intent}));
+    const published=await commitPublication(tx,intent,{assertCurrent});
+    syncReplace(journal,JSON.stringify({type:'Published',intent,published}));
+    clearPublication(tx,intent);
+    return built.result;
+  });
+    const previous=options.unified?.parts?.length ? await buildUnifiedParts(file,{
+      ...options.unified,taskId,operationId,at:options.at,expectedDigest:options.expectedDigest,
+    }) : null;
+    const base=previous?.archive.base??fileState(file),original=previous?.archive.bytes??base.bytes;
+    if (options.expectedDigest && options.expectedDigest!==base.hash) throw Error('Project changed during Agent publication');
+    const mapping=previous?.mapping??[];
+    function allocate(purpose,component,checkpointId) {
+      const id=deterministicId([taskId,operationId,purpose,component,checkpointId]);
+      mapping.push({purpose,component,checkpointId,id});
+      return id;
+    }
     if (expectedProject && !original.equals(expectedProject)) throw Error('工程已变更，未写入低模 / Project changed, low model not published');
     // Preserve unlisted ZIP entries and transient fields that packProject normalizes.
     const entries = await unzip(original);
@@ -119,8 +121,9 @@ async function updateProject(projectPath,{expectedProject,assertCurrent,reuseDoc
       if (kind === 'texture' && filename !== doc.filename) throw Error(`Unsupported texture filename: ${filename}`);
       return doc;
     };
-    const result = await update(project,add);
-    project.updatedAt = new Date().toISOString();
+    const result = await update(project,add,allocate);
+    for (const item of mapping) item.nodeId=project.nodeGraph.nodes.find(n=>n.data?.selectedId===item.id)?.id??null;
+    project.updatedAt = options.at ?? new Date().toISOString();
     validateProject(structuredClone(project));
     for (const [key, bytes] of additions) entries[key] = bytes;
     entries['project.json'] = Buffer.from(JSON.stringify(project, null, 2));
@@ -130,12 +133,8 @@ async function updateProject(projectPath,{expectedProject,assertCurrent,reuseDoc
       throw Error('Agent publication exceeds .mgem archive limits.');
     }
     assertCurrent?.();
-    await replaceProject(file, original, zipStoreBytes(entries));
-    return result;
-  } finally {
-    await lock.close();
-    await rm(lockPath, {force: true});
-  }
+    return {archive:{file,base:{hash:base.hash,identity:base.identity},bytes:Buffer.from(zipStoreBytes(entries))},
+      projections:options.projections??[],mapping,projectId:project.id,result};
 }
 
 function placementFor(value = {}) {
@@ -147,9 +146,9 @@ function placementFor(value = {}) {
 }
 
 /** Parts are mesh checkpoints with optional view paths and a source clay checkpoint. */
-export async function publishUnifiedPartsToGraph(projectPath, {parts,wholeViews,placements,targetHeight,assertCurrent}) {
+export async function publishUnifiedPartsToGraph(projectPath, {parts,wholeViews,placements,targetHeight,assertCurrent,...scope}) {
   if (!Array.isArray(parts) || !parts.length || parts.length > 64) throw Error('Expected 1–64 parts');
-  return updateProject(projectPath,{assertCurrent,reuseDocuments:true},async (project,add) => {
+  return updateProject(projectPath,{...scope,assertCurrent,reuseDocuments:true},async (project,add,allocate) => {
     const graph = project.nodeGraph;
     const upsert = (type,partId) => {
       let node = graph.nodes.find(n => n.type === type && n.data?.unifiedPartId === partId);
@@ -208,7 +207,7 @@ export async function publishUnifiedPartsToGraph(projectPath, {parts,wholeViews,
         const mesh = await add(source.fbxPath,'mesh');
         if (source.sha256 && source.sha256 !== mesh.sha256) throw Error('Checkpoint FBX changed');
         const resources = await addTextures(source.texturePaths ?? [],add);
-        const candidate = {...mesh,id:node.data.selectedId || randomUUID(),name,partId,stage:meshStage,
+        const candidate = {...mesh,id:allocate(meshStage,partId,source.id||mesh.sha256),name,partId,stage:meshStage,
           checkpointId:source.id,faces:source.faces,resources,tripoModelId:source.tripoModelId,
           normalization:source.normalization ?? {scale:1,offset:[0,0,0],height,autoFit:true}};
         node.data.candidates = [candidate];

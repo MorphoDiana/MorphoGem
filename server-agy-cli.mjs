@@ -7,17 +7,27 @@ import {tmpdir} from 'node:os';
 import {spawn, execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
-import {sameOrigin, atomicWrite, readSystemSettings} from './server-blender.mjs';
+import {sameOrigin, atomicWrite, readSystemSettings,productionHealth} from './server-blender.mjs';
 import {unpackProject} from './public/mgem-project.mjs';
 import {projectSettings} from './public/agent-model-settings.mjs';
-import {TripoPausedError} from './scripts/agent-tripo.mjs';
-import {createBlenderRun,agentWorkspaceKey,exportAgentCheckpoints} from './server-blender-agent.mjs';
+import {bindingContext,withProjectTransaction} from './server-project-tx.mjs';
+import {createProjectSkills} from './server-project-skills.mjs';
+import {loadAllMods} from './server-mods.mjs';
+import {createMasterLedger} from './server-master-ledger.mjs';
+import {createMasterController,reserveApiEffect,recoverProjectPublication} from './server-master-controller.mjs';
+import {apiProduction,renderAuditViews} from './scripts/agent-studio-workers.mjs';
+import {productionImageChannel} from './scripts/agent-image.mjs';
+import {createRouteRuntime,runApiAudit,createPreviewStore,imageInfo} from './server-agent-runtime.mjs';
+import {guard,digest,publicError,parseFrame,matchesDefinition,MASTER_ERROR_CODES} from './scripts/master-schema.mjs';
+import {detectResumableParallelBatch} from './scripts/agent-parallel.mjs';
+import {TripoPausedError,ensureTripoReady} from './scripts/agent-tripo.mjs';
+import {createMasterBackend,createBlenderRun,agentWorkspace,exportAgentCheckpoints} from './server-blender-agent.mjs';
 import {parseSchedulerAction,normalizeExportOptions,sendExportDownload} from './scripts/agent-export.mjs';
 import {workerInvocation} from './scripts/agent-worker-cli.mjs';
-import {createStudioWorkers} from './scripts/agent-studio-workers.mjs';
+
 import {deriveLowPoly} from './scripts/agent-model-plan.mjs';
 import {readAgentTrace,readAgentTraceImage,readAgentTraceModel} from './server-agent-trace.mjs';
-import {activeAgent, agentEnvironment, agentInvocation, agyProfilePath} from './server-agent-config.mjs';
+import {resolveTracks,activeAgent, agentEnvironment, agentInvocation, agyProfilePath} from './server-agent-config.mjs';
 import {
   AGY_MASTER_SESSION_META,
   AGY_STAGE_IDS,
@@ -426,7 +436,486 @@ async function readBodyBuffer(req, maxBytes = 1536 * 1024 * 1024) {
 
 const MAX_DISPATCH_HISTORY = 50;
 
-export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, getServerOrigin = null, onTaskFinished, callTripo} = {}) {
+const defaultBudget={maxDecisionTurns:12,maxModelRequests:96,maxToolCalls:256,maxJobs:128,maxParallel:4,
+  maxAttemptsPerStage:5,maxTokens:200000,maxImages:256,maxTripoCalls:64,maxCostMicros:10000000,maxActiveMs:3600000};
+const routeProfile=tracks=>digest([tracks.master,tracks.worker]);
+
+// Old UI tasks recorded false for a blank cap as well as for an explicit
+// refusal. Only recognize the original, unqualified UI creation event.
+function defaultApiMessage(saved) {
+  if (saved?.track!=='api' || saved.forkScope || saved.policy?.feeAuthorized!==false) return false;
+  const events=saved.trustedEvents;
+  const ids=Object.keys(saved.messages??{});
+  if (!ids.length || !ids.every(id=>Number.isSafeInteger(events?.[id]?.answer?.seq))) return false;
+  const first=ids.reduce((a,b)=>events[a].answer.seq<events[b].answer.seq?a:b);
+  const {text:message,locale}=saved.messages[first];
+  const body={type:'UserMessageReceived',message,eventId:first};
+  return [digest(body),digest({...body,locale})].includes(events[first].hash);
+}
+const uiActions=['status','inspect','pause','export','skill'];
+const isUuid=x=>matchesDefinition('uuid',x);
+function only(obj,names) {
+  guard(obj && typeof obj==='object' && !Array.isArray(obj) && Object.keys(obj).every(k=>names.includes(k)));
+}
+function safeUi(value) {
+  if (Array.isArray(value)) return value.map(safeUi);
+  if (value && typeof value==='object') return Object.fromEntries(Object.entries(value)
+    .filter(([k])=>!/(?:proof|stack|apiKey|password|authorization|secret|token$|filePath|folder|rawResponse)/i.test(k))
+    .map(([k,v])=>[k,safeUi(v)]));
+  return typeof value==='string' && /[a-z]:[\\/]|\\\\|(?:^|\s)\/(?:home|tmp|users|var|mnt|root|private|etc|opt)\/|sk-[\w-]{8,}|Bearer\s|(?:key|secret|password)\s*[:=]|\n\s*at\s/i.test(value)?'[redacted]':value;
+}
+export function legacyMasterProposal(text,s,{enabled=false}={}) {
+  if (!enabled) return null;
+  const matches=[...text.matchAll(/<!--\s*MORPHOGEM_(DISPATCH|ACTION|WAITING_USER|GOAL_COMPLETE)\b/g)];
+  if (!matches.length) return null;
+  guard(matches.length===1 && !text.includes('MORPHOGEM_GOAL_COMPLETE'));
+  const kind=matches[0][1];
+  const marker=text.slice(matches[0].index);
+  if (kind==='ACTION') {
+    const json=/^<!--\s*MORPHOGEM_ACTION\s+([\s\S]*?)\s*-->\s*$/.exec(marker);
+    guard(json);
+    parseFrame(json[1]);
+  } else guard(/^<!--\s*MORPHOGEM_(?:DISPATCH|WAITING_USER)\s*-->\s*$/.test(marker));
+  if (kind==='WAITING_USER') return {action:'pause',args:{mode:'drain',reason:'Waiting for user'}};
+  if (kind==='DISPATCH') {
+    guard(s.planId && s.intent==='production' && !s.userGate && (!s.pendingDecision ||
+      s.pendingDecision.allowed.includes('advance')),'APPROVAL_REQUIRED');
+    return {action:'advance',args:{planId:s.planId,until:'one_stage',maxJobs:1,
+      ...(s.pendingDecision && {decisionId:s.pendingDecision.decisionId})}};
+  }
+  const parsed=parseSchedulerAction(text);
+  guard(parsed);
+  const {type,...args}=parsed;
+  if (args.mode==='ids') for (const k of ['count','dedupeByPart','stages','partIds']) delete args[k];
+  return {action:'export',args};
+}
+
+export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
+  const tasks=new Map(),streams=new Set(),current=new Map();
+  const invalidated=task=>task.projectPath!==active()?.path || task.projectId!==active()?.id;
+  const active=()=>sessionMgr.getState().active;
+  const key=a=>JSON.stringify([a?.path,a?.id]);
+  const check=a=>guard(a?.id && a.path && key(active())===key(a),'SCOPE_DENIED');
+  const inputsOf=w=>w.images.map((row,i)=>({inputId:'input-'+i,bytes:row.data,role:row.role??'proportion_ruler_guide',
+    label:row.label??'',primary:!!row.primary,view:row.view??'image'}));
+  function send(stream,payload) {
+    if (stream.key!==key(active())) return stream.res.end();
+    if (stream.taskId && stream.taskId!==payload.taskId) return;
+    if (!stream.taskId) stream.taskId=payload.taskId;
+    if (stream.buffer) return stream.buffer.push(payload);
+    if (payload.seq<=stream.after) return;
+    stream.after=payload.seq;
+    stream.res.write('id: '+payload.seq+'\ndata: '+JSON.stringify({event:'master-event',...payload})+'\n\n');
+  }
+  function onEntry(a,frame) {
+    if (key(a)!==key(active())) return;
+    frame=safeUi(frame);
+    broadcast?.('master-event',frame);
+    for (const stream of streams) send(stream,frame);
+  }
+  async function open(a,taskId,create) {
+    check(a);
+    const projectDir=path.dirname(a.path),root=path.join(projectDir,'work','master');
+    const projectId=a.id;
+    if (await recoverProjectPublication(a.path,projectId))
+      await sessionMgr.syncActiveFromDiskIfChanged?.({broadcast:true,force:true});
+    check(a);
+    let saved;
+    if (taskId!==undefined) guard(isUuid(taskId));
+    taskId??=current.get(key(a));
+    const tracks=await resolveTracks();
+    // A cap change must not switch runtimes, bump the epoch or enqueue a turn.
+    const profileId=routeProfile(tracks);
+    const prior=tasks.get(key(a)+taskId);
+    if (prior) {
+      let s=await prior.controller.ledger.state();
+      if (s.state==='RECOVERING' && !s.activeOperationId &&
+        Object.values(s.externalEffects).some(e=>e.status==='unknown' && e.createdOpId))
+        s=await prior.controller.recover();
+      const w=await prior.refresh();
+      if (['COMPLETED','FAILED'].includes(s.state)) return prior;
+      if (prior.profileId===profileId && (prior.runtime || !create)) {
+        if (['READY','DECISION','PAUSED'].includes(s.state) && s.bom && s.plan && !s.forkScope && !s.activeOperationId && !s.userGate &&
+          w.inputDigest===s.inputDigest && w.settings.hardSurfaceColoring!==s.settings.hardSurfaceColoring &&
+          digest({...s.settings,hardSurfaceColoring:w.settings.hardSurfaceColoring})===digest(w.settings))
+          await prior.controller.changeColoring(w.settings.hardSurfaceColoring);
+        return prior;
+      }
+      await prior.controller.retire(prior.runtime);
+      tasks.delete(key(a)+taskId);
+    }
+    const candidates=[];
+    const dirs=await fs.readdir(root,{withFileTypes:true}).catch(e=>{if(e.code!=='ENOENT') throw e;return [];});
+    for (const d of dirs) {
+      if (!d.isDirectory() || !isUuid(d.name) || taskId && d.name!==taskId) continue;
+      const log=path.join(root,d.name,'master-ledger.jsonl');
+      const stat=await fs.lstat(log).catch(e=>{if(e.code!=='ENOENT') throw e;});
+      if (!stat) continue;
+      guard(stat.isFile() && stat.nlink===1,'LEDGER_CORRUPT');
+      const s=await createMasterLedger({projectDir,projectId,taskId:d.name,existingOnly:true}).state();
+      guard(s.errorCode!=='LEDGER_CORRUPT','LEDGER_CORRUPT');
+      candidates.push({s,at:Date.parse(s.createdAt)||stat.birthtimeMs});
+    }
+    saved=candidates.sort((x,y)=>y.at-x.at)[0]?.s;
+    if (!saved && taskId) guard(false,'NOT_FOUND');
+    if (!saved && !create) return null;
+    const w=await agentWorkspace(a.path,{initialize:!saved});
+    check(a);
+    guard(w.projectId===projectId,'SCOPE_DENIED');
+    taskId=saved?.taskId??crypto.randomUUID();
+    const managed=!options.runtimeFactory && !options.runtime;
+    const api=managed && tracks.master.track==='api';
+    const budget=structuredClone(saved?.meter.limit??create?.budget??defaultBudget);
+    // A zero host cap is reversible. A zero task budget or plan limit is not.
+    if(!saved && tracks.maxCostMicros>0)
+      budget.maxCostMicros=Math.min(create?.budget?.maxCostMicros??tracks.maxCostMicros,tracks.maxCostMicros);
+    guard(matchesDefinition('budget',budget));
+    const policy=saved?.policy??{allowExport:true,allowVetoed:true,confirmBeforeProduction:create?.confirmBeforeProduction??(managed && tracks.confirmBeforeProduction),
+      feeAuthorized:create?.feeAuthorized??(api && budget.maxCostMicros>0),intent:create?.intent??'production'};
+    const ctx={projectId,taskId,projectDir,projectPath:a.path};
+    const route=r=>r.track==='cli'?r:{track:'api',providerId:r.id,model:r.model};
+    const assertRoute=async()=>{
+      const live=await resolveTracks();
+      guard(profileId===routeProfile(live),'SCOPE_DENIED');
+    };
+    const runtimeOptions={findAgy:findAgyCliExecutable,...options.runtimeOptions,reserve:reserveApiEffect,assertRoute};
+    let runtime=await (options.runtimeFactory?.(ctx)??options.runtime??(managed?
+      createRouteRuntime({...route(tracks.master),role:'scheduler'},runtimeOptions).catch(e=>{
+        if(api) throw e;
+        return null;
+      }):null));
+    let incompatible;
+    const caps=runtime?await Promise.resolve().then(()=>runtime.capabilities()).catch(e=>{
+      if (e.status==='disabled') incompatible=e.message;
+      return null;
+    }):null;
+    if (!caps && runtime) {await runtime.close();runtime=null;}
+    const summary={...(incompatible && {reason:incompatible}),track:caps?.track??tracks.master.track,
+      cli:tracks.master.track==='cli'?tracks.master.id:null,model:caps?.model??null,visionTested:caps?.vision?.tested===true,
+      isolationLevel:options.isolationLevel??'unavailable',projectGroupId:options.projectGroupId??tracks.projectGroupId};
+    let latest=w;
+    const inputs=inputsOf(w);
+    const referenceBlocks=()=>latest.images.filter(i=>i.primary).slice(0,1).map(i=>imageBlock(i.data));
+    const managedWorker=managed && !!runtime;
+    const workerOptions={...ctx,route:route(tracks.worker),assertCurrent:()=>check(a),
+      references:referenceBlocks,runtimeOptions,callTripo:options.callTripo};
+    const executors=typeof options.executors==='function'?options.executors(workerOptions):
+      options.executors??(managedWorker?apiProduction(workerOptions):{});
+    const review=options.review??(managedWorker?{capabilities:caps,renderViews:renderAuditViews,invoke:(request,signal)=>runApiAudit(route(tracks.master),
+      request,signal,runtimeOptions)}:null);
+    const backend=createMasterBackend({projectPath:a.path,assertCurrent:()=>check(a),executors,review,referenceBlocks});
+    const skillStore=createProjectSkills({...ctx,projectGroupId:w.projectGroupId??summary.projectGroupId,
+      mods:(await loadAllMods()).mods});
+    summary.projectGroupId=skillStore.current();
+    const controller=createMasterController({...ctx,...backend,skillStore,
+      queryEffect:options.queryEffect??(options.callTripo && (e=>options.callTripo('query_effect',
+        {effectId:e.effectId,createdOpId:e.createdOpId,step:e.step}))),proportionSpec:w.proportionSpec,assetCategory:w.assetCategory,
+      ...(managedWorker && {accountApi:true,workerTrack:tracks.worker.track,prepareTicket:(job,s)=>{
+        if(job.partId) job.part=s.bom.parts.find(p=>p.id===job.partId);
+        if(job.stage==='coloring' && job.refineFrom && s.forkScope?.sequence[0]==='coloring') {
+          job.localRepaint=true;
+          job.roles=['front','left','right','back'];
+        }
+        if(job.kind==='mirror') job.parentId=s.bindings[job.dependencies.at(-2)]??s.activeBomId;
+        if(job.stage==='part_design') job.roles=['design'];
+        if(['whole_views','part_views'].includes(job.stage)) job.roles=['front','left','right','back'];
+      },estimateJob:j=>{
+        if(j.stage.startsWith('tripo_') && j.kind==='produce') return {tripoCalls:6};
+        if(j.kind==='audit_only') return {...backend.estimateJob(j),tokens:98304};
+        if(j.kind!=='produce') return backend.estimateJob(j);
+        if(['material','final'].includes(j.stage)) return {};
+        const images=j.stage==='coloring'?12:j.stage==='part_design'?1:j.stage.endsWith('views')?4:0;
+        return {modelRequests:images+4,images:images+24,tokens:131072,toolCalls:8};
+      }}),
+      ...(options.estimateJob && {estimateJob:options.estimateJob}),
+      inputs,track:summary.track,runtimeProfileId:profileId,settings:saved?.settings??w.settings,policy,budget,
+      liveCostLimit:managed?async ()=>(await resolveTracks()).maxCostMicros:undefined,
+      defaultApiFees:api && defaultApiMessage(saved),
+      workspaceKey:w.workspaceKey,inputVersion:w.inputVersion,inputDigest:w.inputDigest,semanticDigest:w.semanticDigest,stamp:w.stamp,
+      resolveInputs:hash=>latest.inputDigest===hash?inputsOf(latest):[],
+      authorize:()=>key(a)===key(active()),onEntry:frame=>onEntry(a,frame),skills:options.skills,
+      modelUpperBound:options.modelUpperBound??(managed && !api?s=>({tokens:Math.min(32768,
+        Math.max(0,s.meter.limit.maxTokens-s.meter.used.tokens-s.meter.reserved.tokens)),costMicros:0}):undefined),estimatePlan:options.estimatePlan,
+      checkDispatch:managedWorker?async jobs=>{
+        if(jobs.some(j=>j.kind==='produce' && ['part_design','whole_views','part_views'].includes(j.stage)))
+          await productionImageChannel();
+      }:undefined,
+      preflight:async s=>{
+        if(managedWorker) {
+          if (tracks.master.track==='cli' && !options.review) for (const role of ['audit','blind_audit']) {
+            const audit=await createRouteRuntime({...route(tracks.master),role},runtimeOptions);
+            try { guard((await audit.capabilities()).vision.tested,'VISION_REQUIRED'); }
+            finally { await audit.close(); }
+          }
+          const health=await productionHealth();
+          summary.isolationLevel=health.isolationLevel;
+          guard(health.productionReady,health.code);
+          if((await runtime.capabilities()).vision?.tested!==true) guard(false,'VISION_REQUIRED');
+          if(managedWorker && !options.executors) {
+            const worker=await createRouteRuntime({...route(tracks.worker),role:'builder'},runtimeOptions);
+            try { guard((await worker.capabilities()).tools,'RUNTIME_INCOMPATIBLE'); }
+            finally { await worker.close(); }
+          }
+        }
+        const now=await runtime?.capabilities();
+        guard(now?.vision?.tested && now.vision.input!=='none','VISION_REQUIRED');
+        guard(executors?.produce && review,'RUNTIME_INCOMPATIBLE');
+        return true;
+      },
+    });
+    if (saved) {
+      // Earlier hosts included the fee cap in the profile fingerprint.
+      const sameRoute=saved.runtimeProfileId===profileId || [null,0,tracks.maxCostMicros,saved.meter.limit.maxCostMicros]
+        .some(cap=>saved.runtimeProfileId===digest([tracks.master,tracks.worker,cap]));
+      const changed=saved.runtimeProfileId?!sameRoute:saved.track!==summary.track;
+      const recovered=changed && runtime && !['COMPLETED','FAILED'].includes(saved.state)?
+        await controller.switchRuntime(runtime,{profileId}):await controller.recover();
+      guard(digest(policy)===recovered.policyDigest && digest(saved.settings??w.settings)===recovered.settingsDigest,'LEDGER_CORRUPT');
+      if (recovered.bom && recovered.plan && !recovered.forkScope && !recovered.userGate &&
+        ['READY','DECISION','PAUSED'].includes(recovered.state) && recovered.inputDigest===w.inputDigest &&
+        recovered.settings.hardSurfaceColoring!==w.settings.hardSurfaceColoring &&
+        digest({...recovered.settings,hardSurfaceColoring:w.settings.hardSurfaceColoring})===digest(w.settings))
+        await controller.changeColoring(w.settings.hardSurfaceColoring);
+    }
+    const task={...ctx,profileId,controller,summary,runtime,async refresh(){latest=await agentWorkspace(a.path);check(a);return latest;}};
+    tasks.set(key(a)+taskId,task);
+    if (!current.has(key(a)) || !saved) current.set(key(a),taskId);
+    if (saved) {
+      const state=await controller.ledger.state();
+      if (!['COMPLETED','FAILED','RECOVERING'].includes(state.state) && state.observedDigest!==w.inputDigest)
+        await controller.deliverTrustedEvent({...ctxFor(task,state),source:'host'},{type:'InputChangeObserved',
+          eventId:crypto.randomUUID(),expectedRevision:state.revision,observedDigest:w.inputDigest});
+      else if (state.wakeQueue.some(w=>w.status==='pending')) kick(task);
+    }
+    return task;
+  }
+  function imageBlock(data) {
+    const info=imageInfo(data);
+    const store=createPreviewStore(),scope={role:'audit',epoch:0,inputVersion:crypto.randomUUID()};
+    return store.resolve(scope,'reference',store.issue(scope,'reference',data,info.sha256));
+  }
+  function start(task,context={}) {
+    const {controller,runtime}=task;
+    if (!runtime) {
+      task.summary.lastError='RUNTIME_INCOMPATIBLE';
+      return controller.ledger.state();
+    }
+    guard(!invalidated(task),'SCOPE_DENIED');
+    if (options.legacyAdapter===true) context.legacyAdapter=(text,s)=>legacyMasterProposal(text,s,{enabled:true});
+    return controller.wake(runtime,context).then(async s=>{
+      if (s.state==='COMPLETED') await sessionMgr.syncActiveFromDiskIfChanged?.({broadcast:true});
+      return s;
+    });
+  }
+  function kick(task) {
+    setImmediate(()=>start(task).catch(e=>{task.summary.lastError=publicError(e).code;}));
+  }
+  const ctxFor=(task,s)=>({source:'ui',trusted:true,role:'scheduler',turnId:crypto.randomUUID(),epoch:s.epoch,
+    projectId:task.projectId,taskId:task.taskId,allowedActions:uiActions});
+  async function post(a,body,auto=true) {
+    const {type,taskId,eventId=crypto.randomUUID()}=body;
+    guard(isUuid(eventId));
+    const fields={
+      UserMessageReceived:['message','locale','intent','confirmBeforeProduction','feeAuthorized','budget'],
+      UserDecision:['gateId','decisionId','evidenceDigest','revision','option','scope','maxCostMicros','patch'],
+      InputChangeObserved:[],TaskForked:['parentTaskId','partIds','startStage','targetStage','reason','budget'],
+      PostDeliveryRequested:[],
+    };
+    guard(Object.hasOwn(fields,type));
+    only(body,['type','eventId','taskId',...fields[type]]);
+    const message=type==='UserMessageReceived',fork=type==='TaskForked';
+    if (message) {
+      guard(matchesDefinition('message',body.message) && body.message.trim() &&
+        [undefined,'zh-CN','en'].includes(body.locale) && [undefined,'production','analysis_only'].includes(body.intent));
+      for (const k of ['feeAuthorized','confirmBeforeProduction']) guard(body[k]===undefined || typeof body[k]==='boolean');
+    }
+    if (body.budget!==undefined) guard(matchesDefinition('budget',body.budget));
+    if (!message && type!=='InputChangeObserved') guard(isUuid(fork?body.parentTaskId:taskId));
+    if (fork) guard(taskId===undefined || taskId===body.parentTaskId,'SCOPE_DENIED');
+    const task=await open(a,fork?body.parentTaskId:taskId,message?body:null);
+    guard(task,'NOT_FOUND');
+    const {controller}=task,s=await controller.ledger.state();
+    const event={type,eventId,expectedRevision:s.revision,uiDigest:digest({...body,eventId})};
+    if (!s.trustedEvents[eventId] && type!=='InputChangeObserved' && !['COMPLETED','FAILED'].includes(s.state)) {
+      const actual=await task.refresh();
+      if (actual.inputDigest!==s.observedDigest) {
+        await controller.deliverTrustedEvent({...ctxFor(task,s),source:'host'},
+          {type:'InputChangeObserved',eventId:crypto.randomUUID(),expectedRevision:s.revision,observedDigest:actual.inputDigest});
+        if (message) return post(a,{...body,eventId},auto);
+        guard(false,'INPUT_CHANGED');
+      }
+    }
+    if (message) Object.assign(event,{text:body.message,change:true,locale:body.locale??'zh-CN',
+      intent:body.intent??s.policy.intent,confirmBeforeProduction:body.confirmBeforeProduction??false});
+    if (type==='InputChangeObserved') event.observedDigest=(await task.refresh()).inputDigest;
+    if (type==='UserDecision') {
+      const {option,revision,gateId,decisionId,evidenceDigest,scope,maxCostMicros,patch}=body;
+      guard(Number.isSafeInteger(revision) && isUuid(gateId) && (decisionId===null || isUuid(decisionId)) &&
+        matchesDefinition('hash',evidenceDigest) && ['approve','reject','revise','resume','start_production'].includes(option));
+      Object.assign(event,{expectedRevision:revision,authorizationId:crypto.randomUUID(),gateId,decisionId,evidenceDigest,
+        option:option==='start_production'?'start':option,scope:scope??(option==='resume'?'resume':s.userGate?.kind),
+        maxCostMicros,patch,expiresAt:new Date(Date.now()+900000).toISOString()});
+    }
+    if (fork || type==='PostDeliveryRequested') {
+      guard(s.state==='COMPLETED','INVALID_STATE');
+      Object.assign(event,{deliveryDigest:s.published.digest,authorized:true});
+    }
+    if (fork) {
+      const {partIds,reason}=body;
+      guard(Array.isArray(partIds) && partIds.length>0 && new Set(partIds).size===partIds.length &&
+        partIds.every(id=>s.plan.partIds.includes(id)) && (!reason || matchesDefinition('message',reason)),'SCOPE_DENIED');
+      const live=await task.refresh();
+      guard(live.inputDigest===s.inputDigest && live.archiveDigest===s.published.digest,'INPUT_CHANGED');
+      const routes=partIds.map(id=>s.plan.routes[id]);
+      const sequence=routes[0].slice(routes[0].indexOf(body.startStage??routes[0].at(-1)),
+        routes[0].indexOf(body.targetStage??routes[0].at(-1))+1);
+      guard(sequence.length && (!body.startStage || sequence[0]===body.startStage) &&
+        routes.every(r=>sequence.every((k,i)=>r[r.indexOf(sequence[0])+i]===k)),'ROUTE_INVALID');
+      Object.assign(event,{partIds,reason,sequence,budget:body.budget??defaultBudget});
+    }
+    const result=await controller.deliverTrustedEvent(ctxFor(task,s),event);
+    const target=fork?await open(a,result.taskId):task;
+    if (fork && !result.replayed) current.set(key(a),result.taskId);
+    if (auto && !result.replayed) kick(target);
+    return {task:target,reply:{v:1,projectId:a.id,taskId:target.taskId,requestId:crypto.randomUUID(),action:null,...result}};
+  }
+  async function action(task,body) {
+    only(body,['v','projectId','taskId','action','args','emergency','expectedRevision','revision','idempotencyKey']);
+    const {controller}=task,s=await controller.ledger.state();
+    guard(body.args===undefined || body.args && typeof body.args==='object' && !Array.isArray(body.args));
+    const action=body.action,args={...body.args};
+    guard(body.v===undefined || body.v===1,'UNSUPPORTED_VERSION');
+    guard(body.projectId===undefined || body.projectId===task.projectId,'SCOPE_DENIED');
+    guard(uiActions.includes(action) && (action!=='skill'||['list','read'].includes(args.op)),'SCOPE_DENIED');
+    const emergency=body.emergency===true || args.emergency===true;
+    guard(!emergency || action==='pause');
+    if (action==='pause') {
+      guard([undefined,true,false].includes(args.emergency) && [undefined,true,false].includes(body.emergency));
+      delete args.emergency;
+      if (emergency) args.mode='cancel';
+      args.reason??=emergency?'Emergency stop':'User pause';
+    }
+    const req={v:1,projectId:task.projectId,taskId:task.taskId,action,args};
+    if (['pause','export'].includes(action)) Object.assign(req,{idempotencyKey:body.idempotencyKey??crypto.randomUUID(),
+      expectedRevision:emergency?s.revision:body.expectedRevision??body.revision??s.revision});
+    const answer=await controller.handle(ctxFor(task,s),req);
+    if (emergency && answer.ok && !answer.replayed) await kill?.(task.taskId);
+    if (action==='status' && answer.ok) answer.runtimeSummary=task.summary;
+    return answer;
+  }
+  async function subscribe(a,task,after,res) {
+    const stream={res,key:key(a),after,taskId:task?.taskId,buffer:[]};
+    streams.add(stream);
+    res.on('close',()=>streams.delete(stream));
+    try {
+      const history=task?await task.controller.ledger.transaction(({s,entries})=>{
+        guard(after<=s.lastSeq,'CURSOR_INVALID');
+        return entries.slice(after).map(entry=>({projectId:a.id,taskId:task.taskId,entry,seq:entry.seq,
+          revision:entry.revision,state:entry.state,hasGate:entry.hasGate,hasDecision:entry.hasDecision}));
+      },{readOnly:true}):[];
+      check(a);
+      res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform'});
+      res.write(': connected\n\n');
+      const buffered=stream.buffer;
+      stream.buffer=null;
+      for (const frame of [...history,...buffered]) send(stream,frame);
+    } catch(e) {streams.delete(stream);throw e;}
+  }
+  let tail=Promise.resolve();
+  function serial(fn) {
+    const work=tail.then(fn);
+    tail=work.catch(()=>{});
+    return work;
+  }
+  async function handle(req,res,pathname,url,sendJson) {
+    const respond=reply=>sendJson(reply.ok?200:MASTER_ERROR_CODES[reply.error.code]?.http??500,safeUi(reply));
+    try {
+      guard(['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) && sameOrigin(req) &&
+        (!req.headers.origin || req.headers.origin==='http://'+req.headers.host) &&
+        req.headers['sec-fetch-site']!=='cross-site','FORBIDDEN');
+      const a=active();
+      guard(a?.id && a.path,'NOT_FOUND');
+      const op=pathname.slice('/api/master/'.length);
+      if (['event','action'].includes(op)) {
+        guard(req.method==='POST' && /^application\/json(?:\s*;|$)/i.test(req.headers['content-type']??''));
+        let body;
+        try { body=parseFrame(await readBodyBuffer(req,256*1024)); } catch {guard(false);}
+        guard(body && typeof body==='object' && !Array.isArray(body));
+        if (op==='event') return respond((await serial(()=>post(a,body))).reply);
+        const task=await serial(()=>open(a,body.taskId));
+        guard(task,'NOT_FOUND');
+        return respond(await action(task,body));
+      }
+      guard(req.method==='GET' && (['events','status'].includes(op) || op.startsWith('preview/')),'NOT_FOUND');
+      const params=url.searchParams;
+      const taskId=params.get('taskId')??undefined;
+      const cursor=value=>{
+        guard(/^(0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value)),'CURSOR_INVALID');
+        return Number(value);
+      };
+      const afterSeq=cursor(params.get('afterSeq')??req.headers['last-event-id']??0);
+      const limit=cursor(params.get('limit')??32);
+      guard(limit>=1 && limit<=100,'CURSOR_INVALID');
+      guard([...params.keys()].every(k=>['taskId','afterSeq','limit'].includes(k) && params.getAll(k).length===1));
+      const task=await serial(()=>open(a,taskId));
+      if (op==='events') return await subscribe(a,task,afterSeq,res);
+      if (op==='status') {
+        if (!task) return respond({ok:true,projectId:a.id,taskId:null,data:null});
+        return respond(await action(task,{action:'status',args:{afterSeq,limit}}));
+      }
+      const blobId=op.slice(8);
+      guard(task && taskId && isUuid(blobId),'NOT_FOUND');
+      const {mime,bytes}=await task.controller.preview(blobId);
+      check(a);
+      res.writeHead(200,{'Content-Type':mime,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+      res.end(bytes);
+    } catch (e) {
+      if (res.headersSent) return res.end();
+      respond({v:1,ok:false,action:null,requestId:crypto.randomUUID(),revision:null,seq:null,replayed:false,error:publicError(e)});
+    }
+  }
+  async function bindings(a,inputVersion) {
+    const task=tasks.get(key(a)+current.get(key(a)));
+    if (!task) return;
+    const s=await task.controller.ledger.state();
+    if (!s.plan || !s.activeBomId || s.inputVersion!==inputVersion) return;
+    return withProjectTransaction({projectDir:task.projectDir},tx=>bindingContext(tx,s));
+  }
+  async function external({projectId,taskId,action,args,turnId,checkAuthorization}) {
+    const a=active();
+    guard(projectId===a?.id,'SCOPE_DENIED');
+    const task=await serial(()=>open(a,taskId));
+    guard(task,'NOT_FOUND');
+    const {epoch}=await task.controller.ledger.state();
+    checkAuthorization();
+    const reply=await task.controller.handle({projectId,taskId:task.taskId,role:'scheduler',source:'mcp',
+      epoch,turnId,action,checkAuthorization},args);
+    checkAuthorization();
+    if (reply.ok && action==='advance') void task.controller.wake(null).catch(e=>{task.summary.lastError=publicError(e).code;});
+    return reply;
+  }
+  return {handle,start,bindings,external,cancel:task=>action(task,{action:'pause',emergency:true}),submit:(a,b)=>serial(()=>post(a,b,false)),
+    refine:(a,spec,message,locale)=>serial(async()=>{
+      const task=await open(a);
+      guard(task,'NOT_FOUND');
+      const s=await task.controller.ledger.state();
+      if (s.state==='COMPLETED') {
+        const source=s.heads[spec.checkpointId];
+        guard(source?.partId && source.passed && (!spec.partId || spec.partId===source.partId) &&
+          s.bindings[source.partId+':'+source.stage]===source.id,'SCOPE_DENIED');
+        return post(a,{type:'TaskForked',parentTaskId:task.taskId,partIds:[source.partId],
+          startStage:source.stage,targetStage:spec.sequence.at(-1),reason:message},false);
+      }
+      guard(s.forkScope && s.historyRef.start.some(h=>h.id===spec.checkpointId) &&
+        s.forkScope.sequence.join()===spec.sequence.join(),'SCOPE_DENIED');
+      return post(a,{type:'UserMessageReceived',message,locale},false);
+    }),close(){
+    for (const {res} of streams) res.end();
+    for (const {runtime,controller} of tasks.values()) void controller.retire(runtime);
+  }};
+}
+
+export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot = defaultAppRoot, getServerOrigin = null, onTaskFinished, callTripo} = {}) {
   const sseClients = new Set();
   let loadedProjectId = '';
   let loadedProjectDir = '';
@@ -523,6 +1012,13 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       }
     }
   }
+
+  callTripo??=masterOptions.callTripo;
+  const masterHost=createMasterHost({sessionMgr,broadcast:broadcastEvent,options:{...masterOptions,callTripo},
+    kill:async taskId=>{
+      if (masterRun?.taskId===taskId) await stopRunProcesses(masterRun);
+      await masterOptions.killTree?.(taskId);
+    }});
 
   function sessionsFileForDir(dir) {
     return dir ? path.join(path.resolve(dir), 'work', 'agy-sessions.json') : '';
@@ -768,14 +1264,15 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   }) {
     const agyBin = agent?.bin || await findAgyCliExecutable();
     const imageCli = agent?.configuredImages ? 'configured' : agent?.id ?? (['split','views'].includes(stageId) ? 'antigravity' : null);
-    const readOnly = ['scheduler','audit'].includes(extraEnv?.MORPHOGEM_AGENT_ROLE);
-    const useImages = !readOnly && ['configured','codex','antigravity'].includes(imageCli);
+    // Controlled roles only run through createRouteRuntime.
+    guard(!extraEnv?.MORPHOGEM_AGENT_ROLE && !extraEnv?.MORPHOGEM_BLIND_CRITIC,'RUNTIME_INCOMPATIBLE');
+    const useImages = ['configured','codex','antigravity'].includes(imageCli);
     if (useImages) {
       const imageTool = path.join(appRoot,'scripts','agent-image.mjs');
       prompt += `\nFor EVERY AI image generation (including splits, designs and views), use ONLY node "${imageTool}" ${imageCli} request.json, not your own image tool or API. Write a JSON file next to the desired output: {"prompt":"visual instructions for one image","references":["relative/path/to/source.png"],"output":"new-name.png"}. References resolve relative to request.json; use [] for text-only. Use a fresh output filename. This command handles the configured image channels and quota fallback. On failure report the error, never retry automatically. Inspect the resulting PNG before using it.`;
     }
-    const external = !agent || agent.id==='antigravity' ? null : partDraft || readOnly
-      ? workerInvocation(agent,prompt,{convId,audit:readOnly,workspace:extraEnv.MORPHOGEM_AGENT_DIR})
+    const external = !agent || agent.id==='antigravity' ? null : partDraft
+      ? workerInvocation(agent,prompt,{convId,workspace:extraEnv.MORPHOGEM_AGENT_DIR})
       : agentInvocation(agent,prompt);
     const redact = text => agent?.secret ? text.replaceAll(agent.secret.value,'[redacted]') : text;
     if (!agyBin) {
@@ -791,20 +1288,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     const cliArgs = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
     if (convId) cliArgs.push('--conversation', convId);
-    if (readOnly) cliArgs.push('--sandbox');
-    else if (autoApprove) cliArgs.push('--dangerously-skip-permissions');
+    if (autoApprove) cliArgs.push('--dangerously-skip-permissions');
     if (model) cliArgs.push('--model', model);
     if (effort && !modelEffort(model)) cliArgs.push('--effort', effort);
     if (timeoutSec > 0) cliArgs.push('--print-timeout', `${timeoutSec}s`);
-    const isBlindCritic = Boolean(readOnly && extraEnv?.MORPHOGEM_BLIND_CRITIC === '1' && partDraft);
-    if (isBlindCritic) {
-      cliArgs.push('--add-dir', partDraft);
-    } else {
-      cliArgs.push('--add-dir', appRoot);
-      if (path.resolve(projectDir) !== path.resolve(appRoot)) {
-        cliArgs.push('--add-dir', projectDir);
-      }
-    }
+    cliArgs.push('--add-dir', appRoot);
+    if (path.resolve(projectDir) !== path.resolve(appRoot)) cliArgs.push('--add-dir', projectDir);
 
     const originUrl = typeof getServerOrigin === 'function' ? String(getServerOrigin() || '').trim() : '';
     const childEnv = agent ? agentEnvironment(agent,process.env) : {...process.env};
@@ -1261,6 +1750,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
   async function executeMaster({
     blenderAgent = false,
+    feeAuthorized,
     refinement = null,
     intentStage = null,
     targetNodeIds = null,
@@ -1283,6 +1773,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       throw err;
     }
 
+    if (await recoverProjectPublication(active.path,active.id))
+      await sessionMgr.syncActiveFromDiskIfChanged?.({broadcast:true,force:true});
     const validIntent = AGY_STAGE_IDS.includes(intentStage) ? intentStage : null;
     const validTargets = Array.isArray(targetNodeIds) ? targetNodeIds.filter(Boolean) : [];
     const trimmedMsg = String(userMessage || '').trim();
@@ -1356,8 +1848,8 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
     try {
       const sysCfg = await readSystemSettings();
-      const agent = await activeAgent(findAgyCliExecutable,'master',blenderAgent);
-      let partAgent;
+      const agent=blenderAgent?null:await activeAgent(findAgyCliExecutable,'master',false);
+
       const legacy = resolveEffectiveAgyModelConfig(sysCfg, 'master', {model, effort});
       const {model: effModel, effort: effEffort} = resolveTurnModel(agent, legacy);
       if (agent && masterSession.agentIdentity !== agent.identity) {
@@ -1370,69 +1862,86 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
       const autoApprove = sysCfg.agyAutoApprove !== false;
       const timeoutSec = Number.isFinite(Number(sysCfg.agyTimeoutSec)) ? Number(sysCfg.agyTimeoutSec) : 0;
 
-      const direct = blenderAgent ? await createBlenderRun({projectPath:active.path, projectDir, appRoot,
+      const direct = blenderAgent ? await createBlenderRun({projectPath:active.path, projectDir, appRoot,bindings:v=>masterHost.bindings(active,v),
         userMessage:trimmedMsg, locale, refinement, callTripo, assertCurrent:() => assertRunCurrent(masterRun)}) : null;
       if (direct) {
-        masterRun.workspaceKey = direct.key;
+        masterRun.workspaceKey = direct.workspaceKey;
         masterRun.traceRun = direct.run;
         masterRun.traceBase = refinement?.checkpointId || '';
         masterSession.traceStatus = 'running';
-        masterSession.traceKey = direct.key;
+        masterSession.traceKey = direct.workspaceKey;
       }
       if (direct && masterSession.agentDir !== direct.env.MORPHOGEM_AGENT_DIR) {
         masterSession.conversationId = '';
         masterSession.agentDir = direct.env.MORPHOGEM_AGENT_DIR;
       }
       const common = {stageId:'master',projectDir,locale,model:effModel,effort:effEffort,autoApprove,timeoutSec,agent};
-      const log = text => appendSessionLog('master',{kind:'system',text:`Blender Agent · ${text}`});
-      const workers = direct && createStudioWorkers({dir:direct.env.MORPHOGEM_AGENT_DIR,assertCurrent:()=>assertRunCurrent(masterRun),locale,log,
-        async invoke({partId,folder,prompt,env,convId}) {
+      if (direct) {
+        const clear=trackActiveNode(masterRun,{partId:'',partName:'',role:'scheduler',stage:'scheduler',
+          startedAt:new Date().toISOString(),runId:direct.run,headId:masterRun.traceBase});
+        try {
+          masterSession.lastPrompt=direct.schedulerPrompt(1,clampedMaxRounds);
+          const {task}=refinement ? await masterHost.refine(active,direct.refinement,trimmedMsg,locale) :
+            await masterHost.submit(active,{type:'UserMessageReceived',message:trimmedMsg,locale,
+              ...(feeAuthorized!==undefined && {feeAuthorized})});
+          masterRun.taskId=task.taskId;
+          masterRun.cancelTask=()=>masterHost.cancel(task);
           assertRunCurrent(masterRun);
-          const worker = await (partAgent ??= activeAgent(findAgyCliExecutable,'worker'));
-          assertRunCurrent(masterRun);
-          const audit = env.MORPHOGEM_AGENT_ROLE==='audit';
-          const action = audit ? (locale==='en'?'Fresh audit':'独立审核') : convId ? (locale==='en'?'Resume builder':'续接建模会话') : (locale==='en'?'New builder':'新建模会话');
-          log(`${partId || (locale==='en'?'Whole':'整模')} · ${worker.id} ${worker.model} · ${action}`);
-          const effort = worker.id==='antigravity' ? resolveEffectiveAgyModelConfig(sysCfg,'worker').effort : '';
-          const startedAt = new Date().toISOString();
-          const isBlind = env.MORPHOGEM_BLIND_CRITIC === '1';
-          const role = isBlind ? 'blind_audit' : (env.MORPHOGEM_AGENT_ROLE || 'builder');
-          const part = masterRun.parallel?.parts.find(p=>p.partId===partId);
-          const clearNode = trackActiveNode(masterRun,{
-            partId:partId || '',partName:part?.partName || '',
-            stage:part?.activeStage || (masterRun.parallel && !partId ? 'assembly' : ''),
-            role,startedAt,branchStartedAt:part?.startedAt || masterRun.startedAt,
-            runId:env.MORPHOGEM_AGENT_RUN || direct?.run || '',headId:part?.headId || masterRun.traceBase || '',
-          },part);
-          try {
-            const res = await runSingleAgyTurn({...common,agent:worker,model:worker.model,effort,prompt,convId:audit?'':convId,partDraft:folder,extraEnv:env});
-            const safeTail = isBlind
-              ? '[blind_critic_redacted]'
-              : String(res?.response || '')
-                  .trim()
-                  .replace(/("proof"\s*:\s*")\s*\d{6}\s*(")/g, '$1[REDACTED]$2')
-                  .slice(-400);
-            await fs.appendFile(path.join(direct.env.MORPHOGEM_AGENT_DIR,'part-dispatches.jsonl'),JSON.stringify({
-              ts:startedAt,doneAt:new Date().toISOString(),partId:partId||'',role,
-              cli:worker.id,model:worker.model,conversationId:res?.conversationId||'',ok:true,
-              tail:safeTail,
-            })+'\n').catch(()=>{});
-            return res;
-          } catch (err) {
-            const safeError = isBlind
-              ? String(err?.code || 'BLIND_CRITIC_FAILED').slice(0, 64)
-              : String(err?.message||err).slice(0,600);
-            await fs.appendFile(path.join(direct.env.MORPHOGEM_AGENT_DIR,'part-dispatches.jsonl'),JSON.stringify({
-              ts:startedAt,doneAt:new Date().toISOString(),partId:partId||'',role,
-              cli:worker.id,model:worker.model,ok:false,error:safeError,
-            })+'\n').catch(()=>{});
-            throw err;
-          } finally {
-            clearNode();
+          if (task.summary.model) {
+            masterSession.lastCli=task.summary.cli??task.summary.track;
+            masterSession.lastModel=task.summary.model;
           }
-        }});
-      // A node refinement already has an explicit, host-validated route.
-      let plan = refinement ? 'Run the requested refinement only.' : '';
+          const state=await task.controller.ledger.state();
+          if (refinement) guard(state.forkScope &&
+            state.forkScope.sequence.join()===direct.refinement.sequence.join(),'SCOPE_DENIED');
+          masterSession.lastPrompt=direct.schedulerPrompt(1,clampedMaxRounds,{revision:state.revision,target:state.target,
+            budget:await task.controller.effectiveMeter(state),decision:state.pendingDecision,allowed:state.pendingDecision?.allowed});
+          if (!task.runtime && callTripo && !refinement && !state.forkScope && !state.activeBomId) {
+            const batch=await detectResumableParallelBatch(direct.env.MORPHOGEM_AGENT_DIR,state.settings);
+            if (batch && [...batch.plans.values()].some(p=>p.sequence[0]?.startsWith('tripo_')))
+              await ensureTripoReady({callTripo});
+          }
+          let logStart=masterSession.logs.length;
+          let settled=await masterHost.start(task,{maxTurns:clampedMaxRounds,
+            messages:[{role:'user',content:[{type:'text',text:masterSession.lastPrompt}]}],
+            onTurn:end=>{
+              assertRunCurrent(masterRun);
+              masterSession.turnCount++;
+              masterRun.goalRound=++goalRoundsRan;
+              if(end.type==='error') guard(false,end.code);
+              const reply=masterSession.lastResponse=trimText(end.result?.text||'');
+              if (reply.trim() && !masterSession.logs.slice(logStart).some(e=>e.kind==='text' && e.text===reply))
+                appendSessionLog('master',{kind:'text',text:reply});
+              logStart=masterSession.logs.length;
+            }});
+          assertRunCurrent(masterRun);
+          // A standalone export can finish this chat request without publishing
+          // the production task. Only report operations accepted during this run.
+          const exports=Object.values(settled.operations).filter(op=>op.exportId && !state.operations[op.operationId]);
+          let exported=false;
+          if (exports.length) {
+            await task.controller.waitForExports();
+            assertRunCurrent(masterRun);
+            settled=await task.controller.ledger.state();
+            const results=exports.map(op=>settled.operations[op.operationId]);
+            exported=results.every(op=>op.state==='succeeded') && state.revision===settled.revision &&
+              !settled.activeOperationId && !settled.userGate && ['IDLE','READY','DECISION'].includes(settled.state);
+            for (const op of results) {
+              const summary=op.state==='succeeded' ? ['Exported / 已导出 '+op.exportId,...op.items.map(item=>
+                [item.id,item.files.map(f=>'.'+f.format).join(', '),item.passed?'':'Below target / 未达标',
+                  item.hardVeto?'Vetoed / 已否决':''].filter(Boolean).join(' · '))].join('\n') :
+                'Export failed / 导出失败 '+op.exportId;
+              appendSessionLog('master',{kind:'system',text:summary});
+              masterSession.lastResponse=trimText([masterSession.lastResponse,summary].filter(Boolean).join('\n'));
+            }
+          }
+          goalStatus=(settled.state==='COMPLETED' && Boolean(settled.published?.digest))?'completed':
+            ['WAITING_USER','PAUSING','PAUSED'].includes(settled.state)?'waiting_user':exported?'exported':!task.runtime?'runtime_incompatible':
+            !isGoal?'single_turn':goalRoundsRan>=clampedMaxRounds?'max_rounds':'stalled';
+          await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast:true});
+          return await completeMaster();
+        } finally { clear(); }
+      }
       for (let round = 1; round <= clampedMaxRounds; round++) {
         assertRunCurrent(masterRun);
         masterSession.lastResponse = '';
@@ -1444,7 +1953,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         if (isGoal) {
           appendSessionLog('master', {
             kind: 'system',
-            text: direct ? `Blender Agent · ${round}/${clampedMaxRounds}` : locale === 'en'
+            text: locale === 'en'
               ? `🎯 Goal Mode · Round ${round}/${clampedMaxRounds}${isFreshWorkers ? ' (Fresh clean workers enabled)' : ''}`
               : `🎯 Goal 闭环模式 · 第 ${round}/${clampedMaxRounds} 轮${isFreshWorkers ? '（建模/打分均开启纯净新会话）' : ''}`,
           });
@@ -1457,11 +1966,10 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         }
 
         const inputsDir = path.join(projectDir, 'work', 'graph_inputs');
-        if (!direct) await exportInputsForProject(active.path, inputsDir);
+        await exportInputsForProject(active.path, inputsDir);
 
-        const latestProj = direct ? null : (await unpackProject(await fs.readFile(active.path))).project;
-        const exportSummary = direct && !plan ? await direct.getExportSummary() : null;
-        const prompt = direct ? direct.schedulerPrompt(round, clampedMaxRounds,exportSummary) : buildMasterSessionPrompt({
+        const latestProj = (await unpackProject(await fs.readFile(active.path))).project;
+        const prompt = buildMasterSessionPrompt({
           appRoot,
           project: latestProj,
           projectPath: active.path,
@@ -1480,95 +1988,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         });
         masterSession.lastPrompt = trimText(prompt);
 
-        let turn;
-        if (!direct || !plan) {
-          const clearNode = direct && trackActiveNode(masterRun,{
-            partId:'',partName:'',stage:'scheduler',role:'scheduler',startedAt:new Date().toISOString(),
-            branchStartedAt:masterRun.startedAt,runId:direct.run || '',headId:masterRun.traceBase || '',
-          });
-          try {
-            turn = await runSingleAgyTurn({...common,prompt,convId:masterSession.conversationId,
-              extraEnv:direct ? {...direct.env,MORPHOGEM_AGENT_ROLE:'scheduler'} : {MORPHOGEM_FRESH_WORKERS:isFreshWorkers ? '1' : '0'}});
-          } finally {
-            clearNode?.();
-          }
-          masterSession.turnCount += 1;
-          if (direct && !plan) {
-            if (turn.response.includes(GOAL_WAITING_USER_MARKER)) {
-              goalStatus = 'waiting_user';
-              break;
-            }
-            const action = parseSchedulerAction(turn.response);
-            if (action) {
-              const {summaryText} = await direct.executeHostAction(action);
-              log(summaryText);
-              masterSession.lastResponse = summaryText;
-              broadcastEvent('text-delta',{stage:'master',text:'\n'+summaryText});
-              goalStatus = 'completed';
-              break;
-            }
-            if (turn.response.includes('MORPHOGEM_DISPATCH')) plan = turn.response;
-          }
-        }
-        let attempt;
-        const dispatch = async () => {
-          attempt = await workers.work(direct.workerTask(round,clampedMaxRounds,plan));
-          turn = attempt.turn;
-          masterSession.lastResponse = turn.response;
-        };
-        if (direct && plan && !direct.canResumeParallel?.()) await dispatch();
-        if (direct && plan && !turn?.response.includes(GOAL_WAITING_USER_MARKER)) {
-          const batch = await direct.fanOut(workers.work, state => {
-            masterRun.parallel = state;
-            masterRun.traceBase = state.baseId;
-            masterRun.activity = locale==='en' ? `Building ${state.parts.length} parts · limit ${state.limit}` : `并行制作 ${state.parts.length} 件 · 并发上限 ${state.limit}`;
-          },workers.audited);
-          if (batch) {
-            assertRunCurrent(masterRun);
-            masterRun.activity = batch.assemble ? (locale==='en'?'Assembling all parts':'全部部件统一拼装') : '';
-            appendSessionLog('master',{kind:'system',text:`Blender Agent · ${batch.parts.length}/${batch.parts.length} · ${masterRun.activity}`});
-            if (batch.assemble) await dispatch();
-          }
-        }
-        let observation = await direct?.finishTurn(workers?.audited);
-        // A rollback selects an older checkpoint. Only the new audited attempt
-        // can trigger another repair; no new output means no automatic loop.
-        let finalRequested = false;
-        while (attempt?.attemptId && !turn.response.includes(GOAL_WAITING_USER_MARKER) &&
-            (observation.retryQuality || (!finalRequested && observation.asset?.stage==='assembly' && !observation.deliverable))) {
-          if (observation.asset.stage==='assembly') finalRequested = true;
-          assertRunCurrent(masterRun);
-          masterRun.traceBase = observation.asset.id;
-          log(observation.feedback);
-          await dispatch();
-          observation = await direct.finishTurn(workers.audited);
-        }
-        await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast: true});
+        const turn=await runSingleAgyTurn({...common,prompt,convId:masterSession.conversationId,
+          extraEnv:{MORPHOGEM_FRESH_WORKERS:isFreshWorkers?'1':'0'}});
+        masterSession.turnCount++;
+        await sessionMgr?.syncActiveFromDiskIfChanged?.({broadcast:true});
         assertRunCurrent(masterRun);
-        if (observation) {
-          const {action, asset, feedback} = observation;
-          if (asset) masterRun.traceBase = asset.id;
-          appendSessionLog('master', {kind:'system', text:`Blender Agent · ${feedback}`});
-          if (!isGoal) {
-            if (action==='pause' || observation.retryQuality) goalStatus = 'stalled';
-            break;
-          }
-          if (turn.response.includes(GOAL_WAITING_USER_MARKER)) goalStatus = 'waiting_user';
-          else if (observation.deliverable && !observation.pendingStages.length && !observation.needsReview) goalStatus = 'completed';
-          else if (action === 'pause') goalStatus = 'stalled';
-          else if (round === clampedMaxRounds) goalStatus = 'max_rounds';
-          if (goalStatus === 'completed') {
-            const low = await direct.afterGoal(asset,goalStatus);
-            if (low) {
-              await sessionMgr.syncActiveFromDiskIfChanged({broadcast:true});
-              assertRunCurrent(masterRun);
-              appendSessionLog('master',{kind:'system',text:`Blender Agent · ${locale === 'en' ? 'Low-poly faces' : '低模拓扑面数'}: ${low.sourceFaces} → ${low.faces}`});
-            }
-          }
-          if (goalStatus !== 'running') break;
-          continue;
-        }
-
         if (!isGoal) {
           goalStatus = 'single_turn';
           break;
@@ -2231,7 +2655,15 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
     const stoppedWorker = workerRun?.stage || null;
     const stoppedMaster = Boolean(masterRun);
     void stopRunProcesses(workerRun);
+    const cancelTask=masterRun?.cancelTask;
     void stopRunProcesses(masterRun);
+    // Controlled CLI trees belong to the controller's job signals. Revoke
+    // their leases before returning, leaving unclaimed jobs in the queue.
+    if (cancelTask) {
+      let reply=await cancelTask();
+      if (reply.error?.code==='REVISION_CONFLICT') reply=await cancelTask();
+      guard(reply.ok || reply.error?.code==='INVALID_STATE',reply.error?.code);
+    }
     for (const d of dispatches) {
       if (d.status === 'running') {
         d.status = 'aborted';
@@ -2248,25 +2680,11 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
 
   // The read-only projection never dispatches, saves the graph, or selects a checkpoint.
   // Derive the directory from verified project inputs, never a path from the renderer.
-  let traceCache;
   async function traceWorkspace(active) {
-    const stat = await fs.stat(active.path);
-    const cacheId = JSON.stringify([projectKey(active),active.sha256,stat.mtimeMs,stat.size]);
-    if (traceCache?.id !== cacheId) {
-      const cache = {id:cacheId,key:agentWorkspaceKey(active.path)};
-      traceCache = cache;
-      cache.key.catch(() => { if (traceCache === cache) traceCache = null; });
-    }
-    const key = await traceCache.key;
-    if (projectKey(active) !== projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
-    const base = path.dirname(active.path);
-    let dir = base;
-    for (const name of ['work','blender-agent',key]) {
-      dir = path.join(dir,name);
-      const item = await fs.lstat(dir).catch(e => { if (e.code !== 'ENOENT') throw e; });
-      if (item && !item.isDirectory()) throw conflict('Invalid workspace');
-    }
-    return {dir,key};
+    const {dir,workspaceKey:key,inputVersion,projectId}=await agentWorkspace(active.path);
+    if (projectKey(active)!==projectKey(sessionMgr.getState().active) || projectId!==active.id)
+      throw conflict('Active project changed');
+    return {dir,key,inputVersion,projectId};
   }
 
   async function handleAgyRequest(req, res, pathname) {
@@ -2285,12 +2703,12 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         const {projectId,key,delivery='download',...opts} = JSON.parse((await readBodyBuffer(req,65536)).toString('utf8'));
         const active = sessionMgr.getState().active;
         if (!active?.path || !projectId || projectId!==active.id) throw conflict('Active project mismatch');
-        const {dir,key:liveKey} = await traceWorkspace(active);
+        const {dir,key:liveKey,inputVersion} = await traceWorkspace(active);
         if (key!==liveKey) throw conflict('Stale workspace');
         if (!['disk','download'].includes(delivery)) throw Error('Invalid export delivery');
         const options = normalizeExportOptions(opts);
         const {project} = await unpackProject(await fs.readFile(active.path));
-        const result = await exportAgentCheckpoints({...options,dir,projectDir:path.dirname(active.path),
+        const result = await exportAgentCheckpoints({...options,dir,inputVersion,projectId,projectDir:path.dirname(active.path),
           projectName:project.name,liveSettings:projectSettings(project.nodeGraph)});
         if (projectKey(active)!==projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
         if (delivery==='disk') {
@@ -2303,7 +2721,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         const params = new URL(req.url,'http://localhost').searchParams;
         const active = sessionMgr.getState().active;
         if (!active?.path || params.get('projectId') !== active.id) throw conflict('Active project mismatch');
-        const {dir,key} = await traceWorkspace(active);
+        const {dir,key,inputVersion} = await traceWorkspace(active);
         if (pathname !== '/api/agy/trace') {
           if (params.get('key') !== key) throw conflict('Stale workspace');
           const mesh = pathname.endsWith('-model');
@@ -2320,7 +2738,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         const liveSettings = await unpackProject(await fs.readFile(active.path))
           .then(({project}) => projectSettings(project.nodeGraph))
           .catch(() => null);
-        const history = await readAgentTrace(dir, liveSettings);
+        const history = await readAgentTrace(dir, liveSettings,await masterHost.bindings(active,inputVersion));
         if (projectKey(active) !== projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
         const live = masterRun?.blenderAgent && masterRun.key === projectKey(active) && (!masterRun.workspaceKey || masterRun.workspaceKey === key);
         const last = loadedProjectKey === projectKey(active) && masterSession.traceKey === key ? masterSession.traceStatus : null;
@@ -2410,8 +2828,9 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
         const result = await withRunSlot('master',{blenderAgent:true},async (_,active) => {
           if (!active.path || request.projectId !== active.id) throw conflict('Active project mismatch');
           const run = masterRun;
-          const {dir,key} = await traceWorkspace(active);
-          const low = await deriveLowPoly({projectPath:active.path,dir,key,request,assertCurrent:()=>assertRunCurrent(run)});
+          const {dir,key,inputVersion} = await traceWorkspace(active);
+          const ctx=await masterHost.bindings(active,inputVersion);
+          const low = await deriveLowPoly({projectPath:active.path,dir,key,inputVersion,ctx,request,assertCurrent:()=>assertRunCurrent(run)});
           await sessionMgr.syncActiveFromDiskIfChanged({broadcast:true});
           return low;
         });
@@ -2570,6 +2989,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   }
 
   function close() {
+    masterHost.close();
     const stopped = Promise.all([stopRunProcesses(workerRun), stopRunProcesses(masterRun)]);
     for (const client of [...sseClients]) {
       try { client.end(); } catch {}
@@ -2579,7 +2999,7 @@ export function createAgySessionManager({sessionMgr, appRoot = defaultAppRoot, g
   }
 
   return {
-    handleAgyRequest,
+    handleAgyRequest,handleMasterRequest:masterHost.handle,externalMaster:masterHost.external,
     isRunning,
     runMasterSession,
     runStageSession,

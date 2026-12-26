@@ -6,9 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {createNewProject,packProject,unzip,zipStoreBytes} from '../public/mgem-project.mjs';
-import {createBlenderRun} from '../server-blender-agent.mjs';
+import {createMasterController} from '../server-master-controller.mjs';
+import {writeStageAudit} from '../scripts/agent-quality.mjs';
+import {recordArtifact} from '../scripts/agent-artifacts.mjs';
+import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {agentWorkspace,createMasterBackend,createBlenderRun} from '../server-blender-agent.mjs';
 import {createAgySessionManager} from '../server-agy-cli.mjs';
 import {handleNodeGraphRequest} from '../server-node-graph.mjs';
+import {buildProviderToolSchemas} from '../scripts/master-schema.mjs';
 import {agentCommand} from '../scripts/blender-agent.mjs';
 import {exportTraceCheckpoints,exportSingleMeshArchive,normalizeExportOptions,parseSchedulerAction,
   summarizeExportableCheckpoints,selectCheckpointsForExport} from '../scripts/agent-export.mjs';
@@ -56,6 +61,88 @@ async function fixture(t) {
   return {active,projectDir,dir,start,job,add,bin};
 }
 
+// Run only fixture code when another suite imports the private CLI harness.
+if (!new URL(import.meta.url).searchParams.has('fixture')) registerExportTests();
+
+// This probe is scoped to the disposable scripts, settings and capability
+// directory. The CLI must still start the real relay and use its tool inventory.
+export function fixtureRuntimeOptions(directory) {
+  return {directory,tempRoot:directory,cliProbe:({key,role})=>({
+    key,probeId:randomUUID(),vision:'preview',nativeLogin:true,emptySession:true,
+    noMemory:true,noPlugins:true,noHooks:true,noInstructions:true,otherMcpOff:true,
+    readDenied:true,searchDenied:true,writeDenied:true,shellDenied:true,browserDenied:true,
+    cancelledTree:true,usageBound:true,modelMatched:true,privateRoundTrip:true,concurrent:true,
+    inventory:role==='scheduler'?buildProviderToolSchemas().map(t=>t.name):
+      ['worker_get_context','worker_generate_views','worker_run_clay_script','worker_repaint_meshes','worker_submit_assembly'],
+  })};
+}
+
+export async function writeFixtureCli(bin,handler,config={}) {
+  async function client(handle,config) {
+    const {spawn}=await import('node:child_process');
+    const {createInterface}=await import('node:readline');
+    const {readdirSync}=await import('node:fs');
+    const {default:assert}=await import('node:assert/strict');
+    const argv=process.argv;
+    const codex=argv[2]==='exec';
+    assert.equal(codex,config.cli==='codex');
+    assert.equal(argv[argv.indexOf('--model')+1],config.model??'planner');
+    assert.deepEqual(readdirSync('.'),[]);
+    assert.deepEqual(readdirSync(process.env.TEMP),[]);
+    for (const key of ['MORPHOGEM_AGENT_DIR','MORPHOGEM_AGENT_RUN','MORPHOGEM_PART_ID','MORPHOGEM_SETTINGS_FILE','NODE_OPTIONS'])
+      assert.equal(process.env[key],undefined);
+    for (const arg of ['--conversation','--resume','--add-dir']) assert.ok(!argv.includes(arg));
+    let input='';
+    for await (const chunk of process.stdin) input+=chunk;
+    assert.doesNotMatch(input,/selected\.json|master-ledger|ai-keys\.json|\.mgem|build\.py/);
+    const prompt=JSON.parse(codex?input:JSON.parse(input).message.content.at(-1).text);
+    const setting=k=>JSON.parse(argv.find(x=>x.startsWith('mcp_servers.morphogem.'+k+'=')).split('=').slice(1).join('='));
+    const server=codex?{command:setting('command'),args:setting('args')}:
+      JSON.parse(argv[argv.indexOf('--mcp-config')+1]).mcpServers.morphogem;
+    const relay=spawn(server.command,server.args,{windowsHide:true,stdio:['pipe','pipe','ignore']});
+    const lines=createInterface({input:relay.stdout})[Symbol.asyncIterator]();
+    let seq=0;
+    async function rpc(method,params={},notify=false) {
+      const id=notify?undefined:++seq;
+      relay.stdin.write(JSON.stringify({jsonrpc:'2.0',method,id,params})+'\n');
+      if (notify) return;
+      const reply=JSON.parse((await lines.next()).value);
+      assert.equal(reply.id,id);
+      return reply.result;
+    }
+    let response;
+    try {
+      await rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'test',version:'1'}});
+      await rpc('notifications/initialized',{},true);
+      const names=(await rpc('tools/list')).tools.map(t=>t.name);
+      if (config.builder) assert.deepEqual(names,['worker_get_context','worker_generate_views']);
+      else {
+        assert.deepEqual([...names].sort(),[...prompt.allowedActions].sort());
+        assert.ok(names.length && names.every(name=>name.startsWith('master_')));
+      }
+      let revision=prompt.revision;
+      async function call(name,args={}) {
+        assert.ok(names.includes(name),name);
+        if (name.startsWith('master_') && name!=='master_status')
+          args={...args,expectedRevision:revision,idempotencyKey:crypto.randomUUID()};
+        const reply=await rpc('tools/call',{name,arguments:args});
+        const result=JSON.parse(reply.content[0].text);
+        assert.equal(result.ok,true,JSON.stringify(result.error));
+        revision=result.revision;
+        return result.data??result;
+      }
+      response=await handle({prompt,call,config,assert,relayPid:relay.pid});
+    } catch (e) {
+      if (config.builder) throw e;
+      response='CLI fixture failed: '+e.message;
+    } finally { relay.stdin.end(); }
+    if (codex) console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:response}}));
+    console.log(JSON.stringify({type:'turn.completed',response,usage:{input_tokens:12,output_tokens:8}}));
+  }
+  await fs.writeFile(bin,'await ('+client+')('+handler+','+JSON.stringify(config)+');');
+}
+
+function registerExportTests() {
 test('scheduler reads only the last action and validates every field',()=>{
   const marker = opts=>'<!-- MORPHOGEM_ACTION '+JSON.stringify({type:'export_checkpoints',...opts})+' -->';
   const id = randomUUID(), valid = marker({ids:[id],formats:['fbx','fbx']});
@@ -171,33 +258,111 @@ test('single mesh native formats, conversions, texture bundling and validation',
 
 test('scheduler exports unfinished parts or waits without workers, selection changes or finishTurn',async t=>{
   const {dir,active,add,start,job,bin,projectDir} = await fixture(t);
-  await write(path.join(dir,'step.json'),{stage:'bom',parts:[{id:'a',name:'A'},{id:'b',name:'B'}]});
-  const base = await agentCommand(dir,job.run,'record','step.json');
-  const id = await add('a',54,{parent:base.id});
+  // Start from an actual, unfinished task. Only the host-registered mesh may
+  // be exported, even if the same workspace has a higher scoring loose receipt.
+  const w=await agentWorkspace(active.path),taskId=randomUUID(),projectId=active.id;
+  const budget={maxDecisionTurns:12,maxModelRequests:60,maxToolCalls:60,maxJobs:60,maxParallel:2,
+    maxAttemptsPerStage:5,maxTokens:200000,maxImages:20,maxTripoCalls:0,maxCostMicros:0,maxActiveMs:60000};
+  const png=encodeRgbaPng(8,8,new Uint8Array(256).fill(255));
+  await fs.writeFile(path.join(dir,'image.png'),png);
+  const backend=createMasterBackend({projectPath:active.path,executors:{async produce(j) {
+    if (j.stage==='clay') {
+      const id=await add('a',54,{parent:j.sourceId,viewId:j.sourceId,createdBy:j.jobId});
+      return {ok:true,head:{id}};
+    }
+    const images=j.stage==='part_design'?{design:'image.png'}:
+      Object.fromEntries(['front','left','right','back'].map(k=>[k,'image.png']));
+    const r=await recordArtifact(dir,j.jobId,{stage:j.stage,partId:'a',partName:'A',images},{parent:j.sourceId});
+    const {policyDigest}=await controller.ledger.state();
+    await writeStageAudit(dir,r,w.settings,{policyDigest,reviews:{
+      audit:{model:'fixture',track:'cli',passed:true,board:png}}});
+    return {ok:true,head:{id:r.id}};
+  }}});
+  const controller=createMasterController({...backend,projectId,projectDir,taskId,track:'cli',budget,
+    inputVersion:w.inputVersion,inputDigest:w.inputDigest,semanticDigest:w.semanticDigest,workspaceKey:w.workspaceKey,
+    settings:w.settings,policy:{allowExport:true,allowVetoed:true,intent:'production'}});
+  async function seed(action,args) {
+    const expectedRevision=(await controller.ledger.state()).revision;
+    const reply=await controller.handle({projectId,taskId,role:'scheduler',turnId:randomUUID(),epoch:0},
+      {v:1,projectId,taskId,action,args,expectedRevision,idempotencyKey:randomUUID()});
+    assert.ok(reply.ok,JSON.stringify(reply.error));
+    return reply.data;
+  }
+  const plan=await seed('plan',{goal:'Build clay',intent:'production',target:'clay',budget,
+    wholeViews:'skip',bomConfirmation:'auto',proposedBom:{parts:['a','b'].map(id=>({id,name:id,surfaceType:'hard_surface'}))}});
+  const {operation}=await seed('advance',{planId:plan.planId,decisionId:plan.decision.decisionId,
+    until:'next_milestone',partIds:['a'],maxJobs:3});
+  await controller.runOperation(operation.operationId);
+  const initial=await controller.ledger.state();
+  const id=initial.operations[operation.operationId].headIds.at(-1);
+  assert.equal(initial.heads[id]?.stage,'clay',JSON.stringify(initial.pendingReasons));
+  assert.equal(initial.audits[id],'missing');
+  const turnId=randomUUID(),wake=await controller.claimWake(turnId);
+  if (wake) await controller.consumeWake(wake.wakeId,turnId);
+  await add('outside',99);
   await agentCommand(dir,job.run,'select',id);
   const before = await fs.readFile(path.join(dir,'selected.json'));
   assert.ok((await start()).canResumeParallel());
-  const action = '<!-- MORPHOGEM_ACTION {"type":"export_checkpoints","formats":["fbx"]} -->';
-  async function mock(expected,action) {
-    let data='';
-    for await (const chunk of process.stdin) data+=chunk;
-    const prompt = JSON.parse(data).message.content;
-    if (process.env.MORPHOGEM_AGENT_ROLE!=='scheduler' || !process.argv.includes('--sandbox')) throw Error('Unexpected worker');
-    if (!prompt.includes(expected) || !prompt.includes('unfinished parallel batch')) throw Error('Missing summary');
-    const response = prompt.includes('User: clarify') ? action+'<!-- MORPHOGEM_WAITING_USER -->' : action;
-    console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response}}));
-  }
-  await fs.writeFile(bin,'await ('+mock+')('+JSON.stringify(id)+','+JSON.stringify(action)+');');
-  const mgr = createAgySessionManager({sessionMgr:{getState:()=>({active})}});
+  const archive=await fs.readFile(active.path);
+  await writeFixtureCli(bin,async ({prompt,call,config,assert})=>{
+    const status=await call('master_status');
+    assert.equal(status.active,null);
+    if (prompt.message.text==='clarify') {
+      const paused=await call('master_pause',{mode:'drain',reason:'Which parts should I export?'});
+      assert.equal(paused.state,'PAUSED');
+      return 'Which parts should I export?';
+    }
+    assert.equal(prompt.message.text,'export');
+    const result=await call('master_export',{mode:'top_n',count:1,formats:['fbx']});
+    assert.deepEqual(result.frozenIds,[config.id]);
+    return 'Export accepted';
+  },{id});
+  await write(path.join(projectDir,'agent-cli.json'),{activeCli:'antigravity',profiles:{antigravity:{path:bin,model:'planner'}}});
+  const workers=[];
+  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},masterOptions:{
+    runtimeOptions:fixtureRuntimeOptions(projectDir),executors:{produce:job=>{workers.push(job);assert.fail('Unexpected Worker');}},
+  }});
   t.after(()=>mgr.close());
   const run = userMessage=>mgr.runMasterSession({blenderAgent:true,goalMode:true,maxGoalRounds:3,userMessage});
   const exported = await run('export');
-  assert.equal(exported.goalStatus,'completed');
+  assert.equal(exported.goalStatus,'exported',exported.session.lastResponse);
+  assert.match(exported.session.lastResponse,/Export accepted/);
+  assert.equal(exported.session.logs.filter(e=>e.kind==='text' && /Export accepted/.test(e.text)).length,1);
+  const savedSession=JSON.parse(await fs.readFile(path.join(projectDir,'work','agy-sessions.json'),'utf8'));
+  assert.equal(savedSession.master.logs.filter(e=>e.kind==='text' && /Export accepted/.test(e.text)).length,1);
+  assert.equal(exported.dispatches.length,0);
+  const root=path.join(projectDir,'work','master');
+  const state=async()=>JSON.parse(await fs.readFile(path.join(root,taskId,'master-state.json'),'utf8'));
+  const s=await state();
+  assert.equal(s.state,initial.state);
+  assert.ok(!s.published && !s.activeOperationId);
+  const [op]=Object.values(s.operations).filter(op=>op.exportId);
+  assert.equal(op.state,'succeeded');
+  assert.deepEqual(op.headIds,[id]);
+  const folder=path.join(projectDir,'exports',op.exportId);
+  const {items}=JSON.parse(await fs.readFile(path.join(folder,'manifest.json'),'utf8'));
+  assert.equal(items.length,1);
+  assert.equal(items[0].checkpointId,id);
+  assert.equal(items[0].passed,false);
+  assert.equal(items[0].score,54);
+  assert.deepEqual(await fs.readFile(path.join(folder,items[0].fbxFile)),mesh);
+  assert.deepEqual(await fs.readFile(path.join(dir,'selected.json')),before);
   assert.equal(exported.goalRoundsRan,1);
   assert.match(exported.session.lastResponse,/未达标/);
   assert.match(JSON.stringify(exported.session.logs),/\.fbx/);
   const waiting = await run('clarify');
-  assert.equal(waiting.goalStatus,'waiting_user');
+  assert.equal(waiting.goalStatus,'waiting_user',waiting.session.lastResponse);
+  assert.match(waiting.session.lastResponse,/Which parts/);
+  const paused=await state();
+  assert.equal(paused.state,'PAUSED');
+  assert.equal(paused.pauseMode,'drain');
+  assert.equal(paused.meter.used.jobs,initial.meter.used.jobs);
+  assert.deepEqual(paused.operations[operation.operationId],initial.operations[operation.operationId]);
+  assert.deepEqual(workers,[]);
+  assert.equal(waiting.dispatches.length,0);
+  assert.equal(Object.keys(paused.operations).length,2);
+  assert.ok(!paused.published && !paused.publication);
+  assert.deepEqual(await fs.readFile(active.path),archive);
   assert.doesNotMatch(JSON.stringify(waiting.session.logs),/No verified build|等待整模成品/);
   assert.equal((await fs.readdir(path.join(projectDir,'exports'))).length,1);
   assert.deepEqual(await fs.readFile(path.join(dir,'selected.json')),before);
@@ -261,3 +426,4 @@ test('HTTP trace-export and export-node enforce origin, workspace, delivery and 
   assert.equal(bundled.headers.get('content-type'),'application/zip');
   assert.deepEqual(Buffer.from((await unzip(await bundled.arrayBuffer()))['单件.fbm/T_a.png']),texture);
 });
+}

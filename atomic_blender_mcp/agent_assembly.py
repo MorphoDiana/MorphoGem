@@ -28,13 +28,18 @@ def read_parts(config, output):
             raise ValueError(f'{key}: expected an absolute existing FBX path')
         if source.resolve() == (output / 'model.fbx').resolve():
             raise ValueError(f'{key}: output would overwrite the source')
+        scale = part.setdefault('scale', 1)
+        if isinstance(scale, list):
+            if len(scale) != 3 or any(type(v) not in (int, float) or v != scale[0] for v in scale):
+                raise ValueError(f'{key}: revise non-uniform scale')
+            part['scale'] = scale[0]
         for field in ('position', 'rotation', 'scale'):
             values = [part[field]] if field == 'scale' else part[field]
             if (not isinstance(values, list) or len(values) != (1 if field == 'scale' else 3)
                     or any(type(v) not in (float, int) or not math.isfinite(v) for v in values)):
                 raise ValueError(f'{key}: invalid {field}')
-        if part['scale'] <= 0:
-            raise ValueError(f'{key}: scale must be positive')
+        if part['scale'] <= 0 or part['scale'] > 1000:
+            raise ValueError(f'{key}: scale must be in (0, 1000]')
     return parts
 
 

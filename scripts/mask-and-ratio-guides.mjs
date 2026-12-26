@@ -8,14 +8,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import {spawn} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
-import {findVisionPython} from '../server-blender.mjs';
+import {runVisionScript} from '../server-blender.mjs';
 import {renderProportionMannequinRgba} from '../public/proportion-mannequin.mjs';
 import {compositeMaskHighlightRgba} from '../public/mask-color-analyzer.mjs';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PREPARE_GUIDES_PY = path.join(__dirname, 'prepare_guides.py');
 
 // --- CRC32 & Pure Node.js PNG Encoder / Decoder ---
 const CRC_TABLE = (() => {
@@ -170,54 +165,16 @@ export function decodePngToRgba(buf) {
   return {width, height, rgba};
 }
 
-function runPythonHelper(args) {
-  return new Promise(async resolve => {
-    const pyCmd = await findVisionPython();
-    if (!pyCmd) {
-      resolve(false);
-      return;
-    }
-    const child = spawn(pyCmd, [PREPARE_GUIDES_PY, ...args], {
-      windowsHide: true,
-      shell: false,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
-    });
-    child.on('error', () => resolve(false));
-    child.on('close', code => resolve(code === 0));
-  });
-}
-
-async function runPythonHelperJson(args) {
-  const pyCmd = await findVisionPython();
-  if (!pyCmd) return null;
-  return new Promise(resolve => {
-    const child = spawn(pyCmd, [PREPARE_GUIDES_PY, ...args], {
-      windowsHide: true,
-      shell: false,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: {...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8'},
-    });
-    let out = '';
-    child.stdout?.on('data', chunk => { out += chunk.toString('utf8'); });
-    child.on('error', () => resolve(null));
-    child.on('close', code => {
-      if (code !== 0) {
-        resolve(null);
-        return;
-      }
-      const line = out.trim().split(/\r?\n/).reverse().find(l => l.trim().startsWith('{'));
-      if (!line) {
-        resolve(null);
-        return;
-      }
-      try {
-        resolve(JSON.parse(line));
-      } catch {
-        resolve(null);
-      }
-    });
-  });
+async function runPythonHelper(args) {
+  try {
+    const {stdout} = await runVisionScript('prepare_guides', args);
+    return JSON.parse(stdout.trim().split(/\r?\n/).at(-1));
+  } catch (error) {
+    // The standalone 2D PNG path works without a Blender installation.
+    // An incompatible pack or a failed audit must still surface.
+    if (error.code === 'BLENDER_REQUIRED') return null;
+    throw error;
+  }
 }
 
 // --- Pure-JS Fallback Proportion Ruler ---
@@ -588,7 +545,7 @@ export async function generateViewsAuditBoardAndMetrics({
   if (designPath) args.push('--design', designPath);
   if (symmetryX) args.push('--symmetry-x');
 
-  const pyRes = await runPythonHelperJson(args);
+  const pyRes = await runPythonHelper(args);
   if (pyRes?.ok) {
     return {
       ok: true,

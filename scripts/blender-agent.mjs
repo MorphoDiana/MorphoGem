@@ -10,7 +10,7 @@ import {
   atomicWrite,
   atomicWriteUnlocked,
   findBlender,
-  findVisionPython,
+  findVisionLauncher as findVisionPython,
   getActiveFileWriteCount,
   getFileCommitToken,
   getFileWriteCommitSeq,
@@ -18,7 +18,9 @@ import {
   withFileWriteLock,
 } from '../server-blender.mjs';
 import {checkFBX} from '../public/mgem-project.mjs';
-import {runBmeshInBlender} from './blender-ops-cli.mjs';
+import {digest,sha256Hex} from './master-schema.mjs';
+import {withCheckpointTransaction,workspaceProject} from '../server-project-tx.mjs';
+import {runTrustedPipeline,buildGeneratedMesh} from '../server-sandbox.mjs';
 import {branchFolder, refinementProgress} from './agent-refinement.mjs';
 import {artifactCheckpoint,isRolledBackCheckpoint,recordArtifact,ROLLED_BACK_DIR} from './agent-artifacts.mjs';
 import {isQuadTopology,modelSettings,normalizeTopologyStats,QUAD_MIN_PCT,topologies,validTopologyCounts} from '../public/agent-model-settings.mjs';
@@ -40,7 +42,7 @@ import {
   validateCommittedGateSchema,
   verifyStagePrerequisites,
 } from './agent-quality.mjs';
-import {artifactStages,modelStages as stages,allMeshStages,tripoStages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,partKey,assemblyConfig,readReceipt,readManifest,listReceipts,verifyAssemblyMirrorConsistency,verifyJoin,uuid} from './agent-route.mjs';
+import {resolveEffectiveViews,resolveEffectiveBom,artifactStages,modelStages as stages,allMeshStages,tripoStages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,partKey,assemblyConfig,readReceipt,readManifest,listReceipts,verifyAssemblyMirrorConsistency,verifyJoin,uuid} from './agent-route.mjs';
 import {runTripoSoftPart,runTripoHardRetexture,TripoPausedError} from './agent-tripo.mjs';
 
 const root = fileURLToPath(new URL('../atomic_blender_mcp/', import.meta.url));
@@ -207,12 +209,12 @@ const angles = ['front', 'back', 'left', 'right', 'top', 'bottom', 'side', 'iso'
 const obliqueAngles = ['iso_back', 'underside'];
 const allRenderAngles = [...angles, ...obliqueAngles];
 const auditResolution = () => process.env.MORPHOGEM_AUDIT_RESOLUTION || '1024';
-const execute = async (bin, args, env = process.env) => {
-  try {
-    return await promisify(execFile)(bin, args, {env, windowsHide: true, timeout: 360000, maxBuffer: 8 * 1024 * 1024});
-  } catch (e) {
-    throw Error((e.stderr || e.stdout || e.message).slice(-1800));
-  }
+const execute = async (bin,args)=>{
+  const blender=args.includes('--python');
+  const script=blender?args.indexOf('--python')+1:Number(args[0]==='-B');
+  const vision=blender?await findVisionPython():bin;
+  return runTrustedPipeline({blender:blender?bin:null,python:vision.python,
+    scriptPath:args[script],args:args.slice(script+(blender?2:1)),vision});
 };
 
 export function quadIssue(stats, expectedFaces) {
@@ -490,7 +492,7 @@ export function workspaceGraphLockPath(dir) {
 }
 
 export function withWorkspaceCheckpointLock(dir, fn, opts = {}) {
-  return withFileWriteLock(workspaceGraphLockPath(dir), fn, {...opts, coordinationOnly: true});
+  return withCheckpointTransaction(dir,fn,opts);
 }
 
 function collectUuidsFromJson(val, outSet) {
@@ -511,9 +513,53 @@ function collectUuidsFromJson(val, outSet) {
   }
 }
 
-export async function collectWorkspaceReferencedCheckpoints(dir, candidateIds = []) {
+export async function collectProtectedCheckpoints({dir,candidateIds=[],tasks=[]}) {
+  return collectWorkspaceReferencedCheckpoints(dir,candidateIds,tasks);
+}
+export async function collectWorkspaceReferencedCheckpoints(dir, candidateIds = [],tasks=[]) {
   const candidateSet = new Set(candidateIds.filter(Boolean));
   const seedIds = new Set();
+
+  // References from other tasks survive snapshot deletion and input changes.
+  // Read all revisions conservatively, including superseded history and forks.
+  collectUuidsFromJson(tasks,seedIds);
+  const project=workspaceProject(dir);
+  const pending=path.join(project,'.publish-pending.json');
+  try {
+    if (fsSync.existsSync(pending)) collectUuidsFromJson(await load(pending),seedIds);
+    const exportsRoot=path.join(project,'exports');
+    const exports=await fs.readdir(exportsRoot,{withFileTypes:true}).catch(e=>{if(e.code==='ENOENT')return [];throw e;});
+    for (const d of exports) if (d.isDirectory() && uuid.test(d.name)) {
+      const manifest=path.join(exportsRoot,d.name,'manifest.json');
+      if (fsSync.existsSync(manifest)) collectUuidsFromJson(await load(manifest),seedIds);
+    }
+  } catch { return {unverifiable:true,reachable:candidateSet}; }
+  const master=path.join(workspaceProject(dir),'work','master');
+  try {
+    const dirs=await fs.readdir(master,{withFileTypes:true}).catch(e=>{if(e.code==='ENOENT')return [];throw e;});
+    for (const d of dirs) {
+      if (!uuid.test(d.name)) continue;
+      if (!d.isDirectory()) throw Error('Invalid master directory');
+      const base=path.join(master,d.name);
+      const log=await fs.readFile(path.join(base,'master-ledger.jsonl'),'utf8').catch(e=>{
+        if(e.code==='ENOENT' && !fsSync.existsSync(path.join(base,'master-state.json')))return '';
+        throw e;
+      });
+      let prev='0'.repeat(64),seq=0;
+      for (const line of log.split('\n').filter(Boolean)) {
+        const {hash,...event}=JSON.parse(line);
+        if (event.taskId!==d.name || event.seq!==++seq || event.prevHash!==prev || digest(event)!==hash) throw Error('Invalid ledger');
+        prev=hash;
+        collectUuidsFromJson(event.payload.patch,seedIds);
+        for (const ref of Object.values(event.payload.refs)) {
+          if (!/^[a-f0-9]{64}$/.test(ref.digest)) throw Error('Invalid reference');
+          const bytes=await fs.readFile(path.join(base,'evidence',ref.digest+'.json'));
+          if (bytes.length!==ref.bytes || sha256Hex(bytes)!==ref.digest) throw Error('Invalid evidence');
+          collectUuidsFromJson(JSON.parse(bytes),seedIds);
+        }
+      }
+    }
+  } catch { return {unverifiable:true,reachable:candidateSet}; }
 
   const scanJsonRootFile = async filePath => {
     let raw;
@@ -630,7 +676,19 @@ export async function collectWorkspaceReferencedCheckpoints(dir, candidateIds = 
     }
   }
 
-  return {unverifiable: false, reachable};
+  const protectedPaths=new Set();
+  for (const id of reachable) {
+    protectedPaths.add(path.join(dir,id));
+    protectedPaths.add(path.join(dir,'audit-'+id+'.json'));
+    protectedPaths.add(path.join(dir,'view-gates',id));
+    try {
+      const audit=await readManifest(dir,'audit-'+id+'.json');
+      if (/^[a-f0-9]{64}$/.test(audit.snapshotDigest)) protectedPaths.add(path.join(dir,'review-'+audit.snapshotDigest+'.json'));
+      for (const hash of Object.values(audit.boards??{})) if (/^[a-f0-9]{64}$/.test(hash))
+        protectedPaths.add(path.join(dir,'review-'+hash+'.png'));
+    } catch (e) { if (e.code!=='ENOENT') return {unverifiable:true,reachable:candidateSet}; }
+  }
+  return {unverifiable:false,reachable,protectedPaths};
 }
 
 async function verifyCheckpointDependenciesAlive(dir, depIds) {
@@ -643,7 +701,7 @@ async function verifyCheckpointDependenciesAlive(dir, depIds) {
   }
 }
 
-async function rollbackCreatedCheckpointsSafely({dir, run, ids, viewGateId = '', err}) {
+async function rollbackCreatedCheckpointsSafely({dir, run, ids, viewGateId = '', err, workspaceLocked = false}) {
   const cleanupErrors = [];
   const committedMeta = err?.selectCommittedMeta ||
     (err?.lockReleaseFailedAfterCommit === true ? err.committedResult : null);
@@ -654,7 +712,7 @@ async function rollbackCreatedCheckpointsSafely({dir, run, ids, viewGateId = '',
 
   let coordinated = false;
   try {
-    await withWorkspaceCheckpointLock(dir, async () => {
+    const compensate = async () => {
       coordinated = true;
       if (committedMeta?.selectedFile && committedMeta?.writeMeta?.committed) {
         const {preSnap, writeMeta, writtenBytes} = committedMeta;
@@ -751,7 +809,7 @@ async function rollbackCreatedCheckpointsSafely({dir, run, ids, viewGateId = '',
         }
       }
 
-      const graphRef = await collectWorkspaceReferencedCheckpoints(dir, ids);
+      const graphRef = await collectProtectedCheckpoints({dir,candidateIds:ids});
       if (graphRef.unverifiable || ids.some(cid => graphRef.reachable.has(cid))) {
         const keepErr = new Error(`Retained committed checkpoint ${ids[0]} because active lineage still references it`);
         keepErr.code = 'EBUSY';
@@ -767,7 +825,11 @@ async function rollbackCreatedCheckpointsSafely({dir, run, ids, viewGateId = '',
         const gateErr = await removeDirSafe(path.join(dir, 'view-gates', viewGateId));
         if (gateErr) cleanupErrors.push(gateErr);
       }
-    }, {timeoutMs: 1000});
+    };
+    // record still owns the workspace transaction. Re-entering it would fail
+    // before the stamp, ownership and live-reference checks could run.
+    if (workspaceLocked) await compensate();
+    else await withWorkspaceCheckpointLock(dir, compensate, {timeoutMs: 1000});
   } catch (coordErr) {
     cleanupErrors.push(coordErr);
     if (!coordinated) {
@@ -842,21 +904,13 @@ async function tripoViews(dir,stage,partId,input) {
       input.partId !== partId || input.stage !== (hard ? 'clay' : 'part_views')) {
     throw Error('Select the matching part_views or clay checkpoint first');
   }
-  if (!hard) return input;
-  let cursor = input;
-  const seen = new Set();
-  while (cursor.stage === 'clay') {
-    if (cursor.partId !== partId || seen.has(cursor.id) || seen.size >= MAX_LINEAGE_NODES) throw Error('Invalid clay lineage');
-    seen.add(cursor.id);
-    cursor = await readReceipt(dir,cursor.parent);
-  }
-  if (cursor.stage !== 'part_views' || cursor.partId !== partId || (input.viewId && input.viewId !== cursor.id)) {
+  const {views}=await resolveEffectiveViews({dir,base:input,viewsOnly:true},partId,stage);
+  if (!views || hard && input.viewId!==views.id || !['front','left','right','back'].every(k=>views.images[k]))
     throw Error('Wrong clay reference scope');
-  }
-  return artifactCheckpoint(dir,cursor.id);
+  return views;
 }
 
-export async function executeTripoStageForBranch({dir,draftDir,run,stage,partId,partName,current,settings,callTripo,assertCurrent}) {
+export async function executeTripoStageForBranch({dir,draftDir,run,stage,partId,partName,current,settings,callTripo,assertCurrent,effect,quoteStep}) {
   if (path.resolve(await branchFolder(dir,run)) !== path.resolve(draftDir) ||
       (await readSelection(draftDir))?.id !== current?.id) throw Error('Stale Tripo selection');
   const input = await checkpoint(dir,current?.id);
@@ -882,7 +936,7 @@ export async function executeTripoStageForBranch({dir,draftDir,run,stage,partId,
   try {
     const generate = hard ? runTripoHardRetexture : runTripoSoftPart;
     assertCurrent?.();
-    const asset = await generate({dir:staging,draftDir,run,partId,partName,viewId:views.id,refs,
+    const asset = await generate({dir:staging,workspaceDir:dir,draftDir,run,partId,partName,viewId:views.id,refs,effect,quoteStep,assertCurrent,
       sourceClay:hard ? input : undefined,settings:settings ?? {},callTripo,renderPreview});
     return await withWorkspaceCheckpointLock(dir,async () => {
       assertCurrent?.();
@@ -907,15 +961,9 @@ export async function executeTripoStageForBranch({dir,draftDir,run,stage,partId,
 async function resolveDesignPath(dir, viewId, partId) {
   if (!viewId || !partId) return '';
   try {
-    const rec = await readReceipt(dir, viewId);
-    for (const pid of [rec.parent, ...(rec.parents || [])].filter(Boolean)) {
-      const anc = await readReceipt(dir, pid).catch(() => null);
-      if (anc?.stage === 'part_design' && anc.partId === partId && anc.images?.design) {
-        const p = path.join(dir, anc.id, anc.images.design);
-        await fs.stat(p);
-        return p;
-      }
-    }
+    const base=await readReceipt(dir,viewId);
+    const {design}=await resolveEffectiveViews({dir,base},partId,base.stage);
+    if (design) return path.join(dir,design.id,design.images.design);
   } catch { /* optional design reference */ }
   return '';
 }
@@ -981,47 +1029,11 @@ export async function ensureViewGate(dir, viewId, partId, refs) {
   return withViewGateLock(dir, gateKey, () => ensureViewGateUnlocked(dir, gateKey, viewId, partId, orthoEntries));
 }
 
-async function findUpstreamSharedBase(dir, startId, expectedBomId = '') {
-  const queue = uuid.test(startId || '') ? [startId] : [];
-  const seen = new Set();
-  while (queue.length && seen.size < MAX_TOTAL_LINEAGE_NODES) {
-    const id = queue.shift();
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const rec = await readReceipt(dir, id).catch(() => null);
-    if (!rec) continue;
-    if (!rec.partId && ['whole_views', 'bom'].includes(rec.stage)) {
-      if (!expectedBomId) return rec;
-      if (rec.stage === 'bom' && rec.id === expectedBomId) return rec;
-      if (rec.stage === 'whole_views') {
-        const wLineage = await findSingleLineageBom(dir, rec);
-        if (wLineage.ok && wLineage.bom?.id === expectedBomId) return rec;
-      }
-    }
-    const skipMirror = typeof rec.mirroredFrom === 'string' ? rec.mirroredFrom : '';
-    for (const pid of [rec.parent, ...(Array.isArray(rec.parents) ? rec.parents : [])]) {
-      if (uuid.test(pid || '') && pid !== skipMirror && !seen.has(pid)) queue.push(pid);
-    }
-  }
-  return null;
-}
-
-async function findUpstreamBom(dir, startIds = []) {
-  for (const rootId of startIds) {
-    if (!uuid.test(rootId || '')) continue;
-    const startRec = await readReceipt(dir, rootId).catch(() => null);
-    if (!startRec) continue;
-    if (startRec.stage === 'bom') return startRec;
-    const lineage = await findSingleLineageBom(dir, startRec);
-    if (lineage.ok && lineage.bom) return lineage.bom;
-  }
-  return null;
-}
-
 export async function resolveMetricFrame(dir, viewId, partId, current = null) {
   // The current mesh can identify the BOM, but its measured bounds are never a target.
   const validDims = dims => Array.isArray(dims) && dims.length === 3 && dims.every(n => Number.isFinite(n) && n > 0);
-  const bom = await findUpstreamBom(dir, [viewId, current?.id, current?.parent]);
+  const anchor=[viewId,current?.id,current?.parent].find(id=>uuid.test(id??''));
+  const bom=anchor?await resolveEffectiveBom({dir},anchor).catch(()=>null):null;
   if (bom) {
     const bomParts = Array.isArray(bom.parts) ? bom.parts : [];
     if (partId) {
@@ -1121,9 +1133,7 @@ async function ensureMetricRulersUnlocked(dir, gate, viewId, partId, current = n
     if (frame.customBounds) cliArgs.push('--bounds-json', JSON.stringify(frame.customBounds));
     else if (frame.dimensions) cliArgs.push('--dimensions', frame.dimensions.join(','));
     else if (Number.isFinite(frame.sizeM)) cliArgs.push('--size-m', String(frame.sizeM));
-    const {stdout} = await promisify(execFile)(await findVisionPython(), cliArgs, {
-      windowsHide: true, timeout: 360000, maxBuffer: 8 * 1024 * 1024,
-    });
+    const {stdout}=await execute(await findVisionPython(),cliArgs);
     const cliResult = JSON.parse(String(stdout || '').trim() || '{}');
     if (cliResult?.ok !== true) {
       await purgeStaleMetricRulers(gate.gateDir);
@@ -1671,7 +1681,7 @@ async function checkedColoringDraft(draftDir) {
   return draft;
 }
 
-export async function agentCommand(dir, run, cmd, arg, projectionViews) {
+export async function agentCommand(dir, run, cmd, arg, projectionViews, host={}) {
   const stepStartedAt = Date.now();
   if (!dir || !run) throw Error('Blender Agent workspace and run are required');
   const draftDir = await branchFolder(dir,run);
@@ -1865,6 +1875,7 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
           dir,
           run,
           ids: [item.id],
+          workspaceLocked: true,
           viewGateId: ['part_views', 'whole_views'].includes(item.stage) ? item.id : '',
           err,
         });
@@ -1948,7 +1959,10 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   if (cmd==='assemble' && !viewId) {
     const whole = progress?.lineage.findLast(s=>s.stage==='whole_views');
     viewId = whole?.id || (branch?.assemblyId && (await readReceipt(dir,branch.assemblyId)).viewId);
-    if (!viewId && !branch) viewId = (await listReceipts(dir)).findLast(s=>s.stage==='whole_views' && s.createdBy===run)?.id;
+    if (!viewId && current?.id && !branch) {
+      const base=await readReceipt(dir,current.id);
+      viewId=(await resolveEffectiveViews({dir,base},base.partId,base.stage)).whole?.id;
+    }
   }
   let refs = {};
   try { refs = buildRefs ?? await references(dir,viewId,partId); } catch (e) { if (viewId) throw e; warnings.push(e.message); }
@@ -1992,14 +2006,9 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     if (branch?.partId && Array.isArray(branch?.components) && current?.id && allMeshStages.includes(current.stage)) {
       const currentRec = await readReceipt(dir, current.id);
       await checkSource(currentRec, new Set([id]));
-      // Resolve current.id's authoritative BOM lineage strictly via findSingleLineageBom (MAX_LINEAGE_NODES = 256).
-      // NEVER fall back to branch.checkpointId when current lineage fails or exceeds depth (REG-P2-05)!
-      const currentBomLineage = await findSingleLineageBom(dir, currentRec);
-      if (!currentBomLineage.ok) {
-        throw Error('Corrupt or cyclic component BOM lineage; cannot synchronize mirrored sibling parts');
-      }
-      const bomRec = currentBomLineage.bom;
-      const activeSharedBase = await findUpstreamSharedBase(dir, current.id, bomRec?.id || '');
+      const bomRec=await resolveEffectiveBom({dir,base:currentRec},current.id);
+      const shared=await resolveEffectiveViews({dir,base:currentRec},currentRec.partId,currentRec.stage);
+      const activeSharedBase=shared.whole??shared.bom;
       if (bomRec && !activeSharedBase) {
         throw Error('Unable to resolve active BOM shared base for mirror synchronization');
       }
@@ -2053,9 +2062,11 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
     // Execute exactly the bytes inspected by the coloring guard.
     if (coloringDraft) await fs.writeFile(file('build.py'), coloringDraft);
     else await fs.copyFile(path.join(draftDir, 'build.py'), file('build.py'));
-    const result = await runBmeshInBlender({scriptPath:file('build.py'), blendPath:file('model.blend'),
-      outFbxPath:fbxPath, clearExisting:true, preferLive:false});
-    faces = result.parts.reduce((n, p) => n + p.faces, 0);
+    const result=await buildGeneratedMesh({dir,projectDir:workspaceProject(dir),
+      scriptPath:file('build.py'),blender,signal:host.signal,python:(await findVisionPython()).python});
+    checkFBX(result.files['model.fbx']);
+    for (const [name,bytes] of Object.entries(result.files)) await fs.writeFile(file(name),bytes,{flag:'wx'});
+    faces=result.topology.faces;
     stageTopology = result.topology;
     if (!faces) throw Error('The script produced no mesh faces');
     input = fbxPath;
@@ -2078,21 +2089,16 @@ export async function agentCommand(dir, run, cmd, arg, projectionViews) {
   let referenceHullVeto = false, waiverEvidence, claySubscores;
   const coloringDiagnostics = {};
   const projectionFile = cmd === 'coloring'
-    ? await prepareColoringProjection({dir, folder, current, input, projectable, blender, warnings, gate, refs, coloringMode})
+    ? await prepareColoringProjection({dir, folder, current, input, projectable, blender, warnings, gate, refs, coloringMode,generateImage:host.generateImage})
     : file('projection.json');
   const reviewHashes = {};
   try {
-    let env;
-    if (cmd === 'coloring') {
-      const python = await findVisionPython().catch(() => null);
-      if (python) env = {...process.env, MORPHOGEM_VISION_PYTHON: python};
-    }
     await execute(blender, ['--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
       '--python',path.join(root,'lookdev_pipeline.py'),'--','--mode',mode,'--fbx',input,'--stage',renderStage,
       '--ref_views_json',projectionFile,'--views',views.join(','),'--out_dir',folder,
       '--out_fbx',fbxPath,'--resolution',auditResolution(),'--samples','12','--agent_snapshot',
       '--tex_size',!targets && faces > 8000 ? '4096' : '2048',
-      ...(targets ? ['--agent_parts',JSON.stringify(targets)] : [])], env);
+      ...(targets ? ['--agent_parts',JSON.stringify(targets)] : [])]);
     ({rendered_views:renders,projection} = await load(file('blender_render_manifest.json')));
   } catch (e) {
     if (cmd !== 'build') throw e;

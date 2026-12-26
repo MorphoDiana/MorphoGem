@@ -33,6 +33,9 @@ jobs:
         working-directory: desktop
         run: npm ci
 
+      - name: Restore and verify private vision wheels
+        run: node scripts/ensure-vision-pack.mjs
+
       - name: Run core MCP & clean-room verification tests
         run: npm test
 
@@ -43,7 +46,7 @@ jobs:
 
       - name: Build Windows NSIS Setup Installer Locally
         working-directory: desktop
-        run: npx electron-builder --win nsis --publish never
+        run: npm run dist:installer
 
       - name: Prepare Clean Installer Files
         shell: pwsh

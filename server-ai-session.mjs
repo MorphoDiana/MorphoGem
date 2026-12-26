@@ -1,4 +1,6 @@
 // MorphoGem Clean-Room Project Persistence & Granular Node-Locked AI Session Engine
+import {recoverProjectPublication} from './server-master-controller.mjs';
+import {withProjectTransaction,fileState,replaceArchive,assertProjectWritable} from './server-project-tx.mjs';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
@@ -133,7 +135,7 @@ export function createSessionManager(options = {}) {
         if (watchDebounceTimer) clearTimeout(watchDebounceTimer);
         watchDebounceTimer = setTimeout(() => {
           watchDebounceTimer = null;
-          void syncActiveFromDiskIfChanged({broadcast: true});
+          void syncActiveFromDiskIfChanged({broadcast:true}).catch(()=>{});
         }, 90);
         watchDebounceTimer.unref?.();
       });
@@ -159,9 +161,10 @@ export function createSessionManager(options = {}) {
     }
   }
 
-  async function syncActiveFromDiskIfChanged({broadcast = false} = {}) {
+  async function syncActiveFromDiskIfChanged({broadcast = false,recover=false,force=false} = {}) {
     const observed = state.active;
     if (!observed?.path || switchingProject) return false;
+    const recovered=recover && await recoverProjectPublication(observed.path,observed.id);
     let st;
     try {
       st = await fs.stat(observed.path);
@@ -170,11 +173,13 @@ export function createSessionManager(options = {}) {
     }
     if (!st.isFile() || state.active !== observed || switchingProject) return false;
     ensureActiveDirectoryWatcher();
-    if (st.mtimeMs === lastKnownMtimeMs && st.size === lastKnownSize) return false;
+    if (!force && !recovered && st.mtimeMs === lastKnownMtimeMs && st.size === lastKnownSize) return false;
 
     let diskBytes;
     try {
+      assertProjectWritable(path.dirname(observed.path));
       diskBytes = await fs.readFile(observed.path);
+      assertProjectWritable(path.dirname(observed.path));
     } catch {
       return false;
     }
@@ -286,20 +291,39 @@ export function createSessionManager(options = {}) {
     }
   }
 
-  async function saveArchiveBytes(rawBuffer, {validateFull = false, clearRequest = false} = {}) {
+  async function saveArchiveBytes(rawBuffer, {validateFull = false, clearRequest = false,baseSha} = {}) {
+    const observed=state.active;
     const project = validateFull ? (await unpackProject(rawBuffer)).project : readProjectManifestFast(rawBuffer);
     assertProjectStable();
-    const save = () => persistArchive(rawBuffer, project, clearRequest);
+    const save = () => persistArchive(rawBuffer, project, clearRequest,observed,baseSha);
     return withProjectSwitch(save, !clearRequest && state.active?.id === project.id);
   }
 
-  async function persistArchive(rawBuffer, project, clearRequest) {
+  async function persistArchive(rawBuffer, project, clearRequest,observed,baseSha) {
     const destFile = await resolveProjectFileForSave(project);
     const projFolder = path.dirname(destFile);
+    if (clearRequest && observed?.path && observed.path!==destFile)
+      await recoverProjectPublication(observed.path,observed.id);
+    const recovered=await recoverProjectPublication(destFile,project.id);
+    const base=fileState(destFile);
+    // Reopening the pre-crash bytes must never undo a recovered publication.
+    if (recovered) {
+      if (!clearRequest) throw Object.assign(Error('Project recovered'),{statusCode:409,code:'DISK_UPDATED_EXTERNALLY'});
+      rawBuffer=base.bytes;
+      ({project}=await unpackProject(rawBuffer));
+    }
+    const expected=baseSha || (!recovered && observed?.path===destFile ? observed.sha256 : null);
+    const valid=()=>{
+      if (observed!==state.active || (expected && expected!==base.hash))
+        throw Object.assign(Error('Project changed during save'),{statusCode:409,code:'DISK_UPDATED_EXTERNALLY'});
+    };
+    return withProjectTransaction({projectDir:projFolder,others:observed?.directory?[observed.directory]:[]},async tx=>{
+    valid();
     await fs.mkdir(path.join(projFolder, 'work'), {recursive: true});
     await fs.mkdir(path.join(projFolder, 'images'), {recursive: true});
     await fs.mkdir(path.join(projFolder, 'exports'), {recursive: true});
-    await atomicWrite(destFile, rawBuffer);
+    if (!recovered) await replaceArchive(tx,destFile,rawBuffer,base,valid);
+    else if (fileState(destFile).hash!==base.hash) throw Object.assign(Error('Project changed'),{statusCode:409});
     await refreshActiveDiskStat(destFile);
     const digest = await sha256BufferAsync(rawBuffer);
     if (clearRequest || state.request?.projectId !== project.id) state.request = null;
@@ -314,6 +338,7 @@ export function createSessionManager(options = {}) {
     await persistState();
     ensureActiveDirectoryWatcher();
     return {project, active: state.active};
+    });
   }
 
   async function listRecentProjects() {
@@ -390,7 +415,7 @@ export function createSessionManager(options = {}) {
           closeWatcher();
           await persistState();
         } else {
-          await syncActiveFromDiskIfChanged({broadcast: false});
+          await syncActiveFromDiskIfChanged({broadcast:false,recover:true});
         }
         sendJson(200, {
           ok: true,
@@ -403,7 +428,7 @@ export function createSessionManager(options = {}) {
 
       // 1b. Real-time Server-Sent Events stream for instant Agent write-back & lock refresh
       if (pathname === '/api/session/events' && req.method === 'GET') {
-        await syncActiveFromDiskIfChanged({broadcast: false});
+        await syncActiveFromDiskIfChanged({broadcast:false,recover:true});
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -438,7 +463,10 @@ export function createSessionManager(options = {}) {
           sendJson(404, {error: 'No active saved project'});
           return true;
         }
+        await recoverProjectPublication(state.active.path,state.active.id);
+        assertProjectWritable(path.dirname(state.active.path));
         const bytes = await fs.readFile(state.active.path);
+        assertProjectWritable(path.dirname(state.active.path));
         const fileSha = sha256Hex(bytes);
         if (state.active && state.active.sha256 !== fileSha) {
           state.active.sha256 = fileSha;
@@ -477,7 +505,7 @@ export function createSessionManager(options = {}) {
             return true;
           }
         }
-        const {active} = await saveArchiveBytes(raw);
+        const {active} = await saveArchiveBytes(raw,{baseSha});
         sendJson(200, {ok: true, active, request: state.request});
         return true;
       }
@@ -530,7 +558,7 @@ export function createSessionManager(options = {}) {
           sendJson(409, {error: 'Project changed during save / 保存期间工程已更改', code: 'DISK_UPDATED_EXTERNALLY', active: state.active, request: state.request});
           return true;
         }
-        const {active} = await saveArchiveBytes(updatedArchive);
+        const {active} = await saveArchiveBytes(updatedArchive,{baseSha:baseSha || sha256Hex(diskBytes)});
         sendJson(200, {ok: true, active, request: state.request});
         return true;
       }
@@ -560,21 +588,28 @@ export function createSessionManager(options = {}) {
           return true;
         }
         await withProjectSwitch(async () => {
-          const raw = await fs.readFile(targetPath);
-          const {project} = await unpackProject(raw);
-          await refreshActiveDiskStat(targetPath);
-          state.active = {
-            id: project.id,
-            name: project.name,
-            path: targetPath,
-            directory: path.dirname(targetPath),
-            sha256: sha256Hex(raw),
-            updatedAt: new Date().toISOString(),
-          };
-          state.request = null;
-          await persistState();
-          ensureActiveDirectoryWatcher();
-          broadcastSessionEvent('open-recent');
+          if (state.active?.path && state.active.path!==targetPath)
+            await recoverProjectPublication(state.active.path,state.active.id);
+          const saved=readProjectManifestFast(await fs.readFile(targetPath));
+          await recoverProjectPublication(targetPath,saved.id);
+          return withProjectTransaction({projectDir:path.dirname(targetPath),
+            others:state.active?.directory?[state.active.directory]:[]},async () => {
+            const raw = await fs.readFile(targetPath);
+            const {project} = await unpackProject(raw);
+            await refreshActiveDiskStat(targetPath);
+            state.active = {
+              id: project.id,
+              name: project.name,
+              path: targetPath,
+              directory: path.dirname(targetPath),
+              sha256: sha256Hex(raw),
+              updatedAt: new Date().toISOString(),
+            };
+            state.request = null;
+            await persistState();
+            ensureActiveDirectoryWatcher();
+            broadcastSessionEvent('open-recent');
+          });
         });
         sendJson(200, {ok: true, active: state.active});
         return true;

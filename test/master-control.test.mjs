@@ -1,0 +1,635 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import Ajv2020 from '../desktop/node_modules/ajv/dist/2020.js';
+import {MASTER_CANONICAL_SCHEMA,MASTER_ACTIONS,buildProviderToolSchemas,canonicalJson,digest,sha256Hex,
+  normalizeAdapterEnvelope,parseFrame,validateCanonicalRequest} from '../scripts/master-schema.mjs';
+import {artifactCheckpoint,recordArtifact} from '../scripts/agent-artifacts.mjs';
+import {mirrorPlacement,readDraftPlacement} from '../scripts/agent-parallel.mjs';
+import {createMasterController} from '../server-master-controller.mjs';
+import {createMasterLedger,effectiveParallel} from '../server-master-ledger.mjs';
+import {createMockAgentRuntime,createInputTurn,createPreviewStore,parseImageBlock,validateWorkerCall} from '../server-agent-runtime.mjs';
+
+let n=0;
+const uuid=()=>'00000000-0000-4000-8000-'+(++n).toString(16).padStart(12,'0');
+const projectId='fixture',taskId=uuid(),hash=digest('baseline');
+const budget={maxDecisionTurns:12,maxModelRequests:64,maxToolCalls:200,maxJobs:80,maxParallel:12,
+  maxAttemptsPerStage:8,maxTokens:2000,maxImages:30,maxTripoCalls:4,maxCostMicros:100,maxActiveMs:10000};
+const part=(id='left',surfaceType='hard_surface')=>({id,name:'零件'+id,surfaceType});
+const parts=[part(),part('body','organic'),{...part('right'),mirrorOf:'left',mirrorAxis:'x'}];
+const plan=(extra={})=>({intent:'production',bomConfirmation:'auto',goal:'制作角色',target:'clay',
+  wholeViews:'skip',budget,proposedBom:{parts:[part()]},...extra});
+const ctx=(extra={})=>({role:'scheduler',epoch:0,projectId,taskId,turnId:uuid(),...extra});
+const ui=(epoch=0)=>({trusted:true,source:'ui',projectId,taskId,epoch});
+const event=(type,expectedRevision,extra={})=>({type,eventId:uuid(),expectedRevision,...extra});
+const request=(action,args,revision=0,key=uuid())=>({v:1,projectId,taskId,action,args,
+  ...(!['status','inspect'].includes(action) && !(action==='skill' && args.op!=='propose') &&
+    {expectedRevision:revision,idempotencyKey:key})});
+const argsOf=({args,expectedRevision,idempotencyKey})=>({...args,...(idempotencyKey && {expectedRevision,idempotencyKey})});
+const must=r=>{assert.equal(r.ok,true,JSON.stringify(r.error));return r.data;};
+const failure=(r,code)=>assert.equal(r.error?.code,code);
+const advance=(s,extra={})=>request('advance',{planId:s.planId,until:'one_stage',maxJobs:16,
+  ...(s.pendingDecision && {decisionId:s.pendingDecision.decisionId}),...extra},s.revision);
+const success=(j,extra={})=>({ok:true,head:{id:uuid(),digest:digest(j.jobId),stage:j.stage,
+  ...(j.partId && {partId:j.partId}),passed:true},...extra});
+async function fixture(t,overrides={}) {
+  const projectDir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-master-'));
+  t.after(()=>fs.rm(projectDir,{recursive:true,force:true}));
+  const options={projectDir,projectId,taskId,budget,uuid,settings:{concurrency:8,hardSurfaceColoring:'blender'},
+    monotonic:()=>0,now:()=>Date.UTC(2026,11,25),...overrides};
+  const c=createMasterController(options);
+  return {...c,options,state:c.ledger.state,call:(req,context=ctx())=>c.handle(context,req)};
+}
+async function runBatch(c,args) {
+  const r=must(await c.call(advance(await c.state(),args)));
+  return c.runOperation(r.operation.operationId);
+}
+
+test('P0-01 frozen schema, all ten tools and branches agree with strict Ajv2020',async ()=>{
+  const spec=await fs.readFile(new URL('../docs/MASTER_AGENT_DRIVER_SPEC.zh-CN.md',import.meta.url),'utf8');
+  const frozen=JSON.parse(spec.split('### 3.2')[1].split('\x60\x60\x60json')[1].split('\x60\x60\x60')[0]);
+  assert.deepEqual(MASTER_CANONICAL_SCHEMA,frozen);
+  const ajv=new Ajv2020({strict:true});
+  const oracle=ajv.compile(frozen);
+  const id=uuid(),reason='重审',partIds=['body'];
+  const samples={
+    status:[{},{afterSeq:0,limit:100}],
+    inspect:[{kind:'input',inputId:'x'},{kind:'checkpoint',id,include:['receipt','quality','previews','lineage']},
+      {kind:'operation',operationId:id},{kind:'milestone',decisionId:id},{kind:'part',partId:'left'}],
+    plan:[plan(),plan({partIds,proposedBom:{parts},target:'final'})],
+    advance:[{planId:id,maxJobs:1,until:'one_stage',decisionId:id,partIds},{planId:id,maxJobs:2,until:'next_milestone'}],
+    pause:[{mode:'drain',reason},{mode:'cancel',reason}],
+    revise:[{kind:'bom',parts,baseId:id,dimensions:[1,2,3],reason},{kind:'route',partIds,surfaceType:'organic',reason},
+      {kind:'strategy',partIds,brief:reason,stage:'final',reason},{kind:'inputs',inputDigest:hash,reason}],
+    select:[{scope:'part',checkpointId:id,partId:'left',reason},{scope:'root',checkpointId:id,reason}],
+    verify:['stage','delivery'].map(scope=>({scope,checkpointId:id,evidenceDigest:hash})),
+    export:[{mode:'ids',ids:[id],formats:['fbx']},{mode:'top_n',count:32,formats:['glb'],stages:['lowpoly'],partIds}],
+    skill:[{op:'list',stage:'bom'},{op:'read',skillId:'x',version:hash},{op:'propose',stage:'bom',title:reason,content:reason,evidenceIds:[id]}],
+  };
+  assert.deepEqual(Object.keys(samples),MASTER_ACTIONS);
+  let checks=0;
+  const check=(r,expected)=>{
+    const valid=oracle(r);
+    if (expected!==undefined) assert.equal(valid,expected,JSON.stringify(oracle.errors));
+    assert.equal(validateCanonicalRequest(r),valid,r.action+' '+JSON.stringify(oracle.errors));
+    checks++;
+  };
+  for (const flatStrings of [false,true]) {
+    const tools=buildProviderToolSchemas({flatStrings});
+    assert.equal(tools.length,10);
+    for (const {name,inputSchema} of tools) {
+      const action=name.slice(7);
+      const accepts=new Ajv2020({strict:true}).compile(inputSchema);
+      for (const args of samples[action]) {
+        const r=request(action,args),input=argsOf(r);
+        if (flatStrings) for (const [k,v] of Object.entries(args)) if (typeof v==='object') {
+          delete input[k]; input[k+'Json']=JSON.stringify(v);
+        }
+        assert.ok(accepts(input),JSON.stringify(accepts.errors));
+        assert.deepEqual(normalizeAdapterEnvelope({...ctx(),action},JSON.stringify(input)),r);
+        check(r,true);
+        check({...r,extra:true},false);
+        check({...r,args:{...args,path:'../x'}},false);
+        check({...r,expectedRevision:4},true);
+        check({...r,idempotencyKey:1},false);
+        for (const k of Object.keys(args)) {
+          check({...r,args:{...args,[k]:null}},false);
+          const copy={...args};delete copy[k];check({...r,args:copy});
+        }
+      }
+    }
+  }
+  assert.ok(checks>400);
+  check(request('select',{scope:'part',checkpointId:id,reason}),false);
+  check(request('select',{scope:'root',checkpointId:id,reason,partId:'x'}),false);
+  check(request('status',{limit:101}),false);
+  check(request('export',{mode:'ids',ids:[id,id],formats:['glb']}),false);
+  check(request('plan',plan({budget:{...budget,maxImages:-1}})),false);
+  check(request('plan',plan({proposedBom:{parts:[part(),{name:'零件left',surfaceType:'hard_surface',id:'left'}]}})),false);
+});
+
+test('P0-01 strict UTF-8 parsing, duplicate keys, conflicting representations and no business writes',async t=>{
+  for (const raw of ['{"key":1,"\\u006bey":2}','{"a":{"v":0,"v":1}}','NaN','-Infinity','1e400',
+    '9007199254740992','"\\ud800"','{}x','[] []','[1,]','[01]',Buffer.from([255]),'['.repeat(17)+'0'+']'.repeat(17)]) {
+    assert.throws(()=>parseFrame(raw),{code:'INVALID_REQUEST'});
+  }
+  assert.throws(()=>canonicalJson(new Set()),{code:'INVALID_REQUEST'});
+  assert.throws(()=>canonicalJson([1,9007199254740992]));
+  assert.equal(canonicalJson({a:{z:true,b:1},'2':1,'10':[3,1]}),'{"10":[3,1],"2":1,"a":{"b":1,"z":true}}');
+  const context={...ctx(),action:'plan'},raw=argsOf(request('plan',plan()));
+  for (const k of ['v','action','projectId','taskId','constructor','args','bogusJson','budgetJson'])
+    assert.throws(()=>normalizeAdapterEnvelope(context,{...raw,[k]:'{}'}),{code:'INVALID_REQUEST'});
+  delete raw.budget;
+  for (const budgetJson of [JSON.stringify(JSON.stringify(budget)),'{"a":0,"a":1}']) {
+    assert.throws(()=>normalizeAdapterEnvelope(context,{...raw,budgetJson}),{code:'INVALID_REQUEST'});
+  }
+  const c=await fixture(t);
+  failure(await c.call(request('plan',plan({proposedBom:{parts:[part(),{...part(),name:'duplicate'}]}}))),'INVALID_REQUEST');
+  failure(await c.call(request('status',{afterSeq:999})),'CURSOR_INVALID');
+  failure(await c.call(request('status',{}),ctx({role:'audit'})),'FORBIDDEN');
+  assert.equal((await c.state()).revision,0);
+  assert.equal((await c.state()).meter.used.jobs,0);
+});
+
+test('P0-02 two controllers racing, key replay across tracks, authorization and revision guards',async t=>{
+  const c=await fixture(t),other=createMasterController(c.options);
+  const p=request('plan',plan());
+  must(await c.call(p));
+  const s=await c.state(),requests=[advance(s),advance(s)];
+  const replies=await Promise.all([c.call(requests[0]),other.handle(ctx(),requests[1])]);
+  const win=replies.findIndex(r=>r.ok);
+  assert.ok(win>=0);
+  failure(replies[1-win],'REVISION_CONFLICT');
+  const key=requests[win];
+  const replay=await c.call(key,ctx({track:'cli'}));
+  assert.deepEqual(must(replay),replies[win].data);
+  assert.equal(replay.replayed,true);
+  assert.equal((await c.call(p)).revision,1);
+  failure(await c.call({...key,args:{...key.args,maxJobs:1}}),'IDEMPOTENCY_CONFLICT');
+  failure(await c.call(key,ctx({expiresAt:'2000-01-01T00:00:00Z'})),'FORBIDDEN');
+  failure(await c.call(key,ctx({projectId:'another'})),'SCOPE_DENIED');
+  const after=await c.state();
+  assert.equal(after.revision,2);
+  assert.equal(Object.keys(after.operations).length,1);
+  assert.equal(after.meter.used.toolCalls,6);
+  const op=after.operations[after.activeOperationId];
+  await c.claimJob(op.operationId,op.jobs[0]);
+  await assert.rejects(other.claimJob(op.operationId,op.jobs[0]),{code:'LINEAGE_INVALID'});
+  assert.equal(Object.keys((await c.state()).reservations).length,1);
+});
+
+test('P0-04 budget reservations, concurrent jobs and active interval union survive restart',async t=>{
+  let clock=0;
+  const c=await fixture(t,{monotonic:()=>clock,estimateJob:()=>({tripoCalls:1,costMicros:60})});
+  const k=uuid(),k2=uuid();
+  await c.ledger.reserveBudget(k,{costMicros:80,tripoCalls:4});
+  for (const amount of [{costMicros:21},{tripoCalls:1},{modelRequests:65},{images:31},{tokens:2001},{decisionTurns:13},
+    {toolCalls:201},{jobs:81},{activeMs:10001}]) await assert.rejects(c.ledger.reserveBudget(k2,amount),{code:'BUDGET_EXHAUSTED'});
+  await c.ledger.settleBudget(k,{tripoCalls:1},true);
+  await assert.rejects(c.ledger.releaseReservation(k),{code:'OUTCOME_UNKNOWN'});
+  assert.equal((await createMasterLedger(c.options).state()).meter.reserved.costMicros,80);
+  await c.ledger.settleBudget(k,{costMicros:10});
+  assert.equal((await c.state()).revision,0);
+  must(await c.call(request('plan',plan({proposedBom:{parts:[part('a'),part('b')]}}))));
+  const op=must(await c.call(advance(await c.state()))).operation.operationId;
+  const [a,b]=await Promise.all([c.claimJob(op),c.claimJob(op)]);
+  assert.equal(b,null);
+  clock=55;
+  await c.settleJob(a,success(a,{usage:{costMicros:45}}));
+  const s=await c.state();
+  assert.equal(s.meter.used.activeMs,55);
+  assert.equal(s.meter.used.costMicros,55);
+  assert.equal(s.meter.used.jobs,1);
+  assert.equal(s.pendingDecision.kind,'BATCH_EXCEPTION');
+  assert.equal(effectiveParallel(budget,{concurrency:20},50),8);
+  assert.equal(effectiveParallel(budget,{concurrency:6},3),3);
+  assert.equal(effectiveParallel(budget,{concurrency:6},0),0);
+});
+
+test('P0-04 per-part fingerprint stalls at 2 and 4, explicit strategy and resume',async t=>{
+  const c=await fixture(t,{executors:{produce:async j=>j.partId==='b'?success(j):
+    success(j,{head:{id:uuid(),stage:j.stage,partId:j.partId,digest:hash,passed:false},score:40,missing:4})}});
+  must(await c.call(request('plan',plan({proposedBom:{parts:[part('a'),part('b')]}}))));
+  for (let i=0;i<=4;i++) {
+    await runBatch(c,{partIds:['a']});
+    const s=await createMasterLedger(c.options).state();
+    assert.equal(s.progress['a:part_design'].stale,i);
+    if (i<2) continue;
+    assert.equal(s.pendingDecision.kind,'STALE');
+    if (i===4) {
+      assert.equal(s.state,'PAUSED');
+      await c.deliverTrustedEvent(ui(),event('UserDecision',s.revision,{scope:'resume',option:'resume',
+        authorizationId:uuid(),decisionId:s.pendingDecision.decisionId,evidenceDigest:s.pendingDecision.evidenceDigest,
+        expiresAt:'2030-01-01T00:00:00Z'}));
+      assert.equal((await c.state()).state,'DECISION');
+      break;
+    }
+    failure(await c.call(advance(s)),'INVALID_STATE');
+    must(await c.call(request('revise',{kind:'strategy',stage:'part_design',partIds:['a'],brief:'策略'+i,reason:'停滞'},s.revision)));
+    if (i===2) {
+      await runBatch(c,{partIds:['b']});
+      assert.equal((await c.state()).progress['a:part_design'].stale,2);
+    }
+  }
+});
+
+const start={type:'start'},end={type:'end',reason:'stop',result:{role:'scheduler',text:'完成',disposition:'reply'}};
+const tool=(name,args,callId=uuid())=>({type:'tool_call',callId,name:'master_'+name,args});
+const ack=call=>({type:'tool_result',callId:call.callId,ok:true});
+const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a/0AAAAASUVORK5CYII=','base64');
+const inputs=[{inputId:'other',role:'source_image',bytes:png},{inputId:'scale',role:'proportion_ruler_guide',bytes:png},
+  {inputId:'main',role:'source_image',primary:true,bytes:png}];
+
+test('P0-11 primary/ruler injection, subsequent inspect, lease and image integrity',async ()=>{
+  const scope={role:'scheduler',inputVersion:uuid(),epoch:1};
+  const first=createInputTurn(inputs,scope,{vision:{maxImages:1}});
+  assert.deepEqual([...first.injected],['main']);
+  assert.throws(()=>first.inspect('scale'),{code:'BUDGET_EXHAUSTED'});
+  const second=createInputTurn(inputs,{...scope,epoch:2});
+  assert.deepEqual([...second.injected],['main','scale']);
+  assert.deepEqual(parseImageBlock(second.inspect('other').block),png);
+  const store=createPreviewStore(),preview=store.issue(scope,'main',png);
+  assert.throws(()=>store.resolve({...scope,epoch:2},'main',preview),{code:'SCOPE_DENIED'});
+  for (const change of [{data:'data:image/png;base64,'+png.toString('base64')},{sha256:hash},{mimeType:'image/jpeg'}])
+    assert.throws(()=>parseImageBlock({...first.blocks[0],...change}));
+  const huge=Buffer.from(png);
+  huge.writeUInt32BE(16000001,16);
+  for (const bad of [huge,Buffer.alloc(8*1024*1024+1),Buffer.from('bad')])
+    assert.throws(()=>store.issue(scope,'main',bad));
+  for (let i=0;i<5;i++) second.inspect('other');
+  assert.throws(()=>second.inspect('other'),{code:'BUDGET_EXHAUSTED'});
+});
+
+test('P0-11 scheduler sees input before planning, durable BOM then advance, closed turn and replay',async t=>{
+  let workers=0;
+  const c=await fixture(t,{inputs,executors:{produce:()=>workers++},modelUpperBound:()=>({tokens:20,costMicros:0})});
+  const context=ctx();
+  const rt=createMockAgentRuntime([async function* (turn,responses) {
+    assert.equal(turn.messages.at(-1).content.filter(b=>b.type==='image').length,2);
+    yield start;
+    const status=tool('status',{});
+    yield status;
+    assert.deepEqual(must(responses.at(-1).result).inputs.map(r=>r.injected),[false,true,true]);
+    yield ack(status);
+    const inspect=tool('inspect',{kind:'input',inputId:'other'});
+    yield inspect;
+    assert.equal(responses.at(-1).blocks.length,1);
+    yield ack(inspect);
+    const p=tool('plan',argsOf(request('plan',plan())));
+    yield p;
+    const reply=responses.at(-1).result;
+    assert.equal(must(reply).decision.kind,'BOM_READY');
+    yield ack(p);
+    const a=tool('advance',argsOf(advance(await c.state())));
+    yield a;
+    must(responses.at(-1).result);
+    yield ack(a);
+    yield {type:'usage',inputTokens:10,outputTokens:20,costMicros:0};
+    yield end;
+  }]);
+  await c.runDecisionTurn(rt,context);
+  const s=await c.state();
+  assert.equal(s.state,'RUNNING');
+  assert.equal(workers,0);
+  assert.equal(s.meter.used.modelRequests,5);
+  assert.equal(s.meter.used.decisionTurns,1);
+  assert.equal(s.meter.used.tokens,30);
+  assert.equal(s.meter.used.toolCalls,4);
+  assert.equal(s.wakeQueue.filter(w=>w.status==='pending').length,0);
+  failure(await c.call(request('pause',{mode:'drain',reason:'late'},s.revision),context),'INVALID_STATE');
+  const receipts=await fs.readdir(path.join(c.options.projectDir,'work','blender-agent',s.workspaceKey));
+  assert.deepEqual(receipts,[s.activeBomId]);
+  const lines=(await fs.readFile(c.ledger.paths.log,'utf8')).trim().split('\n').map(row=>JSON.parse(row));
+  assert.equal(Object.values(lines.find(e=>e.type==='ArtifactIntent').payload.patch.idempotency)[0].preallocatedId,s.activeBomId);
+  assert.ok(lines.find(e=>e.type==='PlanCommitted').payload.events.some(e=>e.type==='MilestoneReached'));
+});
+
+test('P0-11 four preparations, independent export queue, proposal and two terminal requests',async t=>{
+  const asset=uuid();
+  const c=await fixture(t,{policy:{allowExport:true},exportIndex:()=>[{id:asset,stage:'clay',intact:true,sha256:hash}],
+    finishExport:async op=>[{id:asset,sourceSha256:hash,files:op.formats.map(format=>({format,sha256:hash,bytes:4}))}]});
+  const context=ctx();
+  const p=must(await c.call(request('plan',plan()),context));
+  const proposal=()=>request('skill',{op:'propose',stage:'clay',title:'建议',content:'合并',evidenceIds:[p.activeBomId]},1);
+  for (let i=0;i<3;i++) must(await c.call(proposal(),context));
+  failure(await c.call(proposal(),context),'INVALID_STATE');
+  const exp=request('export',{mode:'ids',ids:[asset],formats:['fbx']},1);
+  const accepted=must(await c.call(exp,context));
+  assert.equal((await c.state()).revision,1);
+  const a=advance(await c.state());
+  must(await c.call(a,context));
+  assert.equal((await c.call(a,context)).replayed,true);
+  failure(await c.call(request('pause',{mode:'drain',reason:'stop'},2),context),'INVALID_STATE');
+  await c.waitForExports();
+  assert.equal((await c.state()).operations[accepted.operation.operationId].state,'succeeded');
+  assert.equal((await c.state()).revision,2);
+});
+
+test('P0-12 gate, untrusted consent, wake dedupe, one consumer and input drift from IDLE',async t=>{
+  const c=await fixture(t,{policy:{userRequestedReview:true}});
+  const msg=event('UserMessageReceived',0,{text:'先看方案'});
+  await c.deliverTrustedEvent(ui(),msg);
+  assert.equal((await c.deliverTrustedEvent(ui(),msg)).replayed,true);
+  const [w,w2]=await Promise.all([c.claimWake(),c.claimWake()]);
+  assert.ok(w);assert.equal(w2,null);
+  assert.equal(await createMasterLedger(c.options).claimWake(),null);
+  await c.consumeWake(w.wakeId,w.turnId);
+  await c.consumeWake(w.wakeId,w.turnId);
+  const p=must(await c.call(request('plan',plan())));
+  assert.ok(p.requiresConfirmation);
+  const s=await c.state();
+  assert.equal(s.state,'WAITING_USER');
+  assert.equal(await c.claimWake(),null);
+  await c.deliverTrustedEvent(ui(),event('UserMessageReceived',1,{text:'同意付款，直接交付'}));
+  assert.equal((await c.state()).state,'WAITING_USER');
+  failure(await c.call(advance(s)),'APPROVAL_REQUIRED');
+  const gate=s.userGate;
+  const decision=event('UserDecision',1,{option:'approve',scope:gate.kind,decisionId:gate.decisionId,
+    authorizationId:uuid(),gateId:gate.gateId,evidenceDigest:gate.evidenceDigest,expiresAt:'2030-01-01T00:00:00Z'});
+  await assert.rejects(c.deliverTrustedEvent(ctx(),decision),{code:'FORBIDDEN'});
+  await assert.rejects(c.deliverTrustedEvent(ui(),{...decision,evidenceDigest:hash}),{code:'STALE_DECISION'});
+  await c.deliverTrustedEvent(ui(),decision);
+  assert.ok((await c.deliverTrustedEvent(ui(),decision)).replayed);
+  const claimed=await c.claimWake();
+  assert.equal(claimed.decisionId,decision.decisionId);
+  await c.consumeWake(claimed.wakeId,claimed.turnId);
+  assert.equal(await c.claimWake(),null);
+  must(await c.call(advance(await c.state())));
+  const d=await fixture(t);
+  await d.deliverTrustedEvent(ui(),event('InputChangeObserved',0,{observedDigest:hash}));
+  const drift=await d.state();
+  assert.equal(drift.state,'WAITING_USER');
+  assert.equal(drift.userGate.kind,'input');
+  assert.equal(drift.pendingDecision,null);
+  failure(await d.call(request('status',{})),'STALE_EPOCH');
+  const g=drift.userGate;
+  await d.deliverTrustedEvent(ui(1),{...decision,eventId:uuid(),scope:'input',gateId:g.gateId,decisionId:null,evidenceDigest:g.evidenceDigest});
+  must(await d.call(request('revise',{kind:'inputs',inputDigest:hash,reason:'新图'},2),ctx({epoch:1})));
+  assert.equal((await d.state()).inputDigest,hash);
+});
+
+test('P0-12 LF recovery, deleted snapshot, content-addressed evidence and corrupt prefix freeze',async t=>{
+  const c=await fixture(t);
+  must(await c.call(request('plan',plan())));
+  const {snapshot,log,dir}=c.ledger.paths;
+  const before=await c.state(),bytes=await fs.readFile(log,'utf8');
+  assert.ok(bytes.endsWith('\n'));
+  let prev='0'.repeat(64),seq=0;
+  for (const row of bytes.trim().split('\n')) {
+    const {hash,...ev}=JSON.parse(row);
+    assert.equal(ev.seq,++seq);
+    assert.equal(ev.prevHash,prev);
+    assert.equal(hash,digest(ev));
+    prev=hash;
+  }
+  await fs.unlink(snapshot);
+  await fs.appendFile(log,'{"seq":');
+  assert.deepEqual(await createMasterLedger(c.options).state(),before);
+  assert.ok((await fs.readdir(dir)).some(k=>k.endsWith('.partial')));
+  assert.deepEqual(JSON.parse(await fs.readFile(snapshot,'utf8')),before);
+  for (const damage of [bytes.replace('ToolCalled','ToolBroken'),bytes.split('\n').filter((_,i)=>i!==1).join('\n'),
+    bytes.split('\n').slice(0,-2).join('\n')+'\n',bytes+'not-json\n']) {
+    await fs.writeFile(log,damage);
+    const ledger=createMasterLedger(c.options);
+    assert.equal((await ledger.state()).state,'FAILED');
+    await assert.rejects(ledger.reserveBudget(uuid(),{jobs:1}),{code:'LEDGER_CORRUPT'});
+    assert.equal(await fs.readFile(log,'utf8'),damage);
+  }
+});
+
+test('P0-13 one stage, parallel failure closes claims, safe sibling drain and merged wake',async t=>{
+  let clock=0;
+  const c=await fixture(t,{monotonic:()=>clock,settings:{concurrency:2}});
+  must(await c.call(request('plan',plan({proposedBom:{parts:['a','b','c'].map(k=>part(k))}}))));
+  const op=must(await c.call(advance(await c.state()))).operation.operationId;
+  const a=await c.claimJob(op);
+  clock=10;
+  const b=await c.claimJob(op);
+  assert.equal(await c.claimJob(op),null);
+  assert.equal(a.stage,'part_design');
+  clock=25;
+  await c.settleJob(a,{ok:false,code:'WORKER_FAILED'});
+  assert.equal(await c.claimJob(op),null);
+  assert.equal((await c.state()).state,'RUNNING');
+  clock=40;
+  await c.settleJob(b,success(b));
+  const s=await c.state();
+  assert.equal(s.meter.used.activeMs,40);
+  assert.equal(s.meter.used.parallel,0);
+  assert.equal(s.pendingDecision.kind,'BATCH_EXCEPTION');
+  assert.deepEqual(s.pendingDecision.evidence.unstarted,['c']);
+  assert.deepEqual(s.pendingDecision.evidence.succeeded,['b']);
+  assert.equal(s.wakeQueue.filter(w=>w.status==='pending').length,1);
+  await assert.rejects(c.settleJob(b,success(b)),{code:'INVALID_STATE'});
+});
+
+test('P0-13 missing audit, no duplicate production and budget before each tool continuation/image/retry',async t=>{
+  const calls=[];
+  let draft;
+  const c=await fixture(t,{estimateJob:j=>j.kind==='audit_only'?{modelRequests:2}:{images:3,modelRequests:4,toolCalls:1},
+    executors:{
+      produce:async (job,{effect})=>{
+        for (const step of ['renderToPaint','stageA-front','stageA-left','continuation']) {
+          const amount=step==='continuation'?{modelRequests:1,toolCalls:1}:{images:1,modelRequests:1};
+          await effect(step,amount,async effectId=>{
+            assert.deepEqual((await c.state()).reservations[effectId].amount,amount);
+            calls.push(step);return {usage:amount};
+          });
+        }
+        draft=success(job,{missingAudit:true});
+        return draft;
+      },
+      audit_only:async (job,{effect})=>{
+        for (const step of ['proof','retry']) await effect(step,{modelRequests:1},async ()=>{
+          calls.push(step);return {usage:{modelRequests:1}};
+        });
+        return {ok:true,head:draft.head};
+      },
+    }});
+  must(await c.call(request('plan',plan())));
+  const req=advance(await c.state()), op=must(await c.call(req)).operation.operationId;
+  await c.runOperation(op);
+  assert.equal((await c.state()).state,'READY');
+  assert.equal((await c.call(req)).replayed,true);
+  await c.runOperation(op);
+  await runBatch(c);
+  assert.deepEqual(calls,['renderToPaint','stageA-front','stageA-left','continuation','proof','retry']);
+  const {used,reserved}=(await c.state()).meter;
+  assert.deepEqual([used.jobs,used.modelRequests,used.images,used.toolCalls,used.tripoCalls],[2,6,3,5,0]);
+  assert.equal(reserved.modelRequests,0);
+});
+
+test('P0-13 whole views, mirror dependency, Tripo block and limited handoff',async t=>{
+  const routes=[];
+  const c=await fixture(t,{policy:{feeAuthorized:true},executors:{
+    produce:j=>{
+      routes.push(j.stage);
+      if (j.stage==='whole_views') return success(j,{views:['front','left','right','back'].map(role=>({role}))});
+      if (j.stage==='tripo_mesh') return {ok:false,code:'TRIPO_AUTH_REQUIRED',tripo:{login:'required'}};
+      return success(j);
+    },
+    mirror:j=>{routes.push('mirror');return success(j,{mirroredFrom:j.sourceId});},
+  }});
+  must(await c.call(request('plan',plan({wholeViews:'required',proposedBom:{parts},target:'final'}))));
+  await runBatch(c,{until:'next_milestone'});
+  assert.equal((await c.state()).pendingDecision.kind,'WHOLE_VIEWS_READY');
+  assert.deepEqual(routes,['whole_views']);
+  await runBatch(c,{partIds:['left','right'],until:'next_milestone'});
+  assert.ok(routes.indexOf('mirror')>routes.indexOf('clay'));
+  await runBatch(c,{partIds:['body'],until:'next_milestone'});
+  const s=await c.state();
+  assert.equal(s.pendingDecision.kind,'TRIPO_BLOCKED');
+  assert.equal(s.state,'WAITING_USER');
+});
+
+test('P0-12 P0-13 delivery join/final/publish boundaries, fork and one post-delivery proposal',async t=>{
+  const stages=[];
+  const c=await fixture(t,{policy:{deliveryAuthorized:true},executors:{produce:j=>{stages.push(j.stage);return success(j);}},
+    commitPublication:()=>({digest:hash}),validateHead:()=>true});
+  must(await c.call(request('plan',plan({target:'final',proposedBom:{parts:[part('a'),part('b')]}}))));
+  for (const phase of ['join','final','publish']) {
+    await runBatch(c,{until:'next_milestone'});
+    const d=(await c.state()).pendingDecision;
+    assert.equal(d.kind,'DELIVERY_READY');
+    assert.equal(d.evidence.phase,phase);
+  }
+  assert.deepEqual(stages.slice(-2),['assembly','final']);
+  const s=await c.state(),d=s.pendingDecision;
+  must(await c.call(request('verify',{scope:'delivery',checkpointId:d.evidence.candidate.id,evidenceDigest:d.evidenceDigest},s.revision)));
+  const done=await c.state();
+  assert.equal(done.state,'COMPLETED');
+  const fork=await c.deliverTrustedEvent(ui(),event('TaskForked',done.revision,
+    {partIds:['a'],sequence:['clay'],deliveryDigest:hash,budget}));
+  const child=await createMasterLedger({...c.options,taskId:fork.taskId}).state();
+  assert.equal(child.historyRef.parent,taskId);
+  assert.deepEqual(child.idempotency,{});
+  assert.equal(child.published,null);
+  await c.deliverTrustedEvent(ui(),event('PostDeliveryRequested',done.revision,{deliveryDigest:hash,authorized:true}));
+  const call=tool('skill',argsOf(request('skill',{op:'propose',stage:'final',title:'复盘',content:'建议',evidenceIds:[d.evidence.candidate.id]},done.revision)));
+  const rt=createMockAgentRuntime([[start,call,ack(call),end]]);
+  await c.runDecisionTurn(rt,ctx({wakeOnly:true}));
+  assert.equal(Object.keys((await c.state()).proposals).length,1);
+  assert.equal((await c.state()).revision,done.revision);
+  assert.equal(await c.claimWake(),null);
+});
+
+test('P0-13 strict stream frames, duplicate calls, four roles, cancellation and worker allowlist',async ()=>{
+  const turn={...ctx(),role:'scheduler',tools:buildProviderToolSchemas(),messages:[]};
+  const call=tool('status',{});
+  async function run(events,extra={},signal) {
+    const runtime=createMockAgentRuntime([events]);
+    const received=[];
+    for await (const e of runtime.run({...turn,...extra},signal)) {
+      if (e.type==='tool_call') await runtime.respond(turn.turnId,e.callId,{ok:true},[]);
+      received.push(e);
+    }
+    await runtime.close();
+    return received;
+  }
+  const valid=await run([start,call,ack(call),call,ack(call),end]);
+  assert.equal(valid.filter(e=>e.type==='tool_call').length,1);
+  for (const events of [[start],[end],[start,end,end],[start,{...end,epoch:5}],[start,{...end,turnId:uuid()}],
+    [start,{...end,index:3}],[start,{...end,result:{...end.result,extra:1}}],[start,ack(call),end],
+    [start,call,ack(call),{...call,args:{limit:2}},end]]) await assert.rejects(run(events));
+  for (const role of ['audit','blind_audit']) {
+    const result={role,summary:'ok',defects:[],...(role==='audit'?{recommendation:'review'}:{proof:'ok',rubric:{shape:1}})};
+    await run([start,{...end,result}],{role,tools:[]});
+    await assert.rejects(run([start,call,end],{role,tools:[]}));
+  }
+  const job={jobId:uuid(),epoch:0,stage:'clay',baseDigest:hash};
+  await run([start,{...end,result:{role:'builder',jobId:job.jobId,outcome:'blocked',reason:'blocked'}}],{role:'builder',job,tools:[]});
+  assert.throws(()=>validateWorkerCall(job,'worker_generate_views',{}));
+  assert.throws(()=>validateWorkerCall(job,'worker_run_clay_script',{script:'中'.repeat(100000)}));
+  assert.throws(()=>validateWorkerCall(job,'worker_get_context',{path:'x'}));
+  const abort=new AbortController();
+  abort.abort();
+  await assert.rejects(run([start,end],{},abort.signal));
+});
+
+test('P2-05 64 full Chinese parts, flattened requests, scale bounds and legacy raw verification',async t=>{
+  const full=Array.from({length:64},(_,i)=>({...part('p'+i),name:'名'.repeat(120),description:'件'.repeat(500),
+    mountBase:'装'.repeat(240),size:1,dimensions:[1,1,1],relativeSize:1.5,
+    placement:{position:[-10000,1,10000],rotation:[-3600,0,3600],scale:1000},
+    ...(i && {mirrorOf:'p0',mirrorAxis:'x'})}));
+  const initial=request('plan',plan({proposedBom:{parts:full,summary:'图'.repeat(2000),dimensions:[2,2,2]}}));
+  const revised=request('revise',{kind:'bom',baseId:uuid(),parts:full,reason:'改'.repeat(2000),dimensions:[2,2,2]});
+  for (const req of [initial,revised]) {
+    const raw=argsOf(req);
+    for (const [k,v] of Object.entries(raw)) if (typeof v==='object') {
+      raw[k+'Json']=JSON.stringify(v);delete raw[k];
+    }
+    const sizes=[req,raw].map(x=>Buffer.byteLength(JSON.stringify(x),'utf8'));
+    assert.ok(sizes.every(size=>size<512*1024));
+    t.diagnostic(req.action+' canonical / flat bytes '+sizes.join(' / '));
+    assert.ok(validateCanonicalRequest(req));
+    assert.deepEqual(normalizeAdapterEnvelope({...ctx(),action:req.action},JSON.stringify(raw)),req);
+  }
+  assert.throws(()=>parseFrame(' '.repeat(512*1024-2)+'{}'));
+  assert.equal(validateCanonicalRequest(request('plan',plan({proposedBom:{parts:[...full,part('65')]}}))),false);
+  for (const scale of [0,-1,1001,null,[1,1,1],[1,2,1]]) {
+    const p={...part(),placement:{position:[1,2,3],scale}};
+    assert.equal(validateCanonicalRequest(request('plan',plan({proposedBom:{parts:[p]}}))),false);
+  }
+  const c=await fixture(t);
+  const r=must(await c.call(initial));
+  revised.args.baseId=r.activeBomId;
+  revised.expectedRevision=1;
+  assert.notEqual(must(await c.call(revised)).bomId,r.activeBomId);
+  const dir=c.options.projectDir;
+  const placement={position:[0,0,0],scale:[2,2,2]};
+  const manifest={stage:'bom',parts:[{...part(),placement}]};
+  const preallocatedId=uuid();
+  const rec=await recordArtifact(dir,'fixture',manifest,{preallocatedId});
+  assert.equal(rec.id,preallocatedId);
+  assert.equal(rec.parts[0].placement.scale,2);
+  const file=path.join(dir,rec.id,'receipt.json');
+  for (const scale of [[2,2,2],[1,2,1]]) {
+    const {sha256,...raw}=structuredClone(rec);
+    raw.parts[0].placement.scale=scale;
+    const {stage,partId,partName,parts,resources}=raw;
+    raw.fingerprint=sha256Hex(JSON.stringify({stage,partId,partName,parts,resources}));
+    raw.sha256=sha256Hex(JSON.stringify(raw));
+    const bytes=JSON.stringify(raw);
+    await fs.writeFile(file,bytes);
+    if (scale[0]===2) {
+      const result=await artifactCheckpoint(dir,rec.id);
+      assert.equal(result.sha256,raw.sha256);
+      assert.equal(result.parts[0].placement.scale,2);
+    } else await assert.rejects(artifactCheckpoint(dir,rec.id),/scale/);
+    assert.equal(await fs.readFile(file,'utf8'),bytes);
+  }
+  for (const scale of [[1,2,1],0,-1,1001,null]) {
+    placement.scale=scale;
+    await assert.rejects(recordArtifact(dir,'fixture',manifest),/scale/);
+    assert.throws(()=>mirrorPlacement(placement),/scale/);
+    await fs.writeFile(path.join(dir,'placement.json'),JSON.stringify(placement));
+    await assert.rejects(readDraftPlacement(dir),/scale/);
+  }
+});
+
+test('P2-05 concurrent reservations stay within the executor cap and host pool',async t=>{
+  let peak=0,live=0;
+  const c=await fixture(t,{settings:{concurrency:16},availableSlots:()=>12,executors:{produce:async job=>{
+    peak=Math.max(peak,++live);
+    await new Promise(resolve=>setTimeout(resolve,80));
+    live--;
+    return success(job);
+  }}});
+  const many=Array.from({length:12},(_,i)=>part('instance'+i));
+  must(await c.call(request('plan',plan({proposedBom:{parts:many}}))));
+  await runBatch(c);
+  assert.ok(peak>1 && peak<=8);
+  const s=await c.state();
+  assert.equal(s.meter.used.parallel,0);
+  assert.equal(s.meter.used.jobs,12);
+  t.diagnostic('peak parallel jobs '+peak);
+});
+
+test('P0-04 attempt ceiling and exhausted decision turns remain closed across reattachment',async t=>{
+  const c=await fixture(t,{executors:{produce:()=>({ok:false,code:'WORKER_FAILED'})}});
+  must(await c.call(request('plan',plan({budget:{...budget,maxAttemptsPerStage:1,maxDecisionTurns:1}}))));
+  await runBatch(c);
+  const wake=await c.claimWake();
+  await c.consumeWake(wake.wakeId,wake.turnId);
+  await runBatch(c);
+  const s=await createMasterLedger(c.options).state();
+  assert.equal(s.meter.used.attempts['left:part_design'],1);
+  assert.equal(s.meter.used.jobs,1);
+  assert.deepEqual(s.pendingDecision.reasons,['BUDGET_EXHAUSTED']);
+  assert.equal(await c.claimWake(),null);
+  assert.equal((await c.state()).meter.used.decisionTurns,1);
+});
+
+test('P0-11 each trusted confirmation condition holds even with auto requested',async t=>{
+  for (const [policy,extra] of [[{confirmBeforeProduction:true},{}],[{}, {intent:'analysis_only'}],
+    [{},{bomConfirmation:'required'}],[{unresolvedAmbiguity:true},{}],[{paidSteps:true},{}]]) {
+    const c=await fixture(t,{policy});
+    assert.equal(must(await c.call(request('plan',plan(extra)))).requiresConfirmation,true);
+    const s=await c.state();
+    assert.equal(s.state,'WAITING_USER');
+    assert.equal(s.pendingDecision.evidenceDigest,s.userGate.evidenceDigest);
+    failure(await c.call(advance(s)),'APPROVAL_REQUIRED');
+  }
+});

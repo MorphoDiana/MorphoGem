@@ -6,13 +6,82 @@ import os from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
 import {createNewProject,packProject,unpackProject} from '../public/mgem-project.mjs';
 import {registerGraphDocument} from '../public/node-graph.mjs';
-import {createBlenderRun} from '../server-blender-agent.mjs';
+import {buildDeliveryArchive,createBlenderRun} from '../server-blender-agent.mjs';
+import {createMasterController} from '../server-master-controller.mjs';
+import {fileState} from '../server-project-tx.mjs';
 import {agentCommand,readSelection} from '../scripts/blender-agent.mjs';
 import {refinementSpec,refinementProgress} from '../scripts/agent-refinement.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const cube = 'bpy.ops.mesh.primitive_cube_add(size=1)';
 const stages = ['clay','coloring','material'];
+
+// Legacy fixtures supply a finished model, without P0c worker or audit jobs.
+// Stub those jobs only. Exercise the actual gate, verification, archive builder
+// and transaction, including the selection projection for a historical branch.
+export async function observeDelivery(run,projectPath) {
+  const selection=path.join(run.env.MORPHOGEM_AGENT_DIR,'selected.json');
+  const before=fileState(projectPath),selected=fileState(selection);
+  const unchanged=()=>{
+    assert.deepEqual(fileState(projectPath),before,'archive changed before delivery verification');
+    assert.deepEqual(fileState(selection),selected,'main selection changed before delivery verification');
+  };
+  const result=await run.finishTurn();
+  unchanged();
+  async function publish() {
+    assert.equal(result.deliverable,true,result.feedback);
+    assert.equal(result.needsReview,false);
+    assert.deepEqual(result.pendingStages,[]);
+    const {asset}=result,target=asset.stage;
+    const {project}=await unpackProject(before.bytes);
+    const projectId=project.id,taskId=randomUUID(),ctx={projectId,taskId,epoch:0};
+    const budget={maxDecisionTurns:12,maxModelRequests:60,maxToolCalls:60,maxJobs:60,maxParallel:2,
+      maxAttemptsPerStage:5,maxTokens:10000,maxImages:20,maxTripoCalls:0,maxCostMicros:0,maxActiveMs:60000};
+    const controller=createMasterController({...ctx,projectDir:path.dirname(projectPath),budget,
+      workspaceKey:run.workspaceKey,inputVersion:run.inputVersion,projectDigest:before.hash,
+      settings:{hardSurfaceColoring:'blender'},requireUserDelivery:true,
+      executors:{produce:job=>({ok:true,head:{stage:job.stage,partId:job.partId,passed:true,
+        id:job.stage===target?asset.id:randomUUID(),digest:job.stage===target?asset.sha256:hash(job.jobId)}})},
+      deliveryEvidence(_s,e) { if (e.phase==='publish') e.selectionDigest=selected.hash; },
+      buildPublication(s,decision,{operationId}) {
+        const e=decision.evidence;
+        assert.equal(s.deliveryApproval,decision.evidenceDigest);
+        assert.equal(e.candidate.id,asset.id);
+        assert.equal(e.candidate.digest,asset.sha256);
+        return buildDeliveryArchive(projectPath,{workspaceKey:s.workspaceKey,asset,components:asset.components??[],
+          taskId,operationId,projectDigest:e.projectDigest,selectionDigest:e.selectionDigest});
+      },
+    });
+    const state=controller.ledger.state;
+    async function call(action,args) {
+      const reply=await controller.handle({...ctx,role:'scheduler',turnId:randomUUID()},
+        {v:1,projectId,taskId,action,args,idempotencyKey:randomUUID(),expectedRevision:(await state()).revision});
+      assert.ok(reply.ok,JSON.stringify(reply.error));
+      return reply.data;
+    }
+    await call('plan',{goal:'Publish verified legacy model',intent:'production',target,
+      wholeViews:'skip',bomConfirmation:'auto',budget,
+      proposedBom:{parts:[{id:'model',name:'Model',surfaceType:'hard_surface'}]}});
+    for (const phase of target==='final'?['final','publish']:['publish']) {
+      const {planId,pendingDecision}=await state();
+      const {operation}=await call('advance',{planId,decisionId:pendingDecision.decisionId,until:'next_milestone',maxJobs:10});
+      await controller.runOperation(operation.operationId);
+      assert.equal((await state()).pendingDecision?.evidence.phase,phase);
+      unchanged();
+    }
+    const {revision,userGate:g}=await state();
+    assert.equal(g.kind,'delivery');
+    await controller.deliverTrustedEvent({...ctx,trusted:true,source:'ui'},{type:'UserDecision',eventId:randomUUID(),
+      expectedRevision:revision,authorizationId:randomUUID(),expiresAt:new Date(Date.now()+60000).toISOString(),
+      scope:g.kind,gateId:g.gateId,decisionId:g.decisionId,evidenceDigest:g.evidenceDigest,option:'approve'});
+    unchanged();
+    const verified=await call('verify',{scope:'delivery',checkpointId:asset.id,evidenceDigest:g.evidenceDigest});
+    assert.equal(verified.published,true);
+    assert.equal(fileState(projectPath).hash,(await state()).published.digest);
+    assert.equal((await readSelection(run.env.MORPHOGEM_AGENT_DIR)).id,asset.id);
+  }
+  return {result,publish};
+}
 
 // Mock only the Blender output. The CLI still validates receipts, scripts and FBX hashes.
 async function snapshot(dir,createdBy,parent,stage,{id=randomUUID(),script=cube,score=95}={}) {
@@ -45,7 +114,7 @@ async function fixture(t,{seed=true}={}) {
   const start = (refinement,file=projectPath)=>createBlenderRun({projectPath:file,projectDir,appRoot:process.cwd(),
     userMessage:'fix the antenna',locale:'en',assertCurrent(){},refinement});
   const ordinary = await start(), dir = ordinary.env.MORPHOGEM_AGENT_DIR;
-  if (!seed) return {dir,ordinary,bytes,candidates};
+  if (!seed) return {dir,ordinary,bytes,candidates,projectPath};
   const base = await snapshot(dir,ordinary.run,null,'clay');
   const coloring = await snapshot(dir,ordinary.run,base,'coloring');
   const latest = await snapshot(dir,ordinary.run,coloring,'material',{script:'# not the requested version'});
@@ -55,20 +124,26 @@ async function fixture(t,{seed=true}={}) {
   return {dir,base,latest,ordinary,spec,start,bytes,candidates,projectPath};
 }
 
-test('ordinary selection still publishes immediately on finishTurn, without a refinement folder',async t=>{
-  const {ordinary,latest,dir,candidates} = await fixture(t);
+// agent-quality imports just the shared delivery fixture.
+if (!new URL(import.meta.url).searchParams.has('fixture')) registerRefinementTests();
+
+function registerRefinementTests() {
+test('ordinary selection publishes only after delivery verification, without a refinement folder',async t=>{
+  const {ordinary,latest,dir,candidates,projectPath} = await fixture(t);
   assert.doesNotMatch(ordinary.prompt(1,3),/EXPLICIT USER REFINEMENT/);
   assert.equal((await readSelection(dir)).id,latest);
-  const result = await ordinary.finishTurn();
+  const {result,publish} = await observeDelivery(ordinary,projectPath);
   assert.deepEqual(result.pendingStages,[]);
   assert.equal(result.asset.id,latest);
+  assert.deepEqual(await candidates(),[]);
+  await publish();
   assert.equal((await candidates())[0].sha256,result.asset.sha256);
   assert.equal((await fs.readdir(dir)).some(name=>name.startsWith('refine-')),false);
 });
 
 for (const score of [42,null]) {
   test(`clay score ${score} is selectable but cannot advance or publish until repaired to the default 90`,async t=>{
-    const {dir,ordinary,bytes,candidates} = await fixture(t,{seed:false});
+    const {dir,ordinary,bytes,candidates,projectPath} = await fixture(t,{seed:false});
     const {run} = ordinary, before = await bytes();
     const id = await snapshot(dir,run,null,'clay',{score});
     await agentCommand(dir,run,'select',id);
@@ -83,8 +158,10 @@ for (const score of [42,null]) {
     assert.equal((await readSelection(dir)).id,id);
     const repaired = await snapshot(dir,run,id,'clay',{score:90});
     await agentCommand(dir,run,'select',repaired);
-    const result = await ordinary.finishTurn();
+    const {result,publish} = await observeDelivery(ordinary,projectPath);
     assert.equal(result.deliverable,true,result.feedback);
+    assert.deepEqual(await bytes(),before);
+    await publish();
     assert.deepEqual((await candidates()).map(c=>c.checkpointId),[repaired]);
   });
 }
@@ -105,7 +182,7 @@ test('five improving but subthreshold clay attempts pause the run and block anot
 });
 
 test('historical branch isolates drafts, requires each new stage and publishes only the completed path',async t=>{
-  const {dir,base,latest,start,spec,bytes,candidates} = await fixture(t);
+  const {dir,base,latest,start,spec,bytes,candidates,projectPath} = await fixture(t);
   const before = await bytes(), selection = await readSelection(dir);
   const direct = await start(spec), {run} = direct, branch = path.join(dir,`refine-${run}`);
   const prompt = direct.prompt(1,6);
@@ -121,7 +198,7 @@ test('historical branch isolates drafts, requires each new stage and publishes o
     await agentCommand(dir,run,'select',id);
     assert.deepEqual(await readSelection(dir),selection);
     assert.deepEqual(await bytes(),before);
-    const result = await direct.finishTurn();
+    const {result,publish} = await observeDelivery(direct,projectPath);
     assert.equal(result.asset.id,id);
     assert.deepEqual(result.pendingStages,stages.slice(index+1));
     if (index === 0) await assert.rejects(agentCommand(dir,run,'build','material'),/Next required stage: coloring/);
@@ -129,6 +206,9 @@ test('historical branch isolates drafts, requires each new stage and publishes o
       assert.deepEqual(await readSelection(dir),selection);
       assert.deepEqual(await bytes(),before);
     } else {
+      assert.deepEqual(await readSelection(dir),selection);
+      assert.deepEqual(await bytes(),before);
+      await publish();
       const [candidate] = await candidates();
       assert.equal(candidate.sha256,result.asset.sha256);
       assert.equal(candidate.checkpointId,id);
@@ -138,7 +218,9 @@ test('historical branch isolates drafts, requires each new stage and publishes o
   }
   assert.equal((await readSelection(dir)).id,parent);
   assert.equal(await fs.readFile(path.join(dir,'build.py'),'utf8'),'# main draft');
+  const committed=await bytes();
   await direct.finishTurn();
+  assert.deepEqual(await bytes(),committed);
   assert.deepEqual((await candidates()).map(c=>c.stage),['material']);
 });
 
@@ -213,3 +295,4 @@ test('real Blender: historical draft builds without matching views stay unscored
     assert.equal(await fs.readFile(path.join(dir,'build.py'),'utf8'),'# main draft');
     assert.equal(await fs.readFile(path.join(dir,base,'build.py'),'utf8'),cube);
   });
+}

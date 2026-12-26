@@ -9,6 +9,7 @@ import {activeAgent,agentEnvironment,agentInvocation,cliConfig} from '../server-
 import {createAgySessionManager} from '../server-agy-cli.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
 import {aiKeys} from '../server-ai-keys.mjs';
+import {useTestVault} from './agent-key-flow.test.mjs?fixture';
 
 async function temp(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(),'mg-cli-config '));
@@ -25,8 +26,13 @@ const noAgy = async()=>null;
 
 test('configuration endpoint stays local, filters unknown actions, has no account data and protects keys', async t=>{
   const dir = await temp(t);
-  const {url,server} = await startMorphoGemServer({port:0,sessionOptions:{directory:dir,stateFile:path.join(dir,'session.json')}});
-  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  useTestVault(t);
+  const {url,server,agyMgr} = await startMorphoGemServer({port:0,sessionOptions:{directory:dir,stateFile:path.join(dir,'session.json')}});
+  const close = () => new Promise(resolve=>server.close(resolve));
+  t.after(()=>server.listening ? close() : undefined);
+  const capabilities = await (await fetch(url+'/api/capabilities')).json();
+  const pkg = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(capabilities.version,pkg.version);
   const post = (body,headers={})=>fetch(`${url}/api/ai-config`,{method:'POST',headers:{origin:url,'Content-Type':'application/json',...headers},body:JSON.stringify(body)});
   const key = 'fake-secret-channel-no-network';
   assert.equal((await post({action:'list'},{origin:'https://elsewhere.invalid'})).status,403);
@@ -46,9 +52,17 @@ test('configuration endpoint stays local, filters unknown actions, has no accoun
   assert.ok(state.providers.find(x=>x.id==='tripo_api').configured);
   assert.equal((await post({action:'cli-save',id:'custom',path:'missing'})).status,400);
   const list = await (await post({action:'cli-list'})).json();
-  assert.deepEqual(list.clis.map(x=>x.id),['antigravity','claude','codex','gemini','cursor','opencode','qwen','copilot','custom']);
+  assert.deepEqual(list.clis.map(x=>x.id),['antigravity','claude','dsh','codex','gemini','cursor','opencode','qwen','copilot','custom']);
   assert.equal(list.activeCli,'antigravity');
   assert.ok(!JSON.stringify(list).includes(key));
+
+  const mgrClose=t.mock.method(agyMgr,'close');
+  const host=await (await fetch(url+'/api/mcp-host',{method:'POST',
+    headers:{origin:url,'Content-Type':'application/json'},body:JSON.stringify({action:'toggle',enabled:true})})).json();
+  assert.equal(host.enabled,true);
+  await close();
+  assert.equal(mgrClose.mock.callCount(),1);
+  await assert.rejects(fetch(host.endpoint),error=>error.cause?.code==='ECONNREFUSED');
 });
 
 test('Windows agy npm shim resolves to the same script for detection, discovery and invocation',{skip:process.platform!=='win32'}, async t=>{
@@ -64,13 +78,18 @@ test('Windows agy npm shim resolves to the same script for detection, discovery 
   assert.equal((await activeAgent(find)).bin,bin);
 });
 
-test('Blender master executes selected custom CLI with literal arguments and isolated environment', async t=>{
+test('Blender blocks custom CLI while opted-in node runs keep literal arguments and isolated environment', async t=>{
   const dir=await temp(t);
   const mock=path.join(dir,'mock client.mjs');
+  const invoked=path.join(dir,'custom-invoked');
+  const previous=process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY='unrelated-parent-key';
+  t.after(()=>{if(previous===undefined) delete process.env.OPENAI_API_KEY;else process.env.OPENAI_API_KEY=previous;});
   await fs.writeFile(mock,`import fs from 'node:fs/promises';
+    await fs.writeFile(${JSON.stringify(invoked)},'called');
     let input=''; for await(const c of process.stdin) input+=c;
     const ok = process.argv[2] === 'literal & keep' && process.argv[3] === 'model-1' &&
-      process.argv[4].includes('User: 三维 & model') && !input && !!process.env.MORPHOGEM_AGENT_RUN && !process.env.OPENAI_API_KEY;
+      process.argv[4].includes('三维 & model') && !input && !process.env.MORPHOGEM_AGENT_RUN && !process.env.OPENAI_API_KEY;
     console.log(ok?'custom-ok <!-- MORPHOGEM_WAITING_USER -->':'wrong');`);
   const data=await cliConfig('cli-save',{id:'custom',path:mock,model:'model-1',args:['literal & keep','{model}','{prompt}']},noAgy);
   assert.equal(data.activeCli,'custom');
@@ -80,14 +99,20 @@ test('Blender master executes selected custom CLI with literal arguments and iso
   const manager=createAgySessionManager({sessionMgr:{getState:()=>({active})}});
   t.after(()=>manager.close());
   const res=await manager.runMasterSession({blenderAgent:true,userMessage:'三维 & model',goalMode:true,maxGoalRounds:1});
-  assert.equal(res.goalStatus,'waiting_user');
-  assert.match(res.session.lastResponse,/custom-ok/);
-  assert.equal(res.session.lastModel,'model-1');
+  assert.equal(res.goalStatus,'runtime_incompatible');
   assert.deepEqual(res.dispatches,[]);
+  await assert.rejects(fs.stat(invoked),{code:'ENOENT'});
+  await cliConfig('cli-routes',{master:{id:'custom',model:'model-1'}},noAgy);
+  const node=await manager.runMasterSession({blenderAgent:false,userMessage:'三维 & model',goalMode:false});
+  assert.match(node.session.lastResponse,/custom-ok/);
+  assert.equal(node.session.lastModel,'model-1');
+  assert.equal(node.session.lastCli,'custom');
+  assert.deepEqual(node.dispatches,[]);
 });
 
 test('explicit official CLI binding rejects arbitrary executables, disabled channels and unrelated keys', async t=>{
   const dir=await temp(t);
+  useTestVault(t);
   const oldPath=process.env.PATH;
   process.env.PATH=dir+path.delimiter+oldPath;
   t.after(()=>{process.env.PATH=oldPath;});
@@ -113,7 +138,7 @@ test('explicit official CLI binding rejects arbitrary executables, disabled chan
 });
 
 test('non-agy cli adapters pass the prompt once without shell interpolation',()=>{
-  for (const id of ['codex','claude','gemini','cursor','opencode','qwen','copilot','custom']) {
+  for (const id of ['codex','claude','dsh','gemini','cursor','opencode','qwen','copilot','custom']) {
     const prompt='literal & < | %var% $(test)';
     const call=agentInvocation({id,model:'demo',args:[]},prompt);
     assert.equal([...call.args,call.stdin].filter(x=>x===prompt).length,1);

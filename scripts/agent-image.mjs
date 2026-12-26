@@ -8,7 +8,7 @@ import {promisify} from 'node:util';
 import {setTimeout as delay} from 'node:timers/promises';
 import {agentEnvironment,imageRoutes,profileAgent} from '../server-agent-config.mjs';
 import {aiKeys,getProviderSecret} from '../server-ai-keys.mjs';
-import {findVisionPython, withFileWriteLock} from '../server-blender.mjs';
+import {runVisionScript, withFileWriteLock} from '../server-blender.mjs';
 
 const execute = promisify(execFile);
 const maxBytes = 25*1024*1024;
@@ -42,7 +42,7 @@ class ImageHttpError extends Error {
   }
 }
 
-async function viaApi({protocol,baseUrl,model,apiKey},prompt,refs) {
+async function viaApi({protocol,baseUrl,model,apiKey},prompt,refs,signal) {
   const headers = {};
   let url, body;
   if (protocol==='openai_image') {
@@ -65,7 +65,7 @@ async function viaApi({protocol,baseUrl,model,apiKey},prompt,refs) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(body);
   }
-  const response = await fetch(url,{method:'POST',headers,body,redirect:'error',signal:AbortSignal.timeout(240000)});
+  const response = await fetch(url,{method:'POST',headers,body,redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(240000)]):AbortSignal.timeout(240000)});
   if (!response.ok) throw new ImageHttpError(response.status);
   const chunks = [];
   let size = 0;
@@ -297,9 +297,9 @@ async function legacyImage(id,cwd,prompt,refs) {
   catch (e) { throw Error(`${id} CLI: ${reason}; ${protocol} failed${e instanceof ImageHttpError?' '+e.message:''}`); }
 }
 
-export async function generateImage(id,manifest) {
+export async function generateImage(id,manifest,host=null) {
   if (id!=='configured' && !protocols.has(id)) throw Error('Expected configured, codex or antigravity');
-  const root = await fs.realpath(process.env.MORPHOGEM_IMAGE_ROOT || process.cwd());
+  const root = await fs.realpath(host?.root || process.env.MORPHOGEM_IMAGE_ROOT || process.cwd());
   async function input(file) {
     const resolved = await fs.realpath(file);
     const rel = path.relative(root,resolved);
@@ -315,7 +315,7 @@ export async function generateImage(id,manifest) {
   const dest = path.join(dir,output);
   if (await fs.lstat(dest).catch(()=>null)) throw Error('Output already exists');
   const routes = await imageRoutes();
-  if (routes===null && id==='configured') throw Error('No configured image routes');
+  if (!host && routes===null && id==='configured') throw Error('No configured image routes');
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(),'mg-image-'));
   try {
     const refs = [];
@@ -327,13 +327,13 @@ export async function generateImage(id,manifest) {
       await fs.writeFile(path.join(cwd,name),bytes);
       refs.push({name,bytes,mime:`image/${ext.slice(1).replace(/^jpg$/,'jpeg')}`});
     }
-    const {bytes,channel,reason} = routes===null ? await legacyImage(id,cwd,prompt,refs) :
+    const {bytes,channel,reason} = host ? await hostImage(host,prompt,refs) : routes===null ? await legacyImage(id,cwd,prompt,refs) :
       await explicitImage(routes,cwd,prompt,refs);
     if (bytes.length>maxBytes) throw Error('Oversized image');
     const raw = path.join(cwd,'raw');
     await fs.writeFile(raw,bytes,{flag:'wx'});
-    const validator = fileURLToPath(new URL('./validate-agy-image.py',import.meta.url));
-    await execute(await findVisionPython(),['-B',validator,raw,raw+'.png'],{windowsHide:true,timeout:30000});
+    try { await runVisionScript('validate-agy-image',[raw,raw+'.png'],{timeoutMs:30000}); }
+    catch (e) { if(e.code==='WORKER_FAILED') throw Error('Image validation failed'); throw e; }
     await fs.copyFile(raw+'.png',dest,fs.constants.COPYFILE_EXCL);
     return {output,channel,reason};
   } finally { await fs.rm(cwd,{force:true,recursive:true}); }
@@ -341,4 +341,22 @@ export async function generateImage(id,manifest) {
 
 if (process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
   generateImage(process.argv[2],process.argv[3]).then(console.log).catch(e=>{console.error(e.message);process.exitCode=1;});
+}
+
+export async function productionImageChannel() {
+  const routes=await imageRoutes();
+  const {providers}=await aiKeys('list');
+  const p=routes?providers.find(p=>'api:'+p.id===routes[0]):
+    providers.find(p=>p.capability==='image' && p.enabled && p.configured && ['openai_image','gemini_image'].includes(p.protocol));
+  if(!p?.enabled || !p.configured || !p.model || p.capability!=='image' || !p.baseUrl.startsWith('https://') ||
+    !['openai_image','gemini_image'].includes(p.protocol)) throw Object.assign(Error('PROVIDER_UNAVAILABLE'),{code:'PROVIDER_UNAVAILABLE'});
+  return p;
+}
+async function hostImage(host,prompt,refs) {
+  const profile=await productionImageChannel();
+  const p=await getProviderSecret(profile.id);
+  if(!p?.enabled || !p.apiKey || p.capability!=='image' || p.model!==profile.model ||
+    p.protocol!==profile.protocol || p.baseUrl!==profile.baseUrl) throw Error('PROVIDER_UNAVAILABLE');
+  host.signal.throwIfAborted();
+  return {bytes:await viaApi(p,prompt,refs,host.signal),channel:profile.id};
 }

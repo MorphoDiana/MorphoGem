@@ -3,12 +3,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, BaseWindow, WebContentsView, Menu, session, ipcMain, shell, clipboard, dialog, Notification } from 'electron';
+import { app, utilityProcess, BaseWindow, WebContentsView, Menu, session, ipcMain, shell, clipboard, dialog, Notification } from 'electron';
 import electronUpdaterPkg from 'electron-updater';
 import { checkProjectDirectory, projectSessionFile } from './project-storage.mjs';
 
 const { autoUpdater } = electronUpdaterPkg;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+let piHost;
 const isSmokeTest = process.argv.includes('--smoke-test');
 
 import { loginTripoViaExternalBrowser } from './tripo-external-login.mjs';
@@ -1250,8 +1251,6 @@ function registerIpc() {
     }
     process.env.BLENDER = valid;
     await saveDesktopSettings({ blenderPath: valid });
-    const py = (await jobsModRef?.findVisionPython?.()) || (await jobsModRef?.findBundledPython?.());
-    if (py) process.env.PYTHON = py;
     uiState.blenderFound = true;
     uiState.blenderPath = valid;
     pushUiState();
@@ -1261,8 +1260,6 @@ function registerIpc() {
     desktopSettings = loadDesktopSettingsSync();
     if (newPath) {
       process.env.BLENDER = newPath;
-      const py = (await jobsModRef?.findVisionPython?.()) || (await jobsModRef?.findBundledPython?.());
-      if (py) process.env.PYTHON = py;
       uiState.blenderFound = true;
       uiState.blenderPath = newPath;
     } else {
@@ -1481,10 +1478,12 @@ app.whenReady().then(async () => {
       uiState.blenderFound = true;
       uiState.blenderPath = blenderExe;
     }
-    const visionPy = (await jobsMod.findVisionPython?.()) || (await jobsMod.findBundledPython?.());
-    if (visionPy) {
-      process.env.PYTHON = visionPy;
-    }
+    const runtime = await import(pathToFileURL(path.join(paths.appCoreDir,'server-agent-runtime.mjs')).href);
+    const resourceRoot = app.isPackaged ? process.resourcesPath : path.join(paths.appCoreDir,'resources');
+    piHost = runtime.installPiHost(path.join(resourceRoot,'agent-runtime'),(entry,options)=>
+      utilityProcess.fork(entry,[],{...options,stdio:'pipe',serviceName:'MorphoGem pi'}));
+    // Leave CLI and project management available if the packaged runtime fails verification.
+    await piHost.selfTest().catch(()=>{ console.warn('RUNTIME_INCOMPATIBLE'); });
 
     const agyMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'server-agy-cli.mjs')).href);
     agyModRef = agyMod;
@@ -1499,6 +1498,10 @@ app.whenReady().then(async () => {
     const port = await findFreePort(Number(process.env.PORT || 8766));
     workbenchSrv = await srvMod.startMorphoGemServer({
       onTaskFinished: notifyTaskFinished,
+      callTripo:async (action,params)=>{
+        if (!tripoDaemon) throw Object.assign(Error('TRIPO_UNAVAILABLE'),{code:'TRIPO_UNAVAILABLE'});
+        return tripoDaemon.dispatch(action,params);
+      },
       port,
       host: '127.0.0.1',
       sessionOptions: {
@@ -1770,15 +1773,17 @@ app.whenReady().then(async () => {
       wbCheck.modelSettings = await workbenchView.webContents.executeJavaScript(`(async () => {
         const flow = document.getElementById('ngAgentFlow');
         const toggle = () => document.getElementById('ngAgentFlowBtn').click();
-        const mode = document.getElementById('agyMasterMode');
+        const drawer = document.getElementById('agySessionsDrawer');
         const settings = () => document.getElementById('ngModelSettings').click();
         const cards = () => document.querySelectorAll('#ngNodesLayer .ng-node[data-type="agent_settings"]');
         const field = name => flow.querySelector('[data-af=settingsPanel] [name="'+name+'"]');
         toggle();
-        if (mode.value !== 'blender' || !document.getElementById('agySessionsDrawer').hidden) throw Error('Agent mode sync');
+        if (flow.hidden || !drawer?.hidden) throw Error('Agent mode sync');
         for (let i=0;i<80 && !flow.querySelector('[data-af=input]');i++) await new Promise(r=>setTimeout(r,50));
+        const initialCards = cards().length;
+        if (initialCards > 1) throw Error('Duplicate settings nodes before opening panel');
         settings();
-        if (flow.hidden || !field('parts')?.offsetWidth || cards().length) throw Error('Expected inline, non-mutating settings');
+        if (flow.hidden || !field('parts')?.offsetWidth || cards().length !== initialCards) throw Error('Expected inline, non-mutating settings');
         if (field('lowPoly').checked || field('automatic').checked || field('parts').value || field('concurrency').value !== '4') return false;
         for (const [name,value] of Object.entries({parts:8,faces:60000,concurrency:2})) {
           field(name).value = value;
@@ -1788,10 +1793,10 @@ app.whenReady().then(async () => {
         field('automatic').click();
         settings();
         settings();
-        const ok = !flow.hidden && field('parts').value === '8' && field('faces').value === '60000' && field('concurrency').value === '2' &&
+        const ok = !flow.hidden && cards().length === 1 && field('lowPoly').checked && field('parts').value === '8' && field('faces').value === '60000' && field('concurrency').value === '2' &&
           field('automatic').checked && field('lowFaces').offsetWidth > 0 && flow.querySelector('[data-af=settingsPanel] select[data-high-select]').disabled;
         field('lowPoly').click();
-        if (!ok || field('automatic').checked || field('lowFaces').offsetWidth !== 0) return false;
+        if (!ok || field('lowPoly').checked || field('automatic').checked || field('lowFaces').offsetWidth !== 0) return false;
         document.getElementById('ngAgySessionsBtn').click();
         const picker = document.querySelector('#agyFollowupForm .agent-reference');
         if (!picker?.offsetWidth) throw Error('Missing Agent composer reference picker');
@@ -1805,10 +1810,10 @@ app.whenReady().then(async () => {
         upload.files = transfer.files;
         upload.dispatchEvent(new Event('change'));
         for (let i=0;i<80 && !picker.querySelector('img').naturalWidth;i++) await new Promise(r=>setTimeout(r,50));
-        if (flow.hidden || picker.querySelector('img').naturalWidth !== 64) throw Error('Reference preview failed');
+        if (flow.hidden || picker.querySelector('img').naturalWidth !== 64 || picker.querySelector('img').naturalHeight !== 64) throw Error('Reference preview failed');
         document.getElementById('agyDrawerCloseBtn').click();
         toggle();
-        return flow.hidden && mode.value === 'nodes' && cards().length === 1 && cards()[0].querySelector('[name=parts]').value === '8';
+        return flow.hidden && drawer.hidden && cards().length === 1 && cards()[0].querySelector('[name=parts]').value === '8';
       })()`);
       if (!wbCheck.modelSettings) throw Error('Agent model settings controls failed');
       // Verify instant dropdown onchange template switching (deluxe_composite = 16 nodes, mask_custom_split = 11 nodes)
@@ -2389,9 +2394,8 @@ app.whenReady().then(async () => {
 
       // A synthetic completed checkpoint exercises the real read-only trace API.
       // Never launch a provider or use an existing user workspace in a smoke test.
-      const {agentWorkspaceKey} = await import(pathToFileURL(path.join(paths.appCoreDir,'server-blender-agent.mjs')).href);
-      const traceKey = await agentWorkspaceKey(preExtSess.active.path);
-      const traceRoot = path.join(preExtSess.active.directory,'work','blender-agent',traceKey);
+      const {agentWorkspace} = await import(pathToFileURL(path.join(paths.appCoreDir,'server-blender-agent.mjs')).href);
+      const {workspaceKey:traceKey,dir:traceRoot}=await agentWorkspace(preExtSess.active.path);
       const smokeCheckpoint = '12345678-1234-4123-8123-123456789abc';
       const previousCheckpoint = '12345678-1234-4123-8123-123456789abb';
       const traceFolder = path.join(traceRoot,smokeCheckpoint);
@@ -2428,39 +2432,11 @@ app.whenReady().then(async () => {
         if (!btn || !drawer) return { ok: false, reason: 'missing drawer or btn' };
         btn.click();
         const opened = !drawer.hidden;
-        const tabs = [...document.querySelectorAll('#agyStageTabs .agy-stage-tab')];
-        const stageIds = tabs.map(t => t.dataset.agyStage);
-        const masterSelectedByDefault = tabs[0]?.dataset?.agyStage === 'master' && tabs[0]?.getAttribute('aria-selected') === 'true';
-        const uvTab = tabs.find(t => t.dataset.agyStage === 'uv_coloring');
-        uvTab?.click();
-        const uvSelected = document.querySelector('#agyStageTabs .agy-stage-tab[data-agy-stage="uv_coloring"]')?.getAttribute('aria-selected') === 'true';
-        document.getElementById('agyBackToMasterBtn')?.click();
-        const masterRestored = document.querySelector('#agyStageTabs .agy-stage-tab[data-agy-stage="master"]')?.getAttribute('aria-selected') === 'true';
-        const hasFollowupInput = !!document.getElementById('agyFollowupInput');
-        const hasResetBtn = !!document.getElementById('agyDrawerResetBtn');
-        const goalToggleChecked = document.getElementById('agyGoalModeToggle')?.checked === true;
-        const hasMaxRoundsSel = !!document.getElementById('agyGoalMaxRoundsSelect');
-        const freshWorkersChecked = document.getElementById('agyFreshWorkersToggle')?.checked === true;
-        const hasQuickModelSelects = !!document.getElementById('agyQuickMasterModelSelect') && !!document.getElementById('agyQuickWorkerModelSelect');
-        document.getElementById('agyDrawerCloseBtn')?.click();
+        const missing = ['agyFollowupInput','agyDrawerResetBtn','agyQuickMasterModelSelect','agyMilestoneHost']
+          .filter(id => !drawer.querySelector('#' + id));
+        drawer.querySelector('#agyDrawerCloseBtn')?.click();
         const closed = drawer.hidden === true;
-        return {
-          ok: Boolean(
-            opened &&
-            stageIds.join(',') === 'master,split,views,clay,uv_coloring,scoring' &&
-            masterSelectedByDefault &&
-            uvSelected &&
-            masterRestored &&
-            hasFollowupInput &&
-            hasResetBtn &&
-            goalToggleChecked &&
-            hasMaxRoundsSel &&
-            freshWorkersChecked &&
-            hasQuickModelSelects &&
-            closed
-          ),
-          opened, stageIds, masterSelectedByDefault, uvSelected, masterRestored, hasFollowupInput, hasResetBtn, goalToggleChecked, hasMaxRoundsSel, freshWorkersChecked, hasQuickModelSelects, closed,
-        };
+        return {ok: opened && !missing.length && closed, opened, missing, closed};
       })()`);
       const apiHost = new URL(workbenchSrv.url).host;
       const capJson = await (await fetch(`${workbenchSrv.url}/api/capabilities`, { headers: { host: apiHost } })).json();
@@ -2469,7 +2445,7 @@ app.whenReady().then(async () => {
       const agySummaryJson = await (await fetch(`${workbenchSrv.url}/api/agy/graph-summary`, { headers: { host: apiHost } })).json();
       wbCheck.agyCliSplitSessionsOk = Boolean(
         agyDrawerCheck?.ok &&
-        capJson?.version === '2.6.0-beta.1' &&
+        capJson?.version === app.getVersion() &&
         capJson?.agyArchitecture === 'master-dispatch' &&
         Array.isArray(capJson?.agyStages) && capJson.agyStages.length === 5 &&
         agyStatusJson?.ok === true && Array.isArray(agyStatusJson?.stages) && agyStatusJson.stages.length === 5 &&
@@ -2572,6 +2548,7 @@ async function shutdownServicesFast(timeoutMs = 1200) {
   const server = workbenchSrv?.server;
   await Promise.race([
     Promise.allSettled([
+      piHost?.close(),
       workbenchSrv?.agyMgr?.close?.(),
       tripoDaemon?.close?.(),
       server && new Promise(resolve => {

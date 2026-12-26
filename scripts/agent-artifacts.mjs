@@ -134,17 +134,28 @@ function checkVec3(value, field, {positive = false, nonZero = false, max = 10000
   return value.map(v => Number(v));
 }
 
-function checkPlacement(value) {
+export function normalizePlacementScale(value = 1) {
+  if (Array.isArray(value)) {
+    check(value.length === 3 && value[0] === value[1] && value[0] === value[2],
+      'placement.scale must be uniform, revise the placement');
+    value = value[0];
+  }
+  check(Number.isFinite(value) && value > 0 && value <= 1000, 'placement.scale must be in (0,1000], revise the placement');
+  return value;
+}
+
+function checkPlacement(value, preserveScale) {
   check(value && typeof value === 'object' && !Array.isArray(value), 'placement');
   const keys = Object.keys(value);
   check(keys.includes('position') && keys.every(k => ['position','rotation','scale'].includes(k)), 'placement keys');
   const out = {position: checkVec3(value.position, 'placement.position')};
   if (value.rotation !== undefined) out.rotation = checkVec3(value.rotation, 'placement.rotation', {max: 3600});
-  if (value.scale !== undefined) out.scale = checkVec3(value.scale, 'placement.scale', {nonZero: true, max: 1000});
+  // Legacy receipts hash the original vector, including each of its components.
+  if (value.scale !== undefined) out.scale = preserveScale ? value.scale : normalizePlacementScale(value.scale);
   return out;
 }
 
-function metadata(manifest, parent) {
+function metadata(manifest, parent, preserveScale = false) {
   const {stage,parts = [],images = {},parents = [],summary = '',dimensions,units} = manifest;
   check(['bom','whole_views','part_design','part_views'].includes(stage), 'stage');
   check(typeof summary === 'string' && Array.isArray(parents), 'summary or parents');
@@ -184,7 +195,7 @@ function metadata(manifest, parent) {
       check(typeof relativeSize === 'number' && Number.isFinite(relativeSize) && relativeSize > 0 && relativeSize <= 1.5, 'part.relativeSize');
       item.relativeSize = Number(relativeSize);
     }
-    if (placement !== undefined) item.placement = checkPlacement(placement);
+    if (placement !== undefined) item.placement = checkPlacement(placement,preserveScale);
     if (mirrorOf !== undefined) {
       checkPartId(mirrorOf);
       check(mirrorOf !== id, 'self mirrorOf');
@@ -262,13 +273,16 @@ async function verify(root, id, seen) {
     check(path.relative(root,folder) === id, 'checkpoint folder');
     const rawBytes = await readRegular(folder,'receipt.json',maxReceipt);
     const raw = JSON.parse(rawBytes.toString('utf8').replace(/^\uFEFF/, ''));
-    const meta = metadata(raw,raw.parent);
+    const meta = metadata(raw,raw.parent,true);
     check(raw.id === id && isDeepStrictEqual(raw.images,meta.images), 'checkpoint identity or filenames');
     const resources = {};
     for (const name of Object.values(meta.images)) resources[name] = hash(await image(folder,name));
     const parentHashes = await verifyParents(root,meta.parents,seen);
     const expected = receipt(id,raw.createdBy,raw.createdAt,meta,resources,parentHashes);
     check(isDeepStrictEqual(raw,expected), 'receipt or image changed');
+    for (const p of expected.parts) {
+      if (p.placement?.scale !== undefined) p.placement.scale = normalizePlacementScale(p.placement.scale);
+    }
     seen.set(id,expected);
     return expected;
   } catch (err) {
@@ -289,13 +303,15 @@ export async function artifactCheckpoint(dir,id,seen=new Map()) {
   return verify(await directory(dir),id,seen);
 }
 
-export async function recordArtifact(dir,run,manifest,{parent=null,baseDir=dir,seen=new Map()}={}) {
+export async function recordArtifact(dir,run,manifest,{parent=null,baseDir=dir,seen=new Map(),preallocatedId=null}={}) {
   const meta = metadata(manifest,parent);
   const sources = {...manifest.images};
   const root = await directory(dir);
   const parentHashes = await verifyParents(root,meta.parents,seen);
   const base = meta.stage === 'bom' ? null : await directory(baseDir);
-  const id = randomUUID(), folder = path.join(root,id);
+  const id = preallocatedId ?? randomUUID();
+  checkId(id);
+  const folder = path.join(root,id);
   await fs.mkdir(folder,{mode:0o700});
   try {
     const resources = {};

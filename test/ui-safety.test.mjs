@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import * as graph from '../public/node-graph.mjs';
-import {createNewProject} from '../public/mgem-project.mjs';
+import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
 
 const source = name => readFileSync(new URL(`../public/${name}.mjs`, import.meta.url), 'utf8');
 const noop = () => {};
@@ -223,4 +223,361 @@ test('score gauge keeps evaluated stage after auto-advance and refreshes policy 
   ctx.node.data.aiAudit = {passedVerdict: false};
   controls.thrSlider.oninput();
   assert.match(gauge.className, /fail/);
+});
+
+test('master drawer subscribes by taskId+seq, paginates gaps, renders all 6 Milestone Cards, and submits trusted UserDecision', async () => {
+  const ctx = browser();
+  const requests = [];
+  let currentDecision = {
+    decisionId: '11111111-1111-4111-8111-111111111111',
+    kind: 'BOM_READY',
+    evidenceDigest: 'a'.repeat(64),
+    affected: ['cape'],
+    reasons: ['APPROVAL_REQUIRED'],
+    allowed: ['inspect', 'revise', 'pause', 'advance'],
+    requiresUser: true,
+    evidence: {
+      kind: 'BOM_READY',
+      bomId: '22222222-2222-4222-8222-222222222222',
+      units: 'm',
+      dimensions: [1.0, 0.8, 1.65],
+      summary: 'Two-part character breakdown',
+      ambiguities: ['Confirm cape length'],
+      estimate: {jobs: 5, images: 3, tripoCalls: 2, costMicros: 500000},
+      requiresConfirmation: true,
+      parts: [
+        {id: 'cape', name: 'Cape', surfaceType: 'organic', route: ['part_design', 'part_views', 'tripo_mesh']},
+        {id: 'armor', name: 'Armor', surfaceType: 'hard_surface', route: ['part_design', 'part_views', 'clay', 'tripo_retexture']},
+      ],
+    },
+  };
+  ctx.hooks = {toast: noop, refreshAgentFlow: noop};
+  ctx.fetch = async (url, opts) => {
+    requests.push({url: String(url), method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null});
+    if (String(url).startsWith('/api/master/status')) {
+      return Response.json({
+        v: 1,
+        ok: true,
+        action: 'status',
+        projectId: 'proj_1',
+        taskId: '33333333-3333-4333-8333-333333333333',
+        revision: 3,
+        seq: 7,
+        replayed: false,
+        runtimeSummary: {track: 'api', model: 'gemini-pro', visionTested: true, projectGroupId: 'grp-anime'},
+        data: {
+          state: 'WAITING_USER',
+          track: 'api',
+          epoch: 1,
+          inputVersion: '44444444-4444-4444-8444-444444444444',
+          inputDigest: 'b'.repeat(64),
+          observedDigest: 'b'.repeat(64),
+          semanticDigest: 'b'.repeat(64),
+          inputs: [
+            {inputId: 'input-0', role: 'source_image', primary: true, label: 'Hero.png', width: 1024, height: 1024, injected: true},
+            {inputId: 'input-1', role: 'proportion_ruler_guide', primary: false, label: 'Ruler', width: 1024, height: 1024, injected: true},
+            {inputId: 'input-2', role: 'style_ref', primary: false, label: 'BackRef.png', width: 512, height: 512, injected: false},
+          ],
+          activeBomId: '22222222-2222-4222-8222-222222222222',
+          userGate: {
+            gateId: '55555555-5555-4555-8555-555555555555',
+            kind: 'production',
+            decisionId: currentDecision.decisionId,
+            evidenceDigest: currentDecision.evidenceDigest,
+            question: 'Approve BOM and start production?',
+          },
+          decision: currentDecision,
+          heads: [],
+          stale: 0,
+          budget: {
+            currency: 'USD',
+            limit: {maxDecisionTurns: 12, maxModelRequests: 60, maxToolCalls: 120, maxJobs: 40, maxImages: 20, maxCostMicros: 5000000},
+            used: {decisionTurns: 1, modelRequests: 2, toolCalls: 3, jobs: 0, images: 0, costMicros: 120000},
+            reserved: {decisionTurns: 0, modelRequests: 0, toolCalls: 0, jobs: 0, images: 0, costMicros: 50000},
+          },
+          allowed: ['inspect', 'revise', 'pause'],
+          events: [{seq: 7, revision: 3, at: new Date().toISOString(), type: 'MilestoneReached'}],
+          nextSeq: 7,
+          hasMore: false,
+        },
+      });
+    }
+    if (String(url) === '/api/master/action') {
+      return Response.json({ok: true, data: {decision: currentDecision, candidates: []}});
+    }
+    if (String(url) === '/api/master/event') {
+      return Response.json({ok: true, taskId: '33333333-3333-4333-8333-333333333333', revision: 4, seq: 8});
+    }
+    return Response.json({installed: true, authenticated: true, models: []});
+  };
+  let stream;
+  ctx.EventSource = class { constructor() { stream = this; } };
+  const src = source('agy-sessions-ui');
+  const ui = vm.runInNewContext(src.slice(src.indexOf('export function')).replace('export function', 'function') + '\ninitAgySessionsUI(hooks)', ctx);
+  ui.openDrawer();
+  stream.onmessage({data: JSON.stringify({event: 'master-event', taskId: '33333333-3333-4333-8333-333333333333', seq: 7, revision: 3, state: 'WAITING_USER', hasDecision: true, hasGate: true})});
+  await new Promise(resolve => setTimeout(resolve, 25));
+
+  const tele = ctx.select('#agyMasterTelemetryBar');
+  const inputsBar = ctx.select('#agyMasterInputsBar');
+  const msHost = ctx.select('#agyMilestoneHost');
+  assert.equal(tele.hidden, false);
+  assert.equal(inputsBar.hidden, false);
+  assert.equal(inputsBar.children.length, 3);
+  assert.equal(msHost.hidden, false);
+  assert.match(msHost.children[0].className, /bom/);
+
+  // Click approve on BOM_READY -> verifies exact UserDecision envelope
+  const actionBar = msHost.children[0].children.at(-1);
+  await actionBar.children[0].onclick();
+  const posted = requests.find(r => r.url === '/api/master/event');
+  assert.equal(posted.body.type, 'UserDecision');
+  assert.equal(posted.body.gateId, '55555555-5555-4555-8555-555555555555');
+  assert.equal(posted.body.revision, 3);
+  assert.equal(posted.body.option, 'approve');
+
+  // Cycle remaining 5 milestone kinds cleanly without parsing text logs
+  for (const [idx, kindSpec] of [
+    ['WHOLE_VIEWS_READY', {kind: 'WHOLE_VIEWS_READY', gatePassed: true, required: ['front', 'back'], missing: [], views: []}],
+    ['BATCH_EXCEPTION', {kind: 'BATCH_EXCEPTION', succeeded: ['cape'], failed: ['armor'], unstarted: [], reusable: [], comparisons: [{partId: 'armor', stage: 'clay', reasons: ['AUDIT_MISSING'], defects: ['seam']}]}],
+    ['STALE', {kind: 'STALE', stale: 4, candidates: [], comparisons: [], tried: ['bevel'], options: ['reroute']}],
+    ['TRIPO_BLOCKED', {kind: 'TRIPO_BLOCKED', partId: 'cape', stage: 'tripo_mesh', step: 'generate', login: 'required', receipt: 'unknown', mayCharge: true, canResume: false}],
+    ['DELIVERY_READY', {kind: 'DELIVERY_READY', phase: 'publish', scope: 'whole', target: 'final', faces: 12400, quadRatio: 0.92, renders: [], components: [], checks: [{name: 'lineage', passed: true}]}],
+  ].entries()) {
+    currentDecision = {
+      ...currentDecision,
+      decisionId: `11111111-1111-4111-8111-11111111111${idx + 2}`,
+      kind: kindSpec[0],
+      evidence: kindSpec[1],
+    };
+    await ui.refreshMasterStatus({resetCursor: false});
+    const activeCard = msHost.children.at(-1);
+    assert.ok(activeCard, `Expected rendered card for ${kindSpec[0]}`);
+  }
+});
+
+test('B07/B08/B10/B12/N01 UI contracts: input-drift null decisionId, PAUSED resumeGate, 1000-event pagination, assistant lastResponse, and mixed-case Key .mgem roundtrip', async () => {
+  // B12: mixed-case skillId ("Armor") and 65-char projectGroupId roundtrip cleanly in .mgem
+  const longGroupId = 'Group_' + 'a'.repeat(59); // 65 chars, mixed case
+  assert.equal(longGroupId.length, 65);
+  const proj = createNewProject({
+    projectGroupId: longGroupId,
+    skillSnapshot: [{skillId: 'Armor', version: 'a'.repeat(64)}],
+  });
+  const packed = await packProject(proj);
+  const unpacked = await unpackProject(packed.bytes);
+  assert.equal(unpacked.project.projectGroupId, longGroupId);
+  assert.deepEqual(unpacked.project.skillSnapshot, [{skillId: 'Armor', version: 'a'.repeat(64)}]);
+
+  // B07 + B08 + B10 + N01 in agy-sessions-ui
+  const ctx = browser();
+  ctx.hooks = {toast: noop, refreshAgentFlow: noop};
+  const afterSeqVisited = [];
+  const postedEvents = [];
+  let mode = 'pagination_and_input_gate';
+
+  ctx.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('/api/master/status')) {
+      const m = /afterSeq=(\d+)/.exec(u);
+      const after = m ? Number(m[1]) : 0;
+      afterSeqVisited.push(after);
+      if (mode === 'pagination_and_input_gate') {
+        const next = Math.min(1000, after + 100);
+        const events = [];
+        for (let s = after + 1; s <= next; s++) events.push({seq: s, revision: 1, type: 'TurnMetered'});
+        return Response.json({
+          ok: true,
+          projectId: '22222222-2222-4222-8222-222222222222',
+          taskId: '33333333-3333-4333-8333-333333333333',
+          revision: 5,
+          seq: 1000,
+          data: {
+            state: 'WAITING_USER',
+            track: 'api',
+            inputVersion: 2,
+            inputDigest: 'b'.repeat(64),
+            inputs: [],
+            decision: null,
+            userGate: {
+              gateId: '77777777-7777-4777-8777-777777777777',
+              kind: 'input',
+              question: 'Confirm changed project input?',
+              decisionId: null,
+              evidenceDigest: 'b'.repeat(64),
+            },
+            resumeGate: null,
+            heads: [],
+            stale: 0,
+            budget: {currency: 'USD', limit: {maxCostMicros: 1000000}, used: {}, reserved: {}},
+            allowed: ['status'],
+            events,
+            nextSeq: next,
+            hasMore: next < 1000,
+          },
+        });
+      }
+      if (mode === 'paused_stale4') {
+        return Response.json({
+          ok: true,
+          projectId: '22222222-2222-4222-8222-222222222222',
+          taskId: '33333333-3333-4333-8333-333333333333',
+          revision: 6,
+          seq: 1001,
+          data: {
+            state: 'PAUSED',
+            track: 'api',
+            inputVersion: 2,
+            inputDigest: 'b'.repeat(64),
+            inputs: [],
+            decision: {
+              decisionId: '88888888-8888-4888-8888-888888888888',
+              kind: 'STALE',
+              evidenceDigest: 'c'.repeat(64),
+              evidence: {kind: 'STALE', stale: 4, candidates: [], comparisons: [], tried: ['bevel'], options: ['reroute']},
+            },
+            userGate: null,
+            resumeGate: {
+              gateId: null,
+              kind: 'resume',
+              decisionId: '88888888-8888-4888-8888-888888888888',
+              evidenceDigest: 'c'.repeat(64),
+            },
+            heads: [],
+            stale: 4,
+            budget: {currency: 'USD', limit: {maxCostMicros: 1000000}, used: {}, reserved: {}},
+            allowed: ['status'],
+            events: [],
+            nextSeq: 1001,
+            hasMore: false,
+          },
+        });
+      }
+      // mode === 'mixed_bom_routes'
+      return Response.json({
+        ok: true,
+        projectId: '22222222-2222-4222-8222-222222222222',
+        taskId: '33333333-3333-4333-8333-333333333333',
+        revision: 7,
+        seq: 1002,
+        data: {
+          state: 'WAITING_USER',
+          track: 'api',
+          inputVersion: 2,
+          inputDigest: 'b'.repeat(64),
+          inputs: [],
+          decision: {
+            decisionId: '99999999-9999-4999-8999-999999999999',
+            kind: 'BOM_READY',
+            evidenceDigest: 'd'.repeat(64),
+            evidence: {
+              kind: 'BOM_READY',
+              bomId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+              summary: 'Two parts',
+              dimensions: [1, 1, 1.6],
+              units: 'm',
+              requiresConfirmation: true,
+              parts: [
+                {id: 'cape', name: 'Cape', surfaceType: 'hard_surface'},
+                {id: 'armor', name: 'Armor', surfaceType: 'organic'},
+              ],
+            },
+          },
+          userGate: {
+            gateId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            kind: 'production',
+            question: 'Confirm BOM',
+            decisionId: '99999999-9999-4999-8999-999999999999',
+            evidenceDigest: 'd'.repeat(64),
+          },
+          resumeGate: null,
+          heads: [],
+          stale: 0,
+          budget: {currency: 'USD', limit: {maxCostMicros: 1000000}, used: {}, reserved: {}},
+          allowed: ['inspect', 'revise'],
+          events: [],
+          nextSeq: 1002,
+          hasMore: false,
+        },
+      });
+    }
+    if (u === '/api/master/event') {
+      postedEvents.push(JSON.parse(opts.body));
+      return Response.json({ok: true, taskId: '33333333-3333-4333-8333-333333333333', revision: 8, seq: 1003});
+    }
+    return Response.json({installed: true, authenticated: true, models: []});
+  };
+  let stream;
+  ctx.EventSource = class { constructor() { stream = this; } };
+  const src = source('agy-sessions-ui');
+  const ui = vm.runInNewContext(src.slice(src.indexOf('export function')).replace('export function', 'function') + '\ninitAgySessionsUI(hooks)', ctx);
+  ui.openDrawer();
+  await new Promise(resolve => setTimeout(resolve, 25));
+
+  // B08: 1,000 events paginated across all 10 pages without skipping 801..1000
+  assert.deepEqual(afterSeqVisited.slice(-10), [0, 100, 200, 300, 400, 500, 600, 700, 800, 900]);
+  assert.equal(ui.getMasterPlaneState().lastCursorSeq, 1000);
+
+  // B07 (part 1): standalone input-drift gate with decisionId:null is enabled and posts scope:'input'
+  const msHost = ctx.select('#agyMilestoneHost');
+  const inputBtn = msHost.children[0].children.at(-1).children[0];
+  assert.equal(inputBtn.disabled, false);
+  await inputBtn.onclick();
+  assert.equal(postedEvents[0].option, 'approve');
+  assert.equal(postedEvents[0].scope, 'input');
+  assert.equal(postedEvents[0].decisionId, null);
+
+  // B07 (part 2): PAUSED STALE=4 with resumeGate enables both buttons and posts scope:'resume'
+  mode = 'paused_stale4';
+  await ui.refreshMasterStatus({resetCursor: false});
+  const staleBar = msHost.children.at(-1).children.at(-1);
+  assert.equal(staleBar.children[0].disabled, false);
+  assert.equal(staleBar.children[1].disabled, false);
+  await staleBar.children[0].onclick();
+  assert.equal(postedEvents[1].option, 'resume');
+  assert.equal(postedEvents[1].scope, 'resume');
+
+  // N01: mixed opposite-direction route edits submit full BOM draft preserving both target surfaceTypes
+  mode = 'mixed_bom_routes';
+  await ui.refreshMasterStatus({resetCursor: false});
+  const findSelects = (node, acc) => {
+    if (!node) return acc;
+    if (String(node.className || '').includes('agy-ms-route-sel')) acc.push(node);
+    for (const c of node.children || []) findSelects(c, acc);
+    return acc;
+  };
+  const selects = findSelects(msHost.children.at(-1), []);
+  assert.equal(selects.length, 2);
+  selects[0].value = 'organic';
+  selects[0].onchange();
+  const selects2 = findSelects(msHost.children.at(-1), []);
+  selects2[1].value = 'hard_surface';
+  selects2[1].onchange();
+  const bomActionBar = msHost.children.at(-1).children.at(-1);
+  await bomActionBar.children[0].onclick();
+  assert.equal(postedEvents[2].patch.kind, 'bom');
+  assert.deepEqual(
+    postedEvents[2].patch.parts.map(p => [p.id, p.surfaceType]),
+    [['cape', 'organic'], ['armor', 'hard_surface']]
+  );
+
+  // B10: built-in assistant lastResponse renders alongside user Q1 even when logs only holds user entry
+  stream.onmessage({
+    data: JSON.stringify({
+      event: 'run-complete',
+      stage: 'master',
+      session: {
+        stage: 'master',
+        conversationId: 'pi-1',
+        status: 'completed',
+        turnCount: 1,
+        lastResponse: 'REPLY_TEST',
+        logs: [{kind: 'user', text: 'Q1'}],
+      },
+    }),
+  });
+  const logView = ctx.select('#agyLogViewport');
+  const renderedTexts = logView.children.map(c => c.textContent);
+  assert.ok(renderedTexts.some(t => t.includes('Q1')));
+  assert.ok(renderedTexts.includes('REPLY_TEST'));
 });

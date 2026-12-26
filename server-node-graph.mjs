@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -105,6 +106,38 @@ function callTripoDaemon(port, token, action, params) {
     req.end();
   });
 }
+
+// Each candidate consumes exactly one selected result from the preceding
+// operation. Never infer a submitted job from a changed workspace card.
+export async function runNodeTripo(call,{modelId,filePath,generate,smartUV,retexture,rig,outputDir,textureResolution}) {
+  let previousOpId;
+  async function submit(step,params={}) {
+    const effectId=randomUUID();
+    const result=await call(step,{...params,modelId,previousOpId,effectId});
+    const id=result?.createdOpId;
+    if (typeof id!=='string'||!id.trim()) throw Error('OUTCOME_UNKNOWN');
+    const done=step==='select_model'?result:await call('wait',{createdOpId:id,effectId,step,modelId});
+    const ids=done?.modelIds;
+    if (done?.createdOpId!==id || done.status!=='succeeded' || !Array.isArray(ids) || !ids.length ||
+        ids.some(x=>typeof x!=='string'||!x.trim()) || new Set(ids).size!==ids.length ||
+        (step!=='generate' && ids.length!==1) ||
+        (modelId && ids[0]!==modelId && done.sourceModelId!==modelId)) throw Error('OUTCOME_UNKNOWN');
+    modelId=[...ids].sort()[0];
+    previousOpId=id;
+  }
+  if (generate) await submit('generate',{...generate,count:1,smartUV:false,retextureAfterGenerate:false});
+  else if (filePath) await submit('upload_model',{filePath,rotateX:0,rotateY:rig?0:90,rotateZ:0});
+  else await submit('select_model');
+  if (smartUV) await submit('smart_uv');
+  if (retexture) await submit('retexture',{...retexture,smartUV:false});
+  if (rig) await submit('rig',{skeletonPreset:'VRM'});
+  const reply=await call('export',{effectId:randomUUID(),previousOpId,modelId,format:'FBX',preset:'Blender',
+    textureResolution,outputDir});
+  if (!reply?.downloadId || reply.status!=='succeeded' || reply.export?.modelId!==modelId ||
+    !reply.export.fbx) throw Error('OUTCOME_UNKNOWN');
+  return reply.export;
+}
+const nodeTripo=(daemon,options)=>runNodeTripo(callTripoDaemon.bind(null,daemon.port,daemon.token),options);
 
 async function ensureTripoDaemonState() {
   const candidates = [
@@ -232,17 +265,9 @@ export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
 
       const tripoOutDir = path.join(tmp, 'tripo_rig_out');
       await fs.mkdir(tripoOutDir, {recursive: true});
-      const rigRes = await callTripoDaemon(daemon.port, daemon.token, 'rig', {
-        filePath: stageManifest.baldGlb,
-        rotateX: 0,
-        rotateY: 0,
-        rotateZ: 0,
-        skeletonPreset: 'VRM',
-        exportPreset: 'Blender',
-        outputDir: tripoOutDir,
-      });
-      if (rigRes?.export?.fbx) {
-        tripoRiggedFbx = rigRes.export.fbx;
+      const item=await nodeTripo(daemon,{filePath:stageManifest.baldGlb,rig:true,outputDir:tripoOutDir});
+      if (item?.fbx) {
+        tripoRiggedFbx = item.fbx;
       } else {
         fallbackReason = 'Tripo 云端未返回绑骨 FBX 文件';
       }
@@ -381,14 +406,8 @@ export async function handleNodeGraphRequest(req, res, pathname) {
       const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-import-tripo-'));
       try {
         const outModelsDir = path.join(tmp, 'exported');
-        const expRes = await callTripoDaemon(daemon.port, daemon.token, 'export', {
-          modelIds: [targetModelId],
-          format: 'FBX',
-          preset: 'Blender',
-          textureResolution: meshNode.params?.textureSize === 8192 ? '8k' : '4k',
-          outputDir: outModelsDir,
-        });
-        const items = expRes?.items || [];
+        const items=[await nodeTripo(daemon,{modelId:targetModelId,outputDir:outModelsDir,
+          textureResolution:meshNode.params?.textureSize===8192?'8K':'4K'})];
         if (!items.length || !items[0]?.fbx) {
           throw Error('Tripo 未返回有效 FBX 导出文件，请确认该模型已在 Tripo 生成完毕');
         }
@@ -475,33 +494,15 @@ export async function handleNodeGraphRequest(req, res, pathname) {
           }
 
           const outModelsDir = path.join(tmp, 'exported');
-          let expItem = null;
-          let finalModelId = '';
-
-          if (needRetex) {
-            const retRes = await callTripoDaemon(daemon.port, daemon.token, 'retexture', {
-              ...(reusableModelId ? {modelId: reusableModelId} : {filePath: localFbxPath, rotateY: 90}),
-              smartUV: meshNode.params.smartUv !== false,
-              frontPng: viewPaths.front,
-              leftPng: viewPaths.left,
-              rightPng: viewPaths.right,
-              backPng: viewPaths.back,
-              textureQuality: meshNode.params.textureSize === 8192 ? '8K' : '4K',
-              pbr: meshNode.params.pbr !== false,
-              removeLighting: Boolean(meshNode.params.removeLighting),
-              outputDir: outModelsDir,
-            });
-            expItem = retRes.export;
-            finalModelId = retRes.modelId || '';
-          } else {
-            const uvRes = await callTripoDaemon(daemon.port, daemon.token, 'smart_uv', {
-              ...(reusableModelId ? {modelId: reusableModelId} : {filePath: localFbxPath, rotateY: 90}),
-              outputDir: outModelsDir,
-            });
-            expItem = uvRes.export;
-            finalModelId = uvRes.modelId || '';
-          }
-
+          const textureQuality=meshNode.params.textureSize===8192?'8K':'4K';
+          const expItem=await nodeTripo(daemon,{
+            modelId:reusableModelId||undefined,filePath:localFbxPath,outputDir:outModelsDir,textureResolution:textureQuality,
+            smartUV:!needRetex || meshNode.params.smartUv!==false,
+            retexture:needRetex && {frontPng:viewPaths.front,leftPng:viewPaths.left,rightPng:viewPaths.right,
+              backPng:viewPaths.back,textureQuality,pbr:meshNode.params.pbr!==false,
+              removeLighting:Boolean(meshNode.params.removeLighting)}
+          });
+          const finalModelId=expItem.modelId;
           if (!expItem?.fbx) throw Error('Tripo 未返回重展 UV / 上色后的有效 FBX 文件');
           const specs = [{
             fbx: expItem.fbx,
@@ -552,15 +553,13 @@ export async function handleNodeGraphRequest(req, res, pathname) {
         const subdirs = Array.from({length: count}, (_, i) => `cand-${i + 1}`);
         const outModelsDir = path.join(tmp, 'exported');
 
-        const genRes = await callTripoDaemon(daemon.port, daemon.token, 'generate_and_export', {
+        const generate={
           mode: 'multiview',
           front: viewPaths.front,
           left: viewPaths.left,
           right: viewPaths.right,
           back: viewPaths.back,
           smartMesh: isSmart,
-          smartUV: wantSmartUv,
-          retextureAfterGenerate: wantAutoRetex,
           aiModel: isSmart ? 'P2.0' : (meshNode.params.aiModel === 'H3.1' ? 'H3.1' : 'H3.5'),
           topology: isSmart ? (meshNode.params.smartTopology === 'triangle' ? 'Triangle' : 'Quad') : undefined,
           polycount: meshNode.params.polyFaces,
@@ -569,14 +568,17 @@ export async function handleNodeGraphRequest(req, res, pathname) {
           textureQuality: (!isSmart || wantAutoRetex) && meshNode.params.textureSize === 8192 ? '8K' : '4K',
           pbr: meshNode.params.pbr !== false,
           removeLighting: Boolean(meshNode.params.removeLighting),
-          count,
-          format: 'FBX',
-          preset: 'Blender',
-          outputDir: outModelsDir,
-          subdirs,
-        });
-
-        const specs = (genRes.exports || []).map((item, idx) => ({
+        };
+        const items=[];
+        for (const dir of subdirs) {
+          const outputDir=path.join(outModelsDir,dir);
+          await fs.mkdir(outputDir,{recursive:true});
+          items.push(await nodeTripo(daemon,{generate,smartUV:wantSmartUv,outputDir,
+            textureResolution:isSmart && !wantAutoRetex?'4K':generate.textureQuality,retexture:wantAutoRetex && {
+              frontPng:viewPaths.front,leftPng:viewPaths.left,rightPng:viewPaths.right,backPng:viewPaths.back,
+              textureQuality:generate.textureQuality,pbr:generate.pbr,removeLighting:generate.removeLighting}}));
+        }
+        const specs = items.map((item, idx) => ({
           fbx: item.fbx,
           name: `${pvNode.params?.partName || 'part'}_c${idx + 1}.fbx`,
           resources: item.resources || [],
