@@ -5,7 +5,7 @@ import path from 'node:path';
 import {createHash, randomUUID as cryptoRandomUuid} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {guard,digest} from './master-schema.mjs';
-import {atomicWrite,atomicWriteUnlocked,withFileWriteLock} from '../server-blender.mjs';
+import {atomicWrite,atomicWriteUnlocked,withFileWriteLock} from '../server/server-blender.mjs';
 import {checkFBX} from '../public/mgem-project.mjs';
 import {modelSettings} from '../public/agent-model-settings.mjs';
 import {artifactStages,isRolledBackCheckpoint,listReceipts,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,modelStages,partKey,readManifest,readReceipt,readRolledBackSet,safeCreatedAt,uuid,verifyAssemblyMirrorConsistency} from './agent-route.mjs';

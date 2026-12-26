@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {canonicalJson,digest,guard,matchesDefinition,MASTER_CANONICAL_SCHEMA} from './scripts/master-schema.mjs';
+import {canonicalJson,digest,guard,matchesDefinition,MASTER_CANONICAL_SCHEMA} from '../scripts/master-schema.mjs';
 import {safeDirectory,fileState,syncReplace} from './server-project-tx.mjs';
-import {zipStoreBytes} from './public/mgem-project.mjs';
+import {zipStoreBytes} from '../public/mgem-project.mjs';
 
-const root=path.dirname(fileURLToPath(import.meta.url));
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const stages=MASTER_CANONICAL_SCHEMA.$defs.stage.enum;
 const enums={
   assetCategory:['character','prop','building','weapon','vehicle'],

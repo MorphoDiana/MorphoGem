@@ -8,7 +8,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import {runVisionScript} from '../server-blender.mjs';
+import {runVisionScript} from '../server/server-blender.mjs';
 import {renderProportionMannequinRgba} from '../public/proportion-mannequin.mjs';
 import {compositeMaskHighlightRgba} from '../public/mask-color-analyzer.mjs';
 

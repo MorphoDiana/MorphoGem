@@ -6,7 +6,7 @@ import {
   streamPsd2LiveAsset,
   createIdleTimeoutController,
   fetchOfficialPsd2LiveAsset,
-} from '../server-node-graph.mjs';
+} from '../server/server-node-graph.mjs';
 
 const OFFICIAL_URL =
   'https://github.com/tsunehimatoi/psd2live/releases/download/v3.15.0/PSD2Live-3.15.0-windows-x64-headless.zip';

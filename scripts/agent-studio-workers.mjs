@@ -13,7 +13,7 @@ import {
   getFileWriteCommitSeq,
   readVerifiedCommitStamp,
   withFileWriteLock,
-} from '../server-blender.mjs';
+} from '../server/server-blender.mjs';
 import {
   attachCleanupErrors,
   checkpoint,agentCommand,mirrorPartCheckpoint,
@@ -49,7 +49,7 @@ import {
 } from './agent-quality.mjs';
 import {allMeshStages,modelStages,readReceipt,uuid} from './agent-route.mjs';
 import {createRepairTracker} from './agent-repair.mjs';
-import {createRouteRuntime,createWorkerExecutor,createPreviewStore} from '../server-agent-runtime.mjs';
+import {createRouteRuntime,createWorkerExecutor,createPreviewStore} from '../server/server-agent-runtime.mjs';
 import {digest,guard,parseFrame} from './master-schema.mjs';
 import {generateImage} from './agent-image.mjs';
 import {requiredAudits,stageAuditStatus,writeStageAudit,savePolicy} from './agent-quality.mjs';
@@ -2098,7 +2098,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
 }
 
 export async function renderAuditViews({fbxPath,stage,angles,signal}) {
-  const {runTrustedPipeline}=await import('../server-sandbox.mjs');
+  const {runTrustedPipeline}=await import('../server/server-sandbox.mjs');
   const vision=await findVisionLauncher();
   const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'mg-audit-'));
   try {

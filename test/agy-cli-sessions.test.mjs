@@ -35,7 +35,7 @@ import {
 } from '../public/node-graph-prompts.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {startMorphoGemServer} from '../server.mjs';
-import {findBlender, runVisionScript} from '../server-blender.mjs';
+import {findBlender, runVisionScript} from '../server/server-blender.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1539,10 +1539,10 @@ process.stdout.write(JSON.stringify({
 test('Zero JP/KR chars & zero hardcoded drive paths across all new/modified agy CLI modules', async () => {
   const files = [
     'server.mjs',
-    'server-blender.mjs',
-    'server-ai-session.mjs',
-    'server-node-graph.mjs',
-    'server-agy-cli.mjs',
+    'server/server-blender.mjs',
+    'server/server-ai-session.mjs',
+    'server/server-node-graph.mjs',
+    'server/server-agy-cli.mjs',
     'atomic_blender_mcp/score_stage_cli.py',
     'scripts/align_views.py',
     'scripts/prepare_guides.py',

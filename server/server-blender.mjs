@@ -14,7 +14,7 @@ import {fileURLToPath} from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
-const root = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 export const PREVIEW_PROXY_MIN_BYTES = 1024;
 
@@ -4600,7 +4600,7 @@ async function loadLauncher(blenderPath,progress) {
   const bootstrap='site_root='+JSON.stringify(site)+'\n'+launcherSource;
   const hashes=await Promise.all([blenderPath,python,path.join(path.dirname(python),'python313.dll'),
     path.join(root,'atomic_blender_mcp','agent_coloring_complete.py'),path.join(root,'atomic_blender_mcp','agent_coloring.py'),
-    path.join(root,'scripts','align_views.py'),path.join(root,'server-sandbox.mjs'),path.join(root,'atomic_blender_mcp','lookdev_pipeline.py')
+    path.join(root,'scripts','align_views.py'),path.join(root,'server','server-sandbox.mjs'),path.join(root,'atomic_blender_mcp','lookdev_pipeline.py')
     ].map(async file=>{
       const hash=crypto.createHash('sha256');
       for await(const chunk of fsSync.createReadStream(file)) hash.update(chunk);

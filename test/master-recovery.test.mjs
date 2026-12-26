@@ -5,21 +5,21 @@ import path from 'node:path';
 import os from 'node:os';
 import {spawnSync} from 'node:child_process';
 import {randomUUID as uuid} from 'node:crypto';
-import {createMasterController} from '../server-master-controller.mjs';
-import {createMasterLedger} from '../server-master-ledger.mjs';
-import {createMockAgentRuntime} from '../server-agent-runtime.mjs';
+import {createMasterController} from '../server/server-master-controller.mjs';
+import {createMasterLedger} from '../server/server-master-ledger.mjs';
+import {createMockAgentRuntime} from '../server/server-agent-runtime.mjs';
 import {sha256Hex,digest} from '../scripts/master-schema.mjs';
-import {agentWorkspace,agentWorkspaceKey} from '../server-blender-agent.mjs';
+import {agentWorkspace,agentWorkspaceKey} from '../server/server-blender-agent.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {fileState,stagePublication,withProjectTransaction,commitPublication,
-  registerWorkspace,resolveWorkspace,replaceArchive} from '../server-project-tx.mjs';
-import {runTrustedPipeline,runGeneratedScript,probeIsolation} from '../server-sandbox.mjs';
+  registerWorkspace,resolveWorkspace,replaceArchive} from '../server/server-project-tx.mjs';
+import {runTrustedPipeline,runGeneratedScript,probeIsolation} from '../server/server-sandbox.mjs';
 import {runTripoSoftPart} from '../scripts/agent-tripo.mjs';
 import {exportTraceCheckpoints} from '../scripts/agent-export.mjs';
-import {withFileWriteLock} from '../server-blender.mjs';
+import {withFileWriteLock} from '../server/server-blender.mjs';
 import {collectProtectedCheckpoints} from '../scripts/blender-agent.mjs';
-import {readAgentTrace} from '../server-agent-trace.mjs';
+import {readAgentTrace} from '../server/server-agent-trace.mjs';
 import {buildAgentAsset} from '../scripts/agent-projection.mjs';
 
 const budget={maxDecisionTurns:12,maxModelRequests:64,maxToolCalls:200,maxJobs:80,maxParallel:8,
@@ -117,7 +117,7 @@ test('P0-07 terminate the writer at append and snapshot boundaries, replay twice
   for(const point of ['beforeAppend','afterAppend','beforeSnapshot','afterSnapshot']) {
     const options={taskId:uuid(),projectId:'fixture',projectDir:temp(t),budget};
     const child=spawnSync(process.execPath,['--input-type=module','-e',`
-      import {createMasterLedger} from './server-master-ledger.mjs';
+      import {createMasterLedger} from './server/server-master-ledger.mjs';
       const ledger=createMasterLedger({...JSON.parse(process.argv[1]),fault(point,ev){
         if(point===process.argv[2] && ev.type==='Test') process.exit(19);
       }});
@@ -391,7 +391,7 @@ test('P1-01 P1-09 API to CLI to API preserves a completed head, waiting decision
 });
 
 import {startMorphoGemServer} from '../server.mjs';
-import {withPublicationSkills} from '../server-blender-agent.mjs';
+import {withPublicationSkills} from '../server/server-blender-agent.mjs';
 import {unpackProject} from '../public/mgem-project.mjs';
 import {createTripoDispatcher} from '../tripo_mcp/daemon.mjs';
 

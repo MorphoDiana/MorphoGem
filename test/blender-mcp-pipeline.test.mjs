@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {findVisionLauncher} from '../server-blender.mjs';
+import {findVisionLauncher} from '../server/server-blender.mjs';
 import {fileURLToPath} from 'node:url';
 import {
   createNewProject,
@@ -44,7 +44,7 @@ import {
   computeLockedNodesForViews,
 } from '../public/node-graph-prompts.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
-import {computePreviewCacheKey} from '../server-blender.mjs';
+import {computePreviewCacheKey} from '../server/server-blender.mjs';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

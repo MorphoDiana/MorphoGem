@@ -3,23 +3,23 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {checkSkillMetrics} from './server-project-skills.mjs';
-import {unpackProject,unzip,zipStoreBytes} from './public/mgem-project.mjs';
+import {unpackProject,unzip,zipStoreBytes} from '../public/mgem-project.mjs';
 import {atomicWrite} from './server-blender.mjs';
 import {fileState,withProjectTransaction,registerWorkspace,withTargets} from './server-project-tx.mjs';
-import {summarizeExportableCheckpoints,exportTraceCheckpoints,normalizeExportOptions} from './scripts/agent-export.mjs';
-import {normalizeProportionSpec,renderProportionMannequinRgba} from './public/proportion-mannequin.mjs';
-import {encodeRgbaPng} from './scripts/mask-and-ratio-guides.mjs';
-import {checkpoint, meshSourceIssue, readSelection} from './scripts/blender-agent.mjs';
-import {buildAgentAsset,buildUnifiedParts} from './scripts/agent-projection.mjs';
-import {prepareBranch, refinementSpec, refinementProgress} from './scripts/agent-refinement.mjs';
-import {resolveActiveBinding,resolveEffectiveViews,boundHead,assertBindingProof,allMeshStages,tripoStages,readManifest,resolveRoute,artifactStages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,modelStages,orderedStages,readReceipt,uuid,verifyJoin,verifyAssemblyMirrorConsistency} from './scripts/agent-route.mjs';
-import {digest,guard} from './scripts/master-schema.mjs';
-import {auditCheckpoint} from './scripts/agent-studio-workers.mjs';
-import {stageKey,detectResumableParallelBatch} from './scripts/agent-parallel.mjs';
-import {validateCommittedGateSchema,computeGateTrustedHashAndDigestsFromDisk,stageAuditStatus,resolveCheckpointGateKey,effectiveAsset,qualityIssue,qualityMessage,qualityPrompt,savePolicy,stageBudget} from './scripts/agent-quality.mjs';
+import {summarizeExportableCheckpoints,exportTraceCheckpoints,normalizeExportOptions} from '../scripts/agent-export.mjs';
+import {normalizeProportionSpec,renderProportionMannequinRgba} from '../public/proportion-mannequin.mjs';
+import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {checkpoint, meshSourceIssue, readSelection} from '../scripts/blender-agent.mjs';
+import {buildAgentAsset,buildUnifiedParts} from '../scripts/agent-projection.mjs';
+import {prepareBranch, refinementSpec, refinementProgress} from '../scripts/agent-refinement.mjs';
+import {resolveActiveBinding,resolveEffectiveViews,boundHead,assertBindingProof,allMeshStages,tripoStages,readManifest,resolveRoute,artifactStages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,modelStages,orderedStages,readReceipt,uuid,verifyJoin,verifyAssemblyMirrorConsistency} from '../scripts/agent-route.mjs';
+import {digest,guard} from '../scripts/master-schema.mjs';
+import {auditCheckpoint} from '../scripts/agent-studio-workers.mjs';
+import {stageKey,detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
+import {validateCommittedGateSchema,computeGateTrustedHashAndDigestsFromDisk,stageAuditStatus,resolveCheckpointGateKey,effectiveAsset,qualityIssue,qualityMessage,qualityPrompt,savePolicy,stageBudget} from '../scripts/agent-quality.mjs';
 
-import {projectSettings} from './public/agent-model-settings.mjs';
-import {planPrompt,quadPrompt,deliveryIssue,autoLowPoly,deriveLowPoly} from './scripts/agent-model-plan.mjs';
+import {projectSettings} from '../public/agent-model-settings.mjs';
+import {planPrompt,quadPrompt,deliveryIssue,autoLowPoly,deriveLowPoly} from '../scripts/agent-model-plan.mjs';
 
 const clayWorkflow = `First clay pass: make an Anatomy Checklist from the original art and part design, naming every required substructure and its exact count (e.g. corner turrets, courtyard buildings, barrels). Build a parametric Blockout in named object groups using blockout_zones in rulers.json when available. Match front, side and top envelopes with real 3D volume, complete counts and ≤3% proportion error before spending time on bevels or rivets.
 Hard surfaces: never stack Subdivision Surface on already beveled box housings. Keep planar faces simple and avoid hundreds of thousands of micro-triangles. Construct door frames, grooves, screen recesses and openings with Boolean cuts, inset and extrusion, or segmented shells. Never bury components inside a solid shell. Cross-check flat, raised and recessed surfaces in multiple views. Never dig a pit into a flat panel to create an edge line. Loft bases and housings from continuous profiles or align sloped seams. Avoid coplanar stacked blocks and abrupt steps.

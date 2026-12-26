@@ -30,7 +30,7 @@ async function runFixturePython({python,bootstrap},args,options) {
 // A fake Blender still needs a real, ABI-matched Python next to it. Only copy
 // the binaries and point CPython at its original standard library.
 async function installShimPython(blender) {
-  const {findBundledPython}=await import('../server-blender.mjs');
+  const {findBundledPython}=await import('../server/server-blender.mjs');
   const bin=path.dirname(await findBundledPython());
   const dest=path.join(path.dirname(blender),'5.2','python','bin');
   await fs.cp(bin,dest,{recursive:true});
@@ -292,7 +292,7 @@ test('mirroredFrom and final checkpoints inherit dual-track quality and re-evalu
 test('studio workers run isolated blind critic with 6-digit proof retry, 70/30 fusion, and trace exposure', async t => {
   const {createStudioWorkers} = await import('../scripts/agent-studio-workers.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
-  const {readAgentTrace, readAgentTraceImage} = await import('../server-agent-trace.mjs');
+  const {readAgentTrace, readAgentTraceImage} = await import('../server/server-agent-trace.mjs');
   const {createHash} = await import('node:crypto');
   const hash = b => createHash('sha256').update(b).digest('hex');
 
@@ -368,7 +368,7 @@ test('studio workers run isolated blind critic with 6-digit proof retry, 70/30 f
         assert.ok(!prompt.includes('88'));
 
         // Decode the 6-digit 5x7 pixel badge rendered by agent_critic_board.py!
-        const {findVisionLauncher} = await import('../server-blender.mjs');
+        const {findVisionLauncher} = await import('../server/server-blender.mjs');
         const py = await findVisionLauncher();
         const decodeScript = [
           'import sys, numpy as np',
@@ -547,7 +547,7 @@ test('review #2 regressions: malformed proofVerified fail-closed (P1-03), extra 
   const {assemblyConfig, resolveRoute} = await import('../scripts/agent-route.mjs');
   const {refinementProgress} = await import('../scripts/agent-refinement.mjs');
   const {checkpoint} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
   const {createHash} = await import('node:crypto');
   const hash = b => createHash('sha256').update(b).digest('hex');
 
@@ -1006,7 +1006,7 @@ test('review #8 regressions: corrupt BOM fail-closed (NEW-P1-01), final Trace/CL
   const {findSingleLineageBom} = await import('../scripts/agent-quality.mjs');
   const {assemblyConfig} = await import('../scripts/agent-route.mjs');
   const {refinementProgress} = await import('../scripts/agent-refinement.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
   const {createHash} = await import('node:crypto');
   const hash = b => createHash('sha256').update(b).digest('hex');
 
@@ -1228,8 +1228,8 @@ test('review #9 regressions: signed BOM anti-downgrade (NEW-P1-01), corrupt fina
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {checkpoint, agentCommand} = await import('../scripts/blender-agent.mjs');
   const {resolveRoute} = await import('../scripts/agent-route.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
-  const {createBlenderRun} = await import('../server-blender-agent.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
+  const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
   const {createNewProject, packProject, unpackProject} = await import('../public/mgem-project.mjs');
   const {registerGraphDocument} = await import('../public/node-graph.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
@@ -1514,8 +1514,8 @@ test('review #9 regressions: signed BOM anti-downgrade (NEW-P1-01), corrupt fina
 test('review #10 regressions: sole signed BOM anti-downgrade (NEW-P1-01), final source binding (REG-P1-01), direct final upstream chain (REG-P2-09), finishTurn no-throw on missing prereq (REG-P2-10), and CLI status fault isolation (REG-P2-11)', async t => {
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {checkpoint, agentCommand} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
-  const {createBlenderRun} = await import('../server-blender-agent.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
+  const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
   const {createNewProject, packProject, unpackProject} = await import('../public/mgem-project.mjs');
   const {createNode, registerGraphDocument} = await import('../public/node-graph.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
@@ -1734,8 +1734,8 @@ test('review #10 regressions: sole signed BOM anti-downgrade (NEW-P1-01), final 
 
 test('review #11 regressions: forged model components (REG-P1-01-A), missing parent resources (REG-P1-01-B), sub-threshold final upstream corruption (REG-P2-09), non-primitive qualityProtocol (REG-P2-10), and non-primitive createdAt sorting (REG-P2-11)', async t => {
   const {checkpoint, agentCommand} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
-  const {createBlenderRun} = await import('../server-blender-agent.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
+  const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
   const {createNewProject, packProject, unpackProject} = await import('../public/mgem-project.mjs');
   const {createNode, registerGraphDocument} = await import('../public/node-graph.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
@@ -1931,8 +1931,8 @@ test('review #11 regressions: forged model components (REG-P1-01-A), missing par
 test('review #12 regressions: indirect assembly disk integrity (P1-01), post-assembly coloring prerequisite (P1-02), beforeBuild post-assembly coloring (P2-01), post-assembly coloring quality sync (P2-02), >4-hop post-assembly chain (P2-03), and direct bad qualityProtocol finishTurn pause (P2-04)', async t => {
   const {beforeBuild} = await import('../scripts/agent-quality.mjs');
   const {checkpoint, agentCommand} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
-  const {createBlenderRun} = await import('../server-blender-agent.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
+  const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
   const {createNewProject, packProject, unpackProject} = await import('../public/mgem-project.mjs');
   const {createNode, registerGraphDocument} = await import('../public/node-graph.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
@@ -2079,8 +2079,8 @@ test('review #13 regressions: unqualified assembly coloring block (P2-01-A), mis
   const {beforeBuild} = await import('../scripts/agent-quality.mjs');
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {agentCommand} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
-  const {createBlenderRun} = await import('../server-blender-agent.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
+  const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
   const {createNewProject, packProject, unpackProject} = await import('../public/mgem-project.mjs');
   const {createNode, registerGraphDocument} = await import('../public/node-graph.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
@@ -2403,8 +2403,8 @@ test('review #15 regressions: upstream mirror/primary load failure fail-closed (
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {assemblyConfig} = await import('../scripts/agent-route.mjs');
   const {checkpoint, agentCommand} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
-  const {createBlenderRun} = await import('../server-blender-agent.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
+  const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
   const {createNewProject, packProject, unpackProject} = await import('../public/mgem-project.mjs');
   const {createNode, registerGraphDocument} = await import('../public/node-graph.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
@@ -2585,8 +2585,8 @@ test('review #15 regressions: upstream mirror/primary load failure fail-closed (
 test('review #16 regressions: upstream disk integrity when both FBX and sha256 are stripped (P1-01), broken upstream clearing revised component Trace/status/stageBudget (P2-01), and direct un-revised mirrored coloring/material final delivery (P2-02)', async t => {
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {agentCommand} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
-  const {createBlenderRun} = await import('../server-blender-agent.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
+  const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
   const {createNewProject, packProject, unpackProject} = await import('../public/mgem-project.mjs');
   const {createNode, registerGraphDocument} = await import('../public/node-graph.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
@@ -2781,8 +2781,8 @@ test('review #17 regressions: stripped-field corrupt checkpoint itself excluded 
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {assemblyConfig} = await import('../scripts/agent-route.mjs');
   const {checkpoint, agentCommand} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
-  const {createBlenderRun} = await import('../server-blender-agent.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
+  const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
   const {createNewProject, packProject, unpackProject} = await import('../public/mgem-project.mjs');
   const {createNode, registerGraphDocument} = await import('../public/node-graph.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
@@ -2958,8 +2958,8 @@ test('review #18 regressions: refine-<run>/quality-<run>.json branch policy form
   const {prepareBranch} = await import('../scripts/agent-refinement.mjs');
   const {resolveRoute} = await import('../scripts/agent-route.mjs');
   const {agentCommand} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
-  const {createBlenderRun} = await import('../server-blender-agent.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
+  const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
   const {createNewProject, packProject, unpackProject} = await import('../public/mgem-project.mjs');
   const {createNode, registerGraphDocument} = await import('../public/node-graph.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
@@ -3169,8 +3169,8 @@ test('review #19 regressions: strict refine-<run>/quality-<run>.json run-ID & re
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {resolveRoute} = await import('../scripts/agent-route.mjs');
   const {agentCommand} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
-  const {createBlenderRun} = await import('../server-blender-agent.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
+  const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
   const {createNewProject, packProject, unpackProject} = await import('../public/mgem-project.mjs');
   const {registerGraphDocument} = await import('../public/node-graph.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
@@ -3370,7 +3370,7 @@ test('review #20 regressions: CLI status rejects symlink/junction branch policy 
   const {beforeBuild, readPolicy, savePolicy} = await import('../scripts/agent-quality.mjs');
   const {prepareBranch} = await import('../scripts/agent-refinement.mjs');
   const {agentCommand} = await import('../scripts/blender-agent.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
   const {createHash} = await import('node:crypto');
   const hash = b => createHash('sha256').update(b).digest('hex');
 
@@ -4173,7 +4173,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {agentCommand, checkpoint, removeDirSafe} = await import('../scripts/blender-agent.mjs');
   const {runParallelParts} = await import('../scripts/agent-parallel.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
   const {execFile} = await import('node:child_process');
   const {promisify} = await import('node:util');
@@ -4614,7 +4614,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
   assert.equal(st4.versions.some(v => v.partId === 'wing_r'), false);
 
   // 3c) P2-02-R: Direct `readAgentTraceModel` and `readAgentTraceImage` MUST reject tombstoned `.rolled-back` checkpoints!
-  const {readAgentTraceModel, readAgentTraceImage} = await import('../server-agent-trace.mjs');
+  const {readAgentTraceModel, readAgentTraceImage} = await import('../server/server-agent-trace.mjs');
   await fs.writeFile(path.join(lockedFinalFolder, 'render_front.png'), png);
   await assert.rejects(readAgentTraceModel(ws3, lockedFinalId), /Missing checkpoint/);
   await assert.rejects(readAgentTraceImage(ws3, lockedFinalId, 'render_front.png'), /Trace image unavailable/);
@@ -4846,7 +4846,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
   // under the file lease, where starting a new project transaction is forbidden.
   // Commit the saved bytes at that boundary to exercise the ownership recheck.
   const prepareSelectionWrite = async fx => {
-    const {atomicWrite} = await import('../server-blender.mjs');
+    const {atomicWrite} = await import('../server/server-blender.mjs');
     await agentCommand(fx.dir, fx.rRun, 'select', fx.bomRev2.id);
     const bytes = await fs.readFile(fx.draftSelected);
     await agentCommand(fx.dir, fx.rRun, 'select', fx.bomRev1.id);
@@ -5030,7 +5030,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
   {
     const {spawn} = await import('node:child_process');
     const blenderAgentUrl = new URL('../scripts/blender-agent.mjs', import.meta.url).href;
-    const serverBlenderUrl = new URL('../server-blender.mjs', import.meta.url).href;
+    const serverBlenderUrl = new URL('../server/server-blender.mjs', import.meta.url).href;
 
     const spawnExternalNode = code => {
       const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
@@ -5159,7 +5159,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
 
   // 7c) P2-01 (Round 27): Failed `ENOSPC` concurrent `atomicWrite` followed by rollback restores `bomRev1`!
   {
-    const {atomicWrite} = await import('../server-blender.mjs');
+    const {atomicWrite} = await import('../server/server-blender.mjs');
     const fx = await makeReplayRollbackFixture();
     let triggeredFailedWrite = false;
     let failTmpEnospcOnce = false;
@@ -5197,7 +5197,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
   //     - Rollback lock `EACCES` or `EBUSY` timeout NEVER performs lockless overwrite, NEVER overwrites original `join` error,
   //       records lock error in `cleanupErrors`, restores `branch.json`, and rolls back all mirrors & `audited`!
   {
-    const {withFileWriteLock} = await import('../server-blender.mjs');
+    const {withFileWriteLock} = await import('../server/server-blender.mjs');
     const lockTestDir = await tempDir(t);
     const oldDate = new Date(Date.now() - 120000);
 
@@ -5230,7 +5230,7 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
       });
     });
     await heldReady;
-    const isolatedSrv = await import(`../server-blender.mjs?lockcheck=${Date.now()}`);
+    const isolatedSrv = await import(`../server/server-blender.mjs?lockcheck=${Date.now()}`);
     await assert.rejects(isolatedSrv.withFileWriteLock(targetC, async () => {}, {timeoutMs: 80}), {code: 'EBUSY'});
     releaseC();
     await new Promise(r => setTimeout(r, 20));
@@ -5315,11 +5315,11 @@ test('review #24 regressions: snapshot read EACCES/EISDIR preservation without r
 });
 
 test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-target-file merge lock baseline check (P1-02), cross-process same-content recommit preservation (P1-03), in-process queue timeout (P2-01), expired AsyncLocalStorage lease invalidation (P2-02), ENOSPC partial lockfile cleanup (P2-03), score range & demotion consistency bounds (P2-04), deleted selection Trace clear (P2-05), and stale metric rulers purge (P2-06)', async t => {
-  const {withFileWriteLock, atomicWrite} = await import('../server-blender.mjs');
+  const {withFileWriteLock, atomicWrite} = await import('../server/server-blender.mjs');
   const {agentCommand, ensureMetricRulers} = await import('../scripts/blender-agent.mjs');
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {runParallelParts} = await import('../scripts/agent-parallel.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
   const {encodeRgbaPng} = await import('../scripts/mask-and-ratio-guides.mjs');
   const {execFile} = await import('node:child_process');
   const {promisify} = await import('node:util');
@@ -5460,7 +5460,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
     assert.equal(await fs.readFile(lockEmfile, 'utf8'), 'preexisting-user-data');
 
     // 5b) Zero-delete flat leaf `fs.mkdir` ticket lock:
-    const {resolveLockTicketPrefix} = await import('../server-blender.mjs');
+    const {resolveLockTicketPrefix} = await import('../server/server-blender.mjs');
     const infoCache = new Map();
     const ticketInfoFor = async (dirPath, base) => {
       const full = path.join(dirPath, base);
@@ -5487,7 +5487,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
     await assert.rejects(withFileWriteLock(targetE, async () => {}), {code: 'ENOSPC'});
     mMkdirEnospc.mock.restore();
     // Round 39 P2-02: Even from an isolated module / process while current PID remains alive, ticket #1 is not stranded!
-    const isoAfterAcqFail = await import(`../server-blender.mjs?afterAcqFail=${Date.now()}`);
+    const isoAfterAcqFail = await import(`../server/server-blender.mjs?afterAcqFail=${Date.now()}`);
     globalThis[Symbol.for('morphogem.releasedFileLockTokens')]?.clear();
     let acquiredAfterRecovery = false;
     await isoAfterAcqFail.withFileWriteLock(targetE, async () => { acquiredAfterRecovery = true; }, {timeoutMs: 120});
@@ -5559,9 +5559,9 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
     // 2) Even if a replacement `seq-000000000001` + `seal-000000000001` exists on disk when Writer A exits,
     //    Writer A's release detects ownership mismatch (`EEXIST`) and NEVER marks the replacement `seal-1` abandoned!
     // 3) Writer B enters only AFTER Writer A exits, and Writer C remains blocked while Writer B is active!
-    const isoW1 = await import(`../server-blender.mjs?r40p1a=${Date.now()}`);
-    const isoW2 = await import(`../server-blender.mjs?r40p1b=${Date.now() + 1}`);
-    const isoW3 = await import(`../server-blender.mjs?r40p1c=${Date.now() + 2}`);
+    const isoW1 = await import(`../server/server-blender.mjs?r40p1a=${Date.now()}`);
+    const isoW2 = await import(`../server/server-blender.mjs?r40p1b=${Date.now() + 1}`);
+    const isoW3 = await import(`../server/server-blender.mjs?r40p1c=${Date.now() + 2}`);
     const wsR40P1 = await tempDir(t);
     const targetR40P1 = path.join(wsR40P1, 'r40-p101.json');
     const infoR40P1 = await resolveLockTicketPrefix(targetR40P1);
@@ -5791,7 +5791,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
     // - P1-01: Two real OS Node processes with completely DIFFERENT `TEMP` / `TMP` / `TMPDIR` environment directories
     //   contending on the same workspace target file -> ZERO critical-section overlap!
     const {spawn: spawnDiffTmp} = await import('node:child_process');
-    const srvUrlDiffTmp = new URL('../server-blender.mjs', import.meta.url).href;
+    const srvUrlDiffTmp = new URL('../server/server-blender.mjs', import.meta.url).href;
     const wsDiffTmp = await tempDir(t);
     const tmpOne = await tempDir(t);
     const tmpTwo = await tempDir(t);
@@ -6916,7 +6916,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
         resolveAuthoritativeTargetMutexKeysSync,
         safeUnlinkOwnedUnixSocketSync,
         reclaimDeadPosixSocketIfRefused,
-      } = await import('../server-blender.mjs');
+      } = await import('../server/server-blender.mjs');
       const wsR47Sym = await tempDir(t);
       const foreignTmpR47 = await tempDir(t);
       const referentPath = path.join(wsR47Sym, 'r47-referent.json');
@@ -7344,7 +7344,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
       //   3) Abrupt `Worker.terminate()` under `MORPHOGEM_FORCE_POSIX_IPC=1` immediately releases authoritative ownership
       //      for an independent OS process while leaving the replacement ordinary file intact!
       {
-        const {getPosixIpcSlotDirForTargetSync} = await import('../server-blender.mjs');
+        const {getPosixIpcSlotDirForTargetSync} = await import('../server/server-blender.mjs');
         const wsPosixLive = await tempDir(t);
         const posixOtherTmp = await tempDir(t);
         const targetPosixLive = path.join(wsPosixLive, 'r48-posix-live-server-close.json');
@@ -7718,7 +7718,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
       // Round 49 full-tree QA closure regressions (`P1-01`, `P1-02`, `P1-03`, `P1-05`, `P1-08`, `P2-01`, `P2-02`):
       {
         const {withCliSlot} = await import('../scripts/agent-image.mjs');
-        const {createBlenderRun} = await import('../server-blender-agent.mjs');
+        const {createBlenderRun} = await import('../server/server-blender-agent.mjs');
         const {createNewProject, packProject} = await import('../public/mgem-project.mjs');
         const {createNode, registerGraphDocument} = await import('../public/node-graph.mjs');
 
@@ -8011,7 +8011,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
         //    and invalidate stale `rulers.json` / `hull_slices.json` whenever `gate_revision` advances!
         {
           const {ensureViewGate} = await import('../scripts/blender-agent.mjs');
-          const {findVisionLauncher} = await import('../server-blender.mjs');
+          const {findVisionLauncher} = await import('../server/server-blender.mjs');
           const pyBin = await findVisionLauncher();
           const wsGateRev = await tempDir(t);
           const imgGateRev = path.join(wsGateRev, 'ortho.png');
@@ -8130,12 +8130,12 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
 
         // Round 50 closure regressions (`P1-01`..`P1-05` & `P2-01`..`P2-03`):
         {
-          const {atomicWriteUnlocked, getPosixIpcSlotDirForTargetSync} = await import('../server-blender.mjs');
+          const {atomicWriteUnlocked, getPosixIpcSlotDirForTargetSync} = await import('../server/server-blender.mjs');
           const {captureCheckpointViewGateSnapshot, ensureViewGate} = await import('../scripts/blender-agent.mjs');
           const {createStudioWorkers, syncCommittedViewGateForAudit} = await import('../scripts/agent-studio-workers.mjs');
           const {savePolicy} = await import('../scripts/agent-quality.mjs');
-          const {readAgentTraceImage} = await import('../server-agent-trace.mjs');
-          const {findVisionLauncher} = await import('../server-blender.mjs');
+          const {readAgentTraceImage} = await import('../server/server-agent-trace.mjs');
+          const {findVisionLauncher} = await import('../server/server-blender.mjs');
 
           // 1) R50-P1-01 & R51-P2-01: In-flight reentrant `atomicWrite` inside `Promise.all([atomicWrite(...), Promise.reject(...)])`
           //    tracks actual settlement (`nestedWriteSettled`) across an explicit contention barrier so Writer B NEVER enters
@@ -9437,7 +9437,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
 
               // Round 53 closure regressions (`P1-01`..`P1-07` & `P2-01`):
               {
-                const {readVerifiedCommitStamp} = await import('../server-blender.mjs');
+                const {readVerifiedCommitStamp} = await import('../server/server-blender.mjs');
 
                 // 1) R53-P1-01 & R53-P2-01:
                 //    - `{ok: false}` verdict in `atomicWriteUnlocked` MUST abort replacement (never treated as truthy!)
@@ -9955,8 +9955,8 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
     await assert.rejects(atomicWrite(targetIntContainer, '{"ic":1}'), /Simulated termination/);
     mAbortContainer.mock.restore();
     assert.deepEqual(await fs.readdir(lockIntContainer), []);
-    const isoCont1 = await import(`../server-blender.mjs?contInit1=${Date.now()}`);
-    const isoCont2 = await import(`../server-blender.mjs?contInit2=${Date.now() + 1}`);
+    const isoCont1 = await import(`../server/server-blender.mjs?contInit1=${Date.now()}`);
+    const isoCont2 = await import(`../server/server-blender.mjs?contInit2=${Date.now() + 1}`);
     await isoCont1.atomicWrite(targetIntContainer, '{"ic":2}');
     await isoCont2.atomicWrite(targetIntContainer, '{"ic":3}');
     assert.equal(await fs.readFile(targetIntContainer, 'utf8'), '{"ic":3}');
@@ -10067,8 +10067,8 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
     await assert.rejects(atomicWrite(targetEnospcRel, '{"er":1}'), {code: 'ENOSPC'});
     mEnospcRel.mock.restore();
     globalThis[Symbol.for('morphogem.releasedFileLockTokens')]?.clear();
-    const isoRec1 = await import(`../server-blender.mjs?intRel1=${Date.now()}`);
-    const isoRec2 = await import(`../server-blender.mjs?intRel2=${Date.now() + 1}`);
+    const isoRec1 = await import(`../server/server-blender.mjs?intRel1=${Date.now()}`);
+    const isoRec2 = await import(`../server/server-blender.mjs?intRel2=${Date.now() + 1}`);
     await isoRec1.atomicWrite(targetEnospcRel, '{"er":2}');
     await isoRec2.atomicWrite(targetEnospcRel, '{"er":3}');
     assert.equal(await fs.readFile(targetEnospcRel, 'utf8'), '{"er":3}');
@@ -10098,7 +10098,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
     // Round 39 P1-01: REAL separate OS Node process (`spawn`) creates `seq-000000000001` and pauses 2,150ms (>2s!)
     // before `seal-*` / `acq-*` while parent process contends -> ZERO critical-section overlap!
     const {spawn: spawnLockChild} = await import('node:child_process');
-    const srvUrlForChild = new URL('../server-blender.mjs', import.meta.url).href;
+    const srvUrlForChild = new URL('../server/server-blender.mjs', import.meta.url).href;
     const targetCrossProc = path.join(dirE, 'cross-proc-2s-pause.json');
     const readyFlagFile = path.join(dirE, 'child-seq1-created.flag');
     const logIntervalsFile = path.join(dirE, 'intervals.jsonl');
@@ -10266,8 +10266,8 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
   // 6) P1-01 (Orphan lock multi-contender reclamation & stuck dead `.reclaim-*.lck` conservative EBUSY):
   {
     const origRmdir6 = fs.rmdir.bind(fs);
-    const iso1 = await import(`../server-blender.mjs?reclaimA=${Date.now()}`);
-    const iso2 = await import(`../server-blender.mjs?reclaimB=${Date.now() + 1}`);
+    const iso1 = await import(`../server/server-blender.mjs?reclaimA=${Date.now()}`);
+    const iso2 = await import(`../server/server-blender.mjs?reclaimB=${Date.now() + 1}`);
     const dirR = await tempDir(t);
     const targetR = path.join(dirR, 'orphan-race.json');
     const lockR = path.join(dirR, '.lock-orphan-race.json.lck');
@@ -10478,7 +10478,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
     //         IDENTICAL bytes to `join-<run>.json` after main commit lock releases and before rollback acquires lock ->
     //         rollback detects changed `ino`/`mtimeMs` and MUST NOT delete the child process's file!
     const {spawn} = await import('node:child_process');
-    const serverBlenderUrl = new URL('../server-blender.mjs', import.meta.url).href;
+    const serverBlenderUrl = new URL('../server/server-blender.mjs', import.meta.url).href;
     const wsS = await tempDir(t);
     await fs.writeFile(path.join(wsS, 'image.png'), png);
     const runS = randomUUID();
@@ -10649,7 +10649,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
   // 8) P2-06 & Round 30 P2-04: `ensureMetricRulers` purges stale outputs when trusted views vanish, AND if persistent `EBUSY`
   //    blocks unlinking old `rulers.json`/`rulers.png`, `.rulers-invalid` hides them from BOTH `readAgentTrace` & `readAgentTraceImage`!
   {
-    const {readAgentTraceImage} = await import('../server-agent-trace.mjs');
+    const {readAgentTraceImage} = await import('../server/server-agent-trace.mjs');
     const wsR = await tempDir(t);
     await fs.writeFile(path.join(wsR, 'image.png'), png);
     const runR = randomUUID();
@@ -10710,7 +10710,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
   //    - Same-content external `atomicWrite` on merge baseline (`join.json`) is detected via `commitToken` and rejected!
   {
     const origLstat9 = fs.lstat.bind(fs);
-    const isoWeakWriter = await import(`../server-blender.mjs?weakfs=${Date.now()}`);
+    const isoWeakWriter = await import(`../server/server-blender.mjs?weakfs=${Date.now()}`);
     const wsW = await tempDir(t);
     await fs.writeFile(path.join(wsW, 'image.png'), png);
     const runW = randomUUID();
@@ -10785,7 +10785,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
     });
 
     const {spawn: spawnWeak} = await import('node:child_process');
-    const serverBlenderWeakUrl = new URL('../server-blender.mjs', import.meta.url).href;
+    const serverBlenderWeakUrl = new URL('../server/server-blender.mjs', import.meta.url).href;
     const runChildWeakAtomicWriteOn = (targetJsonPath, payloadStr) => new Promise((resolve, reject) => {
       const childCode = [
         'import fs from "node:fs/promises";',
@@ -10920,7 +10920,7 @@ test('review #29 regressions: orphan lock multi-contender reclaim (P1-01), all-t
     assert.equal(await fs.readFile(targetStampFile, 'utf8'), '{"v":1}');
 
     // Remove user file so valid commit stamp directory is created, then simulate stamp `mkdir` `ENOSPC` -> neither stamp nor target replaced!
-    const {readVerifiedCommitStamp} = await import('../server-blender.mjs');
+    const {readVerifiedCommitStamp} = await import('../server/server-blender.mjs');
     const origMkdir9 = fs.mkdir.bind(fs);
     const origRm9 = fs.rm.bind(fs);
     await origUnlink(cstampPath);
@@ -11046,7 +11046,7 @@ test('review #30 regressions (Round 54): initial rollback build.py race (P1-01),
     findVisionLauncher,
     readVerifiedCommitStamp,
     resolveLockTicketPrefix,
-  } = await import('../server-blender.mjs');
+  } = await import('../server/server-blender.mjs');
   const {
     captureCheckpointViewGateSnapshot,
     checkpoint,
@@ -11512,7 +11512,7 @@ test('review #31 regressions (Round 55): legacy loose-gate provenance (P1-01), l
     atomicWrite,
     atomicWriteUnlocked,
     findVisionLauncher,
-  } = await import('../server-blender.mjs');
+  } = await import('../server/server-blender.mjs');
   const {ensureViewGate} = await import('../scripts/blender-agent.mjs');
   const {createStudioWorkers} = await import('../scripts/agent-studio-workers.mjs');
   const {savePolicy} = await import('../scripts/agent-quality.mjs');
@@ -11874,7 +11874,7 @@ test('review #32 regressions (Round 56): ambiguous legacy gate tie-break rejecti
     atomicWriteUnlocked,
     findVisionLauncher,
     readVerifiedCommitStamp,
-  } = await import('../server-blender.mjs');
+  } = await import('../server/server-blender.mjs');
   const {ensureViewGate} = await import('../scripts/blender-agent.mjs');
   const {createStudioWorkers} = await import('../scripts/agent-studio-workers.mjs');
   const {savePolicy} = await import('../scripts/agent-quality.mjs');
@@ -12391,7 +12391,7 @@ test('review #33 regressions (Round 57): evolved live trusted_hash verification 
     findVisionLauncher,
     readVerifiedCommitStamp,
     resolveLockTicketPrefix,
-  } = await import('../server-blender.mjs');
+  } = await import('../server/server-blender.mjs');
   const {ensureViewGate} = await import('../scripts/blender-agent.mjs');
   const {createStudioWorkers} = await import('../scripts/agent-studio-workers.mjs');
   const {savePolicy} = await import('../scripts/agent-quality.mjs');
@@ -12934,7 +12934,7 @@ test('review #34 regressions (Round 58): post-rename stamp-seal recovery, immuta
     getFileCommitToken,
     getFileWriteCommitSeq,
     readVerifiedCommitStamp,
-  } = await import('../server-blender.mjs');
+  } = await import('../server/server-blender.mjs');
   const {createStudioWorkers} = await import('../scripts/agent-studio-workers.mjs');
   const {savePolicy} = await import('../scripts/agent-quality.mjs');
   const hash = b => createHash('sha256').update(b).digest('hex');
@@ -13423,7 +13423,7 @@ test('review #35 regressions (Round 59): post-seal stamp-lock release recovery (
     getFileCommitToken,
     readVerifiedCommitStamp,
     resolveLockTicketPrefix,
-  } = await import('../server-blender.mjs');
+  } = await import('../server/server-blender.mjs');
   const {agentCommand} = await import('../scripts/blender-agent.mjs');
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {runParallelParts} = await import('../scripts/agent-parallel.mjs');
@@ -14063,7 +14063,7 @@ test('review #36 regressions (Round 60): residual commit-stamp baseline after de
   const {
     atomicWrite,
     readVerifiedCommitStamp,
-  } = await import('../server-blender.mjs');
+  } = await import('../server/server-blender.mjs');
   const {agentCommand} = await import('../scripts/blender-agent.mjs');
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {runParallelParts} = await import('../scripts/agent-parallel.mjs');
@@ -14482,14 +14482,14 @@ test('review #37 regressions (Round 61): missing current diagnostics & audit-bac
     atomicWriteUnlocked,
     findVisionLauncher,
     getFileCommitToken,
-  } = await import('../server-blender.mjs');
+  } = await import('../server/server-blender.mjs');
   const {agentCommand, ensureMetricRulers, ensureViewGate} = await import('../scripts/blender-agent.mjs');
   const {artifactCheckpoint, recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {runParallelParts} = await import('../scripts/agent-parallel.mjs');
   const {createRepairTracker} = await import('../scripts/agent-repair.mjs');
   const {createStudioWorkers} = await import('../scripts/agent-studio-workers.mjs');
   const {projectDiagnosticsToTrustedSet, savePolicy} = await import('../scripts/agent-quality.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
   const hash = b => createHash('sha256').update(b).digest('hex');
   const mesh = Buffer.alloc(80);
   mesh.write('Kaydara FBX Binary  \0');
@@ -14922,12 +14922,12 @@ test('review #38 regressions (Round 62): waiver re-verification without demotion
     atomicWriteUnlocked,
     findVisionLauncher,
     getFileCommitToken,
-  } = await import('../server-blender.mjs');
+  } = await import('../server/server-blender.mjs');
   const {agentCommand, ensureMetricRulers, ensureViewGate} = await import('../scripts/blender-agent.mjs');
   const {recordArtifact} = await import('../scripts/agent-artifacts.mjs');
   const {createStudioWorkers} = await import('../scripts/agent-studio-workers.mjs');
   const {savePolicy} = await import('../scripts/agent-quality.mjs');
-  const {readAgentTrace} = await import('../server-agent-trace.mjs');
+  const {readAgentTrace} = await import('../server/server-agent-trace.mjs');
   const hash = b => createHash('sha256').update(b).digest('hex');
   const mesh = Buffer.alloc(80);
   mesh.write('Kaydara FBX Binary  \0');

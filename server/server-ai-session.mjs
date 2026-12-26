@@ -7,12 +7,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, sha256Hex} from './server-blender.mjs';
-import {unpackProject, validateProject, unzip, zipStoreBytes} from './public/mgem-project.mjs';
-import {unzipSync} from './public/vendor/fflate.module.js';
-import {computeLockedNodesForViews, buildNodeGraphViewsPrompt} from './public/node-graph-prompts.mjs';
-import {normalizeLocale} from './public/i18n.mjs';
+import {unpackProject, validateProject, unzip, zipStoreBytes} from '../public/mgem-project.mjs';
+import {unzipSync} from '../public/vendor/fflate.module.js';
+import {computeLockedNodesForViews, buildNodeGraphViewsPrompt} from '../public/node-graph-prompts.mjs';
+import {normalizeLocale} from '../public/i18n.mjs';
 
-const root = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const textDec = new TextDecoder();
 
 /**

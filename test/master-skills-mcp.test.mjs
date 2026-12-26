@@ -6,14 +6,14 @@ import path from 'node:path';
 import {randomUUID as uuid} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {once,getEventListeners} from 'node:events';
-import {createProjectSkills,parseSkillMarkdown,skillMarkdown,checkSkillMetrics,importGroupSkills,skillIndex} from '../server-project-skills.mjs';
-import {createMasterController} from '../server-master-controller.mjs';
-import {createMasterLedger,effectiveParallel,eventPage} from '../server-master-ledger.mjs';
-import {cliCapability} from '../server-agent-config.mjs';
-import {createAgentRuntime,createMockAgentRuntime,createCliRuntime,createApiRuntime,createNodeTestHost} from '../server-agent-runtime.mjs';
-import {legacyMasterProposal} from '../server-agy-cli.mjs';
-import {createMcpHost} from '../server-mcp-host.mjs';
-import {walkMeshLineage} from '../server-blender-agent.mjs';
+import {createProjectSkills,parseSkillMarkdown,skillMarkdown,checkSkillMetrics,importGroupSkills,skillIndex} from '../server/server-project-skills.mjs';
+import {createMasterController} from '../server/server-master-controller.mjs';
+import {createMasterLedger,effectiveParallel,eventPage} from '../server/server-master-ledger.mjs';
+import {cliCapability} from '../server/server-agent-config.mjs';
+import {createAgentRuntime,createMockAgentRuntime,createCliRuntime,createApiRuntime,createNodeTestHost} from '../server/server-agent-runtime.mjs';
+import {legacyMasterProposal} from '../server/server-agy-cli.mjs';
+import {createMcpHost} from '../server/server-mcp-host.mjs';
+import {walkMeshLineage} from '../server/server-blender-agent.mjs';
 import {buildProviderToolSchemas,canonicalJson,digest,sha256Hex,validateCanonicalRequest,MASTER_ACTIONS} from '../scripts/master-schema.mjs';
 import {startMorphoGemServer} from '../server.mjs';
 import {unzip,packProject,createNewProject} from '../public/mgem-project.mjs';
@@ -303,7 +303,11 @@ test('P2-03 100 API/CLI lifecycle switches, deadlines, cancellation and closed t
         const {value}=await stream.next();
         fs.appendFileSync(path.join(dir,'events.jsonl'),JSON.stringify(value)+'\n');
         if (!timeout) outer.abort();
-        await assert.rejects(stream.next(),e=>e===(timeout?'deadline':'user'));
+        // A deadline or an outer AbortSignal ends the stream with one terminal frame.
+        assert.deepEqual(await stream.next(),{done:false,value:{
+          turnId,epoch,index:1,type:'end',reason:timeout?'timeout':'cancelled'
+        }});
+        assert.equal((await stream.next()).done,true);
       } finally { await runtime.close(); }
       assert.equal(getEventListeners(outer.signal,'abort').length,0);
       assert.equal(subscribed,false);
@@ -541,12 +545,17 @@ test('P2-03 100 switches through the pinned pi host and native CLI adapter relea
       try {
         const stream=rt.run(turn,outer.signal);
         assert.equal((await stream.next()).value.type,'start');
-        if (epoch%2) await rt.cancel(turn.turnId);
-        await assert.rejects(stream.next());
-        if (!(epoch%2)) {
+        if (epoch%2) {
+          await rt.cancel(turn.turnId);
+          await assert.rejects(stream.next(),{code:'CANCELLED'});
+        } else {
+          assert.deepEqual(await stream.next(),{done:false,value:{
+            turnId:turn.turnId,epoch,index:1,type:'end',reason:'cancelled'
+          }});
           assert.ok(channel);
           assert.throws(()=>channel.send({type:'run'}));
         }
+        assert.equal((await stream.next()).done,true);
       } finally { await rt.close(); }
       assert.equal(getEventListeners(outer.signal,'abort').length,0);
       assert.ok(!fs.readdirSync(directory).some(n=>n.startsWith('mg-turn-')));

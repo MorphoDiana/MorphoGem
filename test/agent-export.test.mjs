@@ -6,13 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {createNewProject,packProject,unzip,zipStoreBytes} from '../public/mgem-project.mjs';
-import {createMasterController} from '../server-master-controller.mjs';
+import {createMasterController} from '../server/server-master-controller.mjs';
 import {writeStageAudit} from '../scripts/agent-quality.mjs';
 import {recordArtifact} from '../scripts/agent-artifacts.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
-import {agentWorkspace,createMasterBackend,createBlenderRun} from '../server-blender-agent.mjs';
-import {createAgySessionManager} from '../server-agy-cli.mjs';
-import {handleNodeGraphRequest} from '../server-node-graph.mjs';
+import {agentWorkspace,createMasterBackend,createBlenderRun} from '../server/server-blender-agent.mjs';
+import {createAgySessionManager} from '../server/server-agy-cli.mjs';
+import {handleNodeGraphRequest} from '../server/server-node-graph.mjs';
 import {buildProviderToolSchemas} from '../scripts/master-schema.mjs';
 import {agentCommand} from '../scripts/blender-agent.mjs';
 import {exportTraceCheckpoints,exportSingleMeshArchive,normalizeExportOptions,parseSchedulerAction,

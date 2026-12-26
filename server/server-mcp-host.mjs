@@ -2,7 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {guard,publicError,parseFrame,matchesDefinition,sha256Hex,buildProviderToolSchemas,
-  MASTER_ACTIONS,MAX_FRAME,MASTER_ERROR_CODES} from './scripts/master-schema.mjs';
+  MASTER_ACTIONS,MAX_FRAME,MASTER_ERROR_CODES} from '../scripts/master-schema.mjs';
 
 const host='127.0.0.1';
 const tools=buildProviderToolSchemas();

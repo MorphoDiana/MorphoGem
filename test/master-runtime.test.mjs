@@ -4,9 +4,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {randomUUID as uuid} from 'node:crypto';
-import {createNodeTestHost,verifyPiRuntime,createWorkerExecutor,validateWorkerCall,createMockAgentRuntime} from '../server-agent-runtime.mjs';
-import {findBlender,findVisionLauncher,productionHealth,verifyVisionPack} from '../server-blender.mjs';
-import {runPrivateVision} from '../server-sandbox.mjs';
+import {createNodeTestHost,verifyPiRuntime,createWorkerExecutor,validateWorkerCall,createMockAgentRuntime} from '../server/server-agent-runtime.mjs';
+import {findBlender,findVisionLauncher,productionHealth,verifyVisionPack} from '../server/server-blender.mjs';
+import {runPrivateVision} from '../server/server-sandbox.mjs';
 import {digest} from '../scripts/master-schema.mjs';
 
 test('P1-08 pinned resources, version floor and offline pi tool loop',async t=>{
@@ -105,8 +105,8 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createConnection} from 'node:net';
 import {createInterface} from 'node:readline';
-import {subscriptionClient,subscriptionEnvironment,cliCapability,controlledClients} from '../server-agent-config.mjs';
-import {createCliRuntime,workerTools} from '../server-agent-runtime.mjs';
+import {subscriptionClient,subscriptionEnvironment,cliCapability,controlledClients} from '../server/server-agent-config.mjs';
+import {createCliRuntime,workerTools} from '../server/server-agent-runtime.mjs';
 import {workerInvocation} from '../scripts/agent-worker-cli.mjs';
 import {buildProviderToolSchemas} from '../scripts/master-schema.mjs';
 
@@ -345,7 +345,7 @@ test('P1-05 all five adapter templates launch the stdio relay with fresh cwd and
 
 test('P0-06 P1-12 native blind role gets one image and no bridge, rejects injected tools and wrong proof channel',async t=>{
   const {encodeRgbaPng}=await import('../scripts/mask-and-ratio-guides.mjs');
-  const {imageInfo}=await import('../server-agent-runtime.mjs');
+  const {imageInfo}=await import('../server/server-agent-runtime.mjs');
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'mg-audit-fixture-'));
   t.after(()=>fs.rm(directory,{recursive:true,force:true,maxRetries:3}));
   const bin=path.join(directory,'blind.mjs'),client={bin,id:'claude',model:'mock'},role='blind_audit';
@@ -374,7 +374,7 @@ test('P0-06 P1-12 native blind role gets one image and no bridge, rejects inject
 });
 
 import {execFileSync} from 'node:child_process';
-import {visionProbe,probeCliRole} from '../server-agent-runtime.mjs';
+import {visionProbe,probeCliRole} from '../server/server-agent-runtime.mjs';
 
 test('B13 checkout with autocrlf preserves pinned bytes and LF sources',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-git-'));
@@ -524,7 +524,7 @@ async function nativeFixture(t,cliId) {
 for (const id of ['antigravity','codex']) {
   test('Track B cached native turns use host results and strict audit JSON for '+id,async t=>{
     const {encodeRgbaPng}=await import('../scripts/mask-and-ratio-guides.mjs');
-    const {imageInfo}=await import('../server-agent-runtime.mjs');
+    const {imageInfo}=await import('../server/server-agent-runtime.mjs');
     const {bin,options}=await nativeFixture(t,id);
     const board=encodeRgbaPng(2,2,new Uint8Array(16).fill(255));
     const image={type:'image',mimeType:'image/png',data:board.toString('base64'),sha256:imageInfo(board).sha256};
@@ -676,7 +676,7 @@ if (process.env.MORPHOGEM_LIVE_CLI_PROBE==='1') test('Track B live CLI probes',a
   const route=level=>({id:'antigravity',model:'gemini-4-neon-'+level});
   await fs.writeFile(path.join(directory,'agent-cli.json'),JSON.stringify({activeCli:'antigravity',profiles:{},
     routes:{master:route('high'),worker:route('medium')}}));
-  const {findAgyCliExecutable}=await import('../server-agy-cli.mjs');
+  const {findAgyCliExecutable}=await import('../server/server-agy-cli.mjs');
   for (const cliId of ['antigravity','codex']) await t.test(cliId,async child=>{
     const result=await visionProbe({track:'cli',cliId,probeRoutes:true},
       {directory,tempRoot:directory,findAgy:findAgyCliExecutable});

@@ -3,7 +3,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {withProjectTransaction} from './server-project-tx.mjs';
-import {canonicalJson, digest, sha256Hex, guard, matchesDefinition} from './scripts/master-schema.mjs';
+import {canonicalJson, digest, sha256Hex, guard, matchesDefinition} from '../scripts/master-schema.mjs';
 
 const ZERO = '0'.repeat(64);
 

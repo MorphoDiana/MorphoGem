@@ -4,8 +4,8 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {randomUUID} from 'node:crypto';
 import {atomicWriteUnlocked,withFileWriteLock,hasFileCommitLock} from './server-blender.mjs';
-import {digest,guard,sha256Hex,matchesDefinition} from './scripts/master-schema.mjs';
-import {proportionSpecStamp} from './public/proportion-mannequin.mjs';
+import {digest,guard,sha256Hex,matchesDefinition} from '../scripts/master-schema.mjs';
+import {proportionSpecStamp} from '../public/proportion-mannequin.mjs';
 
 const context=new AsyncLocalStorage();
 const norm=p=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p);
@@ -185,7 +185,7 @@ export function checkWorkspaceVersion(tx,dir,projectId,inputVersion) {
   return {...w,projectId,inputVersion};
 }
 export async function collectProtectedCheckpoints(ctx) {
-  const graph=await import('./scripts/blender-agent.mjs');
+  const graph=await import('../scripts/blender-agent.mjs');
   return graph.collectProtectedCheckpoints(ctx);
 }
 export function workspaceProject(dir) {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {discoverModels} from '../server-cli-models.mjs';
+import {discoverModels} from '../server/server-cli-models.mjs';
 
 async function fixture(t, id, source) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg models & '));

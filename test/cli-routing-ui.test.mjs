@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {createRequire} from 'node:module';
 import {startMorphoGemServer} from '../server.mjs';
-import {cliConfig} from '../server-agent-config.mjs';
+import {cliConfig} from '../server/server-agent-config.mjs';
 
 const chrome = process.env.MORPHOGEM_TEST_CHROME;
 test('CLI settings: discover, select, reorder, persist and reopen both roles', {skip:!chrome}, async t=>{

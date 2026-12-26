@@ -6,7 +6,7 @@ import path from 'node:path';
 import {startMorphoGemServer} from '../server.mjs';
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
 import {registerGraphDocument} from '../public/node-graph.mjs';
-import {atomicWrite} from '../server-blender.mjs';
+import {atomicWrite} from '../server/server-blender.mjs';
 
 async function fixture(t) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-session-test-'));

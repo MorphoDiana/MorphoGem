@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import {aiKeys, getProviderSecret} from '../server-ai-keys.mjs';
+import {aiKeys, getProviderSecret} from '../server/server-ai-keys.mjs';
 
 const fake = 'test-only-fake-credential-4711';
 const id = 'openai_compatible';

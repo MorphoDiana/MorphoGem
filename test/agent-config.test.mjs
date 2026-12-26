@@ -5,13 +5,13 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import {startMorphoGemServer} from '../server.mjs';
-import {activeAgent,agentEnvironment,agentInvocation,cliConfig,subscriptionClient,cliCapability,resolveCliRoutes} from '../server-agent-config.mjs';
+import {activeAgent,agentEnvironment,agentInvocation,cliConfig,subscriptionClient,cliCapability,resolveCliRoutes} from '../server/server-agent-config.mjs';
 import {buildProviderToolSchemas} from '../scripts/master-schema.mjs';
-import {createMockAgentRuntime} from '../server-agent-runtime.mjs';
-import {createMasterLedger} from '../server-master-ledger.mjs';
-import {createAgySessionManager} from '../server-agy-cli.mjs';
+import {createMockAgentRuntime} from '../server/server-agent-runtime.mjs';
+import {createMasterLedger} from '../server/server-master-ledger.mjs';
+import {createAgySessionManager} from '../server/server-agy-cli.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
-import {aiKeys} from '../server-ai-keys.mjs';
+import {aiKeys} from '../server/server-ai-keys.mjs';
 import {useTestVault} from './agent-key-flow.test.mjs?fixture';
 
 async function temp(t) {

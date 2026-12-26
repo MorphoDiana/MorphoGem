@@ -9,8 +9,8 @@ import {createNewProject,packProject,unpackProject} from '../public/mgem-project
 import {highModels,isQuadTopology,modelSettings,projectSettings,QUAD_MIN_PCT,topologies} from '../public/agent-model-settings.mjs';
 import {autoLowPoly,deliveryIssue,planPrompt} from '../scripts/agent-model-plan.mjs';
 import {agentCommand,buildLowPoly,checkpoint,readSelection} from '../scripts/blender-agent.mjs';
-import {readAgentTrace} from '../server-agent-trace.mjs';
-import {createBlenderRun,agentWorkspaceKey} from '../server-blender-agent.mjs';
+import {readAgentTrace} from '../server/server-agent-trace.mjs';
+import {createBlenderRun,agentWorkspaceKey} from '../server/server-blender-agent.mjs';
 import {startMorphoGemServer} from '../server.mjs';
 
 const gateDefaults={clayThreshold:90,coloringThreshold:90,materialThreshold:90,maxIterations:5};

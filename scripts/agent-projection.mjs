@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {withProjectTransaction,stagePublication,commitPublication,clearPublication,deterministicId,
-  fileState,syncReplace,assertActiveWorkspace,assertProjectWritable,recoverPublicationBarrier} from '../server-project-tx.mjs';
+  fileState,syncReplace,assertActiveWorkspace,assertProjectWritable,recoverPublicationBarrier} from '../server/server-project-tx.mjs';
 import {checkFBX, inspectImage, sha256, unzip, validateProject, zipStoreBytes} from '../public/mgem-project.mjs';
 import {autoLayoutNodeGraph, connectPorts, createNode, nodeInputStamp, registerGraphDocument} from '../public/node-graph.mjs';
 import {allMeshStages, partKey} from './agent-route.mjs';

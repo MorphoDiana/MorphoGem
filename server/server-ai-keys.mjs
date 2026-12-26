@@ -3,7 +3,7 @@ import {createCipheriv, createDecipheriv, randomBytes, randomUUID} from 'node:cr
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
-import {digest,guard,parseFrame} from './scripts/master-schema.mjs';
+import {digest,guard,parseFrame} from '../scripts/master-schema.mjs';
 import {resolveSettingsFilePath} from './server-blender.mjs';
 
 const protocols = {

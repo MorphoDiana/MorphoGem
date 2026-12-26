@@ -5,12 +5,12 @@ import os from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {fork,spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {terminateClient,workerInvocation} from './scripts/agent-worker-cli.mjs';
+import {terminateClient,workerInvocation} from '../scripts/agent-worker-cli.mjs';
 import {cliCapability,resolveCliRoutes,resolveTracks,subscriptionClient,subscriptionEnvironment} from './server-agent-config.mjs';
-import {privateMcpPipe} from './scripts/master-mcp-bridge.mjs';
+import {privateMcpPipe} from '../scripts/master-mcp-bridge.mjs';
 import {bindProvider,aiKeys} from './server-ai-keys.mjs';
-import {encodeRgbaPng} from './scripts/mask-and-ratio-guides.mjs';
-import {buildProviderToolSchemas,MASTER_CANONICAL_SCHEMA,digest, guard, MASTER_ERROR_CODES, matchesDefinition, parseFrame, sha256Hex} from './scripts/master-schema.mjs';
+import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {buildProviderToolSchemas,MASTER_CANONICAL_SCHEMA,digest, guard, MASTER_ERROR_CODES, matchesDefinition, parseFrame, sha256Hex} from '../scripts/master-schema.mjs';
 
 const uuid = v=>matchesDefinition('uuid',v);
 const text = v=>typeof v==='string';
@@ -402,7 +402,7 @@ export function createMockAgentRuntime(scriptedTurns,overrides={}) {
 
 // The digest lives in app-core so swapping both external resources fails closed.
 const runtimeManifest='75a41674f229f792ba36f9682feb969c67b32312fd4604412aa75e0517d4b1b9';
-const resources=fileURLToPath(new URL('./resources/agent-runtime/',import.meta.url));
+const resources=fileURLToPath(new URL('../resources/agent-runtime/',import.meta.url));
 function compatible(version) {
   check(/^\d+\.\d+\.\d+$/.test(version));
   const [major,minor]=version.split('.').map(Number);

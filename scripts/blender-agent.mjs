@@ -16,11 +16,11 @@ import {
   getFileWriteCommitSeq,
   readVerifiedCommitStamp,
   withFileWriteLock,
-} from '../server-blender.mjs';
+} from '../server/server-blender.mjs';
 import {checkFBX} from '../public/mgem-project.mjs';
 import {digest,sha256Hex} from './master-schema.mjs';
-import {withCheckpointTransaction,workspaceProject} from '../server-project-tx.mjs';
-import {runTrustedPipeline,buildGeneratedMesh} from '../server-sandbox.mjs';
+import {withCheckpointTransaction,workspaceProject} from '../server/server-project-tx.mjs';
+import {runTrustedPipeline,buildGeneratedMesh} from '../server/server-sandbox.mjs';
 import {branchFolder, refinementProgress} from './agent-refinement.mjs';
 import {artifactCheckpoint,isRolledBackCheckpoint,recordArtifact,ROLLED_BACK_DIR} from './agent-artifacts.mjs';
 import {isQuadTopology,modelSettings,normalizeTopologyStats,QUAD_MIN_PCT,topologies,validTopologyCounts} from '../public/agent-model-settings.mjs';

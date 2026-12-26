@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
-import {digest,guard,MASTER_ACTIONS,matchesDefinition} from './scripts/master-schema.mjs';
+import {digest,guard,MASTER_ACTIONS,matchesDefinition} from '../scripts/master-schema.mjs';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
@@ -423,7 +423,7 @@ function failure(identity,evidence) {
 // from an HTTP body, assistant message, or imported profile.
 export async function cliCapability(agent,role,{directory=path.dirname(configFile()),probe}={}) {
   guard(controlledClients.includes(agent.id) && roleNames.includes(role),'RUNTIME_INCOMPATIBLE');
-  const {workerInvocation}=await import('./scripts/agent-worker-cli.mjs');
+  const {workerInvocation}=await import('../scripts/agent-worker-cli.mjs');
   const mcpBinding=['scheduler','builder'].includes(role)?{command:process.execPath,args:['<bridge>','--stdio']}:null;
   const template=workerInvocation({...agent,model:'MODEL'},'PROMPT',{role,mcpBinding});
   let binary=null;

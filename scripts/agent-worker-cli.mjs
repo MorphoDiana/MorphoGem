@@ -1,7 +1,7 @@
 import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {guard,MASTER_ACTIONS} from './master-schema.mjs';
-import {agentInvocation} from '../server-agent-config.mjs';
+import {agentInvocation} from '../server/server-agent-config.mjs';
 
 export async function terminateClient(child) {
   if (!child?.pid || child.exitCode!==null || child.signalCode!==null) return;

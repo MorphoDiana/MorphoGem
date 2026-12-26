@@ -1,7 +1,7 @@
 // A refinement is an explicit, run-local branch, never a mutation of graph edges.
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {atomicWrite} from '../server-blender.mjs';
+import {atomicWrite} from '../server/server-blender.mjs';
 
 import {orderedStages as stages, MAX_LINEAGE_NODES, uuid, partKey, readManifest} from './agent-route.mjs';
 export function refinementSpec(request, key) {

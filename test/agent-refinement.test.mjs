@@ -6,9 +6,9 @@ import os from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
 import {createNewProject,packProject,unpackProject} from '../public/mgem-project.mjs';
 import {registerGraphDocument} from '../public/node-graph.mjs';
-import {buildDeliveryArchive,createBlenderRun} from '../server-blender-agent.mjs';
-import {createMasterController} from '../server-master-controller.mjs';
-import {fileState} from '../server-project-tx.mjs';
+import {buildDeliveryArchive,createBlenderRun} from '../server/server-blender-agent.mjs';
+import {createMasterController} from '../server/server-master-controller.mjs';
+import {fileState} from '../server/server-project-tx.mjs';
 import {agentCommand,readSelection} from '../scripts/blender-agent.mjs';
 import {refinementSpec,refinementProgress} from '../scripts/agent-refinement.mjs';
 

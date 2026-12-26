@@ -6,12 +6,12 @@ import path from 'node:path';
 import {createHash,randomUUID as uuid} from 'node:crypto';
 import {startMorphoGemServer} from '../server.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
-import {createMasterController} from '../server-master-controller.mjs';
-import {createMockAgentRuntime} from '../server-agent-runtime.mjs';
-import {legacyMasterProposal} from '../server-agy-cli.mjs';
+import {createMasterController} from '../server/server-master-controller.mjs';
+import {createMockAgentRuntime} from '../server/server-agent-runtime.mjs';
+import {legacyMasterProposal} from '../server/server-agy-cli.mjs';
 import {digest} from '../scripts/master-schema.mjs';
 import {verifyJoin,verifyAssemblyMirrorConsistency} from '../scripts/agent-route.mjs';
-import {walkMeshLineage,checkHybridSource} from '../server-blender-agent.mjs';
+import {walkMeshLineage,checkHybridSource} from '../server/server-blender-agent.mjs';
 import {requiredAudits,writeStageAudit,stageAuditStatus} from '../scripts/agent-quality.mjs';
 import {stageRubric,evaluateBlindCriticResponse} from '../scripts/agent-critic.mjs';
 import {runIsolatedBlindCritic} from '../scripts/agent-studio-workers.mjs';
@@ -315,8 +315,8 @@ test('P0-03 P0-10 trusted HTTP, preview scope, event replay and gap-free SSE pag
 import {resolveActiveBinding,resolveEffectiveBom,resolveEffectiveViews,collectProtectedCheckpoints,partStageSequence} from '../scripts/agent-route.mjs';
 import {compileJobs} from '../scripts/agent-parallel.mjs';
 import {recordArtifact} from '../scripts/agent-artifacts.mjs';
-import {readAgentTrace} from '../server-agent-trace.mjs';
-import {bindingContext,registerWorkspace,withProjectTransaction} from '../server-project-tx.mjs';
+import {readAgentTrace} from '../server/server-agent-trace.mjs';
+import {bindingContext,registerWorkspace,withProjectTransaction} from '../server/server-project-tx.mjs';
 
 async function revisedPlan(t,parts) {
   const jobs=[],bad=new Set();
@@ -399,7 +399,7 @@ test('P2-06 P1-02 original signed design, audit snapshot, branch protection and 
   const {dir}=w;
   const a={...part('a'),description:'same'};
   let old,review;
-  const {readBoundCheckpoint}=await import('../server-blender-agent.mjs');
+  const {readBoundCheckpoint}=await import('../server/server-blender-agent.mjs');
   const f=await setup(t,{...w,projectDir,policy:{deliveryAuthorized:true},
     verifyBinding:(state,h)=>resolveActiveBinding({state,dir},h.partId,h.stage),
     executors:{produce:async j=>{
@@ -428,7 +428,7 @@ test('P2-06 P1-02 original signed design, audit snapshot, branch protection and 
   delete branch.bindings['a:part_design'];
   await assert.rejects(resolveActiveBinding({state:branch,dir},'a','part_design'));
   await assert.rejects(readAgentTrace(second.dir,null,ctx));
-  const {checkWorkspaceVersion}=await import('../server-project-tx.mjs');
+  const {checkWorkspaceVersion}=await import('../server/server-project-tx.mjs');
   await withProjectTransaction({projectDir},tx=>{
     assert.equal(checkWorkspaceVersion(tx,dir).inputVersion,state.inputVersion);
     assert.throws(()=>checkWorkspaceVersion(tx,second.dir,projectId,w.inputVersion),{code:'INPUT_CHANGED'});

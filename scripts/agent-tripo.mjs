@@ -6,7 +6,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {modelSettings} from '../public/agent-model-settings.mjs';
 import {checkFBX, inspectImage} from '../public/mgem-project.mjs';
 import {digest,guard} from './master-schema.mjs';
-import {fileState,syncReplace,withProjectTransaction,workspaceProject} from '../server-project-tx.mjs';
+import {fileState,syncReplace,withProjectTransaction,workspaceProject} from '../server/server-project-tx.mjs';
 import {partKey} from './agent-route.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');

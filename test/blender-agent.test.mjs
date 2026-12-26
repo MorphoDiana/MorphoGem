@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import {createMasterLedger} from '../server-master-ledger.mjs';
-import {createAgySessionManager} from '../server-agy-cli.mjs';
+import {createMasterLedger} from '../server/server-master-ledger.mjs';
+import {createAgySessionManager} from '../server/server-agy-cli.mjs';
 import {recordArtifact} from '../scripts/agent-artifacts.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
-import {agentWorkspace,observeProgress,partFeedback,shouldReviewParts} from '../server-blender-agent.mjs';
+import {agentWorkspace,observeProgress,partFeedback,shouldReviewParts} from '../server/server-blender-agent.mjs';
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
 import {registerGraphDocument} from '../public/node-graph.mjs';
 import {agentCommand, checkpoint, prepareColoringProjection, readSelection, resolveMetricFrame} from '../scripts/blender-agent.mjs';
@@ -407,7 +407,7 @@ async function fixture(t) {
     const dir=process.env.MORPHOGEM_AGENT_DIR, run=process.env.MORPHOGEM_AGENT_RUN;
     if (process.env.MORPHOGEM_BLIND_CRITIC === '1') {
       const {execFileSync}=await import('node:child_process');
-      const {findVisionLauncher}=await import(${JSON.stringify(new URL('../server-blender.mjs',import.meta.url).href)});
+      const {findVisionLauncher}=await import(${JSON.stringify(new URL('../server/server-blender.mjs',import.meta.url).href)});
       const py=await findVisionLauncher();
       const code=execFileSync(py.python,['-I','-S','-B','-c',py.bootstrap+'import sys;sys.path.append(sys.argv[1]);import numpy as np;from PIL import Image;from atomic_blender_mcp.agent_critic_board import DIGITS;im=np.asarray(Image.open("critic_sheet.png").convert("RGB"));w=im.shape[1];print("".join(str(DIGITS.index(tuple(sum((16>>c) for c in range(5) if int(im[26+r*6+2,w-260+i*40+c*6+2].sum())<200) for r in range(7)))) for i in range(6)))',${JSON.stringify(process.cwd())}],{encoding:'utf8'}).trim();
       const reply=JSON.stringify({proof:code,rubric:{shape:9,volume:9,palette:9,placement:9,response:9,relief:9,clean:9},defects:[],summary:'ok'});

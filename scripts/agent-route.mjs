@@ -175,7 +175,7 @@ export async function resolveActiveBinding(ctx,partId,stage) {
       valid((await resolveActiveBinding({...ctx,cache},part,k)).production);
     }
   }
-  const read=ctx.read??(await import('../server-blender-agent.mjs')).readBoundCheckpoint;
+  const read=ctx.read??(await import('../server/server-blender-agent.mjs')).readBoundCheckpoint;
   const {a,r,q,gate}=await read(s,h,{dir,allowMissing:!!ctx.allowMissing});
   const production=!bom.readOnly && h.passed && q.passed && (stage==='bom'||s.audits[h.id]==='passed');
   const result={head:h,asset:a,receipt:r,bom,gate,quality:q,viewable:true,

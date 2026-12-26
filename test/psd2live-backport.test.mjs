@@ -17,7 +17,7 @@ import {
   getExpectedPsd2LiveSizeHintMB,
   verifyPsd2LiveInstallIntegrity,
   probeLocalPsd2LiveStatus,
-} from '../server-node-graph.mjs';
+} from '../server/server-node-graph.mjs';
 
 function buildMinimalZip(entries) {
   const localParts = [];

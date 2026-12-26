@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {createServer} from 'node:http';
-import {aiKeys} from '../server-ai-keys.mjs';
+import {aiKeys} from '../server/server-ai-keys.mjs';
 import {capacityError,generateImage,productionImageChannel} from '../scripts/agent-image.mjs';
 import {useTestVault} from './agent-key-flow.test.mjs?fixture';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';

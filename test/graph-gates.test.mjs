@@ -6,7 +6,7 @@ import path from 'node:path';
 import {createNewProject, packProject} from '../public/mgem-project.mjs';
 import {computeViewsSignature, getViewKeysForNode, nodeInputStamp, nodeStatus, resolveUpstreamMeshNode, scorerPassed, splitAuditPassed, viewsAuditPassed} from '../public/node-graph.mjs';
 import {buildGraphStatusSummary} from '../public/node-graph-prompts.mjs';
-import {createSessionManager} from '../server-ai-session.mjs';
+import {createSessionManager} from '../server/server-ai-session.mjs';
 
 function fixture() {
   const p = createNewProject({preset: 'blender_mcp_auto_pipeline'});

@@ -3,10 +3,10 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {adaptMod,importGroupSkills,userDataDir} from './server-project-skills.mjs';
 import {sameOrigin} from './server-blender.mjs';
-import {unzip, zipStore} from './public/mgem-project.mjs';
-import {NODE_SPECS} from './public/node-graph.mjs';
+import {unzip, zipStore} from '../public/mgem-project.mjs';
+import {NODE_SPECS} from '../public/node-graph.mjs';
 
-const root = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 

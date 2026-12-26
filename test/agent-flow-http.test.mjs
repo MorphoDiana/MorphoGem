@@ -4,14 +4,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {createMockAgentRuntime} from '../server-agent-runtime.mjs';
+import {createMockAgentRuntime} from '../server/server-agent-runtime.mjs';
 import {createStudioWorkers} from '../scripts/agent-studio-workers.mjs';
 import {agentCommand,readSelection} from '../scripts/blender-agent.mjs';
 import {observeDelivery} from './agent-refinement.test.mjs?fixture';
 import {setTimeout as delay} from 'node:timers/promises';
 import {startMorphoGemServer} from '../server.mjs';
 import {createNewProject,packProject,unpackProject,unzip} from '../public/mgem-project.mjs';
-import {agentWorkspace,createBlenderRun} from '../server-blender-agent.mjs';
+import {agentWorkspace,createBlenderRun} from '../server/server-blender-agent.mjs';
 
 async function buildVersion(dir,run,parent,stage,score=95) {
   const fs=await import('node:fs/promises'), path=await import('node:path');

@@ -8,9 +8,9 @@ import {MASTER_CANONICAL_SCHEMA,MASTER_ACTIONS,buildProviderToolSchemas,canonica
   normalizeAdapterEnvelope,parseFrame,validateCanonicalRequest} from '../scripts/master-schema.mjs';
 import {artifactCheckpoint,recordArtifact} from '../scripts/agent-artifacts.mjs';
 import {mirrorPlacement,readDraftPlacement} from '../scripts/agent-parallel.mjs';
-import {createMasterController} from '../server-master-controller.mjs';
-import {createMasterLedger,effectiveParallel} from '../server-master-ledger.mjs';
-import {createMockAgentRuntime,createInputTurn,createPreviewStore,parseImageBlock,validateWorkerCall} from '../server-agent-runtime.mjs';
+import {createMasterController} from '../server/server-master-controller.mjs';
+import {createMasterLedger,effectiveParallel} from '../server/server-master-ledger.mjs';
+import {createMockAgentRuntime,createInputTurn,createPreviewStore,parseImageBlock,validateWorkerCall} from '../server/server-agent-runtime.mjs';
 
 let n=0;
 const uuid=()=>'00000000-0000-4000-8000-'+(++n).toString(16).padStart(12,'0');

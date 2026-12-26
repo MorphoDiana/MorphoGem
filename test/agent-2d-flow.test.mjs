@@ -5,9 +5,9 @@ import path from 'node:path';
 import os from 'node:os';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {createNewProject,packProject,unpackProject,unzip} from '../public/mgem-project.mjs';
-import {createBlenderRun} from '../server-blender-agent.mjs';
+import {createBlenderRun} from '../server/server-blender-agent.mjs';
 import {agentCommand,readSelection,checkpoint} from '../scripts/blender-agent.mjs';
-import {readAgentTrace,readAgentTraceImage,readAgentTraceModel} from '../server-agent-trace.mjs';
+import {readAgentTrace,readAgentTraceImage,readAgentTraceModel} from '../server/server-agent-trace.mjs';
 
 const png = value => encodeRgbaPng(2,2,Uint8Array.from(Array(4).fill([value,100,80,255]).flat()));
 const names = {a:'左翼',b:'右翼'};

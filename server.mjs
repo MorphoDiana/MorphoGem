@@ -12,24 +12,24 @@ import {
   productionHealth,
   scanSystemBlenderCandidates,
   getPreviewGlbPath,
-} from './server-blender.mjs';
+} from './server/server-blender.mjs';
 import {unzipSync} from './public/vendor/fflate.module.js';
-import {createSessionManager} from './server-ai-session.mjs';
-import {visionProbe} from './server-agent-runtime.mjs';
-import {cliConfig,trackConfig} from './server-agent-config.mjs';
-import {aiKeys} from './server-ai-keys.mjs';
+import {createSessionManager} from './server/server-ai-session.mjs';
+import {visionProbe} from './server/server-agent-runtime.mjs';
+import {cliConfig,trackConfig} from './server/server-agent-config.mjs';
+import {aiKeys} from './server/server-ai-keys.mjs';
 import {
   createAgySessionManager,
   findAgyCliExecutable,
   validateAgyCliExecutable,
   scanSystemAgyCandidates,
-} from './server-agy-cli.mjs';
+} from './server/server-agy-cli.mjs';
 import {AGY_STAGE_IDS} from './public/node-graph.mjs';
-import {createProjectSkills} from './server-project-skills.mjs';
-import {createMcpHost} from './server-mcp-host.mjs';
+import {createProjectSkills} from './server/server-project-skills.mjs';
+import {createMcpHost} from './server/server-mcp-host.mjs';
 import {guard,publicError,MASTER_ERROR_CODES,parseFrame} from './scripts/master-schema.mjs';
-import {loadAllMods,handleModsRequest} from './server-mods.mjs';
-import {handleNodeGraphRequest} from './server-node-graph.mjs';
+import {loadAllMods,handleModsRequest} from './server/server-mods.mjs';
+import {handleNodeGraphRequest} from './server/server-node-graph.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, 'public');

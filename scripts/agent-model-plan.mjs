@@ -1,4 +1,4 @@
-import {withProjectTransaction,checkWorkspaceVersion,assertActiveWorkspace} from '../server-project-tx.mjs';
+import {withProjectTransaction,checkWorkspaceVersion,assertActiveWorkspace} from '../server/server-project-tx.mjs';
 import {resolveActiveBinding} from './agent-route.mjs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';

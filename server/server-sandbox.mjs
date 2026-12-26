@@ -6,10 +6,10 @@ import {isVisionLauncher} from './server-blender.mjs';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {fileState,safeDirectory,syncReplace,withProjectTransaction,withTargets} from './server-project-tx.mjs';
-import {guard,sha256Hex} from './scripts/master-schema.mjs';
+import {guard,sha256Hex} from '../scripts/master-schema.mjs';
 
 const unavailable='SANDBOX_UNAVAILABLE',contaminated='WORKSPACE_CONTAMINATED';
-const core=fileURLToPath(new URL('./atomic_blender_mcp/',import.meta.url));
+const core=fileURLToPath(new URL('../atomic_blender_mcp/',import.meta.url));
 const trusted=new Map(['agent_geometry','agent_diagnostics','agent_lowpoly','agent_assembly','agent_mirror_part',
   'agent_metric_rulers','agent_render_to_paint','agent_coloring_register','agent_coloring_repaint','agent_part_review','lookdev_pipeline','agent_view_gate','agent_critic_board','agent_coloring_complete','../scripts/align_views','../scripts/validate-agy-image'].flatMap(name=>{
   const p=path.resolve(core,name+'.py');

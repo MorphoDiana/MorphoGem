@@ -1470,7 +1470,7 @@ app.whenReady().then(async () => {
 
     await handleCliFileArgs(process.argv);
 
-    const jobsMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'server-blender.mjs')).href);
+    const jobsMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'server/server-blender.mjs')).href);
     jobsModRef = jobsMod;
     const blenderExe = await jobsMod.findBlender();
     if (blenderExe) {
@@ -1478,14 +1478,14 @@ app.whenReady().then(async () => {
       uiState.blenderFound = true;
       uiState.blenderPath = blenderExe;
     }
-    const runtime = await import(pathToFileURL(path.join(paths.appCoreDir,'server-agent-runtime.mjs')).href);
+    const runtime = await import(pathToFileURL(path.join(paths.appCoreDir,'server/server-agent-runtime.mjs')).href);
     const resourceRoot = app.isPackaged ? process.resourcesPath : path.join(paths.appCoreDir,'resources');
     piHost = runtime.installPiHost(path.join(resourceRoot,'agent-runtime'),(entry,options)=>
       utilityProcess.fork(entry,[],{...options,stdio:'pipe',serviceName:'MorphoGem pi'}));
     // Leave CLI and project management available if the packaged runtime fails verification.
     await piHost.selfTest().catch(()=>{ console.warn('RUNTIME_INCOMPATIBLE'); });
 
-    const agyMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'server-agy-cli.mjs')).href);
+    const agyMod = await import(pathToFileURL(path.join(paths.appCoreDir, 'server/server-agy-cli.mjs')).href);
     agyModRef = agyMod;
     const agyBin = await agyMod.findAgyCliExecutable().catch(() => null);
     if (agyBin) {
@@ -2352,7 +2352,7 @@ app.whenReady().then(async () => {
           pathToFileURL(path.join(paths.appCoreDir, 'public', 'node-graph.mjs')).href
         );
         const { atomicWrite } = await import(
-          pathToFileURL(path.join(paths.appCoreDir, 'server-blender.mjs')).href
+          pathToFileURL(path.join(paths.appCoreDir, 'server/server-blender.mjs')).href
         );
         const png1x1 = new Uint8Array(Buffer.from(
           'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
@@ -2394,7 +2394,7 @@ app.whenReady().then(async () => {
 
       // A synthetic completed checkpoint exercises the real read-only trace API.
       // Never launch a provider or use an existing user workspace in a smoke test.
-      const {agentWorkspace} = await import(pathToFileURL(path.join(paths.appCoreDir,'server-blender-agent.mjs')).href);
+      const {agentWorkspace} = await import(pathToFileURL(path.join(paths.appCoreDir,'server/server-blender-agent.mjs')).href);
       const {workspaceKey:traceKey,dir:traceRoot}=await agentWorkspace(preExtSess.active.path);
       const smokeCheckpoint = '12345678-1234-4123-8123-123456789abc';
       const previousCheckpoint = '12345678-1234-4123-8123-123456789abb';

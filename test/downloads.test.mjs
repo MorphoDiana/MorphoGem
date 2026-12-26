@@ -133,7 +133,7 @@ test('separate Tripo intents export raw Smart Mesh at 4k and retain HD 8k', asyn
   assert.deepEqual(resolutions, ['4k','8k']);
 });
 
-import {runNodeTripo} from '../server-node-graph.mjs';
+import {runNodeTripo} from '../server/server-node-graph.mjs';
 import {EventEmitter} from 'node:events';
 
 test('B04 node actions bind individual generation, existing and uploaded models to exports',async()=>{

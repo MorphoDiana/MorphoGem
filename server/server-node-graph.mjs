@@ -11,8 +11,8 @@ import zlib from 'node:zlib';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {findBlender, findBundledPython, sameOrigin, atomicWrite} from './server-blender.mjs';
-import {unpackProject, packProject, zipStore} from './public/mgem-project.mjs';
-import {exportSingleMeshArchive,sendExportDownload} from './scripts/agent-export.mjs';
+import {unpackProject, packProject, zipStore} from '../public/mgem-project.mjs';
+import {exportSingleMeshArchive,sendExportDownload} from '../scripts/agent-export.mjs';
 import {
   GRAPH_VIEWS_4,
   ensureNodeGraph,
@@ -25,12 +25,12 @@ import {
   connectedLive2DRigNode,
   registerGraphDocument,
   pruneUnusedGraphDocuments,
-} from './public/node-graph.mjs';
-import {registerMeshCandidatesIntoNode, runScoreBlenderNode} from './scripts/node-graph-cli.mjs';
-import {runApplyUvColoringNode, runApplyPbrMaterialNode} from './scripts/blender-ops-cli.mjs';
-import {DAEMON_STATE_FILE} from './tripo_mcp/daemon.mjs';
+} from '../public/node-graph.mjs';
+import {registerMeshCandidatesIntoNode, runScoreBlenderNode} from '../scripts/node-graph-cli.mjs';
+import {runApplyUvColoringNode, runApplyPbrMaterialNode} from '../scripts/blender-ops-cli.mjs';
+import {DAEMON_STATE_FILE} from '../tripo_mcp/daemon.mjs';
 
-const root = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BLENDER_MCP_LIVE_PORT = Number(process.env.ATOMIC_BLENDER_MCP_PORT || 9879);
 
 function probeBlenderLiveBridge(timeoutMs = 350) {

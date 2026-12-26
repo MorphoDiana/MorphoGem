@@ -29,7 +29,7 @@ import {
   connectedClayAssemblyParts,
   pruneUnusedGraphDocuments,
 } from '../public/node-graph.mjs';
-import {findBlender, atomicWrite} from '../server-blender.mjs';
+import {findBlender, atomicWrite} from '../server/server-blender.mjs';
 import {advanceApprovedStage, applyBlenderStageRegistration, invalidateStageCompletion} from './node-graph-cli.mjs';
 
 const CLI_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

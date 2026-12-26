@@ -2,14 +2,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
-import {runTrustedPipeline} from '../server-sandbox.mjs';
+import {runTrustedPipeline} from '../server/server-sandbox.mjs';
 import fsSync from 'node:fs';
 import {checkFBX, safePath, unzip, zipStoreBytes} from '../public/mgem-project.mjs';
-import {checkWorkspaceVersion,deterministicId,fileState,safeDirectory,syncReplace,withProjectTransaction,withTargets} from '../server-project-tx.mjs';
+import {checkWorkspaceVersion,deterministicId,fileState,safeDirectory,syncReplace,withProjectTransaction,withTargets} from '../server/server-project-tx.mjs';
 import {digest,guard,sha256Hex} from './master-schema.mjs';
 import {readReceipt} from './agent-route.mjs';
-import {readReceiptIndex, readAgentTraceModel} from '../server-agent-trace.mjs';
-import {findBundledPython, findBlender, generatePreviewGlbFromBuffer} from '../server-blender.mjs';
+import {readReceiptIndex, readAgentTraceModel} from '../server/server-agent-trace.mjs';
+import {findBundledPython, findBlender, generatePreviewGlbFromBuffer} from '../server/server-blender.mjs';
 
 export const MESH_STAGES = Object.freeze(['clay','coloring','material','tripo_mesh','tripo_retexture','assembly','final','lowpoly']);
 export const STAGE_PRIORITY = Object.freeze({final:8,assembly:7,material:6,tripo_retexture:5,coloring:4,tripo_mesh:3,clay:2,lowpoly:1});

@@ -8,8 +8,8 @@ import {agentCommand} from '../scripts/blender-agent.mjs';
 import {modelSettings} from '../public/agent-model-settings.mjs';
 import {savePolicy} from '../scripts/agent-quality.mjs';
 import {createStudioWorkers} from '../scripts/agent-studio-workers.mjs';
-import {createMasterController} from '../server-master-controller.mjs';
-import {createBlenderRun} from '../server-blender-agent.mjs';
+import {createMasterController} from '../server/server-master-controller.mjs';
+import {createBlenderRun} from '../server/server-blender-agent.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
 
 async function workspace(t) {

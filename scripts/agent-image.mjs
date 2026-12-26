@@ -6,10 +6,10 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 import {setTimeout as delay} from 'node:timers/promises';
-import {agentEnvironment,imageRoutes,profileAgent,subscriptionClient,subscriptionEnvironment} from '../server-agent-config.mjs';
+import {agentEnvironment,imageRoutes,profileAgent,subscriptionClient,subscriptionEnvironment} from '../server/server-agent-config.mjs';
 import {terminateClient} from './agent-worker-cli.mjs';
-import {aiKeys,getProviderSecret} from '../server-ai-keys.mjs';
-import {runVisionScript, withFileWriteLock} from '../server-blender.mjs';
+import {aiKeys,getProviderSecret} from '../server/server-ai-keys.mjs';
+import {runVisionScript, withFileWriteLock} from '../server/server-blender.mjs';
 
 const execute = promisify(execFile);
 const maxBytes = 25*1024*1024;
@@ -293,7 +293,7 @@ async function retryUnavailable(result,attempt,hasNext,signal) {
 }
 
 async function imageClient(id,detectOnly=false) {
-  const {findAgyCliExecutable}=await import('../server-agy-cli.mjs');
+  const {findAgyCliExecutable}=await import('../server/server-agy-cli.mjs');
   // Don't open a legacy binding for a fallback that may never be used.
   return detectOnly?subscriptionClient({id},findAgyCliExecutable):profileAgent(id,findAgyCliExecutable);
 }
@@ -341,7 +341,7 @@ async function explicitImage(routes,cwd,prompt,refs,host,profiles) {
 }
 
 async function legacyImage(id,cwd,prompt,refs) {
-  const {findAgyCliExecutable} = await import('../server-agy-cli.mjs');
+  const {findAgyCliExecutable} = await import('../server/server-agy-cli.mjs');
   const legacyBin = process.env.MORPHOGEM_IMAGE_CLI===id && process.env.MORPHOGEM_IMAGE_BIN;
   const agent = await profileAgent(id,findAgyCliExecutable,legacyBin);
   const attempt = ()=>viaCli(agent,cwd,prompt,refs);

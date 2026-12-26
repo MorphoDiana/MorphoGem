@@ -60,7 +60,7 @@ import {
   atomicWrite,
   generatePreviewGlbFromBuffer,
   PREVIEW_PROXY_MIN_BYTES,
-} from '../server-blender.mjs';
+} from '../server/server-blender.mjs';
 import {
   generateRatioRulerGuide,
   generateMaskOverlayGuide,

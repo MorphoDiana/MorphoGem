@@ -8,24 +8,24 @@ import {spawn, execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings,productionHealth} from './server-blender.mjs';
-import {unpackProject} from './public/mgem-project.mjs';
-import {projectSettings} from './public/agent-model-settings.mjs';
+import {unpackProject} from '../public/mgem-project.mjs';
+import {projectSettings} from '../public/agent-model-settings.mjs';
 import {bindingContext,withProjectTransaction} from './server-project-tx.mjs';
 import {createProjectSkills} from './server-project-skills.mjs';
 import {loadAllMods} from './server-mods.mjs';
 import {createMasterLedger} from './server-master-ledger.mjs';
 import {createMasterController,reserveApiEffect,recoverProjectPublication} from './server-master-controller.mjs';
-import {apiProduction,renderAuditViews} from './scripts/agent-studio-workers.mjs';
-import {productionImageChannel} from './scripts/agent-image.mjs';
+import {apiProduction,renderAuditViews} from '../scripts/agent-studio-workers.mjs';
+import {productionImageChannel} from '../scripts/agent-image.mjs';
 import {createRouteRuntime,runApiAudit,createPreviewStore,imageInfo} from './server-agent-runtime.mjs';
-import {guard,digest,publicError,parseFrame,matchesDefinition,MASTER_ERROR_CODES} from './scripts/master-schema.mjs';
-import {detectResumableParallelBatch} from './scripts/agent-parallel.mjs';
-import {TripoPausedError,ensureTripoReady} from './scripts/agent-tripo.mjs';
+import {guard,digest,publicError,parseFrame,matchesDefinition,MASTER_ERROR_CODES} from '../scripts/master-schema.mjs';
+import {detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
+import {TripoPausedError,ensureTripoReady} from '../scripts/agent-tripo.mjs';
 import {createMasterBackend,createBlenderRun,agentWorkspace,exportAgentCheckpoints} from './server-blender-agent.mjs';
-import {parseSchedulerAction,normalizeExportOptions,sendExportDownload} from './scripts/agent-export.mjs';
-import {workerInvocation} from './scripts/agent-worker-cli.mjs';
+import {parseSchedulerAction,normalizeExportOptions,sendExportDownload} from '../scripts/agent-export.mjs';
+import {workerInvocation} from '../scripts/agent-worker-cli.mjs';
 
-import {deriveLowPoly} from './scripts/agent-model-plan.mjs';
+import {deriveLowPoly} from '../scripts/agent-model-plan.mjs';
 import {readAgentTrace,readAgentTraceImage,readAgentTraceModel} from './server-agent-trace.mjs';
 import {resolveTracks,activeAgent, agentEnvironment, agentInvocation, agyProfilePath} from './server-agent-config.mjs';
 import {
@@ -39,7 +39,7 @@ import {
   resolveUpstreamMeshNode,
   resolveDownstreamScorerNode,
   selectAgyStageExecution,
-} from './public/node-graph.mjs';
+} from '../public/node-graph.mjs';
 import {
   GOAL_COMPLETE_MARKER,
   GOAL_WAITING_USER_MARKER,
@@ -47,16 +47,16 @@ import {
   buildStageSessionPrompt,
   buildGraphStatusSummary,
   buildMasterSessionPrompt,
-} from './public/node-graph-prompts.mjs';
+} from '../public/node-graph-prompts.mjs';
 import {
   exportInputsForProject,
   prepareSplitAuditForNode,
   prepareViewsAuditForNode,
   runScoreBlenderNode,
-} from './scripts/node-graph-cli.mjs';
+} from '../scripts/node-graph-cli.mjs';
 
 const execFileAsync = promisify(execFile);
-const defaultAppRoot = path.dirname(fileURLToPath(import.meta.url));
+const defaultAppRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const MAX_LOGS_PER_SESSION = 200;
 const MAX_TEXT_FIELD_LEN = 32768;

@@ -2,7 +2,7 @@
 import fs, {constants} from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {checkFBX,zipStoreBytes} from './public/mgem-project.mjs';
+import {checkFBX,zipStoreBytes} from '../public/mgem-project.mjs';
 import {
   compareQuality,
   computeGateTrustedHashAndDigestsFromDisk,
@@ -10,11 +10,11 @@ import {
   parseJsonWithBom,
   resolveQuality,
   validateCommittedGateSchema,
-} from './scripts/agent-quality.mjs';
-import {guard} from './scripts/master-schema.mjs';
-import {allMeshStages,tripoStages,assertBindingProof,boundHead} from './scripts/agent-route.mjs';
-import {isRolledBackCheckpoint,readRolledBackSet} from './scripts/agent-artifacts.mjs';
-import {modelSettings,normalizeTopologyStats,topologies} from './public/agent-model-settings.mjs';
+} from '../scripts/agent-quality.mjs';
+import {guard} from '../scripts/master-schema.mjs';
+import {allMeshStages,tripoStages,assertBindingProof,boundHead} from '../scripts/agent-route.mjs';
+import {isRolledBackCheckpoint,readRolledBackSet} from '../scripts/agent-artifacts.mjs';
+import {modelSettings,normalizeTopologyStats,topologies} from '../public/agent-model-settings.mjs';
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const INSPECTION = /^inspection-[a-zA-Z0-9_-]{1,48}$/;

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../public/vendor/three.module.js';
 import {clonePreviewModel, enhancePreviewTextures, previewCacheKey, previewProxyKey, withPreviewTextures} from '../public/preview-materials.mjs';
-import {computePreviewCacheKey, sha256Hex} from '../server-blender.mjs';
+import {computePreviewCacheKey, sha256Hex} from '../server/server-blender.mjs';
 
 test('preview requests match Blender texture-aware proxy keys; missing metadata falls back to the FBX', async () => {
   const mesh = 'a'.repeat(64);

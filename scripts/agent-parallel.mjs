@@ -4,7 +4,7 @@ import fsSync from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {normalizePlacementScale} from './agent-artifacts.mjs';
 import {digest, guard, matchesDefinition, publicError} from './master-schema.mjs';
-import {activeTime, debit, effectiveParallel, reserveBudget, settleBudget} from '../server-master-ledger.mjs';
+import {activeTime, debit, effectiveParallel, reserveBudget, settleBudget} from '../server/server-master-ledger.mjs';
 import {
   atomicWriteUnlocked,
   atomicWriteWithToken,
@@ -13,7 +13,7 @@ import {
   getFileWriteCommitSeq,
   readVerifiedCommitStamp,
   withFileWriteLock,
-} from '../server-blender.mjs';
+} from '../server/server-blender.mjs';
 import {
   attachCleanupErrors,
   checkpoint,

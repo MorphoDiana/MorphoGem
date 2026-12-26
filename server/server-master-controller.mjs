@@ -1,18 +1,18 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {artifactCheckpoint,recordArtifact,validateArtifactMetadata} from './scripts/agent-artifacts.mjs';
-import {partStageSequence,bindingProof,assertBindingProof,boundHead} from './scripts/agent-route.mjs';
+import {artifactCheckpoint,recordArtifact,validateArtifactMetadata} from '../scripts/agent-artifacts.mjs';
+import {partStageSequence,bindingProof,assertBindingProof,boundHead} from '../scripts/agent-route.mjs';
 import {pendingPublication,assertProjectWritable,clearPublication,commitPublication,stagePublication,bindingContext,resolveWorkspace,currentWorkspace,recoverPublicationBarrier,
   deterministicId,withTargets} from './server-project-tx.mjs';
-import {exportTraceCheckpoints,selectCheckpointsForExport,normalizeExportOptions,MESH_STAGES,STAGE_PRIORITY} from './scripts/agent-export.mjs';
+import {exportTraceCheckpoints,selectCheckpointsForExport,normalizeExportOptions,MESH_STAGES,STAGE_PRIORITY} from '../scripts/agent-export.mjs';
 import {buildProviderToolSchemas,digest,guard,MASTER_ACTIONS,matchesDefinition,normalizeAdapterEnvelope,
-  parseFrame,publicError,validateCanonicalRequest} from './scripts/master-schema.mjs';
+  parseFrame,publicError,validateCanonicalRequest} from '../scripts/master-schema.mjs';
 import {createMasterLedger,eventPage,activeTime,consumeWake,debit,effectiveParallel,releaseReservation,
   reserveBudget,settleBudget,tightenBudget} from './server-master-ledger.mjs';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createInputTurn,createPreviewStore} from './server-agent-runtime.mjs';
-import {compileJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey} from './scripts/agent-parallel.mjs';
+import {compileJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey} from '../scripts/agent-parallel.mjs';
 
 import {createProjectSkills,compileSkillConstraints,checkSkillMetrics,skillIndex} from './server-project-skills.mjs';
 

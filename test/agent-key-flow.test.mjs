@@ -7,9 +7,9 @@ import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import {PassThrough} from 'node:stream';
 import {randomBytes} from 'node:crypto';
-import {createAgySessionManager} from '../server-agy-cli.mjs';
-import {cliConfig} from '../server-agent-config.mjs';
-import {aiKeys} from '../server-ai-keys.mjs';
+import {createAgySessionManager} from '../server/server-agy-cli.mjs';
+import {cliConfig} from '../server/server-agent-config.mjs';
+import {aiKeys} from '../server/server-ai-keys.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
 
 // Windows CI may run without a loaded CurrentUser profile. Only replace the
