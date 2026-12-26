@@ -1,59 +1,47 @@
-# MorphoGem — Agent Global Workflow Guide (中文 / English)
+# MorphoGem · Agent 工作指引 / Agent workflow
 
-**MorphoGem** is an open-source (MIT) visual **Node-Graph 2D-to-3D Character & Prop Studio** created by **MorphoDiana × Gemini**. It combines arbitrary node-based multi-reference part decomposition, community `.mgmod` extensions, an embedded silent Tripo Studio MCP daemon, and Three.js / Blender multi-part assembly export.
+MorphoGem is an MIT-licensed, node-based 3D and 2.5D studio by MorphoDiana × Gemini. Use Simplified Chinese (`zh-CN`) or English (`en`) to match the user's prompt. Provide both locales for new UI text.
 
-> **Supported Languages**: Simplified Chinese (`zh-CN`) and English (`en`) ONLY. Always reply to the user in the language requested by the prompt (`zh-CN` or `en`).
+## Choose the right workflow / 先确认任务入口
 
----
+| Entry point | How to proceed |
+| --- | --- |
+| AI 助手 / MorphoGem AI, free-form 3D requests | Use the host's Master controller and the tools granted for this turn. Read [Blender Agent](docs/BLENDER_AGENT.zh-CN.md) for setup and recovery. |
+| Node-targeted generation | Follow the requested node IDs and stage. Preserve upstream approvals, existing versions and unrelated branches. Use the graph commands below only when the host supplies a node task. |
+| 2.5D 皮套 / 2.5D Live2D | Follow the [Live2D skill](skills/morphogem-live2d-25d/SKILL.md) and the generated per-character instructions. A 3D production plan does not register a rig. |
+| Source maintenance | Start at `server.mjs`, `server/`, `public/` and `scripts/`. Use `dev` for development. See [README](README.md) for setup. |
 
-## 1. Core Architecture & File Formats
+## Unified Master / 统一主控
 
-- **`.mgem` Project Archive**: Standard ZIP store archive containing `project.json` (`format: "morphogem-project"`, `version: 2`) and content-addressed binary blobs under `documents/node-graph/*` (PNG/JPG/WebP references, aligned RGBA multi-view PNGs, FBX meshes, and textures).
-- **`.mgmod` Community Mod Package**: Distributable Mod archive loaded from `builtin-mods/` and `<InstallDir>/Mods/`, providing custom whole-graph templates, `Space`-menu branch presets, and specialized AI craft rules (`prompt-rules.md`).
-- **User Data Safety**: User projects (`Projects/`), merged 3D exports (`Exports/`), community mods (`Mods/`), and login sessions (`userdata/`) are isolated from application code and preserved across client upgrades and uninstallations.
+The desktop assistant can use the embedded API runtime or a signed-in local CLI. In **CLI · API Keys**, check the actual model and role on each route. An executable on PATH alone is insufficient. CLI probes use a private per-turn bridge for tool roles and isolated, tool-free audit sessions. The optional external loopback MCP service is separate and disabled by default.
 
----
+- `scheduler` uses the Master route. Inspect the primary source and active ruler, then propose a BOM with stable part IDs and surface types. Use the current revision, decision and allowed actions. The host exposes `master_status`, `master_inspect`, `master_plan`, `master_advance`, `master_pause`, `master_revise`, `master_select`, `master_verify`, `master_export` and `master_skill`. Respect approval and spending gates.
+- `builder` uses the Worker route for one assigned job. The host grants `worker_get_context` plus the relevant stage tool from `worker_generate_views`, `worker_run_clay_script`, `worker_repaint_meshes` and `worker_submit_assembly`. Use the host's draft and report blocks truthfully.
+- `audit` and `blind_audit` use the Master route with no tools. Review only the supplied evidence. A blind review receives one board.
+- The host owns jobs, costs, checkpoint acceptance and publication. Check the ledger-backed status before claiming delivery. Exporting a snapshot or writing a completion marker does not publish the project. Never resubmit an uncertain Tripo operation.
+- For `runtime_incompatible`, use **一键实测 CLI 并继续 / Probe CLI & Continue** on the pending task if offered. A status refresh only checks capability. Do not duplicate the user's instruction. See the [protocol and test matrix](docs/MASTER_AGENT_DRIVER_SPEC.zh-CN.md).
 
-## 2. In-App Antigravity CLI (`agy`) Master + Dispatched Worker Architecture
+Organic parts use Tripo. Hard surfaces start with Blender clay and can use Tripo retexturing or local Blender coloring. Check production health and image routes separately. Tripo requires a signed-in account for online jobs and may consume credits. See [Tripo integration](tripo_mcp/README.md).
 
-MorphoGem runs all AI stages natively inside the application using the user's local `agy` CLI (`--input-format stream-json --output-format stream-json --add-dir <projectDir>`). **No cross-software copy-paste or external MCP servers are required.**
+## Node and session commands / 节点与会话
 
-Each project persists its session state in `<projectDir>/work/agy-sessions.json` using a **single primary Master Studio conversation + 5 on-demand dispatched specialist workers**:
+For a request with a supplied `origin` and `requestId`, use [mgem-session](scripts/mgem-session.mjs) with `begin`, optional `progress`, then `complete` after successful registration or `fail` with a reason. Use the supplied project path and only the assigned nodes. Do not invent a request ID for ordinary edits or Master work.
 
-- **Primary Master Conversation (`master` — 主控会话)** with **Autonomous Goal Mode**: Handles user conversation, overall pipeline planning, inspecting live node-graph state (`scripts/agy-dispatch-cli.mjs status`), and orchestrating autonomous multi-round Goal loops until `.mgem` targets and `model_scorer` thresholds (`clayThreshold` / `coloringThreshold` / `materialThreshold`) genuinely pass. Emits `<!-- MORPHOGEM_GOAL_COMPLETE -->` once verified against `.mgem` ground truth, or `<!-- MORPHOGEM_WAITING_USER -->` when user input or canvas part confirmation is required.
-- **Fresh Isolated Specialist Workers** (`scripts/agy-dispatch-cli.mjs dispatch --stage <stage>`): By default, **every dispatch (especially modeling and scoring iterations) launches a brand-new clean `agy` conversation** (`convId = ''`, never reusing stale `--conversation` history; pass `--reuse-session` only when explicitly continuing a single conversational tweak). Each dispatch archives its own `logs` snapshot in `dispatches[]`:
-  1. **`split` (拆分图 / Split & Refine)** — `auto_split` BOM planning + `part_design` isolation/refinement (`register-auto-split`, `register-designs`, `align_views.py --single`).
-  2. **`views` (做视图 / Orthographic Views)** — `part_views` / `balance_views` 4/6-view orthographic decomposition (`align_views.py`, `register-views`).
-  3. **`clay` (做白模 / Clay Modeling & Assembly)** — `blender_model` (`clay` / `clay_assembly`) + `clay_assembly` via `scripts/blender-ops-cli.mjs run-bmesh` / `clay-assembly-check` + `node-graph-cli.mjs register-blender-stage` / `register-clay-assembly`. Automatically receives existing `work/<id>_clay_build.py` + latest score audit board PNG + `repairActions[]` so fresh iterations surgically patch the previous script.
-  4. **`uv_coloring` (上色展UV / UV & Coloring)** — `blender_model` (`coloring` / `material`) via `scripts/blender-ops-cli.mjs apply-uv-coloring` / `apply-pbr-material`.
-  5. **`scoring` (打分 / Render & Audit)** — Local Blender rendering + Python V2/5D quantitative scoring (`node-graph-cli.mjs score-blender-node`) followed by a fresh unbiased read-only visual critique logged with `scripts/blender-ops-cli.mjs write-scoring-audit`.
+The node dispatcher [agy-dispatch-cli](scripts/agy-dispatch-cli.mjs) supports `status` and `dispatch --stage <stage>`. Workers start fresh by default. Use `--reuse-session` only for an intentional continuation. Consult [node-graph-cli](scripts/node-graph-cli.mjs) for exact manifest arguments.
 
-### Required Skill References per Stage
-- `split` / `views`: [`skills/morphogem-auto-split-bom/SKILL.md`](skills/morphogem-auto-split-bom/SKILL.md), [`skills/morphogem-part-split-refine/SKILL.md`](skills/morphogem-part-split-refine/SKILL.md), [`skills/morphogem-orthographic-views/SKILL.md`](skills/morphogem-orthographic-views/SKILL.md), [`skills/morphogem-albedo-shading/SKILL.md`](skills/morphogem-albedo-shading/SKILL.md), [`skills/morphogem-alpha-alignment/SKILL.md`](skills/morphogem-alpha-alignment/SKILL.md).
-- `clay` / `uv_coloring` / `scoring`: [`skills/morphogem-blender-mcp-modeling/SKILL.md`](skills/morphogem-blender-mcp-modeling/SKILL.md).
+- `split` handles `auto_split` and `part_design`. Read [BOM](skills/morphogem-auto-split-bom/SKILL.md) and [part refinement](skills/morphogem-part-split-refine/SKILL.md).
+- `views` handles `part_views` and `balance_views`. Read [orthographic views](skills/morphogem-orthographic-views/SKILL.md), [albedo](skills/morphogem-albedo-shading/SKILL.md) and [alpha alignment](skills/morphogem-alpha-alignment/SKILL.md). Align real images with [align_views.py](scripts/align_views.py) before registration.
+- `clay`, `uv_coloring` and `scoring` use the [Blender modeling skill](skills/morphogem-blender-mcp-modeling/SKILL.md) and [Blender operations](scripts/blender-ops-cli.mjs). Check actual files and scoring evidence. Preserve required reviews.
 
----
+For `live2d_25d_vtuber` and `hybrid_3d_and_25d`, follow `live2d_layers` → `live2d_rig` → `live2d_export`. Use `scripts/live2d/` to check alignment, slice RGBA layers, update the rig and audit it. Build morph and lighting assets when requested. Register the character directory, matching node IDs and rig with the host-provided paths, then complete the session if one was issued.
 
-## 3. 2.5D / Live2D Avatar & Cubism PSD Pipeline (`skills/morphogem-live2d-25d/`)
+```sh
+node scripts/node-graph-cli.mjs register-live2d "<config.json>" "<project.mgem>"
+node scripts/mgem-session.mjs complete "<origin>" "<requestId>"
+```
 
-When the user uses the `live2d_25d_vtuber` or `hybrid_3d_and_25d` Node-Graph templates (containing `live2d_layers` → `live2d_rig` → `live2d_export`):
+## Project data and checks / 工程与验证
 
-1. **Read the 2.5D Skill First**: [`skills/morphogem-live2d-25d/SKILL.md`](skills/morphogem-live2d-25d/SKILL.md).
-2. **Pixel-Locked Multi-Pass Decomposition & Deterministic Scripts** (`scripts/live2d/`):
-   - Verify drift (< 1px) & anchor MAE (< 3.0) with `python scripts/live2d/align_check.py`.
-   - Slice straight-RGBA de-haloed layers with `python scripts/live2d/slice_layers.py --update-rig`.
-   - Optionally generate multi-view optical-flow head turns (`build_morph.py`) and 2.5D normal/depth lighting (`build_lighting.py`).
-   - Pack Live2D Cubism grouped PSD (`pack_cubism_psd.py`) and run 11-point 0..100 audit (`audit_rig.py --strict --json`).
-3. **Hot-Register Back into `.mgem` Canvas**:
-   ```bash
-   node "<MorphoGemRoot>/scripts/node-graph-cli.mjs" register-live2d "<directory>/work/register-live2d.json" "<path>"
-   node "<MorphoGemRoot>/scripts/mgem-session.mjs" complete <origin> <requestId>
-   ```
-4. **Real-Time 2.5D Viewport**: Switch to **`🎭 2.5D Live2D Viewport`** in the header to drive the model via Mouse, Offline MediaPipe Face Landmarker, Microphone Formant Lip-Sync, or capture zero-drift 3D→2.5D multi-view head morphs from the 3D viewport, and export Cubism PSD or transparent Animated WebP / Sprite Sheet / WebM.
-
----
-
-## 4. Built-in Local 3D & Tripo Support
-
-- All 3D BMesh modeling, `UV_LookDev` unwrapping, 3D Z-buffer albedo projection, Dual-Scale Colored AO PBR upgrade, clay assembly check, and V2/5D quantitative scoring execute locally inside MorphoGem using `scripts/blender-ops-cli.mjs` and the configured Blender executable (`blender.exe`).
-- Optional Tripo Studio integration remains available inside the embedded **Tripo** workspace tab for importing legacy `.glb`/`.fbx` assets.
+- `.mgem` contains `project.json` (`morphogem-project` v2) and assets under `documents/node-graph/`. Preserve the adjacent `work/` directory for task ledgers, local checkpoints and session history. A copied archive alone cannot recover every draft.
+- Preserve `Projects/`, `Exports/`, `Mods/`, `userdata/` and `Recovery/`. Keep local credentials, CLI capability records, generated files and installed binaries out of commits. Built-in mods belong under `builtin-mods/`.
+- Use Node.js 22.19.0 or later for the full runtime tests. Install dependencies with `npm --prefix desktop ci` and `npm --prefix tripo_mcp ci`. For a fresh checkout restore the private vision pack with `node scripts/ensure-vision-pack.mjs`. Run `npm test` and the relevant Python tests. Report skipped or unverified live integrations separately.

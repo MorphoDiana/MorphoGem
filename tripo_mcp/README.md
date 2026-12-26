@@ -1,53 +1,34 @@
-# MorphoGem Tripo Studio MCP (`tripo_mcp`)
+# MorphoGem · Tripo Studio
 
-将 Tripo Studio 网页端的高频建模操作封装为**确定性高层 MCP 工具与持久守护 CLI**，既可在 `MorphoGem.exe` 桌面端内静默嵌入直跑，也可在外部桌面 Chrome（通过 `DevToolsActivePort` / CDP）复用已登录会话，直接消耗网页订阅积分，无需反复抓取大体积 DOM 快照。
+桌面版内置 Tripo 工作区和本地守护进程。先在 **Tripo** 页完成登录，再从节点画布或主控会话提交建模任务。生成、重新贴图或绑骨可能消耗账号积分。遇到验证页面时，回到 Tripo 工作区按提示操作。任务结果未确定时先查看进度，避免重复提交。
 
-## 特性与安全边界
+## 桌面版与外部工具
 
-- **`MorphoGem.exe` 内置静默守护优先 + 桌面 Chrome 兼容**：在桌面端运行时自动挂载内置 `persist:tripo` 视图与 `.daemon-state.json`；独立运行时优先直连 `http://127.0.0.1:9222/json/version` 或回退读取 `DevToolsActivePort`。
-- **零 Token 静默轮询与自动校验解压**：`tripo_generate` / `tripo_wait` 在本地后台静默轮询进度；`tripo_export` 精准选择 `FBX`（`Blender` 预设），内置 3 次自愈重试与二次校验（防格式误切），校验 FBX 二进制文件头（`Kaydara FBX Binary` 7.1–7.x）与 SHA-256，安全解压 `.zip` 内的 `.fbx` 与 `.fbm/*` 贴图并输出 `download-record.json`。
-- **操作期防误触硬锁定（UI Input Shield）**：在实际点击配置控件期间自动注入防误触锁屏层，吞掉人工误滚轮与误点，点击动作一结束立即自动解锁。
-- **合规安全门禁**：遇到未登录或人机验证页面时立即返回 `[BLOCKED]` 状态并提示人工在 `Tripo 账号工作区` 处理，绝不尝试自动点击绕过或触发任何充值按钮。
+平时在 MorphoGem 内工作无需手工配置 MCP。要把 Tripo 工具接入外部客户端，在桌面工具栏点 **MCP**，将复制的配置粘贴到支持 MCP 的客户端。保持 MorphoGem 运行。
 
----
+复制的配置会指向本机的 `tripo_mcp/server.mjs`，并设置 `TRIPO_DAEMON_STATE_FILE`。安装版通过 Electron 运行脚本，开发版使用 Node.js。移动安装目录后请重新复制。仅在本机使用状态文件，避免把它随工程或日志分享。
 
-## 1. MCP Server 配置
+这里的 `tripo-studio` 工具负责 Tripo 操作。主控设置中的外部 MCP 服务另行开关，详见 [Blender Agent 指南](../docs/BLENDER_AGENT.zh-CN.md)。
 
-点击 `MorphoGem.exe` 窗口右上角 **`[复制 Agent 配置]`** 可直接获取本机即用配置；或在 `~/.gemini/config/mcp_config.json` 中配置：
+## 从源码使用 CLI
 
-```json
-{
-  "mcpServers": {
-    "tripo-studio": {
-      "command": "node",
-      "args": ["E:\\Ai_Tripo\\MorphoGem\\tripo_mcp\\server.mjs"]
-    }
-  }
-}
+在仓库根目录运行。独立 CLI 默认使用 `tripo_mcp/.daemon-state.json`。如果需要与桌面版共用守护进程，请将环境变量 `TRIPO_DAEMON_STATE_FILE` 设为桌面端复制的配置中给出的路径。桌面版之外单独运行时，需按本机环境配置可用的 Tripo 工作区。
+
+```powershell
+npm ci --prefix tripo_mcp
+node tripo_mcp/cli.mjs --help
+node tripo_mcp/cli.mjs status
 ```
 
----
+下面的命令会提交 **一个** 建模任务并导出结果。先准备四张方向一致的图片，将路径换成实际文件，确认模型参数和额度后再运行。
 
-## 2. CLI 模式
-
-```bash
-# 查看状态与积分
-node "E:/Ai_Tripo/MorphoGem/tripo_mcp/cli.mjs" status
-
-# 一键四视图生成 1 个 500 万面高精度候选并直接导出解压
-node "E:/Ai_Tripo/MorphoGem/tripo_mcp/cli.mjs" generate_and_export \
-  --front ".../front.png" \
-  --left ".../left.png" \
-  --right ".../right.png" \
-  --back ".../back.png" \
-  --smart-mesh false \
-  --ai-model H3.5 \
-  --polycount 5000000 \
-  --ultra-mesh true \
-  --texture-quality 4K \
-  --pbr true \
-  --remove-lighting false \
-  --count 1 \
-  --output-dir ".../out" \
-  --subdirs part-c1
+```powershell
+node tripo_mcp/cli.mjs generate_and_export `
+  --front ./views/front.png --left ./views/left.png `
+  --right ./views/right.png --back ./views/back.png `
+  --smart-mesh false --ai-model H3.5 --polycount 5000000 `
+  --texture-quality 4K --pbr true --count 1 `
+  --output-dir ./Exports --subdirs part-c1
 ```
+
+需要分开处理时，使用 `generate`、`wait` 和 `export`。导出后检查目标目录中的模型、贴图和下载记录。命令与参数以 [CLI 帮助](cli.mjs) 为准。

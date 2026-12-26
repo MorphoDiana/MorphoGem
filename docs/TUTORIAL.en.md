@@ -1,118 +1,124 @@
-# MorphoGem Complete Step-by-Step Guide (English)
+# Getting started with MorphoGem
 
-Welcome to **MorphoGem** — the open-source (MIT) visual **Node-Graph 2D-to-3D Character & Prop Studio**! This guide walks you from first-time installation to exporting your first assembled multi-part 3D model.
+[简体中文](TUTORIAL.zh-CN.md) · [Project overview](../README.md)
 
----
+This guide follows the desktop app on the `dev` branch. Windows installers are available on [Releases](https://github.com/MorphoDiana/MorphoGem/releases). Menus and features can differ between published builds and the development branch. For the current source build, follow the desktop instructions in the [README](../README.md).
 
-## 🌟 0. Recommended Setup & Best AI Agent Combo
+| Goal | Where to start |
+| --- | --- |
+| Try a moving avatar without preparing artwork | Open the empty **2.5D Live2D** viewport and choose **Load Built-in Demo Avatar**. Move the mouse to see Lumi turn and blink. |
+| Ask the AI to plan a model before building | Upload concept art, configure a vision model in **Master AI** and keep production confirmation enabled. |
+| Build a 3D character or prop | Start with **Unified Hybrid**, check Blender and image generation, then decide which parts should use Tripo. |
+| Review views, geometry and materials one part at a time | Pick an **Advanced Nodes** template in the upper left of **Node Graph**. |
+| Produce a layered PSD or VTube Studio assets | Choose **2.5D Live2D Avatar & Cubism PSD** and follow section 5. |
 
-For the best multi-reference vision understanding, clean orthographic 4-view generation, and seamless CLI/MCP execution:
+## 1. Create and save a project
 
-1. **Top Recommended AI Agent: [Google Antigravity](https://antigravity.google/)**
-   - **Recommended Models**: Select **`Neon`** or **`Carbon`** in the Antigravity model picker!
-   - **Why**: `Neon` and `Carbon` excel at dissecting asymmetric anime character details, orchestrating clean orthographic multi-view image generation, and running MorphoGem's local alignment & registration tools reliably. *(Other agents with image generation & terminal support such as Claude Code / Cursor / Codex also work.)*
-2. **Local Prerequisites**:
-   - **Windows 10 / 11 (x64)**: Download the latest `MorphoGem-Setup-*.exe` from [GitHub Releases](https://github.com/MorphoDiana/MorphoGem/releases).
-   - **Python 3 + Pillow** (used by `scripts/align_views.py` to punch out enclosed white holes and lock pixel baselines):
-     ```powershell
-     pip install pillow
-     ```
-   - **Blender 4.2 ~ 5.2** (recommended; required when merging all 3D parts into final `.fbx` / `.glb` / `.blend` packages).
+1. Choose **File → New Project** and enter a project name in the top bar. If the progress view is open, click **Back to canvas**.
+2. Choose a template first. Switching templates or pressing **↻** rebuilds the nodes and connections. Press `Ctrl+Shift+S` to export an existing project before changing its layout.
+3. Click the **Source Concept** node or drop a PNG, JPG or WebP image up to 25 MB onto it. For a first run, try a desk lamp with its full silhouette visible against a plain background. For a character, use the optional proportions editor to adjust head-to-body ratio, shoulder width and leg length.
+4. Press `Ctrl+S` to save. Use **File → Export Package (.mgem)** to share the project and **File → Import / Open .mgem** to load it. Keep a separate backup of the project's `work/` directory if you need to resume from local checkpoints. The project package alone may lack the working files for earlier versions.
 
----
+## 2. Configure the AI, image generation and Blender
 
-## 🛠️ 1. One-Time First-Launch Setup (Takes 3 Minutes!)
+Open **Node Graph → Master AI → CLI · API Keys**. The Master reads references and coordinates the work. Creating new views also requires an image provider. The app checks the local environment separately before 3D production. You can leave external loopback MCP off for ordinary use.
 
-After installing and launching **MorphoGem**, complete these 3 one-time steps:
+### Choose a Master connection
 
-### ① Copy & Install the Agent MCP Config First (Most Important!)
-1. Click **`[复制 Agent 配置]` (Copy Agent Config)** on the top-right desktop bar.
-2. Open **Google Antigravity** (with **`Neon`** or **`Carbon`** selected) and send this message:
+**API or relay**
 
-   > Please install the following MorphoGem MCP server configuration into my MCP config file:
-   > ```json
-   > (Paste the copied JSON here)
-   > ```
+1. Under **API / Relay Channels**, choose **Vision & multimodal**. Enter the protocol, base URL, key and model, check **Enabled**, then click **Save channel**.
+2. Return to **Dual-Track & Routing** and select the channel. Run **Connection & Vision Probe** and check all three results for chat, tools and vision. A text model can pass a connection test and still be unable to inspect artwork.
+3. Click **Use Built-in API Track**. You can chat, inspect artwork and plan the parts list before configuring Blender.
 
-3. Your Agent will automatically register `tripo-studio` so it can interact seamlessly with MorphoGem's embedded daemon!
+**Local CLI**
 
-### ② Sign In Once to the Embedded Tripo Workspace
-1. Click the **`[Tripo 账号工作区]`** tab on the top-left desktop bar.
-2. Sign in once using **Email + Password / Verification Code**, or click **Sign in with Google** (MorphoGem automatically opens an isolated local Chrome/Edge window to complete Google OAuth and imports your session back into the app).
-3. Once the status indicator turns green (`Tripo Ready`), switch back to the left studio tab (`[节点角色工坊]`). You can also click **`🌐 中文 / 🌐 EN`** on the Studio header anytime to switch the entire Studio UI and AI prompts to **English**!
-   *(💡 Your login session is persisted safely inside `<InstallDir>/userdata/` across restarts and app upgrades.)*
+1. Install your chosen CLI and sign in locally. Under **Local CLI Profiles**, verify the executable path and model. Click **Save CLI profile**. Choose agy, Codex or Claude Code for the Master because reviews require direct image input. Gemini CLI and dsh can handle tool roles if they pass the probe.
+2. Under **Dual-Track & Routing**, select **Master (CLI)** and **Worker (CLI)**. For a first run, let the Worker follow the Master. Save the session settings, then click **Use Local CLI Track**.
+3. Run **Probe Master/Worker CLI & Vision**. The Master profile handles scheduling, review and blind review. The Worker profile handles building. Check all four results and repeat the probe after changing the executable, model or role assignments.
+4. If a request paused because the CLI was unverified, stay in the same project and click **Probe CLI & Continue** in the conversation. A successful probe resumes the pending request if the project, task and log still match. If you see only the regular probe button, check the task status after testing before resending anything.
 
-### ③ Link Your Local `blender.exe`
-1. Click the orange **`⚠ Blender`** pill on the top bar (or open **`⚙ Settings`** → **`🔍 Scan Common Install Paths`**).
-2. Select your local `blender.exe` (e.g. `C:\Program Files\Blender Foundation\Blender 5.2\blender.exe`).
+### Choose a provider for new images
 
----
+- Under **API / Relay Channels → Images & four views**, enable an HTTPS OpenAI Images or Gemini Image provider. You can also use a configured Codex or agy CLI with image generation.
+- For an API-only setup, start with one enabled image provider. Without an explicit order, the unified Master uses the first eligible, fully configured and enabled image API. If you see `PROVIDER_UNAVAILABLE`, check the protocol, HTTPS URL, key, model and enabled state.
+- With a local CLI configured, open **Dual-Track & Routing → Image generation order**, add providers in priority order and click **Save sessions & images**. This step also validates the Master CLI path. To use a CLI for images, add it explicitly.
+- The next provider can take over on a rate limit, exhausted quota or two consecutive HTTP 503 responses. Fix authorization or request errors at the source. Probes, image generation and cloud tasks can consume credits. Choose services you trust with your references and prompts.
 
-## 🚀 2. Your First 2D-to-3D Character in 5 Steps
+### Check the local 3D environment
 
-```mermaid
-flowchart LR
-    A["1. Pick Template & Upload Art"] --> B["2. Copy Prompt to Antigravity (Neon/Carbon)"]
-    B --> C["3. Auto-Aligned 4-Views Hot-Reload"]
-    C --> D["4. Run HD Mesh or Smart UV + Retexture"]
-    D --> E["5. Assemble in 3D Viewport & Export FBX/GLB/Blend"]
+1. Click **Blender** in the desktop top bar and select `blender.exe`. Return to **Dual-Track & Routing** and click **Recheck 3D Health**.
+2. Review Blender's bundled Python, the private vision pack, the RGBA sample and the isolation result. The current vision pack targets CPython 3.13 on Windows x64 (`cp313-win_amd64`). For a source build, run `node scripts/ensure-vision-pack.mjs` from the repository root to restore and verify the pack, then recheck.
+3. For a first run, enable **Confirm BOM & cost before production**. Enter a per-run fee cap if needed and click **Save Gate Policy**. Also check Tripo credits and actual charges with each provider.
+
+## 3. Build a desk lamp in 3D
+
+1. In the default **Unified Hybrid** graph, find **Unified Model Settings**. Set **Hard-surface coloring** to **Local Blender R2P + PBR**. Try three parts for this lamp, a shade, a support arm and a base. Leave face count, topology and score targets at their defaults.
+2. Open **Master AI** and send the request below. The toolbar's **Start Hybrid Build** sends a preset request that routes soft parts to Tripo and hard surfaces through Blender clay modeling and Tripo retexturing.
+
+   > Model the desk lamp in the source image. First list the shade, arm and base as separate parts. Keep the pivot on the arm and the opening in the base. Use local Blender coloring for hard surfaces. Wait for my approval before building.
+
+3. On the part breakdown (BOM) card, check the parts, processing routes and estimated cost. If the arm was classified as soft, change its route, click **Submit Route Draft** and review the new card. Stop here if you only want a plan. When ready, choose **Approve BOM & Start** or **Convert to Production & Start** for an analysis task.
+4. When a whole-model views card appears, compare the pivot height and base opening across front and side views. Ask for revisions if they disagree. In **Progress flow**, inspect each part and stage. Selecting an older version changes the preview only. To revise a part, wait for execution to stop, select an available checkpoint, enter a targeted request, choose **Rerun through** and click **Submit & rerun**. For example, “Keep the base and arm fixed. Shorten the shade and rerun through materials.”
+5. Follow the cards that appear for transforms, assembly and final generation. Once the checks pass, click **Verify & Publish to Project**. A **Snapshot Export** lets you inspect FBX and GLB files before acceptance. Complete the publication step separately.
+
+### When you need Tripo
+
+Sign in on the desktop **Tripo** tab and complete any verification shown there. Soft parts generally use four views for Tripo modeling. For hard surfaces, choose Tripo retexturing or use the pause card to switch to local Blender coloring. That switch applies to hard-surface coloring only. Soft parts can still use Tripo.
+
+Manual Tripo nodes offer HD and Smart topology. To reuse an existing mesh, choose **Import Ready Model from Tripo**. Connect it to multiple Tripo UV and retexture nodes with different color references to create variants.
+
+### Align and export the assembled model
+
+- Check that generated parts connect to the assembly export node. Open **Merge Models**. Inspect seams from the front, side and top. **Clay** shows the silhouette clearly, and **Part ID** highlights intersections.
+- Select a part and press `W` to move, `E` to rotate or `R` to scale. Use the inspector for exact values. Set the lamp's target height to `0.45` meters and click **Fit Height & Ground**.
+- Choose PBR or Anime Cel-Toon, then click **Merge & Export Final Assets**. Blender packages FBX, GLB and Blend files in `*-assets.zip`. The desktop **File** menu lets you open or change the default export folder.
+
+## 4. Review the graph stage by stage
+
+Advanced nodes and 2.5D layering dispatch stages through a CLI. Configure working Master and Worker CLI profiles or check the local agy installation if no routes are set. These stages may still request a CLI when the unified Master uses an API.
+
+1. Choose **Advanced Nodes: Whole 6-Views → Auto-Split Audit**. Right-click a target node and select **Dispatch Node via Master AI**. Confirm the whole-model views, then review the parts list and adjust names or instructions as needed.
+2. Review versions on the part design node or upload your own paintover. Click **Confirm Part Design** to unlock downstream views. Use **Edit → All-Views Matrix** to compare front, left, right, back, top and bottom. Tripo takes the first four views. Use **File → Export Part Views** to save the images.
+3. Start with the individual clay meshes. When the clay fit stage is enabled, align the parts and confirm their fit before coloring and materials. With a mesh in place, try **Local UV & Color** and **Local Dual-Scale PBR**. Click **Score Locally** on the scoring node and inspect the diagnostic images to decide whether geometry or textures need another pass.
+
+For precise boundaries, start a separate **Mask-Guided Part Extraction** graph. Load a black-and-white mask or a multicolor ID map. Use the eyedropper to assign a color to each part and check the highlighted area before dispatching.
+
+## 5. Create a 2.5D avatar and layered PSD
+
+**Try the viewport first.** Open **2.5D Live2D** with WebGL2 support and load the built-in demo or drop in a compatible Kinetic2D ZIP. Try mouse tracking, offline MediaPipe face tracking or microphone lip sync. Allow camera or microphone access when needed. The viewport offers PNG, animated WebP, sprite sheets and WebM. Video encoding depends on runtime support.
+
+**Prepare the production tools.** Layer slicing, auditing and PSD packaging use Python 3.10 or later. For a source build, run these commands at the repository root.
+
+```powershell
+python -m pip install pillow numpy opencv-python-headless psd-tools
+python scripts/live2d/doctor.py --human
 ```
 
-### Step 1: Choose a Graph Template & Upload Concept Art
-- Use the **Template dropdown** on the top-left of the Node Canvas (switches immediately on selection):
-  - **Standard Character Split**: `Hairless Bare Head` + `Isolated Hair` + `Clothed Body` + `3-View Proportion Guide`.
-  - **Deluxe 6-Part Composite**: `Bare Head + Hair + Upper Outfit + Skirt/Boots + Wings + Main Weapon`.
-  - **Mask-Guided Part Extraction**: Extract intricate garments or accessories with pixel-exact Mask boundaries.
-  - **Standalone Prop / Weapon**: Single 90°-upright prop workflow.
-  - **🧩 Mod Templates**: e.g. the built-in **Chibi Blindbox 3-Piece Kit**.
-- **📏 High-Weight Parametric Head-to-Body Ratio**: Select an exact head-to-body ratio right on the top toolbar (`2.0H`, `2.5H Blindbox`, `3.0H Chibi`, `6.8H Anime`, `7.5H Tall`, or custom `1.5~9.5H`). MorphoGem auto-generates an orthographic head-unit ruler chart PNG for AI generation and syncs 3D head-vs-body scaling in the 3D Viewport!
-- **🎭 Mask-Driven Part Extraction & 🔍 4-Up Multi-View Lightbox**: Attach a B/W, alpha, or multi-color ID Mask (with built-in **`💧Pick` eyedropper**) via a **`🎭 Part Mask`** node or inline dropzone to auto-composite a `#00F0FF` contour guide. Click any view slot or **`🔍 Inspect All 4 Views`** to expand Front / Left / Right / Back side-by-side with pixel-alignment laser lines and a Magenta white-fringe backdrop!
+SciPy is optional for landmark fitting during head turns. The [2.5D pipeline guide](../skills/morphogem-live2d-25d/SKILL.md) describes the input formats.
 
-### Step 2: Copy AI Views Prompt & Paste into Antigravity (`Neon` / `Carbon`)
-1. Click **`✨ Copy AI Views Prompt`** on the canvas toolbar.
-2. Only the targeted view nodes and their upstream reference inputs enter **`🔒 Locked`** protection — **you can continue freely editing, adding, or wiring any other unrelated branches on the canvas while waiting!**
-3. Paste the copied prompt into **Google Antigravity (`Neon` / `Carbon`)**.
-4. Antigravity reads MorphoGem's 3 original orthographic skills, generates zero-perspective `front / left / right / back` RGBA PNGs, runs `align_views.py` to clear trapped white holes and lock `topY / bottomY` baselines, and **hot-reloads the finished views straight onto your canvas nodes while unlocking them automatically**!
+1. Create a project, select **2.5D Live2D Avatar & Cubism PSD** and upload the concept. Click **Dispatch Live2D** or choose **Dispatch Live2D Layers & Rig to Master AI** on the layers node. The **Dual Pipeline** template dispatches views and 2.5D together. Build the 3D meshes separately.
+2. Wait for the layers and rig to appear in the project. Click **Run Rig Audit** on the rig node, then try blinking, opening the mouth and turning the head in the viewport. Use Solo to isolate layers and inspect gaps around the eyelids or halos along the hair.
+3. Pick an export below. The demo is useful for exploring the viewport. PSD and VTS project exports require a rigged avatar in the active project.
 
-### Step 3: Run Tripo 3D Generation & Smart Mesh UV + Retexture
-Choose the ideal mesh pipeline per part:
-- **HD Model (`H3.5`, up to 5,000,000 faces)**: Best for intricate anime hair locks and detailed multi-layered outfits (`4K / 8K` textures + optional `Remove Baked Lighting`).
-- **Smart Mesh (`P2.0`, clean Quad ≤25k / Triangle ≤50k) + Smart UV & Retexture**:
-  - Switch any 3D node to **Smart Mesh** to unlock two built-in post-processing switches (enabled by default):
-    - **`☑ Unwrap Smart UV (clean low-poly UVs)`**
-    - **`☑ Auto 4-View Retexture (bake textures)`**
-  - **Multi-Skin / Modular Workflow**: You can also press **`Space`** (or drag out from a 3D node's `mesh` port) to add standalone **`🎨 UV Unwrap & Retexture`** nodes (`tripo_retexture`) — letting you bake multiple alternate colorways onto the exact same clean Quad mesh without regenerating geometry!
-- Click **`▶ Run Tripo 3D Nodes`** on the toolbar to execute all ready 3D & UV/Retexture nodes in topological order.
+| Goal | What to use |
+| --- | --- |
+| Continue editing in Cubism | **Export Cubism PSD** produces a grouped PSD and avatar assets. |
+| Use the avatar in VTube Studio | **Export VTS (.moc3 / PSD2Live)** prompts you to install or repair the separate PSD2Live compiler. You can import an official local archive with its original filename. Verification still needs an internet connection to fetch `SHA256SUMS.txt`. |
+| Deliver layers only | Choose **Export PSD2Live PSD Only**. Failed compilation can also fall back to this format. Inspect `vts_export_report.json` and the actual files. A ZIP without `.moc3` cannot go directly into VTube Studio. |
 
-### Step 4: Fine-Tune in the 3D Assembly Viewport & Merge Export
-1. Switch to **`🧍 3D Assembly Viewport`** in the center header bar.
-2. Use orthographic cameras (`Front / Right / Left / Back / Top`), toggle the translucent **Ref Guide** planes, fine-tune per-part Scale / Position / Rotation in the right inspector, enter your **Target Total Height (m)** (e.g. `1.60`) and click **`Fit Height & Ground`**.
-3. Choose **`PBR Standard Material`** or **`Anime Cel-Toon Material`**, then click **`📦 Merge & Export Final Assets (FBX + GLB + Blend)`**!
+## 6. Canvas controls and troubleshooting
 
----
+| Action | Shortcut or gesture |
+| --- | --- |
+| Add a node or branch | `Space` or `Shift+A`. Drag a port into empty space to list compatible nodes. |
+| Box select, add, subtract | Left-drag empty space. Hold `Shift` to add or `Ctrl` to subtract. |
+| Pan and zoom | Middle- or right-drag to pan. Scroll to zoom. |
+| Cut and delete | Hold `Alt` and left-drag across wires. Select unlocked nodes and press `Delete`, `Backspace` or `X`. |
+| Duplicate and move | `Shift+D` duplicates the selection. `G` moves it. `Esc` cancels. |
+| Focus and arrange | `F` focuses the selection, `Home` fits the graph, `L` arranges nodes and `H` toggles compact mode. |
+| Undo and redo | `Ctrl+Z` and `Ctrl+Y` |
 
-### Blender Agent flow and revision branches
-
-Select **Blender Agent** in Master AI, or use **Agent flow** on the node canvas to inspect the current project's local checkpoints. Pan and zoom without changing the scheduler. While the Agent runs this is read-only. Each stage of each component occupies one card. Use its arrows or version selector to browse the exact revision. The graph shows recorded BOM, whole views, part designs, part views, mesh stages, assembly, inspection and final output when available; skipped steps are not invented. Select a saved editable version, enter feedback, choose **Rerun through**, then **Submit & rerun**. Reassembling a single revised component retains the original sibling checkpoint IDs and transforms. Loose legacy references and published-only artifacts are read-only. A new Agent Goal run uses a separate script and verifies the requested downstream stages. Viewing a result does not select it for modeling. Inspections are read-only: choose their parent checkpoint to revise. Keep the project's `work/blender-agent` directory; an archive alone only provides previews of published versions.
-
-## ⌨️ 3. Blender-Style Node Canvas Shortcuts
-
-| Shortcut / Gesture | Action |
-| :--- | :--- |
-| **`Space`** or **`Shift + A`** | Open Quick-Add search palette (nodes, branches, Mod nodes) |
-| **Drag wire & drop on empty space** | Open context-filtered Quick-Add menu & auto-connect wire |
-| **`Alt + Left-Drag` across wires** | Knife Wire Cutter (slice one or multiple connections) |
-| **`Delete` / `Backspace` / `X`** | Delete selected unlocked nodes |
-| **`Shift + D`** | Clone selected nodes/branch into grab-move mode |
-| **`G`** | Grab free-move mode (`Click` to confirm, `Right-Click` / `Esc` to cancel) |
-| **`B`** or **`Shift + Left-Drag`** | Box-select multiple nodes |
-| **`F`** or **`Home`** | Frame selected nodes or fit entire graph |
-| **`Ctrl + Z`** / **`Ctrl + Y`** | Undo / Redo graph edits |
-
----
-
-## 🧩 4. `.mgmod` Community Mods & Safe Auto-Updates
-
-- **Install Mods**: Drag & drop any `.mgmod` file directly onto the Node Canvas (or place it inside `<InstallDir>/Mods/`).
-- **Create & Share Your Own Mod**: Click **`🧩 Mod`** → **Create & Pack Mod** to bundle your whole-graph template, selected custom branches, and custom AI craft rules (`prompt-rules.md`) into a single `.mgmod` file.
-- **Zero-Data-Loss Upgrades**: Clicking **`🔄 Check Updates`** (or installing a newer `MorphoGem-Setup-*.exe`) upgrades the app while keeping `<InstallDir>/Projects/`, `Exports/`, `Mods/`, and `userdata/` 100% intact.
+- **The task is waiting.** Return to Master AI and read the latest confirmation card. After four stalled attempts, select a suitable checkpoint or change strategy before resuming. Replacing the source image or proportions can trigger a request to replan.
+- **Nodes stayed locked after an interruption.** Check whether a task is still running. To end it, click **Stop**, then use **Stop & Unlock** on the canvas banner or right-click to unlock individual nodes.
+- **You want to reuse a layout.** In **Edit**, save the canvas or selection as a template, or save selected nodes as a branch preset. Use **Edit → Community Mods** to import or share `.mgmod` packages.

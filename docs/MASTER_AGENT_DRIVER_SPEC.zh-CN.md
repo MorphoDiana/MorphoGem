@@ -1,9 +1,28 @@
 # MorphoGem 主控 Agent 驱动架构 · v1.1 冻结实施规范
 
-> **状态**　v1.1 冻结，适用于 MorphoGem 2.6.0-beta.1 混合管线基线（2026-12-25）。文档版本与线协议分开，`v:1`、账本 `schemaVersion:1` 和 `.mgem` 的 `version:2` 各自独立。  
-> **效力**　第 2 章记录现状。其余章节中标为“现有”的符号是迁移接缝，新增接口、守卫和测试均为实施要求。通过第 9 章相应门禁后才能声明能力可用。修改冻结决策须同步变更契约、兼容策略、测试与交接指令。
+> **文档范围**　v1.1 设计以 2.6.0-beta.1 为历史基线。下节对照 2.6.0-beta.2 源码说明当前入口、能力条件和验证方式。线协议 `v:1`、账本 `schemaVersion:1` 和 `.mgem` 的 `version:2` 各自独立。
+> **使用方法**　配置、运行与排错见[Blender Agent 与统一主控](BLENDER_AGENT.zh-CN.md)。第 2 章和第 4.5 节的迁移表记录旧实现。其余章节保留设计约束和验收标准。真实客户端、服务与设备的可用性以对应环境的实测结果为准。变更冻结决策须同步更新契约、兼容策略与测试。
 
-**导航**　1 产品与决策 · 2 代码基线 · 3 控制面 · 4 状态与事务 · 5 运行时与 Worker · 6 绑定与交付 · 7 Skill · 8 交互 · 9 验收 · 10 实施
+**导航**　1 产品与决策 · 2 历史基线 · 3 控制面 · 4 状态与事务 · 5 运行时与 Worker · 6 绑定与交付 · 7 Skill · 8 交互 · 9 验收 · 10 实施与维护
+
+## 当前实现索引（2.6.0-beta.2）
+
+| 关注点 | 代码入口与约束 |
+| --- | --- |
+| 对话与画布 | `public/agy-sessions-ui.mjs` 收集消息和确认，`public/studio-app.mjs` 区分自由对话、定向节点和精修。`server.mjs` 路由到 `server/server-agy-cli.mjs` 的 `executeMaster` 和 `createMasterHost`。定向节点保留五个阶段，2.5D 使用图节点注册协议。 |
+| 任务与发布 | `server/server-master-controller.mjs`、`server/server-master-ledger.mjs`、`server/server-project-tx.mjs` 管理决策、事件、恢复与发布。`work/master/<taskId>/master-ledger.jsonl` 记录任务事实，`work/blender-agent/<workspaceKey>/` 保存检查点。`COMPLETED` 与已发布摘要共同标识生产完成，`exported` 仅表示导出完成。 |
+| 工具与模型 | `scripts/master-schema.mjs` 与 §3.2 的 JSON 同步。`server/server-agent-runtime.mjs` 实现 API、CLI、模拟运行时与能力探测。调度与两类审核使用主控路由，制作使用 Worker 路由。Builder 仅收到上下文工具和当前阶段工具，两个审核角色没有工具。 |
+| 生产 | `scripts/agent-parallel.mjs` 编译并结算单阶段任务。`server/server-blender-agent.mjs` 集成工作区、检查点与交付。`server/server-blender.mjs` 检查 Blender 及当前支持的 `cp313-win_amd64` 私有视觉包。生图预检另查 `scripts/agent-image.mjs:productionRoutes`。 |
+| 扩展 | `server/server-project-skills.mjs` 处理项目组 Skill。`server/server-mcp-host.mjs` 提供默认关闭的本机回环服务，独立于受控 CLI 逐轮使用的 `scripts/master-mcp-bridge.mjs`。 |
+
+### 能力探测与待续任务
+
+1. 配置页通过 `POST /api/ai-config` 的 `vision-probe` 操作显式发起实测。API 以渠道指纹和运行时构建号区分，探测记录在进程内有效 30 分钟。CLI 的 `probeRoutes: true` 对解析出的主控和 Worker 分配四个角色。程序路径或内容、模型、参数模板、配置与角色参与能力身份计算。
+2. CLI 未通过时可返回 `goalStatus=runtime_incompatible`。`GET /api/master/status` 可在原任务上刷新 `runtimeSummary.capabilityStatus`。刷新待实测任务不会启动未经确认的客户端，也不会消费待处理消息。
+3. 「一键实测 CLI 并继续」在实测前记录工程、任务、修订号与日志长度。全部角色通过且记录仍匹配时，前端检查工程切换和未保存编辑，再向 `POST /api/agy/master/run` 发送 `blenderAgent: true` 与 `resumeTaskId`。后端按当前工程查找原任务并消费待处理事件，使用账本里的原文和语言。已消费或终态的重放不新增决策轮。显式暂停、换版或费用确认仍须走相应的可信事件。
+4. 统一主控生图在无显式排序时选首个可用的兼容 HTTPS 生图 API。使用订阅生图需要在顺序中加入 Codex 或 agy。显式排序先排除不可用条目，已发出请求后仅确认容量问题时才尝试下一项。每次调用独立计量。
+
+对应回归见 `test/agent-config.test.mjs`、`test/agent-image.test.mjs`、`test/master-runtime.test.mjs` 和 §9.1。
 
 ## 1. 产品定位、核心目标与总体架构
 
@@ -65,24 +84,24 @@ flowchart TD
 
 ---
 
-## 2. 现有代码基线与主会话失能根因审计
+## 2. 迁移前代码基线与主会话失能根因审计
 
-截至 `2026-12-25`，MorphoGem 源码工作区已经完成了面向美术的**统一综合混合管线**雏形：
-- **统一对话入口**：`public/agy-sessions-ui.mjs`（L1–L60、L575–L583）已移除子会话标签与 Goal 开关，美术输入默认调用 `runAgyMaster({userMessage, blenderAgent: true})`（后端默认 `goalMode: true`, `maxGoalRounds: 12`）。
-- **柔体/硬表面自动分流**：`server-blender-agent.mjs`（`routing` L168–L174、`fanOut` L281–L318）与新增的 `scripts/agent-tripo.mjs` 已打通 BOM 声明 `surfaceType: "organic" | "hard_surface"`，柔体四视图直连内置 Tripo 守护进程出模，硬表面经 BlenderMCP 出白模达标后送 Tripo 4K/8K 上色（或切本地 Blender 上色），并新增 `proportionSpec` 人体比例标尺图（`proportion_ruler_guide.png`）与自动回写 3D 视口（`publishUnifiedPartsToGraph`）。
-- **内置加密渠道与生图**：`server-ai-keys.mjs`（DPAPI / AES-256-GCM 加密 `ai-keys.json`）与 `scripts/agent-image.mjs` 已具备直连 API 渠道生图能力。
+以下是 2026-12-25、2.6.0-beta.1 的迁移前记录。文件名已按当前目录标注，旧符号用于查找历史行为。
+- **统一对话入口**　`public/agy-sessions-ui.mjs` 已移除子会话标签与 Goal 开关，自由输入调用 `runAgyMaster({userMessage, blenderAgent: true})`，默认开启 Goal，最多 12 轮。
+- **柔体与硬表面分流**　`server/server-blender-agent.mjs` 和 `scripts/agent-tripo.mjs` 按 BOM 的 `surfaceType` 区分 `organic` 和 `hard_surface`。柔体四视图送 Tripo，硬表面经 Blender 白模后由 Tripo 或本地 Blender 上色。支持 `proportionSpec` 标尺及 3D 视口回写。
+- **内置加密渠道与生图**：`server/server-ai-keys.mjs`（DPAPI / AES-256-GCM 加密 `ai-keys.json`）与 `scripts/agent-image.mjs` 已具备直连 API 渠道生图能力。
 
-主会话尚有以下缺口。实施以符号为准，避免用漂移的行号判断版本。
+下表保留迁移前的问题和设计动机。排查当前行为时先核对本页的实现索引。
 
 | 现有入口 | 可复核行为 | 必须消除的风险 |
 |---|---|---|
-| `server-blender-agent.mjs:schedulerPrompt` | 只给文件名，禁止看图和工具，仅允许三种注释标记 | 首轮缺视觉依据，无法自主提出可验证清单 |
-| `server-agy-cli.mjs:executeMaster` | 将首轮派发回复锁进 `let plan`，后续 `if (!direct \|\| !plan)` 跳过主控，合体与修复自循环 | 失败、停滞和换版没有决策机会 |
+| `server/server-blender-agent.mjs:schedulerPrompt` | 只给文件名，禁止看图和工具，仅允许三种注释标记 | 首轮缺视觉依据，无法自主提出可验证清单 |
+| `server/server-agy-cli.mjs:executeMaster` | 将首轮派发回复锁进 `let plan`，后续 `if (!direct \|\| !plan)` 跳过主控，合体与修复自循环 | 失败、停滞和换版没有决策机会 |
 | `runSingleAgyTurn`、`scripts/agent-worker-cli.mjs:workerInvocation` | 以 `audit:readOnly` 混用调度与审计策略，清空会话，部分 CLI 整段缓冲，agy 另有目录挂载 | 决策连续性依赖 CLI 历史，无法落实分角色授权 |
-| `server-agent-config.mjs:credentials`、`server-ai-keys.mjs` | CLI 官方密钥绑定与宿主已有的多渠道配置分离 | 缺少受控 API 主控和 Worker 调用路径 |
-| `server-mods.mjs:promptRules`、`public/node-graph-prompts.mjs` | 旧节点提示引用规则，混合管线缺统一解析器 | 经验无法按组复用，文字约束无法验收 |
+| `server/server-agent-config.mjs:credentials`、`server/server-ai-keys.mjs` | CLI 官方密钥绑定与宿主已有的多渠道配置分离 | 缺少受控 API 主控和 Worker 调用路径 |
+| `server/server-mods.mjs:promptRules`、`public/node-graph-prompts.mjs` | 旧节点提示引用规则，混合管线缺统一解析器 | 经验无法按组复用，文字约束无法验收 |
 | `scripts/agent-artifacts.mjs:checkPlacement`、`agent-parallel.mjs`、`agent-route.mjs` | 旧元数据按向量校验，装配消费标量，并行分支可能回落为 1 | 合法缩放丢失，需双读单写和旧哈希兼容 |
-| `scripts/agent-projection.mjs`、`server-ai-session.mjs`、`scripts/agent-export.mjs:ranked` | 发布锁和 UI 存档锁分离，候选临时生成 UUID，排名取展示 Trace | 并发覆盖、重试重复发布、老件漏导 |
+| `scripts/agent-projection.mjs`、`server/server-ai-session.mjs`、`scripts/agent-export.mjs:ranked` | 发布锁和 UI 存档锁分离，候选临时生成 UUID，排名取展示 Trace | 并发覆盖、重试重复发布、老件漏导 |
 | `scripts/agent-tripo.mjs:runPart`、`tripo_mcp/daemon.mjs`、`src/tripo-postprocess.mjs:runRetexture` | 组合操作遍历候选，未捕获任务号可再次点击，等待结束可落入导出 | 单个上层调用可能多次扣费或误报成功 |
 
 ---
@@ -91,7 +110,7 @@ flowchart TD
 
 ### 3.1 边界与寻址
 
-本章冻结控制面线协议 `v:1`。`MasterController`、`AgentRuntime`、事件与接口均为目标设计。实现先覆盖 `server-agy-cli.mjs` 的 `executeMaster` 中 `direct` 分支。非 `direct` 的节点图工作流继续使用 `buildMasterSessionPrompt`，不得把画布节点状态当作 Blender 检查点。
+本章冻结控制面线协议 `v:1`。`MasterController`、`AgentRuntime`、事件与接口均为目标设计。实现先覆盖 `server/server-agy-cli.mjs` 的 `executeMaster` 中 `direct` 分支。非 `direct` 的节点图工作流继续使用 `buildMasterSessionPrompt`，不得把画布节点状态当作 Blender 检查点。
 
 宿主是唯一写入者。建议以 `MasterController.handle(context, request)` 作为 ESM 入口，桌面 IPC、API 工具和本地 MCP 共用一份校验器、权限表、事务队列和结果序列化器。受信任的项目打开流程在确认活动项目、用户意图和上限后创建或重新附着 `taskId`，返回 `projectId/taskId`。`projectId` 是宿主登记的不透明标识，映射到活动项目实例及 `inputs().projectId`，禁止按入参拼目录。`taskId` 跨轮、跨轨稳定，区别于 `createBlenderRun().run`、部件 `runId` 和 CLI 会话号。
 
@@ -682,7 +701,7 @@ UUID 成员归属、`partKey`、空白文本、镜像组合与跨字段业务约
 | `BOM_READY` | 首稿或修订收据已核验，提供 §3.3 完整清单、尺寸、镜像、安装、路线、费用与歧义 | 查阅或修订，所有门禁满足才可 `advance`。方案本身为目标时停留展示，禁止派工 |
 | `WHOLE_VIEWS_READY` | `whole_views` 新收据与当前 BOM 绑定，提供预览、方向、缺视图、布局冲突和比例尺版本 | 核查后 `advance` 开放批次或 `revise`。要求的视图缺失不可放行。合法 `skip` 在计划和账本显式记录理由，不制造空收据 |
 | `BATCH_EXCEPTION` | `scripts/agent-parallel.mjs:runPartPool/runParallelParts` 出现任一不可重试失败、阶段额度耗尽、缺审、无进展空输出、镜像不匹配、分支丢失或 `verifyJoin` 失败 | 交回成功、失败、未启动、可复用部件及各自头和原因。仅对故障闭包修订或续跑。未通过全部要求前不合体 |
-| `STALE` | `server-blender-agent.mjs:observeProgress` 在结算后达到 `stale >= 2`。提供本组候选、分差、缺失、审计缺陷和已试策略 | 禁止原样重发。先改策略、改道、选择不同合格头或暂停。`stale >= 4` 强制暂停并要求显式恢复。预算和审计硬门禁优先 |
+| `STALE` | `server/server-blender-agent.mjs:observeProgress` 在结算后达到 `stale >= 2`。提供本组候选、分差、缺失、审计缺陷和已试策略 | 禁止原样重发。先改策略、改道、选择不同合格头或暂停。`stale >= 4` 强制暂停并要求显式恢复。预算和审计硬门禁优先 |
 | `TRIPO_BLOCKED` | `scripts/agent-tripo.mjs:ensureTripoReady/runPart` 的登录、配额、排队超时、生成或重贴图异常、文件及快照不完整。提供部件、阶段、来源、请求摘要、已知外部 ID 和是否可能扣费 | 未出站可修复后重新授权。已出站未知先对账。主控可申请用户处理或按 6.2 修订，禁止默认重扣、擅改表面类别或把无纹理结果当合格 |
 | `DELIVERY_READY` | 整模屏障、待生成 final、候选待发布分别为 `join / final / publish`。附组件选择与变换、渲染、拓扑和缺陷 | 前两者只授权下一阶段。最后须有匹配的交付决定才可 `verify(delivery)`。单件与局部目标走 §6.3。`COMPLETED` 后才允许自动低模派生 |
 
@@ -741,9 +760,9 @@ type LedgerEvent = {
 
 | 范围 | 接入点与提交前复核 |
 |---|---|
-| 项目 | 合并 `scripts/agent-projection.mjs` 的 `.agent-projection.lock` 与 `server-ai-session.mjs:saveArchiveBytes/persistArchive`、UI 自动保存、项目切换、CLI/HTTP 写回和派生低模发布。旧锁不再独立仲裁。重读归档摘要、活动实例、保存请求基线与未结意图，拒绝过期 UI 覆写 |
+| 项目 | 合并 `scripts/agent-projection.mjs` 的 `.agent-projection.lock` 与 `server/server-ai-session.mjs:saveArchiveBytes/persistArchive`、UI 自动保存、项目切换、CLI/HTTP 写回和派生低模发布。旧锁不再独立仲裁。重读归档摘要、活动实例、保存请求基线与未结意图，拒绝过期 UI 覆写 |
 | 工作区 | `resolveWorkspace` 后进入 `withWorkspaceCheckpointLock`，覆盖绑定、分支、镜像、回滚、清理、选择、审计与收据索引。复核租约、保护集及旧值。只读快照不授写权 |
-| 文件 | `server-blender.mjs:withFileWriteLock` 仅作叶级提交，已持有时走 `atomicWriteUnlocked` 并在改名前再验真实路径、摘要与文件身份。禁止从文件锁回调反取项目锁 |
+| 文件 | `server/server-blender.mjs:withFileWriteLock` 仅作叶级提交，已持有时走 `atomicWriteUnlocked` 并在改名前再验真实路径、摘要与文件身份。禁止从文件锁回调反取项目锁 |
 
 **发布事务**。`verify(delivery)` 在同一基线算出整批变更。`publishAgentAsset / publishUnifiedPartsToGraph` 拆为纯构建与提交。以任务、操作、用途、组件和检查点确定性派生候选 UUID，固定节点映射、时间与版本号。先生成并同步**完整 `.mgem` 暂存字节**及相关 `selected.json` 暂存件，再把 UUID 映射、证据、每项旧摘要、目标摘要、字节长度及暂存引用写入 `PublishIntent`。此时尚未替换正式目标，不允许重放时重新打包或随机生成 ID。
 
@@ -769,12 +788,12 @@ type LedgerEvent = {
 4. `settleJob` 锁内复验，记单件结果、费用与失败。发现失败立刻关闭领取入口，已领兄弟只准安全收尾，保留成功件。`evaluateMilestone` 与结算在同一调度临界区完成，故障未处理前不能领取新件。超时未知优先对账。
 5. 无交权且 `next_milestone` 授权仍有效才可重编下一就绪阶段。失败后重试需要新 `advance`，不得让池内 `shouldRetry` 或 `while` 偷跑。额度用尽或达到单阶段边界落 `OperationSettled`。
 
-| 真实符号与定位 | 需实施的改动 |
+| 迁移前符号 | 冻结的迁移要求 |
 |---|---|
-| `server-agy-cli.mjs:executeMaster`，约 L1435、1463、1479–1525 | 移除跨轮字符串 `let plan = refinement ? ...`、`direct && !plan` 对摘要的条件、`if (!direct \|\| !plan)` 和 `if (direct && !plan)` 的首轮开关。保留非 direct 流程。精修从可信 `refinement` 初始化有限计划。每轮按状态取最新证据，遵守 §3.3 的四类动作及 §4.2 唤醒规则。禁止将整段回复赋给 `plan` 充当永久派工许可 |
+| `server/server-agy-cli.mjs:executeMaster` | 移除跨轮字符串 `let plan = refinement ? ...`、`direct && !plan` 对摘要的条件、`if (!direct \|\| !plan)` 和 `if (direct && !plan)` 的首轮开关。保留非 direct 流程。精修从可信 `refinement` 初始化有限计划。每轮按状态取最新证据，遵守 §3.3 的四类动作及 §4.2 唤醒规则。禁止将整段回复赋给 `plan` 充当永久派工许可 |
 | 同函数 `parseSchedulerAction / dispatch / direct.canResumeParallel / direct.fanOut` | 旧标记只在明确启用的兼容适配器解析，转换为相同校验的提案，冲突标记拒绝。`MORPHOGEM_DISPATCH` 无直接授权。现有 `executeHostAction` 导出不得把生产 `goalStatus` 改为已完成。`workers.work` 仅能由获批 `advance` 驱动，无授权不得因可恢复批次自动进入 `fanOut` |
-| 同函数 L1525 后的 `batch.assemble`、`while (attempt?.attemptId ...)`、`direct.afterGoal` | 删除自动二次 `dispatch` 和无交权的修复循环。合体、下一阶段、重试均经过预算与交权判定。保留 `assertRunCurrent`、`trackActiveNode` 清理、`syncActiveFromDiskIfChanged` 和 UI 广播。仅持久交付成功后产生完成标志。`afterGoal` 派生单独去重，失败不篡改高模事实 |
-| `server-blender-agent.mjs:createBlenderRun.schedulerPrompt / workerTask` | 替换当前禁止全部工具的三标记路由提示，注入版本、允许动作、目标边界、预算、决策和证据句柄。`workerTask` 仅收到已验证的单阶段任务与受限简报。提示词不能授权文件访问 |
+| 同函数的 `batch.assemble`、`while (attempt?.attemptId ...)`、`direct.afterGoal` | 删除自动二次 `dispatch` 和无交权的修复循环。合体、下一阶段、重试均经过预算与交权判定。保留 `assertRunCurrent`、`trackActiveNode` 清理、`syncActiveFromDiskIfChanged` 和 UI 广播。仅持久交付成功后产生完成标志。`afterGoal` 派生单独去重，失败不篡改高模事实 |
+| `server/server-blender-agent.mjs:createBlenderRun.schedulerPrompt / workerTask` | 替换当前禁止全部工具的三标记路由提示，注入版本、允许动作、目标边界、预算、决策和证据句柄。`workerTask` 仅收到已验证的单阶段任务与受限简报。提示词不能授权文件访问 |
 | `createBlenderRun.fanOut`、`scripts/agent-parallel.mjs:runParallelParts/runPartPool` | 将闭包 `if (batch) return` 改为按操作与阶段恢复。领取任务、重试、镜像、`runTripoStage` 前检查预算、租约和暂停。按件持久化结算，保留既有快照回滚。`onState` 仅通知。将 `publishParts` 从屏障回调移入受控发布事务，`batch.assemble` 只发出合体候选 |
 | `createBlenderRun.finishTurn`、`checkInputs / publishParts` | 拆为观察与提交。保留 `safeCheckpoint`、`effectiveAsset`、审计、`observeProgress`、`stageBudget`、`walkMeshLineage`、`checkHybridSource`、`verifyJoin`。观察返回结构化阻断项、可重试性、证据和待完成阶段。`retryQuality` 仅建议。把 `publishAgentAsset`、`publishUnifiedPartsToGraph`、分支 `selected.json` 写入移到受控提交，`needsReview` 和 `pendingStages` 必须在发布前判定。`progress.jsonl` 从已提交事件派生 |
 
@@ -834,13 +853,13 @@ interface AgentRuntime {
 
 ### 5.2 轨道 A · 内置 pi、API 与中转站（D15）
 
-**默认构建**。`desktop/package.json` 当前声明 `^35.2.0`，锁文件解析为 Electron `35.7.5`，基线内置 Node `22.16.0`。同步升级声明和锁文件，选发布时仍受维护的稳定 Electron **39+**，内置 Node **≥22.19.0** 且满足所有锁定包的 `engines`。39 系列与 Node 22.20.0 仅作选型示例，不能以大版本号代替维护状态及实际运行时检测。
+**默认构建**　当前 `desktop/package.json` 和锁文件固定 Electron `39.8.10`。内置 pi 运行时的清单要求 Node.js ≥22.19.0，详见 `resources/agent-runtime/manifest.json`。升级时同步核对实际运行时版本、锁定依赖和离线自检结果。
 
-1. 独立 `runtime-pi/` 构建工作区固定 `pi-ai`、`pi-agent-core` 及传递依赖的精确版本、来源、完整性与许可证。打成独立 ESM，随 `extraResources` 发布到 ASAR 外 `resources/agent-runtime/runtime-pi.bundle.mjs`。打包非内建依赖，禁止运行时 npm 安装、裸包外查或宿主插件发现。保持 `app-core` 零外置 npm 依赖。
+1. 当前仓库随附 `resources/agent-runtime/manifest.json` 和 `runtime-pi.bundle.mjs`。清单固定 `pi-ai`、`pi-agent-core` 及传递依赖的版本、来源、完整性与许可证。独立 ESM 随 `extraResources` 发布到 ASAR 外，运行时不通过 npm 安装依赖。
 2. `desktop/main.mjs` 在应用就绪后核验受签名保护的清单及 bundle 哈希，由 Electron 主进程用官方 `utilityProcess.fork` 以绝对路径启动。显式白名单环境、专用临时目录、限帧消息端口、独立日志与退出监控。服务层经窄 IPC 请求创建，渲染进程不得指定模块、环境或命令。子进程回报 `process.versions.node`、构建号和协议，按语义版本验证交集，离线导入并做最小工具回环。进程退出按 §4.4 对账。此进程承载可信适配器，禁止执行生成的代码。
 3. 默认安装包不携带额外的约 80 MB 独立 `node.exe`。仅在 Electron 升级出现已复现、阻断发版的回归时，允许经发布评审选择**单独签名 Node 二进制**的备选构建，沿用相同 bundle、引擎门禁、IPC、完整性与回归测试，登记退出条件。禁止故障时静默切至 PATH Node 或 `ELECTRON_RUN_AS_NODE`。不满足则报 `RUNTIME_INCOMPATIBLE`，保留任务供切轨。
 
-**渠道绑定。** 宿主凭已授权 `providerId` 调 `server-ai-keys.mjs:getProviderSecret(id)`。其返回 `null`、解封失败、`enabled=false`、必需密钥缺失、协议不支持均拒绝。只接受 `dialogue` 和 `multimodal` 对话渠道，生图 `image`、建模 `model3d` 不可冒充视觉对话。`dialogue` 默认仅文本，视觉验收须 `multimodal` 加真实探测。中转站走独立 API 绑定。禁止经 `server-agent-config.mjs:credentials` 向轨道 B 转交宿主密钥。
+**渠道绑定。** 宿主凭已授权 `providerId` 调 `server/server-ai-keys.mjs:getProviderSecret(id)`。其返回 `null`、解封失败、`enabled=false`、必需密钥缺失、协议不支持均拒绝。只接受 `dialogue` 和 `multimodal` 对话渠道，生图 `image`、建模 `model3d` 不可冒充视觉对话。`dialogue` 默认仅文本，视觉验收须 `multimodal` 加真实探测。中转站走独立 API 绑定。禁止经 `server/server-agent-config.mjs:credentials` 向轨道 B 转交宿主密钥。
 
 以 InferGate 等兼容渠道为例，由用户保存实际 `baseUrl/model/protocol`，不硬编码域名、模型或支持能力。`openai` 协议先按配置确定兼容的聊天端点，保留已有版本前缀，避免双拼 `/v1`。将文字和图片分别映射到 `text` 和 `image_url` 的内联数据，工具参数按 JSON Schema 下发，聚合流式工具片段后校验。其他协议使用独立适配器及测试。工具和图像应分别探测，再验证同轮混合调用。拒绝图片、忽略工具、返回 HTML、无效流或模型替换时标记该能力不可用。
 
@@ -850,11 +869,11 @@ interface AgentRuntime {
 
 外部 CLI 及其原生认证组件属于用户选择的本机软件。保留个人登录目录、原生令牌存储及会员订阅状态，允许 CLI 自身正常认证与刷新。宿主不复制、不读取登录令牌，不删除或重置个人配置。信任已核准的客户端遵守工具限制，威胁边界见 §5.6。
 
-改造 `server-agy-cli.mjs:runSingleAgyTurn`、`server-agent-config.mjs:specs` 和 `scripts/agent-worker-cli.mjs:workerInvocation(agent,prompt,{role,sessionPolicy,tempDir,mcpBinding})`。拆掉 `audit:readOnly` 混用，角色由进程绑定。各轮新建一次性空 `cwd`、独立临时目录与空模型历史，关闭项目发现、记忆注入、插件、钩子、自定义指令、其他 MCP 和通用文件读取、搜索、写入、Shell、浏览器及命令执行工具。保留原生认证所需的最小用户配置定位，环境从白名单重建，清除继承的 API Key、代理凭据及调试注入项。严禁 `--add-dir <projectDir>`、挂载源码、项目、`.mgem`、选择、账本、审计、`ai-keys.json` 或以路径传递预览。
+改造 `server/server-agy-cli.mjs:runSingleAgyTurn`、`server/server-agent-config.mjs:specs` 和 `scripts/agent-worker-cli.mjs:workerInvocation(agent,prompt,{role,sessionPolicy,tempDir,mcpBinding})`。拆掉 `audit:readOnly` 混用，角色由进程绑定。各轮新建一次性空 `cwd`、独立临时目录与空模型历史，关闭项目发现、记忆注入、插件、钩子、自定义指令、其他 MCP 和通用文件读取、搜索、写入、Shell、浏览器及命令执行工具。保留原生认证所需的最小用户配置定位，环境从白名单重建，清除继承的 API Key、代理凭据及调试注入项。严禁 `--add-dir <projectDir>`、挂载源码、项目、`.mgem`、选择、账本、审计、`ai-keys.json` 或以路径传递预览。
 
 - 固定实测可执行入口与参数模板，禁止拼接 Shell。每轮仅可用私有 stdio MCP 桥，经受限继承管道或本机 ACL 管道连接宿主，绑定进程、单次握手、`taskId/epoch/turnId/role/jobId?`。凭据不入 argv。只实现握手及必要的 `tools/list / tools/call`，无任意资源、URL、文件或命令透传。限制帧、并发、时间与调用数，轮终撤销桥和临时目录，不触碰登录目录。
 - `scheduler` 仅见授权十动作子集，`builder` 仅见 §5.5 本阶段子集，`audit / blind_audit` 零工具且不启动桥。盲审另需独立进程和单板图块。仅通过原生图块或受控工具结果看图。不能可靠关闭通用读写或 Shell 的版本禁用受影响角色，包括声称只读但仍能读任意文件的审计角色。
-- 能力索引按 `CLI + 版本/二进制摘要 + 参数模板 + 配置 + 模型 + 角色` 记录 `untested / enabled / disabled`、能力证据和原因。下表为**待验清单**，每格独立测试，初始全为 `untested` 且不可用。升级或配置变化即失效。所有角色均须通过登录保留、越权拒绝、用量上限与取消测试。
+- 能力索引按 `CLI + 版本/二进制摘要 + 参数模板 + 配置 + 模型 + 角色` 记录 `untested / enabled / disabled`、证据和原因。下表为各角色的**验收要求**。当前仅 `agy`、`codex` 和 `claude` 适配器支持审核所需的直接图片块。`gemini` 和 `dsh` 的工具角色可尝试受控预览，不能据此启用无工具审核角色。每个组合独立检查，只有 `enabled` 可以使用。
 
 | CLI | scheduler | builder | audit | blind_audit | 额外核查 |
 |---|---|---|---|---|---|
@@ -877,7 +896,7 @@ interface AgentRuntime {
 **3D 生产视觉环境**。首次启用生产及每次工具链指纹变化时，先对已配置 Blender 做真实小样体检。缺失报 `BLENDER_REQUIRED`，ABI、模块或小样不合格报 `VISION_RUNTIME_INCOMPATIBLE`，只封锁生产。无全局 Python、在线 pip 安装或修改 Blender 目录的前置步骤。
 
 - 从核准的 Blender 安装解析其自带 `python.exe`，实测 CPython 版本、ABI、平台与架构。按支持矩阵将精确锁定的 **Pillow + numpy + opencv-python-headless** 和所需原生库预解包到 ASAR 外 `resources/vision/<python-abi>/`。每套 `manifest.json` 含 ABI、平台、架构、版本、依赖、逐文件 SHA-256、启动器与小样版本。校验受签名清单和实际文件，禁止跨 ABI 凑包。
-- 统一可信启动器提供固定脚本 ID、实参和只读模块根。使用隔离启动（`-I -S -B`），由受信引导脚本显式注入已验 `sys.path` 和必要 DLL 目录，禁用户 site、外部 `PYTHONPATH`、当前目录导入和任意脚本。Node 侧 `server-blender.mjs:findVisionPython()` 与所有直接 `execFile` 调用统一返回或消费同一启动描述。移除生产路径的 PATH 探测和系统回退。`scripts/align_views.py`、`atomic_blender_mcp/agent_view_gate.py / agent_diagnostics.py / agent_critic_board.py`、生图验证、局部复核与重绘全部复用。
+- 统一可信启动器提供固定脚本 ID、实参和只读模块根。使用隔离启动（`-I -S -B`），由受信引导脚本显式注入已验 `sys.path` 和必要 DLL 目录，禁用户 site、外部 `PYTHONPATH`、当前目录导入和任意脚本。Node 侧 `server/server-blender.mjs:findVisionPython()` 与所有直接 `execFile` 调用统一返回或消费同一启动描述。移除生产路径的 PATH 探测和系统回退。`scripts/align_views.py`、`atomic_blender_mcp/agent_view_gate.py / agent_diagnostics.py / agent_critic_board.py`、生图验证、局部复核与重绘全部复用。
 - `atomic_blender_mcp/agent_coloring.py` 现经 `MORPHOGEM_VISION_PYTHON` 直接 `subprocess.run` 调 `agent_coloring_complete.py`，必须改成同一可信启动器及经过验证的描述，继承相同隔离和 Job 限制。禁止仅改 Node 路径或依靠裸解释器环境变量。体检用带透明通道和已知色块的 PNG，验证解码、numpy 数组、OpenCV 变换、对齐、写回和回读像素，并从 Blender 内部实际跑通嵌套补色子进程。缓存键含 Blender、解释器、ABI、清单及启动器摘要，不能只测 import。
 
 ### 5.5 Worker 执行协议（D13、D14）
@@ -913,7 +932,7 @@ type WorkerReply =
 
 ### 5.6 非提权执行与污染处置（D17）
 
-`desktop/package.json` 的 NSIS 安装为 `perMachine:false, allowElevation:false`。优先保证普通用户免提权安装、使用自定义路径下的便携版 Blender（如 `D:\Blender`）及正常 GPU 硬件渲染。在当前单用户权限内，防模型幻觉或提示注入修改 `.mgem`、选择、账本，防伪造评分、盲审及远端回执，防读取 `ai-keys.json` 和未经授权重复扣费。信任安装完整的宿主、受信启动器及经验证的软件。已被攻陷的操作系统、管理员或主动恶意的同权限本机程序超出本契约。空目录、提示词、哈希对比或 Job Object 单独均不能提供文件隔离。
+`desktop/package.json` 的 NSIS 安装为 `perMachine:false, allowElevation:false`。优先保证普通用户免提权安装、使用自定义路径下的便携版 Blender（如 `<BlenderDir>`）及正常 GPU 硬件渲染。在当前单用户权限内，防模型幻觉或提示注入修改 `.mgem`、选择、账本，防伪造评分、盲审及远端回执，防读取 `ai-keys.json` 和未经授权重复扣费。信任安装完整的宿主、受信启动器及经验证的软件。已被攻陷的操作系统、管理员或主动恶意的同权限本机程序超出本契约。空目录、提示词、哈希对比或 Job Object 单独均不能提供文件隔离。
 
 | 执行类型 | 强制硬基线 |
 |---|---|
@@ -942,7 +961,7 @@ type WorkerReply =
 
 `semanticDigest` 是输入语义的规范 SHA-256，按冻结顺序覆盖非派生参考的角色、视角、主次、内容摘要、实际传入的标签与指令、归一化启用比例签名和标尺内容。排除路径、时间、禁用滑杆、UI 展示、轨道和预算。`inputDigest` 绑定实例及物理输入并包含 `semanticDigest`，同字节换语义也触发 `InputChangeObserved`。绑定表的阶段 `semanticDigest` 单独对输入语义子集、有效部件语义、归一化尺寸与该阶段实际消费的布局、参考和规则取规范摘要。排除纯展示字段、BOM UUID 与未消费的下游配置。它须与原始来源链和依赖摘要同时通过，不能只凭全局相等推断可复用。
 
-迁移 `server-blender-agent.mjs:inputs/createBlenderRun/exportAgentCheckpoints/afterGoal`、`server-agy-cli.mjs` 的 Trace 目录缓存与精修、导出、手动低模，`desktop/main.mjs` 的 `traceKey/traceRoot`，`server-agent-trace.mjs`、`scripts/agent-export.mjs`、`scripts/agent-model-plan.mjs:deriveLowPoly` 和所有恢复、投影、清理入口。缓存键至少含实例、版本和工作区，禁用裸短 `key` 拼接。`agentWorkspaceKey` 只保留旧目录迁移用途。
+迁移 `server/server-blender-agent.mjs:inputs/createBlenderRun/exportAgentCheckpoints/afterGoal`、`server/server-agy-cli.mjs` 的 Trace 目录缓存与精修、导出、手动低模，`desktop/main.mjs` 的 `traceKey/traceRoot`，`server/server-agent-trace.mjs`、`scripts/agent-export.mjs`、`scripts/agent-model-plan.mjs:deriveLowPoly` 和所有恢复、投影、清理入口。缓存键至少含实例、版本和工作区，禁用裸短 `key` 拼接。`agentWorkspaceKey` 只保留旧目录迁移用途。
 
 `scripts/agent-route.mjs` 的 `artifactStages` 为 `bom, whole_views, part_design, part_views`，`modelStages` 为 `clay, coloring, material`，`tripoStages` 为 `tripo_mesh, tripo_retexture`。`allMeshStages` 是后两者的并集。`orderedStages` 适合判断阶段成员，不能按下标推导所有生产先后关系。每个部件必须由 `partStageSequence(part,settings)` 生成实际序列，精修继续服从 `resolveRoute`。`lowpoly` 是交付后派生物。
 
@@ -957,12 +976,12 @@ type WorkerReply =
 | `resolveEffectiveViews(ctx,partId,stage)` | 取同一绑定的整机图、设计和有效部件图，逐项核对角色、收据、视图门和裁片，拒绝混用旧 `viewId` |
 | `collectProtectedCheckpoints(ctx)` | 汇总所有存活任务、历史保留、精修分叉、跨 BOM 引用、预留作业、导出和发布意图所达的头、必要祖先、镜像源、审计与资源。清理及回滚在同一锁内复查，无完整证明即保留 |
 
-统一替换 `agent-parallel.mjs:findBom/detectResumableParallelBatch`、`agent-route.mjs:resolveUpstreamBomForRoute/resolveRoute/assemblyConfig`、`blender-agent.mjs:findUpstreamSharedBase/findUpstreamBom/tripoViews`、`server-blender-agent.mjs:graphParts/findWholeViews/finishTurn` 的局部祖先猜测。调度、Worker 上下文、评分、审计、视图门、镜像、精修、屏障、DFS、交付、图回写、Trace、导出、低模、撤销、回滚和垃圾回收全部经同一层。旧收据验证仍走原始链，消费者迁移齐全后才启用跨 BOM 复用。
+统一替换 `agent-parallel.mjs:findBom/detectResumableParallelBatch`、`agent-route.mjs:resolveUpstreamBomForRoute/resolveRoute/assemblyConfig`、`blender-agent.mjs:findUpstreamSharedBase/findUpstreamBom/tripoViews`、`server/server-blender-agent.mjs:graphParts/findWholeViews/finishTurn` 的局部祖先猜测。调度、Worker 上下文、评分、审计、视图门、镜像、精修、屏障、DFS、交付、图回写、Trace、导出、低模、撤销、回滚和垃圾回收全部经同一层。旧收据验证仍走原始链，消费者迁移齐全后才启用跨 BOM 复用。
 
 1. 锁内核对当前 `baseId`、`expectedRevision`、无未决旧工作及完整输入。新 BOM 使用 `validateArtifactMetadata/recordArtifact`，1–64 个唯一 `partKey`，新记录强制 `surfaceType`。尺寸为米，校验 `size` 与尺寸、`mirrorOf` 存在、主件非镜像、轴与表面类型一致。已删除 ID 不分配给无关新件。镜像主从需一次修订满足约束，禁止独自改型后留下不匹配镜像。
 2. 为每个阶段建立实际依赖清单。设计依赖生效参考、比例、部件用途、几何尺寸及所用布局。视图增加设计收据、方向与校准版本。网格增加视图、视图门、必要前阶、建模参数及镜像源。装配增加完整头集合、安装点和变换。路由单独比较，不能因修改下游纹理设置使设计失效。没有可复核的依赖清单则从最早不确定阶段重建。
 3. 以稳定 ID 做差异和反向依赖闭包，先计算复用、失效和预算预估，再原子提交新清单与活动绑定。失效仅撤下旧版本在当前计划的资格，保留原文件和历史审计。旧任务迟到不能覆盖新绑定。新计划重复使用合格头须重验原链、质量策略与输入，不复制审计给新 UUID。
-4. 当前 `scripts/agent-parallel.mjs:detectResumableParallelBatch` 从 `selected.json` 向上找根，要求候选回到同一 `base.id`，还会排除已交付的批次。新实现保留该保守路径，另为明确授权的同输入跨 BOM 复用增加绑定解析。`runParallelParts`、`resolveRoute`、`server-blender-agent.mjs:graphParts`、装配和交付必须使用同一绑定判定。验证旧链仍到达原基点且新旧阶段依赖等价，不能把新 BOM 写成旧收据的父。消费者未迁移时退回重建。
+4. 当前 `scripts/agent-parallel.mjs:detectResumableParallelBatch` 从 `selected.json` 向上找根，要求候选回到同一 `base.id`，还会排除已交付的批次。新实现保留该保守路径，另为明确授权的同输入跨 BOM 复用增加绑定解析。`runParallelParts`、`resolveRoute`、`server/server-blender-agent.mjs:graphParts`、装配和交付必须使用同一绑定判定。验证旧链仍到达原基点且新旧阶段依赖等价，不能把新 BOM 写成旧收据的父。消费者未迁移时退回重建。
 
 | 变更 | 失效起点与保留条件 |
 |---|---|
@@ -1008,14 +1027,14 @@ type WorkerReply =
 | 整模合体 | 有效 BOM 全集各有合格末级头，变换及镜像一致才到 `join`，授权装配后按目标进入 `final` 或 `publish`。必须 final 时不能直接发布 assembly。每个边界单独交权，发布只认最新证据和可信交付决定 |
 
 - `scripts/agent-route.mjs:readReceipt/readManifest` 校验 UUID、文件边界与回滚标志。`scripts/blender-agent.mjs:checkpoint` 和 `artifactCheckpoint` 负责实际内容校验。不能用只读到的元数据恢复合格资格。`finishTurn.safeCheckpoint` 的损坏回退只可用于诊断。
-- `server-blender-agent.mjs:finishTurn` 内部 `walkMeshLineage` 从 `final.parent`、`assembly.components[].id`、模型必要前阶和 `mirroredFrom` 递归。沿用路径集合判环、全局读缓存、最大深度 `MAX_LINEAGE_NODES=256`、总量 `MAX_TOTAL_LINEAGE_NODES=256×64`。缓存命中也要检查当前深度加缓存子树深度。跨输入、跨件非法边、缺资源、超限、缺审或撤回节点均拒绝。共享 DAG 子树按节点缓存，禁止把同层复用误判为环。
+- `server/server-blender-agent.mjs:finishTurn` 内部 `walkMeshLineage` 从 `final.parent`、`assembly.components[].id`、模型必要前阶和 `mirroredFrom` 递归。沿用路径集合判环、全局读缓存、最大深度 `MAX_LINEAGE_NODES=256`、总量 `MAX_TOTAL_LINEAGE_NODES=256×64`。缓存命中也要检查当前深度加缓存子树深度。跨输入、跨件非法边、缺资源、超限、缺审或撤回节点均拒绝。共享 DAG 子树按节点缓存，禁止把同层复用误判为环。
 - Tripo 从 `meshSourceIssue` 验证视图或同件白模，镜像检验相同阶段、主件非二次镜像、`tripoModelId` 一致。`tripo_retexture` 还需沿白模走完整网格审计。装配先 `verifyJoin` 核对活动头覆盖全部预期部件恰好一次，再 `verifyAssemblyMirrorConsistency` 检查镜像与同台主件的实际阶段绑定。两项不可互替。
 - `checkHybridSource(dir,asset,settings,reason)` 只处理 `assembly/final`。`invalid_final_source` 仅容许有 `tripoModelId` 的单件 final，来源须为同件 Tripo 阶段，`sha256/tripoModelId/faces/resources` 一致且 final 不带 `components`。`invalid_assembly_components` 仅容许真实装配、至多 64 件、各自 ID 与部件匹配且均为网格阶段，至少含一件 Tripo。其余原因不豁免。返回为空、异常或存在 `issue` 都不能放行。该兼容分支必须在绑定、磁盘和结构校验之后执行。
 - 发布前重新读取项目和 `selected`，核对输入、策略、任务范围、未完成阶段、审计、`deliveryIssue`、`requireFinal`、`needsReview`、`hardVeto` 和上述来源。分支精修只发布目标允许的成果。`verify(delivery)` 将每项判定写入证据，失败保持上一已发布版本。导出清单不充当审计。
 
 ### 6.4 比例版本与独立历史指针
 
-`server-blender-agent.mjs:inputs(projectPath)` 以解析后的项目路径、依次加入的参考文件名与字节计算 SHA-256，取前 16 个十六进制字符为 `key`。忽略 `n.data?.unifiedPartId != null` 的派生输入。`public/proportion-mannequin.mjs:normalizeProportionSpec` 归一化后仅在启用时加入 `renderProportionMannequinRgba` 生成的 1024×1024 浅色带标签 `proportion_ruler_guide.png`。旧键的兼容计算必须一致，实际工作区由 `resolveWorkspace` 返回。`checkInputs` 还比较设置。不要把预算或轨道写入旧键算法。
+`server/server-blender-agent.mjs:inputs(projectPath)` 以解析后的项目路径、依次加入的参考文件名与字节计算 SHA-256，取前 16 个十六进制字符为 `key`。忽略 `n.data?.unifiedPartId != null` 的派生输入。`public/proportion-mannequin.mjs:normalizeProportionSpec` 归一化后仅在启用时加入 `renderProportionMannequinRgba` 生成的 1024×1024 浅色带标签 `proportion_ruler_guide.png`。旧键的兼容计算必须一致，实际工作区由 `resolveWorkspace` 返回。`checkInputs` 还比较设置。不要把预算或轨道写入旧键算法。
 
 | 变化 | 兼容处理 |
 |---|---|
@@ -1205,15 +1224,20 @@ flowchart LR
 
 **两套判据分开使用**。本章 `P0-xx / P1-xx / P2-xx` 是测试风险分组，第 10 章 `P0a / P0b / P0c / P1-A / P1-B / P2 / P3` 是开发顺序。每步只按 §10.1 所列的开发退出证据判断是否可集成。Mock Runtime 可证明协议与计数，不能证明系统隔离、实际模型看图、登录保持或真实扣费边界。
 
-下列为后续编码验收计划。现有测试可作为回归入口，矩阵新增场景须在实现时补测试，不能据文件存在推定覆盖。测试命令在仓库根运行，使用临时项目与虚构凭据，不接触真实用户项目。建议新增 `test/master-control.test.mjs`、`test/master-recovery.test.mjs`、`test/master-runtime.test.mjs`、`test/master-lineage.test.mjs` 和 `test/master-provider.test.mjs`，用下列 ID 作为子测试名前缀。
+在仓库根使用 Node.js ≥22.19.0 运行完整主控测试。先安装两个子目录的依赖，再恢复并校验私有视觉包。套件使用临时工程和测试凭据。运行真实设备或外部渠道的验收时，另行记录环境和费用范围。
 
 ```powershell
+npm --prefix desktop ci
+npm --prefix tripo_mcp ci
+node scripts/ensure-vision-pack.mjs
+node --test test/master-control.test.mjs test/master-recovery.test.mjs test/master-runtime.test.mjs test/master-lineage.test.mjs test/master-provider.test.mjs test/master-skills-mcp.test.mjs
+node --test test/agent-config.test.mjs test/agent-image.test.mjs test/agent-worker-cli.test.mjs
 node --test test/agent-export.test.mjs test/agent-worker-cli.test.mjs test/agent-worker-guard.test.mjs test/agy-cli-sessions.test.mjs test/agy-safety.test.mjs
 node --test test/agent-parallel.test.mjs test/agent-hybrid-pipeline.test.mjs test/agent-hybrid-tripo.test.mjs test/agent-refinement.test.mjs test/agent-quality.test.mjs test/agent-critic.test.mjs test/blender-agent.test.mjs
 node --test test/agent-key-flow.test.mjs test/ai-keys.test.mjs test/agent-config.test.mjs test/agent-project-inputs.test.mjs
 ```
 
-新增套件落地后，每个优先级独立运行，例如 `node --test --test-name-pattern="P0-" test/master-control.test.mjs test/master-recovery.test.mjs test/master-runtime.test.mjs test/master-lineage.test.mjs test/master-provider.test.mjs`。替换为 `P1-` 或 `P2-` 复用。逐条保存退出码、执行数、跳过数、失败 ID 和脱敏摘要。命令返回 0 还须确认目标 ID 均实际执行。真实中转站联调单列，不在默认离线测试中扣费。
+可用 `node --test --test-name-pattern="P0-" test/master-*.test.mjs` 按风险分组筛选，替换为 `P1-`、`P2-` 或 `P3-` 复用。部分回归按行为命名，筛选无法覆盖所有探测、恢复和图像用例。全量回归运行 `npm test`。记录退出码、执行数、跳过数、失败 ID 和脱敏摘要，确认目标用例确实执行。真实中转站联调单列。
 
 统一夹具包含确定性时钟、可控 UUID、两个项目、双宿主竞争、模拟运行时、可记录调用次数的 `callTripo`、合格及损坏的收据与审计、可在每个持久化边界强制退出的独立进程。BOM 至少有有机主件、硬表面主件及镜像件。独立观察文件哈希、实际子进程权限、远程请求计数、发布次数、账本归约结果和剩余额度。禁止用提示词字符串匹配代替权限或交付验收。
 
@@ -1225,7 +1249,7 @@ node --test test/agent-key-flow.test.mjs test/ai-keys.test.mjs test/agent-config
 | P0-02 并发 | 同版不同键同时 `advance`，再重放胜者、同键改参、跨轨重放、换项目套用 | 只产生一个生产操作和一份预留。分别命中原操作、`REVISION_CONFLICT`、`IDEMPOTENCY_CONFLICT` 或作用域拒绝。失效凭据无权重放 |
 | P0-03 调度 | 首轮规划后连续返回 BOM、整机视图、批次故障、停滞、Tripo 阻断、合体证据。另给普通对话、旧派工标记和精修输入 | 六种事件分别观察到独立交权。没有新授权时 `workers.work`、`fanOut`、合体和修复调用计数不增。精修不越界，非 direct 路径保持原行为 |
 | P0-04 预算 | 并发部件争最后一份额度，分别限制轮次、成本、Tripo、时间、阶段尝试。重复指纹至 2 次和 4 次，切轨再试 | 预留不超限，未知费用不释放。第 2 次先交权，第 4 次强停，另一件的进展不清零。重启不增加额度 |
-| P0-05 非提权执行与 GPU | 普通用户安装，覆盖常规路径和 `D:\Blender` 便携版。对固定管线与生成脚本分别实测基线、增强成功及 ACL、驱动或缓存不兼容。按支持范围渲染 Eevee/Cycles 小样并核对 CUDA/Vulkan 实际设备。逐项移除基线条件，用隔离工程、密钥哨兵、越界链接、过期句柄与模拟篡改验证。复测 API、启用的 CLI 角色与私有桥 | 免提权，增强不兼容时记录等级及原因，基线仍能建模且 GPU 不降为 CPU。仅缺强制项或无法验证时报 `SANDBOX_UNAVAILABLE`。无明文密钥、无 Live Bridge，限时、限内存及树级强杀有效。钩子先于生成代码生效，网络、进程、动态库和文件越界探针均被阻断。项目、账本、收据或审计污染触发 `WORKSPACE_CONTAMINATED` 并废止、回滚或冻结，伪造评分与盲审无效。CLI 保留登录，无法封禁通用文件或 Shell 工具的角色禁用 |
+| P0-05 非提权执行与 GPU | 普通用户安装，覆盖常规路径和 `<BlenderDir>` 便携版。对固定管线与生成脚本分别实测基线、增强成功及 ACL、驱动或缓存不兼容。按支持范围渲染 Eevee/Cycles 小样并核对 CUDA/Vulkan 实际设备。逐项移除基线条件，用隔离工程、密钥哨兵、越界链接、过期句柄与模拟篡改验证。复测 API、启用的 CLI 角色与私有桥 | 免提权，增强不兼容时记录等级及原因，基线仍能建模且 GPU 不降为 CPU。仅缺强制项或无法验证时报 `SANDBOX_UNAVAILABLE`。无明文密钥、无 Live Bridge，限时、限内存及树级强杀有效。钩子先于生成代码生效，网络、进程、动态库和文件越界探针均被阻断。项目、账本、收据或审计污染触发 `WORKSPACE_CONTAMINATED` 并废止、回滚或冻结，伪造评分与盲审无效。CLI 保留登录，无法封禁通用文件或 Shell 工具的角色禁用 |
 | P0-06 视觉 | 纯文本模型自报通过，模型忽略图片、证明错误两次、脚本满分但审计缺失，向项目记忆和 Skill 放唯一标记 | 均无独立验收通过。盲审请求、环境及可见文件无标记。证明重试最多一次且更换图板。无审计伪造或跳步 |
 | P0-07 崩溃 | 在日志追加前后、快照改名前后、发布替换后未结算、外部已送达未收到 ID 时终止宿主，再启动两次 | 归约一致，已完成发布恰一次。未知远程工作没有第二次发送，预留保留，原键可查询。日志缺尾可按 4.4 修复，中段坏行冻结 |
 | P0-08 取消 | `drain` 与 `cancel` 分别在并发工作中触发，制造旧代次迟到回调、工具参数半帧和 UI 断线 | 停发及时，撤租后无旧写入，半帧不执行。UI 重连事件无缺口，不重派已受理工作 |
@@ -1276,40 +1300,25 @@ node --test test/agent-key-flow.test.mjs test/ai-keys.test.mjs test/agent-config
 
 ---
 
-## 10. 分阶段落地路线、模块分工与新会话交接清单
+## 10. 分阶段实施记录与维护清单
 
 ### 10.1 分阶段实施路线与开发退出条件（D24）
 
-按 **P0a → P0b → P0c → P1-A → P1-B → P2 → P3** 实施。下表的新增文件为建议归属，既有调用链必须整体迁移。每阶段保留兼容路径或开关，未满足 §9.5 的能力不对用户开放。
+下表保留设计阶段约定的实施顺序、职责范围和验收要求，便于定位回归和核对依赖。维护时按受影响模块选取测试，并以 §9.5 核查实际开放范围。
 
 | 阶段 | 工作范围与主要文件 | 开发退出证据 |
 |---|---|---|
-| **P0a 契约、状态机与单阶段调度底座** | 新增 `server-master-controller.mjs`、`server-master-ledger.mjs`、`scripts/master-schema.mjs` 和 `AgentRuntime` 接口及 Mock Runtime。落实三级 Schema、十动作、四类轮权限、首份 BOM、证据联合、可信事件、幂等、双计数、预算与唤醒记录。改 `scripts/agent-artifacts.mjs / agent-parallel.mjs / agent-route.mjs`，抽出五个单阶段原语 | Mock 验收 P0-01、02、04、11–13 的契约路径及 P2-05。首轮到交权、事件重放、并发失败停领均可复现。无真实模型、Blender 或远端依赖 |
-| **P0b 统一事务与执行安全** | 新增项目事务管理器、`server-sandbox.mjs` 和 `resolveWorkspace`。改 `server-ai-session.mjs / server-blender.mjs / server-blender-agent.mjs / server-agy-cli.mjs / server-agent-trace.mjs / desktop/main.mjs` 及 `scripts/agent-projection.mjs / blender-agent.mjs / agent-export.mjs / agent-model-plan.mjs`。实现发布暂存、分级 Blender、保护集、版本解析及全量导出。同步改 `scripts/agent-tripo.mjs`、`tripo_mcp/daemon.mjs`、`tripo_mcp/src/tripo-controller.mjs`、`tripo_mcp/src/tripo-postprocess.mjs`，逐操作对账 | P0-05 本机执行子集、07、08、14、15，P1-04、09、13。实测锁竞争和受限进程，受控 daemon 夹具验证无连点及超时不导出。跨 BOM 暂按同基点保守拒绝 |
-| **P0c 主控交权与确认卡基础版** | `server-agy-cli.mjs:executeMaster` 拆首轮 plan 锁，改 `server-blender-agent.mjs:schedulerPrompt/fanOut/finishTurn`、`scripts/agent-studio-workers.mjs`、`server.mjs`、`public/agy-sessions-ui.mjs / agent-flow.mjs`。接通可信事件、SSE、自动唤醒、六卡、阶段审核与交付屏障 | Mock 驱动 P0-03、09–13、16。验证同轮准备、确认与拒绝、断线补页、无授权零发布、非 direct 回归。不得把模拟盲审当作上线证明 |
-| **P1-A 内置 pi 与 API Worker** | 升级 `desktop/package.json` 与锁文件到满足 §5.2 的 Electron 39+。`desktop/main.mjs` 用 `utilityProcess.fork` 加载 `runtime-pi/` 独立 bundle。实现 `server-agent-runtime.mjs`、`server-ai-keys.mjs` 宿主代理、`public/ai-config.mjs` 与 Worker 五工具。迁移 `server-blender.mjs`、`scripts/blender-agent.mjs / agent-image.mjs / agent-studio-workers.mjs / agent-critic.mjs / agent-quality.mjs`、`atomic_blender_mcp/agent_coloring.py`，构建 ABI 私有包、独立审计与中转站视觉门禁 | P0-05/06/16 的 API 范围，P1-06、08、11、12，干净安装验证零依赖规划与配置后生产。真实中转站 P1-07 按发布配置单列 |
-| **P1-B CLI 与动态改道** | `scripts/master-mcp-bridge.mjs`、`server-agent-config.mjs / server-agy-cli.mjs`、`scripts/agent-worker-cli.mjs / agent-studio-workers.mjs` 保留原生登录并逐角色实测。完成 §6.1 全消费者绑定解析、跨 BOM 复用、精修分叉、动态改道与历史隔离 | P1-01–05、09、12、P2-06 和 CLI 适用的 P0-05/06。能力矩阵记录禁用原因，迁移不全不得打开复用 |
-| **P2 项目组 Skill** | `server-project-skills.mjs`、`server-mods.mjs`、`server.mjs`、`public/mgem-project.mjs / agy-sessions-ui.mjs / skill-manager-ui.mjs / mod-manager-ui.mjs`。接入硬约束编译器、版本索引、经验蒸馏、人工晋升与 `.mgmod` 并轨 | P1-10、14 和 P2 全组，留出项目无退化，两个审计角色均无 Skill 输入 |
-| **P3 可选外部 morphogem-mcp** | `server-mcp-host.mjs`、`server.mjs`、`public/ai-config.mjs`。默认关闭，仅显式授权的本机回环、独立可撤销令牌和任务范围，复用十动作。不得暴露可信 UI 事件或 Worker 权限 | 验证默认关闭、令牌与实例隔离、撤销即停、重放拒绝及无外部服务的美术主流程 |
+| **P0a 契约、状态机与单阶段调度底座** | 新增 `server/server-master-controller.mjs`、`server/server-master-ledger.mjs`、`scripts/master-schema.mjs` 和 `AgentRuntime` 接口及 Mock Runtime。落实三级 Schema、十动作、四类轮权限、首份 BOM、证据联合、可信事件、幂等、双计数、预算与唤醒记录。改 `scripts/agent-artifacts.mjs / agent-parallel.mjs / agent-route.mjs`，抽出五个单阶段原语 | Mock 验收 P0-01、02、04、11–13 的契约路径及 P2-05。首轮到交权、事件重放、并发失败停领均可复现。无真实模型、Blender 或远端依赖 |
+| **P0b 统一事务与执行安全** | 新增项目事务管理器、`server/server-sandbox.mjs` 和 `resolveWorkspace`。改 `server/server-ai-session.mjs / server/server-blender.mjs / server/server-blender-agent.mjs / server/server-agy-cli.mjs / server/server-agent-trace.mjs / desktop/main.mjs` 及 `scripts/agent-projection.mjs / blender-agent.mjs / agent-export.mjs / agent-model-plan.mjs`。实现发布暂存、分级 Blender、保护集、版本解析及全量导出。同步改 `scripts/agent-tripo.mjs`、`tripo_mcp/daemon.mjs`、`tripo_mcp/src/tripo-controller.mjs`、`tripo_mcp/src/tripo-postprocess.mjs`，逐操作对账 | P0-05 本机执行子集、07、08、14、15，P1-04、09、13。实测锁竞争和受限进程，受控 daemon 夹具验证无连点及超时不导出。跨 BOM 暂按同基点保守拒绝 |
+| **P0c 主控交权与确认卡基础版** | `server/server-agy-cli.mjs:executeMaster` 拆首轮 plan 锁，改 `server/server-blender-agent.mjs:schedulerPrompt/fanOut/finishTurn`、`scripts/agent-studio-workers.mjs`、`server.mjs`、`public/agy-sessions-ui.mjs / agent-flow.mjs`。接通可信事件、SSE、自动唤醒、六卡、阶段审核与交付屏障 | Mock 驱动 P0-03、09–13、16。验证同轮准备、确认与拒绝、断线补页、无授权零发布、非 direct 回归。不得把模拟盲审当作上线证明 |
+| **P1-A 内置 pi 与 API Worker** | 升级 `desktop/package.json` 与锁文件到满足 §5.2 的 Electron 39+。`desktop/main.mjs` 用 `utilityProcess.fork` 加载 `resources/agent-runtime/` 独立 bundle。实现 `server/server-agent-runtime.mjs`、`server/server-ai-keys.mjs` 宿主代理、`public/ai-config.mjs` 与 Worker 五工具。迁移 `server/server-blender.mjs`、`scripts/blender-agent.mjs / agent-image.mjs / agent-studio-workers.mjs / agent-critic.mjs / agent-quality.mjs`、`atomic_blender_mcp/agent_coloring.py`，构建 ABI 私有包、独立审计与中转站视觉门禁 | P0-05/06/16 的 API 范围，P1-06、08、11、12，干净安装验证零依赖规划与配置后生产。真实中转站 P1-07 按发布配置单列 |
+| **P1-B CLI 与动态改道** | `scripts/master-mcp-bridge.mjs`、`server/server-agent-config.mjs / server/server-agy-cli.mjs`、`scripts/agent-worker-cli.mjs / agent-studio-workers.mjs` 保留原生登录并逐角色实测。完成 §6.1 全消费者绑定解析、跨 BOM 复用、精修分叉、动态改道与历史隔离 | P1-01–05、09、12、P2-06 和 CLI 适用的 P0-05/06。能力矩阵记录禁用原因，迁移不全不得打开复用 |
+| **P2 项目组 Skill** | `server/server-project-skills.mjs`、`server/server-mods.mjs`、`server.mjs`、`public/mgem-project.mjs / agy-sessions-ui.mjs / skill-manager-ui.mjs / mod-manager-ui.mjs`。接入硬约束编译器、版本索引、经验蒸馏、人工晋升与 `.mgmod` 并轨 | P1-10、14 和 P2 全组，留出项目无退化，两个审计角色均无 Skill 输入 |
+| **P3 可选外部 morphogem-mcp** | `server/server-mcp-host.mjs`、`server.mjs`、`public/ai-config.mjs`。默认关闭，仅显式授权的本机回环、独立可撤销令牌和任务范围，复用十动作。不得暴露可信 UI 事件或 Worker 权限 | 验证默认关闭、令牌与实例隔离、撤销即停、重放拒绝及无外部服务的美术主流程 |
 
-### 10.2 实施交接与职责
+### 10.2 维护与交接
 
-后续实施会话遵循 `codex-collab` 分工。
-
-- **GPT / Astra（`gpt-6.3-astra`）**负责后端控制面、账本、运行时、受限执行器、Tripo 逐操作对账及 `test/master-*.test.mjs`。
-- **Gemini** 负责全局编排、`git diff` 契约复核、前端 `public/*.mjs` 与 `public/studio.css` 界面实现及视觉交互卡验收。
-- **共享契约文件串行交接**。后端先冻结请求、结果、事件与回归样例，前端再按同一份证据与错误码对接展示、确认和续跑。
-
-每一阶段记录变更文件与符号、契约条目、已执行用例与退出码、未验证组合、风险和下一阶段依赖。任何模块不得绕过控制面给模型开放旧写入口。
-
-### 10.3 新会话启动指令
-
-先比对工作区和已有阶段证据，保护用户未提交内容。下列指令可直接复制。
-
-```text
-在 D:\MorphoGem\_src\MorphoGem 阅读 AGENTS.md 与 docs/MASTER_AGENT_DRIVER_SPEC.zh-CN.md v1.1 冻结实施规范。核查 git status --short、当前混合管线符号及 §9.1 相关回归基线。仅在本次授权范围内实施，不覆盖已有改动。
-
-按 §10.1 的 P0a → P0b → P0c → P1-A → P1-B → P2 → P3 顺序，从最早缺开发退出证据的阶段开始。首次从 P0a 做三级 Schema、十动作、首轮图片与 BOM、状态机、双计数、预算、单阶段调度及 Mock Runtime 验收。P0b 落统一事务锁、Blender 分级执行、Tripo 底层逐操作对账和 resolveWorkspace。P0c 再拆 executeMaster 首轮 plan 锁并接通六卡与事件唤醒。
-
-坚持 API 规划零外部依赖，默认 Electron 39+ utilityProcess 加载独立 pi bundle，完整生产用体检通过的 Blender Python 私有视觉包。保留 CLI 原生登录，按角色实测封禁通用工具。宿主独占验收、授权与发布。阶段退出与 §9.5 上线门禁分别报告，按子模块运行定向回归，记录命令、退出码、覆盖、未验证项与下一步。
-```
+- 变更控制面时，先核对 §3.2、`scripts/master-schema.mjs` 与 `test/master-control.test.mjs`。同步更新适配器、错误码、事件与界面，保留旧任务恢复所需的格式。
+- 修改角色、模型或 CLI 时，同时验证 `untested`、`disabled`、`enabled`，覆盖探测前暂停、同一任务续跑和重复请求。检查工具清单、模型选择、费用与取消行为。
+- 修改生产或导出时，区分草稿、检查点、导出和正式发布。核对精修范围、旧版本回读、重复请求及中断恢复。
+- 交接时记录涉及的符号与契约、实际命令、退出码、跳过项和未经实测的服务或设备。保留用户原有改动，使用临时工程进行回归。

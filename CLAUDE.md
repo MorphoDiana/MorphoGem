@@ -1,17 +1,14 @@
-# MorphoGem — Claude Code & Cross-Agent Entrypoint
+# MorphoGem · Claude Code and cross-agent entry point
 
-Welcome to **MorphoGem** (MIT Open-Source Node-Based 2D-to-3D Character & Prop Studio).
-Supported UI and prompt languages: **Simplified Chinese (`zh-CN`)** and **English (`en`)**.
+Read [AGENTS.md](AGENTS.md) first. Match the user's language, Simplified Chinese (`zh-CN`) or English (`en`). Preserve project archives, adjacent `work/` data and unrelated edits.
 
-Before processing a user's MorphoGem prompt, read in order:
+| Task | Start here |
+| --- | --- |
+| Configure the assistant, test CLI roles or resume a pending request | [Blender Agent 与统一主控](docs/BLENDER_AGENT.zh-CN.md) |
+| Change Master tools, approval, runtime or recovery | [Frozen protocol and current implementation notes](docs/MASTER_AGENT_DRIVER_SPEC.zh-CN.md) and `test/master-*.test.mjs` |
+| Work on selected graph nodes | Follow the node-specific skills in [AGENTS.md](AGENTS.md). Use [session sync](scripts/mgem-session.mjs) only when given a session request and [graph registration](scripts/node-graph-cli.mjs) for the assigned project. |
+| Model and review Blender parts | [Blender modeling](skills/morphogem-blender-mcp-modeling/SKILL.md) and [Tripo integration](tripo_mcp/README.md) |
+| Build a 2.5D avatar | [Live2D layers, rig and export](skills/morphogem-live2d-25d/SKILL.md) |
+| Run or test from source | [Development README](README.md), [中文教程](docs/TUTORIAL.zh-CN.md) and [English tutorial](docs/TUTORIAL.en.md) |
 
-1. **[Global Agent Workflow Guide (`AGENTS.md`)](AGENTS.md)** — `.mgem` archive contract, granular node lock lifecycle, and CLI workflow.
-2. **Core MorphoGem Skills**:
-   - [`skills/morphogem-orthographic-views/SKILL.md`](skills/morphogem-orthographic-views/SKILL.md) — Orthographic multi-view projection, mirror geometry, and 3D part isolation contracts.
-   - [`skills/morphogem-albedo-shading/SKILL.md`](skills/morphogem-albedo-shading/SKILL.md) — Pure albedo coloring, ambient flat lighting, and closed outer linework on pale garments.
-   - [`skills/morphogem-alpha-alignment/SKILL.md`](skills/morphogem-alpha-alignment/SKILL.md) — Interior white-pocket cutout hygiene, `scripts/align_views.py` pixel baseline lock, and `scripts/mgem-session.mjs` session protocol.
-3. **CLI & MCP Utilities**:
-   - Session sync & node lock control: [`scripts/mgem-session.mjs`](scripts/mgem-session.mjs)
-   - Node-Graph asset I/O: [`scripts/node-graph-cli.mjs`](scripts/node-graph-cli.mjs)
-   - Orthographic PNG alpha & baseline aligner: [`scripts/align_views.py`](scripts/align_views.py)
-   - Silent Tripo Studio MCP & CLI: [`tripo_mcp/README.md`](tripo_mcp/README.md)
+Claude Code is one of the local CLI adapters. The selected executable, model and role must pass the host's capability check. A general coding session has no authority to approve production, spend credits or publish a Master task.
