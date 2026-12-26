@@ -1,0 +1,8 @@
+# Python 3.11 test environment. Desktop vision wheels use their own manifest.
+numpy==2.4.1
+opencv-python-headless==4.13.0.90
+Pillow==12.1.0
+
+# Live2D pipeline exercises both PSD export and landmark-based morphing.
+psd-tools==1.29.0
+scipy==1.17.1

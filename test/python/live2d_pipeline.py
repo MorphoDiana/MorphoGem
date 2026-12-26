@@ -19,7 +19,7 @@ Verifies:
   4. Skill template JSON structural validation.
 
 Run:
-  python scripts/live2d/test_live2d_pipeline.py
+  python test/python/live2d_pipeline.py
 """
 
 from __future__ import annotations
@@ -36,9 +36,9 @@ import numpy as np
 from PIL import Image
 from psd_tools import PSDImage
 
-LIVE2D_DIR = Path(__file__).resolve().parent
-SCRIPTS_DIR = LIVE2D_DIR.parent
-REPO_ROOT = SCRIPTS_DIR.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+LIVE2D_DIR = SCRIPTS_DIR / "live2d"
 
 sys.path.insert(0, str(SCRIPTS_DIR))
 sys.path.insert(0, str(LIVE2D_DIR))

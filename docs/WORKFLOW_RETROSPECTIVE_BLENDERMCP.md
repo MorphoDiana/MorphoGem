@@ -1,6 +1,6 @@
 # MorphoGem × Auto_AI_Model 复杂硬表面多部件全流程实战复盘与加固说明
 
-> 本文档总结了在 12 部件 / 18 实例重装硬表面建筑资产（极地冰晶重装要塞）全流程生产与总装验证中暴露出的典型问题、底层工程根因以及本 PR 落地的具体修复方案。
+> 本文记录了极地冰晶重装要塞（12 部件、18 实例）的历史排错过程。当前操作步骤见[用户教程](TUTORIAL.zh-CN.md)和 [Blender Agent 指南](BLENDER_AGENT.zh-CN.md)。
 
 ---
 
@@ -39,7 +39,7 @@
 
 ### 6. 预览缓存键、打分 `.fbm` 纹理挂载、中文路径 I/O 与合体导出脚本缺陷
 - **现象**：
-  1. `server-blender.mjs` 的 `generatePreviewGlbFromBuffer` 仅以 FBX 的 `sha256` 命名缓存 `.glb`，更换/更新外部 PBR 贴图后仍会错误命中旧白模预览缓存；
+  1. `server/server-blender.mjs` 的 `generatePreviewGlbFromBuffer` 仅以 FBX 的 `sha256` 命名缓存 `.glb`，更换/更新外部 PBR 贴图后仍会错误命中旧白模预览缓存；
   2. `scripts/node-graph-cli.mjs` 的 `runScoreBlenderNode` 未同步创建 `<fbx_stem>.fbm` 贴图目录，部分 FBX 导入场景仅按 `.fbm` 相对路径查找贴图时易丢失材质；
   3. Windows 含中文工程目录（如中文角色名路径）下调用 OpenCV `cv2.imread`/`cv2.imwrite` 会静默失败并返回 `None`；
   4. `scripts/export-node-graph.py` 存在目标贴图已存在时自拷自抛 `shutil.SameFileError` 的漏洞，且 `placements` 仅支持单实例与单标量缩放。
@@ -61,11 +61,11 @@
 
 | 模块/文件 | 核心改动 | 对应验证 |
 | :--- | :--- | :--- |
-| `atomic_blender_mcp/pbr_map_generator.py`（新增） | 纯 NumPy + PIL/Blender 无 `cv2` 依赖的图像 I/O 与语义 PBR 四/五通道贴图生成 + 自发光大块伪影连通域过滤 | `scripts/test_blender_scorer.py` 单测通过 |
+| `atomic_blender_mcp/pbr_map_generator.py`（新增） | 纯 NumPy + PIL/Blender 无 `cv2` 依赖的图像 I/O 与语义 PBR 四/五通道贴图生成 + 自发光大块伪影连通域过滤 | `test/python/test_blender_scorer.py` 单测通过 |
 | `atomic_blender_mcp/lookdev_pipeline.py` | 零 `PIL`/`cv2` 逐纹素重心多视图投影、凹槽先填色后外扩、`apply_dual_scale_stylized_pbr` 自动贴图绑定、Blender 5.2 `_enable_nodes` | `test_headless_blender_asymmetric_left_right_render_and_coloring` + 无头 Material 冒烟通过 |
 | `atomic_blender_mcp/vector_defect_scorer.py` | Stage 3 `material` 模式 `5%-95%` 亮度对比度归一化 + 色度感知 `ΔE`（保持 `coloring` 严格校色不变） | 新增光影容错 vs 偏色拦截单测通过 |
 | `atomic_blender_mcp/blender_atomic_ops.py` | 兼容 Blender 5.2+ 的 `node_tree` / `use_nodes` 安全检查 | `py_compile` + 单测通过 |
-| `server-blender.mjs` | 新增并导出 `computePreviewCacheKey(sha256, resources)` 防止换贴图命中旧预览缓存 | `test/blender-mcp-pipeline.test.mjs` 新增单测通过 |
+| `server/server-blender.mjs` | 新增并导出 `computePreviewCacheKey(sha256, resources)` 防止换贴图命中旧预览缓存 | `test/blender-mcp-pipeline.test.mjs` 新增单测通过 |
 | `scripts/node-graph-cli.mjs` | `runScoreBlenderNode` 同步生成 `<fbx_stem>.fbm` 贴图目录 | `test/blender-mcp-pipeline.test.mjs` 通过 |
 | `scripts/export-node-graph.py` | 修复 `SameFileError`、支持三轴缩放与多实例独立网格导出、兼容 Blender 5.2 节点 API | `py_compile` 通过 |
 | `skills/`（3 份规范）& `test/` / `scripts/` | 沉淀全流程经验至规范文档，隔离测试环境变量并补齐中文路径/PBR/缓存单测 | `npm test` + `unittest` 全绿 |

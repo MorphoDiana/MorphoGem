@@ -1,4 +1,4 @@
-"""Run with Python for NumPy tests or blender -b --factory-startup --python-exit-code 1 -P scripts/test_agent_coloring.py."""
+"""Run with Python for NumPy tests or blender -b --factory-startup --python-exit-code 1 -P test/python/test_agent_coloring.py."""
 import json
 from pathlib import Path
 import sys
@@ -7,16 +7,8 @@ import unittest
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'atomic_blender_mcp'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'atomic_blender_mcp'))
 import agent_coloring as coloring
-
-# On Windows Python ships a regular Lib/test package which shadows the repo's
-# namespace directory when unittest loads both modules by dotted name.
-if __name__ == 'scripts.test_agent_coloring':
-    import test
-    local_tests = str(Path(__file__).resolve().parents[1] / 'test')
-    if local_tests not in test.__path__:
-        test.__path__.append(local_tests)
 
 bpy = coloring.bpy
 if bpy is not None:
@@ -423,11 +415,23 @@ def check_oblique_camera(folder):
 if __name__ == '__main__' and bpy is None:
     unittest.main()
 elif __name__ == '__main__':
+    from unittest.mock import patch
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from vision_fixture import vision_launch
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ColoringTests)
     assert unittest.TextTestRunner().run(suite).wasSuccessful()
-    with tempfile.TemporaryDirectory() as tmp:
-        run(Path(tmp))
-        check_clay_cube(Path(tmp))
+
+    # These two fixtures check the NumPy fallback's exact height-band colors.
+    # Vision instead feathers occluded regions and shades hidden islands.
+    complete = coloring._complete_atlas
+    def numpy_complete(*args):
+        with patch.object(coloring, 'bpy', None):
+            return complete(*args)
+
+    with vision_launch(coloring), tempfile.TemporaryDirectory() as tmp:
+        with patch.object(coloring, '_complete_atlas', numpy_complete):
+            run(Path(tmp))
+            check_clay_cube(Path(tmp))
         check_registered_cube(Path(tmp))
         check_oblique_camera(Path(tmp))
     print('AGENT_COLOR_OK')

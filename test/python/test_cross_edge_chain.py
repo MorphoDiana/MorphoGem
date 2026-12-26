@@ -1,4 +1,4 @@
-"""blender -b --factory-startup --offline-mode --disable-autoexec --python-exit-code 1 -P scripts/test_cross_edge_chain.py"""
+"""blender -b --factory-startup --offline-mode --disable-autoexec --python-exit-code 1 -P test/python/test_cross_edge_chain.py"""
 import math
 from pathlib import Path
 import sys
@@ -19,7 +19,7 @@ if (not bpy.app.background or '--factory-startup' not in sys.argv or bpy.data.fi
 
 bpy.context.preferences.use_preferences_save = False
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'atomic_blender_mcp'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'atomic_blender_mcp'))
 import atomic_blender_addon as bridge
 import cross_edge_chain as standalone
 

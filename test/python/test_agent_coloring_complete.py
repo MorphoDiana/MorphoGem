@@ -1,5 +1,4 @@
 """Vision-only regression tests for UV completion."""
-import os
 from pathlib import Path
 import sys
 import unittest
@@ -7,9 +6,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'atomic_blender_mcp'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'atomic_blender_mcp'))
 import agent_coloring
 from agent_coloring_complete import complete_atlas
+from vision_fixture import vision_launch
 
 
 class CompletionTests(unittest.TestCase):
@@ -83,7 +83,7 @@ class CompletionTests(unittest.TestCase):
         np.testing.assert_allclose(out[self.down].mean(0), np.array([60, 85, 125])*.78, atol=2)
         self.assertGreater(out[self.down, 0].std(), .5)
         self.assertGreater(out[65, 88, 0], 100)
-        with patch.dict(os.environ, MORPHOGEM_VISION_PYTHON=sys.executable), \
+        with vision_launch(agent_coloring), \
              patch.object(agent_coloring, '_transfer_colors', side_effect=AssertionError):
             actual, transferred = agent_coloring._complete_atlas(*self.args())
         np.testing.assert_array_equal(actual, out)
@@ -115,7 +115,7 @@ class CompletionTests(unittest.TestCase):
         self.ids[self.down] = 1
         out = complete_atlas(*self.args())
         np.testing.assert_array_equal(out[60, 10], [39, 62, 78])
-        with patch.dict(os.environ, MORPHOGEM_VISION_PYTHON=''):
+        with patch.object(agent_coloring, 'bpy', None):
             fallback, _ = agent_coloring._complete_atlas(*self.args())
         np.testing.assert_array_equal(fallback[60, 10], [39, 62, 78])
 

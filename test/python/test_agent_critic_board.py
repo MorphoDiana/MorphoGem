@@ -8,7 +8,7 @@ import unittest
 
 from PIL import Image, PngImagePlugin
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from atomic_blender_mcp.agent_critic_board import build_critic_board
 

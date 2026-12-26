@@ -14,7 +14,7 @@ try:
 except ModuleNotFoundError:
     raise unittest.SkipTest('Requires Blender Python')
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / 'atomic_blender_mcp'))
 import agent_assembly

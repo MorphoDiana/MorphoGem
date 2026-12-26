@@ -1,4 +1,4 @@
-"""Black-box tests: python -B scripts/test_agent_diagnostics.py."""
+"""Black-box tests: python -B test/python/test_agent_diagnostics.py."""
 import json
 import subprocess
 import sys
@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-CLI = Path(__file__).resolve().parents[1] / 'atomic_blender_mcp' / 'agent_diagnostics.py'
+CLI = Path(__file__).resolve().parents[2] / 'atomic_blender_mcp' / 'agent_diagnostics.py'
 sys.path.insert(0, str(CLI.parents[1]))
 from atomic_blender_mcp.agent_diagnostics import (
     _metric_check, _repair_deltas, _surface_evidence, _waiver_evidence, diagnose,

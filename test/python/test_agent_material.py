@@ -1,4 +1,4 @@
-"""Run in Blender: blender -b --factory-startup --python-exit-code 1 -P scripts/test_agent_material.py"""
+"""Run in Blender: blender -b --factory-startup --python-exit-code 1 -P test/python/test_agent_material.py"""
 import sys
 from pathlib import Path
 import unittest
@@ -6,7 +6,7 @@ try:
     import bpy
 except ModuleNotFoundError:
     raise unittest.SkipTest('Requires Blender Python')
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'atomic_blender_mcp'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'atomic_blender_mcp'))
 import lookdev_pipeline as pipeline
 
 

@@ -4,6 +4,8 @@ node_modules/
 __pycache__/
 **/__pycache__/
 *.pyc
+.venv/
+.pytest_cache/
 resources/vision/*/site-packages/
 
 # Built Desktop Binaries & Release Packages (NEVER commit .exe to Git — publish via GitHub Releases)
@@ -23,6 +25,12 @@ projects/
 Projects/
 Exports/
 Mods/
+/Recovery/
+/generated/
+/.codex-tmp/
+/.morphogem-ipc-v1-*/
+/mg parallel */
+/mg*.log
 tripo_mcp/.daemon-state.json
 tripo_mcp/downloads/
 .DS_Store

@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'atomic_blender_mcp'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'atomic_blender_mcp'))
 import agent_coloring_register as reg
 import agent_coloring as coloring
 import agent_geometry as geometry

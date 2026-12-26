@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 from PIL import Image, ImageDraw
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from atomic_blender_mcp.agent_view_gate import _compare, _features, evaluate_view_gate, apply_audit_demotions
 

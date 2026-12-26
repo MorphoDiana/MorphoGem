@@ -36,7 +36,7 @@
   export HOME="$t" USERPROFILE="$t" APPDATA="$t" LOCALAPPDATA="$t"
   export TEMP="$t" TMP="$t" TMPDIR="$t" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
   "$BLENDER_EXE" --background --factory-startup --offline-mode --disable-autoexec \
-    --python-exit-code 1 --python scripts/test_cross_edge_chain.py
+    --python-exit-code 1 --python test/python/test_cross_edge_chain.py
 )
 ```
 

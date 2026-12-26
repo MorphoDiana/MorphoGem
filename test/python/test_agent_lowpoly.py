@@ -1,4 +1,4 @@
-"""blender -b --factory-startup --disable-autoexec --python-exit-code 1 -P scripts/test_agent_lowpoly.py"""
+"""blender -b --factory-startup --disable-autoexec --python-exit-code 1 -P test/python/test_agent_lowpoly.py"""
 import json
 from pathlib import Path
 import shutil
@@ -12,7 +12,7 @@ try:
 except ModuleNotFoundError:
     raise unittest.SkipTest('Requires Blender Python (bpy)')
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'atomic_blender_mcp' / 'agent_lowpoly.py'
+SCRIPT = Path(__file__).resolve().parents[2] / 'atomic_blender_mcp' / 'agent_lowpoly.py'
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SCRIPT.parent))
 import bmesh

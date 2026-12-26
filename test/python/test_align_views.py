@@ -1,4 +1,4 @@
-"""Regression tests for scripts.align_views (run: python -m unittest discover -s scripts -p 'test_*.py')."""
+"""Regression tests for scripts.align_views (run: python -m unittest discover -s test/python -p 'test_*.py')."""
 import json
 import subprocess
 import sys
@@ -8,6 +8,8 @@ from pathlib import Path
 
 from PIL import Image
 
+SCRIPTS_DIR = Path(__file__).resolve().parents[2] / 'scripts'
+sys.path.insert(0, str(SCRIPTS_DIR))
 from align_views import split_sheet_2x2, align_orthographic_views, remove_white_background_and_pockets
 
 
@@ -31,7 +33,7 @@ class AlignViewsTests(unittest.TestCase):
                 separate.extend(['--'+name, f'{name}.png'])
             baseline = align_orthographic_views({k:v for k,v in parts.items() if k != 'iso'}, td, 200)
             for args in (['--sheet-2x2', 'sheet.png'], separate):
-                cmd = [sys.executable, '-B', str(Path(__file__).with_name('align_views.py').resolve()),
+                cmd = [sys.executable, '-B', str(SCRIPTS_DIR / 'align_views.py'),
                        '--out-dir', td, '--size', '200', *args]
                 aligned = json.loads(subprocess.check_output(cmd, cwd=td))['aligned']
                 self.assertEqual(set(aligned), set(parts))
@@ -102,7 +104,7 @@ class AlignViewsTests(unittest.TestCase):
             rgb.save(src)
 
             out_dir = root / 'out'
-            script = Path(__file__).resolve().parent / 'align_views.py'
+            script = SCRIPTS_DIR / 'align_views.py'
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -141,7 +143,7 @@ class AlignViewsTests(unittest.TestCase):
                 self.assertGreater(x1 - x0, y1 - y0)
 
     def test_six_view_orthographic_xz_scale_alignment(self):
-        script = Path(__file__).resolve().parent / 'align_views.py'
+        script = SCRIPTS_DIR / 'align_views.py'
         cases = [
             # (label, X_width, Y_height, Z_depth)
             ('wide_shield', 60, 120, 30),

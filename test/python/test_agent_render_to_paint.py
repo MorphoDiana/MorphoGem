@@ -10,17 +10,9 @@ import cv2
 import numpy as np
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'atomic_blender_mcp'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'atomic_blender_mcp'))
 import agent_coloring as coloring
 import agent_render_to_paint as r2p
-
-# On Windows the stdlib test package can shadow the repository's test/ namespace
-# when both suites are named in a single python -m unittest invocation.
-if __name__ == 'scripts.test_agent_render_to_paint':
-    import test
-    local_tests = str(Path(__file__).resolve().parents[1] / 'test')
-    if local_tests not in test.__path__:
-        test.__path__.append(local_tests)
 
 
 class RenderToPaintTests(unittest.TestCase):

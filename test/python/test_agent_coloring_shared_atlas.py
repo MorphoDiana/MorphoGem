@@ -1,5 +1,4 @@
 """Run in background Blender with --python-exit-code 1."""
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -7,7 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'atomic_blender_mcp'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'atomic_blender_mcp'))
 import agent_coloring as coloring
 
 
@@ -48,9 +47,8 @@ def check(folder):
                 np.testing.assert_allclose(sample(obj, Vector(normal)), np.array(color)*factor, atol=2)
         return stats
 
-    with patch.dict(os.environ, MORPHOGEM_VISION_PYTHON=''):
-        paint('first', [210, 155, 25])
-        paint('second', [40, 70, 110])
+    paint('first', [210, 155, 25])
+    paint('second', [40, 70, 110])
     # Registration uses scene order even when the projection list is reversed.
     scene = [o for o in bpy.context.scene.objects if o.type == 'MESH']
     ids = np.full((64, 128), scene.index(a)+1, np.int32)
@@ -63,9 +61,8 @@ def check(folder):
                                    192, pipeline.ORTHO_VIEW_DIRS, pipeline.project_norm_coords_to_view_uv,
                                    pipeline._load_rgba_u8, pipeline._save_rgb_u8)
     assert stats['rejected_bleed_texels'] == 0 and stats['projected_texels'] > 0, stats
-    if os.environ.get('MORPHOGEM_VISION_PYTHON'):
-        with patch.object(coloring, '_transfer_colors', side_effect=AssertionError('unexpected fallback')):
-            paint('vision', [70, 110, 155])
+    with patch.object(coloring, '_transfer_colors', side_effect=AssertionError('unexpected fallback')):
+        paint('vision', [70, 110, 155])
     original = b.active_material
     old_uv = [tuple(item.uv) for item in b.data.uv_layers.active.data]
     target_uv = [tuple(item.uv) for item in a.data.uv_layers.active.data]
@@ -94,5 +91,7 @@ def check(folder):
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as directory:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from vision_fixture import vision_launch
+    with vision_launch(coloring), tempfile.TemporaryDirectory() as directory:
         check(Path(directory))
