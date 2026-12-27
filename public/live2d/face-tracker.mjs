@@ -112,7 +112,6 @@ export function solveFaceParamsFromMediaPipe(matrixData, blendshapes, { mirror =
 }
 
 let cachedLandmarkerPromise = null;
-let cachedBackend = 'idle';
 
 async function loadOfflineMediaPipeLandmarker() {
   if (cachedLandmarkerPromise) return cachedLandmarkerPromise;
@@ -130,7 +129,6 @@ async function loadOfflineMediaPipeLandmarker() {
         outputFaceBlendshapes: true,
         outputFacialTransformationMatrixes: true,
       });
-      cachedBackend = 'mediapipe-gpu';
       return { landmarker: lm, backend: 'mediapipe-gpu' };
     } catch {
       const lm = await mp.FaceLandmarker.createFromOptions(fileset, {
@@ -143,7 +141,6 @@ async function loadOfflineMediaPipeLandmarker() {
         outputFaceBlendshapes: true,
         outputFacialTransformationMatrixes: true,
       });
-      cachedBackend = 'mediapipe-cpu';
       return { landmarker: lm, backend: 'mediapipe-cpu' };
     }
   })().catch(err => {
@@ -180,9 +177,21 @@ export class FaceTracker {
    * Start webcam face tracking.
    * Options: { videoEl?, mirror?, onStatus?, onSample? }
    */
-  async start({ videoEl = null, mirror = true, onStatus = null, onSample = null } = {}) {
+  async start(options = {}) {
     this.stop();
-    const session = ++this._session;
+    const session = this._session;
+    try {
+      return await this._startCamera(session, options);
+    } catch (err) {
+      // A late permission denial or play() rejection belongs to the old
+      // preview. Never clear a new stream attached to the same video element.
+      if (session !== this._session) return { backend: 'idle' };
+      this.stop();
+      throw err;
+    }
+  }
+
+  async _startCamera(session, { videoEl = null, mirror = true, onStatus = null, onSample = null }) {
     this.mirror = mirror;
     this._lastVideoTime = -1;
     this._skinBaseline = null;
@@ -193,6 +202,7 @@ export class FaceTracker {
     }
 
     onStatus?.({ state: 'loading', backend: 'loading', message: 'Initializing webcam & offline MediaPipe model...' });
+    if (session !== this._session) return { backend: 'idle' };
 
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
@@ -204,35 +214,33 @@ export class FaceTracker {
       return { backend: 'idle' };
     }
 
+    // stop() must be able to release the device while playback is pending.
+    this._stream = stream;
     const video = videoEl || document.createElement('video');
+    this._video = video;
     video.playsInline = true;
     video.muted = true;
     video.autoplay = true;
     video.srcObject = stream;
     await video.play();
 
-    if (session !== this._session) {
-      stream.getTracks().forEach(t => t.stop());
-      video.srcObject = null;
-      return { backend: 'idle' };
-    }
-
-    this._stream = stream;
-    this._video = video;
+    if (session !== this._session) return { backend: 'idle' };
 
     // Try offline MediaPipe Face Landmarker first; degrade gracefully if WASM/WebGL fails
-    try {
-      const { landmarker, backend } = await loadOfflineMediaPipeLandmarker();
-      if (session !== this._session) return { backend: 'idle' };
+    let model, loadError;
+    try { model = await loadOfflineMediaPipeLandmarker(); }
+    catch (err) { loadError = err; }
+    if (session !== this._session) return { backend: 'idle' };
+    if (model) {
+      const { landmarker, backend } = model;
       this._landmarker = landmarker;
       this.backend = backend;
       this.statusMessage = backend === 'mediapipe-gpu'
         ? 'Offline MediaPipe Face Landmarker (GPU)'
         : 'Offline MediaPipe Face Landmarker (CPU)';
       onStatus?.({ state: 'ready', backend, message: this.statusMessage });
-    } catch (err) {
-      console.warn('[MorphoGem FaceTracker] Offline MediaPipe load failed, using lightweight skin-centroid fallback:', err);
-      if (session !== this._session) return { backend: 'idle' };
+    } else {
+      console.warn('[MorphoGem FaceTracker] Offline MediaPipe load failed, using lightweight skin-centroid fallback:', loadError);
       this._landmarker = null;
       this.backend = 'fallback-skin';
       this._skinCanvas = document.createElement('canvas');
@@ -240,9 +248,10 @@ export class FaceTracker {
       this._skinCanvas.height = 72;
       this._skinCtx = this._skinCanvas.getContext('2d', { willReadFrequently: true });
       this.statusMessage = 'Fallback skin-centroid tracker (WASM unavailable)';
-      onStatus?.({ state: 'fallback', backend: 'fallback-skin', message: this.statusMessage, error: err });
+      onStatus?.({ state: 'fallback', backend: 'fallback-skin', message: this.statusMessage, error: loadError });
     }
 
+    if (session !== this._session) return { backend: 'idle' };
     this.active = true;
     let lastTs = performance.now();
 
@@ -265,7 +274,7 @@ export class FaceTracker {
         }
       }
 
-      this._raf = requestAnimationFrame(loop);
+      if (session === this._session) this._raf = requestAnimationFrame(loop);
     };
     this._raf = requestAnimationFrame(loop);
 
@@ -406,20 +415,16 @@ export class FaceTracker {
       cancelAnimationFrame(this._raf);
       this._raf = 0;
     }
-    if (this._stream) {
-      this._stream.getTracks().forEach(t => t.stop());
-      this._stream = null;
-    }
-    if (this._video) {
-      try {
-        this._video.pause();
-        this._video.srcObject = null;
-      } catch {
-        // ignore
-      }
-      this._video = null;
+    const stream = this._stream, video = this._video;
+    this._stream = this._video = this._landmarker = null;
+    this._skinCanvas = this._skinCtx = null;
+    stream?.getTracks().forEach(t => t.stop());
+    if (video && video.srcObject === stream) {
+      try { video.pause(); } catch { /* already detached */ }
+      video.srcObject = null;
     }
     this.backend = 'idle';
+    this.statusMessage = '';
     this._current = { ...DEFAULT_FACE_SAMPLE };
   }
 }

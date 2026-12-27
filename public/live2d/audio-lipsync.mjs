@@ -144,7 +144,16 @@ export class AudioLipSync {
   async startMic(onSample) {
     this.stop();
     const session = this._session;
+    try {
+      return await this._openMic(session, onSample);
+    } catch (err) {
+      if (session !== this._session) return false;
+      this.stop();
+      throw err;
+    }
+  }
 
+  async _openMic(session, onSample) {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Microphone API is unavailable in this browser or context.');
     }
@@ -155,19 +164,22 @@ export class AudioLipSync {
 
     if (session !== this._session) {
       stream.getTracks().forEach(t => t.stop());
-      return;
+      return false;
     }
 
+    // Own resources as soon as they exist so a failed setup or a mode
+    // change during resume() can release both the device and the context.
+    this._stream = stream;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     const context = new AudioCtx();
+    this._context = context;
     const analyser = context.createAnalyser();
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.35;
     context.createMediaStreamSource(stream).connect(analyser);
-    void context.resume();
+    await context.resume();
+    if (session !== this._session) return false;
 
-    this._stream = stream;
-    this._context = context;
     this._listener = onSample;
     this.mode = 'mic';
 
@@ -287,9 +299,10 @@ export class AudioLipSync {
       this._current.rms = clamp(rms, 0, 1);
 
       onSample?.(this.getLatestSample());
-      this._raf = requestAnimationFrame(loop);
+      if (session === this._session) this._raf = requestAnimationFrame(loop);
     };
     this._raf = requestAnimationFrame(loop);
+    return true;
   }
 
   /** Built-in synthetic AEIOU speech demo (works without any microphone) */
@@ -335,7 +348,7 @@ export class AudioLipSync {
       this._current.rms = clamp(targetOpen * 0.25, 0, 1);
 
       onSample?.(this.getLatestSample());
-      this._raf = requestAnimationFrame(loop);
+      if (session === this._session) this._raf = requestAnimationFrame(loop);
     };
     this._raf = requestAnimationFrame(loop);
   }

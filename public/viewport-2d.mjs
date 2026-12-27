@@ -1805,13 +1805,13 @@ export function initViewport2D(hooks = {}) {
       return;
     }
     try {
-      await lipSync.startMic(sample => {
+      const started = await lipSync.startMic(sample => {
         lipMeterFill.style.width = `${Math.round(clamp(sample.mouthOpenY * 100, 0, 100))}%`;
       });
+      if (!started || lipSync.getMode() !== 'mic') return;
       syncLipButtons();
       notify(tr('🎤 已开启麦克风实时元音口型 (AEIOU)', '🎤 Real-time microphone vowel lip-sync enabled'));
     } catch (err) {
-      lipSync.stop();
       syncLipButtons();
       notify(tr(`麦克风启动失败：${err.message || err}`, `Mic error: ${err.message || err}`), 4500);
     }
@@ -3399,14 +3399,7 @@ export function initViewport2D(hooks = {}) {
     setDeterministic(enabled) {
       deterministicMode = Boolean(enabled);
       if (deterministicMode) {
-        if (faceTracker.active) {
-          faceTracker.stop();
-          camPreview.hidden = true;
-        }
-        if (lipSync.isActive()) {
-          lipSync.stop();
-          syncLipButtons();
-        }
+        stopLiveInputs();
         lightFollowMouse = false;
         lightFollowMouseCb.checked = false;
         activeMotionId = null;
@@ -3569,6 +3562,14 @@ export function initViewport2D(hooks = {}) {
     window.__morphoLive2D = morphoLive2DApi;
   }
 
+  function stopLiveInputs() {
+    // A device may still be waiting on permission, playback or model setup.
+    faceTracker.stop();
+    camPreview.hidden = true;
+    lipSync.stop();
+    syncLipButtons();
+  }
+
   function pause() {
     if (paused) return;
     paused = true;
@@ -3576,19 +3577,12 @@ export function initViewport2D(hooks = {}) {
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
-    if (faceTracker.active) {
-      faceTracker.stop();
-      camPreview.hidden = true;
-      if (controlMode === 'camera') {
-        controlMode = 'mouse';
-        for (const btn of root.querySelectorAll('[data-ctrl-mode]')) {
-          btn.classList.toggle('active', btn.dataset.ctrlMode === 'mouse');
-        }
+    stopLiveInputs();
+    if (controlMode === 'camera') {
+      controlMode = 'mouse';
+      for (const btn of root.querySelectorAll('[data-ctrl-mode]')) {
+        btn.classList.toggle('active', btn.dataset.ctrlMode === 'mouse');
       }
-    }
-    if (lipSync.isActive()) {
-      lipSync.stop();
-      syncLipButtons();
     }
     if (obsCleanMode) {
       setObsCleanMode(false);
