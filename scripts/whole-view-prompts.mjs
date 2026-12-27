@@ -28,6 +28,7 @@ const visibility={
 };
 const purpose={
   artwork:'original artwork controls identity, palette, saturation, finishes and detail. Ignore its viewpoint, surroundings and shadows',
+  draft:'previous draft of this same view. Edit only the listed defects and their direct consequences. The specified projection, assembly and accepted views override errors in this draft',
   front:'approved generated FRONT locks width, height, X positions and Z levels',
   left:'approved LEFT locks depth, heights, thickness and front-to-rear offsets',
   right:'approved RIGHT locks depth, heights and opposite-side asymmetries',
@@ -164,6 +165,9 @@ export function wholePrompt({source,role,identity,description,references=[],stra
   guard(Object.hasOwn(orthoAxes,role),'INVALID_REQUEST','view_role');
   guard(references.length<=5 && references.every(r=>Object.hasOwn(purpose,r)),'INVALID_REQUEST','view_references');
   const {reproject,defects}=reviewFor(role,feedback);
+  const editing=references.includes('draft');
+  guard(!editing || (references[0]==='artwork' && references.indexOf('draft')===references.length-1 && feedback),
+    'INVALID_REQUEST','view_references');
   // A fresh camera solve must not inherit an unverified scene description
   // (e.g. extra components or a request to show a hidden rear surface).
   const shared=reproject?'':notes(identity),specific=reproject?'':notes(description,role);
@@ -171,17 +175,19 @@ export function wholePrompt({source,role,identity,description,references=[],stra
   const evidence=repairEvidence(role,[shared,specific,...defects.map(d=>d.target)].some(t=>t.includes(repair))?'':repair,defects);
   const head=[
     camera(role,source.dimensions),
+    editing && 'Edit Reference '+references.length+' as the working '+role+' view. Preserve every unaffected part, its mounting point, facing direction, outline, proportions and finish. Keep correct details from earlier edits.',
     reproject && reprojection(role),
-    'Render one isolated '+role+' view of the exact same physical object. Rotate only the camera. Preserve identical geometry, proportions, component count, mounts and levels. Never redesign, reposition, duplicate or mirror the object.',
+    editing ? 'Return one complete corrected '+role+' view. Use a single camera for the entire assembly. Correct any listed axis errors without turning other parts. Keep parallel features parallel and preserve intentional asymmetry.' :
+      'Render one isolated '+role+' view of the exact same physical object. Rotate only the camera. Preserve identical geometry, proportions, component count, mounts and levels. Never redesign, reposition, duplicate or mirror the object.',
     'Match the original artwork’s colors, saturation, materials, markings, surface finish and outline-free 3D rendering. Preserve volume under even studio lighting. No desaturation, black outlines or raised geometry for paint.',
     visibility[role],features(source,identity,role),
-    reproject && evidence,
+    (editing || reproject) && evidence,
     shared,
   ].filter(Boolean);
   const tail=[
     projection(source,role),
     specific && specific!==shared && specific,
-    !reproject && evidence,
+    !editing && !reproject && evidence,
     ...references.map((r,i)=>'Reference '+(i+1)+' — '+purpose[r]+'.'),
     'Center the entire uncropped object with a clear margin. Pure white #FFFFFF background, no ground plane, no cast shadows, no text, labels, borders or multiple panels.',
   ].filter(Boolean);

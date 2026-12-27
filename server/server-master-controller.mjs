@@ -76,6 +76,17 @@ function rejectedDraft(s) {
   if (op?.closed && op.jobs.length===1 && draftFailure(s,op.jobs[0])) return op.jobs[0];
 }
 
+// A draft rejected before its first checkpoint never reaches observeProgress.
+// Count one final verdict per production job, not each in-job correction. A
+// different view or a revised plan/input/anchor starts a fresh run.
+function recordDraftRejection(s,job,{view,issues}) {
+  const branch=s.branches[stageKey(job.partId,job.stage)];
+  const prev=branch.draftRejections;
+  const attempts=prev?.baseDigest===job.baseDigest && prev.view===view ? prev.attempts+1 : 1;
+  branch.draftRejections={baseDigest:job.baseDigest,view,attempts};
+  if (attempts>=3) return {view,issues,attempts};
+}
+
 // An old CLI builder could hit the image fee gate after claiming a job but
 // before dispatch. Keep the job, time and all usage charges. Release only
 // that production attempt, once, and never infer "unsent" from a timeout.
@@ -514,6 +525,7 @@ export function createMasterController(options) {
       stages:activeJobs.filter(j=>j.status==='running').map(({stage,kind,partId})=>({stage,kind,partId})),
       imageRequests:Object.values(s.externalEffects).filter(e=>
         /^image(?:_cli)?-\d+$/.test(e.step) && ['settled','failed'].includes(e.status)).length,
+      ...(s.state==='PAUSED' && s.pendingDecision?.evidence.draftStall && {draftStall:s.pendingDecision.evidence.draftStall}),
     } : null;
     let issue=null;
     if (overLimit) issue='task';
@@ -1168,6 +1180,8 @@ export function createMasterController(options) {
               proof===(s.pendingDecision?.evidenceDigest ?? s.inputDigest),'STALE_DECISION');
             if (event.uiDigest) guard(gateId===s.pauseGateId,'STALE_DECISION');
             guard(!exceedsWorkerLimits(s.meter) && !stageExhausted(s),'BUDGET_EXHAUSTED');
+            if (s.pendingDecision?.evidence.draftStall && rejectedDraft(s))
+              delete s.branches['root:whole_views'].draftRejections;
             s.pauseMode=null;
             s.pauseGateId=null;
             if (s.pauseBudgetIssue) {
@@ -1322,7 +1336,25 @@ export function createMasterController(options) {
       }
     }
     events.push({type:'OperationSettled',operationId:op.operationId,state:op.state});
-    return end.evidence ? handoff(tx,end.evidence,end.reasons,events,op.operationId) : {operationId:op.operationId};
+    // Stop at the actual rejection instead of creating an unclaimable job or
+    // endlessly repeating the same projection in continuous mode.
+    const job=op.jobs[0];
+    const review=autoAdvance && !s.pauseMode && !s.userGate && e?.kind==='BATCH_EXCEPTION' &&
+      op.jobs.length===1 && draftFailure(s,job);
+    const exhausted=review && repairBlock(s,job.stage,[job.partId]);
+    const stalled=review && !exhausted && recordDraftRejection(s,job,review);
+    if (stalled) {
+      e.draftStall=stalled;
+      end.reasons.push('NO_PROGRESS');
+    }
+    const wake=end.evidence ? handoff(tx,end.evidence,end.reasons,events,op.operationId) : {operationId:op.operationId};
+    if (stalled || exhausted) pause(s,'drain',events);
+    if (exhausted) {
+      s.pendingReasons=[job.errorCode,'BUDGET_EXHAUSTED'];
+      s.pauseBudgetIssue='stage';
+      s.pauseStageBudget={...exhausted,lastError:job.errorCode,view:review.view,area:review.issues[0]};
+    }
+    return wake;
   }
   async function claim(operationId,token) {
     return ledger.transaction(async tx=>{
@@ -1428,22 +1460,11 @@ export function createMasterController(options) {
       }
       const key=stageKey(job.partId,job.stage),branch=s.branches[key],g=s.progress[key];
       branch.headId=item.headId ?? null;
+      if (item.headId) delete branch.draftRejections;
       if (g) Object.assign(branch,{seen:g.seen,best:g.best,stale:g.stale});
       if (s.heads[item.headId]?.passed) branch.pending=[];
       if (result.comparison) (op.comparisons ??=[]).push(result.comparison);
       const events=[],wake=await finish(tx,op,events);
-      // Stop at the actual rejection instead of spending a scheduler turn
-      // on a strategy that cannot run or creating an unclaimable job.
-      const review=wake && autoAdvance && !s.pauseMode && !s.userGate && draftFailure(s,item);
-      if (review) {
-        const exhausted=repairBlock(s,item.stage,[item.partId]);
-        if (exhausted) {
-          pause(s,'drain',events);
-          s.pendingReasons=[item.errorCode,'BUDGET_EXHAUSTED'];
-          s.pauseBudgetIssue='stage';
-          s.pauseStageBudget={...exhausted,lastError:item.errorCode,view:review.view,area:review.issues[0]};
-        }
-      }
       commit('JobSettled',true,{operationId:op.operationId,jobId:job.jobId,wake},events);
       if (item.stale>=2) feedback(s,{stage:job.stage});
       return item;
@@ -2011,13 +2032,15 @@ export function createMasterController(options) {
       else if (wake) await ledger.consumeWake(wake.wakeId,turnId);
     }
   }
-  // Older hosts failed an image job before sending anything when a paid
-  // provider came first. Only an explicit resume may retry that exact case.
+  // Only a trusted resume tied to this exact decision may restart a stalled
+  // projection, a known unsent image job or a settled inspection timeout.
   function resumeImageJob(s,w,d) {
-    if (d.kind!=='BATCH_EXCEPTION' || d.requiresUser || d.reasons?.length!==1 ||
-        !w.eventId || !options.checkDispatch) return false;
+    if (d.kind!=='BATCH_EXCEPTION' || d.requiresUser || !w.eventId || !options.checkDispatch) return false;
     if (!Object.values(s.userApprovalRefs).some(a=>a.eventId===w.eventId && a.scope==='resume' &&
         a.option==='resume' && a.proof===d.evidenceDigest)) return false;
+    if (d.evidence.draftStall) return options.beforeClaim && repairDecision(s) && rejectedDraft(s) &&
+      !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status));
+    if (d.reasons?.length!==1) return false;
     const op=decisionOperation(s);
     if (!op?.closed || op.jobs.length!==1) return false;
     const [job]=op.jobs;

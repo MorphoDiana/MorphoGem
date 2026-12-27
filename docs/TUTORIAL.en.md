@@ -77,6 +77,8 @@ For 2D skeletal animation, select **Spine → Load lanternfish example → Gener
 3. Check the model, plugin and image routes. **No limit on production attempts or runtime** is selected by default. You can pause anytime. Clear the checkbox to set job and time limits. Metered charges and Tripo calls both default to zero. With zero Tripo calls, Blender models and colors every part locally. Set a separate Tripo allowance to permit uploads of images or models and use of Tripo credits.
 4. Click **Start automatic build** to authorize this task. The Master plans the parts, generates views, builds, colors and assembles the model, and runs independent reviews. Once verification passes, the host saves the result to the current `.mgem`. Check **Progress flow** and the assistant for updates or decisions that need your attention.
 
+When a whole view needs correction, the Master uses the original artwork and the previous draft of that view to address the review findings. Automatic retries pause if three consecutive production rounds end with a rejected draft of the same view. Check the issues in the assistant, then choose **Resume and retry** to continue the same task.
+
 **Choosing a budget**
 
 At USD 0, automatic builds can only generate images with an explicitly configured CLI. Add Codex or agy to the image generation order first. Paid APIs need an available budget. The app reserves and counts USD 0.50 per image API request. Each independent Tripo production job needs six calls available for reservation.

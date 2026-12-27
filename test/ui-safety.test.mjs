@@ -216,6 +216,66 @@ test('continuous tasks keep the resume gate after a legacy pause and still surfa
   assert.match(log(),/job reservation/);
 });
 
+test('repeated draft rejections show one localized pause card and resume through the existing gate', async () => {
+  for (const locale of ['en','zh-CN']) {
+    const en = locale === 'en';
+    const {ui,ctx,$,emit} = consoleFixture(undefined,{},locale);
+    const plane = ui.getMasterPlaneState(), host = $('#agyMilestoneHost');
+    const draftStall = {view:'front',attempts:3,issues:['orientation','alignment','orientation','<bad>','constructor']};
+    const decision = {kind:'BATCH_EXCEPTION',decisionId:'d',reasons:['QUALITY_FAILED','NO_PROGRESS'],evidence:{draftStall}};
+    const data = {state:'PAUSED',decision,pendingReasons:decision.reasons,budget:{continuous:true},
+      stageBudget:{stage:'whole_views',kind:'produce',used:5,limit:5},
+      productionProgress:{draftStall}};
+    Object.assign(plane,{taskId:'task',revision:9,data,milestone:decision});
+    const render = () => emit({event:'session-state',session:{taskId:'task',logs:[]}});
+    const content = node => [node.textContent,...node.children.map(content)].join(' ');
+    render();
+    assert.equal(host.children.length,1);
+    assert.equal(host.children[0].children.some(row => row.className === 'agy-ms-actions'),false);
+    data.resumeGate = {kind:'resume',gateId:'44444444-4444-4444-8444-444444444444',decisionId:'d',evidenceDigest:'a'.repeat(64)};
+    render();
+    assert.equal(host.children.length,1);
+    const summary = content(host);
+    assert.match(summary,en ? /Automatic retries paused.*Front view drafts.*3 consecutive rounds.*Incorrect camera or orientation.*Misaligned views.*Resume and retry/ :
+      /已暂停自动重试.*正视图草稿连续 3 轮未通过审核.*视角或朝向不符.*视图未对齐.*恢复并重试/);
+    assert.equal(summary.match(/Incorrect camera or orientation|视角或朝向不符/g).length,1);
+    assert.doesNotMatch(summary,/QUALITY_FAILED|NO_PROGRESS|BATCH_EXCEPTION|BUDGET|5\/5|attempts left|次数已用完|<bad>|constructor/);
+    const posted = [];
+    ctx.fetch = async (url,options) => {
+      if (url === '/api/master/event') {
+        posted.push(JSON.parse(options.body));
+        return Response.json({ok:true});
+      }
+      return Response.json({ok:true,taskId:'task',seq:10,revision:10,data:{state:'RUNNING',autoAdvance:true}});
+    };
+    const [resume,keep] = host.children[0].children.at(-1).children;
+    assert.equal(resume.disabled,false);
+    keep.onclick();
+    assert.equal(posted.length,0);
+    await resume.onclick();
+    assert.deepEqual(posted,[{type:'UserDecision',taskId:'task',revision:9,scope:'resume',option:'resume',
+      gateId:data.resumeGate.gateId,decisionId:'d',evidenceDigest:data.resumeGate.evidenceDigest}]);
+    assert.equal(plane.data.state,'RUNNING');
+    assert.equal(host.hidden,true);
+  }
+});
+
+test('a previous draft stall cannot override a manual pause or a current budget block', () => {
+  const {ui,$,emit} = consoleFixture();
+  const data = {state:'PAUSED',pendingReasons:[],
+    productionProgress:{draftStall:{view:'left',attempts:3,issues:['identity']}},
+    resumeGate:{kind:'resume',gateId:'44444444-4444-4444-8444-444444444444'}};
+  Object.assign(ui.getMasterPlaneState(),{taskId:'task',data});
+  const summary = () => {
+    emit({event:'session-state',session:{taskId:'task',logs:[]}});
+    return $('#agyMilestoneHost').children[0].children[1].textContent;
+  };
+  assert.match(summary(),/currently paused/);
+  data.pendingReasons = ['QUALITY_FAILED','NO_PROGRESS','BUDGET_EXHAUSTED'];
+  data.budgetIssue = 'job';
+  assert.match(summary(),/job reservation/);
+});
+
 test('automatic banner uses running stages and processed image requests independently of the image budget', () => {
   for (const locale of ['en','zh-CN']) {
     const {ui, $, emit} = consoleFixture(undefined, {}, locale);

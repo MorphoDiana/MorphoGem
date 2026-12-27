@@ -144,6 +144,25 @@ test('orientation repairs use each camera’s own signed axes and keep depth out
   }
 });
 
+test('edit the matching draft while keeping the camera, assembly and targeted fixes authoritative',()=>{
+  const feedback=[
+    {role:'front',area:'orientation',issue:'[front] Angled panel.',fix:'Center the sensor and face it forward.'},
+    {role:'front',area:'orientation',issue:'[front] Turned outward.',fix:'Aim both barrels toward the viewer.'},
+    {role:'back',area:'alignment',issue:'[back] Cover.',fix:'Move the rear cover down.'},
+  ];
+  const input={source,role:'front',feedback,references:['artwork','draft']};
+  const text=wholePrompt(input);
+  assert.match(text,/Edit Reference 2 as the working front view/);
+  assert.match(text,/Preserve every unaffected part/);
+  assert.match(text,/single camera/);
+  assert.match(text,/Reference 1 .*original artwork.*\nReference 2 .*previous draft/);
+  assert.match(text,/Center the sensor.*Aim both barrels/);
+  assert.doesNotMatch(text,/Angled panel|Turned outward|rear cover|approved generated FRONT/);
+  assert.deepEqual(structure(text),structure(wholeStructure(source)));
+  assert.throws(()=>wholePrompt({...input,feedback:undefined}),{code:'INVALID_REQUEST'});
+  assert.throws(()=>wholePrompt({...input,references:['artwork','draft','left']}),{code:'INVALID_REQUEST'});
+});
+
 test('plain geometry notes remain usable and unrelated reports cannot suppress the builder brief',()=>{
   const input={source,role:'front',description:'Show the dial.'};
   const text=wholePrompt({...input,feedback:'Shorten the base.'});

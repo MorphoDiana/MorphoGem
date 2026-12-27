@@ -570,6 +570,58 @@ test('image attempts debit subscription usage and authorize each paid fallback s
   }
 });
 
+test('whole-view stalls count jobs, survive reload and respect stage and fee limits',async t=>{
+  for (const continuous of [true,false]) {
+    const limit={...budget,maxAttemptsPerStage:3,maxCostMicros:10000000};
+    const dispatch=[];
+    const c=await fixture(t,{continuous,budget:limit,track:'cli',workerTrack:'cli',accountApi:true,
+      policy:{autoAdvance:true,feeAuthorized:false},beforeClaim(){},
+      checkDispatch:(jobs,imagePolicy)=>dispatch.push(imagePolicy),
+      estimateJob:()=>({modelRequests:2,images:4}),
+      executors:{produce:async (job,{effect})=>{
+        if (dispatch.length>3) return success(job,{views:job.roles.map(role=>({role}))});
+        for (const i of [1,2]) {
+          const defects=['orientation',i===1?'scale':'alignment'].map(area=>({role:'front',area,issue:'private '+i}));
+          await effect('review-'+i,{modelRequests:1,images:2},async()=>({value:{
+            sourceId:job.sourceId,role:'front',passed:false,defects}}));
+        }
+        return {ok:false,code:'QUALITY_FAILED'};
+      }}});
+    must(await c.call(request('plan',plan({target:'whole_views',wholeViews:'required',budget:limit}))));
+    const paused=await c.wake({},{maxTurns:0});
+    assert.equal(paused.state,'PAUSED');
+    assert.equal(paused.meter.used.jobs,3);
+    assert.equal(paused.meter.used.modelRequests,6);
+    assert.equal(paused.meter.used.costMicros,0);
+    assert.deepEqual(paused.reservations,{});
+    const status=must(await c.call(request('status',{}),{...ctx(),trusted:true,source:'ui'}));
+    if (!continuous) {
+      assert.deepEqual(status.pendingReasons,['QUALITY_FAILED','BUDGET_EXHAUSTED']);
+      assert.equal(status.budgetIssue,'stage');
+      assert.equal(status.resumeGate,null);
+      assert.equal(status.productionProgress.draftStall,undefined);
+      continue;
+    }
+    assert.deepEqual(status.productionProgress.draftStall,{view:'front',attempts:3,issues:['orientation','alignment']});
+    assert.doesNotMatch(JSON.stringify(status.decision),/private/);
+    const restored=createMasterController(c.options);
+    assert.equal((await restored.recover()).state,'PAUSED');
+    assert.equal(await restored.claimWake(),null);
+    const decision=event('UserDecision',paused.revision,{scope:'resume',option:'resume',
+      gateId:paused.pauseGateId,decisionId:paused.pendingDecision.decisionId,evidenceDigest:paused.pendingDecision.evidenceDigest,
+      authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'});
+    await assert.rejects(restored.deliverTrustedEvent(ui(),{...decision,evidenceDigest:hash}),{code:'STALE_DECISION'});
+    assert.equal(dispatch.length,3);
+    await restored.deliverTrustedEvent(ui(),decision);
+    const ready=await restored.wake({},{maxTurns:0});
+    assert.equal(ready.pendingDecision.kind,'WHOLE_VIEWS_READY');
+    assert.equal(ready.meter.used.attempts['root:whole_views'],4);
+    assert.equal(ready.meter.used.costMicros,0);
+    assert.equal(ready.feeApproval,null);
+    assert.deepEqual(dispatch,Array(4).fill({requireFeeApproval:true}));
+  }
+});
+
 test('explicit resume retries an unsent whole-view job on the same CLI task without granting API fees',async t=>{
   const limit={...budget,maxCostMicros:10000000};
   const dispatch=[],generation=[],sources=[];

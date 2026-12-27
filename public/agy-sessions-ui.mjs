@@ -285,22 +285,37 @@ export function initAgySessionsUI(hooks = {}) {
     return obsolete || currentStageBudget(data) ? reasons.filter(code => code !== 'BUDGET_EXHAUSTED') : reasons;
   }
 
-  function stageBudgetNotice(data, b) {
-    const label = (map, code) => Object.hasOwn(map, code) ? map[code] : '';
-    const kind = b.kind === 'audit_only' ? tr('审核', 'Review') :
-      b.kind === 'mirror' ? tr('镜像制作', 'Mirror production') : tr('制作', 'Production');
-    const part = typeof b.partId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(b.partId) ? b.partId : '';
-    const view = label({
+  const label = (map, code) => typeof code === 'string' && Object.hasOwn(map, code) ? map[code] : '';
+  function viewLabel(code) {
+    return label({
       front: tr('正视图', 'Front view'), left: tr('左视图', 'Left view'), right: tr('右视图', 'Right view'),
       top: tr('俯视图', 'Top view'), back: tr('后视图', 'Back view'), bottom: tr('仰视图', 'Bottom view'),
-    }, b.view);
-    const area = label({
+    }, code);
+  }
+
+  function viewIssueLabel(code) {
+    return label({
       identity: tr('部件特征不符', 'Part identity mismatch'), scale: tr('比例不符', 'Scale mismatch'),
       orientation: tr('视角或朝向不符', 'Incorrect camera or orientation'), silhouette: tr('轮廓不符', 'Silhouette mismatch'),
       color: tr('配色不符', 'Color mismatch'), occlusion: tr('遮挡关系不符', 'Incorrect occlusion'),
       alignment: tr('视图未对齐', 'Misaligned views'), missing_views: tr('缺少视图', 'Missing views'),
       handedness: tr('左右颠倒', 'Left and right reversed'),
-    }, b.area);
+    }, code);
+  }
+
+  function currentDraftStall(data) {
+    const stall = data?.productionProgress?.draftStall;
+    if (data?.state !== 'PAUSED' || !stall || !data.pendingReasons?.includes('NO_PROGRESS') ||
+        !data.pendingReasons.includes('QUALITY_FAILED') || data.pendingReasons.includes('BUDGET_EXHAUSTED') ||
+        !Number.isSafeInteger(stall.attempts) || stall.attempts < 2 || !viewLabel(stall.view)) return null;
+    return stall;
+  }
+
+  function stageBudgetNotice(data, b) {
+    const kind = b.kind === 'audit_only' ? tr('审核', 'Review') :
+      b.kind === 'mirror' ? tr('镜像制作', 'Mirror production') : tr('制作', 'Production');
+    const part = typeof b.partId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(b.partId) ? b.partId : '';
+    const view = viewLabel(b.view), area = viewIssueLabel(b.area);
     const error = label({
       QUALITY_FAILED: tr('上次未通过质量检查', 'Last quality check failed'),
       NO_PROGRESS: tr('上次未取得进展', 'No progress on the last attempt'),
@@ -597,7 +612,9 @@ export function initAgySessionsUI(hooks = {}) {
         (!latestReply.data.decision || latestReply.data.decision.decisionId !== masterPlane.milestone.decisionId)
       ) {
         const prev = masterPlane.milestone;
-        if (!masterPlane.archivedCards.some(c => c.decisionId === prev.decisionId)) {
+        // Resume can move through DECISION before the next job starts. A rejected
+        // draft is never a passed milestone, even after the pause has cleared.
+        if (!prev.evidence?.draftStall && !masterPlane.archivedCards.some(c => c.decisionId === prev.decisionId)) {
           masterPlane.archivedCards.push(prev);
           if (masterPlane.archivedCards.length > 6) masterPlane.archivedCards.shift();
         }
@@ -1415,6 +1432,7 @@ export function initAgySessionsUI(hooks = {}) {
 
   function renderMilestonePanel() {
     const activeDec = masterPlane.milestone;
+    const stall = currentDraftStall(masterPlane.data);
     const completed = masterPlane.data?.state === 'COMPLETED';
     const hasArchived = masterPlane.archivedCards.length > 0;
     const imageFee = masterPlane.data?.userGate?.kind==='fee' && masterPlane.data.userGate.forImages;
@@ -1426,7 +1444,7 @@ export function initAgySessionsUI(hooks = {}) {
     const budgetOnly = !resumeGateOnly && budgetBlocked && activeDec?.kind !== 'BATCH_EXCEPTION' &&
       ['PAUSED', 'DECISION'].includes(masterPlane.data?.state);
 
-    if (!activeDec && !completed && !hasArchived && !standaloneGate && !resumeGateOnly && !budgetOnly) {
+    if (!activeDec && !completed && !hasArchived && !standaloneGate && !resumeGateOnly && !budgetOnly && !stall) {
       milestoneHost.hidden = true;
       milestoneHost.replaceChildren();
       return;
@@ -1463,26 +1481,38 @@ export function initAgySessionsUI(hooks = {}) {
       milestoneHost.append(gateCard);
     }
 
-    if (activeDec) {
+    // A rejected draft has no checkpoint to compare. Explain the pause once
+    // next to the resume action instead of also showing an empty exception.
+    if (activeDec && !(stall && activeDec.kind === 'BATCH_EXCEPTION')) {
       const card = renderDecisionCard(activeDec, Boolean(resumeGateOnly || imageFee));
       if (card) milestoneHost.append(card);
     }
 
-    if (resumeGateOnly || budgetOnly) {
+    if (resumeGateOnly || budgetOnly || stall) {
       const rg = resumeGateOnly;
       const resumeCard = makeEl('section', 'agy-ms-card stale');
-      const reasons=masterPlane.data.pendingReasons || [];
-      resumeCard.append(
-        makeEl('div', 'agy-ms-head', masterPlane.data.state === 'PAUSED' ? tr('⏸ 任务已暂停', '⏸ Task Paused') :
-          tr('阶段尝试次数', 'Stage attempts')),
-        makeEl('div', 'agy-ms-summary', budgetBlocked ? budgetNotice(masterPlane.data) :
-          tr('当前任务处于暂停状态，可显式恢复执行或保持暂停。', 'The task is currently paused. Explicitly resume execution or keep paused.'))
-      );
-      const visibleReasons = visibleBudgetReasons(masterPlane.data, reasons);
-      if (visibleReasons.length) resumeCard.append(makeEl('div','agy-ms-defect',visibleReasons.join(' · ')));
+      if (stall) {
+        const view = viewLabel(stall.view);
+        const issues = [...new Set(Array.isArray(stall.issues) ? stall.issues.map(viewIssueLabel).filter(Boolean) : [])];
+        resumeCard.append(
+          makeEl('div', 'agy-ms-head', tr('⏸ 整机多视图已暂停自动重试', '⏸ Automatic retries paused for Whole Views')),
+          makeEl('div', 'agy-ms-summary', tr(`${view}草稿连续 ${stall.attempts} 轮未通过审核。`,
+            `${view} drafts failed review in ${stall.attempts} consecutive rounds.`))
+        );
+        if (issues.length) resumeCard.append(makeEl('div', 'agy-ms-defect', [tr('最近一次审核', 'Latest review'), ...issues].join(' · ')));
+      } else {
+        resumeCard.append(
+          makeEl('div', 'agy-ms-head', masterPlane.data.state === 'PAUSED' ? tr('⏸ 任务已暂停', '⏸ Task Paused') :
+            tr('阶段尝试次数', 'Stage attempts')),
+          makeEl('div', 'agy-ms-summary', budgetBlocked ? budgetNotice(masterPlane.data) :
+            tr('当前任务处于暂停状态，可显式恢复执行或保持暂停。', 'The task is currently paused. Explicitly resume execution or keep paused.'))
+        );
+        const visibleReasons = visibleBudgetReasons(masterPlane.data, masterPlane.data.pendingReasons || []);
+        if (visibleReasons.length) resumeCard.append(makeEl('div','agy-ms-defect',visibleReasons.join(' · ')));
+      }
       if (rg) appendGateActions(resumeCard, {decisionId: rg.decisionId ?? null, evidenceDigest: rg.evidenceDigest}, [
         {
-          label: tr('🔄 显式恢复执行', '🔄 Resume Execution'),
+          label: stall ? tr('🔄 恢复并重试', '🔄 Resume and retry') : tr('🔄 显式恢复执行', '🔄 Resume Execution'),
           variant: 'emerald',
           onClick: () => submitTrustedDecision({option: 'resume', scope: 'resume'}),
         },

@@ -153,7 +153,11 @@ export async function reviewedDraft(dir,state,job) {
   // A geometry veto happens after the last image inspection. Never reuse
   // a set that failed closure as if its individual checks had cleared it.
   if (last.passed && prior.errorCode==='QUALITY_FAILED') return;
-  return {id,images,resources,defects:last.passed?[]:last.defects};
+  // A rejected frame may guide an edit of its own view. Keep it separate
+  // from images so it can never satisfy a missing view or seed another one.
+  if (last.passed) return {id,images,resources,defects:[]};
+  const {role,file,sha256,defects}=last;
+  return {id,images,resources,defects,repairBase:{role,file,sha256}};
 }
 
 export async function measureWhole(folder,frames,pass,signal) {
@@ -188,12 +192,20 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
   if (previous) {
     for (const role of roles) {
       const repairs=job.viewRepairs.filter(d=>d.role===role);
-      if (repairs.length) {feedback.set(role,repairs);continue;}
-      const name=previous.images[role];
+      // Individual inspections pin a rejected draft. A set audit instead
+      // identifies a view in the verified (but vetoed) checkpoint.
+      const base=previous.repairBase?.role===role ? previous.repairBase : null;
+      const name=base?.file??previous.images[role];
+      if (repairs.length) feedback.set(role,{note:repairs});
+      if (base && !repairs.length) continue;
       if (!name) continue;
-      const file='reuse-'+role+'.png';
+      const hash=base?.sha256??previous.resources[name];
+      guard(/^[a-f0-9]{64}$/.test(hash),'ARTIFACT_CORRUPT');
+      const file=(repairs.length?'draft-':'reuse-')+role+'.png';
       await fs.copyFile(path.join(folder,'..',previous.id,name),path.join(folder,file),fs.constants.COPYFILE_EXCL);
-      pool.set(role,await load(role,file,previous.resources[name]));
+      const frame=await load(role,file,hash);
+      if (repairs.length) feedback.get(role).draft=file;
+      else pool.set(role,frame);
     }
   }
   let repairs=0,pass=0;
@@ -202,7 +214,7 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
     // channel, task meter and stage limits can all stop it earlier.
     guard(note && repairs<(job.viewRepairLimit??1),'QUALITY_FAILED');
     repairs++;
-    feedback.set(role,note);
+    feedback.set(role,{note,draft:pool.get(role).file});
     pool.delete(role);
     accepted.length=roles.indexOf(role);
   }
@@ -212,14 +224,16 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
       const role=roles[accepted.length];
       let frame=pool.get(role);
       if (!frame) {
-        // The image endpoint accepts five files. Keep the artwork and the
-        // three independent axes even when an underside is requested.
-        const refs=accepted.slice(0,4);
+        // Reserve one of five slots for the same-view edit. Keep the
+        // artwork and front/left/top as the independent axes when present.
+        const repair=feedback.get(role);
+        const refs=accepted.slice(0,repair?.draft?3:4);
+        if (repair?.draft) refs.push({role:'draft',file:repair.draft});
         const version=(versions.get(role)??0)+1;
         versions.set(role,version);
         const suffix=role+(version===1?'':'-v'+version);
         const request=path.join(folder,'image-'+suffix+'.json'),output='raw-'+suffix+'.png';
-        const prompt=visual.prompt(input.brief,role,refs.map(p=>p.role),input[role],feedback.get(role));
+        const prompt=visual.prompt(input.brief,role,refs.map(p=>p.role),input[role],repair?.note);
         await fs.writeFile(request,JSON.stringify({prompt,references:[artwork,...refs.map(p=>p.file)],output}),{flag:'wx'});
         await generate('configured',request);
         check();
