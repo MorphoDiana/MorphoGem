@@ -89,20 +89,36 @@ test('rejects non-file input and clips with malformed or insufficient poses', as
 async function exercise() {
   const {trackVideo} = await import('./workshop-video.mjs');
   async function record(canvas, draw, count) {
-    const stream = canvas.captureStream(15);
-    const recorder = new MediaRecorder(stream, {mimeType: 'video/webm;codecs=vp8'});
-    const chunks = [];
-    recorder.ondataavailable = e => chunks.push(e.data);
-    const stopped = new Promise(resolve => {recorder.onstop = resolve;});
-    recorder.start();
-    for (let i = 0; i < count; i++) {
-      draw(i);
-      await new Promise(resolve => setTimeout(resolve, 68));
+    // Request a frame for each completed draw. Under load an independent
+    // capture timer can miss the paints and produce a header-only WebM.
+    const stream = canvas.captureStream(0);
+    const [track] = stream.getVideoTracks();
+    try {
+      const recorder = new MediaRecorder(stream, {mimeType: 'video/webm;codecs=vp8'});
+      const chunks = [];
+      let failure;
+      recorder.onerror = e => {failure = e.error || Error('WebM recording failed');};
+      recorder.ondataavailable = e => {if (e.data.size) chunks.push(e.data);};
+      const stopped = new Promise(resolve => {recorder.onstop = resolve;});
+      recorder.start();
+      for (let i = 0; i < count; i++) {
+        if (failure) throw failure;
+        draw(i);
+        track.requestFrame();
+        await Promise.all([
+          new Promise(resolve => requestAnimationFrame(resolve)),
+          new Promise(resolve => setTimeout(resolve, 68)),
+        ]);
+      }
+      if (failure) throw failure;
+      recorder.stop();
+      await stopped;
+      if (failure) throw failure;
+      if (!chunks.length) throw Error('No WebM frames recorded');
+      return new Blob(chunks, {type: 'video/webm'});
+    } finally {
+      track.stop();
     }
-    recorder.stop();
-    await stopped;
-    stream.getTracks().forEach(track => track.stop());
-    return new Blob(chunks, {type: 'video/webm'});
   }
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d', {alpha: false});

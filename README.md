@@ -56,6 +56,8 @@ npm run desktop
 
 在仓库根目录执行。完整的 Node.js 测试需要 Windows x64 版 Blender 5.2 和已校验的视觉包。请在应用设置中配置 Blender，或把当前终端的 `BLENDER` 环境变量设为 `blender.exe` 的绝对路径。发布流程使用 [Blender 5.2.5 便携版](https://download.blender.org/release/Blender5.2/)。
 
+`npm test` 最多同时运行 4 个测试文件，以控制 Blender 和浏览器的资源占用。设置 `MG_AGENT_REAL=1` 可运行实际 Blender 流程。将 `MORPHOGEM_TEST_CHROME` 设为 Chromium 可执行文件路径可启用浏览器测试。打包后将 `MG_TEST_UNPACKED` 设为 `desktop/dist/win-unpacked` 的绝对路径可核对安装包内容。
+
 Python 测试依赖使用 Python 3.11，在独立的虚拟环境中安装。常规 Python 用例会跳过必须在 Blender 中运行的测试，[横边建链](docs/BLENDER_CROSS_EDGE_CHAIN.md) 有独立的后台测试步骤。
 
 ```powershell

@@ -1,11 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
-import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {readFileSync} from 'node:fs';
+import {createRequire} from 'node:module';
 import {imageRouteSummary} from '../server/server-agent-config.mjs';
 import {readProductionOptions} from '../public/ai-config.mjs';
 
@@ -35,19 +32,21 @@ test('Agent settings, source and optional part mask pickers edit the project in 
 },async t => {
   const server = createServer((req,res)=>{
     if (req.url === '/') return res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(`<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
-      <div id="blFileCanvasSlot"></div><div id="blEditCanvasSlot"></div>
-      <script type="module">(${exercise})().then(()=>document.body.textContent='INPUTS_OK',e=>document.body.textContent=e.stack)</script>`);
+      <div id="blFileCanvasSlot"></div><div id="blEditCanvasSlot"></div>`);
     if (!/^\/(vendor\/)?[\w.-]+\.(m?js|css)$/.test(req.url)) return res.writeHead(404).end();
     res.setHeader('Content-Type',req.url.endsWith('css') ? 'text/css' : 'text/javascript');
     res.end(readFileSync(new URL('../public'+req.url,import.meta.url)));
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>server.close());
-  const dir = mkdtempSync(join(tmpdir(),'mg-agent-inputs-'));
-  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:4}));
-  const {stdout} = await promisify(execFile)(chrome,['--headless','--disable-gpu','--no-first-run',`--user-data-dir=${dir}`,
-    '--dump-dom','--virtual-time-budget=7000',`http://127.0.0.1:${server.address().port}`],{timeout:25000});
-  assert.match(stdout.match(/<body[^>]*>([\s\S]*?)<\/body>/)?.[1]?.slice(0,600) || '',/^INPUTS_OK$/);
+  // Virtual time can expire while Chrome is still decoding an image or
+  // packing the project. Wait for the actual assertions and surface errors.
+  const {launch}=createRequire(new URL('../tripo_mcp/package.json',import.meta.url))('puppeteer-core');
+  const browser=await launch({executablePath:chrome,headless:true,protocolTimeout:30000});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  await page.evaluate(exercise);
 });
 
 async function exercise() {
