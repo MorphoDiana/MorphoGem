@@ -11,10 +11,10 @@ import {exportTraceCheckpoints,selectCheckpointsForExport,normalizeExportOptions
 import {buildProviderToolSchemas,digest,guard,MASTER_ACTIONS,matchesDefinition,normalizeAdapterEnvelope,
   parseFrame,publicError,validateCanonicalRequest} from '../scripts/master-schema.mjs';
 import {createMasterLedger,eventPage,activeTime,consumeWake,debit,effectiveParallel,exceedsWorkerLimits,releaseReservation,
-  reserveBudget,settleBudget,settleWorkerBudget,tightenBudget} from './server-master-ledger.mjs';
+  remainingQuota,reserveBudget,settleBudget,settleWorkerBudget,tightenBudget} from './server-master-ledger.mjs';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createInputTurn,createPreviewStore} from './server-agent-runtime.mjs';
-import {compileJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey} from '../scripts/agent-parallel.mjs';
+import {compileJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey,stageAttempts} from '../scripts/agent-parallel.mjs';
 import {viewAuditIssues} from '../scripts/agent-quality.mjs';
 
 import {createProjectSkills,compileSkillConstraints,checkSkillMetrics,skillIndex} from './server-project-skills.mjs';
@@ -52,8 +52,47 @@ function failedRepairHeads(s) {
     s.audits[h.id]==='failed' && s.bindings[stageKey(h.partId,h.stage)]===h.id);
 }
 
+function decisionOperation(s) {
+  const d=s.pendingDecision;
+  if (d?.kind!=='BATCH_EXCEPTION') return;
+  const cause=s.wakeQueue.find(w=>w.decisionId===d.decisionId && w.operationId);
+  return s.operations[cause?.operationId];
+}
+
+// A rejected projection has no checkpoint yet. Only trust the last settled
+// inspection for this branch and expose its role and issue codes, never prose.
+function draftFailure(s,job) {
+  if (job?.kind!=='produce' || job.stage!=='whole_views' || job.headId || job.status!=='failed' ||
+      job.errorCode!=='QUALITY_FAILED' || job.sourceId!==s.activeBomId ||
+      s.branches['root:whole_views']?.jobIds.at(-1)!==job.jobId) return;
+  const last=Object.values(s.externalEffects).filter(e=>e.jobId===job.jobId && /^review-\d+$/.test(e.step))
+    .sort((a,b)=>Number(b.step.slice(7))-Number(a.step.slice(7)))[0];
+  if (last?.status==='settled' && last.inputDigest===s.inputDigest && last.sourceId===job.sourceId &&
+      validDigest(last.resultDigest) && last.rejection) return last.rejection;
+}
+
+function rejectedDraft(s) {
+  const op=decisionOperation(s);
+  if (op?.closed && op.jobs.length===1 && draftFailure(s,op.jobs[0])) return op.jobs[0];
+}
+
+// An old CLI builder could hit the image fee gate after claiming a job but
+// before dispatch. Keep the job, time and all usage charges. Release only
+// that production attempt, once, and never infer "unsent" from a timeout.
+function releaseUnsentAttempt(s,job) {
+  if (job.kind!=='produce' || job.status!=='failed' || job.errorCode!=='APPROVAL_REQUIRED' ||
+      job.headId || job.attemptReleased || !['whole_views','part_design','part_views'].includes(job.stage) ||
+      s.reservations[job.jobId] || Object.values(s.externalEffects).some(e=>e.jobId===job.jobId)) return false;
+  const {key,used}=stageAttempts(s,job);
+  if (!used || !s.branches[key]?.jobIds.includes(job.jobId)) return false;
+  s.meter.used.attempts[key]--;
+  job.attemptReleased=true;
+  return true;
+}
+
 export function automaticInstructions(s,fullBuild=true) {
-  const common='Host advances approved stages, independent audits and final delivery. Never retry an uncertain external operation.';
+  const common='Host advances approved stages, independent audits and final delivery. Never retry an uncertain external operation.'+
+    (s.meter?.continuous?' Continuous modeling is enabled. Keep budget.limit unchanged in the plan. The host tracks work counts, attempts and time without cumulative caps. Keep correcting rejected stages until verified. Respect cost, Tripo, concurrency and approval limits.':'');
   if (!fullBuild && !s.plan) return {instruction:'Answer questions directly. Use analysis_only for requests to review a proposal first. '+
     'For production, inspect the references and call master_plan with proposedBom, bomConfirmation auto and the supplied budget. '+
     'For a complete build include all parts, required whole views and target final. The host handles stage confirmation when enabled. '+common};
@@ -66,6 +105,8 @@ export function automaticInstructions(s,fullBuild=true) {
     const issues=viewAuditIssues.filter(code=>quality.issues.includes(code));
     return issues.length?[{id,stage,partId:partId??null,issues}]:[];
   });
+  const draft=rejectedDraft(s);
+  if (draft) reviewIssues.push({jobId:draft.jobId,stage:draft.stage,partId:null,...draftFailure(s,draft)});
   return {reviewIssues,instruction:'The existing plan failed a quality check. Use the decision evidence and any verified review issues to correct the failed stage within budget. '+
     'Use master_revise with kind strategy, the affected stage and part if applicable, a specific new brief and a reason. If accepted and allowed, in the same turn call master_advance with the returned revision and planId, omitting the old decisionId. Keep the existing BOM and require independent review. '+common};
 }
@@ -167,8 +208,7 @@ export function createMasterController(options) {
   }
   async function modelUpperBound(s) {
     const bound=options.modelUpperBound?.(s);
-    const {limit,used,reserved}=s.meter;
-    return {tokens:Math.min(bound?.tokens??Infinity,limit.maxTokens-used.tokens-reserved.tokens),
+    return {tokens:Math.min(bound?.tokens??Infinity,remainingQuota(s.meter,'tokens')),
       costMicros:Math.min(bound?.costMicros??Infinity,await remainingCost(s))};
   }
   function maySpend(s,costMicros) {
@@ -181,6 +221,38 @@ export function createMasterController(options) {
   async function imagePolicy(s) {
     if (await remainingCost(s)<imageFeeMicros) return {cliOnly:true};
     return maySpend(s,imageFeeMicros)?{}:{requireFeeApproval:true};
+  }
+  function attemptInfo(s,job) {
+    const {stage,partId,kind}=job;
+    const {used,limit}=stageAttempts(s,job,settings,options.stageLimit?.(job));
+    return {stage,partId,kind,used,limit};
+  }
+  function repairBlock(s,stage,targets) {
+    // A new set also needs a separate audit before it can be accepted.
+    for (const partId of targets) for (const kind of ['produce','audit_only']) {
+      const info=attemptInfo(s,{stage,partId,kind});
+      if (info.used>=info.limit) return info;
+    }
+  }
+  function stageBudget(s) {
+    if (!s.pendingReasons?.includes('BUDGET_EXHAUSTED')) return;
+    const blocked=decisionOperation(s)?.jobs.find(j=>j.budgetIssue==='stage');
+    if (!blocked) return s.pauseBudgetIssue==='stage'?s.pauseStageBudget:undefined;
+    const info=attemptInfo(s,blocked);
+    const key=stageKey(info.partId,info.stage);
+    const id=s.branches[key]?.jobIds.at(-1);
+    const prior=id && Object.values(s.operations).flatMap(op=>op.jobs??[]).find(j=>j.jobId===id);
+    if (prior?.errorCode && prior.errorCode!=='BUDGET_EXHAUSTED') info.lastError=prior.errorCode;
+    const review=draftFailure(s,prior);
+    // Older failed claims retained the pinned draft on the unstarted job.
+    const defect=blocked.reviewedDraft?.id==='refine-'+id && blocked.reviewedDraft.defects?.[0];
+    if (review) Object.assign(info,{view:review.view,area:review.issues[0]});
+    else if (defect && blocked.roles?.includes(defect.role) && viewAuditIssues.includes(defect.area))
+      Object.assign(info,{view:defect.role,area:defect.area});
+    return info;
+  }
+  function stageExhausted(s,info=stageBudget(s)) {
+    return info ? info.used>=info.limit : s.pauseBudgetIssue==='stage';
   }
   function handoff(tx,evidence,reasons,events,operationId=null) {
     const {s}=tx;
@@ -237,8 +309,10 @@ export function createMasterController(options) {
     const ambiguities=options.ambiguities?.(s.bom) || policy.ambiguities || [];
     const feeAuthorized=(!estimate.tripoCalls && !estimate.costMicros && !policy.paidSteps) || policy.feeAuthorized===true;
     const reasons=[];
-    estimate.availableJobs=Math.max(0,s.meter.limit.maxJobs-s.meter.used.jobs-s.meter.reserved.jobs);
-    estimate.jobsShortfall=Math.max(0,estimate.jobs-estimate.availableJobs);
+    if (!s.meter.continuous) {
+      estimate.availableJobs=Math.max(0,remainingQuota(s.meter,'jobs'));
+      estimate.jobsShortfall=Math.max(0,estimate.jobs-estimate.availableJobs);
+    }
     if (!(s.startApproved && s.productionApprovedBom===s.activeBomId && intent==='production') &&
         (confirmEachStage || s.reviewRequested || settings.confirmBeforeProduction || policy.confirmBeforeProduction || intent==='analysis_only' ||
          bomConfirmation==='required' || policy.userRequestedReview))
@@ -447,16 +521,17 @@ export function createMasterController(options) {
       issue=s.pauseBudgetIssue ?? failed?.jobs.find(j=>j.budgetIssue)?.budgetIssue ?? null;
       if (!issue && Object.entries(s.meter.limit).some(([k,limit])=>{
         const name=k.slice(3,4).toLowerCase()+k.slice(4);
-        return limit>0 && s.meter.used[name]>=limit;
+        return limit>0 && s.meter.used[name]>=limit && remainingQuota(s.meter,name)<=0;
       })) issue='task';
     }
+    const attempts=stageBudget(s);
     return {state:s.state,automaticProduction:automatic,autoAdvance,confirmEachStage,pendingReasons:s.pendingReasons,
       ...(ctx.trusted && {modelingSettings:masterModelingContext(s.settings,!!s.forkScope).modelingSettings}),
-      ...(progress && {productionProgress:progress,budgetIssue:issue}),
+      ...(progress && {productionProgress:progress,budgetIssue:issue,...(attempts && {stageBudget:attempts})}),
       blockedStages:failed?.jobs.filter(j=>j.status==='failed').map(j=>({stage:j.stage,partId:j.partId,code:j.errorCode}))??[],
       inputVersion:s.inputVersion,inputDigest:s.inputDigest,observedDigest:s.observedDigest,
       semanticDigest:s.semanticDigest,inputs:media.get(ctx.turnId)?.inputs || s.inputs,activeBomId:s.activeBomId,
-      userGate:s.userGate,gates:s.gates,resumeGate:s.state==='PAUSED' && s.pauseMode && s.pauseGateId && !overLimit
+      userGate:s.userGate,gates:s.gates,resumeGate:s.state==='PAUSED' && s.pauseMode && s.pauseGateId && !overLimit && !stageExhausted(s,attempts)
         ? {gateId:s.pauseGateId,kind:'resume',
         decisionId:s.pendingDecision?.decisionId??null,evidenceDigest:s.pendingDecision?.evidenceDigest??s.inputDigest}:null,
       intent:s.intent,target:s.target,planId:s.planId,active:opView(s.operations[s.activeOperationId]),decision:s.pendingDecision,
@@ -677,8 +752,8 @@ export function createMasterController(options) {
         guard((decision.evidence.estimate?.tripoCalls??0)<=available,'BUDGET_EXHAUSTED');
       }
       guard(await options.preflight?.(s)!==false,'BLENDER_REQUIRED');
-      const grantedJobs=Math.min(a.maxJobs,s.meter.limit.maxJobs-s.meter.used.jobs-s.meter.reserved.jobs);
-      guard(grantedJobs>0 && s.meter.used.activeMs<s.meter.limit.maxActiveMs,'BUDGET_EXHAUSTED');
+      const grantedJobs=Math.min(a.maxJobs,remainingQuota(s.meter,'jobs'));
+      guard(grantedJobs>0 && remainingQuota(s.meter,'activeMs')>0,'BUDGET_EXHAUSTED');
       const op={operationId:uuid(),state:'accepted',partIds,epoch:s.epoch,until:confirmEachStage?'one_stage':a.until,grantedJobs,claimed:0,
         headIds:[],closed:false,phase:decision?.evidence.phase ?? null};
       if (op.phase) guard(partIds.length===s.plan.partIds.length,'SCOPE_DENIED');
@@ -1092,11 +1167,12 @@ export function createMasterController(options) {
             guard(s.state==='PAUSED' && event.scope==='resume' && decisionId===(s.pendingDecision?.decisionId ?? null) &&
               proof===(s.pendingDecision?.evidenceDigest ?? s.inputDigest),'STALE_DECISION');
             if (event.uiDigest) guard(gateId===s.pauseGateId,'STALE_DECISION');
-            guard(!exceedsWorkerLimits(s.meter),'BUDGET_EXHAUSTED');
+            guard(!exceedsWorkerLimits(s.meter) && !stageExhausted(s),'BUDGET_EXHAUSTED');
             s.pauseMode=null;
             s.pauseGateId=null;
             if (s.pauseBudgetIssue) {
-              delete s.pauseBudgetIssue;
+              s.pauseBudgetIssue=null;
+              s.pauseStageBudget=null;
               s.pendingReasons=[];
             }
             s.state=s.userGate?'WAITING_USER':s.pendingDecision?'DECISION':s.plan?'READY':'IDLE';
@@ -1168,7 +1244,7 @@ export function createMasterController(options) {
     });
     if (event.type==='TaskForked') {
       const parent=await ledger.state(),fork=parent.forks[answer.taskId];
-      const child=createMasterLedger({...options,taskId:answer.taskId,...fork,inputs:refs});
+      const child=createMasterLedger({...options,taskId:answer.taskId,...fork,inputs:refs,continuous:false});
       await child.transaction(({s,commit})=>{
         if (s.historyRef) return;
         s.forkScope={partIds:fork.partIds,sequence:fork.sequence,wholeViews:parent.plan.wholeViews};
@@ -1327,6 +1403,7 @@ export function createMasterController(options) {
       if (result.ok && result.missingAudit && (result.corruptAudit || result.sourceTrusted===false))
         result={ok:false,code:'AUDIT_INVALID',usage:result.usage};
       const item=settleJob(s,job,result,{now:tx.tick()});
+      releaseUnsentAttempt(s,item);
       if (item.headId) {
         const head=s.heads[item.headId];
         if (s.plan.constraints && (metrics?.faces!=null || metrics?.quadRatio!=null)) (s.meshMetrics??={})[head.id]={faces:metrics.faces??null,quadRatio:metrics.quadRatio??null};
@@ -1355,6 +1432,18 @@ export function createMasterController(options) {
       if (s.heads[item.headId]?.passed) branch.pending=[];
       if (result.comparison) (op.comparisons ??=[]).push(result.comparison);
       const events=[],wake=await finish(tx,op,events);
+      // Stop at the actual rejection instead of spending a scheduler turn
+      // on a strategy that cannot run or creating an unclaimable job.
+      const review=wake && autoAdvance && !s.pauseMode && !s.userGate && draftFailure(s,item);
+      if (review) {
+        const exhausted=repairBlock(s,item.stage,[item.partId]);
+        if (exhausted) {
+          pause(s,'drain',events);
+          s.pendingReasons=[item.errorCode,'BUDGET_EXHAUSTED'];
+          s.pauseBudgetIssue='stage';
+          s.pauseStageBudget={...exhausted,lastError:item.errorCode,view:review.view,area:review.issues[0]};
+        }
+      }
       commit('JobSettled',true,{operationId:op.operationId,jobId:job.jobId,wake},events);
       if (item.stale>=2) feedback(s,{stage:job.stage});
       return item;
@@ -1392,7 +1481,7 @@ export function createMasterController(options) {
     await ledger.transaction(async ({s,commit})=>{
       guard(!retired && job.epoch===s.epoch && s.activeOperationId===job.operationId && s.state==='RUNNING' &&
         s.operations[job.operationId].jobs.some(j=>j.jobId===job.jobId && j.status==='running'),'STALE_EPOCH');
-      guard(s.meter.used.activeMs<s.meter.limit.maxActiveMs,'BUDGET_EXHAUSTED');
+      guard(remainingQuota(s.meter,'activeMs')>0,'BUDGET_EXHAUSTED');
       assertProjectWritable(projectDir);
       guard(!Object.values(s.externalEffects).some(e=>e.jobId===job.jobId && e.step===step),'IDEMPOTENCY_CONFLICT');
       if (builder) {
@@ -1462,6 +1551,13 @@ export function createMasterController(options) {
         !!outcome.unknown,{reuseParent:builder || viewReview});
       e.status=outcome.unknown?'unknown':outcome.notSent?'not_sent':outcome.failed?'failed':'settled';
       e.resultDigest=digest(outcome.value??null);
+      if (viewReview && e.status==='settled' && outcome.value?.passed===false) {
+        const {role,sourceId,defects}=outcome.value;
+        if (sourceId===job.sourceId && job.roles.includes(role) && Array.isArray(defects)) {
+          const issues=[...new Set(defects.filter(d=>d?.role===role && viewAuditIssues.includes(d.area)).map(d=>d.area))];
+          if (issues.length) e.rejection={view:role,issues};
+        }
+      }
       e.providerRef=outcome.providerRef??null;
       if (outcome.unknown) s.operations[job.operationId].closed=true;
       commit(outcome.unknown?'OutcomeUnknown':'EffectSettled',false,meta);
@@ -1576,6 +1672,35 @@ export function createMasterController(options) {
     commit('Reconciled',true,{operationId:op.operationId,jobId:job.jobId,wake},events);
     return true;
   }
+  // Host-only opt-in for an existing, idle modeling task. This is not a
+  // scheduler tool. Keep the plan, job history, reservations and cost limits.
+  // A user resume is still required before the next outbound request.
+  async function enableContinuous() {
+    return ledger.transaction(async tx=>{
+      const {s,commit}=tx;
+      if (s.meter.continuous) return s;
+      guard(autoAdvance && s.intent==='production' && s.plan && s.activeBomId && !s.forkScope &&
+        !s.userGate && !s.activeOperationId && !s.inputApproval && s.inputDigest===s.observedDigest &&
+        ['PAUSED','DECISION'].includes(s.state) && !s.activity.running.length &&
+        !s.wakeQueue.some(w=>w.status!=='consumed') && !s.revisionOnly,'INVALID_STATE');
+      guard(!Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status)),'OUTCOME_UNKNOWN');
+      const info=stageBudget(s);
+      guard(info && ['produce','audit_only','mirror'].includes(info.kind) &&
+        (!s.pendingDecision || s.pendingDecision.kind==='BATCH_EXCEPTION' && !s.pendingDecision.requiresUser &&
+          s.pendingDecision.allowed.includes('advance') &&
+          s.pendingDecision.reasons.every(code=>['BUDGET_EXHAUSTED','QUALITY_FAILED'].includes(code))),'INVALID_STATE');
+      tx.assertProductionLease();
+      await options.checkRecovery?.(s,tx.projectTx);
+      const events=[];
+      dismiss(s,events);
+      s.meter.continuous=true;
+      s.pauseBudgetIssue=null;
+      s.pauseStageBudget=null;
+      pause(s,'drain',events);
+      commit('ContinuousModelingEnabled',true,{actor:'user'},events);
+      return s;
+    });
+  }
   async function recover({publicationOnly=false}={}) {
     const pending=await ledger.transaction(async tx=>{
       const {s,commit}=tx;
@@ -1586,6 +1711,19 @@ export function createMasterController(options) {
       const op=s.operations[s.activeOperationId];
       if (!publicationOnly && !s.publication && recoverViewReview(tx,effects)) return {effects:[],exports};
       const interrupted=op || s.publication && !s.publication.settled || effects.length || s.activity.running.length;
+      if (!publicationOnly && !interrupted && autoAdvance && !s.userGate && ['READY','DECISION','PAUSED'].includes(s.state)) {
+        const released=Object.values(s.operations).filter(op=>op.closed).flatMap(op=>op.jobs??[])
+          .filter(job=>releaseUnsentAttempt(s,job));
+        if (released.length) {
+          const events=released.map(job=>({type:'UnsentImageAttemptReleased',jobId:job.jobId}));
+          // Older clients could consume Resume and leave an idle decision.
+          // Offer a fresh explicit resume, never dispatch a job on load.
+          const info=stageBudget(s);
+          if (s.state==='DECISION' && info && info.used<info.limit && !s.wakeQueue.some(w=>w.status!=='consumed'))
+            pause(s,'drain',events);
+          commit('Reconciled',true,{},events);
+        }
+      }
       if (interrupted && !terminal.includes(s.state) && s.state!=='RECOVERING') {
         s.state='RECOVERING'; s.epoch++;
         s.activity.running=[]; s.activity.since=null;
@@ -1718,7 +1856,7 @@ export function createMasterController(options) {
           debit(s,{decisionTurns:1});
           activeTime(s,tx.tick(),turnId,true);
         }
-        guard(s.meter.used.activeMs<s.meter.limit.maxActiveMs,'BUDGET_EXHAUSTED');
+        guard(remainingQuota(s.meter,'activeMs')>0,'BUDGET_EXHAUSTED');
         if(!runtime.hostProxy) await reserveModel(s,commit);
         s.turns[turnId]={prepared:0,closed:false,reservations:[...modelIds]};
         turns.set(turnId,abort);
@@ -1736,17 +1874,22 @@ export function createMasterController(options) {
       const decision=s.pendingDecision && options.decisionPreviews?
         await options.decisionPreviews(s,s.pendingDecision,turnPreviews,{taskId,role:'scheduler',epoch:s.epoch,inputVersion:s.inputVersion,turnId}):s.pendingDecision;
       const budget=await effectiveMeter(s);
-      const remainingBudget=Object.fromEntries(Object.entries(budget.used).filter(([,n])=>Number.isFinite(n))
-        .map(([k,n])=>[k,Math.max(0,(budget.limit['max'+k[0].toUpperCase()+k.slice(1)]??0)-n-(budget.reserved[k]??0))]));
+      const remainingBudget=Object.fromEntries(Object.keys(budget.used).filter(k=>k!=='attempts').map(k=>{
+        const left=remainingQuota(budget,k);
+        return [k,Number.isFinite(left)?Math.max(0,left):'unlimited'];
+      }));
       const promptPlan=s.plan && {...s.plan};
       if (promptPlan) delete promptPlan.constraints;
-      const turn={role:'scheduler',taskId,turnId,epoch:s.epoch,tools,allowedActions:allowed,limits:{...budget.limit,maxToolCalls:remainingBudget.toolCalls},
+      const modeling=masterModelingContext(s.settings,!!s.forkScope);
+      if (budget.continuous) delete modeling.modelingSettings.maxIterations;
+      const turn={role:'scheduler',taskId,turnId,epoch:s.epoch,tools,allowedActions:allowed,
+        limits:{...budget.limit,maxToolCalls:budget.continuous?budget.limit.maxToolCalls:remainingBudget.toolCalls},
         deadlineAt:ctx.deadlineAt ?? new Date(Date.now()+300000).toISOString(),
         messages:[...(s.runtimeProfileId && s.epoch>0?[]:ctx.messages || []),{role:'user',content:[{type:'text',text:JSON.stringify({
           v:1,inputs:view.inputs,remaining:view.remaining(),revision:s.revision,decision,
           ...(view.inputs.some(i=>i.role==='mask_ref') && {imageOrder:[...view.injected]}),
           message:s.messages?.[wake?.eventId] ?? null,scope:ctx.scope,planId:s.planId,taskState:s.state,
-          ...masterModelingContext(s.settings,!!s.forkScope),
+          ...modeling,
           confirmEachStage,
           ...(autoAdvance && !s.forkScope && {productionMode:automatic?'automatic':'guided',localModelingOnly:!!s.settings.localModelingOnly,
             ...automaticInstructions(s,automatic)}),
@@ -1795,6 +1938,8 @@ export function createMasterController(options) {
               allowed.includes('advance') && !ctx.allowedIds && !s.revisionOnly && s.plan && repairDecision(s)) {
             const {args:a}=normalizeAdapterEnvelope({projectId,taskId,action},event.args);
             const failed=failedRepairHeads(s);
+            const draft=rejectedDraft(s);
+            if (draft) failed.push(draft);
             const targets=a.stage==='whole_views'?[null]:a.partIds??s.plan.partIds;
             if (a.kind==='strategy' && ['whole_views','part_design','part_views'].includes(a.stage) &&
                 failed.length===targets.length && targets.every(part=>failed.some(h=>
@@ -1850,18 +1995,14 @@ export function createMasterController(options) {
         let blocked=false;
         if (resume) {
           // A new image set cannot be accepted without a separate audit.
-          const {used,reserved,limit}=s.meter;
           const {stage,targets}=repair;
-          const exhausted=targets.some(partId=>['produce','audit_only'].some(kind=>{
-            const key=stageKey(partId,stage)+(kind==='audit_only'?':audit':'');
-            const cap=options.stageLimit?.({partId,stage,kind})??Infinity;
-            return (used.attempts[key]??0)>=Math.min(limit.maxAttemptsPerStage,settings.maxIterations??Infinity,cap);
-          }));
-          blocked=exhausted || limit.maxJobs-used.jobs-reserved.jobs<2*targets.length;
+          const exhausted=repairBlock(s,stage,targets);
+          blocked=!!exhausted || remainingQuota(s.meter,'jobs')<2*targets.length;
           if (blocked) {
             pause(s,'drain',events);
             s.pendingReasons=['BUDGET_EXHAUSTED'];
             s.pauseBudgetIssue=exhausted?'stage':'task';
+            s.pauseStageBudget=exhausted??null;
           }
         }
         commit('TurnSettled',overrun || blocked,resume && !blocked?{wake:{eventId:s.planId}}:{},events);
@@ -1877,12 +2018,15 @@ export function createMasterController(options) {
         !w.eventId || !options.checkDispatch) return false;
     if (!Object.values(s.userApprovalRefs).some(a=>a.eventId===w.eventId && a.scope==='resume' &&
         a.option==='resume' && a.proof===d.evidenceDigest)) return false;
-    const cause=s.wakeQueue.find(x=>x.decisionId===d.decisionId && x.operationId);
-    const op=s.operations[cause?.operationId];
+    const op=decisionOperation(s);
     if (!op?.closed || op.jobs.length!==1) return false;
     const [job]=op.jobs;
     if (job.kind!=='produce' || job.status!=='failed' || job.errorCode!==d.reasons[0]) return false;
     const effects=Object.values(s.externalEffects).filter(e=>e.jobId===job.jobId);
+    if (job.errorCode==='BUDGET_EXHAUSTED' && job.budgetIssue==='stage' && !op.claimed && !effects.length) {
+      const info=stageBudget(s);
+      return info && info.used<info.limit && ['whole_views','part_design','part_views'].includes(job.stage);
+    }
     if (job.errorCode==='APPROVAL_REQUIRED')
       return ['whole_views','part_design','part_views'].includes(job.stage) && !effects.length;
     return job.errorCode==='PROVIDER_UNAVAILABLE' && job.stage==='whole_views' && s.track==='cli' &&
@@ -1899,8 +2043,14 @@ export function createMasterController(options) {
     const d=s.pendingDecision;
     const w=s.wakeQueue.find(w=>w.status==='pending' && w.scope==='production' &&
       (w.decisionId ? w.decisionId===d?.decisionId : !!w.operationId || !!w.eventId));
-    if (!w || (d && !['BOM_READY','WHOLE_VIEWS_READY','STAGE_READY','DELIVERY_READY'].includes(d.kind) &&
-        !resumeImageJob(s,w,d))) return false;
+    if (!w) return false;
+    // The next production job reads the pinned inspector report in
+    // beforeClaim and must pass all individual and set reviews again.
+    const repair=d && w.operationId && options.beforeClaim && options.checkDispatch && repairDecision(s) &&
+      d.reasons.length===1 && d.reasons[0]==='QUALITY_FAILED' && rejectedDraft(s) &&
+      !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status));
+    if (d && !['BOM_READY','WHOLE_VIEWS_READY','STAGE_READY','DELIVERY_READY'].includes(d.kind) &&
+        !repair && !resumeImageJob(s,w,d)) return false;
     // A limited image request ends at the requested stage. Never spin on an empty operation.
     if (!d && ['part_design','part_views'].includes(s.target) &&
         s.plan.partIds.every(id=>boundHead(s,id,s.target)?.passed)) return false;
@@ -1967,7 +2117,7 @@ export function createMasterController(options) {
     return consumer;
   }
   async function preview(blobId) { return previews.readForUi(uiScope(await ledger.state()),blobId); }
-  return {handle,recover,switchRuntime,retire,changeColoring,deliverTrustedEvent,runDecisionTurn,runOperation,ledger,wake,preview,effectiveMeter,
+  return {handle,recover,enableContinuous,switchRuntime,retire,changeColoring,deliverTrustedEvent,runDecisionTurn,runOperation,ledger,wake,preview,effectiveMeter,
     hasActiveTasks:()=>Boolean(consumer || turns.size || running.size || exportsPending.size),
     claimJob:claim,settleJob:settle,claimWake:ledger.claimWake,consumeWake:ledger.consumeWake,
     waitForExports:()=>exportTail};

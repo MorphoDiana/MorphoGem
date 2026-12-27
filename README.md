@@ -21,7 +21,7 @@
 
 先配置模型和生图渠道，检查 Blender 环境。在 3D 画布工具栏或 AI 助手点 **全自动建模**。主图必填，可另加与主图对齐的黑白、透明或多色分区遮罩。点击 **开始全自动建模** 授权一个新任务，主控按预算拆件、制作、独立审核和组装，验收通过后写入当前 `.mgem`。遇到额度不足、审核问题或需要人工决定时，查看助手中的任务状态。
 
-默认上限为 256 个作业、180 分钟运行时间、0 美元应用可计量费用和 0 次 Tripo 调用。Tripo 为 0 时所有部件用本地 Blender 建模和上色。美元为 0 时只用显式配置的 CLI 生图，仍可能向外部服务发送图片并消耗订阅额度。收费 API 需要费用预算。详见[建模与预算说明](docs/BLENDER_AGENT.zh-CN.md)。
+全自动建模默认勾选 **不限制作次数和运行时间**，可随时暂停。取消勾选后可设置作业数和运行时间。默认费用上限为 0 美元，Tripo 调用上限为 0 次，所有部件用本地 Blender 建模和上色。美元为 0 时只用显式配置的 CLI 生图，仍可能向外部服务发送图片并消耗订阅额度。收费 API 需要费用预算。详见[建模与预算说明](docs/BLENDER_AGENT.zh-CN.md)。
 
 Modeling chat advances production by default. To review each stage, enable **Confirm each stage** in **CLI · API Keys**. Choose **Automatic build** to set limits for a new run. Supply the main reference and an optional part mask. The host saves the model to `.mgem` after verification. Rigging, expressions, motion and [Spine animation](docs/SPINE.md) have separate assistants that can run alongside modeling. See the [English guide](docs/TUTORIAL.en.md).
 

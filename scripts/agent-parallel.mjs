@@ -6,7 +6,7 @@ import {wholeViewOrder} from '../public/production-budget.mjs';
 import {bomPartGeometry,mirrorPlacement,normalizePlacementScale} from './agent-artifacts.mjs';
 export {mirrorPlacement};
 import {digest, guard, matchesDefinition, publicError} from './master-schema.mjs';
-import {activeTime, debit, effectiveParallel, reserveBudget, settleWorkerBudget} from '../server/server-master-ledger.mjs';
+import {activeTime, debit, effectiveParallel, remainingQuota, reserveBudget, settleWorkerBudget} from '../server/server-master-ledger.mjs';
 import {
   atomicWriteUnlocked,
   atomicWriteWithToken,
@@ -1037,17 +1037,21 @@ function lookup(s,token,status) {
   guard(job && job.status===status && job.baseDigest===token.baseDigest && sourceDigest(s,job)===token.baseDigest,'LINEAGE_INVALID');
   return {op,job};
 }
+export function stageAttempts(s,{partId,stage,kind},settings=s.settings,stageLimit=Infinity) {
+  const key=stageKey(partId,stage)+(kind==='audit_only'?':audit':'');
+  const limit=s.meter.continuous?stageLimit:Math.min(s.meter.limit.maxAttemptsPerStage,settings?.maxIterations??Infinity,stageLimit);
+  return {key,used:s.meter.used.attempts[key]??0,limit};
+}
+
 export function claimJob(s,token,{settings={},availableSlots=8,stageLimit=Infinity,now=performance.now()}={}) {
   const {op,job}=lookup(s,token,'queued');
   guard(s.state==='RUNNING' && !op.closed && op.claimed<op.grantedJobs,'INVALID_STATE');
   guard(job.dependencies.every(k=>s.heads[s.bindings[k]]?.passed),'LINEAGE_INVALID');
   const {used,limit}=s.meter;
   guard(used.parallel<effectiveParallel(limit,settings,8) && availableSlots>0,'BUSY');
-  const key=stageKey(job.partId,job.stage)+(job.kind==='audit_only'?':audit':'');
-  const attempts=used.attempts[key] || 0;
-  guard(attempts<Math.min(limit.maxAttemptsPerStage,settings.maxIterations ?? Infinity,stageLimit),
-    'BUDGET_EXHAUSTED','stage_attempts');
-  guard(used.activeMs<limit.maxActiveMs && used.jobs<limit.maxJobs,'BUDGET_EXHAUSTED');
+  const {key,used:attempts,limit:cap}=stageAttempts(s,job,settings,stageLimit);
+  guard(attempts<cap,'BUDGET_EXHAUSTED','stage_attempts');
+  guard(remainingQuota(s.meter,'activeMs')>0 && remainingQuota(s.meter,'jobs')>0,'BUDGET_EXHAUSTED');
   reserveBudget(s,job.jobId,job.upperBound);
   debit(s,{jobs:1,parallel:1});
   used.attempts[key]=attempts+1;

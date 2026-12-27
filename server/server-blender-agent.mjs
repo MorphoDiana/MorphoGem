@@ -19,7 +19,7 @@ import {resolveActiveBinding,resolveEffectiveViews,boundHead,assertBindingProof,
 import {digest,guard} from '../scripts/master-schema.mjs';
 import {auditCheckpoint} from '../scripts/agent-studio-workers.mjs';
 import {wholeGatePassed,reviewedDraft} from '../scripts/whole-view-sequence.mjs';
-import {stageKey,detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
+import {stageKey,stageAttempts,detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
 import {validateCommittedGateSchema,computeGateTrustedHashAndDigestsFromDisk,stageAuditStatus,resolveCheckpointGateKey,effectiveAsset,qualityIssue,qualityMessage,qualityPrompt,savePolicy,stageBudget} from '../scripts/agent-quality.mjs';
 
 import {projectSettings} from '../public/agent-model-settings.mjs';
@@ -431,9 +431,8 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
       }
       if (j.stage==='whole_views' && j.kind==='produce') {
         const prior=bound(s,null,j.stage);
-        const remaining=Math.min(s.settings.maxIterations??Infinity,s.meter.limit.maxAttemptsPerStage)-
-          (s.meter.used.attempts[stageKey(null,j.stage)]??0);
-        j.viewRepairLimit=remaining>1?1:0;
+        const {limit,used}=stageAttempts(s,j);
+        j.viewRepairLimit=limit-used>1?1:0;
         const partial=await reviewedDraft(dirFor(s),s,j);
         if (partial) {
           j.reviewedDraft=partial;

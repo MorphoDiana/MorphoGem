@@ -226,8 +226,8 @@ export function initAgySessionsUI(hooks = {}) {
     return `$${usd >= 1 ? usd.toFixed(2) : usd.toFixed(4)}`;
   }
 
-  function localizeStage(stage) {
-    return ({
+  function stageLabel(stage) {
+    const labels = {
       bom: tr('拆件清单', 'BOM'),
       whole_views: tr('整机多视图', 'Whole Views'),
       part_design: tr('单件设计', 'Part Design'),
@@ -240,8 +240,11 @@ export function initAgySessionsUI(hooks = {}) {
       assembly: tr('整模合体', 'Assembly'),
       final: tr('最终交付', 'Final'),
       lowpoly: tr('低模拓扑', 'Low-Poly'),
-    })[stage] || stage || '';
+    };
+    return Object.hasOwn(labels, stage) ? labels[stage] : '';
   }
+
+  const localizeStage = stage => stageLabel(stage) || stage || '';
 
   function localizeMasterState(st) {
     return ({
@@ -258,7 +261,74 @@ export function initAgySessionsUI(hooks = {}) {
     })[st] || st || '';
   }
 
-  function budgetNotice(issue) {
+  function hasBudgetBlock(data) {
+    return data?.pendingReasons?.includes('BUDGET_EXHAUSTED') || data?.decision?.reasons?.includes('BUDGET_EXHAUSTED') ||
+      data?.blockedStages?.some(row => row.code === 'BUDGET_EXHAUSTED');
+  }
+
+  const continuousBuild = data => data?.budget?.continuous === true;
+  const continuousLabel = () => tr('不限制作次数和运行时间', 'No limit on production attempts or runtime');
+
+  // A legacy task can still carry the original budget error after the host
+  // corrected a pre-dispatch approval. Use the current ledger counts.
+  function currentStageBudget(data) {
+    const b = data?.stageBudget;
+    if (!b || continuousBuild(data) || !['PAUSED', 'DECISION'].includes(data.state) || !hasBudgetBlock(data) ||
+        (data.budgetIssue && data.budgetIssue !== 'stage') || !stageLabel(b.stage) ||
+        !['produce', 'audit_only', 'mirror'].includes(b.kind) ||
+        !Number.isSafeInteger(b.used) || b.used < 0 || !Number.isSafeInteger(b.limit) || b.limit < 1) return null;
+    return b;
+  }
+
+  function visibleBudgetReasons(data, reasons) {
+    const obsolete = continuousBuild(data) && (data.budgetIssue === 'stage' || (!data.budgetIssue && data.stageBudget));
+    return obsolete || currentStageBudget(data) ? reasons.filter(code => code !== 'BUDGET_EXHAUSTED') : reasons;
+  }
+
+  function stageBudgetNotice(data, b) {
+    const label = (map, code) => Object.hasOwn(map, code) ? map[code] : '';
+    const kind = b.kind === 'audit_only' ? tr('审核', 'Review') :
+      b.kind === 'mirror' ? tr('镜像制作', 'Mirror production') : tr('制作', 'Production');
+    const part = typeof b.partId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(b.partId) ? b.partId : '';
+    const view = label({
+      front: tr('正视图', 'Front view'), left: tr('左视图', 'Left view'), right: tr('右视图', 'Right view'),
+      top: tr('俯视图', 'Top view'), back: tr('后视图', 'Back view'), bottom: tr('仰视图', 'Bottom view'),
+    }, b.view);
+    const area = label({
+      identity: tr('部件特征不符', 'Part identity mismatch'), scale: tr('比例不符', 'Scale mismatch'),
+      orientation: tr('视角或朝向不符', 'Incorrect camera or orientation'), silhouette: tr('轮廓不符', 'Silhouette mismatch'),
+      color: tr('配色不符', 'Color mismatch'), occlusion: tr('遮挡关系不符', 'Incorrect occlusion'),
+      alignment: tr('视图未对齐', 'Misaligned views'), missing_views: tr('缺少视图', 'Missing views'),
+      handedness: tr('左右颠倒', 'Left and right reversed'),
+    }, b.area);
+    const error = label({
+      QUALITY_FAILED: tr('上次未通过质量检查', 'Last quality check failed'),
+      NO_PROGRESS: tr('上次未取得进展', 'No progress on the last attempt'),
+      AUDIT_INVALID: tr('上次审核结果无效', 'Invalid review result'),
+      AUDIT_MISSING: tr('上次缺少审核结果', 'Missing review result'),
+      PROVIDER_UNAVAILABLE: tr('上次服务不可用', 'Service unavailable on the last attempt'),
+      TIMEOUT: tr('上次请求超时', 'Last request timed out'),
+      APPROVAL_REQUIRED: tr('上次请求需要授权', 'Approval was required'),
+    }, b.lastError);
+    const remaining = b.limit - b.used;
+    let next = tr('次数已用完。可通过「全自动建模」新建任务。', 'No attempts left. Use Automatic build to start a new task.');
+    if (remaining > 0) {
+      next = tr(`还可尝试 ${remaining} 次。`, `${remaining} ${remaining === 1 ? 'attempt' : 'attempts'} left.`);
+      if (resumeGate(data)) next += tr('可恢复当前任务。', ' Resume this task to continue.');
+      else if (data.state === 'DECISION' && !data.userGate && (!data.decision?.allowed || data.decision.allowed.includes('advance')))
+        next += tr('发送“继续”即可重试。', ' Send “continue” to retry.');
+    }
+    return [localizeStage(b.stage), part, `${kind} ${b.used}/${b.limit}`, error, view, area, next].filter(Boolean).join(' · ');
+  }
+
+  function budgetNotice(data) {
+    const detail = currentStageBudget(data);
+    if (detail) return stageBudgetNotice(data, detail);
+    const issue = data?.budgetIssue;
+    if (continuousBuild(data) && issue !== 'job') {
+      if (issue === 'stage' || (!issue && data.stageBudget) || !hasBudgetBlock(data)) return continuousLabel();
+      return tr('请检查费用上限、Tripo 调用次数和本次作业的单步预留。', 'Check the spending limit, Tripo call limit and this job’s reservation.');
+    }
     if (issue === 'stage') return tr(
       '本阶段的制作或审核次数已用完。恢复任务不会重置次数。如需重试，请新建任务。',
       'This stage has used all production or review attempts. Resuming keeps the same limit. Start a new task to retry.');
@@ -281,8 +351,8 @@ export function initAgySessionsUI(hooks = {}) {
     if (labels.length) parts.push(labels.slice(0, 2).join(' / ') + (labels.length > 2 ? ' +' + (labels.length - 2) : ''));
     else parts.push(data.state === 'PAUSING' ? localizeMasterState(data.state) : tr('正在制作和审核…', 'Producing and reviewing…'));
     const used = data.budget?.used?.jobs, limit = data.budget?.limit?.maxJobs;
-    if (Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(limit) && limit > 0)
-      parts.push(tr('已用作业 ', 'Jobs used ') + used + '/' + limit);
+    if (Number.isSafeInteger(used) && used >= 0 && (continuousBuild(data) || (Number.isSafeInteger(limit) && limit > 0)))
+      parts.push(tr('已用作业 ', 'Jobs used ') + used + (continuousBuild(data) ? '' : '/' + limit));
     const count = progress?.imageRequests;
     if (Number.isSafeInteger(count) && count >= 0)
       parts.push(tr('已处理 ' + count + ' 次生图请求', 'Image requests processed ' + count));
@@ -297,6 +367,8 @@ export function initAgySessionsUI(hooks = {}) {
       AdvanceAccepted: tr('授权阶段推进', 'Stage advance granted'),
       JobReserved: tr('预留生产作业', 'Job reserved'),
       JobSettled: tr('单阶段作业结算', 'Job settled'),
+      ContinuousModelingEnabled: tr('已取消制作次数和运行时间限制', 'Production attempt and runtime limits removed'),
+      UnsentImageAttemptReleased: tr('未发出的生图请求已退回制作次数', 'Unsent image request credited back to the stage'),
       OperationSettled: tr('批次操作收尾', 'Operation settled'),
       MilestoneReached: tr('到达里程碑交权点', 'Milestone reached'),
       UserDecision: tr('已记录美术确认决定', 'User decision recorded'),
@@ -704,15 +776,27 @@ export function initAgySessionsUI(hooks = {}) {
     }
 
     if (meter?.limit && meter?.used && meter?.reserved) {
-      const rem = (limKey, useKey) => Math.max(0, (meter.limit[limKey] || 0) - (meter.used[useKey] || 0) - (meter.reserved[useKey] || 0));
-      addPill(`${tr('决策轮', 'Turns')} ${rem('maxDecisionTurns', 'decisionTurns')}/${meter.limit.maxDecisionTurns}`);
-      addPill(`${tr('请求', 'Reqs')} ${rem('maxModelRequests', 'modelRequests')}`);
-      addPill(`${tr('工具', 'Tools')} ${rem('maxToolCalls', 'toolCalls')}`);
-      addPill(`${tr('剩余作业', 'Jobs left')} ${rem('maxJobs', 'jobs')}/${meter.limit.maxJobs}`);
-      addPill(`${tr('图像余量', 'Images left')} ${rem('maxImages', 'images')}`);
+      if (continuousBuild(d)) {
+        addPill(continuousLabel(), 'agy-tele-pill accent');
+        const used = meter.used;
+        addPill(`${tr('已用作业', 'Jobs used')} ${used.jobs ?? 0} · ${tr('决策轮', 'Turns')} ${used.decisionTurns ?? 0}`);
+        addPill(`${tr('已用请求', 'Requests used')} ${used.modelRequests ?? 0} · ${tr('工具调用', 'Tool calls')} ${used.toolCalls ?? 0} · ${tr('图像', 'Images')} ${used.images ?? 0}`);
+        if (Number.isSafeInteger(meter.limit.maxTripoCalls)) {
+          const reserved = meter.reserved.tripoCalls > 0 ? ` (+${meter.reserved.tripoCalls})` : '';
+          addPill(`Tripo ${used.tripoCalls ?? 0}${reserved}/${meter.limit.maxTripoCalls}`);
+        }
+      } else {
+        const rem = (limKey, useKey) => Math.max(0, (meter.limit[limKey] || 0) - (meter.used[useKey] || 0) - (meter.reserved[useKey] || 0));
+        addPill(`${tr('决策轮', 'Turns')} ${rem('maxDecisionTurns', 'decisionTurns')}/${meter.limit.maxDecisionTurns}`);
+        addPill(`${tr('请求', 'Reqs')} ${rem('maxModelRequests', 'modelRequests')}`);
+        addPill(`${tr('工具', 'Tools')} ${rem('maxToolCalls', 'toolCalls')}`);
+        addPill(`${tr('剩余作业', 'Jobs left')} ${rem('maxJobs', 'jobs')}/${meter.limit.maxJobs}`);
+        addPill(`${tr('图像余量', 'Images left')} ${rem('maxImages', 'images')}`);
+      }
       const usedCost = formatUsdMicros(meter.used.costMicros || 0);
       const rsvCost = meter.reserved.costMicros > 0 ? ` (+${formatUsdMicros(meter.reserved.costMicros)})` : '';
-      addPill(`${tr('费用', 'Cost')} ${usedCost}${rsvCost}`);
+      const costLimit = continuousBuild(d) && Number.isSafeInteger(meter.limit.maxCostMicros) ? '/' + formatUsdMicros(meter.limit.maxCostMicros) : '';
+      addPill(`${tr('费用', 'Cost')} ${usedCost}${rsvCost}${costLimit}`);
     }
   }
 
@@ -801,9 +885,11 @@ export function initAgySessionsUI(hooks = {}) {
     if (Array.isArray(ev.dimensions)) {
       metaRow.append(makeEl('span', 'agy-ms-kv', `${tr('整机尺寸', 'Dimensions')}: ${ev.dimensions.join(' × ')} ${ev.units || 'm'}`));
     }
+    const continuous = continuousBuild(masterPlane.data);
     if (ev.estimate) {
       metaRow.append(
-        makeEl('span', 'agy-ms-kv', `${tr('预计作业 / 可用', 'Jobs / available')} ${ev.estimate.jobs ?? 0} / ${ev.estimate.availableJobs ?? masterPlane.data?.budget?.limit?.maxJobs ?? '—'}`),
+        makeEl('span', 'agy-ms-kv', continuous ? `${tr('预计作业', 'Estimated jobs')} ${ev.estimate.jobs ?? 0}` :
+          `${tr('预计作业 / 可用', 'Jobs / available')} ${ev.estimate.jobs ?? 0} / ${ev.estimate.availableJobs ?? masterPlane.data?.budget?.limit?.maxJobs ?? '—'}`),
         makeEl('span', 'agy-ms-kv', `${ev.estimate.imageStages==null?tr('生图阶段','Image stages'):tr('目标图','Target images')} ${ev.estimate.images ?? 0}`),
         makeEl('span', 'agy-ms-kv', `${tr('Tripo 调用 / 上限', 'Tripo calls / limit')} ${ev.estimate.tripoCalls ?? 0} / ${masterPlane.data?.budget?.limit?.maxTripoCalls ?? '—'}`),
         makeEl('span', 'agy-ms-kv', `${tr('任务费用上限', 'Task cost limit')} ${formatUsdMicros(masterPlane.data?.budget?.limit?.maxCostMicros ?? ev.estimate.costMicros)}`)
@@ -814,7 +900,7 @@ export function initAgySessionsUI(hooks = {}) {
     const budget=masterPlane.data?.budget;
     if (masterPlane.data?.automaticProduction && ev.estimate?.tripoCalls>budget?.limit?.maxTripoCalls-(budget?.used?.tripoCalls??0)-(budget?.reserved?.tripoCalls??0))
       card.append(makeEl('div','agy-ms-defect',tr('Tripo 剩余额度不足，已暂停。新建任务时可将 Tripo 设为 0 改用 Blender，或增加调用次数。','Not enough Tripo calls. Start a new task with 0 for Blender or a higher Tripo limit.')));
-    if (!readOnly && ev.estimate?.jobs>available) card.append(makeEl('div','agy-ms-defect',
+    if (!readOnly && !continuous && ev.estimate?.jobs>available) card.append(makeEl('div','agy-ms-defect',
       tr('预计作业超过可用次数，重试还会占用作业。可精简拆件或使用更高作业上限新建任务。','The estimate exceeds available jobs. Retries also use jobs. Simplify the plan or start with a higher job limit.')));
 
     if (Array.isArray(ev.ambiguities) && ev.ambiguities.length) {
@@ -1048,6 +1134,7 @@ export function initAgySessionsUI(hooks = {}) {
     const roots=blocked.filter(row=>!row.partId).map(row=>localizeStage(row.stage));
     const failed=[...(ev.failed||[]),...roots];
     const reasons=dec.reasons || (!readOnly && masterPlane.data?.pendingReasons) || [];
+    const budgetBlocked = !readOnly && (reasons.includes('BUDGET_EXHAUSTED') || hasBudgetBlock(masterPlane.data));
     const head = makeEl('div', 'agy-ms-head');
     head.append(
       makeEl('strong', '', tr('⚠ 并行批次异常与对照卡 (BATCH_EXCEPTION)', '⚠ Parallel Batch Exception (BATCH_EXCEPTION)')),
@@ -1055,9 +1142,10 @@ export function initAgySessionsUI(hooks = {}) {
     );
     card.append(head);
 
-    if (reasons.length) card.append(makeEl('div','agy-ms-defect',reasons.join(' · ')));
-    if (!readOnly && (reasons.includes('BUDGET_EXHAUSTED') || blocked.some(row => row.code === 'BUDGET_EXHAUSTED')))
-      card.append(makeEl('p','agy-ms-summary',budgetNotice(masterPlane.data?.budgetIssue)));
+    const visibleReasons = dec.decisionId === masterPlane.milestone?.decisionId
+      ? visibleBudgetReasons(masterPlane.data, reasons) : reasons;
+    if (visibleReasons.length) card.append(makeEl('div','agy-ms-defect',visibleReasons.join(' · ')));
+    if (budgetBlocked) card.append(makeEl('p','agy-ms-summary',budgetNotice(masterPlane.data)));
     if (reasons.includes('RUNTIME_INCOMPATIBLE')) card.append(makeEl('p','agy-ms-summary',
       tr('制作进程未能完成工具调用。请检查主控与制作模型的工具、看图能力和访问参考图的权限。修复后可恢复该任务。','The worker could not complete a tool call. Check model tools, vision and reference access, then resume.')));
     const cols = makeEl('div', 'agy-ms-status-cols');
@@ -1096,7 +1184,7 @@ export function initAgySessionsUI(hooks = {}) {
       card.append(row);
     }
 
-    if (!readOnly) {
+    if (!readOnly && (!budgetBlocked || activeMasterGate())) {
       const hasAuditGap = (ev.comparisons || []).some(c => (c.reasons || []).includes('AUDIT_MISSING'));
       appendGateActions(card, dec, [
         ...(hasAuditGap
@@ -1332,8 +1420,13 @@ export function initAgySessionsUI(hooks = {}) {
     const imageFee = masterPlane.data?.userGate?.kind==='fee' && masterPlane.data.userGate.forImages;
     const standaloneGate = (!activeDec || imageFee) && masterPlane.data?.state === 'WAITING_USER' && masterPlane.data.userGate;
     const resumeGateOnly = resumeGate();
+    const budgetBlocked = hasBudgetBlock(masterPlane.data) || activeDec?.reasons?.includes('BUDGET_EXHAUSTED');
+    // A repair can exhaust the stage after the previous decision has already
+    // been resolved. Show the reason even when there is no action to submit.
+    const budgetOnly = !resumeGateOnly && budgetBlocked && activeDec?.kind !== 'BATCH_EXCEPTION' &&
+      ['PAUSED', 'DECISION'].includes(masterPlane.data?.state);
 
-    if (!activeDec && !completed && !hasArchived && !standaloneGate && !resumeGateOnly) {
+    if (!activeDec && !completed && !hasArchived && !standaloneGate && !resumeGateOnly && !budgetOnly) {
       milestoneHost.hidden = true;
       milestoneHost.replaceChildren();
       return;
@@ -1375,19 +1468,19 @@ export function initAgySessionsUI(hooks = {}) {
       if (card) milestoneHost.append(card);
     }
 
-    if (resumeGateOnly) {
+    if (resumeGateOnly || budgetOnly) {
       const rg = resumeGateOnly;
       const resumeCard = makeEl('section', 'agy-ms-card stale');
       const reasons=masterPlane.data.pendingReasons || [];
-      const budgetBlocked = reasons.includes('BUDGET_EXHAUSTED') || activeDec?.reasons?.includes('BUDGET_EXHAUSTED') ||
-        masterPlane.data.blockedStages?.some(row => row.code === 'BUDGET_EXHAUSTED');
       resumeCard.append(
-        makeEl('div', 'agy-ms-head', tr('⏸ 任务已暂停', '⏸ Task Paused')),
-        makeEl('div', 'agy-ms-summary', budgetBlocked ? budgetNotice(masterPlane.data.budgetIssue) :
+        makeEl('div', 'agy-ms-head', masterPlane.data.state === 'PAUSED' ? tr('⏸ 任务已暂停', '⏸ Task Paused') :
+          tr('阶段尝试次数', 'Stage attempts')),
+        makeEl('div', 'agy-ms-summary', budgetBlocked ? budgetNotice(masterPlane.data) :
           tr('当前任务处于暂停状态，可显式恢复执行或保持暂停。', 'The task is currently paused. Explicitly resume execution or keep paused.'))
       );
-      if (reasons.length) resumeCard.append(makeEl('div','agy-ms-defect',reasons.join(' · ')));
-      appendGateActions(resumeCard, {decisionId: rg.decisionId ?? null, evidenceDigest: rg.evidenceDigest}, [
+      const visibleReasons = visibleBudgetReasons(masterPlane.data, reasons);
+      if (visibleReasons.length) resumeCard.append(makeEl('div','agy-ms-defect',visibleReasons.join(' · ')));
+      if (rg) appendGateActions(resumeCard, {decisionId: rg.decisionId ?? null, evidenceDigest: rg.evidenceDigest}, [
         {
           label: tr('🔄 显式恢复执行', '🔄 Resume Execution'),
           variant: 'emerald',
@@ -1804,7 +1897,7 @@ export function initAgySessionsUI(hooks = {}) {
           box.append(msg);
           if (/\bBUDGET_EXHAUSTED\b/i.test(entry.text || '') || entry.code === 'BUDGET_EXHAUSTED') {
             const current = i === logs.length - 1 && (!s.taskId || s.taskId === masterPlane.taskId);
-            msg.textContent += ' · ' + budgetNotice(current ? masterPlane.data?.budgetIssue : null);
+            msg.textContent += ' · ' + budgetNotice(current ? masterPlane.data : null);
           } else if (isTripoAuthPrompt(entry.text)) {
             box.append(renderTripoShortcutButton());
           } else if (entry.kind === 'error' && isCliProbePrompt(entry.text)) {
@@ -2156,7 +2249,8 @@ export function initAgySessionsUI(hooks = {}) {
     const msg = followupInput.value.trim();
     if (!msg) return;
     if (masterPlane.data?.state==='PAUSED') {
-      hooks.toast?.(tr('任务已暂停，输入已保留。请先恢复任务，或用「全自动建模」另开任务。',
+      hooks.toast?.(hasBudgetBlock(masterPlane.data) && !resumeGate() ? budgetNotice(masterPlane.data) :
+        tr('任务已暂停，输入已保留。请先恢复任务，或用「全自动建模」另开任务。',
         'Task paused. Your draft is saved here. Resume the task or start another Automatic build.'));
       return;
     }

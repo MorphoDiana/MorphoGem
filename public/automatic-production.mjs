@@ -17,6 +17,8 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
       <input class="ng-input" name="brief" maxlength="1500" placeholder="${tr('例如，保留底座和所有炮塔，按原图配色','Keep the base and all turrets. Match the reference colors.')}"></label>
     <div class="auto-budget-head"><strong>${tr('本次任务上限','Task limits')}</strong>
       <button class="ng-btn cyan" type="button" data-setup>${tr('模型、插件与生图设置','Models, plugins & image routes')}</button></div>
+    <label class="auto-review"><input type="checkbox" name="continuous" checked>
+      ${tr('不限制作次数和运行时间','No limit on production attempts or runtime')}</label>
     <div class="auto-caps"></div>
     <label class="auto-review"><input type="checkbox" name="confirmEachStage">
       ${tr('本次任务每阶段确认','Confirm each stage for this task')}</label>
@@ -26,7 +28,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
   </form>`;
   const $=key=>dialog.querySelector(key);
   const form=$('form'), submit=$('[type=submit]'), status=$('[role=status]');
-  const review=form.elements.confirmEachStage;
+  const review=form.elements.confirmEachStage, continuous=form.elements.continuous;
   const urls=[],refresh=[];
   const fields={};
   const failed=new Set();
@@ -93,28 +95,34 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     fields[key]=row.querySelector('input');
   }
   function updateHint(){
+    for (const field of [fields.jobs,fields.minutes]) {
+      field.disabled=continuous.checked;
+      field.parentElement.hidden=continuous.checked;
+    }
     submit.textContent=review.checked?tr('开始分阶段建模','Start staged build'):tr('开始全自动建模','Start automatic build');
-    $('.auto-hint').textContent=(fields.tripo.valueAsNumber>0?
+    const mode=continuous.checked?tr('仍需独立审核，费用和 Tripo 调用上限继续生效。可随时手动暂停。','Independent review, spending limits and Tripo call limits still apply. Pause anytime.'):'';
+    const route=fields.tripo.valueAsNumber>0?
       tr('允许按工程路线将模型或图片提交给 Tripo，可能消耗积分。','Project routes may send images or models to Tripo and use credits.'):
-      tr('Tripo 为 0，所有部件使用本地 Blender 建模和上色。','With Tripo set to 0, Blender models and colors every part locally.'))+' '+
-      (review.checked?tr('确认拆件方案后开工，每个阶段通过审核后等你确认。','Approve the plan and each reviewed stage before continuing.'):
-        tr('主控自动推进并保存验收通过的成品。达到上限或遇到阻塞时暂停。','The Master advances and saves the verified result. Pauses at limits or blockers.'));
+      tr('Tripo 为 0，所有部件使用本地 Blender 建模和上色。','With Tripo set to 0, Blender models and colors every part locally.');
+    const progress=review.checked?tr('确认拆件方案后开工，每个阶段通过审核后等你确认。','Approve the plan and each reviewed stage before continuing.'):
+      tr('主控自动推进并保存验收通过的成品。','The Master advances and saves the verified result.');
+    $('.auto-hint').textContent=[mode,route,progress].filter(Boolean).join(' ');
   }
-  review.onchange=updateHint;
+  review.onchange=continuous.onchange=updateHint;
   fields.tripo.oninput=updateHint;updateHint();
   $('[data-close]').onclick=()=>dialog.close();
   $('[data-setup]').onclick=()=>{dialog.close();settings();};
   form.onsubmit=async e=>{
     e.preventDefault();
     if(submit.disabled||pending()||get().project.id!==projectId) return;
-    const values=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.valueAsNumber]));
+    const values=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.disabled?productionDefaults[k]:v.valueAsNumber]));
     if(!productionBudget(values))return;
     const brief=form.elements.brief.value.trim();
     const message=tr('按建模配置、主图及可选拆件遮罩完成全部部件的 3D 建模并审核交付。','Build and review all parts using the modeling settings, main reference and optional part mask.');
     submit.disabled=true;
     dialog.close();
     await start({userMessage:[message,brief].filter(Boolean).join('\n'),blenderAgent:true,forceNewSession:true,
-      autoProduction:{projectId,...values,confirmEachStage:review.checked}});
+      autoProduction:{projectId,...values,continuous:continuous.checked,confirmEachStage:review.checked}});
   };
   dialog.onclose=()=>{for (const url of urls) URL.revokeObjectURL(url);dialog.remove();};
   document.body.append(dialog);

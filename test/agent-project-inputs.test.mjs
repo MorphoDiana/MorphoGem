@@ -163,9 +163,12 @@ async function exercise() {
   openDialog();
   const form=q('#autoProductionDialog form'),submit=form.querySelector('[type=submit]');
   const [refUpload,maskUpload]=form.querySelectorAll('[type=file]');
-  const {jobs,minutes,usd,tripo,brief,confirmEachStage}=form.elements;
+  const {jobs,minutes,usd,tripo,brief,confirmEachStage,continuous}=form.elements;
   check(!confirmEachStage.checked && submit.disabled && jobs.value==='256' && minutes.value==='180' && usd.value==='0' && tripo.value==='0',
     'automatic defaults and required main reference');
+  check(continuous.checked && jobs.disabled && minutes.disabled && !jobs.offsetWidth && !minutes.offsetWidth &&
+    !usd.disabled && !tripo.disabled && form.querySelector('.auto-hint').textContent.includes('Independent review'),
+    'continuous builds keep spending controls and independent review');
   async function addFile(field,name) {
     const dt=new DataTransfer();
     dt.items.add(new File([maskFile],name,{type:'image/png'}));
@@ -199,8 +202,13 @@ async function exercise() {
   await addFile(maskUpload,'marked.png');
   check(submit.disabled,'saving a mask does not resolve a failed reference replacement');
   await addFile(refUpload,'art-new.png');
+  continuous.click();
+  check(!jobs.disabled && !minutes.disabled && jobs.offsetWidth && minutes.offsetWidth,'show optional limits');
   jobs.value='320';
   minutes.value='120';
+  continuous.click();
+  continuous.click();
+  check(jobs.value==='320' && minutes.value==='120','preserve edited limits when toggled off and on');
   usd.value='3.25';
   tripo.value='6';
   confirmEachStage.click();
@@ -208,7 +216,25 @@ async function exercise() {
   submit.click();
   const [run]=starts;
   check(starts.length===1 && run.forceNewSession && run.blenderAgent && run.autoProduction.confirmEachStage && run.userMessage.includes(brief.value) &&
-    run.autoProduction.projectId===project.id && run.autoProduction.jobs===320 && run.autoProduction.minutes===120 &&
+    run.autoProduction.continuous===false && run.autoProduction.projectId===project.id && run.autoProduction.jobs===320 && run.autoProduction.minutes===120 &&
     run.autoProduction.usd===3.25 && run.autoProduction.tripo===6 && !q('#autoProductionDialog[open]'),
     'launch one fresh task with project-bound limits and the mask legend');
+  // Headless virtual time may defer the dialog's close event until after
+  // the DOM dump. Detach the closed fixture before testing a fresh dialog.
+  q('#autoProductionDialog:not([open])')?.remove();
+  setLocale('zh-CN');
+  openDialog();
+  const second=q('#autoProductionDialog form');
+  check(second.elements.continuous.checked && second.textContent.includes('不限制作次数和运行时间') &&
+    second.querySelector('.auto-hint').textContent.includes('仍需独立审核'),'new builds default to continuous mode');
+  second.elements.continuous.click();
+  second.elements.jobs.value='';
+  second.elements.minutes.value='90';
+  second.elements.continuous.click();
+  second.elements.usd.value='1.5';
+  second.elements.tripo.value='2';
+  second.querySelector('[type=submit]').click();
+  const next=starts[1]?.autoProduction;
+  check(starts.length===2 && next?.continuous===true && next.jobs===256 && next.minutes===180 &&
+    next.usd===1.5 && next.tripo===2 && !next.confirmEachStage,'send default placeholders and retain the selected spending limits');
 }

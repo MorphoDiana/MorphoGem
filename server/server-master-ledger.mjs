@@ -14,6 +14,14 @@ const limits = {
 };
 const usage = () => ({...Object.fromEntries(Object.keys(limits).map(k=>[k,0])),attempts:{}});
 const count = n => Number.isSafeInteger(n) && n >= 0;
+// Continuous modeling keeps the original protocol budget and every counter.
+// Only cumulative work limits are optional. Never relax spending, external
+// credits, parallelism or the bounds of an individual outbound request.
+const workCounters=new Set(['jobs','decisionTurns','activeMs','images','tokens','toolCalls','modelRequests']);
+export function remainingQuota(meter,key,limit=meter.limit) {
+  if (meter.continuous && workCounters.has(key)) return Infinity;
+  return limit[limits[key]]-meter.used[key]-meter.reserved[key];
+}
 export function effectiveParallel(budget,settings,availableSlots=8) {
   const concurrency = settings.concurrency ?? 1;
   guard(count(availableSlots) && count(concurrency));
@@ -23,7 +31,7 @@ export function effectiveParallel(budget,settings,availableSlots=8) {
 function checkBudget(meter,amount,limit=meter.limit) {
   for (const [key,n] of Object.entries(amount)) {
     guard(Object.hasOwn(limits,key) && count(n));
-    guard(meter.used[key]+meter.reserved[key]+n <= limit[limits[key]],'BUDGET_EXHAUSTED',key);
+    guard(count(meter.used[key]+meter.reserved[key]+n) && n<=remainingQuota(meter,key,limit),'BUDGET_EXHAUSTED',key);
   }
 }
 export function tightenBudget(state,limit) {
@@ -31,7 +39,7 @@ export function tightenBudget(state,limit) {
   const {meter} = state;
   guard(Object.keys(limit).every(k=>limit[k]<=meter.limit[k]),'FORBIDDEN');
   checkBudget(meter,Object.fromEntries(Object.keys(limits).map(k=>[k,0])),limit);
-  guard(Object.values(meter.used.attempts).every(n=>n<=limit.maxAttemptsPerStage),'BUDGET_EXHAUSTED');
+  if (!meter.continuous) guard(Object.values(meter.used.attempts).every(n=>n<=limit.maxAttemptsPerStage),'BUDGET_EXHAUSTED');
   meter.limit = structuredClone(limit);
 }
 function add(target,amount,sign=1) {
@@ -83,8 +91,8 @@ export function settleBudget(state,id,actual={},unknown=false,{reuseParent=false
   }
 }
 const workerCounters=['images','modelRequests','tokens','toolCalls','costMicros','tripoCalls'];
-export function exceedsWorkerLimits({used,limit}) {
-  return workerCounters.some(k=>used[k]>limit[limits[k]]);
+export function exceedsWorkerLimits({used,limit,continuous}) {
+  return workerCounters.some(k=>!(continuous && workCounters.has(k)) && used[k]>limit[limits[k]]);
 }
 
 // A legacy ticket can be smaller than the worker's final, already incurred usage.
@@ -159,7 +167,8 @@ function initial(o,uuid) {
     policyDigest:digest(o.policy || {}),policy:o.policy || {},settings:o.settings || {},planId:null,planDigest:null,plan:null,activeBomId:null,bom:null,intent:null,
     bomConfirmation:null,baseId:null,target:null,skillVersions:[],activeOperationId:null,operations:{},branches:{},
     selected:{},bindings:{},bindingProofs:{},retiredParts:[],wakeQueue:[],generation:0,userGate:null,gates:[],pendingDecision:null,pendingReasons:[],
-    decisions:{},userApprovalRefs:{},published:null,meter:{limit:o.budget,used:usage(),reserved:usage(),currency:'USD'},
+    decisions:{},userApprovalRefs:{},published:null,meter:{limit:o.budget,used:usage(),reserved:usage(),currency:'USD',
+      ...(o.continuous===true && {continuous:true})},
     activity:{running:[],since:null,clockId:null},reservations:{},idempotency:{},externalEffects:{},trustedEvents:{},
     turns:{},proposals:{},progress:{},heads:{},audits:{},strategies:{},verifications:{},forks:{},postDelivery:null,
   };

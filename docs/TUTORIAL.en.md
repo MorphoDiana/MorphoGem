@@ -74,7 +74,7 @@ For 2D skeletal animation, select **Spine → Load lanternfish example → Gener
 
    During part design and multi-view generation, the image provider receives the mask as a segmentation reference. If a save fails, choose the image again or click **Remove** to clear the optional mask. Check the previews before starting.
 
-3. Check the model, plugin and image routes. The defaults are **256 jobs, 180 active minutes, USD 0 and 0 Tripo calls**. Production, reviews and retries count as jobs. With zero Tripo calls, Blender models and colors every part locally. Set a separate Tripo allowance to permit uploads of images or models and use of Tripo credits.
+3. Check the model, plugin and image routes. **No limit on production attempts or runtime** is selected by default. You can pause anytime. Clear the checkbox to set job and time limits. Metered charges and Tripo calls both default to zero. With zero Tripo calls, Blender models and colors every part locally. Set a separate Tripo allowance to permit uploads of images or models and use of Tripo credits.
 4. Click **Start automatic build** to authorize this task. The Master plans the parts, generates views, builds, colors and assembles the model, and runs independent reviews. Once verification passes, the host saves the result to the current `.mgem`. Check **Progress flow** and the assistant for updates or decisions that need your attention.
 
 **Choosing a budget**

@@ -70,12 +70,8 @@ export function wholeInspector({job,taskId,review,effect,signal,source,artwork,f
     await fs.writeFile(path.join(folder,step+'.json'),JSON.stringify(report),{flag:'wx'});
     if (report.passed) return null;
     guard(report.defects.length,'QUALITY_FAILED');
-    return correction(report.defects);
+    return report.defects;
   };
-}
-
-function correction(defects) {
-  return defects.map(d=>d.issue+' → '+d.fix).join('\n');
 }
 
 // A timed-out CLI inspection has no verdict. Its request still pins the
@@ -128,9 +124,11 @@ async function interruptedCandidate(folder,state,job,step,images,resources) {
 // A failed sequence has no checkpoint. Only reuse draft pixels pinned by
 // the current branch's inspections.
 export async function reviewedDraft(dir,state,job) {
-  const jobId=state.branches['root:whole_views']?.jobIds.at(-1);
+  const jobs=new Map(Object.values(state.operations).flatMap(op=>op.jobs??[]).map(j=>[j.jobId,j]));
+  // An approval stop before dispatch has no draft of its own.
+  const jobId=state.branches['root:whole_views']?.jobIds.findLast(id=>!jobs.get(id)?.attemptReleased);
   if (!uuid.test(jobId)) return;
-  const prior=Object.values(state.operations).flatMap(op=>op.jobs).find(j=>j.jobId===jobId);
+  const prior=jobs.get(jobId);
   if (prior?.kind!=='produce' || prior.stage!==job.stage || prior.sourceId!==job.sourceId ||
       prior.status!=='failed' || prior.headId || !['QUALITY_FAILED','BUDGET_EXHAUSTED','PROVIDER_UNAVAILABLE'].includes(prior.errorCode)) return;
   const steps=Object.values(state.externalEffects).filter(e=>e.jobId===jobId &&
@@ -190,7 +188,7 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
   if (previous) {
     for (const role of roles) {
       const repairs=job.viewRepairs.filter(d=>d.role===role);
-      if (repairs.length) {feedback.set(role,correction(repairs));continue;}
+      if (repairs.length) {feedback.set(role,repairs);continue;}
       const name=previous.images[role];
       if (!name) continue;
       const file='reuse-'+role+'.png';

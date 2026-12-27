@@ -11,7 +11,7 @@ import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {prepareWorkerReferences,workerImageEffect,estimateWorkerJob,viewAuditPrompt} from '../scripts/agent-studio-workers.mjs';
 import {generateWholeViews,wholeInspector,wholeGatePassed,measureWhole,reviewedDraft} from '../scripts/whole-view-sequence.mjs';
 import {createWorkerExecutor,validateWorkerCall} from '../server/server-agent-runtime.mjs';
-import {createMasterController,reserveApiEffect} from '../server/server-master-controller.mjs';
+import {automaticInstructions,createMasterController,reserveApiEffect} from '../server/server-master-controller.mjs';
 import {agentWorkspace,createMasterBackend} from '../server/server-blender-agent.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
 import {agentCommand} from '../scripts/blender-agent.mjs';
@@ -123,6 +123,68 @@ test('only the vetoed view is generated from a verified prior checkpoint, with t
   assert.deepEqual(checked.map(r=>r[0]),roles);
 });
 
+for (const continuous of [false,true])
+test('verified single-view rejections stay within the chosen mode, continuous='+continuous,async t=>{
+  const projectDir=await tmp(t),ctx={taskId:uuid(),projectId:'local',role:'scheduler',epoch:0};
+  const budget=productionBudget({jobs:20,minutes:30,usd:0,tripo:0});
+  const attempts=[],prompts=[],seq=[];
+  const c=createMasterController({...ctx,projectDir,track:'cli',continuous,budget,settings:{maxIterations:2},
+    policy:{autoAdvance:true},checkDispatch(){},estimateJob:j=>estimateWorkerJob(j,{},'cli'),
+    async beforeClaim(s,job){
+      if (job.kind!=='produce') return;
+      const previous=await reviewedDraft(projectDir,s,job);
+      if (previous) {
+        job.reviewedDraft=previous;
+        job.viewRepairs=previous.defects;
+      }
+      job.viewRepairLimit=0;
+    },
+    executors:{async produce(job,{effect}){
+      attempts.push(job.jobId);
+      const folder=path.join(projectDir,'refine-'+job.jobId);
+      await fs.mkdir(folder);
+      const review={capabilities:{model:'fixture',vision:{tested:true}},async invoke(req){
+        const bad=attempts.length<7 && req.blocks.length===3;
+        seq.push(req.blocks.length);
+        return {response:JSON.stringify({role:'audit',summary:'checked',recommendation:bad?'repair':'accept',
+          defects:bad?[{...defect,area:'orientation',issue:'[left] private error text',fix:'Level the left camera.'}]:[]})};
+      }};
+      const inspect=wholeInspector({job,taskId:ctx.taskId,review,artwork,effect,source,folder});
+      const {requests}=await run(folder,job,{inspect,previous:job.reviewedDraft});
+      prompts.push(...requests);
+      return {ok:true,head:{id:uuid(),stage:job.stage,digest:digest(job.jobId),passed:false},missingAudit:true};
+    },audit_only:job=>({ok:true,head:{id:job.sourceId,stage:job.stage,passed:true,digest:digest(attempts.at(-1))},
+      views:roles.map(role=>({role}))})}});
+  const call=(action,args,extra={})=>c.handle({...ctx,turnId:uuid(),trusted:true,source:'ui'},
+    {v:1,projectId:ctx.projectId,taskId:ctx.taskId,action,args,...extra});
+  const plan=await call('plan',{goal:'Assembly',wholeViews:'required',target:'whole_views',intent:'production',
+    proposedBom:{parts:source.parts},budget,bomConfirmation:'auto'},{expectedRevision:0,idempotencyKey:uuid()});
+  assert.ok(plan.ok,JSON.stringify(plan.error));
+  const s=await c.wake({},{maxTurns:0});
+  assert.equal(s.meter.used.decisionTurns,0);
+  assert.equal(attempts.length,continuous?7:2,JSON.stringify(s.pendingReasons));
+  assert.deepEqual(s.reservations,{});
+  if (!continuous) {
+    const {data}=await call('status',{});
+    assert.equal(data.state,'PAUSED');
+    assert.equal(data.resumeGate,null);
+    assert.equal(data.budgetIssue,'stage');
+    assert.deepEqual(data.stageBudget,{stage:'whole_views',kind:'produce',partId:null,used:2,limit:2,
+      lastError:'QUALITY_FAILED',view:'left',area:'orientation'});
+    assert.deepEqual(automaticInstructions({...s,pauseMode:null}).reviewIssues,
+      [{jobId:attempts.at(-1),stage:'whole_views',partId:null,view:'left',issues:['orientation']}]);
+    assert.equal(s.meter.used.jobs,2);
+    assert.equal(prompts.length,0);
+    return;
+  }
+  assert.equal(s.pendingDecision?.kind,'WHOLE_VIEWS_READY');
+  assert.equal(s.meter.used.attempts['root:whole_views:audit'],1);
+  assert.deepEqual(seq.slice(-5),[2,3,4,5,6]);
+  assert.equal(prompts[0].output,'raw-left.png');
+  assert.match(prompts[0].prompt,/Level the left camera/);
+  assert.doesNotMatch(prompts[0].prompt,/private error text/);
+});
+
 test('a repeated defect stops before any downstream generation',async t=>{
   for (const limit of [0,1]) {
     const folder=await tmp(t);
@@ -150,6 +212,12 @@ test('a resumed partial job rechecks only ledger-pinned pixels and carries the f
   }};
   const inspect=wholeInspector({job,taskId:uuid(),review,artwork,effect,source,folder});
   await assert.rejects(run(folder,job,{inspect}),{code:'QUALITY_FAILED'});
+  // Export operations have no jobs. An approval stopped before dispatch
+  // must not hide the last pinned report either.
+  const skipped=uuid();
+  state.operations.export={exportId:uuid(),state:'succeeded'};
+  state.operations.approval={jobs:[{jobId:skipped,attemptReleased:true}]};
+  state.branches['root:whole_views'].jobIds.push(skipped);
   assert.equal(await reviewedDraft(dir,state,jobFor()),undefined);
   const next=jobFor({sourceId:job.sourceId}),draft=await reviewedDraft(dir,state,next);
   assert.deepEqual(Object.keys(draft.images),['front','left']);

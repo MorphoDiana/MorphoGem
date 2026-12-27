@@ -194,10 +194,12 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   await assert.rejects(run({...limits,projectId:'other'}),{code:'INVALID_REQUEST'});
   await assert.rejects(run({...limits,jobs:-1}),{code:'INVALID_REQUEST'});
   await assert.rejects(run({...limits,confirmEachStage:'false'}),{code:'INVALID_REQUEST'});
+  await assert.rejects(run({...limits,continuous:'false'}),{code:'INVALID_REQUEST'});
   const old=await run(undefined);
   const state=taskId=>createMasterLedger({projectDir:dir,projectId:project.id,taskId,existingOnly:true}).state();
   const previous=await state(old.taskId);
   assert.equal(previous.policy.autoAdvance,true);
+  assert.equal(previous.meter.continuous,true);
   assert.equal(previous.policy.confirmEachStage,false);
   assert.equal(previous.policy.deliveryAuthorized,true);
   const fresh=await run(limits);
@@ -210,8 +212,10 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   assert.equal(s.meter.limit.maxActiveMs,2700000);
   assert.equal(s.meter.limit.maxCostMicros,0);
   assert.equal(s.meter.limit.maxTripoCalls,0);
+  assert.ok(!s.meter.continuous);
   assert.deepEqual(await state(old.taskId),previous);
-  const staged=await state((await run({...limits,confirmEachStage:true})).taskId);
+  const staged=await state((await run({...limits,confirmEachStage:true,continuous:true})).taskId);
+  assert.equal(staged.meter.continuous,true);
   assert.equal(staged.policy.confirmEachStage,true);
   assert.equal(staged.policy.deliveryAuthorized,false);
   assert.equal(staged.settings.localModelingOnly,true);
@@ -249,6 +253,9 @@ test('a new build after idle chat picks up changed project settings and review m
   assert.equal(prompts[1].modelingSettings.topology,'quad');
   assert.equal(prompts[1].budget.limit.maxParallel,6);
   assert.equal(prompts[1].budget.limit.maxAttemptsPerStage,9);
+  assert.equal(prompts[1].budget.continuous,true);
+  assert.equal(prompts[1].remainingBudget.tokens,'unlimited');
+  assert.equal(prompts[1].modelingSettings.maxIterations,undefined);
   await trackConfig({op:'save',confirmEachStage:true});
   const third=await run('review before continuing');
   assert.notEqual(third.taskId,second.taskId);

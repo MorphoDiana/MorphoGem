@@ -589,6 +589,7 @@ test('explicit resume retries an unsent whole-view job on the same CLI task with
   assert.deepEqual(failed.pendingReasons,['APPROVAL_REQUIRED']);
   assert.deepEqual(failed.externalEffects,{});
   assert.equal(failed.meter.used.jobs,1);
+  assert.equal(failed.meter.used.attempts['root:whole_views'],0);
   must(await c.call(request('pause',{mode:'drain',reason:'image approval'},failed.revision)));
   assert.equal(await c.claimWake(),null);
   const paused=await c.state();
@@ -604,6 +605,7 @@ test('explicit resume retries an unsent whole-view job on the same CLI task with
   assert.deepEqual(generation,dispatch);
   assert.deepEqual(ready.meter.limit,limit);
   assert.equal(ready.meter.used.jobs,2);
+  assert.equal(ready.meter.used.attempts['root:whole_views'],1);
   assert.equal(ready.meter.used.images,1);
   assert.equal(ready.meter.used.costMicros,0);
   assert.equal(ready.policy.feeAuthorized,false);

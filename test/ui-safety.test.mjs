@@ -92,6 +92,130 @@ test('budget errors explain the applicable limit without a CLI settings shortcut
   }
 });
 
+test('a stage limit without a resume gate explains the last failed view and keeps the draft', async () => {
+  for (const locale of ['en', 'zh-CN']) {
+    const en = locale === 'en', messages = [];
+    const {ui, $, emit} = consoleFixture(undefined, {toast: text => messages.push(text)}, locale);
+    const plane = ui.getMasterPlaneState(), host = $('#agyMilestoneHost');
+    const data = {state:'PAUSED',budgetIssue:'stage',pendingReasons:['BUDGET_EXHAUSTED'],resumeGate:null,
+      stageBudget:{stage:'whole_views',partId:null,kind:'produce',used:5,limit:5,
+        lastError:'QUALITY_FAILED',view:'front',area:'orientation'}};
+    Object.assign(plane,{taskId:'task',data});
+    const render = () => emit({event:'session-state',session:{taskId:'task',logs:[{kind:'error',text:'BUDGET_EXHAUSTED'}]}});
+    render();
+    assert.equal(host.hidden,false);
+    assert.equal(host.children.length,1);
+    assert.equal(host.children[0].children.length,2);
+    const detail = host.children[0].children[1].textContent;
+    assert.match(detail,en ? /Whole Views.*Production 5\/5.*quality check failed.*Front view.*orientation.*No attempts left.*Automatic build/ :
+      /整机多视图.*制作 5\/5.*质量检查.*正视图.*朝向.*次数已用完.*全自动建模/);
+    assert.ok($('#agyLogViewport').children[0].children[0].textContent.includes(detail));
+    assert.equal($('#agyAutomaticBtn').disabled,false);
+    $('#agyFollowupInput').value = 'new idea';
+    await $('#agyFollowupForm').onsubmit({preventDefault:noop});
+    assert.equal($('#agyFollowupInput').value,'new idea');
+    assert.deepEqual(messages,[detail]);
+
+    data.decision = plane.milestone = {kind:'BATCH_EXCEPTION',decisionId:'d',reasons:data.pendingReasons};
+    data.stageBudget = {stage:'part_views',partId:'tower',kind:'audit_only',used:3,limit:3,
+      lastError:'AUDIT_INVALID',view:'<script>',area:'constructor'};
+    render();
+    assert.equal(host.children.length,1);
+    const card = host.children[0].children;
+    const summary = card.find(row => row.className === 'agy-ms-summary').textContent;
+    assert.match(summary,en ? /Part Views.*tower.*Review 3\/3.*Invalid review result/ : /单件正交图.*tower.*审核 3\/3.*审核结果无效/);
+    assert.doesNotMatch(summary,/script|constructor|function/);
+    assert.equal(card.some(row => row.className === 'agy-ms-actions'),false);
+  }
+});
+
+test('a corrected stage count offers the current action only for the matching budget failure', () => {
+  for (const locale of ['en', 'zh-CN']) {
+    const en = locale === 'en';
+    const {ui, $, emit} = consoleFixture(undefined, {}, locale);
+    const plane = ui.getMasterPlaneState(), host = $('#agyMilestoneHost');
+    const decision = {kind:'BATCH_EXCEPTION',decisionId:'d',reasons:['BUDGET_EXHAUSTED']};
+    const data = {state:'DECISION',decision,pendingReasons:decision.reasons,stageBudget:{
+      stage:'whole_views',kind:'produce',used:4,limit:5,lastError:'QUALITY_FAILED',view:'front',area:'orientation'}};
+    Object.assign(plane,{taskId:'task',data,milestone:decision});
+    const render = () => emit({event:'session-state',session:{taskId:'task',logs:[]}});
+    const content = node => [node.textContent,...node.children.map(content)].join(' ');
+    render();
+    assert.match(content(host),en ? /Production 4\/5.*1 attempt left.*Send “continue”/ : /制作 4\/5.*还可尝试 1 次.*发送“继续”/);
+    assert.doesNotMatch(content(host),/BUDGET_EXHAUSTED|No attempts left|次数已用完|Task Paused|任务已暂停/);
+
+    data.state = 'PAUSED';
+    data.resumeGate = {kind:'resume',gateId:'44444444-4444-4444-8444-444444444444',decisionId:'d'};
+    render();
+    assert.match(content(host),en ? /1 attempt left.*Resume this task.*Resume Execution/ : /还可尝试 1 次.*恢复当前任务.*显式恢复执行/);
+    assert.doesNotMatch(content(host),/BUDGET_EXHAUSTED|Send “continue”|发送“继续”/);
+    assert.equal(content(host).match(/4\/5/g).length,1);
+    assert.equal(host.children.at(-1).children.at(-1).children[0].disabled,false);
+    decision.reasons = data.pendingReasons = ['PROVIDER_UNAVAILABLE'];
+    render();
+    assert.doesNotMatch(content(host),/4\/5|attempt left|还可尝试/);
+  }
+});
+
+test('continuous chat and automatic runs show usage, cost and Tripo caps without the retired limits', () => {
+  for (const locale of ['en','zh-CN']) {
+    const en = locale === 'en';
+    const {ui,$,emit} = consoleFixture(undefined,{},locale);
+    const plane = ui.getMasterPlaneState(), banner = $('#agyRunningBanner'), host = $('#agyMilestoneHost');
+    const data = {state:'RUNNING',autoAdvance:true,budget:{continuous:true,
+      used:{jobs:17,decisionTurns:7,modelRequests:18,toolCalls:66,images:13,costMicros:1000000,tripoCalls:2},
+      limit:{maxJobs:10,maxDecisionTurns:4,maxCostMicros:4000000,maxTripoCalls:6},
+      reserved:{costMicros:500000,tripoCalls:1}}};
+    Object.assign(plane,{taskId:'task',data});
+    const content = node => [node.textContent,...node.children.map(content)].join(' ');
+    const render = () => emit({event:'session-state',session:{taskId:'task',logs:[]}});
+    for (const automaticProduction of [false,true]) {
+      data.automaticProduction = automaticProduction;
+      render();
+      assert.match(banner.textContent,en ? /Jobs used 17/ : /已用作业 17/);
+      assert.doesNotMatch(banner.textContent,/17\//);
+      const usage = content($('#agyMasterTelemetryBar'));
+      assert.match(usage,en ? /No limit on production attempts or runtime.*Jobs used 17.*Requests used 18/ : /不限制作次数和运行时间.*已用作业 17.*已用请求 18/);
+      assert.match(usage,/Tripo 2 \(\+1\)\/6.*\$1\.00 \(\+\$0\.5000\)\/\$4\.00/);
+      assert.doesNotMatch(usage,/Jobs left|Images left|剩余作业|图像余量|\/10\b|\/4\b/);
+    }
+    data.state = 'DECISION';
+    data.decision = plane.milestone = {kind:'BOM_READY',decisionId:'d',
+      evidence:{estimate:{jobs:30,availableJobs:1,tripoCalls:5}}};
+    render();
+    assert.match(content(host),en ? /Estimated jobs 30.*Not enough Tripo calls/ : /预计作业 30.*Tripo 剩余额度不足/);
+    assert.doesNotMatch(content(host),/available jobs|预计作业超过|30 \/ 1/);
+    data.budget.continuous = false;
+    render();
+    assert.match(content(host),en ? /30 \/ 1.*exceeds available jobs/ : /30 \/ 1.*预计作业超过/);
+  }
+});
+
+test('continuous tasks keep the resume gate after a legacy pause and still surface paid limits', () => {
+  const {ui,$,emit} = consoleFixture();
+  const data = {state:'PAUSED',budget:{continuous:true},pendingReasons:[],
+    resumeGate:{kind:'resume',gateId:'44444444-4444-4444-8444-444444444444',decisionId:null}};
+  Object.assign(ui.getMasterPlaneState(),{taskId:'task',data});
+  const host = $('#agyMilestoneHost');
+  const render = () => emit({event:'session-state',session:{taskId:'task',logs:[{kind:'error',text:'BUDGET_EXHAUSTED'}]}});
+  const log = () => $('#agyLogViewport').children[0].children[0].textContent;
+  render();
+  assert.equal(host.children[0].children.at(-1).children[0].disabled,false);
+  assert.match(log(),/No limit on production attempts/);
+  data.pendingReasons = ['BUDGET_EXHAUSTED'];
+  data.budgetIssue = 'stage';
+  data.stageBudget = {stage:'whole_views',kind:'produce',used:5,limit:5};
+  render();
+  assert.doesNotMatch(log(),/attempts left|used all|5\/5/);
+  assert.match(host.children[0].children[1].textContent,/No limit on production attempts/);
+  data.budgetIssue = 'task';
+  render();
+  assert.match(log(),/spending limit.*Tripo/);
+  data.budgetIssue = 'job';
+  render();
+  assert.match(log(),/job reservation/);
+});
+
 test('automatic banner uses running stages and processed image requests independently of the image budget', () => {
   for (const locale of ['en','zh-CN']) {
     const {ui, $, emit} = consoleFixture(undefined, {}, locale);

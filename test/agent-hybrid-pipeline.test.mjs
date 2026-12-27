@@ -360,7 +360,7 @@ test('autonomous master persists a resumable Tripo login pause and honors explic
     const result = await mgr.runMasterSession({blenderAgent:true,userMessage:'resume',...params});
     assert.equal(result.ok,true);
     assert.equal(result.goalMode,params.goalMode !== false);
-    assert.match(result.session.lastPrompt,params.goalMode === false ? /1\/1\./ : /1\/12\./);
+    assert.match(result.session.lastPrompt,params.goalMode === false ? /1\/1\./ : /1\/unlimited\./);
     assert.equal(result.goalStatus,'tripo_auth_required');
     const {master} = JSON.parse(await fs.readFile(path.join(config.projectDir,'work','agy-sessions.json'),'utf8'));
     assert.equal(master.goalStatus,result.goalStatus);

@@ -7,7 +7,7 @@ import path from 'node:path';
 import {productionBudget,productionDefaults,estimateProduction} from '../public/production-budget.mjs';
 import {createMasterBackend} from '../server/server-blender-agent.mjs';
 import {createMasterController} from '../server/server-master-controller.mjs';
-import {reserveBudget,settleWorkerBudget} from '../server/server-master-ledger.mjs';
+import {debit,reserveBudget,settleWorkerBudget} from '../server/server-master-ledger.mjs';
 import {digest,matchesDefinition} from '../scripts/master-schema.mjs';
 import {partStageSequence} from '../scripts/agent-route.mjs';
 
@@ -58,6 +58,59 @@ async function scenario(t,overrides={},onProduce) {
   return {c,jobs};
 }
 const noModel={capabilities(){throw Error('Unexpected paid scheduler call');}};
+test('continuous production crosses every work limit and still requires each review and publication',async t=>{
+  const {c,jobs}=await scenario(t,{continuous:true,settings:{localModelingOnly:true,maxIterations:1},
+    estimateJob:()=>({images:1,modelRequests:1,tokens:50,toolCalls:2})});
+  await c.ledger.transaction(({s,commit})=>{
+    const {limit,used}=s.meter;
+    for (const key of ['activeMs','modelRequests','jobs','images','toolCalls','tokens','decisionTurns'])
+      used[key]=limit['max'+key[0].toUpperCase()+key.slice(1)];
+    used.attempts={'root:whole_views':5,'root:whole_views:audit':5};
+    debit(s,{decisionTurns:1});
+    for(const amount of [{costMicros:1},{tripoCalls:1},{parallel:limit.maxParallel+1}])
+      assert.throws(()=>reserveBudget(s,randomUUID(),amount),{code:'BUDGET_EXHAUSTED'});
+    commit('JobSettled');
+  });
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'COMPLETED',JSON.stringify(s.pendingReasons));
+  assert.equal(s.meter.used.jobs,s.meter.limit.maxJobs+26);
+  assert.equal(s.meter.used.attempts['root:whole_views'],6);
+  assert.equal(s.meter.used.attempts['root:whole_views:audit'],6);
+  assert.deepEqual(jobs.slice(-4),['assembly','audit assembly','final','audit final']);
+  assert.ok(s.published.digest);
+  assert.deepEqual(s.reservations,{});
+});
+
+test('an existing stage stop can opt in, reload and continue the same plan without resetting usage',async t=>{
+  const {c,jobs}=await scenario(t);
+  await c.ledger.transaction(({s,commit})=>{
+    s.meter.used.attempts['root:whole_views']=5;
+    commit('JobSettled');
+  });
+  const stopped=await c.wake(noModel);
+  const {projectId,taskId,epoch}=stopped;
+  const ui={projectId,taskId,epoch,trusted:true,source:'ui',role:'scheduler'};
+  const status=async()=> (await c.handle({...ui,turnId:randomUUID()},{v:1,action:'status',projectId,taskId,args:{}})).data;
+  assert.deepEqual((await status()).stageBudget,{stage:'whole_views',partId:null,kind:'produce',used:5,limit:5});
+  assert.equal((await status()).resumeGate,null);
+  const resume=(s,d)=>c.deliverTrustedEvent(ui,{type:'UserDecision',eventId:randomUUID(),scope:'resume',option:'resume',
+    gateId:s.pauseGateId,decisionId:d?.decisionId??null,evidenceDigest:d?.evidenceDigest??s.inputDigest,
+    expectedRevision:s.revision,authorizationId:randomUUID(),expiresAt:new Date(Date.now()+60000).toISOString()});
+  await assert.rejects(resume(stopped,stopped.pendingDecision),{code:'BUDGET_EXHAUSTED'});
+  const enabled=await c.enableContinuous();
+  assert.equal((await c.enableContinuous()).revision,enabled.revision);
+  assert.ok((await c.recover()).meter.continuous);
+  assert.deepEqual(enabled.meter,{...stopped.meter,continuous:true});
+  assert.equal(enabled.planId,stopped.planId);
+  assert.equal(enabled.state,'PAUSED');
+  assert.ok((await status()).resumeGate);
+  assert.equal(jobs.length,0);
+  await resume(enabled);
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'COMPLETED');
+  assert.equal(s.meter.used.attempts['root:whole_views'],6);
+  assert.equal(s.activeBomId,stopped.activeBomId);
+});
 test('ordinary modeling chat advances a verified production plan including delivery',async t=>{
   const {c,jobs}=await scenario(t,{policy:{autoAdvance:true,deliveryAuthorized:true}});
   const s=await c.wake(noModel,{maxTurns:0});

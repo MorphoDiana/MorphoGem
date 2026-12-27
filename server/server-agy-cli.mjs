@@ -13,7 +13,7 @@ import {projectSettings} from '../public/agent-model-settings.mjs';
 import {bindingContext,withProjectTransaction} from './server-project-tx.mjs';
 import {createProjectSkills} from './server-project-skills.mjs';
 import {loadAllMods} from './server-mods.mjs';
-import {createMasterLedger} from './server-master-ledger.mjs';
+import {createMasterLedger,remainingQuota} from './server-master-ledger.mjs';
 import {createMasterController,reserveApiEffect,recoverProjectPublication} from './server-master-controller.mjs';
 import {apiProduction,estimateWorkerJob,renderAuditViews} from '../scripts/agent-studio-workers.mjs';
 import {productionImageChannel} from '../scripts/agent-image.mjs';
@@ -646,6 +646,9 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       deliveryAuthorized:delegate && !confirmEachStage,confirmBeforeProduction:create?.confirmBeforeProduction===true,
       feeAuthorized:create?.feeAuthorized??(api && budget.maxCostMicros>0),intent:create?.intent??'production'});
     const automaticRun=policy.automaticProduction===true && (policy.deliveryAuthorized===true || policy.confirmEachStage===true) && !saved?.forkScope;
+    // Explicit budgets and legacy clients remain capped. The desktop
+    // dialog chooses per build, while ordinary delegated chat runs through.
+    const continuous=!saved && (automatic?automatic.continuous===true:delegate && !create?.budget);
     const taskSettings=saved?.settings??productionSettings(w.settings,automaticRun && budget.maxTripoCalls===0);
     const ctx={projectId,taskId,projectDir,projectPath:a.path};
     const {runtime,caps,diagnostic}=inspected??await inspectRuntime(ctx);
@@ -687,14 +690,14 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         j.stage==='coloring' && saved?.forkScope?.sequence[0]==='coloring'?{...j,localRepaint:true}:j,
         taskSettings,tracks.worker.track)}),
       ...(options.estimateJob && {estimateJob:options.estimateJob}),
-      inputs,track:summary.track,runtimeProfileId:profileId,settings:taskSettings,policy,budget,
+      inputs,track:summary.track,runtimeProfileId:profileId,settings:taskSettings,policy,budget,continuous,
       liveCostLimit:managed?async ()=>(await resolveTracks()).maxCostMicros:undefined,
       defaultApiFees:api && defaultApiMessage(saved),
       workspaceKey:w.workspaceKey,inputVersion:w.inputVersion,inputDigest:w.inputDigest,semanticDigest:w.semanticDigest,stamp:w.stamp,
       resolveInputs:hash=>latest.inputDigest===hash?inputsOf(latest):[],
       authorize:()=>key(a)===key(active()),onEntry:frame=>onEntry(a,frame),skills:options.skills,
       modelUpperBound:options.modelUpperBound??(managed && !api?s=>({tokens:Math.min(262144,
-        Math.max(0,s.meter.limit.maxTokens-s.meter.used.tokens-s.meter.reserved.tokens)),costMicros:0}):undefined),estimatePlan:options.estimatePlan,
+        Math.max(0,remainingQuota(s.meter,'tokens'))),costMicros:0}):undefined),estimatePlan:options.estimatePlan,
       checkDispatch:managedWorker?async (jobs,imagePolicy)=>{
         if(jobs.some(j=>j.kind==='produce' && ['part_design','whole_views','part_views'].includes(j.stage)))
           await productionImageChannel(imagePolicy);
@@ -805,7 +808,8 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       for (const k of ['feeAuthorized','confirmBeforeProduction']) guard(body[k]===undefined || typeof body[k]==='boolean');
     }
     if (body.autoProduction!==undefined) {
-      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo','confirmEachStage']);
+      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo','confirmEachStage','continuous']);
+      guard(body.autoProduction.continuous===undefined || typeof body.autoProduction.continuous==='boolean');
       guard(body.autoProduction.confirmEachStage===undefined || typeof body.autoProduction.confirmEachStage==='boolean');
       guard(message && !taskId && body.budget===undefined && body.feeAuthorized===undefined &&
         body.confirmBeforeProduction===undefined && body.intent===undefined && body.autoProduction.projectId===a.id &&
@@ -2013,12 +2017,15 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
             masterSession.lastModel=task.summary.model;
           }
           const state=await task.controller.ledger.state();
-          if (state.policy?.automaticProduction && isGoal && !refinement && maxGoalRounds===undefined) {
+          const continuous=state.meter.continuous && isGoal && !refinement;
+          if (continuous) {
+            clampedMaxRounds=masterRun.maxGoalRounds=null;
+          } else if (state.policy?.automaticProduction && isGoal && !refinement && maxGoalRounds===undefined) {
             clampedMaxRounds=masterRun.maxGoalRounds=state.meter.limit.maxDecisionTurns;
           }
           if (refinement) guard(state.forkScope &&
             state.forkScope.sequence.join()===direct.refinement.sequence.join(),'SCOPE_DENIED');
-          masterSession.lastPrompt=direct.schedulerPrompt(1,clampedMaxRounds,{revision:state.revision,target:state.target,
+          masterSession.lastPrompt=direct.schedulerPrompt(1,clampedMaxRounds??'unlimited',{revision:state.revision,target:state.target,
             budget:await task.controller.effectiveMeter(state),decision:state.pendingDecision,allowed:state.pendingDecision?.allowed});
           if (!task.runtime && callTripo && !refinement && !state.forkScope && !state.activeBomId) {
             const batch=await detectResumableParallelBatch(direct.env.MORPHOGEM_AGENT_DIR,state.settings);
@@ -2061,7 +2068,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
           }
           goalStatus=(settled.state==='COMPLETED' && Boolean(settled.published?.digest))?'completed':
             ['WAITING_USER','PAUSING','PAUSED'].includes(settled.state)?'waiting_user':exported?'exported':!task.runtime?'runtime_incompatible':
-            !isGoal?'single_turn':goalRoundsRan>=clampedMaxRounds?'max_rounds':'stalled';
+            !isGoal?'single_turn':!continuous && goalRoundsRan>=clampedMaxRounds?'max_rounds':'stalled';
           if (!task.runtime && goalStatus==='runtime_incompatible') {
             const untested=task.summary.capabilityStatus==='untested';
             const reason=task.summary.reason||'Unverified CLI role';
