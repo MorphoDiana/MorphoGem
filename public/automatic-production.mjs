@@ -32,7 +32,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
       <div class="auto-image-amount" hidden>
         <label>${tr('生图上限 (USD)','Image limit (USD)')}
           <input class="ng-input" name="imageUsd" type="number" min="${imageAttemptMicros/1e6}" max="1000000" step="0.01" required value="0" disabled aria-describedby="autoImageHint"></label>
-        ${[5,10].map(n=>`<button type="button" class="ng-btn" data-image-calls="${n}">${n} ${tr('次','calls')} · ${dollars(n*imageAttemptMicros)}</button>`).join('')}
+        ${[5,10].map(n=>`<button type="button" class="ng-btn" data-image-calls="${n}"></button>`).join('')}
       </div>
       <p id="autoImageHint" aria-live="polite"></p>
     </section>
@@ -45,10 +45,12 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
   const $=key=>dialog.querySelector(key);
   const form=$('form'), submit=$('[type=submit]'), status=$('[role=status]');
   const {confirmEachStage:review,continuous,imageApiAuthorized:authorize,imageUsd}=form.elements;
+  const presets=dialog.querySelectorAll('[data-image-calls]');
   const urls=[],refresh=[];
   const fields={};
   const failed=new Set();
   let saving=false,imageSummary,maxCostMicros;
+  const availableCalls=limit=>Math.floor(Math.min(limit,maxCostMicros ?? limit)/imageAttemptMicros);
   function imageValues() {
     const enabled=authorize.checked && !authorize.disabled;
     return {imageApiAuthorized:enabled,imageUsd:enabled?imageUsd.valueAsNumber:0};
@@ -57,6 +59,10 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     authorize.disabled=review.disabled || imageSummary?.hasApi===false;
     const values=imageValues(),micros=imageBudgetMicros(values);
     $('.auto-image-amount').hidden=imageUsd.disabled=!values.imageApiAuthorized;
+    for (const btn of presets) {
+      const limit=Number(btn.dataset.imageCalls)*imageAttemptMicros,count=availableCalls(limit);
+      btn.textContent=dollars(limit)+' · '+tr(`最多可用 ${count} 次`,`Up to ${count} ${count===1?'call':'calls'}`);
+    }
     const apiFirst=imageSummary?.first==='api';
     $('[data-image-route]').textContent=apiFirst ? tr('生图首选 API','API first for images')+
       (imageSummary.model?' · '+imageSummary.model:'') :
@@ -67,7 +73,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
       tr('当前仅配置了 CLI 生图。可在生图设置中添加 API。','Only CLI image generation is configured. Add an API in image settings.') :
       tr('尚未配置生图渠道。请先检查生图设置。','No image route configured. Check image settings.'));
     else {
-      hints.push(tr(`每次 API 请求预留 ${perImage}，重试也计入。`,`Each image API attempt reserves ${perImage}, including retries.`));
+      hints.push(tr(`每次 API 请求预留 ${perImage}，重试也计入。部件四视图优先用一次请求生成一张 2×2 联图。`,`Each image API attempt reserves ${perImage}, including retries. The first attempt for four part views uses one request for a 2×2 sheet.`));
       const fallback=imageSummary?.hasCli===false ?
         tr('未配置 CLI 生图，额度不足时无法继续生图。','Without an image CLI, generation stops when the budget runs out.') :
         tr('余额不足时改用已配置的 CLI。','If funds run low, generation falls back to a configured CLI.');
@@ -78,7 +84,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
         if (micros===null) hints.push(tr('请填写生图上限或选择上方金额。','Enter an image limit or choose a preset above.'));
         else {
           const cap=Math.min(micros,maxCostMicros ?? micros);
-          const count=Math.floor(cap/imageAttemptMicros);
+          const count=availableCalls(micros);
           if (cap<micros) hints.push(tr(`全局费用上限为 ${dollars(cap)}。`,`The global cap is ${dollars(cap)}.`));
           hints.push(tr(`按设置顺序生图，最多可预留 ${count} 次 API 请求。`,`Saved image order applies, with up to ${count} API ${count===1?'attempt':'attempts'}.`));
         }
@@ -175,7 +181,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
   review.onchange=continuous.onchange=updateHint;
   fields.tripo.oninput=updateHint;updateHint();
   authorize.onchange=imageUsd.oninput=fields.usd.oninput=updateStatus;
-  for (const btn of dialog.querySelectorAll('[data-image-calls]')) btn.onclick=()=>{
+  for (const btn of presets) btn.onclick=()=>{
     if (imageUsd.disabled) return;
     imageUsd.value=(Number(btn.dataset.imageCalls)*imageAttemptMicros/1e6).toFixed(2);
     updateStatus();

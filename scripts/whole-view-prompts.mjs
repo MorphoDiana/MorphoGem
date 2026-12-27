@@ -61,6 +61,20 @@ function notes(value,role) {
     .filter(s=>!background.test(s)).join(' ').trim();
 }
 
+// A bad global camera survives local edits. Prefer the explicit scope from
+// the new inspector, and recognize earlier signed reports on resume as well.
+export function resetViewCamera(role,feedback) {
+  const rows=Array.isArray(feedback)?feedback.filter(d=>d.role===role):[{fix:feedback}];
+  return rows.some(({area,issue,fix})=>{
+    const text=[issue,fix].join(' ');
+    if (/\[camera\]/i.test(text)) return true;
+    if (area && !['alignment','orientation','silhouette','scale','handedness'].includes(area)) return false;
+    return /\b(camera (is|uses?|pitch\w*|tilt\w*|roll\w*|angle|pose|view|projection)|(?:level|orthographic|tilted|oblique) camera)\b/i.test(text) ||
+      /\b(perspective|isometric|three.quarter) (view|projection|distortion|camera|angle)|\bvanishing points?\b/i.test(text) ||
+      /相机(?:位置|视角|俯仰|倾斜)|俯视角|仰视角|透视(?:畸变|视角|投影)|斜俯视/.test(text);
+  });
+}
+
 function reviewFor(role,feedback) {
   // Geometry corrections can also be plain text. Keep the camera fix usable
   // for callers that still supply a list of "observation → correction" lines.
@@ -70,7 +84,7 @@ function reviewFor(role,feedback) {
       const match=line.match(/^(.*?)\s*(?:→|->)\s*(.*)$/);
       return {issue:match?.[1],fix:match?match[2]:line};
     });
-  const reproject=rows.some(({area,issue,fix})=>area==='orientation' || area==='handedness' ||
+  const reproject=resetViewCamera(role,feedback) || rows.some(({area,issue,fix})=>area==='orientation' || area==='handedness' ||
     !audit && /\b(?:camera|pitch|tilt(?:ed)?|perspective|orthographic|isometric|foreshortening)\b|相机|俯视|仰视|透视|正投影/i.test([issue,fix].join(' ')));
   const defects=[];
   for (const {issue,fix} of rows) {
@@ -96,12 +110,13 @@ export function wholeStructure(source,limit=maxPrompt,role=null) {
   const {dimensions,parts=[]}=source;
   const geometry=parts.map(p=>({id:p.id,...bomPartGeometry(p,parts),
     size:p.size,relativeSize:p.relativeSize}));
-  const prefix='Approved assembly data only. Blender Z-up, front -Y. XYZ dimensions in metres (width, depth, height). '+
-    placementAxes+' Each ID occurs once, including mirrorOf instances.\n';
+  const prefix=role===null?'Approved assembly data only. Blender Z-up, front -Y. XYZ dimensions in metres (width, depth, height). '+
+    placementAxes+' Each ID occurs once, including mirrorOf instances.\n':
+    'Assembly data only (metres, XYZ = width/depth/height, Z up, front -Y, local bottom-centre mounts). Each ID occurs once.\n';
   // Remove optional prose by complete fields, never by cutting serialized
   // JSON. Even an unusually verbose BOM retains all parts and transforms.
   for (const level of [2,1,0]) {
-    const data={dimensions,summary:level===2?notes(source.summary,role)||undefined:undefined,
+    const data={dimensions,summary:level===2 && role===null?notes(source.summary,role)||undefined:undefined,
       parts:parts.map((p,i)=>({...geometry[i],name:level||!p.id?p.name:undefined,
         surfaceType:level?p.surfaceType:undefined,description:level===2?notes(p.description,role)||undefined:undefined}))};
     const result=prefix+JSON.stringify(data);
@@ -117,7 +132,7 @@ function projection(source,role) {
     const {placement}=bomPartGeometry(p,parts);
     if (placement?.position) anchors.push([p.id||p.name,...project[role](placement.position)]);
   }
-  if (!anchors.length) return '';
+  if (anchors.length<2) return '';
   // These are mounting origins, not mesh bounds. A shared sight line may
   // occlude part of a distant component without hiding it completely.
   anchors.sort((a,b)=>b[3]-a[3]);
@@ -135,9 +150,9 @@ function camera(role,dimensions) {
   const aspect=width && height?' Foreground width / height '+Math.abs(width/height).toFixed(3)+' excluding margin.':'';
   return 'Strict true orthographic '+role+(plan?' plan':' elevation')+', '+orthoAxes[role]+'.'+aspect+
     (side?' Exactly 90 degrees to the front.':'')+
-    (plan?' Exactly vertical optical axis. No oblique view or visible vertical walls.':
-      ' Exact zero-degree horizontal eye-level camera, +Z up. Zero downward or upward tilt. Horizontal top and bottom surfaces must be edge-on.')+
-    ' Flat parallel projection, zero perspective distortion, zero roll. No isometric or three-quarter view.';
+    (plan?' Exactly vertical optical axis. Show no vertical walls.':
+      ' Use an eye-level view. Zero downward or upward tilt. Horizontal planes are edge-on.')+
+    ' Parallel projection, no perspective or roll.';
 }
 
 function reprojection(role) {
@@ -175,11 +190,11 @@ export function wholePrompt({source,role,identity,description,references=[],stra
   const evidence=repairEvidence(role,[shared,specific,...defects.map(d=>d.target)].some(t=>t.includes(repair))?'':repair,defects);
   const head=[
     camera(role,source.dimensions),
-    editing && 'Edit Reference '+references.length+' as the working '+role+' view. Preserve every unaffected part, its mounting point, facing direction, outline, proportions and finish. Keep correct details from earlier edits.',
+    editing && 'Edit Reference '+references.length+' as the working '+role+' view. Preserve every unaffected part and mounting point.',
     reproject && reprojection(role),
-    editing ? 'Return one complete corrected '+role+' view. Use a single camera for the entire assembly. Correct any listed axis errors without turning other parts. Keep parallel features parallel and preserve intentional asymmetry.' :
-      'Render one isolated '+role+' view of the exact same physical object. Rotate only the camera. Preserve identical geometry, proportions, component count, mounts and levels. Never redesign, reposition, duplicate or mirror the object.',
-    'Match the original artwork’s colors, saturation, materials, markings, surface finish and outline-free 3D rendering. Preserve volume under even studio lighting. No desaturation, black outlines or raised geometry for paint.',
+    editing ? 'Use a single camera. Correct only the listed defects. Keep parallel features parallel.' :
+      'Rotate only the camera. Keep the exact object, component count, mounts and proportions.',
+    'Match the original colors, saturation, materials and markings in outline-free 3D, with even studio light.',
     visibility[role],features(source,identity,role),
     (editing || reproject) && evidence,
     shared,
@@ -189,8 +204,12 @@ export function wholePrompt({source,role,identity,description,references=[],stra
     specific && specific!==shared && specific,
     !editing && !reproject && evidence,
     ...references.map((r,i)=>'Reference '+(i+1)+' — '+purpose[r]+'.'),
-    'Center the entire uncropped object with a clear margin. Pure white #FFFFFF background, no ground plane, no cast shadows, no text, labels, borders or multiple panels.',
+    'One complete centred object with margin. Pure white #FFFFFF background, no shadows, text, borders or panels.',
   ].filter(Boolean);
   const remaining=maxPrompt-[...head,...tail].join('\n').length-1;
-  return [...head,wholeStructure(source,remaining,role),...tail].join('\n');
+  // Single-piece plans often repeat the entire concept in one long BOM
+  // description. The builder and final audit still see the full original.
+  const assembly=source.parts?.length===1 && specific && source.parts[0].description?.length>240?
+    {...source,parts:[{...source.parts[0],description:undefined}]}:source;
+  return [...head,wholeStructure(assembly,remaining,role),...tail].join('\n');
 }

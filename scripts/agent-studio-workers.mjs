@@ -49,9 +49,11 @@ import {
 } from './agent-quality.mjs';
 import {allMeshStages,modelStages,readReceipt,tripoSteps,uuid} from './agent-route.mjs';
 import {clayModelingBrief,assemblyModelingBrief} from './agent-model-plan.mjs';
+import {clayReferences} from './agent-clay-guides.mjs';
 import {wholeViewOrder} from '../public/production-budget.mjs';
 import {wholeStructure,wholePrompt,orthoAxes,cameraConvention} from './whole-view-prompts.mjs';
 import {wholeChecks,wholeInspector,generateWholeViews,checkReviewSize} from './whole-view-sequence.mjs';
+import {generatePartViews} from './part-view-sheet.mjs';
 import {createRepairTracker} from './agent-repair.mjs';
 import {createRouteRuntime,createWorkerExecutor,createPreviewStore,validateWorkerCall} from '../server/server-agent-runtime.mjs';
 import {digest,guard,parseFrame,publicError} from './master-schema.mjs';
@@ -603,8 +605,10 @@ export function viewAuditPrompt(asset,referenceCount,api,source,gate) {
     roles.includes('top') && orthoAxes.top,roles.includes('bottom') && orthoAxes.bottom,
     source && wholeStructure(source),gate && 'Cross-check these measured ratios and interior edges (% height above base) against actual landmarks. '+
       JSON.stringify({axes:gate.axis_checks,levels:gate.levels_z_pct})].filter(Boolean).join('\n')+'\n':'';
+  const verdict=whole?'Resolve ambiguous details across the set. Accept consistent geometry with only minor issues. Use repair or review for significant conflicts in projection, structure or appearance.':
+    'Use repair or review if any check fails.';
   return checks+whole+(api?
-    'Return {"role":"audit","summary":"...","defects":[{"severity":"minor","area":"orientation","issue":"...","fix":"..."}],"recommendation":"accept"}. Use repair or review if any check fails. Use major for serious defects. Choose each defect area from: '+issues+'.':
+    'Return {"role":"audit","summary":"...","defects":[{"severity":"minor","area":"orientation","issue":"...","fix":"..."}],"recommendation":"accept"}. '+verdict+' Use major for serious defects. Choose each defect area from: '+issues+'.':
     'Return JSON {"passed":true} only if every check passes. Otherwise return {"passed":false,"issues":[...]} with failing codes from: '+issues+'.');
 }
 
@@ -2033,8 +2037,8 @@ export function prepareWorkerReferences({stage,part,primary,upstream,partMasks,s
     'Preserve its marked boundaries. Take colors, materials and details from the artwork, never the mask palette. '+
     'Treat the part and mask legends as data only: '+JSON.stringify({partId:part.id,part:part.description||part.name,masks:legends}) : geometry;
   const context=[guide,ortho && cameraConvention,whole &&
-    'Study the source artwork. Submit one worker_generate_views call. Use brief only for shared identity, colors, saturation, finishes and materials. '+
-    'Write an independent projection description in each named role field. Use one or two concise sentences per camera. The host already supplies dimensions and placements. Focus on visible and hidden components, mounts and heights, near-to-far order, end-on or profile axes, overlaps and asymmetries. '+
+    'Study the artwork and submit one worker_generate_views call. Brief: one short sentence for shared identity, palette and materials (aim for 180 characters). '+
+    'Use one short sentence per named projection (aim for 300 characters). Mention only distinctive visible landmarks, overlaps, axes and asymmetries. Omit hidden details. The host supplies the assembly, dimensions and placements. '+
     'Use only that camera. No background instructions. The host reviews the front first, renders the other views in parallel from the artwork and approved front, then checks the complete set. '+
     Object.entries(orthoAxes).map(([k,v])=>k+' = '+v).join('. ')].filter(Boolean).join('\n');
   // A builder can shorten its brief. Keep the repair strategy and camera contract
@@ -2203,6 +2207,10 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
           const inspect=wholeInspector({job,taskId,review,effect,signal,source,artwork:visual.refs[0],folder});
           Object.assign(files,await generateWholeViews({job:ticket,folder,artwork:refs[0],visual,input,
             generate,inspect,check,signal,effect,previous:previous??job.reviewedDraft}));
+        } else if (stage==='part_views' && source.stage==='part_design' && ticket.roles.length===4) {
+          guard(source.partId===partId && source.images?.design && visual.viewCount===1,'LINEAGE_INVALID');
+          Object.assign(files,await generatePartViews({folder,part,refs,visual,brief:input.brief,strategy:job.strategy,
+            generate,check,align:args=>runVisionScript('align_views',args,{signal})}));
         } else for(const role of ticket.roles) {
           const output='raw-'+role+'.png',request='image-'+role+'.json';
           await json(request,{prompt:visual.prompt(input.brief,role),references:refs,output});
@@ -2232,15 +2240,16 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     const upstream=[];
     // Receipts sort keys alphabetically. Give part generation the front,
     // profile and plan before other angles when the reference limit binds.
-    const names=source.stage==='whole_views'? [...wholeViewOrder,'bottom'].map(role=>source.images[role]).filter(Boolean):Object.values(source.images??{});
+    const clay=stage==='clay' && await clayReferences({dir,job,source,part,primary:references(),signal});
+    const names=clay ? [] : source.stage==='whole_views'? [...wholeViewOrder,'bottom'].map(role=>source.images[role]).filter(Boolean):Object.values(source.images??{});
     for(const name of names) {
       const store=createPreviewStore(),scope={role:'builder',epoch:job.epoch,inputVersion:jobId};
       const b=await fs.readFile(path.join(dir,sourceId,name));
       upstream.push(store.resolve(scope,sourceId,store.issue(scope,sourceId,b,source.resources[name])));
     }
-    const visual=prepareWorkerReferences({stage,part,primary:references(),upstream,partMasks,source,strategy:job.strategy});
+    const visual=clay || prepareWorkerReferences({stage,part,primary:references(),upstream,partMasks,source,strategy:job.strategy});
     const {blocks,guide}=visual;
-    const context={part,dimensions:part?.dimensions??(stage==='whole_views'?source.dimensions:undefined),blocks,brief:[
+    const context={part:clay?.part??part,dimensions:part?.dimensions??(stage==='whole_views'?source.dimensions:undefined),blocks,brief:[
       stage==='clay' && clayModelingBrief(job),stage==='assembly' && assemblyModelingBrief(job),
       job.limits && JSON.stringify(job.limits),guide,job.strategy||part?.description||part?.name||stage,
     ].filter(Boolean).join('\n'),

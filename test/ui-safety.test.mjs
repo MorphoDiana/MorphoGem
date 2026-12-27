@@ -164,9 +164,9 @@ test('continuous chat and automatic runs show usage, cost and Tripo caps without
     const en = locale === 'en';
     const {ui,$,emit} = consoleFixture(undefined,{},locale);
     const plane = ui.getMasterPlaneState(), banner = $('#agyRunningBanner'), host = $('#agyMilestoneHost');
-    const data = {state:'RUNNING',autoAdvance:true,budget:{continuous:true,
+    const data = {state:'RUNNING',autoAdvance:true,modelingSettings:{concurrency:4},budget:{continuous:true,
       used:{jobs:17,decisionTurns:7,modelRequests:18,toolCalls:66,images:13,costMicros:1000000,tripoCalls:2},
-      limit:{maxJobs:10,maxDecisionTurns:4,maxCostMicros:4000000,maxTripoCalls:6},
+      limit:{maxJobs:10,maxDecisionTurns:4,maxCostMicros:4000000,maxTripoCalls:6,maxParallel:3},
       reserved:{costMicros:500000,tripoCalls:1}}};
     Object.assign(plane,{taskId:'task',data});
     const content = node => [node.textContent,...node.children.map(content)].join(' ');
@@ -177,6 +177,8 @@ test('continuous chat and automatic runs show usage, cost and Tripo caps without
       assert.match(banner.textContent,en ? /Jobs used 17/ : /已用作业 17/);
       assert.doesNotMatch(banner.textContent,/17\//);
       const usage = content($('#agyMasterTelemetryBar'));
+      assert.match(usage,en ? /Parallel parts or whole-model views up to 3.*Images incl. review inputs 13/ :
+        /部件或整机视图并发上限 3.*图像（含审核输入） 13/);
       assert.match(usage,en ? /No limit on production attempts or runtime.*Jobs used 17.*Requests used 18/ : /不限制作次数和运行时间.*已用作业 17.*已用请求 18/);
       assert.match(usage,/Tripo 2 \(\+1\)\/6.*\$1\.00 \(\+\$0\.5000\)\/\$4\.00/);
       assert.doesNotMatch(usage,/Jobs left|Images left|剩余作业|图像余量|\/10\b|\/4\b/);
@@ -187,8 +189,11 @@ test('continuous chat and automatic runs show usage, cost and Tripo caps without
     render();
     assert.match(content(host),en ? /Estimated jobs 30.*Not enough Tripo calls/ : /预计作业 30.*Tripo 剩余额度不足/);
     assert.doesNotMatch(content(host),/available jobs|预计作业超过|30 \/ 1/);
+    assert.doesNotMatch(content(host),/2×2/);
+    Object.assign(data.decision.evidence.estimate,{images:10,imageStages:3});
     data.budget.continuous = false;
     render();
+    assert.match(content(host),en ? /Target images 10.*2×2 sheet.*four target views.*one request/ : /目标图 10.*一次请求生成 2×2 联图，计 4 张目标图/);
     assert.match(content(host),en ? /30 \/ 1.*exceeds available jobs/ : /30 \/ 1.*预计作业超过/);
   }
 });
@@ -206,9 +211,12 @@ test('image API spending is separate from non-image limits and CLI fallback foll
     };
     assert.match(usage(),en ? /Other costs \$1\.00\/\$2\.00.*Image API \$0\.50 \(\$0\.50 reserved\) \/ \$2\.50/ :
       /其他费用 \$1\.00\/\$2\.00.*生图 API \$0\.50（预留 \$0\.50） \/ \$2\.50/);
+    assert.match(usage(),en ? /3 more calls available/ : /还可预留 3 次/);
     imageApi.availableMicros=500000;
+    assert.match(usage(),en ? /1 more call available/ : /还可预留 1 次/);
     assert.doesNotMatch(usage(),/CLI only|仅用已配置/);
     imageApi.availableMicros=499999;
+    assert.doesNotMatch(usage(),/more calls? available|还可预留/);
     assert.match(usage(),en ? /Under \$0\.50.*CLI only/ : /生图额度不足 \$0\.50.*仅用已配置的 CLI/);
     data.budget.imageApi={limitMicros:0,usedMicros:0,reservedMicros:0,availableMicros:0};
     assert.match(usage(),en ? /Image API off.*CLI only/ : /生图 API 未授权.*仅用 CLI/);

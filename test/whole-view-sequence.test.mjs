@@ -91,6 +91,59 @@ test('only the approved front and artwork are shared with independently generate
   }
 });
 
+test('a rejected global camera is redrawn from the artwork, including after a verified resume',async t=>{
+  const folder=await tmp(t),job=jobFor();
+  const camera={role:'front',area:'alignment',issue:'[front] [camera] High view of the courtyard.',
+    fix:'Project the front wall at eye level.'};
+  const {requests,checked}=await run(folder,job,{reject:(_,n)=>n===1?[camera]:null});
+  assert.equal(checked.length,2);
+  assert.deepEqual(requests[1].references,['ref0.png']);
+  assert.match(requests[1].prompt,/equal Z share one image row/);
+  assert.ok(requests[1].prompt.includes(camera.fix));
+  assert.doesNotMatch(requests[1].prompt,/composition_front|previous draft|Edit Reference|High view/);
+  for (const req of requests.slice(2)) assert.deepEqual(req.references,['ref0.png','raw-front-v2.png']);
+
+  const id='refine-'+job.jobId,prev=path.join(folder,id),next=path.join(folder,'refine-'+uuid());
+  await fs.mkdir(prev);
+  await fs.mkdir(next);
+  await fs.writeFile(path.join(prev,'raw-front.png'),png);
+  const old={...camera,issue:'[front] Camera is pitched downward with perspective and tilted decks.'};
+  const retry=await run(next,jobFor({viewRepairs:[old]}),{previous:{id,images:{},resources:{},
+    repairBase:{role:'front',file:'raw-front.png',sha256:sha256Hex(png)}}});
+  assert.deepEqual(retry.requests[0].references,['ref0.png']);
+  assert.equal(retry.checked.length,1);
+  assert.ok(retry.requests[0].prompt.includes(old.fix));
+  assert.doesNotMatch(retry.requests[0].prompt,/composition_front|draft|pitched downward/);
+});
+
+test('the front can defer only explicit minor questions to the full set',async t=>{
+  for(const [area,severity,recommendation,ok] of [
+    ['occlusion','minor','review',true],['alignment','minor','review',true],['color','minor','review',true],
+    ['identity','minor','review',false],['occlusion','major','review',false],['alignment','major','accept',false],
+    ['orientation','major','repair',false],['alignment','minor','repair',false],
+  ]) {
+    const folder=await tmp(t),job=jobFor({viewRepairLimit:0});
+    let measured=false;
+    const review={capabilities:{model:'fixture',vision:{tested:true}},async invoke({prompt}) {
+      assert.match(prompt,/Defer uncertain occlusion/);
+      return {response:JSON.stringify({role:'audit',recommendation,summary:'check profile',
+        defects:[{area,severity,issue:'[front] Rear mount hidden.',fix:'Check in profile.'}]})};
+    }};
+    const effect=async(step,upper,send)=>(await send()).value;
+    const inspect=wholeInspector({job,taskId:uuid(),review,artwork,effect,source,folder});
+    const attempt=run(folder,job,{inspect,measure:async(...args)=>{measured=true;return measure(...args);}});
+    if (ok) assert.equal((await attempt).requests.length,5);
+    else {
+      await assert.rejects(attempt,{code:'QUALITY_FAILED'});
+      assert.ok(!(await fs.readdir(folder)).includes('raw-left.png'));
+    }
+    const report=JSON.parse(await fs.readFile(path.join(folder,'review-1.json')));
+    assert.equal(!!report.deferred,ok);
+    assert.equal(report.passed,ok);
+    assert.equal(measured,ok);
+  }
+});
+
 test('front approval gates concurrent requests and completion order does not affect output order',{timeout:6000},async t=>{
   for (const limit of [1,2,4]) {
     const folder=await tmp(t),job=jobFor({viewConcurrency:limit});

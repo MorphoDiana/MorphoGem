@@ -24,6 +24,7 @@ import {validateCommittedGateSchema,computeGateTrustedHashAndDigestsFromDisk,sta
 
 import {projectSettings} from '../public/agent-model-settings.mjs';
 import {planPrompt,quadPrompt,deliveryIssue,autoLowPoly,deriveLowPoly,singlePartFinal} from '../scripts/agent-model-plan.mjs';
+import {clayInputs} from '../scripts/agent-clay-guides.mjs';
 
 const clayWorkflow = `First clay pass: make an Anatomy Checklist from the original art and part design, naming every required substructure and its exact count (e.g. corner turrets, courtyard buildings, barrels). Build a parametric Blockout in named object groups using blockout_zones in rulers.json when available. Match front, side and top envelopes with real 3D volume, complete counts and ≤3% proportion error before spending time on bevels or rivets.
 Hard surfaces: never stack Subdivision Surface on already beveled box housings. Keep planar faces simple and avoid hundreds of thousands of micro-triangles. Construct door frames, grooves, screen recesses and openings with Boolean cuts, inset and extrusion, or segmented shells. Never bury components inside a solid shell. Cross-check flat, raised and recessed surfaces in multiple views. Never dig a pit into a flat panel to create an edge line. Loft bases and housings from continuous profiles or align sloped seams. Avoid coplanar stacked blocks and abrupt steps.
@@ -428,6 +429,10 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
       if (j.kind==='produce' && j.partId) {
         const refs=await resolveEffectiveViews(ctx,j.partId,j.stage);
         j.viewId=refs.views?.id??null;
+        if (j.stage==='clay') {
+          const {gate}=await resolveActiveBinding(ctx,j.partId,'part_views');
+          j.clayInputs=clayInputs(s.bom,j.partId,refs,gate);
+        }
       }
       if (j.stage==='whole_views' && j.kind==='produce') {
         const prior=bound(s,null,j.stage);

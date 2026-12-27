@@ -74,6 +74,8 @@ async function exercise() {
   check(choose.offsetWidth && choose.textContent==='选择参考图','reference control in agent mode: '+choose.outerHTML);
   const parts = () => q('[data-af=settingsPanel] input[name=parts]');
   check(parts() && !q('#ngAgentFlow').hidden && !nodes('agent_settings').length,'open inline without mutation');
+  check(q('[data-af=settingsPanel] input[name=concurrency]').value==='4' &&
+    q('[data-af=settingsPanel]').textContent.includes('可同时生成的整机视图数'),'shared concurrency defaults to four');
   const field = parts();
   field.value='6';
   field.dispatchEvent(new Event('change'));
@@ -107,6 +109,7 @@ async function exercise() {
   await canvas.refreshAgentFlow();
   setLocale('en');
   check(parts().value==='6' && parts().placeholder==='Auto' && choose.textContent==='Choose reference','switch language');
+  check(q('[data-af=settingsPanel]').textContent.includes('simultaneous whole-model views'),'explain whole view concurrency in English');
   const picker=q('.agent-reference input');
   let clicks=0;
   picker.onclick=e=>{e.preventDefault(); clicks++;};
@@ -259,6 +262,8 @@ async function exercise() {
     'API-first order is visible but is not a spending authorization');
   imageApiAuthorized.click();
   check(!imageUsd.disabled && launch.disabled,'require a separate positive image allowance');
+  check(second.querySelector('[data-image-calls="5"]').textContent.includes('最多可用 5 次') &&
+    hint().includes('一次请求生成一张 2×2 联图'),'image allowance counts attempts, including a single request for a part sheet');
   imageUsd.value='0.49';
   imageUsd.dispatchEvent(new Event('input'));
   check(launch.disabled,'a partial image reservation cannot authorize image API');
@@ -287,6 +292,8 @@ async function exercise() {
   check(!third.elements.imageApiAuthorized.checked && third.elements.confirmEachStage.checked &&
     third.textContent.includes('API first') && third.textContent.includes('only CLI'),'reset authorization, keep saved stage setting');
   third.elements.imageApiAuthorized.click();
+  check(third.querySelector('[data-image-calls="5"]').textContent.includes('Up to 2 calls') &&
+    third.querySelector('[data-image-calls="10"]').textContent.includes('Up to 2 calls'),'preset labels reflect the global limit');
   third.querySelector('[data-image-calls="5"]').click();
   check(third.textContent.includes('global cap is $1.00') && third.textContent.includes('2 API attempts'),'global cap limits possible reservations');
   third.elements.imageApiAuthorized.click();

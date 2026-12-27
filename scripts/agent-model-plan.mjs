@@ -42,6 +42,11 @@ export function clayModelingBrief({settings={},modelPartCount,limits={}}) {
   }
   if (isQuadTopology(settings)) lines.push(`The host checks ≥${QUAD_MIN_PCT}% quads and zero N-gons after export. Use even segment counts for rings and bevels. Clean up Boolean N-gons.`);
   if (settings.clayThreshold) lines.push(`Required clay score: ${settings.clayThreshold}/100.`);
+  lines.push(
+    'Use worker_get_context with include ["references","repair"]. Match images to part.references in order. From available artwork and part views list the exact count, side, signed angle and attachment of every structure before building. Build only this part. Keep sockets and support contacts clear for the parts in part.mounts.',
+    'Block out named solids first. Use part.rulers when present. Each blockout_zones row gives X,Y,Z ranges. Each sections row gives Z, X intervals and Y intervals in metres. Treat them as silhouette bounds. Preserve gaps. Never export a reference hull.',
+    'Check front, profile and plan envelopes within 3% before detailing. Give thin panels real thickness and model openings, recesses and supports in geometry. Keep painted lines flat. Avoid buried pieces, coplanar overlaps and subdivision on beveled boxes.'
+  );
   return lines.join('\n');
 }
 

@@ -78,9 +78,11 @@ For 2D skeletal animation, select **Spine → Load lanternfish example → Gener
 4. To use an image API, select **Authorize image API for this task** and enter an **Image limit (USD)** or choose 5 calls ($2.50) or 10 calls ($5.00). Each new build requires your authorization even when an API is first in the image order. Master, Worker and review routes stay unchanged. Existing tasks keep their original authorization.
 5. Click **Start automatic build** to authorize this task. The Master plans the parts, generates views, builds, colors and assembles the model, and runs independent reviews. Once verification passes, the host saves the result to the current `.mgem`. Check **Progress flow** and the assistant for updates or decisions that need your attention.
 
-Once the front view passes review, the remaining views are generated in parallel using the original artwork and the approved front. The app checks geometry locally before an independent reviewer examines the complete set.
+The first check asks whether the front view can guide the other cameras. A major camera error triggers a fresh draw from the original artwork alone. Questions about local occlusion can wait for the full set. Once the front is usable, the app generates the remaining views in parallel from the artwork and front. **Parallel parts** also limits simultaneous whole-model views and defaults to 4. All five or six views undergo local geometry checks and independent review as a set.
 
-When the inputs and strategy are unchanged, the Master can reuse the brief within the same task and repair the affected views using their previous drafts. Automatic retries pause if three consecutive production rounds end with a rejected draft of the same view. Check the issues in the assistant, then choose **Resume and retry** to continue the same task.
+When the inputs and strategy are unchanged, the Master can reuse the brief within the same task and target the affected views. Automatic retries pause if three consecutive production rounds end with a rejected draft of the same view. Check the issues in the assistant, then choose **Resume and retry** to continue the same task.
+
+For each part, the app first tries a 2×2 sheet of front, left, right and back views. A successful sheet counts as **four target images and one image request**. If splitting fails, the app can generate individual views. Local clay modeling uses dimensions, rulers, cross sections and camera directions. Local coloring aligns the references with the mesh projections and locks the camera during repainting.
 
 **Choosing a budget**
 

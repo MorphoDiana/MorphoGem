@@ -37,6 +37,7 @@ export function settingsCard(graph, node, {change, preview, generate, toast, bus
       </select></label>
       <label class="ng-field"><span>${tr(`并行部件数 (1–8) · 默认 ${defaultConcurrency}`, `Parallel parts (1–8) · default ${defaultConcurrency}`)}</span><input class="ng-input" name="concurrency" type="number"></label>
     </div>
+    <small>${tr('并行部件数也限制正视图通过后可同时生成的整机视图数。','Parallel parts also limits simultaneous whole-model views after the front check.')}</small>
     <div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:#cbd5e1">
       <label><input type="checkbox" name="tripoSmartUv"> ${tr('Tripo Smart UV', 'Tripo Smart UV')}</label>
       <label><input type="checkbox" name="tripoPbr"> ${tr('PBR 材质', 'PBR maps')}</label>

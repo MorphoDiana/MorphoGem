@@ -440,6 +440,35 @@ def alpha_bbox(rgba: Image.Image, alpha_threshold: int = 16):
     return box  # (x0, y0, x1, y1)
 
 
+class InvalidPartSheet(ValueError):
+    """A decoded image cannot supply four complete component elevations."""
+
+
+def _check_part_cell(cleaned):
+    try:
+        x0, y0, x1, y1 = alpha_bbox(cleaned, 96)
+    except ValueError as exc:
+        raise InvalidPartSheet('empty cell') from exc
+    w, h = x1 - x0, y1 - y0
+    if min(cleaned.size) < 32 or min(w, h) < 3 or max(w, h) < min(cleaned.size) * .14:
+        raise InvalidPartSheet('undersized subject')
+    if not (0 < x0 and 0 < y0 and x1 < cleaned.width and y1 < cleaned.height):
+        raise InvalidPartSheet('subject clipped by a sheet edge or gutter')
+
+
+def _check_part_proportions(sizes):
+    # Alignment locks elevation heights. Check for missing or unrelated cells
+    # before that normalization can make bad cuts look like a complete set.
+    heights = [h for _, h in sizes.values()]
+    if min(heights) < .60 * max(heights):
+        raise InvalidPartSheet('inconsistent elevation heights')
+    for first, second in (('front', 'back'), ('left', 'right')):
+        w, h = sizes[first]
+        u, v = sizes[second]
+        if min(w*v, u*h) < .60 * max(w*v, u*h):
+            raise InvalidPartSheet('incompatible opposite silhouettes')
+
+
 def align_orthographic_views(
     view_paths: dict,
     out_dir: Path,
@@ -448,6 +477,7 @@ def align_orthographic_views(
     margin: float = 0.06,
     punch_pockets: bool = True,
     dehalo: bool = True,
+    check_part_sheet: bool = False,
 ):
     if size <= 0:
         raise ValueError('Canvas size must be a positive integer.')
@@ -463,6 +493,8 @@ def align_orthographic_views(
             continue
         source = p if isinstance(p, Image.Image) else Image.open(p)
         cleaned = remove_white_background_and_pockets(source, punch_pockets=punch_pockets, dehalo=dehalo)
+        if check_part_sheet:
+            _check_part_cell(cleaned)
         x0, y0, x1, y1 = alpha_bbox(cleaned)
         cropped = cleaned.crop((x0, y0, x1, y1))
         crops[key] = cropped
@@ -471,6 +503,8 @@ def align_orthographic_views(
 
     if not crops:
         raise ValueError('No input views provided.')
+    if check_part_sheet:
+        _check_part_proportions(raw_sizes)
 
     anchor_key = next((k for k in ROLES if k in raw_sizes), next(iter(raw_sizes), None))
     anchor_w, anchor_h = raw_sizes.get(anchor_key, (1, 1))
@@ -558,6 +592,8 @@ def main():
     parser = argparse.ArgumentParser(description='MorphoGem Orthographic Multi-View Aligner')
     parser.add_argument('--single', default='', help='Single part-design PNG/JPG (outputs <prefix>-design.png)')
     parser.add_argument('--sheet-2x2')
+    parser.add_argument('--check-part-sheet', action='store_true',
+                        help='Reject incomplete four-elevation sheets before writing aligned PNGs')
     parser.add_argument('--layout', default='iso,top,front,left')
     parser.add_argument('--iso')
     parser.add_argument('--front', default='', help='Front view PNG/JPG')
@@ -575,6 +611,9 @@ def main():
     parser.add_argument('--no-dehalo', action='store_true', help='Disable white-edge decontamination and transparent RGB bleed')
     args = parser.parse_args()
 
+    if args.check_part_sheet and (not args.sheet_2x2 or args.single or
+                                  args.layout != 'front,left,right,back' or any(getattr(args, k) for k in ROLES)):
+        parser.error('--check-part-sheet requires a front,left,right,back sheet without overrides')
     if args.single:
         view_map = {'design': args.single}
     else:
@@ -583,15 +622,20 @@ def main():
         view_map = split_sheet_2x2(args.sheet_2x2, args.layout) if args.sheet_2x2 else {}
         view_map.update({k: getattr(args, k) for k in ROLES if getattr(args, k)})
 
-    summary = align_orthographic_views(
-        view_paths=view_map,
-        out_dir=Path(args.out_dir).resolve(),
-        size=args.size,
-        prefix=args.prefix,
-        margin=args.margin,
-        punch_pockets=not args.keep_pockets,
-        dehalo=not args.no_dehalo,
-    )
+    try:
+        summary = align_orthographic_views(
+            view_paths=view_map,
+            out_dir=Path(args.out_dir).resolve(),
+            size=args.size,
+            prefix=args.prefix,
+            margin=args.margin,
+            punch_pockets=not args.keep_pockets,
+            dehalo=not args.no_dehalo,
+            check_part_sheet=args.check_part_sheet,
+        )
+    except InvalidPartSheet as exc:
+        print(json.dumps({'ok': False, 'reason': 'invalid_part_sheet', 'detail': str(exc)}))
+        return
     print(json.dumps({'ok': True, 'aligned': summary}, indent=2, ensure_ascii=True))
 
 

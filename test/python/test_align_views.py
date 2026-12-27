@@ -10,10 +10,35 @@ from PIL import Image
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / 'scripts'
 sys.path.insert(0, str(SCRIPTS_DIR))
-from align_views import split_sheet_2x2, align_orthographic_views, remove_white_background_and_pockets
+from align_views import InvalidPartSheet, split_sheet_2x2, align_orthographic_views, remove_white_background_and_pockets
 
 
 class AlignViewsTests(unittest.TestCase):
+    def test_checked_part_sheet_refuses_bad_cells_before_writing_any_output(self):
+        sheet = Image.new('RGB', (400, 400), 'white')
+        for x, y, w in [(100, 100, 65), (300, 100, 42), (100, 300, 42), (300, 300, 65)]:
+            sheet.paste('navy', (x-w, y-70, x+w, y+70))
+        with tempfile.TemporaryDirectory() as td:
+            def align(img):
+                cells = split_sheet_2x2(img, 'front,left,right,back')
+                return align_orthographic_views(cells, Path(td), 128, check_part_sheet=True)
+
+            for case, box in [('missing', None), ('noise', (299, 299, 302, 302)),
+                              ('clipped', (240, 230, 400, 370)), ('height', (240, 275, 360, 325)),
+                              ('aspect', (282, 230, 318, 370))]:
+                with self.subTest(case=case):
+                    bad = sheet.copy()
+                    bad.paste('white', (200, 200, 400, 400))
+                    if box:
+                        bad.paste('navy', box)
+                    with self.assertRaises(InvalidPartSheet):
+                        align(bad)
+                    self.assertEqual(list(Path(td).iterdir()), [])
+            result = align(sheet)
+            self.assertEqual(list(result), ['front', 'left', 'right', 'back'])
+            self.assertEqual(result['front']['bbox'], result['back']['bbox'])
+            self.assertNotEqual(result['front']['bbox'], result['left']['bbox'])
+
     def test_sheet_and_separate_optional_back(self):
         sheet = Image.new('RGB', (400, 400), 'white')
         sheet.paste('black', (210, 0, 213, 400))

@@ -23,6 +23,8 @@
 
 全自动建模默认勾选 **不限制作次数和运行时间**，可随时暂停。取消勾选后可设置作业数和运行时间。两项费用上限默认均为 0 美元。Tripo 默认 0 次，所有部件用本地 Blender 建模和上色。
 
+整机正视图可作参考后，其他方向按 **并行部件数** 上限并行生成，五面或六面仍需通过本地几何检查和整组独立审核。部件四视图优先用一次请求生成 2×2 联图，拆分失败时可按方向补画。目标图数与生图请求数分别统计。
+
 即使生图顺序中 API 排在首位，新任务也要勾选 **仅本次授权 API 生图** 并单独设置生图上限。每次请求预留 0.50 美元，含重试。未授权或余额不足时只用显式配置的 CLI 生图。主控、制作和审核渠道保持原设置，已有任务沿用原授权。详见[建模与预算说明](docs/BLENDER_AGENT.zh-CN.md)。
 
 Modeling chat advances production by default. To review each stage, enable **Confirm each stage** in **CLI · API Keys**. Choose **Automatic build** to set limits for a new run. Supply the main reference and an optional part mask. To use an image API, select **Authorize image API for this task** and set a separate image limit. Existing tasks keep their original authorization. The host saves the model to `.mgem` after verification. Rigging, expressions, motion and [Spine animation](docs/SPINE.md) have separate assistants that can run alongside modeling. See the [English guide](docs/TUTORIAL.en.md).

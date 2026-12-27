@@ -232,7 +232,9 @@ export function initAgySessionsUI(hooks = {}) {
     const money=micros=>'$'+(micros/1e6).toFixed(2);
     const reserved=pool.reservedMicros>0 ? tr(`（预留 ${money(pool.reservedMicros)}）`,` (${money(pool.reservedMicros)} reserved)`) : '';
     const limit=`${money(pool.usedMicros)}${reserved} / ${money(pool.limitMicros)}`;
-    return tr('生图 API '+limit,'Image API '+limit);
+    const count=Math.floor(pool.availableMicros/imageAttemptMicros);
+    const available=count>0 ? tr(` · 还可预留 ${count} 次`,` · ${count} more ${count===1?'call':'calls'} available`) : '';
+    return tr('生图 API '+limit,'Image API '+limit)+available;
   }
 
   function stageLabel(stage) {
@@ -793,9 +795,11 @@ export function initAgySessionsUI(hooks = {}) {
       ? tr('每阶段确认','Confirm each stage') : tr('自动推进','Auto-advance'));
     const cfg=d.modelingSettings;
     if (cfg) {
+      const parallel=Math.min(cfg.concurrency,meter?.limit?.maxParallel ?? cfg.concurrency);
       const summary=[
         cfg.parts && tr(cfg.parts+' 件',cfg.parts+' parts'),
         cfg.faces && tr(cfg.faces+' 面',cfg.faces+' faces'),
+        parallel>0 && tr('部件或整机视图并发上限 '+parallel,'Parallel parts or whole-model views up to '+parallel),
         cfg.topology==='quad' && tr('四边面','Quad'),
         cfg.localModelingOnly ? tr('本地 Blender','Local Blender') :
           tr('硬表面上色 ','Hard surface color ')+(cfg.hardSurfaceColoring==='blender'?'Blender':'Tripo'),
@@ -809,7 +813,8 @@ export function initAgySessionsUI(hooks = {}) {
         addPill(continuousLabel(), 'agy-tele-pill accent');
         const used = meter.used;
         addPill(`${tr('已用作业', 'Jobs used')} ${used.jobs ?? 0} · ${tr('决策轮', 'Turns')} ${used.decisionTurns ?? 0}`);
-        addPill(`${tr('已用请求', 'Requests used')} ${used.modelRequests ?? 0} · ${tr('工具调用', 'Tool calls')} ${used.toolCalls ?? 0} · ${tr('图像', 'Images')} ${used.images ?? 0}`);
+        addPill(`${tr('已用请求', 'Requests used')} ${used.modelRequests ?? 0} · ${tr('工具调用', 'Tool calls')} ${used.toolCalls ?? 0}`);
+        addPill(`${tr('图像（含审核输入）', 'Images incl. review inputs')} ${used.images ?? 0}`);
         if (Number.isSafeInteger(meter.limit.maxTripoCalls)) {
           const reserved = meter.reserved.tripoCalls > 0 ? ` (+${meter.reserved.tripoCalls})` : '';
           addPill(`Tripo ${used.tripoCalls ?? 0}${reserved}/${meter.limit.maxTripoCalls}`);
@@ -934,6 +939,9 @@ export function initAgySessionsUI(hooks = {}) {
         metaRow.append(makeEl('span','agy-ms-kv',imageBudgetLabel(masterPlane.data.budget.imageApi)));
     }
     card.append(metaRow);
+    if (ev.estimate?.imageStages!=null && ev.estimate.images>0) card.append(makeEl('div','agy-ms-desc',
+      tr('部件四视图优先用一次请求生成 2×2 联图，计 4 张目标图。按方向补画或重试会增加请求数。',
+        'A 2×2 sheet can produce four target views of a part in one request. Individual redraws and retries use extra requests.')));
     const available=ev.estimate?.availableJobs ?? masterPlane.data?.budget?.limit?.maxJobs;
     const budget=masterPlane.data?.budget;
     if (masterPlane.data?.automaticProduction && ev.estimate?.tripoCalls>budget?.limit?.maxTripoCalls-(budget?.used?.tripoCalls??0)-(budget?.reserved?.tripoCalls??0))
