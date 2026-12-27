@@ -60,8 +60,9 @@ async function fixture(t,settings) {
   const dir=job.env.MORPHOGEM_AGENT_DIR;
   const record=async (run,folder,item,image=png)=>{
     await fs.writeFile(path.join(folder,'image.png'),image);
-    if (item.stage==='part_views' && process.env.MG_AGENT_REAL!=='1') {
-      // Test the host's branch cursor separately from native image analysis.
+    if (item.stage==='part_views' && image===png) {
+      // Only the blank 8x8 fixture lacks a silhouette. Explicit references
+      // always go through native analysis, even in a mixed test run.
       const view=await recordArtifact(dir,run,item,{baseDir:folder,parent:(await readSelection(folder)).id});
       await agentCommand(dir,run,'select',view.id);
       return view;
