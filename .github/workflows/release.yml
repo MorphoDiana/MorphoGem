@@ -46,7 +46,24 @@ jobs:
       - name: Install Python test dependencies
         run: python -m pip install -r test/python/requirements.txt
 
+      # Even the fake Blender fixtures use the matching bundled Python and
+      # locked vision pack. Keep this portable copy outside the app package.
+      - name: Prepare Blender for Node.js integration tests
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'blender-5.2.5-windows-x64.zip'
+          $url = 'https://download.blender.org/release/Blender5.2/blender-5.2.5-windows-x64.zip'
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 2 -RetryIntervalSec 5
+          $expected = '1fad54a676c3bb08fdcb5a2ae1eaaf02f8c492af02bd5ca292bcdbb28b6bb29a'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Unexpected Blender archive checksum'
+          }
+          tar.exe -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to unpack Blender' }
+
       - name: Run core MCP & clean-room verification tests
+        env:
+          BLENDER: ${{ runner.temp }}/blender-5.2.5-windows-x64/blender.exe
         run: npm test
 
       - name: Run Python unit tests

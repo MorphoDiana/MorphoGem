@@ -54,7 +54,9 @@ npm run desktop
 
 ### 测试与构建 / Tests and builds
 
-在仓库根目录执行。测试依赖使用 Python 3.11，在独立的虚拟环境中安装。常规 Python 用例会跳过必须在 Blender 中运行的测试，[横边建链](docs/BLENDER_CROSS_EDGE_CHAIN.md) 有独立的后台测试步骤。
+在仓库根目录执行。完整的 Node.js 测试需要 Windows x64 版 Blender 5.2 和已校验的视觉包。请在应用设置中配置 Blender，或把当前终端的 `BLENDER` 环境变量设为 `blender.exe` 的绝对路径。发布流程使用 [Blender 5.2.5 便携版](https://download.blender.org/release/Blender5.2/)。
+
+Python 测试依赖使用 Python 3.11，在独立的虚拟环境中安装。常规 Python 用例会跳过必须在 Blender 中运行的测试，[横边建链](docs/BLENDER_CROSS_EDGE_CHAIN.md) 有独立的后台测试步骤。
 
 ```powershell
 node scripts/ensure-vision-pack.mjs
