@@ -122,8 +122,15 @@ def _compare(a, b, axis):
     return corr, f1, _iou(color & common, color2 & common), delta
 
 
-def _asymmetry(features, axis):
-    mask, _, _, edges, color = features
+def _asymmetry(features, axis, *, min_color_delta=0):
+    mask, _, rgb, edges, color = features
+    if min_color_delta:
+        # Slight shading can put the two sides of one continuous surface
+        # on opposite sides of the binary chroma cutoff. Require a visible
+        # difference between mirrored pixels before counting a color bias.
+        signed = rgb.astype(np.int16)
+        delta = np.abs(signed - np.flip(signed, axis)).mean(axis=2)
+        color = color & (delta >= min_color_delta)
     widths = mask.mean(1-axis)
     diff = float(np.abs(widths-widths[::-1]).mean())
     def bias(m):
@@ -165,11 +172,14 @@ def _occlusion(gate, features):
                           (upper_edges and bottom[3].mean() > .035)):
                 _demote(gate, 'bottom', 'bottom_occlusion_inversion', 'advisory')
     if 'front' in features and 'back' in features:
-        asym = max((_asymmetry(features[v], int(v in SIDE)) for v in SIDE+('top',)
+        # Use the same color tolerance for evidence of a distinct rear
+        # surface and for deciding whether the front and back look alike.
+        clone_delta = 9
+        asym = max((_asymmetry(features[v], int(v in SIDE), min_color_delta=clone_delta) for v in SIDE+('top',)
                     if v in features), default=0.)
         corr, _, _, delta = _compare(features['front'], features['back'], 1)
         gate.update(elev_fb_asym=round(asym, 4), fb_interior_corr=round(corr, 4))
-        if asym >= .14 and corr > .82 and delta < 9:
+        if asym >= .14 and corr > .82 and delta < clone_delta:
             _demote(gate, 'back', 'back_janus_clone', 'advisory')
 
 
@@ -232,6 +242,13 @@ def _oblique_top(front, top, excess_depth):
     # A full-strip match (2) outranks a partial edge match (1) in the reverse
     # direction: the elevation itself may be showing the plan from above.
     if front[3].sum() < 64 or top[3][96:].sum() < 64:
+        return int(_narrow_facade(front, top))
+    # Foreshortening can move a single horizontal seam to any matching
+    # row. With no excess depth, a level two-tone wall carries no other
+    # landmark to establish tilt. Still check for a narrow detailed lip.
+    rows, cols = np.nonzero(front[3])
+    if (not excess_depth and np.ptp(rows) <= 3 and np.ptp(cols) >= 144
+            and _vertical_edges(front).sum() < 64):
         return int(_narrow_facade(front, top))
     for start in range(48, 129, 8):
         rows = np.linspace(start, 191, 192).round().astype(int)

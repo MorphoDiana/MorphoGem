@@ -395,7 +395,16 @@ def score_view_vector_5d(
     else:
         canny_f1 = 0.0
 
-    salient = inner_mask & ((mag_r > 0.14) | (mag_m > 0.14))
+    # Gaussian 3x3 followed by Sobel 3x3 reads two pixels either side. A
+    # resampled silhouette can also contain one pixel of mixed background.
+    # Keep this exclusion local to material relief, preserving the full
+    # silhouette, color, Canny and raw delta-E measurements.
+    relief_mask = inner_mask
+    if stage_mode == "material":
+        interior = cv2.erode(inter_mask.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        if interior.sum() > 30:
+            relief_mask = interior
+    salient = relief_mask & ((mag_r > 0.14) | (mag_m > 0.14))
     if np.any(salient):
         dot = gx_r * gx_m + gy_r * gy_m
         denom = np.maximum(1e-5, mag_r * mag_m)
@@ -415,7 +424,14 @@ def score_view_vector_5d(
         m_lvals = ren_L[inner_mask]
         r_std = float(r_lvals.std())
         m_std = float(m_lvals.std())
-        if r_std > 1e-4 and m_std > 1e-4:
+        # Opposite rounding at adjacent 8-bit L* levels can give a perfectly
+        # negative correlation on two constant matte surfaces. Only when the
+        # entire range of BOTH surfaces fits within one L* unit is there no
+        # highlight pattern to rank. Exposure is still compared below.
+        flat_pair = stage_mode == "material" and max(np.ptp(r_lvals), np.ptp(m_lvals)) <= .01
+        if flat_pair:
+            corr_01 = 1.0
+        elif r_std > 1e-4 and m_std > 1e-4:
             corr = float(np.corrcoef(r_lvals, m_lvals)[0, 1])
             corr_01 = max(0.0, min(1.0, 0.5 * (corr + 1.0)))
         elif abs(r_std - m_std) < 1e-3:
@@ -424,7 +440,10 @@ def score_view_vector_5d(
             corr_01 = 0.5
         r_hi = inner_mask & (ref_L >= float(np.percentile(r_lvals, 80)))
         m_hi = inner_mask & (ren_L >= float(np.percentile(m_lvals, 80)))
-        spec_iou = compute_iou(r_hi, m_hi)
+        if flat_pair:
+            r_hi.fill(False)
+            m_hi.fill(False)
+        spec_iou = 1.0 if flat_pair else compute_iou(r_hi, m_hi)
         exp_agree = max(0.0, 1.0 - abs(float(r_lvals.mean()) - float(m_lvals.mean())) / 0.35)
         spec_pct = round((0.45 * corr_01 + 0.35 * spec_iou + 0.20 * exp_agree) * 100.0, 1)
     else:
@@ -436,7 +455,7 @@ def score_view_vector_5d(
     rcy = np.full((h, w, 3), (15, 16, 20), dtype=np.uint8)
     rcy[inter_mask] = (196, 208, 220)
 
-    grad_err = np.abs(mag_r - mag_m)
+    grad_err = np.where(relief_mask, np.abs(mag_r - mag_m), 0.)
     interior_defect = inner_mask & (
         (delta_e_eval > 16.5)
         | (grad_err > 0.34)

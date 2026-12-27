@@ -78,7 +78,7 @@ For 2D skeletal animation, select **Spine → Load lanternfish example → Gener
 4. To use an image API, select **Authorize image API for this task** and enter an **Image limit (USD)** or choose 5 calls ($2.50) or 10 calls ($5.00). Each new build requires your authorization even when an API is first in the image order. Master, Worker and review routes stay unchanged. Existing tasks keep their original authorization.
 5. Click **Start automatic build** to authorize this task. The Master plans the parts, generates views, builds, colors and assembles the model, and runs independent reviews. Once verification passes, the host saves the result to the current `.mgem`. Check **Progress flow** and the assistant for updates or decisions that need your attention.
 
-The first check asks whether the front view can guide the other cameras. A major camera error triggers a fresh draw from the original artwork alone. Questions about local occlusion can wait for the full set. Once the front is usable, the app generates the remaining views in parallel from the artwork and front. **Parallel parts** also limits simultaneous whole-model views and defaults to 4. All five or six views undergo local geometry checks and independent review as a set.
+The first check asks whether the front view can guide the other cameras. The first redraw after a major camera error uses the original artwork alone. After two consecutive camera rejections, the next redraw also uses a local orthographic guide to align heights and show which features overlap. It excludes the rejected drafts. After three failed rounds, choose **Resume and retry** to continue within the remaining budget. Questions about local occlusion can wait for the full set. Once the front is usable, the app generates the remaining views in parallel from the artwork and front. **Parallel parts** also limits simultaneous whole-model views and defaults to 4. All five or six views undergo local geometry checks and independent review as a set.
 
 When the inputs and strategy are unchanged, the Master can reuse the brief within the same task and target the affected views. Automatic retries pause if three consecutive production rounds end with a rejected draft of the same view. Check the issues in the assistant, then choose **Resume and retry** to continue the same task.
 
@@ -87,6 +87,8 @@ For each part, the app first tries a 2×2 sheet of front, left, right and back v
 **Choosing a budget**
 
 Each image API request reserves USD 0.50, including retries. The image budget and other spending are separate and share the global cap. Without authorization or sufficient funds, the app uses only explicitly configured image CLIs. Add Codex or agy to the image generation order first. Each independent Tripo production job needs six calls available for reservation.
+
+When you limit the number of jobs, allow one production job and one independent review for each replacement. Repairing the materials on two parts takes at least four jobs. If only two remain, the studio pauses before that batch starts and shows both counts. Existing work that only needs review can be submitted for review on its own. Resuming a task keeps its original limits.
 
 The USD cap covers charges the app can meter. Even with both USD and Tripo set to zero, a configured CLI may send images to an external service and use subscription allowances. Check actual charges and platform credits separately.
 

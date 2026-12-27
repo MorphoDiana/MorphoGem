@@ -91,6 +91,12 @@ test('budget errors explain the applicable limit without a CLI settings shortcut
       assert.match(log.children[0].children[0].textContent,expected);
       assert.match($('#agyMilestoneHost').children.at(-1).children[1].textContent,expected);
     }
+    plane.data.budgetIssue='task';
+    plane.data.resumeGate=null;
+    plane.data.repairJobs={required:4,remaining:2};
+    error('material · BUDGET_EXHAUSTED');
+    assert.match($('#agyMilestoneHost').children.at(-1).children[1].textContent,
+      en?/independent reviews.*4 jobs.*2 left.*did not start/:/独立复审.*4 个作业.*还剩 2 个.*未启动/);
   }
 });
 
@@ -128,6 +134,22 @@ test('a stage limit without a resume gate explains the last failed view and keep
     assert.match(summary,en ? /Part Views.*tower.*Review 3\/3.*Invalid review result/ : /单件正交图.*tower.*审核 3\/3.*审核结果无效/);
     assert.doesNotMatch(summary,/script|constructor|function/);
     assert.equal(card.some(row => row.className === 'agy-ms-actions'),false);
+  }
+});
+
+test('the current batch distinguishes image route failures without displaying raw diagnostics', () => {
+  for (const locale of ['en','zh-CN']) {
+    const {ui,$,emit}=consoleFixture(undefined,{},locale);
+    const plane=ui.getMasterPlaneState(),host=$('#agyMilestoneHost');
+    const decision={kind:'BATCH_EXCEPTION',decisionId:'d',reasons:['PROVIDER_UNAVAILABLE']};
+    const blockedStages=['permission','image_tool','reference_limit','no_image','503','constructor','<script>'].map(
+      imageFailure=>({partId:'part',stage:'part_design',imageFailure,code:'PROVIDER_UNAVAILABLE'}));
+    Object.assign(plane,{taskId:'task',milestone:decision,data:{state:'PAUSED',decision,blockedStages,pendingReasons:decision.reasons}});
+    emit({event:'session-state',session:{taskId:'task',logs:[]}});
+    const content=node=>[node.textContent,...node.children.map(content)].join(' ');
+    assert.match(content(host),locale==='en'?/denied the image tool permission.*native AGY image tool.*number of references.*no usable image.*503/:
+      /拒绝了生图工具的权限.*原生生图工具不可用.*参考图数量.*未返回可用图片.*503/);
+    assert.doesNotMatch(content(host),/script|constructor|function/);
   }
 });
 
@@ -273,6 +295,21 @@ test('repeated draft rejections show one localized pause card and resume through
       /已暂停自动重试.*正视图草稿连续 3 轮未通过审核.*视角或朝向不符.*视图未对齐.*恢复并重试/);
     assert.equal(summary.match(/Incorrect camera or orientation|视角或朝向不符/g).length,1);
     assert.doesNotMatch(summary,/QUALITY_FAILED|NO_PROGRESS|BATCH_EXCEPTION|BUDGET|5\/5|attempts left|次数已用完|<bad>|constructor/);
+    const guide = /orthographic guide|正投影辅助图/;
+    assert.doesNotMatch(summary,guide);
+    for (const [view,camera] of [['front',false],['front','true'],['left',true]]) {
+      Object.assign(draftStall,{view,camera});
+      render();
+      assert.doesNotMatch(content(host),guide);
+    }
+    Object.assign(draftStall,{view:'front',camera:true});
+    render();
+    assert.equal(host.children.length,1);
+    const cameraSummary = content(host);
+    assert.match(cameraSummary,en ?
+      /3 consecutive rounds.*Incorrect camera angle for the whole model.*Misaligned views.*redraws the front view.*original artwork.*locally generated orthographic guide.*still requires review.*original budget.*Resume and retry/ :
+      /连续 3 轮未通过审核.*整体相机角度错误.*视图未对齐.*原画和本地正投影辅助图重画正视图.*仍需审核.*重试按原预算计费.*恢复并重试/);
+    assert.doesNotMatch(cameraSummary,/Incorrect camera or orientation|视角或朝向不符|<bad>|constructor/);
     const posted = [];
     ctx.fetch = async (url,options) => {
       if (url === '/api/master/event') {
@@ -322,14 +359,35 @@ test('automatic banner uses running stages and processed image requests independ
     assert.equal(banner.hidden,false);
     assert.match(banner.textContent,en ? /Producing and reviewing/ : /正在制作和审核/);
     assert.doesNotMatch(banner.textContent,/image requests|生图请求|87|120/i);
+    data.productionProgress={stages:[],queuedJobs:1,imageRequests:0};
+    render();
+    assert.match(banner.textContent,en ? /waiting for dispatch.*Jobs queued 1/ : /等待调度.*1 个作业排队中/);
+    assert.doesNotMatch(banner.textContent,en ? /Producing and reviewing/ : /正在制作和审核/);
     data.productionProgress={stages:[{stage:'whole_views',kind:'produce'}],imageRequests:0};
     render();
     assert.match(banner.textContent,en ? /Whole Views.*Jobs used 3\/256.*Image requests processed 0/ : /整机多视图.*已用作业 3\/256.*已处理 0 次生图请求/);
+    data.productionProgress.activeReviews=1;
+    render();
+    assert.match(banner.textContent,en ? /Checking the front view/ : /正在检查正视图/);
+    Object.assign(data.productionProgress,{activeReviews:0,activeImages:4});
+    render();
+    assert.match(banner.textContent,en ? /Image requests in progress 4/ : /正在处理 4 个生图请求/);
     data.productionProgress={stages:Array(8).fill({stage:'part_views',kind:'audit_only'}),imageRequests:5};
     render();
     assert.match(banner.textContent,en ? /Part Views review.*Image requests processed 5/ : /单件正交图审核.*已处理 5 次生图请求/);
     assert.equal(banner.textContent.match(/Part Views|单件正交图/g).length,1);
+    assert.match(banner.textContent,en ? /8 jobs running/ : /8 个作业并行/);
     assert.doesNotMatch(banner.textContent,/generated|已出图|87|120/i);
+    data.state='DECISION';
+    data.blockedStages=[{stage:'part_views'},{stage:'part_views'}];
+    data.productionProgress={stages:[],reviewingFailure:true,imageRequests:5};
+    render();
+    assert.equal(banner.hidden,false);
+    assert.match(banner.textContent,en ? /Master is reviewing the failed step.*Part Views/ : /主控正在分析退回原因.*单件正交图/);
+    data.userGate={kind:'fee'};
+    render();
+    assert.equal(banner.hidden,true);
+    delete data.userGate;
     data.state='PAUSED';
     render();
     assert.equal(banner.hidden,true);

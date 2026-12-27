@@ -12,7 +12,6 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {unpackProject, packProject, checkFBX, inspectImage} from '../public/mgem-project.mjs';
@@ -56,6 +55,7 @@ import {
 } from '../public/node-graph.mjs';
 import {
   findBlender,
+  productionTempRoot,
   runVisionScript,
   atomicWrite,
   generatePreviewGlbFromBuffer,
@@ -79,7 +79,7 @@ async function measureFbxNormalization(fbxPath, targetHeight) {
     // the Three.js 3D viewport auto-fits raw FBX geometry when `autoFit` is true.
     return {scale: 1, offset: [0, 0, 0], height: targetHeight, autoFit: true};
   }
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-measure-'));
+  const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'ng-measure-'));
   try {
     const outJson = path.join(tmp, 'norm.json');
     const py = `

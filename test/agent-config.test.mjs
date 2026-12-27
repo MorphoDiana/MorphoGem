@@ -203,6 +203,7 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   const state=taskId=>createMasterLedger({projectDir:dir,projectId:project.id,taskId,existingOnly:true}).state();
   const previous=await state(old.taskId);
   assert.equal(previous.policy.autoAdvance,true);
+  assert.deepEqual(previous.policy.requiredWholeRoles,['front','left','top','back','right']);
   assert.equal(previous.meter.continuous,true);
   assert.equal(previous.policy.confirmEachStage,false);
   assert.equal(previous.policy.deliveryAuthorized,true);
@@ -210,6 +211,7 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   assert.notEqual(fresh.taskId,old.taskId);
   const s=await state(fresh.taskId);
   assert.equal(s.policy.automaticProduction,true);
+  assert.deepEqual(s.policy.requiredWholeRoles,['front','left','top','back','right']);
   assert.equal(s.policy.deliveryAuthorized,true);
   assert.equal(s.settings.localModelingOnly,true);
   assert.equal(s.meter.limit.maxJobs,256);
@@ -408,6 +410,47 @@ test('resumeTaskId consumes one pending message after status refresh and replays
   const settled=await ledger.state();
   assert.deepEqual(settled.messages,pending.messages);
   assert.deepEqual(settled.wakeQueue.map(w=>w.status),['consumed']);
+});
+
+test('a CLI transcript failure after a read preserves one original request for an explicit probe and resume',async t=>{
+  const dir=await temp(t),project=createNewProject(),active={id:project.id,directory:dir,path:path.join(dir,'test.mgem')};
+  await fs.writeFile(active.path,(await packProject(project)).bytes);
+  const callId=crypto.randomUUID();
+  const runtime=createMockAgentRuntime([async function*(){
+    yield {type:'start'};
+    yield {type:'tool_call',name:'master_status',callId,args:{}};
+    yield {type:'tool_result',callId,ok:true};
+    throw Object.assign(Error('invalid transcript'),{code:'RUNTIME_INCOMPATIBLE'});
+  },[{type:'start'},{type:'text_delta',text:'done'},{type:'usage',inputTokens:2,outputTokens:1,costMicros:0},
+    {type:'end',reason:'stop',result:{role:'scheduler',text:'done',disposition:'reply'}}]],{track:'cli'});
+  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},masterOptions:{
+    modelUpperBound:()=>({tokens:262144,costMicros:0}),runtime}});
+  t.after(()=>mgr.close());
+  const run=params=>mgr.runMasterSession({blenderAgent:true,...params});
+  const first=await run({userMessage:'same original instruction'});
+  assert.equal(first.goalStatus,'runtime_incompatible');
+  assert.match(first.session.logs.at(-1).text,/RUNTIME_INCOMPATIBLE/);
+  const resumeTaskId=first.taskId;
+  const ledger=createMasterLedger({projectDir:dir,projectId:active.id,taskId:resumeTaskId,existingOnly:true});
+  const pending=await ledger.state();
+  assert.equal(pending.state,'IDLE');
+  assert.equal(pending.meter.used.decisionTurns,1);
+  assert.deepEqual(pending.wakeQueue.map(w=>w.status),['consumed','pending']);
+  assert.equal(pending.wakeQueue[1].eventId,pending.wakeQueue[0].eventId);
+  assert.equal(pending.wakeQueue[1].requiresProbe,true);
+  assert.equal(await ledger.claimWake(),null);
+  await mgr.handleMasterRequest({method:'GET',headers:{host:'localhost'},socket:{remoteAddress:'127.0.0.1'}},{},
+    '/api/master/status',new URL('http://localhost/api/master/status'),code=>assert.equal(code,200));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(runtime.turns.length,1);
+  const resumed=await run({resumeTaskId});
+  assert.equal(resumed.session.lastResponse,'done');
+  assert.equal((await run({resumeTaskId})).goalRoundsRan,0);
+  assert.equal(runtime.turns.length,2);
+  assert.equal(JSON.parse(runtime.turns[1].messages.at(-1).content[0].text).message.text,'same original instruction');
+  const settled=await ledger.state();
+  assert.deepEqual(settled.messages,pending.messages);
+  assert.deepEqual(settled.wakeQueue.map(w=>w.status),['consumed','consumed']);
 });
 
 test('configuration endpoint stays local, filters unknown actions, has no account data and protects keys', async t=>{

@@ -1,5 +1,4 @@
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {runTrustedPipeline} from '../server/server-sandbox.mjs';
@@ -9,7 +8,7 @@ import {checkWorkspaceVersion,deterministicId,fileState,safeDirectory,syncReplac
 import {digest,guard,sha256Hex} from './master-schema.mjs';
 import {readReceipt} from './agent-route.mjs';
 import {readReceiptIndex, readAgentTraceModel} from '../server/server-agent-trace.mjs';
-import {findBundledPython, findBlender, generatePreviewGlbFromBuffer} from '../server/server-blender.mjs';
+import {findBundledPython, findBlender, generatePreviewGlbFromBuffer, productionTempRoot} from '../server/server-blender.mjs';
 
 export const MESH_STAGES = Object.freeze(['clay','coloring','material','tripo_mesh','tripo_retexture','assembly','final','lowpoly']);
 export const STAGE_PRIORITY = Object.freeze({final:8,assembly:7,material:6,tripo_retexture:5,coloring:4,tripo_mesh:3,clay:2,lowpoly:1});
@@ -126,7 +125,7 @@ async function importGlb({glbBytes}) {
   for (const asset of [...(json.buffers || []),...(json.images || [])]) {
     if (asset.uri && !/^data:/i.test(asset.uri)) throw Error('External GLB resource / GLB 含外部引用');
   }
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(),'mg-export-'));
+  const tmp = await fs.mkdtemp(path.join(productionTempRoot(),'mg-export-'));
   try {
     const input = path.join(tmp,'model.glb'), output = path.join(tmp,'model.fbx');
     await fs.writeFile(input,glbBytes);

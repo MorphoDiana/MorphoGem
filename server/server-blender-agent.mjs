@@ -14,8 +14,8 @@ import {buildLowPoly, checkpoint, meshSourceIssue, quadIssue, readSelection} fro
 import {buildAgentAsset,buildUnifiedParts} from '../scripts/agent-projection.mjs';
 import {bomPartGeometry} from '../scripts/agent-artifacts.mjs';
 import {prepareBranch, refinementSpec, refinementProgress} from '../scripts/agent-refinement.mjs';
-import {productionSettings} from '../public/production-budget.mjs';
-import {resolveActiveBinding,resolveEffectiveViews,boundHead,assertBindingProof,allMeshStages,tripoStages,readManifest,resolveRoute,artifactStages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,modelStages,orderedStages,readReceipt,uuid,verifyJoin,verifyAssemblyMirrorConsistency} from '../scripts/agent-route.mjs';
+import {productionSettings,wholeViewOrder} from '../public/production-budget.mjs';
+import {resolveActiveBinding,resolveEffectiveBom,resolveEffectiveViews,boundHead,assertBindingProof,allMeshStages,tripoStages,readManifest,resolveRoute,artifactStages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,modelStages,orderedStages,readReceipt,uuid,verifyJoin,verifyAssemblyMirrorConsistency} from '../scripts/agent-route.mjs';
 import {digest,guard} from '../scripts/master-schema.mjs';
 import {auditCheckpoint} from '../scripts/agent-studio-workers.mjs';
 import {wholeGatePassed,reviewedDraft} from '../scripts/whole-view-sequence.mjs';
@@ -25,6 +25,8 @@ import {validateCommittedGateSchema,computeGateTrustedHashAndDigestsFromDisk,sta
 import {projectSettings} from '../public/agent-model-settings.mjs';
 import {planPrompt,quadPrompt,deliveryIssue,autoLowPoly,deriveLowPoly,singlePartFinal} from '../scripts/agent-model-plan.mjs';
 import {clayInputs} from '../scripts/agent-clay-guides.mjs';
+import {buildEditedClayScript,readCheckpointOperations} from '../scripts/clay-operation-edits.mjs';
+import {coversReview,editFromReview,materialOverrides,patchMaterial} from './server-stage-edits.mjs';
 
 const clayWorkflow = `First clay pass: make an Anatomy Checklist from the original art and part design, naming every required substructure and its exact count (e.g. corner turrets, courtyard buildings, barrels). Build a parametric Blockout in named object groups using blockout_zones in rulers.json when available. Match front, side and top envelopes with real 3D volume, complete counts and ≤3% proportion error before spending time on bevels or rivets.
 Hard surfaces: never stack Subdivision Surface on already beveled box housings. Keep planar faces simple and avoid hundreds of thousands of micro-triangles. Construct door frames, grooves, screen recesses and openings with Boolean cuts, inset and extrusion, or segmented shells. Never bury components inside a solid shell. Cross-check flat, raised and recessed surfaces in multiple views. Never dig a pit into a flat panel to create an edge line. Loft bases and housings from continuous profiles or align sloped seams. Avoid coplanar stacked blocks and abrupt steps.
@@ -301,7 +303,7 @@ export async function agentWorkspace(projectPath,{initialize=false}={}) {
 
 const bound=boundHead;
 const parts=s=>s.plan.partIds.map(partId=>({partId,headId:bound(s,partId,s.plan.routes[partId].at(-1))?.id}));
-const gateFor=async(dir,rec,crossBom)=>{
+const gateFor=async(dir,rec,crossBom,requiredWholeRoles)=>{
   const visual=['whole_views','part_views'].includes(rec.stage);
   const gate=visual?{gateKey:rec.id}:await resolveCheckpointGateKey(dir,rec);
   guard(!gate.invalid,'ARTIFACT_CORRUPT');
@@ -311,16 +313,19 @@ const gateFor=async(dir,rec,crossBom)=>{
   if (visual && !state.bytes) {
     // P0 same-base audit records predate view-gate pinning. They can be
     // inspected and finished in place but can never authorize a new branch.
-    guard(!crossBom && !rec.wholeViewProtocol,'QUALITY_FAILED');
+    guard(!requiredWholeRoles && !crossBom && !rec.wholeViewProtocol,'QUALITY_FAILED');
     return null;
   }
   if (state.bytes) {
     const g=JSON.parse(state.bytes);
     if (visual) {
       const schema=validateCommittedGateSchema(g);
+      if (requiredWholeRoles && rec.stage==='whole_views') guard(rec.wholeViewProtocol===1 &&
+        requiredWholeRoles.every(k=>rec.images[k]) && wholeGatePassed(g,requiredWholeRoles),'QUALITY_FAILED');
       if (rec.wholeViewProtocol===1) guard(wholeGatePassed(g,Object.keys(rec.images)),'QUALITY_FAILED');
       guard(schema.ok && schema.gateTrustedHash && !g.needs_view_repair &&
-        ['front','left','right','back'].every(k=>g.views[k] && g.views[k].geometry!=='rejected'),'QUALITY_FAILED');
+        ['front','left','right','back'].every(k=>g.views[k] && (requiredWholeRoles
+          ? g.views[k].geometry==='trusted' : g.views[k].geometry!=='rejected')),'QUALITY_FAILED');
       const files=await computeGateTrustedHashAndDigestsFromDisk(path.dirname(file),g);
       guard(files?.computedTrustedHash===schema.gateTrustedHash.toLowerCase(),'QUALITY_FAILED');
     }
@@ -374,7 +379,7 @@ export async function readBoundCheckpoint(s,h,{dir,allowMissing=false}) {
     if (tripoStages.includes(r.stage)) guard(r.tripoModelId && a.texturePaths?.length && r.faces>0,'ARTIFACT_CORRUPT');
     if (r.stage==='final') guard(!deliveryIssue(singlePartFinal(s,a)?{...a,partId:''}:a,s.settings,!!s.forkScope),'QUALITY_FAILED');
   }
-  const gate=await gateFor(dir,r,base!==s.activeBomId);
+  const gate=await gateFor(dir,r,base!==s.activeBomId,s.policy?.requiredWholeRoles);
   const policy=s.inherited?.includes(r.id)?s.parentPolicyDigest:s.policyDigest;
   const q=await stageAuditStatus(dir,r,s.settings,policy,gate,s.auditRefs?.[r.id]);
   if (!allowMissing) guard(q.passed,q.missingAudit?'AUDIT_MISSING':'QUALITY_FAILED');
@@ -405,6 +410,51 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
   }
   const context=s=>({state:s,dir:dirFor(s),cache:new Map()});
   const read=(s,h,opts)=>readBoundCheckpoint(s,h,{dir:dirFor(s),...opts});
+  async function clayOperations(s,h) {
+    const dir=dirFor(s),asset=await checkpoint(dir,h.id);
+    guard(asset.stage==='clay' && digest(await readReceipt(dir,h.id))===h.digest,'LINEAGE_INVALID');
+    const operations=await readCheckpointOperations(asset);
+    const meshNames=asset.review?.meshNames??[...new Set([...(asset.review?.geometry??[]),
+      ...(asset.review?.color??[])].map(row=>row.name).filter(Boolean))];
+    return {meshNames,operations};
+  }
+  async function validateEdit(s,{key,edit,stage,partId},{automaticRepair=false}={}) {
+    const h=s.heads[edit.baseId];
+    guard(h?.stage===stage && (h.partId??null)===partId && h.digest===edit.digest,'LINEAGE_INVALID');
+    const origin={...s,strategies:{...s.strategies,[key]:edit.baseStrategy}};
+    const {a,r,q}=await read(origin,h,{allowMissing:true});
+    guard(!q.missingAudit && !r.mirroredFrom,'AUDIT_MISSING');
+    if (edit.materialSettings) {
+      guard(stage==='material' && r.parent===bound(s,partId,'coloring')?.id,'LINEAGE_INVALID');
+      // The render starts from the approved coloring FBX, so replay all
+      // retained overrides from the last material repair as well.
+      edit.materialSettings=patchMaterial(r.materialSettings,edit.materialSettings);
+    }
+    if (edit.viewEdit) {
+      guard(q.auditRef && q.auditRef===s.auditRefs?.[h.id],'AUDIT_INVALID');
+      guard(edit.roles.every(role=>r.images[role]),'INVALID_REQUEST');
+      if (automaticRepair && q.hardVeto && q.repairs?.length)
+        guard(coversReview(edit.viewEdit,q.repairs),'CONSTRAINT_CONFLICT','viewEdit.redrawViews');
+    }
+    if (edit.geometryEdits) {
+      if (a.review?.meshNames?.length) guard(edit.geometryEdits.every(row=>a.review.meshNames.includes(row.meshName)),
+        'INVALID_REQUEST','meshName');
+      await buildEditedClayScript(a,edit.geometryEdits);
+    }
+  }
+  async function pinnedViewReview(s,j,prior) {
+    // A strategy change invalidates a production binding. A pinned review
+    // still identifies the exact draft that may guide a correction.
+    const dir=dirFor(s),a=await checkpoint(dir,prior.id);
+    guard(a.stage===j.stage && (a.partId||null)===j.partId && a.parent===j.sourceId &&
+      digest(a)===prior.digest,'QUALITY_FAILED');
+    const gate=await gateFor(dir,a,false,s.policy.requiredWholeRoles);
+    const policy=s.inherited?.includes(a.id)?s.parentPolicyDigest:s.policyDigest;
+    const pin=s.auditRefs?.[prior.id];
+    guard(pin,'AUDIT_INVALID');
+    const q=await stageAuditStatus(dir,a,s.settings,policy,gate,pin);
+    return {a,q,pin};
+  }
   async function validateOne(ctx,h,allowMissing=false) {
     const result=await resolveActiveBinding({...ctx,allowMissing},h.partId,h.stage);
     guard(result.head.id===h.id,'LINEAGE_INVALID');
@@ -434,24 +484,48 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
           j.clayInputs=clayInputs(s.bom,j.partId,refs,gate);
         }
       }
-      if (j.stage==='whole_views' && j.kind==='produce') {
-        const prior=bound(s,null,j.stage);
+      const edit=s.stageEdits?.[stageKey(j.partId,j.stage)];
+      if (j.kind==='produce' && edit?.geometryEdits) {
+        guard(j.stage==='clay','LINEAGE_INVALID');
+        j.geometryEdit=edit;
+      }
+      if (j.kind==='produce' && edit?.materialSettings) {
+        const parent=s.heads[edit.baseId];
+        guard(j.stage==='material' && parent?.stage===j.stage && parent.partId===j.partId &&
+          parent.digest===edit.digest && j.sourceId===bound(s,j.partId,'coloring')?.id,'LINEAGE_INVALID');
+        j.materialSettings=edit.materialSettings;
+      }
+      if (['whole_views','part_views'].includes(j.stage) && j.kind==='produce') {
+        const whole=j.stage==='whole_views';
+        const current=bound(s,j.partId,j.stage);
+        const prior=edit?s.heads[edit.baseId]:current;
         const {limit,used}=stageAttempts(s,j);
-        j.viewRepairLimit=limit-used>1?1:0;
-        const partial=await reviewedDraft(dirFor(s),s,j);
+        if (whole) j.viewRepairLimit=limit-used>1?1:0;
+        const partial=whole && !edit && await reviewedDraft(dirFor(s),s,j);
+        if (whole && (s.operations[j.operationId]?.reviewRetry || s.operations[j.operationId]?.imageRetry))
+          guard(partial?.images?.front && !partial.defects.length,'AUDIT_INVALID');
+        if (whole && s.operations[j.operationId]?.imageRetry)
+          guard(partial.frontChecked && j.roles.some(r=>!partial.images[r]),'AUDIT_INVALID');
         if (partial) {
           j.reviewedDraft=partial;
           j.viewRepairs=partial.defects;
-        } else if (prior?.hardVeto && s.audits[prior.id]==='failed' && s.auditRefs?.[prior.id]) {
-          // Strategy revisions change the binding proof. Verify the previous
-          // receipt and pinned audit directly, never adopt the vetoed head.
-          const a=await checkpoint(dirFor(s),prior.id);
-          guard(a.stage===j.stage && a.parent===j.sourceId && digest(a)===prior.digest,'QUALITY_FAILED');
-          const gate=await gateFor(dirFor(s),a,false);
-          const q=await stageAuditStatus(dirFor(s),a,s.settings,s.policyDigest,gate,s.auditRefs[prior.id]);
-          if (q.hardVeto && q.repairs?.length) {
+          if (partial.frontCameraFailures>=2) j.frontCameraRetry=true;
+        } else if (edit || prior?.hardVeto && s.audits[prior.id]==='failed' && s.auditRefs?.[prior.id]) {
+          const {a,q,pin}=await pinnedViewReview(s,j,prior);
+          if (edit) guard(edit.digest===prior.digest && edit.viewEdit && !q.missingAudit && q.auditRef===pin,'AUDIT_INVALID');
+          if (edit || q.hardVeto && q.repairs?.length) {
             j.reuseViews={id:a.id,digest:prior.digest};
-            j.viewRepairs=q.repairs;
+            const roles=whole?j.roles:['front','left','right','back'];
+            if (roles.every(role=>a.images[role])) {
+              j.viewEdit=edit?.viewEdit??editFromReview(q.repairs,roles);
+              if (!edit && !s.forkScope) j.auditRedraw=true;
+              else if (whole) j.viewRepairLimit=0;
+            } else guard(!edit && whole,'LINEAGE_INVALID');
+            // Keep the original lock even when a revised draft failed.
+            // Only that latest draft's verified feedback may refine the brief.
+            const latest=edit && current?.hardVeto && s.auditRefs?.[current.id] &&
+              (await pinnedViewReview(s,j,current)).q;
+            j.viewRepairs=(latest?.repairs??q.repairs??[]).filter(d=>!j.viewEdit || j.viewEdit.redrawViews.includes(d.role));
           }
         }
       }
@@ -492,9 +566,13 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
     }
     return {ok:true,head,metrics:meshMetrics(a),...q,mirroredFrom:r.mirroredFrom,usage:result.usage,fingerprint:r.fingerprint??r.sha256,
       views:Object.keys(r.images??{}).map(role=>({role})),rulerDigest:s.semanticDigest,
-      detail:{receipt:{id,stage:r.stage,partId:r.partId??null,parent:r.parent,resourceHashes:Object.values(r.resources??{})},
+      detail:{receipt:{id,stage:r.stage,partId:r.partId??null,parent:r.parent,resourceHashes:Object.values(r.resources??{}),
+          ...(r.stage==='material' && r.materialSettings && {materialSettings:materialOverrides(r.materialSettings,'ARTIFACT_CORRUPT')})},
         lineage:r.parents??[],quality:{passed:q.passed,score:q.score??null,hardVeto:!!q.hardVeto,
+          ...(q.scores && {scores:q.scores}),
           ...(q.issues?.length && {issues:q.issues}),
+          ...(q.repairs?.length && q.issues?.every(area=>q.repairs.some(r=>r.area===area)) &&
+            {repairViews:[...new Set(q.repairs.map(r=>r.role))]}),
           reasons:q.missingAudit?['AUDIT_MISSING']:q.passed?[]:['QUALITY_FAILED']}}};
   }
   async function deliveryEvidence(s,e,tx) {
@@ -546,11 +624,29 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
     }
     return built;
   }
+  async function previewAsset(s,head) {
+    const ctx=context(s);
+    if (!head.hardVeto) return (await validateOne(ctx,head,true)).asset;
+    // A vetoed view or render can explain a repair, but must never resolve as a
+    // production dependency. Verify its binding, parents and pinned review
+    // independently and expose only the signed preview images.
+    const h=s.heads[head.id];
+    guard(h?.hardVeto && !h.passed && !h.pendingStages?.length && !h.needsReview &&
+      ['whole_views','part_design','part_views','clay','coloring','material'].includes(h.stage) &&
+      s.audits[h.id]==='failed' &&
+      s.auditRefs?.[h.id] && bound(s,h.partId,h.stage)?.id===h.id,'LINEAGE_INVALID');
+    await resolveEffectiveBom(ctx,h.id);
+    for (const [part,stage] of assertBindingProof(s,h).refs) await resolveActiveBinding(ctx,part,stage);
+    const {a,q}=await read(s,h,{allowMissing:true});
+    guard(q.hardVeto && q.auditRef===s.auditRefs[h.id],'AUDIT_INVALID');
+    return a;
+  }
   async function checkpointPreviews(s,head,store,scope) {
-    const {asset:a}=await validateOne(context(s),head,true);
+    const a=await previewAsset(s,head);
     const names=Object.values(a.images??{}).concat(Object.keys(a.resources??{}).filter(n=>/^render_[a-z_]+\.png$/.test(n)));
+    const aligned=!scope.ui && ['whole_views','part_views'].includes(a.stage);
     return Promise.all(names.slice(0,8).map(async n=>store.issue(scope,a.id,
-      await fs.readFile(path.join(dirFor(s),a.id,n)),a.resources[n])));
+      await fs.readFile(path.join(dirFor(s),a.id,n)),a.resources[n],{aligned})));
   }
   async function decisionPreviews(s,decision,store,scope) {
     const e=structuredClone(decision.evidence);
@@ -581,11 +677,12 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
     const dir=dirFor(job);
     let ordinal=0;
     const invoke=async request=>{
-      const whole=job.stage==='whole_views' && job.roles?.includes('top');
-      const upper={modelRequests:1,images:request.blocks?.length??1,...(whole && {tokens:262144})};
+      const metered=job.stage==='whole_views' && job.roles?.includes('top') ||
+        ['part_design','part_views'].includes(job.stage) && job.upperBound?.tokens>=262144;
+      const upper={modelRequests:1,images:request.blocks?.length??1,...(metered && {tokens:262144})};
       return effect('review-'+(++ordinal),upper,async()=>{
         const value=await review.invoke({...request,taskId:job.taskId,epoch:job.epoch},signal);
-        return {value,...(whole && {usage:value.usage??{modelRequests:1,images:upper.images}})};
+        return {value,...(metered && {usage:value.usage??{modelRequests:1,images:upper.images}})};
       });
     };
     await auditCheckpoint({dir,job,settings:job.settings,policyDigest:job.policyDigest,gateDigest:job.gateDigest,
@@ -594,6 +691,16 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
     return {ok:true,head:{id:job.sourceId}};
   };
   return {executors:{...executors,audit_only},
+    validateEdit,clayOperations,
+    async frontCameraRetry(s) {
+      // A saved pause can predate the guide. Reconstruct its reason from
+      // pinned reviews without changing the decision or its digest.
+      try {
+        const draft=await reviewedDraft(dirFor(s),s,{stage:'whole_views',sourceId:s.activeBomId,
+          roles:s.policy?.requiredWholeRoles??[...wholeViewOrder,'bottom']});
+        return draft?.frontCameraFailures>=2;
+      } catch {return false;} // beforeClaim still enforces the full checks
+    },
     exclusiveJob:job=>job.kind==='produce' && job.stage==='clay',
     checkRecovery:liveInput,verifyBinding:(s,h)=>validateOne(context(s),h),beforeClaim,verifyJob,deliveryEvidence,checkpointPreviews,buildPublication,
     decisionPreviews,requireUserDelivery:true,validateHead:async(s,h)=>{await validate(s);return h.passed;},

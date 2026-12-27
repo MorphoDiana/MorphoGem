@@ -10,10 +10,51 @@ from PIL import Image
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / 'scripts'
 sys.path.insert(0, str(SCRIPTS_DIR))
-from align_views import InvalidPartSheet, split_sheet_2x2, align_orthographic_views, remove_white_background_and_pockets
+from align_views import (_HAS_CV2_NUMPY, InvalidPartSheet, split_sheet_2x2, align_orthographic_views,
+                         remove_white_background_and_pockets, _sheet_edge_colors)
 
 
 class AlignViewsTests(unittest.TestCase):
+    def test_narrow_white_gutters_retain_foreground_and_clear_cell_edges(self):
+        # Opposite wide faces define the edges of the vertical gutter.
+        # The horizontal gap is also narrower than 4% of the sheet.
+        sheet = Image.new('RGB', (400, 400), 'white')
+        boxes = [(20, 24, 195, 192), (240, 24, 370, 192),
+                 (32, 204, 162, 372), (207, 204, 382, 372)]
+        for box in boxes:
+            sheet.paste('navy', box)
+        cells = split_sheet_2x2(sheet, 'front,left,right,back')
+        for cell, box in zip(cells.values(), boxes):
+            x0, y0, x1, y1 = box
+            self.assertEqual(cell.getchannel('R').histogram()[0], (x1-x0)*(y1-y0))
+        with tempfile.TemporaryDirectory() as td:
+            result = align_orthographic_views(cells, Path(td), 128, check_part_sheet=True)
+            self.assertEqual(result['front']['bbox'], result['back']['bbox'])
+            self.assertEqual(result['left']['bbox'], result['right']['bbox'])
+
+    @unittest.skipUnless(_HAS_CV2_NUMPY, 'requires the OpenCV matting path')
+    def test_sheet_matte_is_local_and_preserves_alpha_outlines_and_white_trim(self):
+        base = (19, 146, 132)
+        raw = Image.new('RGB', (100, 100), 'white')
+        raw.paste(base, (10, 10, 90, 90))
+        for x, color in enumerate([(242, 255, 255), (167, 218, 213), (35, 135, 127)], 10):
+            raw.paste(color, (x, 20, x+1, 35))
+        raw.paste((236, 239, 240), (10, 40, 13, 50))
+        raw.paste((18, 39, 48), (10, 55, 11, 65))
+        raw.paste((214, 240, 235), (10, 70, 11, 80))
+        raw.paste((145, 196, 192), (11, 70, 12, 80))
+        raw.paste((27, 61, 103), (12, 70, 13, 80))
+        raw.paste((19, 146, 132), (4, 20, 6, 70))
+        before = remove_white_background_and_pockets(raw)
+        after = _sheet_edge_colors(raw, before)
+        self.assertEqual(before.getchannel('A').tobytes(), after.getchannel('A').tobytes())
+        self.assertGreater(before.getpixel((11, 28))[0], 100)
+        for x in range(10, 13):
+            self.assertEqual(after.getpixel((x, 28))[:3], base)
+        for p in [(10, 45), (11, 45), (10, 60), (12, 75), (4, 30), (5, 30), (45, 45)]:
+            self.assertEqual(after.getpixel(p), before.getpixel(p), p)
+        self.assertEqual(_sheet_edge_colors(before, before).tobytes(), before.tobytes())
+
     def test_checked_part_sheet_refuses_bad_cells_before_writing_any_output(self):
         sheet = Image.new('RGB', (400, 400), 'white')
         for x, y, w in [(100, 100, 65), (300, 100, 42), (100, 300, 42), (300, 300, 65)]:

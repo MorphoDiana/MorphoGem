@@ -174,10 +174,11 @@ test('independent designs overlap but generated clay scripts hold the workspace 
   assert.equal(clayOverlap,false);
   assert.equal(s.meter.used.jobs,26);
 });
-test('tool cap before the next handoff pauses once even when the rejection has no revision',async t=>{
+for (const [counter,limit] of [['toolCalls','maxToolCalls'],['activeMs','maxActiveMs'],['jobs','maxJobs']])
+test(counter+' cap before the next handoff pauses once and cannot offer an unusable resume',async t=>{
   const {c,jobs}=await scenario(t);
   await c.ledger.transaction(({s,commit})=>{
-    s.meter.used.toolCalls=s.meter.limit.maxToolCalls;
+    s.meter.used[counter]=s.meter.limit[limit];
     commit('ToolCalled');
   });
   const s=await c.wake(noModel,{maxTurns:0});
@@ -185,6 +186,11 @@ test('tool cap before the next handoff pauses once even when the rejection has n
   assert.deepEqual(s.pendingReasons,['BUDGET_EXHAUSTED']);
   assert.equal((await c.wake(noModel,{maxTurns:0})).revision,s.revision);
   assert.equal(jobs.length,0);
+  const {projectId,taskId,epoch}=s;
+  const ui={projectId,taskId,epoch,trusted:true,source:'ui',role:'scheduler',turnId:randomUUID()};
+  const status=await c.handle(ui,{v:1,action:'status',projectId,taskId,args:{}});
+  assert.equal(status.data.budgetIssue,'task');
+  assert.equal(status.data.resumeGate,null);
 });
 test('legacy exhausted CLI tickets release their lane, preserve counters and expose a paused job',async t=>{
   const {c}=await scenario(t,{estimateJob:()=>({images:1,modelRequests:1,tokens:250}),

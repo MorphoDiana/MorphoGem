@@ -1407,7 +1407,7 @@ const hooks = {
         waiting_user: tr('⏸ 已暂停，等待你的回复或确认', '⏸ Paused, waiting for your reply'),
         stalled: tr('⚠ 进展停滞已暂停，请查看对话详情', '⚠ Progress stalled; check conversation details'),
         max_rounds: tr(`ℹ 已达到 ${rounds} 轮上限，可在对话中继续推进`, `ℹ Reached ${rounds} round limit; continue in chat`),
-        runtime_incompatible: tr('⚠ 当前 CLI 尚未完成私有 MCP 与视觉体检，请在对话面板点击「⚡ 一键实测并继续」', '⚠ CLI MCP & vision probe required; click "⚡ Probe CLI & Continue" in chat'),
+        runtime_incompatible: tr('⚠ 请在对话面板点击「⚡ 一键实测并继续」检查 CLI 并恢复原指令', '⚠ Click "⚡ Probe CLI & Continue" in chat to check the CLI and resume the request'),
         single_turn: tr('✓ 本轮已完成', '✓ Turn finished'),
         aborted: tr('⏹ 已停止', '⏹ Stopped'),
         error: tr('✖ 执行失败', '✖ Run failed'),

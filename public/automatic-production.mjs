@@ -14,7 +14,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
   dialog.innerHTML=`<form>
     <header><h2 id="autoProductionTitle">${tr('全自动建模','Automatic modeling')}</h2>
       <button type="button" data-close aria-label="${tr('关闭','Close')}">×</button></header>
-    <p>${tr('提供主图，Agent 会拆件、建模、上色、组装并独立复核。通过后自动保存到当前工程。','Provide the main image. The agent plans, models, colors, assembles and independently reviews the result, then saves the verified model in this project.')}</p>
+    <p>${tr('按主图拆件后，整机需 5 个视图（选 6 视图时含底视图），每个非镜像部件需 4 个视图。视图通过几何检查和独立审核后才开始建模、上色和组装。','The agent plans parts from your reference. The full model requires 5 views (6 with the bottom view) and each non-mirrored part requires 4 views. Views must pass geometry checks and independent review before modeling, coloring and assembly.')}</p>
     <div class="auto-inputs"></div>
     <label>${tr('制作要求（可选）','Art direction (optional)')}
       <input class="ng-input" name="brief" maxlength="1500" placeholder="${tr('例如，保留底座和所有炮塔，按原图配色','Keep the base and all turrets. Match the reference colors.')}"></label>
@@ -170,7 +170,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
       field.parentElement.hidden=continuous.checked;
     }
     submit.textContent=review.checked?tr('开始分阶段建模','Start staged build'):tr('开始全自动建模','Start automatic build');
-    const mode=continuous.checked?tr('仍需独立审核，费用和 Tripo 调用上限继续生效。可随时手动暂停。','Independent review, spending limits and Tripo call limits still apply. Pause anytime.'):'';
+    const mode=continuous.checked?tr('费用和 Tripo 调用上限仍然有效。','Spending and Tripo call limits still apply.'):'';
     const route=fields.tripo.valueAsNumber>0?
       tr('允许按工程路线将模型或图片提交给 Tripo，可能消耗积分。','Project routes may send images or models to Tripo and use credits.'):
       tr('Tripo 为 0，所有部件使用本地 Blender 建模和上色。','With Tripo set to 0, Blender models and colors every part locally.');

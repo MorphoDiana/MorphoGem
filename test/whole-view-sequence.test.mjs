@@ -7,9 +7,9 @@ import path from 'node:path';
 import {wholeViewOrder as roles,productionBudget,estimateProduction} from '../public/production-budget.mjs';
 import {digest,sha256Hex} from '../scripts/master-schema.mjs';
 import {recordArtifact,artifactCheckpoint} from '../scripts/agent-artifacts.mjs';
-import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {decodePngToRgba,encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {prepareWorkerReferences,workerImageEffect,estimateWorkerJob,viewAuditPrompt} from '../scripts/agent-studio-workers.mjs';
-import {generateWholeViews,wholeInspector,wholeGatePassed,measureWhole,reviewedDraft} from '../scripts/whole-view-sequence.mjs';
+import {applyWholeViewLocks,generateWholeViews,wholeInspector,wholeGatePassed,wholeRepairTarget,measureWhole,reviewedDraft} from '../scripts/whole-view-sequence.mjs';
 import {createWorkerExecutor,validateWorkerCall} from '../server/server-agent-runtime.mjs';
 import {automaticInstructions,createMasterController,reserveApiEffect} from '../server/server-master-controller.mjs';
 import {agentWorkspace,createMasterBackend} from '../server/server-blender-agent.mjs';
@@ -116,6 +116,78 @@ test('a rejected global camera is redrawn from the artwork, including after a ve
   assert.doesNotMatch(retry.requests[0].prompt,/composition_front|draft|pitched downward/);
 });
 
+test('a saved camera stall pins both reviews, then guides only the redrawn front',async t=>{
+  const root=await tmp(t),workspaceKey='test',dir=path.join(root,'work','blender-agent',workspaceKey);
+  const prior=jobFor({status:'failed',errorCode:'QUALITY_FAILED'}),{jobId,sourceId}=prior;
+  const prev=path.join(dir,'refine-'+jobId),next=path.join(dir,'next');
+  await fs.mkdir(prev,{recursive:true});
+  await fs.mkdir(next);
+  const inputDigest=digest('original'),state={workspaceKey,inputDigest,activeBomId:sourceId,
+    operations:{a:{jobs:[prior]}},branches:{'root:whole_views':{jobIds:[jobId]}},externalEffects:{}};
+  const backend=createMasterBackend({projectPath:path.join(root,'test.mgem')});
+  const camera={role:'front',area:'alignment',issue:'[front] [camera] Rear towers elevated by camera pitch.',
+    fix:'Align both rows of towers.'};
+  const save=async(n,d)=>{
+    const step='review-'+n,file=n===1?'raw-front.png':'raw-front-v2.png';
+    const result={sourceId,file,role:'front',sha256:sha256Hex(png),passed:false,defects:[d]};
+    await fs.writeFile(path.join(prev,file),png);
+    await fs.writeFile(path.join(prev,step+'.json'),JSON.stringify(result));
+    state.externalEffects[step]={jobId,inputDigest,step,sourceId,status:'settled',resultDigest:digest(result)};
+  };
+  await save(1,{...defect,role:'front',fix:'Keep the camera angle fixed and lower the hinge.'});
+  await save(2,camera);
+  const job=jobFor({sourceId});
+  assert.equal((await reviewedDraft(dir,state,job)).frontCameraFailures,1);
+  assert.equal(await backend.frontCameraRetry(state),false);
+  await save(1,camera);
+  assert.equal(await backend.frontCameraRetry(state),true);
+  const previous=await reviewedDraft(dir,state,job);
+  assert.equal(previous.frontCameraFailures,2);
+  job.viewRepairs=previous.defects;
+  const {requests,checked,images}=await run(next,job,{previous});
+  assert.deepEqual(requests[0].references,['front-elevation.png','ref0.png']);
+  assert.match(requests[0].prompt,/Reference 1 .*orthographic FRONT blockout/);
+  assert.match(requests[0].prompt,/Reference 2 .*original artwork/);
+  assert.doesNotMatch(requests[0].prompt,/previous draft|composition_front|Rear towers elevated/);
+  assert.deepEqual(checked,[['front','raw-front.png',[]]]);
+  assert.deepEqual(Object.keys(images),job.roles);
+  for (const r of requests.slice(1)) assert.deepEqual(r.references,['ref0.png','raw-front.png']);
+  await fs.writeFile(path.join(prev,'review-1.json'),'{}');
+  assert.equal(await backend.frontCameraRetry(state),false);
+  await assert.rejects(reviewedDraft(dir,state,job),{code:'AUDIT_INVALID'});
+});
+
+test('a camera veto on a guided enclosure cannot be accepted or deferred as a minor issue',async t=>{
+  const dir=await tmp(t),folder=path.join(dir,'next');
+  await fs.mkdir(folder);
+  const camera={role:'front',area:'alignment',issue:'[front] [camera] Tilted.',fix:'Align the rows.'};
+  const job=jobFor({viewRepairs:[camera],frontCameraRetry:true});
+  const castle={stage:'bom',dimensions:[18,18,16],parts:[{id:'keep',name:'要塞',surfaceType:'hard_surface',
+    description:'四角炮塔、大门、中央指挥塔。'+'高处俯视原画。'.repeat(40)}]};
+  const previous={images:{},resources:{},frontCameraFailures:2};
+  const input={...inputFor(job),frontLayout:[{shape:'ellipse',tone:2,bounds:[0,0,1,1]}]};
+  const view=prepareWorkerReferences({stage:'whole_views',source:castle,primary:[artwork],upstream:[]});
+  let reviews=0;
+  const review={capabilities:{model:'fixture',vision:{tested:true}},async invoke({blocks}) {
+    assert.deepEqual(blocks.map(b=>b.sha256),[artwork.sha256,sha256Hex(png)]);
+    return {response:JSON.stringify({role:'audit',recommendation:++reviews===1?'accept':'review',
+      summary:'check tilt',defects:[{...camera,severity:'minor'}]})};
+  }};
+  const effect=async(step,upper,send)=>(await send()).value;
+  const inspect=wholeInspector({job,taskId:uuid(),review,artwork,effect,source:castle,folder});
+  await assert.rejects(run(folder,job,{visual:view,previous,input,inspect}),{code:'QUALITY_FAILED'});
+  assert.equal(reviews,2);
+  assert.ok(!(await fs.readdir(folder)).includes('raw-left.png'));
+  const guides=[];
+  for (const suffix of ['','-v2']) {
+    const request=JSON.parse(await fs.readFile(path.join(folder,'image-front'+suffix+'.json')));
+    assert.deepEqual(request.references,['front-elevation'+suffix+'.png','ref0.png']);
+    assert.doesNotMatch(request.prompt,/高处俯视原画|composition_front|previous draft/);
+    guides.push(sha256Hex(await fs.readFile(path.join(folder,request.references[0]))));
+  }
+  assert.notEqual(guides[0],guides[1]);
+});
+
 test('the front can defer only explicit minor questions to the full set',async t=>{
   for(const [area,severity,recommendation,ok] of [
     ['occlusion','minor','review',true],['alignment','minor','review',true],['color','minor','review',true],
@@ -148,11 +220,14 @@ test('front approval gates concurrent requests and completion order does not aff
   for (const limit of [1,2,4]) {
     const folder=await tmp(t),job=jobFor({viewConcurrency:limit});
     let approved=false,active=0,peak=0;
+    const busy=new Set();
     const barrier=Promise.withResolvers();
     const {images}=await run(folder,job,{
       inspect:async role=>{assert.equal(role,'front');approved=true;},
-      async generate(_,file) {
+      async generate(_,file,slot) {
         const r=JSON.parse(await fs.readFile(file));
+        assert.ok(Number.isInteger(slot) && slot>=0 && slot<limit && !busy.has(slot));
+        busy.add(slot);
         if (r.output!=='raw-front.png') {
           assert.ok(approved);
           assert.deepEqual(r.references,['ref0.png','raw-front.png']);
@@ -163,6 +238,7 @@ test('front approval gates concurrent requests and completion order does not aff
           active--;
         } else assert.ok(!approved);
         await fs.writeFile(path.join(folder,r.output),png);
+        busy.delete(slot);
       }});
     assert.equal(peak,limit);
     assert.deepEqual(Object.keys(images),roles);
@@ -224,6 +300,44 @@ test('right and bottom edits use the two anchors and their own draft only',async
   }
 });
 
+test('measured pairs repair the outlier against the approved dimensions and never promote a rejected set',()=>{
+  const note='front: change foreground width/height from 1.252 to 1.423 to match back. Keep the camera orthographic.';
+  const gate={...gateFor(roles),needs_view_repair:true,repair_views:['front'],repair_notes:{front:note}};
+  gate.views.front={aspect:1.252,geometry:'rejected',reason:'aspect_conflict'};
+  gate.views.back.aspect=1.423;
+  const before=structuredClone(gate);
+  const fix=wholeRepairTarget(gate,roles,[.8,.4,.64]);
+  assert.equal(fix.role,'back');
+  assert.match(fix.note,/from 1\.423 to 1\.252/);
+  assert.deepEqual(wholeRepairTarget(gate,roles),{role:'front',note});
+  assert.deepEqual(wholeRepairTarget(gate,roles,[1.423,1,1]),{role:'front',note});
+  assert.equal(wholeGatePassed(gate,roles),false);
+  assert.deepEqual(gate,before);
+});
+
+test('measured closure errors use a new, dimensioned projection without stretching a rejected draft',async t=>{
+  const folder=await tmp(t),job=jobFor();
+  const note='top: change foreground width/depth from 2.190 to 1.927. Match front width X and left depth Y, front at bottom.';
+  const {requests,images}=await run(folder,job,{async measure(dir,frames,n) {
+    const result=await measure(dir,frames);
+    if (!n) Object.assign(result.gate,{needs_view_repair:true,repair_views:['top'],repair_notes:{top:note}});
+    return result;
+  }});
+  const req=requests.at(-1);
+  assert.deepEqual(req.references,['aspect-top-v2.png','ref0.png','raw-front.png']);
+  assert.match(req.prompt,/Foreground width \/ height 1\.927/);
+  assert.doesNotMatch(req.prompt,/previous draft|Foreground width \/ height 1\.500/);
+  assert.equal(images.top,req.output);
+  assert.equal(requests.length,roles.length+1);
+  const {width,rgba}=decodePngToRgba(await fs.readFile(path.join(folder,req.references[0])));
+  let x0=width,x1=0,y0=width,y1=0;
+  for (let i=0;i<rgba.length;i+=4) if (rgba[i]<240) {
+    const x=i/4%width,y=Math.floor(i/4/width);
+    x0=Math.min(x,x0);x1=Math.max(x,x1);y0=Math.min(y,y0);y1=Math.max(y,y1);
+  }
+  assert.ok(Math.abs((x1-x0+1)/(y1-y0+1)-1.927)<.01);
+});
+
 test('geometry veto repairs the named baseline and rechecks every descendant without repainting them',async t=>{
   const folder=await tmp(t),job=jobFor();
   const sets=[];
@@ -261,6 +375,154 @@ test('only the vetoed view is generated from a verified prior checkpoint, with t
   assert.deepEqual(requests[0].references,['ref0.png','reuse-front.png','draft-back.png']);
   assert.ok(requests[0].prompt.includes(defect.fix));
   assert.deepEqual(checked.map(r=>r[0]),['front']);
+});
+
+test('whole-view boxes survive re-alignment and only the locked front guides other views',async t=>{
+  const dir=await tmp(t),folder=path.join(dir,'next');
+  await fs.mkdir(folder);
+  await fs.writeFile(path.join(dir,'old.png'),png);
+  const previous=await recordArtifact(dir,uuid(),{stage:'whole_views',wholeViewProtocol:1,
+    images:Object.fromEntries(roles.map(k=>[k,'old.png']))});
+  const viewEdit={redrawViews:['front','back'],redrawBoxes:{front:[[0,0,.5,.5]],back:[[.5,.5,1,1]]}};
+  const job=jobFor({viewEdit,strategy:'Correct the hinge.'}),requests=[];
+  const proposal=encodeRgbaPng(4,4,Buffer.alloc(64,73));
+  const align=async(folder,frames,prefix)=>{
+    const images={};
+    for (const {role} of frames) {
+      images[role]=prefix+'-'+role+'.png';
+      await fs.writeFile(path.join(folder,images[role]),proposal);
+    }
+    return images;
+  };
+  const pixels=async file=>decodePngToRgba(await fs.readFile(path.join(folder,file))).rgba;
+  const {images}=await run(folder,job,{previous,align,
+    async generate(_,file) {
+      const request=JSON.parse(await fs.readFile(file,'utf8'));
+      requests.push(request);
+      await fs.writeFile(path.join(folder,request.output),proposal);
+    },
+    async inspect(role,frame) {
+      assert.equal(role,'front');
+      const rgba=await pixels(frame.file);
+      assert.equal(rgba[0],73);
+      assert.equal(rgba[63],255);
+    },
+    async measure(folder,frames) {
+      const aligned=await align(folder,frames,'final');
+      return {images:await applyWholeViewLocks(folder,frames,aligned),gate:gateFor(roles)};
+    }});
+  assert.equal(requests.length,2);
+  assert.ok(requests[0].prompt.includes('[[0,0,0.5,0.5]]'));
+  assert.deepEqual(requests[1].references,['ref0.png','visible-'+images.front,'draft-back.png']);
+  assert.deepEqual([...(await pixels(requests[1].references[1])).slice(0,4)],[203,203,203,255]);
+  assert.deepEqual([...(await pixels(images.front)).slice(0,4)],[73,73,73,73]);
+  for (const role of ['left','top','right']) assert.deepEqual(await fs.readFile(path.join(folder,images[role])),png);
+  const back=await pixels(images.back);
+  assert.equal(back[0],255);
+  assert.equal(back[63],73);
+  const prior={...job,status:'failed',errorCode:'QUALITY_FAILED'};
+  const state={branches:{'root:whole_views':{jobIds:[job.jobId]}},operations:{attempt:{jobs:[prior]}}};
+  assert.equal(await reviewedDraft(dir,state,job),undefined);
+});
+
+test('a second alignment after a full-face retry keeps boxed pixels from the matching pass',async t=>{
+  const dir=await tmp(t),folder=path.join(dir,'next');
+  await fs.mkdir(folder);
+  await fs.writeFile(path.join(dir,'old.png'),png);
+  const previous=await recordArtifact(dir,uuid(),{stage:'whole_views',wholeViewProtocol:1,
+    images:Object.fromEntries(roles.map(role=>[role,'old.png']))});
+  const viewEdit={redrawViews:['left','top'],redrawBoxes:{left:[[0,0,.5,.5]]}};
+  const passes=[];
+  const {requests,images}=await run(folder,jobFor({viewEdit,auditRedraw:true}),{previous,
+    async measure(folder,frames,pass) {
+      const aligned=Object.fromEntries(frames.map(f=>[f.role,f.file]));
+      aligned.left=(pass?'aligned-repair':'aligned')+'-left.png';
+      await fs.writeFile(path.join(folder,aligned.left),encodeRgbaPng(4,4,Buffer.alloc(64,41+pass)));
+      const images=await applyWholeViewLocks(folder,frames,aligned);
+      passes.push(images.left);
+      return {images,gate:pass?gateFor(roles):{repair_views:['top'],repair_notes:{top:'Correct the top tilt.'}}};
+    }});
+  assert.deepEqual(requests.map(r=>r.output).sort(),['raw-left.png','raw-top-v2.png','raw-top.png']);
+  assert.equal(passes.length,2);
+  assert.notEqual(passes[0],passes[1]);
+  assert.equal(images.left,passes[1]);
+  for (const [i,file] of passes.entries()) {
+    const {rgba}=decodePngToRgba(await fs.readFile(path.join(folder,file)));
+    for (let y=0;y<4;y++) for (let x=0;x<4;x++) {
+      const offset=4*(y*4+x);
+      assert.deepEqual([...rgba.slice(offset,offset+4)],Array(4).fill(x<2 && y<2?41+i:255));
+    }
+  }
+});
+
+test('a scale veto reuses a clean front preview and guides only approved full-frame redraws',async t=>{
+  const dir=await tmp(t),pixels=Buffer.alloc(64,255);
+  pixels.set([232,141,32,0]);
+  const old=encodeRgbaPng(4,4,pixels);
+  await fs.writeFile(path.join(dir,'old.png'),old);
+  const previous=await recordArtifact(dir,uuid(),{stage:'whole_views',wholeViewProtocol:1,
+    images:Object.fromEntries(roles.map(k=>[k,'old.png']))});
+  for (const mode of ['audit','last','manual','local','other']) {
+    const folder=path.join(dir,mode);
+    await fs.mkdir(folder);
+    const box=[0,0,.5,.5];
+    const viewEdit={redrawViews:['top'],...(mode==='local' && {redrawBoxes:{top:[box]}})};
+    const job=jobFor({viewEdit,auditRedraw:mode!=='manual',viewRepairLimit:mode==='last'?0:1,
+      viewRepairs:[{role:'top',area:'scale',issue:'[top] footprint mismatch',fix:'Match the approved plan.',
+        ...(mode==='local' && {box})}]});
+    let checked=0,measured=0;
+    const sent=[];
+    const trial=run(folder,job,{previous,
+      async inspect(role,frame) {
+        assert.equal(role,'front');
+        assert.equal(frame.sha256,sha256Hex(old));
+        assert.deepEqual(await fs.readFile(path.join(folder,frame.file)),old);
+        assert.deepEqual([...decodePngToRgba(Buffer.from(frame.block.data,'base64')).rgba.slice(0,4)],[255,255,255,255]);
+        checked++;
+      },
+      async generate(_,file) {
+        const request=JSON.parse(await fs.readFile(file,'utf8'));
+        sent.push(request);
+        for (const name of request.references) await fs.access(path.join(folder,name));
+        await fs.writeFile(path.join(folder,request.output),png);
+      },
+      async measure(_,frames) {
+        const role=mode==='other'?'left':'top';
+        if (!measured++) return {gate:{repair_views:[role],repair_notes:{
+          [role]:role+': change foreground width/depth from 2.400 to 1.500.'}}};
+        return measure(folder,frames);
+      }});
+    if (mode==='audit') await trial;
+    else await assert.rejects(trial,{code:'QUALITY_FAILED'});
+    assert.equal(checked,1);
+    assert.equal(sent.length,mode==='audit'?2:1,mode);
+    if (mode==='local' || mode==='manual')
+      assert.deepEqual(sent[0].references,['ref0.png','visible-reuse-front.png','visible-draft-top.png']);
+    else {
+      assert.deepEqual(sent[0].references,['aspect-top.png','ref0.png','visible-reuse-front.png']);
+      assert.match(sent[0].prompt,/Foreground width \/ height 1\.500/);
+    }
+    assert.deepEqual(await fs.readFile(path.join(folder,'reuse-front.png')),old);
+  }
+});
+
+test('a scoped edit cannot expand to an unselected face after local geometry rejection',async t=>{
+  const dir=await tmp(t),folder=path.join(dir,'next');
+  await fs.mkdir(folder);
+  await fs.writeFile(path.join(dir,'old.png'),png);
+  const previous=await recordArtifact(dir,uuid(),{stage:'whole_views',wholeViewProtocol:1,
+    images:Object.fromEntries(roles.map(k=>[k,'old.png']))});
+  let generated=0;
+  await assert.rejects(run(folder,jobFor({viewEdit:{redrawViews:['back']}}),{previous,
+    async generate(_,file) {
+      const {output}=JSON.parse(await fs.readFile(file,'utf8'));
+      generated++;
+      assert.equal(output,'raw-back.png');
+      await fs.writeFile(path.join(folder,output),png);
+    },
+    async measure(){return {gate:{repair_views:['left'],repair_notes:{left:'fix tilt'}}};}
+  }),{code:'QUALITY_FAILED'});
+  assert.equal(generated,1);
 });
 
 for (const mode of ['limited','progress','stall'])
@@ -496,6 +758,7 @@ test('real vision pipeline pins aligned gate, isolated whole review and a target
   const veto=await advance();
   assert.equal(veto.audits[id],'failed');
   assert.ok(veto.auditRefs[id]);
+  assert.deepEqual(veto.details[id].quality.repairViews,['front']);
   await call('revise',{kind:'strategy',stage:'whole_views',reason:'Height mismatch',brief:'Align the mount with the hinge.'});
   const repaired=await advance();
   assert.deepEqual(attempts[1],['raw-front.png']);

@@ -58,7 +58,7 @@ class StageATests(unittest.TestCase):
         plan = prepare_stage_a_guide(self.manifest, self.root, self.out)
         self.assertEqual(set(plan['views']), {'front', 'back'})
         item = plan['views']['front']
-        self.assertEqual(Path(item['source_ref']), self.ref)
+        self.assertEqual(Path(item['source_ref']), self.ref.resolve())
         with Image.open(item['mask_path']) as image:
             np.testing.assert_array_equal(np.array(image), self.mask.astype(np.uint8)*255)
         with Image.open(item['guide_path']) as image:

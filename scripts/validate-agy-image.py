@@ -43,25 +43,52 @@ def decode(path):
         return result
 
 
+def save_new(image, output):
+    # Open outside the cleanup handler: never unlink a pre-existing file.
+    stream = output.open('xb')
+    try:
+        with stream:
+            image.save(stream, format='PNG')
+    except BaseException:
+        output.unlink(missing_ok=True)
+        raise
+
+
 def convert(source, output):
     with decode(source) as image:
-        # Open outside the cleanup handler: never unlink a pre-existing file.
-        stream = output.open('xb')
-        try:
-            with stream:
-                image.save(stream, format='PNG')
-        except BaseException:
-            output.unlink(missing_ok=True)
-            raise
+        save_new(image, output)
+
+
+def reference_strip(sources, output):
+    """Pack only the middle references. Keep aspect ratios and segmentation IDs."""
+    if len(sources) not in (2, 3):
+        raise ValueError('expected two or three middle references')
+    side, gap = 1024, 12
+    width = len(sources) * (side + gap) - gap
+    with Image.new('RGB', (width, side), (111, 119, 132)) as board:
+        for i, path in enumerate(sources):
+            # Decode only one full-size image at a time. Nearest neighbor avoids
+            # inventing new mask colors at borders. Do not crop or stretch.
+            with decode(path) as image:
+                tile = ImageOps.contain(image, (side, side), method=Image.Resampling.NEAREST)
+                x = i * (side + gap)
+                board.paste((229, 232, 236), (x, 0, x + side, side))
+                point = (x + (side - tile.width) // 2, (side - tile.height) // 2)
+                board.paste(tile, point, tile if tile.mode == 'RGBA' else None)
+        save_new(board, output)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--strip-with', type=Path, nargs='+')
     args = parser.parse_args()
     try:
-        convert(args.source, args.output)
+        if args.strip_with:
+            reference_strip([args.source, *args.strip_with], args.output)
+        else:
+            convert(args.source, args.output)
     except Exception as error:
         print(f'Image validation failed: {error}', file=sys.stderr)
         sys.exit(1)

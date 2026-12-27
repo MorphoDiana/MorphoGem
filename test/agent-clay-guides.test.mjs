@@ -25,8 +25,8 @@ export function createRouteRuntime({track},{capture}) {
     respond(turn,id,{context},blocks) {Object.assign(capture,{context,blocks});}
   };
 }
-function image(color,split=false) {
-  const data=Buffer.alloc(128*128*4);
+function image(color,split=false,opaque=false) {
+  const data=Buffer.alloc(128*128*4,opaque?255:0);
   for (let y=12;y<116;y++) for (let x=12;x<116;x++) {
     if (!split || x<50 || x>=78) data.set([color,100,50,255],(y*128+x)*4);
   }
@@ -100,8 +100,10 @@ test('clay production preserves local interfaces and actual image labels without
     assert.equal(context.part.rulers,undefined);
     assert.equal(context.part.mounts.base.id,'base');
     assert.deepEqual(context.part.mounts.attached,[{id:'hinge',dimensions:[1,1,1]}]);
-    assert.deepEqual([...initial,...blocks].map(b=>b.sha256),[primary[0].sha256,...['front','left','right','back']
-      .map(role=>source.resources[source.images[role]]),job.clayInputs.designHash]);
+    assert.deepEqual([...initial,...blocks].map(b=>b.sha256),[primary[0].sha256,
+      ...[[11,true],[12,false],[13,false],[10,true],[52,false]].map(([color,split])=>sha256Hex(image(color,split,true)))]);
+    assert.equal(source.resources[source.images.front],sha256Hex(image(11,true)));
+    assert.equal(job.clayInputs.designHash,sha256Hex(image(52)));
     assert.match(context.part.references[2],/left camera at \+X.+screen LEFT/);
     assert.match(context.part.references[3],/right camera at -X.+screen RIGHT/);
     assert.equal(context.part.references.length,initial.length+blocks.length);
@@ -119,7 +121,7 @@ test('extra views stay within the eight preview limit and use the remaining labe
   assert.equal(blocks.length,8);
   assert.equal(part.references.length,blocks.length);
   assert.deepEqual(part.references.slice(5).map(r=>r.split(' ')[0]),['approved','top','bottom']);
-  assert.equal(blocks[7].sha256,f.source.resources[f.source.images.bottom]);
+  assert.equal(blocks[7].sha256,sha256Hex(image(11,false,true)));
 });
 test('metric evidence uses the pinned geometry, preserves 21 disconnected sections and excludes rejected views',
     {skip:process.env.MG_AGENT_REAL!=='1'},async t=>{

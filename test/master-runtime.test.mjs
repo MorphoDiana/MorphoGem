@@ -13,6 +13,9 @@ test('P1-08 pinned resources, version floor and offline pi tool loop',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-pi-test-'));
   t.after(()=>fs.rm(dir,{recursive:true,force:true}));
   const incompatible={code:'RUNTIME_INCOMPATIBLE'};
+  const pkg=JSON.parse(await fs.readFile(new URL('../package.json',import.meta.url),'utf8'));
+  const bundle=JSON.parse(await fs.readFile(new URL('../resources/agent-runtime/manifest.json',import.meta.url),'utf8'));
+  assert.equal(pkg.engines.node,'>='+bundle.minNodeVersion);
   for(const v of ['22.16.0','22.19.0-rc1','21.99.0','invalid']) await assert.rejects(verifyPiRuntime(undefined,v),incompatible);
   await assert.rejects(verifyPiRuntime(dir),incompatible);
   const {entry,buildId}=await verifyPiRuntime(undefined,'22.19.0');
@@ -446,8 +449,9 @@ async function nativeFixture(t,cliId) {
     const scenario=line?.startsWith('{')?JSON.parse(line):null;
     if(scenario?.stage==='whole_views') {
       assert.equal(scenario.referencesInPrompt,2);
-      assert.equal(prompt.split('@').length,3);
-      assert.ok(decodePngToRgba(readFileSync(prompt.split('@')[2].split('\\n')[0])));
+      const files=codex?args.flatMap((arg,i)=>arg==='-i'?[args[i+1]]:[]):prompt.split('@').slice(1).map(p=>p.split('\\n')[0]);
+      assert.equal(files.length,2);
+      assert.equal(decodePngToRgba(readFileSync(files[1])).width,3);
       Object.assign(scenario,{prefix:'Use worker_get_context',tool:'worker_get_context',
         args:{include:['references']},reply:'Draft ready.'});
     }
@@ -478,7 +482,7 @@ async function nativeFixture(t,cliId) {
       assert.ok(settings.permissions.allow.includes('read_file('+file.slice(0,file.lastIndexOf('/'))+')'));
       if(cfg) assert.equal(cfg.env.MG_CAP,process.env.MG_CAP);
     }
-    let tool;
+    let tool,echo;
     if(cfg) {
       const relay=spawn(cfg.command,cfg.args,{windowsHide:true,stdio:['pipe','pipe','ignore']});
       const lines=createInterface({input:relay.stdout})[Symbol.asyncIterator]();
@@ -500,8 +504,10 @@ async function nativeFixture(t,cliId) {
       if(tool)for(const id of (codex||scenario?[4]:[4,5])) {
         send({id,jsonrpc:'2.0',method:'tools/call',params:{name:tool,arguments:scenario?.args??{}}});
         const result=await receive();
+        if(scenario?.echo)echo={content:[{type:'text',text:'X'.repeat(1048317)}]};
         if(scenario?.stage==='whole_views') {
-          assert.equal(cfg.timeoutSeconds,900);
+          if(codex)assert.equal(setting('tool_timeout_sec'),900);
+          else assert.equal(cfg.timeoutSeconds,900);
           assert.equal(result.content.length,1);
           assert.equal(JSON.parse(result.content[0].text).context.referencesInPrompt,2);
           tool='worker_generate_views';
@@ -520,7 +526,9 @@ async function nativeFixture(t,cliId) {
       if(tool) {
         const item={type:'tool_call',tool:'exec',id:'item_1'};
         emit({type:'item.started',item});
-        for(const type of ['item.started','item.completed'])emit({type,item:{type:'mcp_tool_call',id:'item_2',server:'morphogem',tool}});
+        for(const type of ['item.started','item.completed'])emit({type,item:{type:'mcp_tool_call',id:'item_2',server:'morphogem',tool,
+          ...(type==='item.completed' && echo && {result:echo})}});
+        if(scenario?.echo==='twice')emit({type:'item.completed',item:{type:'mcp_tool_call',server:'morphogem',tool,result:echo}});
         emit({type:'item.completed',item});
       }
       emit({type:'item.completed',item:{type:'agent_message',text:response}});
@@ -559,10 +567,10 @@ async function runBuilderTurn(rt,job,worker,calls,content=worker.initialContent(
   }
 }
 
-test('AGY builder reads only initial previews and receives text-only MCP context before a views draft',async t=>{
+for(const id of ['antigravity','codex']) test(id+' builder reads initial previews and receives text-only MCP context before a views draft',async t=>{
   const {encodeRgbaPng}=await import('../scripts/mask-and-ratio-guides.mjs');
   const {imageInfo}=await import('../server/server-agent-runtime.mjs');
-  const id='antigravity',role='builder',route={track:'cli',id,model:'medium'};
+  const role='builder',route={track:'cli',id,model:'medium'};
   const {bin,options}=await nativeFixture(t,id), client={...route,bin};
   const rt=await createCliRuntime({...route,role},{...options,client,cliProbe:identity=>probeCliRole(client,identity,options)});
   t.after(()=>rt.close());
@@ -579,14 +587,14 @@ test('AGY builder reads only initial previews and receives text-only MCP context
   }});
   const run=content=>runBuilderTurn(rt,job,worker,calls,content);
   await assert.rejects(run(Array(9).fill(blocks[0])),{code:'BUDGET_EXHAUSTED'});
-  for (const [badRead,code] of [['outside','SCOPE_DENIED'],['denied','VISION_REQUIRED']]) {
+  if (id==='antigravity') for (const [badRead,code] of [['outside','SCOPE_DENIED'],['denied','VISION_REQUIRED']]) {
     const text=JSON.stringify({prefix:'Use worker_get_context',badRead,reply:'blocked'});
     await assert.rejects(run([{type:'text',text},blocks[0]]),{code,message:code});
   }
   assert.deepEqual(await run(),{ok:true,head:{id:head}});
   assert.deepEqual(calls,['worker_get_context','worker_generate_views']);
   assert.ok(!(await fs.readdir(options.directory)).some(f=>f.startsWith('mg-turn-')));
-  for(const other of [{track:'cli',id:'codex'},{track:'api'}]) {
+  for(const other of [{track:'cli',id:'claude'},{track:'api'}]) {
     const w=createWorkerExecutor(job,{context,route:other});
     assert.equal(w.initialContent(true).length,1);
     assert.deepEqual((await w.execute({callId:uuid(),name:'worker_get_context',args:{include:['references']}})).blocks,blocks);
@@ -611,24 +619,33 @@ for (const id of ['antigravity','codex']) {
       await fs.writeFile(path.join(cache,identity.key+'.json'),JSON.stringify({...identity,status:'enabled',evidence}));
       const rt=await createCliRuntime({...client,role},{client,...options});
       t.after(()=>rt.close());
-      const run=async(reply,{tool,args,result,system}={})=>{
+      const run=async(reply,{tool,args,result,system,blocks,echo}={})=>{
         const prefix=system??(role==='scheduler'?'Use only master':role==='builder'?'Use worker_get_context':'Return only');
         const turn={...cliTurn(),role,tools:role==='scheduler'?buildProviderToolSchemas():role==='builder'?workerTools(job):[],
           ...(role==='builder'&&{job}),messages:[{role:'user',content:[
-            {type:'text',text:JSON.stringify({prefix,tool,args,reply})},image]}]};
+            {type:'text',text:JSON.stringify({prefix,tool,args,reply,echo})},image]}]};
         if(system)turn.messages.unshift({role:'system',content:[{type:'text',text:system}]});
         const events=[];
         for await (const e of rt.run(turn)) {
           events.push(e);
           if (e.type==='tool_call') {
             assert.equal(e.name,tool);
-            await rt.respond(turn.turnId,e.callId,result);
+            await rt.respond(turn.turnId,e.callId,result,blocks);
           }
         }
         assert.deepEqual(events.filter(e=>e.type==='text_delta').map(e=>e.text),role==='scheduler' && reply?[reply]:[]);
         return events.at(-1).result;
       };
       if(role==='scheduler') {
+        if(id==='codex') {
+          const pixels=(await import('node:crypto')).randomBytes(512*512*4);
+          const png=encodeRgbaPng(512,512,pixels);
+          const blocks=[{...image,data:png.toString('base64'),sha256:imageInfo(png).sha256}];
+          const inspect={tool:'master_inspect',result:{ok:true},echo:'once'};
+          assert.equal((await run('ready',{...inspect,blocks})).disposition,'reply');
+          await assert.rejects(run('overflow',inspect),{code:'RUNTIME_INCOMPATIBLE'});
+          await assert.rejects(run('duplicate',{...inspect,blocks,echo:'twice'}),{code:'RUNTIME_INCOMPATIBLE'});
+        }
         assert.equal((await run('ready',{system:'Use existing instructions'})).disposition,'reply');
         assert.equal((await run('plan',{tool:'master_plan',result:{ok:true,data:{requiresConfirmation:true}}})).disposition,'waiting');
         assert.equal((await run('paused',{tool:'master_pause',result:{ok:true,data:{decision:{}}}})).disposition,'terminated');

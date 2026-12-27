@@ -81,6 +81,13 @@ async function repair(t,mode) {
     assert.equal(after.pauseMode,'drain');
     assert.ok(after.pauseGateId);
     assert.deepEqual(after.meter.used.attempts,before.meter.used.attempts);
+    const ui={...ctx,trusted:true,source:'ui',turnId:uuid()};
+    const status=await c.handle(ui,{v:1,projectId:ctx.projectId,taskId:ctx.taskId,action:'status',args:{}});
+    assert.equal(status.data.budgetIssue,issue);
+    assert.equal(status.data.resumeGate,null);
+    await assert.rejects(c.deliverTrustedEvent(ui,{type:'UserDecision',eventId:uuid(),expectedRevision:after.revision,
+      option:'resume',scope:'resume',gateId:after.pauseGateId,decisionId:null,evidenceDigest:after.inputDigest,
+      authorizationId:uuid(),expiresAt:'2099-01-01T00:00:00Z'}),{code:'BUDGET_EXHAUSTED'});
   }
   const end=await c.wake(runtime,{maxTurns:0});
   assert.equal(end.meter.used.jobs,count+Number(retry || mode==='advance'));

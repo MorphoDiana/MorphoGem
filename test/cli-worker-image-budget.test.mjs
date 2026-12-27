@@ -46,6 +46,41 @@ test('only an actually launched CLI image builder charges a failed turn and iden
   await assert.rejects(runBuilder(job,fail,'api'),{code:'PROVIDER_UNAVAILABLE'});
 });
 
+test('a scoped CLI part repair can correct its roles in the same turn before one submission',async()=>{
+  const job={kind:'produce',stage:'part_views',partId:'cap',jobId:uuid(),epoch:1,baseDigest:digest('design'),
+    roles:legacyRoles,viewEdit:{redrawViews:['front','back']},upperBound:{modelRequests:13}};
+  const head=uuid(),name='worker_generate_views',args={kind:job.stage,brief:'fix the cap',roles:['back','front']};
+  let count=0;
+  const worker=createWorkerExecutor(job,{route:{track:'cli'},produce:async(ticket,input)=>{
+    count++;
+    assert.deepEqual(ticket.viewEdit,job.viewEdit);
+    assert.deepEqual(input.roles,legacyRoles);
+    return {id:head,stage:job.stage,partId:job.partId,digest:digest('cap')};
+  }});
+  for(const invalid of [{roles:['left','top']},{roles:['front']},{brief:''},{extra:true}])
+    await assert.rejects(worker.execute({callId:uuid(),name,args:{...args,...invalid}}),{code:'INVALID_REQUEST'});
+  const runtime=createMockAgentRuntime([async function* (turn,responses) {
+    yield {type:'start'};
+    const first=uuid();
+    yield {type:'tool_call',name,callId:first,args};
+    assert.equal(count,0);
+    assert.equal(responses[0].result.error.code,'INVALID_REQUEST');
+    assert.ok(responses[0].result.error.message.includes(JSON.stringify(legacyRoles)));
+    yield {type:'tool_result',callId:first,ok:false};
+    yield {type:'tool_call',name,callId:uuid(),args:{...args,roles:legacyRoles}};
+    yield {type:'tool_result',callId:responses[1].callId,ok:true};
+    yield {type:'usage',inputTokens:1500,outputTokens:44,costMicros:0};
+    yield {type:'end',reason:'stop',result:{role:'builder',jobId:job.jobId,outcome:'submitted',draftId:responses[1].result.draftId}};
+  }],{track:'cli'});
+  const turn={taskId:uuid(),turnId:uuid(),epoch:job.epoch,role:'builder',tools:worker.tools,job};
+  try {
+    const result=await runWorkerBuilderTurn(runtime,turn,worker,'cli');
+    assert.equal(result.head.id,head);
+    assert.deepEqual(result.usage,{tokens:1544,modelRequests:1,toolCalls:2});
+    assert.equal(count,1);
+  } finally { await runtime.close(); }
+});
+
 test('CLI allowance includes the builder only for image stages that run it',()=>{
   for (const [stage,localRepaint,cli,api] of [
     ['whole_views',false,18,12],['part_views',false,13,8],['part_design',false,6,5],

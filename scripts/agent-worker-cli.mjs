@@ -146,12 +146,13 @@ function roleInvocation({id,model},prompt,{role,mcpBinding,sessionPolicy='fresh'
       const server=servers.morphogem;
       const cli=server?['-c','mcp_servers.morphogem.command='+JSON.stringify(server.command),
         '-c','mcp_servers.morphogem.args='+JSON.stringify(server.args),
-        ...(whole?['-c','mcp_servers.morphogem.tool_timeout_sec=2700']:[]),
+        ...(role==='builder'?['-c','mcp_servers.morphogem.tool_timeout_sec='+(whole?2700:900)]:[]),
         '-c','mcp_servers.morphogem.default_tools_approval_mode="approve"',
         '-c','mcp_servers.morphogem.env_vars='+JSON.stringify(['MG_PIPE','MG_CAP',
           ...(process.versions.electron?['ELECTRON_RUN_AS_NODE']:[])])]:[];
       args=['exec','--ephemeral','--json','--skip-git-repo-check','--sandbox','read-only',
         '--ignore-user-config','-c','approval_policy="never"','--disable','shell_tool','--disable','plugins','--disable','code_mode',
+        '--disable','view_image','--disable','image_generation',
         ...cli,...base,...previewPaths.flatMap(file=>['-i',file]),'-'];
       break;
     }
@@ -187,12 +188,19 @@ function roleInvocation({id,model},prompt,{role,mcpBinding,sessionPolicy='fresh'
         compatible(!audit);
         const failed=item.error || item.result?.isError || item.result?.error || item.status==='failed';
         if (item.type==='tool_call') {
+          // Codex yields an exec envelope for long MCP calls, then emits one
+          // or more wait completions (sometimes without an item.started).
+          compatible(['item.started','item.completed'].includes(e.type) && !item.server &&
+            (item.tool==='exec' || (item.tool==='wait' && state.yielded)));
           // A failed exec envelope may echo an authorized inner MCP error.
-          compatible(['item.started','item.completed'].includes(e.type) && item.tool==='exec' && !item.server);
           compatible(!failed || (e.type==='item.completed' && state.exec?.mcpError && state.exec.id===item.id));
+          if (e.type==='item.completed') state.yielded=!!state.pendingMcp?.size;
           state.exec=e.type==='item.started'?{id:item.id}:null;
         } else {
           compatible(item.server==='morphogem' && (!item.tool || allowed.has(item.tool)));
+          if (e.type==='item.started' && item.id && allowed.has(item.tool))
+            (state.pendingMcp??=new Set()).add(item.id);
+          if (e.type==='item.completed') state.pendingMcp?.delete(item.id);
           if (failed && state.exec) state.exec.mcpError=true;
         }
       } else if (item) compatible(['agent_message','reasoning'].includes(item.type));

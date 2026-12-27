@@ -16,6 +16,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {createInputTurn,createPreviewStore} from './server-agent-runtime.mjs';
 import {compileJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey,stageAttempts} from '../scripts/agent-parallel.mjs';
 import {viewAuditIssues} from '../scripts/agent-quality.mjs';
+import {stageEdit,queueStageEdit,selectStageHead,revisionContext} from './server-stage-edits.mjs';
 
 import {createProjectSkills,compileSkillConstraints,checkSkillMetrics,skillIndex} from './server-project-skills.mjs';
 
@@ -47,8 +48,19 @@ function failedRepairHeads(s) {
   const d=s.pendingDecision;
   // STALE includes older versions. Only the active ledger binding is actionable.
   const rows=d.kind==='STALE'?d.evidence?.candidates:d.evidence?.heads;
-  return (rows??[]).map(({id})=>s.heads[id]).filter(h=>h && !h.passed &&
+  const ids=new Set((rows??[]).map(h=>h.id));
+  // A STALE card compares the worst part's history. Its siblings may have
+  // reached the same stop in parallel and must all be revised before dispatch.
+  for (const [key,g] of Object.entries(s.progress??{})) if (g.blocked) ids.add(s.bindings[key]);
+  return [...ids].map(id=>s.heads[id]).filter(h=>h && !h.passed &&
     s.audits[h.id]==='failed' && s.bindings[stageKey(h.partId,h.stage)]===h.id);
+}
+
+const imageStops=['permission','image_tool','reference_limit'];
+function imageFailureFor(s,job) {
+  if (job.errorCode!=='PROVIDER_UNAVAILABLE') return;
+  const failures=Object.values(s.externalEffects).filter(e=>e.jobId===job.jobId && e.imageFailure);
+  return (failures.find(e=>imageStops.includes(e.imageFailure))??failures[0])?.imageFailure;
 }
 
 function decisionOperation(s) {
@@ -56,6 +68,69 @@ function decisionOperation(s) {
   if (d?.kind!=='BATCH_EXCEPTION') return;
   const cause=s.wakeQueue.find(w=>w.decisionId===d.decisionId && w.operationId);
   return s.operations[cause?.operationId];
+}
+
+// A tool-free native reviewer can exit without a verdict. Only a known
+// failure of that particular call is safe to retry. In particular a timed
+// out image generation, paid request or Tripo submission is never eligible.
+function interruptedReview(s,job) {
+  if (s.track!=='cli' || job.status!=='failed' || job.errorCode!=='PROVIDER_UNAVAILABLE' ||
+      job.headId || job.epoch!==s.epoch || !['whole_views','part_design','part_views'].includes(job.stage)) return false;
+  if (job.kind==='audit_only') {
+    if (s.audits[job.sourceId]!=='missing' || s.heads[job.sourceId]?.hardVeto ||
+        s.bindings[stageKey(job.partId,job.stage)]!==job.sourceId) return false;
+  } else if (job.kind!=='produce' || job.stage!=='whole_views' || job.viewEdit || job.sourceId!==s.activeBomId) return false;
+  const effects=Object.values(s.externalEffects).filter(e=>e.jobId===job.jobId);
+  const failed=effects.filter(e=>e.status==='failed');
+  return failed.length===1 && effects.every(e=>e.inputDigest===s.inputDigest && ['settled','failed'].includes(e.status)) &&
+    failed.every(e=>/^review-\d+$/.test(e.step) && !e.feeId && !e.createdOpId && !e.providerRef &&
+      e.sourceId===job.sourceId && e.resultDigest===digest(null));
+}
+
+function reviewBatch(s,op) {
+  const failed=op?.jobs?.filter(j=>j.status==='failed');
+  return op?.closed && failed?.length && failed.every(j=>interruptedReview(s,j)) &&
+    !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status));
+}
+
+// A capacity refusal is conclusive. Only a CLI-only fan-out with a saved
+// front can continue automatically. beforeClaim re-reads the pinned draft.
+function partialCliViews(s,op) {
+  if (!op?.closed || op.jobs?.length!==1 || s.track!=='cli' ||
+      (s.meter.imageApi?.limitMicros??s.meter.limit.maxCostMicros)!==0) return false;
+  const [j]=op.jobs;
+  if (j.stage!=='whole_views' || j.kind!=='produce' || j.status!=='failed' || j.errorCode!=='PROVIDER_UNAVAILABLE' ||
+      j.epoch!==s.epoch || j.headId || j.viewEdit || j.sourceId!==s.activeBomId) return false;
+  const all=Object.values(s.externalEffects),effects=all.filter(e=>e.jobId===j.jobId);
+  return effects.some(e=>e.step==='draft-views' && e.partialViews) &&
+    effects.some(e=>e.imageFailure==='503') &&
+    effects.every(e=>e.status==='settled' && e.inputDigest===s.inputDigest && e.sourceId===j.sourceId &&
+      !e.feeId && !e.providerRef && !e.createdOpId && (!e.imageFailure || e.imageFailure==='503')) &&
+    !all.some(e=>['unknown','submitted','intent'].includes(e.status));
+}
+
+// Part design and a 2x2 sheet do not leave a front-view draft. A settled
+// refusal can be retried without losing an image, but a missing output or
+// a partially successful set is not proof that nothing was generated.
+function refusedCliImages(s,op,{explicit=false}={}) {
+  if (!op?.closed || s.track!=='cli' || (s.meter.imageApi?.limitMicros??s.meter.limit.maxCostMicros)!==0) return false;
+  const all=Object.values(s.externalEffects);
+  if (all.some(e=>['unknown','submitted','intent'].includes(e.status))) return false;
+  const failed=op.jobs.filter(j=>j.status==='failed');
+  const reasons=explicit ? ['503','429','quota',...imageStops] : ['503'];
+  return failed.length>0 && failed.every(j=>{
+    if (j.kind!=='produce' || j.errorCode!=='PROVIDER_UNAVAILABLE' || j.epoch!==s.epoch ||
+        j.headId || j.viewEdit || !['part_design','part_views'].includes(j.stage) ||
+        j.sourceId!==(s.bindings[j.dependencies.at(-1)]??s.activeBomId)) return false;
+    const effects=all.filter(e=>e.jobId===j.jobId);
+    return effects.length>0 && effects.every(e=>/^image_cli-\d+$/.test(e.step) && reasons.includes(e.imageFailure) &&
+      e.status==='settled' && e.inputDigest===s.inputDigest && e.sourceId===j.sourceId &&
+      !e.feeId && !e.providerRef && !e.createdOpId);
+  });
+}
+
+function retryableCliImages(s,op) {
+  return partialCliViews(s,op) || refusedCliImages(s,op);
 }
 
 // A rejected projection has no checkpoint yet. Only trust the last settled
@@ -108,19 +183,35 @@ export function automaticInstructions(s,fullBuild=true) {
     (s.meter?.continuous?' Continuous modeling is enabled. Keep budget.limit unchanged in the plan. The host tracks work counts, attempts and time without cumulative caps. Keep correcting rejected stages until verified. Respect cost, Tripo, concurrency and approval limits.':'');
   if (!fullBuild && !s.plan) return {instruction:'Answer questions directly. Use analysis_only for requests to review a proposal first. '+
     'For production, inspect the references and call master_plan with proposedBom, bomConfirmation auto and the supplied budget. '+
-    'For a complete build include all parts, required whole views and target final. The host handles stage confirmation when enabled. '+common};
+    'For 3D production set wholeViews to required. For a complete build include all parts and target final. The host handles stage confirmation when enabled. '+common};
   if (!s.plan) return {instruction:'Inspect the primary reference, any part mask and required ruler. Call master_plan with proposedBom, all parts (omit partIds), target final, wholeViews required, intent production, bomConfirmation auto and the supplied budget unchanged. '+common};
   if (!repairDecision(s))
     return {instruction:'Continue the existing plan within its budget and allowed actions. Respect any approval gates. '+common};
-  const reviewIssues=failedRepairHeads(s).flatMap(({id,hardVeto,stage,partId})=>{
+  const failed=failedRepairHeads(s);
+  const failedParts=failed.map(({stage,partId,id})=>({stage,partId:partId??null,id}));
+  const reviewIssues=failed.flatMap(({id,hardVeto,stage,partId})=>{
     const quality=s.details?.[id]?.quality;
+    if (quality?.scores && validDigest(s.auditRefs?.[id])) return [{id,stage,partId:partId??null,scores:quality.scores}];
     if (!hardVeto || !quality?.hardVeto || !Array.isArray(quality.issues) || !validDigest(s.auditRefs?.[id])) return [];
     const issues=viewAuditIssues.filter(code=>quality.issues.includes(code));
     return issues.length?[{id,stage,partId:partId??null,issues}]:[];
   });
   const draft=rejectedDraft(s);
   if (draft) reviewIssues.push({jobId:draft.jobId,stage:draft.stage,partId:null,...draftFailure(s,draft)});
-  return {reviewIssues,instruction:'The existing plan failed a quality check. Use the decision evidence and any verified review issues to correct the failed stage within budget. '+
+  const material=failed.filter(h=>h.stage==='material').map(({partId,id})=>{
+    const previous=s.details?.[id]?.receipt?.materialSettings;
+    return {partId,baseId:id,...(previous && {previous})};
+  });
+  if (material.length) return {material,failedParts,reviewIssues,instruction:'Review the failed material using reviewIssues and the supplied preview images. Keep approved paint and geometry. '+
+    'For additional checkpoint details call master_inspect with kind checkpoint, id set to the baseId, include ["quality","receipt"]. '+
+    'Never open a checkpoint ID, a resource hash or a path from a tool response as a local file. '+
+    'To adjust surface response call master_revise with kind strategy, stage material, partIds [one affected part], its current baseId, '+
+    'materialSettings (roughness, specular, metallic in 0..1), brief and reason. Change only relevant values and preserve the others. '+
+    'Revise each affected part separately using the latest revision, then call master_advance once with the last revision and planId, without the previous decisionId. '+
+    'An unchanged shader cannot fix a rejected render. Pause if the problem needs a different upstream edit. '+common};
+  return {failedParts,reviewIssues,instruction:'The existing plan failed a quality check. Use the decision evidence and any verified review issues to correct the failed stage within budget. Address all failed parts before advancing. '+
+    (draft?.viewEdit?'An edit is locked. Do not repeat a failed edit. Respect user scope and pause if the defective view cannot be changed within that scope. ':
+      'For a normal view repair omit baseId and viewEdit. The host targets the verified defects. ')+
     'Use master_revise with kind strategy, the affected stage and part if applicable, a specific new brief and a reason. If accepted and allowed, in the same turn call master_advance with the returned revision and planId, omitting the old decisionId. Keep the existing BOM and require independent review. '+common};
 }
 
@@ -194,7 +285,7 @@ export function createMasterController(options) {
   }
   function scope(ctx,action,a) {
     guard((ctx.allowedActions || MASTER_ACTIONS).includes(action),'SCOPE_DENIED');
-    const keys=[a.partId,...(a.partIds || []),a.inputId,a.id,a.operationId,a.decisionId,a.checkpointId,
+    const keys=[a.partId,...(a.partIds || []),a.inputId,a.id,a.operationId,a.decisionId,a.checkpointId,a.kind==='strategy' && a.baseId,
       ...(a.ids || []),...(a.evidenceIds || [])].filter(Boolean);
     guard(!ctx.allowedIds || subset(keys,ctx.allowedIds),'SCOPE_DENIED');
   }
@@ -254,6 +345,27 @@ export function createMasterController(options) {
       if (info.used>=info.limit) return info;
     }
   }
+  // Use an actionable, pinned verdict for one targeted correction before
+  // involving the scheduler in a strategy change. beforeClaim still verifies
+  // the receipt, review, parent, input and any pixel locks against disk.
+  function targetedViewRepair(s) {
+    const op=decisionOperation(s);
+    if (!op?.closed) return false;
+    const failed=op.jobs.filter(j=>j.status==='failed');
+    if (!failed.length) return false;
+    const jobs=Object.values(s.operations).flatMap(o=>o.jobs??[]);
+    return failed.every(j=>{
+      const {stage,partId,sourceId:id}=j;
+      const key=stageKey(partId,stage),quality=s.details?.[id]?.quality;
+      if (j.kind!=='audit_only' || j.errorCode!=='QUALITY_FAILED' || j.headId!==id ||
+          !['whole_views','part_views'].includes(stage) || s.stageEdits?.[key] ||
+          s.bindings[key]!==id || s.audits[id]!=='failed' || !s.heads[id]?.hardVeto ||
+          !validDigest(s.auditRefs?.[id]) || !quality?.hardVeto || !quality.repairViews?.length ||
+          repairBlock(s,stage,[partId])) return false;
+      const producer=jobs.find(x=>x.kind==='produce' && x.headId===id && x.stage===stage && x.partId===partId);
+      return producer && !producer.viewEdit && !producer.reuseViews;
+    });
+  }
   function stageBudget(s) {
     if (!s.pendingReasons?.includes('BUDGET_EXHAUSTED')) return;
     const blocked=decisionOperation(s)?.jobs.find(j=>j.budgetIssue==='stage');
@@ -273,6 +385,35 @@ export function createMasterController(options) {
   }
   function stageExhausted(s,info=stageBudget(s)) {
     return info ? info.used>=info.limit : s.pauseBudgetIssue==='stage';
+  }
+  function taskBudgetBlocked(s) {
+    if (exceedsWorkerLimits(s.meter)) return true;
+    const left=remainingQuota(s.meter,'jobs');
+    // Older repair pauses recorded only the minimum for a single replacement.
+    if (s.pauseBudgetIssue==='task' && left<(s.pauseRequiredJobs??2)) return true;
+    if (s.state!=='PAUSED' || !s.pendingReasons?.includes('BUDGET_EXHAUSTED')) return false;
+    // Every handoff consumes a tool call. Publication of an already verified
+    // candidate does not start another job or need another worker lease.
+    return remainingQuota(s.meter,'toolCalls')<=0 || (s.pendingDecision?.evidence?.phase!=='publish' &&
+      (left<=0 || remainingQuota(s.meter,'activeMs')<=0));
+  }
+  function pauseForRepair(s,events,exhausted,required) {
+    pause(s,'drain',events);
+    s.pendingReasons=['BUDGET_EXHAUSTED'];
+    s.pauseBudgetIssue=exhausted?'stage':'task';
+    s.pauseStageBudget=exhausted??null;
+    s.pauseRequiredJobs=exhausted?null:required;
+  }
+  function unattendedDecision(s) {
+    const d=s.pendingDecision;
+    if (!autoAdvance || s.track!=='cli' || s.intent!=='production' || s.target!=='final' ||
+        s.state!=='DECISION' || s.activeOperationId || s.forkScope || s.pauseMode || s.userGate ||
+        s.inputDigest!==s.observedDigest || !d || d.requiresUser || !['BATCH_EXCEPTION','STALE'].includes(d.kind) ||
+        s.wakeQueue.some(w=>w.status!=='consumed') ||
+        Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status))) return false;
+    const last=s.wakeQueue.at(-1);
+    return last?.scope==='production' && last.decisionId===d.decisionId && s.turns[last.turnId]?.ended &&
+      d.reasons.some(code=>['PROVIDER_UNAVAILABLE','RUNTIME_INCOMPATIBLE','INVALID_REQUEST','QUALITY_FAILED','NO_PROGRESS'].includes(code));
   }
   function handoff(tx,evidence,reasons,events,operationId=null) {
     const {s}=tx;
@@ -352,6 +493,8 @@ export function createMasterController(options) {
     }
     guard(!a.partIds || subset(a.partIds,ids),'ROUTE_INVALID');
     guard(a.wholeViews!=='skip' || (policy.allowSkip!==false && a.target!=='whole_views'),'ROUTE_INVALID');
+    if (policy.requiredWholeRoles && !s?.forkScope && a.intent==='production' &&
+        !['bom','part_design','part_views'].includes(a.target)) guard(a.wholeViews==='required','ROUTE_INVALID');
     const routes=Object.fromEntries(parts.map(p=>{
       let route=partStageSequence(p,routeSettings);
       if (['bom','whole_views'].includes(a.target)) route=[];
@@ -414,6 +557,7 @@ export function createMasterController(options) {
     s.bom=receipt;
     s.baseId=parent;
     s.activeBomId=receipt.id;
+    delete s.stageEdits;
     s.feeApproval=null;
     s.productionApprovedBom=null;
     s.deliveryApproval=null;
@@ -440,6 +584,25 @@ export function createMasterController(options) {
     s.intent=plan?.intent ?? null;
     s.bomConfirmation=plan?.bomConfirmation ?? null;
     s.state=s.pauseMode?'PAUSED':plan?'READY':'IDLE';
+  }
+
+  function preserveParentSkills(s,plan) {
+    const prior=s.skillVersions??[],next=plan.constraints?.skillVersions??[];
+    if (!Object.keys(s.bindings).length || digest(prior)===digest(next)) return;
+    // A strategy edit may add experience. Changing validators, replacing
+    // existing versions or switching groups requires a new plan and rebind.
+    const includes=(list,ref)=>list.some(x=>x.skillId===ref.skillId && x.version===ref.version);
+    const advice=catalog().filter(x=>x.kind!=='hard_constraint');
+    guard((s.plan.constraints?.groupId??null)===(plan.constraints?.groupId??null) &&
+      digest(s.plan.constraints?.limits??{})===digest(plan.constraints?.limits??{}) &&
+      prior.every(v=>includes(next,v)) && next.every(v=>includes(prior,v) || includes(advice,v)),
+      'CONSTRAINT_CONFLICT','skillVersions');
+    const forVersions=digest(next),previous=digest(prior);
+    for (const id of Object.values(s.bindings)) {
+      if (!s.bindingProofs?.[id]) continue;
+      const pin=s.bindingSkills?.[id];
+      (s.bindingSkills??={})[id]={forVersions,versions:pin?.forVersions===previous?pin.versions:prior};
+    }
   }
 
   // Rebuild only the active projection in dependency order, leaving old
@@ -488,6 +651,12 @@ export function createMasterController(options) {
       }
       const view=media.get(ctx.turnId);
       guard(view,'VISION_REQUIRED');
+      const inPrompt=ctx.promptInputs?.indexOf(a.inputId)??-1;
+      if (inPrompt>=0) {
+        const input=view.inputs.find(i=>i.inputId===a.inputId);
+        guard(input?.injected && view.inputVersion===s.inputVersion,'INPUT_CHANGED');
+        return {kind,input,referenceInPrompt:inPrompt+1};
+      }
       const {input,preview,block}=view.inspect(a.inputId);
       ctx.blocks?.push(block);
       return {kind,input,preview};
@@ -528,13 +697,24 @@ export function createMasterController(options) {
     const failure=s.pendingDecision?.kind==='BATCH_EXCEPTION'
       ? entries.findLast(e=>e.decisionId===s.pendingDecision.decisionId) : null;
     const failed=s.operations[failure?.operationId];
-    const overLimit=exceedsWorkerLimits(s.meter);
+    const overLimit=taskBudgetBlocked(s);
     const activeJobs=s.operations[s.activeOperationId]?.jobs??[];
+    const liveIds=new Set(activeJobs.filter(j=>j.status==='running').map(j=>j.jobId));
+    const liveEffects=ctx.trusted && autoAdvance?Object.values(s.externalEffects).filter(e=>
+      liveIds.has(e.jobId) && ['intent','submitted'].includes(e.status)):[];
+    const stall=ctx.trusted && autoAdvance && s.state==='PAUSED' && s.pendingDecision?.evidence.draftStall;
+    const camera=stall?.view==='front' && await options.frontCameraRetry?.(s);
     const progress=ctx.trusted && autoAdvance ? {
       stages:activeJobs.filter(j=>j.status==='running').map(({stage,kind,partId})=>({stage,kind,partId})),
+      ...(s.state==='DECISION' && !s.userGate && ['BATCH_EXCEPTION','STALE'].includes(s.pendingDecision?.kind) &&
+        s.wakeQueue.some(w=>w.status==='claimed' && w.scope==='production' && w.decisionId===s.pendingDecision.decisionId &&
+          s.activity.running.includes(w.turnId)) && {reviewingFailure:true}),
+      queuedJobs:activeJobs.filter(j=>j.status==='queued').length,
+      activeImages:liveEffects.filter(e=>/^image(?:_cli)?-\d+$/.test(e.step)).length,
+      activeReviews:liveEffects.filter(e=>/^review-\d+$/.test(e.step)).length,
       imageRequests:Object.values(s.externalEffects).filter(e=>
         /^image(?:_cli)?-\d+$/.test(e.step) && ['settled','failed'].includes(e.status)).length,
-      ...(s.state==='PAUSED' && s.pendingDecision?.evidence.draftStall && {draftStall:s.pendingDecision.evidence.draftStall}),
+      ...(stall && {draftStall:camera?{...stall,camera:true}:stall}),
     } : null;
     let issue=null;
     if (overLimit) issue='task';
@@ -548,8 +728,13 @@ export function createMasterController(options) {
     const attempts=stageBudget(s);
     return {state:s.state,automaticProduction:automatic,autoAdvance,confirmEachStage,pendingReasons:s.pendingReasons,
       ...(ctx.trusted && {modelingSettings:masterModelingContext(s.settings,!!s.forkScope).modelingSettings}),
-      ...(progress && {productionProgress:progress,budgetIssue:issue,...(attempts && {stageBudget:attempts})}),
-      blockedStages:failed?.jobs.filter(j=>j.status==='failed').map(j=>({stage:j.stage,partId:j.partId,code:j.errorCode}))??[],
+      ...(progress && {productionProgress:progress,budgetIssue:issue,...(attempts && {stageBudget:attempts}),
+        ...(issue==='task' && s.pauseRequiredJobs && {repairJobs:{required:s.pauseRequiredJobs,
+          remaining:Math.max(0,remainingQuota(s.meter,'jobs'))}})}),
+      blockedStages:failed?.jobs.filter(j=>j.status==='failed').map(j=>{
+        const imageFailure=imageFailureFor(s,j);
+        return {stage:j.stage,partId:j.partId,code:j.errorCode,...(imageFailure && {imageFailure})};
+      })??[],
       inputVersion:s.inputVersion,inputDigest:s.inputDigest,observedDigest:s.observedDigest,
       semanticDigest:s.semanticDigest,inputs:media.get(ctx.turnId)?.inputs || s.inputs,activeBomId:s.activeBomId,
       userGate:s.userGate,gates:s.gates,resumeGate:s.state==='PAUSED' && s.pauseMode && s.pauseGateId && !overLimit && !stageExhausted(s,attempts)
@@ -753,7 +938,7 @@ export function createMasterController(options) {
       dismiss(s,events);
       install(s,compiled);
       const wake=s.bom ? gateBom(tx,events) : null;
-      const next=!s.bom?['bom']:a.target==='bom'?[]:a.wholeViews==='required'?['whole_views']:
+      const next=!s.bom?['bom']:a.target==='bom'?[]:compiled.wholeViews==='required'?['whole_views']:
         [...new Set(compiled.partIds.map(k=>compiled.routes[k][0]).filter(Boolean))];
       return done('PlanCommitted',{planId:s.planId,target:s.target,budget:s.meter,next,partIds:compiled.partIds,
         activeBomId:s.activeBomId,decision:s.pendingDecision,requiresConfirmation:!!s.userGate},true,wake);
@@ -763,6 +948,11 @@ export function createMasterController(options) {
       guard(a.decisionId===decision?.decisionId && (!decision || decision.evidenceDigest===evidenceDigest(s,decision.evidence)),'STALE_DECISION');
       guard(!decision || decision.allowed.includes('advance'),'INVALID_STATE');
       guard(!Object.values(s.progress).some(g=>g.blocked),'NO_PROGRESS');
+      const draft=rejectedDraft(s);
+      if (draft?.viewEdit)
+        guard(draft.viewEdit.redrawViews.includes(draftFailure(s,draft).view) ||
+          ctx[hostWake] && recheckAlignedFront(s,draft,s.wakeQueue.find(w=>w.wakeId===ctx[hostWake])),
+          'CONSTRAINT_CONFLICT','viewEdit.redrawViews');
       tx.assertProductionLease();
       if (s.feeApproval) guard(Date.parse(s.feeApproval.expiresAt)>now(),'APPROVAL_REQUIRED');
       const partIds=a.partIds || s.plan.partIds;
@@ -781,6 +971,36 @@ export function createMasterController(options) {
       // A failed or unaudited root stage still belongs to its original, separately granted phase.
       if (!op.phase && s.rootPhase) op.phase=s.rootPhase;
       op.jobs=compileJobs(s,op,schedule);
+      // Dispatch checks must see the actual batch. A sibling's future image
+      // route cannot block a read-only review of an existing checkpoint.
+      if (op.jobs.some(j=>j.kind==='audit_only')) {
+        op.jobs=op.jobs.filter(j=>j.kind==='audit_only');
+        op.until='one_stage';
+      }
+      // A native scheduler may advance immediately after revising several
+      // parts, before turn settlement. Check the actual replacement batch
+      // against the task cap, independent of the per-operation grant.
+      if (autoAdvance && !s.forkScope && s.target==='final' && !s.meter.continuous) {
+        const replacements=op.jobs.filter(j=>j.kind==='produce' &&
+          (s.strategies[stageKey(j.partId,j.stage)] || s.audits[boundHead(s,j.partId,j.stage)?.id]==='failed'));
+        const required=2*replacements.length;
+        if (required>remainingQuota(s.meter,'jobs')) {
+          pauseForRepair(s,events,null,required);
+          if (ctx[hostWake]) consumeWake(s,events,s.wakeQueue.find(w=>w.wakeId===ctx[hostWake]),'BUDGET_EXHAUSTED');
+          tx.commit('Paused',true,{},events);
+          guard(false,'BUDGET_EXHAUSTED');
+        }
+      }
+      if (ctx[hostWake] && decision?.kind==='BATCH_EXCEPTION' && reviewBatch(s,decisionOperation(s)))
+        op.reviewRetry=true;
+      if (ctx[hostWake] && decision?.kind==='BATCH_EXCEPTION' && retryableCliImages(s,decisionOperation(s)))
+        op.imageRetry=true;
+      // A deterministic script with the same parameters would reproduce the
+      // rejected mesh. A new parameter patch detaches that failed binding.
+      guard(!op.jobs.some(j=>j.geometryEdit && boundHead(s,j.partId,'clay')),'NO_PROGRESS');
+      if (autoAdvance && options.validateEdit)
+        guard(!op.jobs.some(j=>j.kind==='produce' && j.stage==='material' && boundHead(s,j.partId,j.stage)),
+          'NO_PROGRESS','materialSettings');
       if (options.checkDispatch) {
         const imageOptions=await imagePolicy(s);
         try { await options.checkDispatch(op.jobs,imageOptions); }
@@ -803,10 +1023,6 @@ export function createMasterController(options) {
           }
           throw e;
         }
-      }
-      if (op.jobs.some(j=>j.kind==='audit_only')) {
-        op.jobs=op.jobs.filter(j=>j.kind==='audit_only');
-        op.until='one_stage';
       }
       guard(op.jobs.length || !op.phase && s.plan.partIds.every(id=>s.plan.routes[id].every(k=>boundHead(s,id,k)?.passed)),'ROUTE_INVALID');
       tx.pendingDir(op.operationId);
@@ -840,7 +1056,8 @@ export function createMasterController(options) {
         s.semanticDigest=binding?.semanticDigest??a.inputDigest;
         s.workspaceKey=binding?.workspaceKey??a.inputDigest.slice(0,16)+'-'+s.inputVersion;
         s.proportionStamp=binding?.stamp??'keep';
-        s.branches={}; s.bindingProofs={}; s.retiredParts=[]; s.audits={}; s.progress={}; s.baseId=null; s.verifications={}; s.strategies={};
+        s.branches={}; s.bindingProofs={}; s.bindingSkills={}; s.retiredParts=[]; s.audits={}; s.progress={}; s.baseId=null; s.verifications={}; s.strategies={};
+        delete s.stageEdits;
         s.feeApproval=null; s.deliveryApproval=null; s.productionApprovedBom=null;
         s.selectionBaseline='unbound';
         s.skillReads=[]; s.meshMetrics={};
@@ -854,19 +1071,35 @@ export function createMasterController(options) {
         guard(s.bom && s.plan,'INVALID_STATE');
         if (a.partIds) guard(subset(a.partIds,s.bom.parts.map(p=>p.id)),'SCOPE_DENIED');
         if (a.kind==='strategy') {
+          const blocked=Object.values(s.progress).filter(g=>g.blocked).length;
+          if (autoAdvance && options.validateEdit && a.stage==='material' && !a.materialSettings)
+            guard(!(a.partIds??s.plan.partIds).some(id=>boundHead(s,id,a.stage)),'NO_PROGRESS','materialSettings');
+          const revision=stageEdit(s,a,s.policy.requiredWholeRoles??schedule.wholeRoles);
+          if (revision) {
+            const automaticRepair=autoAdvance && !s.forkScope && repairDecision(s) &&
+              s.wakeQueue.some(w=>w.status==='claimed' && w.turnId===ctx.turnId && w.operationId &&
+                w.decisionId===s.pendingDecision.decisionId);
+            await options.validateEdit?.(s,revision,{automaticRepair});
+            invalidated=queueStageEdit(s,revision);
+          }
           const targets=a.partIds || s.plan.partIds;
           const keys=['whole_views','assembly','final'].includes(a.stage) ? [stageKey(null,a.stage)] : targets.map(k=>stageKey(k,a.stage));
           for (const key of keys) {
             const group=s.progress[key];
-            if (group?.blocked) guard(!group.tried.includes(a.brief),'NO_PROGRESS');
-            if (group) { group.tried.push(a.brief); group.blocked=false; }
+            const attempt=revision?digest([a.brief,revision.edit]):a.brief;
+            if (group?.blocked) guard(!group.tried.includes(attempt),'NO_PROGRESS');
+            if (group) { group.tried.push(attempt); group.blocked=false; }
             s.strategies[key]=a.brief;
           }
-          guard(!Object.values(s.progress).some(g=>g.blocked),'NO_PROGRESS');
+          // A typed edit can address only one part. Permit a strict reduction
+          // of the blocked set; advance still checks that the set is empty.
+          guard(!blocked || Object.values(s.progress).filter(g=>g.blocked).length<blocked,'NO_PROGRESS');
           dismiss(s,events);
           const prior={...s.plan};
           if (prior.allParts) delete prior.partIds;
-          install(s,planFor(prior,s.bom.parts,s.settings,s));
+          const plan=planFor(prior,s.bom.parts,s.settings,s);
+          preserveParentSkills(s,plan);
+          install(s,plan);
           if (s.revisionOnly) wake=gateBom(tx,events);
         } else {
           guard(a.kind==='route' || a.baseId===s.activeBomId,'STALE_DECISION');
@@ -895,30 +1128,25 @@ export function createMasterController(options) {
         invalidated,pendingParts:s.plan?.partIds.filter(id=>s.plan.routes[id].some(k=>!boundHead(s,id,k)?.passed)) || []},true,wake);
     }
     const head=byId(s.heads,a.checkpointId);
-    guard(head.id===s.activeBomId || Object.values(s.bindings).includes(head.id) ||
-      options.validateHead?.(s,head)===true,'LINEAGE_INVALID');
+    const active=head.id===s.activeBomId || Object.values(s.bindings).includes(head.id);
     if (action==='select') {
-      guard(head.partId===a.partId && head.passed,'LINEAGE_INVALID');
+      guard((head.partId??null)===(a.partId??null) && head.passed && !head.hardVeto,'LINEAGE_INVALID');
       if (s.forkScope) guard(s.forkScope.partIds.includes(a.partId) && s.forkScope.sequence.includes(head.stage) &&
         !s.inherited?.includes(head.id),'SCOPE_DENIED');
       const previous=stageHead(s,a.partId);
-      const invalidated=[];
+      let invalidated=[];
       if (previous?.id!==head.id) {
-        const key=stageKey(a.partId,head.stage);
+        invalidated=selectStageHead(s,head);
         if (s.bindingProofs?.[head.id]) assertBindingProof(s,head);
-        if (s.progress[key]) s.progress[key].blocked=false;
-        const route=s.plan.routes[a.partId] || [];
-        for (const stage of [...route.slice(route.indexOf(head.stage)+1),'assembly','final']) {
-          const k=stageKey(['assembly','final'].includes(stage)?null:a.partId,stage);
-          if (s.bindings[k]) { invalidated.push(s.bindings[k]); delete s.bindings[k]; }
-        }
-        s.selected[a.partId || 'root']=head.id;
-        s.bindings[key]=head.id;
+        // Validate the proposed binding, including its on-disk receipt, before
+        // committing. A rejected validation rolls the transaction back.
+        if (!active) guard(await options.validateHead?.(s,head)===true,'LINEAGE_INVALID');
         dismiss(s,events);
         s.state=s.pauseMode?'PAUSED':'READY';
       }
       return done('HeadSelected',{previous,selected:head,invalidated});
     }
+    guard(active,'LINEAGE_INVALID');
     const delivery=a.scope==='delivery';
     if (delivery) {
       guard(s.state==='DECISION' && decision?.evidence.phase==='publish' &&
@@ -1046,11 +1274,18 @@ export function createMasterController(options) {
         const reply={v:1,requestId,action,projectId,taskId,revision,seq,replayed:false,ok:true};
         if (read) {
           const data=await readAction(tx,context,request);
+          if (args.kind==='checkpoint' && args.include?.includes('receipt') && data.head.stage==='clay' && options.clayOperations)
+            data.receipt={...data.receipt,...await options.clayOperations(s,data.head)};
           if (args.kind==='checkpoint' && args.include?.includes('previews')) {
             const scope=context.trusted?uiScope(s):{taskId,epoch:s.epoch,inputVersion:s.inputVersion,role:'scheduler',turnId:context.turnId};
             const store=context.trusted?previews:context.previewStore;
             if (store) data.previews=await options.checkpointPreviews?.(s,data.head,store,scope) || [];
-            if (!context.trusted) for (const p of data.previews) context.blocks?.push(store.resolve(scope,data.head.id,p));
+            if (!context.trusted) {
+              const sent=context.promptCheckpoints?.get(data.head.id);
+              if (sent && sent.length===data.previews.length && sent.every((p,i)=>p.sha256===data.previews[i].sha256))
+                data.referencesInPrompt=sent.map(p=>p.imageNumber);
+              else for (const p of data.previews) context.blocks?.push(store.resolve(scope,data.head.id,p));
+            }
           }
           if (context.trusted && data.decision && options.decisionPreviews)
             data.decision=await options.decisionPreviews(s,data.decision,previews,uiScope(s));
@@ -1159,6 +1394,7 @@ export function createMasterController(options) {
         guard(!terminal.includes(s.state),'INVALID_STATE');
         if (type==='UserMessageReceived') {
           guard(matchesDefinition('message',event.text) && event.text.trim());
+          for (const w of s.wakeQueue) if (w.requiresProbe && w.status==='pending') consumeWake(s,events,w,'superseded');
           (s.messages??={})[eventId]={text:event.text,locale:event.locale??'zh-CN'};
           if (event.confirmBeforeProduction || event.intent==='analysis_only') {
             s.startApproved=false;
@@ -1173,6 +1409,7 @@ export function createMasterController(options) {
           guard(validDigest(event.observedDigest));
           production=s.observedDigest!==event.observedDigest;
           if (production) {
+            for (const w of s.wakeQueue) if (w.requiresProbe && w.status==='pending') consumeWake(s,events,w,'superseded');
             if (s.activeOperationId || turns.size) {
               pause(s,'cancel',events);
               s.pauseMode=null;
@@ -1195,7 +1432,7 @@ export function createMasterController(options) {
             guard(s.state==='PAUSED' && event.scope==='resume' && decisionId===(s.pendingDecision?.decisionId ?? null) &&
               proof===(s.pendingDecision?.evidenceDigest ?? s.inputDigest),'STALE_DECISION');
             if (event.uiDigest) guard(gateId===s.pauseGateId,'STALE_DECISION');
-            guard(!exceedsWorkerLimits(s.meter) && !stageExhausted(s),'BUDGET_EXHAUSTED');
+            guard(!taskBudgetBlocked(s) && !stageExhausted(s),'BUDGET_EXHAUSTED');
             if (s.pendingDecision?.evidence.draftStall && rejectedDraft(s))
               delete s.branches['root:whole_views'].draftRejections;
             s.pauseMode=null;
@@ -1203,6 +1440,7 @@ export function createMasterController(options) {
             if (s.pauseBudgetIssue) {
               s.pauseBudgetIssue=null;
               s.pauseStageBudget=null;
+              s.pauseRequiredJobs=null;
               s.pendingReasons=[];
             }
             s.state=s.userGate?'WAITING_USER':s.pendingDecision?'DECISION':s.plan?'READY':'IDLE';
@@ -1297,6 +1535,7 @@ export function createMasterController(options) {
           const proof=parent.bindingProofs?.[id];
           if (proof) {
             (s.bindingProofs??={})[id]=proof;
+            if (parent.bindingSkills?.[id]) (s.bindingSkills??={})[id]=parent.bindingSkills[id];
             s.heads[proof.origin]=parent.heads[proof.origin];
           }
           if (parent.strategies[key]) s.strategies[key]=parent.strategies[key];
@@ -1364,7 +1603,10 @@ export function createMasterController(options) {
       end.reasons.push('NO_PROGRESS');
     }
     const wake=end.evidence ? handoff(tx,end.evidence,end.reasons,events,op.operationId) : {operationId:op.operationId};
-    if (stalled || exhausted) pause(s,'drain',events);
+    const imageStop=autoAdvance && !s.pauseMode && !s.userGate && e?.kind==='BATCH_EXCEPTION' &&
+      op.jobs.some(j=>j.status==='failed' && imageStops.includes(imageFailureFor(s,j)));
+    if (imageStop || stalled || exhausted || op.reviewRetry && reviewBatch(s,op) || op.imageRetry && retryableCliImages(s,op))
+      pause(s,'drain',events);
     if (exhausted) {
       s.pendingReasons=[job.errorCode,'BUDGET_EXHAUSTED'];
       s.pauseBudgetIssue='stage';
@@ -1372,7 +1614,7 @@ export function createMasterController(options) {
     }
     return wake;
   }
-  async function claim(operationId,token) {
+  async function claim(operationId,token,{waitForSettlement=false}={}) {
     return ledger.transaction(async tx=>{
       const {s,commit}=tx;
       guard(!retired,'STALE_EPOCH');
@@ -1419,6 +1661,11 @@ export function createMasterController(options) {
       } catch (e) {
         if (e.code==='BUSY' && !token) return null;
         if (!['BUDGET_EXHAUSTED','AUDIT_INVALID','ARTIFACT_CORRUPT','INPUT_CHANGED','QUALITY_FAILED','CONSTRAINT_CONFLICT'].includes(e.code)) throw e;
+        // A sibling's upper bound is not its bill. Let it settle and retry
+        // the untouched ticket before declaring a cumulative limit exhausted.
+        if (waitForSettlement && !token && e.code==='BUDGET_EXHAUSTED' && queued?.status==='queued' &&
+            s.meter.reserved[e.field]>0 && op.jobs.some(j=>j.status==='running') &&
+            queued.upperBound[e.field]<=remainingQuota(s.meter,e.field)+s.meter.reserved[e.field]) return null;
         const actual=op.jobs.find(j=>j.jobId===next.jobId);
         actual.status='failed'; actual.errorCode=e.code; op.closed=true;
         if (e.code==='BUDGET_EXHAUSTED' && e.field==='stage_attempts') {
@@ -1472,13 +1719,15 @@ export function createMasterController(options) {
         op.closed=true;
         op.until='one_stage';
       }
-      if (job.kind==='audit_only' && item.status==='failed' && !item.headId) {
+      const pendingReview=job.kind==='audit_only' && interruptedReview(s,item);
+      if (job.kind==='audit_only' && item.status==='failed' && !item.headId && !pendingReview) {
         s.audits[job.sourceId]='failed';
         s.heads[job.sourceId].passed=false;
         if (item.errorCode==='AUDIT_INVALID') s.heads[job.sourceId].hardVeto=true;
       }
       const key=stageKey(job.partId,job.stage),branch=s.branches[key],g=s.progress[key];
-      branch.headId=item.headId ?? null;
+      if (item.headId && s.heads[item.headId].passed) delete s.stageEdits?.[key];
+      branch.headId=item.headId ?? (pendingReview?job.sourceId:null);
       if (item.headId) delete branch.draftRejections;
       if (g) Object.assign(branch,{seen:g.seen,best:g.best,stale:g.stale});
       if (s.heads[item.headId]?.passed) branch.pending=[];
@@ -1495,7 +1744,8 @@ export function createMasterController(options) {
     const effectId=uuid();
     const api=options.accountApi && (step.startsWith('review-')?options.track:options.workerTrack)!=='cli' && /^(builder|review)-\d+$/.test(step);
     const builder=api && step.startsWith('builder-');
-    const viewReview=job.stage==='whole_views' && job.kind==='produce' && /^review-\d+$/.test(step);
+    const viewReview=/^review-\d+$/.test(step) && (job.stage==='whole_views' && job.kind==='produce' ||
+      job.kind==='audit_only' && ['whole_views','part_design','part_views'].includes(job.stage));
     if(api) upper={...upper,tokens:Math.max(upper.tokens??0,32768)};
     const imageApi=options.accountApi && /^image-\d+$/.test(step);
     const feeId=api||imageApi?uuid():null;
@@ -1559,7 +1809,7 @@ export function createMasterController(options) {
       outcome=api?await apiPermits.run(take,send,effectId,submitted):await send(effectId,submitted);
       if (outcome?.createdOpId) await submitted(outcome.createdOpId);
     } catch (e) {
-      if (!api && job.stage==='whole_views' && step.startsWith('review-') && e.code==='AUDIT_INVALID' && e.reviewUsage)
+      if (!api && viewReview && e.code==='AUDIT_INVALID' && e.reviewUsage)
         outcome={failed:true,code:e.code,usage:e.reviewUsage};
       // The native, tool-free reviewer has exited without a verdict. Charge
       // the full review allowance when usage was lost. No image was submitted
@@ -1586,7 +1836,7 @@ export function createMasterController(options) {
           usage:{modelRequests:1,tokens,images:reported.images}};
       }
       if (outcome.notSent && !builder) releaseReservation(s,effectId);
-      else if (!api && job.stage==='whole_views' && step.startsWith('review-') &&
+      else if (!api && viewReview &&
           outcome.usage?.tokens>upper.tokens && !outcome.unknown) {
         // A native reviewer can report more than the turn allowance after
         // it has run. Charge the entire actual use and stop before another send.
@@ -1598,6 +1848,10 @@ export function createMasterController(options) {
       e.status=outcome.unknown?'unknown':outcome.notSent?'not_sent':outcome.failed?'failed':'settled';
       e.resultDigest=digest(outcome.value??null);
       const draft=job.stage==='whole_views' && job.kind==='produce' && step==='draft-views';
+      if (e.status==='settled' && /^image_cli-\d+$/.test(step) && outcome.value?.generated===false)
+        e.imageFailure=['503','429','quota',...imageStops].includes(outcome.value.reason)?outcome.value.reason:'no_image';
+      if (draft && e.status==='settled' && outcome.value?.sourceId===job.sourceId && outcome.value.images?.front &&
+          !outcome.value.role && job.roles.some(r=>!outcome.value.images[r])) e.partialViews=true;
       if ((viewReview || draft) && e.status==='settled' && outcome.value?.passed===false) {
         const {role,sourceId,defects}=outcome.value;
         if (sourceId===job.sourceId && job.roles.includes(role) && Array.isArray(defects)) {
@@ -1743,6 +1997,7 @@ export function createMasterController(options) {
       s.meter.continuous=true;
       s.pauseBudgetIssue=null;
       s.pauseStageBudget=null;
+      s.pauseRequiredJobs=null;
       pause(s,'drain',events);
       commit('ContinuousModelingEnabled',true,{actor:'user'},events);
       return s;
@@ -1759,6 +2014,15 @@ export function createMasterController(options) {
       if (!publicationOnly && !s.publication && recoverViewReview(tx,effects)) return {effects:[],exports};
       const interrupted=op || s.publication && !s.publication.settled || effects.length || s.activity.running.length;
       if (!publicationOnly && !interrupted && autoAdvance && !s.userGate && ['READY','DECISION','PAUSED'].includes(s.state)) {
+        // Older CLI releases consumed the wake on timeout and left no way to
+        // continue. Offer an explicit Resume without replaying on startup.
+        if (unattendedDecision(s) || s.state==='DECISION' && !s.wakeQueue.some(w=>w.status!=='consumed') &&
+            reviewBatch(s,decisionOperation(s))) {
+          const events=[];
+          pause(s,'drain',events);
+          commit('Reconciled',true,{},events);
+          return {effects:[],exports};
+        }
         const released=Object.values(s.operations).filter(op=>op.closed).flatMap(op=>op.jobs??[])
           .filter(job=>releaseUnsentAttempt(s,job));
         if (released.length) {
@@ -1840,22 +2104,32 @@ export function createMasterController(options) {
   async function runOperation(operationId) {
     const state=await ledger.state();
     const concurrency=effectiveParallel(state.meter.limit,settings,options.availableSlots?.() ?? 8);
-    async function lane() {
-      for (;;) {
-        const job=await claim(operationId);
-        if (!job) return;
-        const controller=new AbortController();
-        running.set(job.jobId,controller);
-        try {
-          const result=await executeOneStage(job,executors,{signal:controller.signal,
-            imagePolicy:async()=>imagePolicy(await ledger.state()),effect:(...args)=>effect(job,...args)});
-          if (!controller.signal.aborted) await settle(job,result);
-        } finally { running.delete(job.jobId); }
-      }
+    const live=new Map();
+    let failure;
+    async function execute(job,slot) {
+      const controller=new AbortController();
+      running.set(job.jobId,controller);
+      try {
+        const result=await executeOneStage(job,executors,{signal:controller.signal,imageSlot:slot,
+          imagePolicy:async()=>imagePolicy(await ledger.state()),effect:(...args)=>effect(job,...args)});
+        if (!controller.signal.aborted) await settle(job,result);
+      } finally { running.delete(job.jobId); }
     }
-    const results=await Promise.allSettled(Array.from({length:concurrency},lane));
-    const error=results.find(r=>r.status==='rejected');
-    if (error) throw error.reason;
+    // A settlement may enqueue another stage or free a temporary budget
+    // reservation. Refill all available lanes, including after exclusive clay.
+    try {
+      for (;;) {
+        for (let slot=0;slot<concurrency && !failure;slot++) {
+          if (live.has(slot)) continue;
+          const job=await claim(operationId,undefined,{waitForSettlement:true});
+          if (!job) break;
+          live.set(slot,execute(job,slot).catch(error=>{failure??=error;}).then(()=>slot));
+        }
+        if (failure || !live.size) break;
+        live.delete(await Promise.race(live.values()));
+      }
+    } finally { await Promise.all(live.values()); }
+    if (failure) throw failure;
     return opView((await ledger.state()).operations[operationId]);
   }
 
@@ -1865,13 +2139,17 @@ export function createMasterController(options) {
     const ctx={...context,turnId,signal:context.signal?AbortSignal.any([context.signal,abort.signal]):abort.signal};
     const check=s=>auth(ctx,s);
     const caps=await runtime.capabilities(ctx.signal);
-    const wake=await ledger.claimWake(turnId,check);
+    const wake=await ledger.claimWake(turnId,check,{resumeProbe:context.resumeProbe});
     if (!wake && context.wakeOnly) return null;
     ctx.scope=wake?.scope || 'production';
     const turnPreviews=createPreviewStore({now});
     ctx.previewStore=turnPreviews;
     const modelIds=[];
-    let completed=false,usage={tokens:0,costMicros:0},last,started=false,repair;
+    let invoked=false,completed=false,usage={tokens:0,costMicros:0},last,started=false,repair,readOnly=true,accepted;
+    const nativeTurn=()=>started && ctx.wakeOnly && caps.track==='cli' && !runtime.hostProxy &&
+      !ctx.signal.aborted && wake?.scope==='production';
+    const probeCandidate=()=>nativeTurn() && readOnly && wake.eventId && !wake.operationId && !wake.decisionId;
+    const nativeInterrupted=code=>nativeTurn() && ['RUNTIME_INCOMPATIBLE','PROVIDER_UNAVAILABLE','TIMEOUT'].includes(code);
     function requireFeeApproval(s,commit,costMicros) {
       if (maySpend(s,costMicros)) return;
       if (!s.gates.some(g=>g.kind==='fee') && !terminal.includes(s.state) && !s.activeOperationId) {
@@ -1888,8 +2166,7 @@ export function createMasterController(options) {
         requireFeeApproval(s,commit,bound.costMicros);
       }
       const ref=uuid();
-      reserveBudget(s,ref,{tokens:bound.tokens,costMicros:bound.costMicros});
-      debit(s,{modelRequests:1});
+      reserveBudget(s,ref,{modelRequests:1,tokens:bound.tokens,costMicros:bound.costMicros});
       modelIds.push(ref);
       if (s.turns[turnId]) s.turns[turnId].reservations=[...modelIds];
     }
@@ -1914,6 +2191,28 @@ export function createMasterController(options) {
       const view=createInputTurn(currentInputs,{taskId,role:'scheduler',epoch:s.epoch,inputVersion:s.inputVersion,turnId},
         {vision:caps.vision,rulerEnabled:settings.rulerEnabled!==false,autoInject:caps.vision?.input!=='preview' && ctx.autoInject!==false});
       media.set(turnId,view);
+      // Native clients already received these exact images via their tested
+      // preview channel. Don't send another copy or consume another image slot.
+      if (caps.track==='cli') ctx.promptInputs=[...view.injected];
+      const repairPreviews=[];
+      if (caps.track==='cli' && autoAdvance && !s.forkScope && !ctx.allowedIds && !view.missingCritical() &&
+          ctx.autoInject!==false && options.checkpointPreviews && repairDecision(s)) {
+        // Native clients can save an MCP image to a private path outside the
+        // turn. Supply verified renders through the existing preview allowlist.
+        const scope={taskId,role:'scheduler',epoch:s.epoch,inputVersion:s.inputVersion,turnId};
+        ctx.promptCheckpoints=new Map();
+        for (const head of failedRepairHeads(s)) {
+          if (!view.remaining().images) break;
+          if (!['material','coloring','clay'].includes(head.stage)) continue;
+          const previews=await options.checkpointPreviews(s,head,turnPreviews,scope);
+          const start=view.blocks.length+1;
+          if (previews?.length && view.attachEvidence(previews.map(p=>turnPreviews.resolve(scope,head.id,p)))) {
+            const rows=previews.map(({sha256},i)=>({sha256,imageNumber:start+i}));
+            ctx.promptCheckpoints.set(head.id,rows);
+            repairPreviews.push({checkpointId:head.id,stage:head.stage,partId:head.partId,images:rows.map(r=>r.imageNumber)});
+          }
+        }
+      }
       const allowed=allowedActions(s,ctx);
       const tools=buildProviderToolSchemas({flatStrings:ctx.flatStrings}).filter(t=>
         allowed.includes(t.name.slice(7)) &&
@@ -1934,9 +2233,11 @@ export function createMasterController(options) {
         deadlineAt:ctx.deadlineAt ?? new Date(Date.now()+300000).toISOString(),
         messages:[...(s.runtimeProfileId && s.epoch>0?[]:ctx.messages || []),{role:'user',content:[{type:'text',text:JSON.stringify({
           v:1,inputs:view.inputs,remaining:view.remaining(),revision:s.revision,decision,
+          ...(repairPreviews.length && {repairPreviews}),
           ...(view.inputs.some(i=>i.role==='mask_ref') && {imageOrder:[...view.injected]}),
           message:s.messages?.[wake?.eventId] ?? null,scope:ctx.scope,planId:s.planId,taskState:s.state,
           ...modeling,
+          ...(s.plan && revisionContext(s)),
           confirmEachStage,
           ...(autoAdvance && !s.forkScope && {productionMode:automatic?'automatic':'guided',localModelingOnly:!!s.settings.localModelingOnly,
             ...automaticInstructions(s,automatic)}),
@@ -1973,25 +2274,36 @@ export function createMasterController(options) {
           guard(!over,'BUDGET_EXHAUSTED');
         })};
       };
+      invoked=true;
       for await (const event of runtime.run(turn,ctx.signal)) {
         if (event.type==='usage' && !runtime.hostProxy) usage={tokens:event.inputTokens+event.outputTokens,costMicros:event.costMicros};
         if (event.type==='tool_call') {
           const blocks=[];
           const action=event.name.slice(7);
+          if (!['status','inspect'].includes(action)) readOnly=false;
           const result=await handle({...ctx,blocks,toolName:event.name,action},event.args);
+          if (result.ok && !result.replayed && !reads.includes(action)) {
+            accepted=action==='advance'?{revision:result.revision,operationId:result.data.operation.operationId}:
+              action==='plan' && autoAdvance?{revision:result.revision,planId:result.data.planId}:undefined;
+          }
+          const previous=repair;
           if (!reads.includes(action)) repair=undefined;
-          if (autoAdvance && action==='revise' && result.ok && !result.replayed && result.revision===s.revision+1 &&
+          if (autoAdvance && action==='revise' && result.ok && !result.replayed && result.revision===(previous?.revision??s.revision)+1 &&
               wake?.scope==='production' && wake.decisionId && wake.decisionId===s.pendingDecision?.decisionId &&
               allowed.includes('advance') && !ctx.allowedIds && !s.revisionOnly && s.plan && repairDecision(s)) {
             const {args:a}=normalizeAdapterEnvelope({projectId,taskId,action},event.args);
             const failed=failedRepairHeads(s);
             const draft=rejectedDraft(s);
             if (draft) failed.push(draft);
-            const targets=a.stage==='whole_views'?[null]:a.partIds??s.plan.partIds;
-            if (a.kind==='strategy' && ['whole_views','part_design','part_views'].includes(a.stage) &&
-                failed.length===targets.length && targets.every(part=>failed.some(h=>
+            const batch=a.stage==='whole_views'?[null]:a.partIds??s.plan.partIds;
+            const targets=[...(previous?.targets??[]),...batch];
+            if (a.kind==='strategy' && (!previous || previous.stage===a.stage) &&
+                (['whole_views','part_design','part_views'].includes(a.stage) ||
+                a.stage==='material' && a.materialSettings || a.stage==='clay' && a.geometryEdits) &&
+                new Set(targets).size===targets.length && batch.every(part=>failed.some(h=>
                   h.stage===a.stage && (h.partId??null)===part && s.strategies[stageKey(part,a.stage)]!==a.brief)))
-              repair={revision:result.revision,stage:a.stage,targets};
+              repair={revision:result.revision,stage:a.stage,targets,
+                pending:failed.filter(h=>h.stage!==a.stage || !targets.includes(h.partId??null)).map(h=>h.id)};
           }
           if(!runtime.hostProxy) await ledger.transaction(async ({s,commit})=>{
             check(s);
@@ -2001,7 +2313,7 @@ export function createMasterController(options) {
           await runtime.respond(turnId,event.callId,result,blocks);
         }
         if (event.type==='end' || event.type==='error') {
-          last=event; completed=event.type==='end';
+          last={...event}; completed=event.type==='end';
           if (completed && ctx.legacyAdapter && ctx.scope==='production') {
             const state=await ledger.state();
             const proposal=ctx.legacyAdapter(event.result?.text??'',state);
@@ -2013,19 +2325,27 @@ export function createMasterController(options) {
         }
       }
       return last;
+    } catch (error) {
+      if (!(accepted && nativeInterrupted(error.code)) &&
+          !(error.code==='RUNTIME_INCOMPATIBLE' && probeCandidate())) throw error;
+      last={type:'error',code:error.code,retryable:false};
+      return last;
     } finally {
       turnPreviews.revoke();
       turns.delete(turnId);
       media.get(turnId)?.revoke();
       media.delete(turnId);
-      if (started) await ledger.transaction(({s,commit,tick})=>{
+      if (started) await ledger.transaction(tx=>{
+        const {s,commit,tick}=tx;
         if (retired || s.epoch!==ctx.epoch || s.turns[turnId]?.ended) return;
         const events=[];
         for (const ref of modelIds) {
           const bound=s.reservations[ref].amount;
-          const actual={tokens:Math.min(usage.tokens,bound.tokens),costMicros:Math.min(usage.costMicros,bound.costMicros)};
+          // A local failure while preparing inputs has no external outcome.
+          // Once the runtime is entered we retain any uncertain remainder.
+          const actual={modelRequests:invoked?1:0,tokens:Math.min(usage.tokens,bound.tokens),costMicros:Math.min(usage.costMicros,bound.costMicros)};
           usage.tokens-=actual.tokens; usage.costMicros-=actual.costMicros;
-          settleBudget(s,ref,actual,!completed);
+          settleBudget(s,ref,actual,invoked && !completed);
         }
         s.turns[turnId].ended=true;
         activeTime(s,tick(),turnId,false);
@@ -2034,40 +2354,109 @@ export function createMasterController(options) {
         if (overrun && !terminal.includes(s.state)) s.state='RECOVERING';
         // Only a normal reply that stopped after the repair needs a wake. A
         // same-turn advance, pause or intervening revision owns its own outcome.
-        const resume=repair?.revision===s.revision && last?.reason==='stop' && last.result?.disposition==='reply' &&
+        const repaired=repair && repair.revision===s.revision && last?.reason==='stop' && last.result?.disposition==='reply' &&
           !ctx.signal.aborted && !s.turns[turnId].closed && s.state==='READY' && s.target==='final' &&
           s.intent==='production' && !s.userGate && !s.pauseMode && !s.pendingDecision && !s.forkScope &&
           !s.inputApproval && s.inputDigest===s.observedDigest && !s.wakeQueue.some(w=>w.status!=='consumed') &&
           !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status));
+        const resume=repaired && !repair.pending.length;
+        let followup;
+        if (repaired && repair.pending.length) {
+          // A turn may run out of edits after fixing only part of a batch.
+          // Restore just the remaining bound failures for the next decision.
+          // No new job may run until all blocked strategies are addressed.
+          const heads=repair.pending.map(id=>s.heads[id]).filter(h=>h && h.partId && !h.passed &&
+            s.audits[h.id]==='failed' && s.bindings[stageKey(h.partId,h.stage)]===h.id);
+          if (heads.length===repair.pending.length) {
+            const failed=heads.map(h=>h.partId);
+            const stale=heads.some(h=>s.progress[stageKey(h.partId,h.stage)]?.blocked);
+            followup=handoff(tx,{kind:'BATCH_EXCEPTION',heads,failed,succeeded:[],unstarted:[],reusable:[],
+              comparisons:[],options:['revise','pause']},[stale?'NO_PROGRESS':'QUALITY_FAILED'],events);
+          }
+        }
         let blocked=false;
         if (resume) {
-          // A new image set cannot be accepted without a separate audit.
+          // A replacement cannot be accepted without a separate audit.
           const {stage,targets}=repair;
           const exhausted=repairBlock(s,stage,targets);
           blocked=!!exhausted || remainingQuota(s.meter,'jobs')<2*targets.length;
           if (blocked) {
-            pause(s,'drain',events);
-            s.pendingReasons=['BUDGET_EXHAUSTED'];
-            s.pauseBudgetIssue=exhausted?'stage':'task';
-            s.pauseStageBudget=exhausted??null;
+            pauseForRepair(s,events,exhausted,2*targets.length);
           }
         }
-        commit('TurnSettled',overrun || blocked,resume && !blocked?{wake:{eventId:s.planId}}:{},events);
+        // A failed native CLI handshake or transcript can occur after the first
+        // read. Keep the original message for explicit probe-and-resume only.
+        // Never replay a write, an operation, or a request with changed inputs.
+        const held=last?.type==='error' && last.code==='RUNTIME_INCOMPATIBLE' && probeCandidate() &&
+          s.messages?.[wake.eventId] && s.state==='IDLE' && !s.turns[turnId].closed &&
+          !s.activeBomId && !s.plan && !s.activeOperationId && !s.userGate && !s.pendingDecision && !s.pauseMode &&
+          !s.forkScope && !s.meter.reserved.costMicros && s.inputDigest===s.observedDigest &&
+          !Object.keys(s.operations).length && !Object.keys(s.externalEffects).length &&
+          !s.wakeQueue.some(w=>w.status!=='consumed');
+        if (held) {
+          s.generation++;
+          last.awaitingProbe=true;
+        }
+        // A CLI may exit unsuccessfully *after* its tool was acknowledged.
+        // The host already owns this exact revision. Drain its pending work
+        // through the regular claim path without replaying the tool or prompt.
+        if (accepted?.revision===s.revision && last?.type==='error' && nativeInterrupted(last.code) &&
+            !s.pauseMode && s.inputDigest===s.observedDigest &&
+            !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status)) &&
+            (accepted.operationId && accepted.operationId===s.activeOperationId && s.state==='RUNNING' &&
+              s.turns[turnId].closed && !s.operations[accepted.operationId]?.closed ||
+             accepted.planId && accepted.planId===s.planId && s.pendingDecision?.kind==='BOM_READY' &&
+              ['DECISION','WAITING_USER'].includes(s.state))) {
+          last.committed=true;
+          events.push({type:'CliInterruptedAfterCommit',code:last.code,turnId,...accepted});
+        }
+        // A scheduler can finish with only a text diagnosis. Keep the failed
+        // decision and a usable Resume action instead of an idle progress bar.
+        const stranded=ctx.wakeOnly && wake?.decisionId===s.pendingDecision?.decisionId &&
+          !ctx.signal.aborted && unattendedDecision(s);
+        if (stranded) pause(s,'drain',events);
+        const next=held?{eventId:wake.eventId,requiresProbe:true}:resume && !blocked?{eventId:s.planId}:followup;
+        commit('TurnSettled',overrun || blocked || !!stranded || !!followup,next?{wake:next}:{},events);
         guard(!overrun,'BUDGET_EXHAUSTED');
       });
       else if (wake) await ledger.consumeWake(wake.wakeId,turnId);
     }
   }
+  function trustedResume(s,w,d) {
+    return !!w?.eventId && Object.values(s.userApprovalRefs).some(a=>a.eventId===w.eventId && a.scope==='resume' &&
+      a.option==='resume' && a.proof===d.evidenceDigest);
+  }
+  // Older CLIs could see UV bleed in the transparent margin of an aligned
+  // front. Allow a user resume to reinspect that same front once, only for
+  // a host-selected repair. beforeClaim revalidates the original audit and
+  // rebuilds the same locks. A new rejection cannot take this path again.
+  function recheckAlignedFront(s,job,w) {
+    const key='root:whole_views',id=s.bindings[key],quality=s.details[id]?.quality;
+    if (s.track!=='cli' || !options.beforeClaim || !trustedResume(s,w,s.pendingDecision) ||
+        !repairDecision(s) || s.forkScope || s.stageEdits?.[key] || job.auditRedraw || !job.viewEdit ||
+        job.viewEdit.redrawViews.includes('front') || draftFailure(s,job)?.view!=='front' ||
+        !id || job.reuseViews?.id!==id || job.reuseViews.digest!==s.heads[id]?.digest ||
+        s.audits[id]!=='failed' || !validDigest(s.auditRefs?.[id]) || !quality?.hardVeto ||
+        !quality.repairViews?.length || quality.repairViews.includes('front') ||
+        repairBlock(s,job.stage,[job.partId])) return false;
+    const effects=Object.values(s.externalEffects);
+    const own=effects.filter(e=>e.jobId===job.jobId);
+    return own.length===1 && own[0].step==='review-1' && !own[0].feeId &&
+      !effects.some(e=>['unknown','submitted','intent'].includes(e.status));
+  }
   // Only a trusted resume tied to this exact decision may restart a stalled
   // projection, a known unsent image job or a settled inspection timeout.
   function resumeImageJob(s,w,d) {
     if (d.kind!=='BATCH_EXCEPTION' || d.requiresUser || !w.eventId || !options.checkDispatch) return false;
-    if (!Object.values(s.userApprovalRefs).some(a=>a.eventId===w.eventId && a.scope==='resume' &&
-        a.option==='resume' && a.proof===d.evidenceDigest)) return false;
+    if (!trustedResume(s,w,d)) return false;
+    const draft=rejectedDraft(s);
+    if (draft?.viewEdit) return recheckAlignedFront(s,draft,w);
     if (d.evidence.draftStall) return options.beforeClaim && repairDecision(s) && rejectedDraft(s) &&
       !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status));
     if (d.reasons?.length!==1) return false;
     const op=decisionOperation(s);
+    if (d.reasons[0]==='PROVIDER_UNAVAILABLE' && (reviewBatch(s,op) || options.beforeClaim &&
+        (partialCliViews(s,op) || options.workerTrack==='cli' && refusedCliImages(s,op,{explicit:true})))) return true;
     if (!op?.closed || op.jobs.length!==1) return false;
     const [job]=op.jobs;
     if (job.kind!=='produce' || job.status!=='failed' || job.errorCode!==d.reasons[0]) return false;
@@ -2080,9 +2469,7 @@ export function createMasterController(options) {
     }
     if (job.errorCode==='APPROVAL_REQUIRED')
       return ['whole_views','part_design','part_views'].includes(job.stage) && !effects.length;
-    return job.errorCode==='PROVIDER_UNAVAILABLE' && job.stage==='whole_views' && s.track==='cli' &&
-      effects.some(e=>e.status==='failed' && /^review-\d+$/.test(e.step) && !e.feeId && !e.createdOpId) &&
-      effects.every(e=>['settled','failed'].includes(e.status));
+    return false;
   }
   // An explicitly delegated production run only needs the model for planning and repairs.
   // Handle routine handoffs through the normal revision, audit and publication checks.
@@ -2092,16 +2479,30 @@ export function createMasterController(options) {
         !['READY','DECISION'].includes(s.state) || s.intent!=='production' ||
         s.wakeQueue.some(w=>w.status==='claimed' || w.status==='pending' && s.messages?.[w.eventId])) return false;
     const d=s.pendingDecision;
-    const w=s.wakeQueue.find(w=>w.status==='pending' && w.scope==='production' &&
+    // A UI pause may arrive before the scheduler claims the failure. In
+    // that case both wakes exist. Only the explicit resume carries proof
+    // for this retry. Dismissing the decision consumes both atomically.
+    const resume=d && s.wakeQueue.findLast(w=>w.status==='pending' && w.scope==='production' &&
+      w.decisionId===d.decisionId && resumeImageJob(s,w,d));
+    const w=resume??s.wakeQueue.find(w=>w.status==='pending' && w.scope==='production' &&
       (w.decisionId ? w.decisionId===d?.decisionId : !!w.operationId || !!w.eventId));
     if (!w) return false;
     // beforeClaim verifies any draft. The assembled set must still pass
     // local geometry checks and independent review.
+    const draft=rejectedDraft(s);
+    // An edited draft cannot be replayed from reviewedDraft. Its pixels
+    // outside the edit are immutable. Repeating the same ticket only spends
+    // attempts on the same rejection without producing a corrected image.
     const repair=d && w.operationId && options.beforeClaim && options.checkDispatch && repairDecision(s) &&
-      d.reasons.length===1 && d.reasons[0]==='QUALITY_FAILED' && rejectedDraft(s) &&
+      d.reasons.length===1 && d.reasons[0]==='QUALITY_FAILED' && (draft?!draft.viewEdit:targetedViewRepair(s)) &&
       !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status));
+    const prior=d && w.operationId && decisionOperation(s);
+    const retry=prior && prior.operationId===w.operationId && options.beforeClaim && options.checkDispatch && !d.requiresUser &&
+      d.reasons.length===1 && d.reasons[0]==='PROVIDER_UNAVAILABLE' &&
+      (!prior.reviewRetry && reviewBatch(s,prior) ||
+       options.workerTrack==='cli' && !prior.imageRetry && retryableCliImages(s,prior));
     if (d && !['BOM_READY','WHOLE_VIEWS_READY','STAGE_READY','DELIVERY_READY'].includes(d.kind) &&
-        !repair && !resumeImageJob(s,w,d)) return false;
+        !repair && !retry && !resume) return false;
     // A limited image request ends at the requested stage. Never spin on an empty operation.
     if (!d && ['part_design','part_views'].includes(s.target) &&
         s.plan.partIds.every(id=>boundHead(s,id,s.target)?.passed)) return false;
@@ -2117,7 +2518,7 @@ export function createMasterController(options) {
       if (['STALE_DECISION','REVISION_CONFLICT','STALE_EPOCH'].includes(reason)) return false;
       return ledger.transaction(({s:live,commit})=>{
         if (reason==='APPROVAL_REQUIRED' && live.userGate?.kind==='fee') return true;
-        if (reason==='BUDGET_EXHAUSTED' && live.state==='PAUSED' && live.pauseBudgetIssue==='image') return true;
+        if (reason==='BUDGET_EXHAUSTED' && live.state==='PAUSED' && ['image','task'].includes(live.pauseBudgetIssue)) return true;
         // A rejected call can omit the revision (including a tool budget rejection).
         // Never reschedule the same failed wake without persisting a state change.
         if (live.revision!==(response.revision??s.revision) || live.epoch!==s.epoch ||
@@ -2162,6 +2563,7 @@ export function createMasterController(options) {
           if (end.type==='error' && end.code==='APPROVAL_REQUIRED' &&
             (await ledger.state()).userGate?.kind==='fee') continue;
           context.onTurn?.(end);
+          if (end.awaitingProbe) return ledger.state();
         }
       } while (requested);
       return finalState;

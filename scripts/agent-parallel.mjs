@@ -1003,6 +1003,8 @@ export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({}),
     const job={jobId:allocate(),operationId:op.operationId,epoch:s.epoch,stage,partId,kind,
       dependencies,mirrorOf,sourceId:audit ? prior.id : s.bindings[dependencies.at(-1)] ?? s.activeBomId,status:'queued'};
     if (stage==='whole_views') job.roles=[...wholeRoles];
+    const edit=s.stageEdits?.[stageKey(partId,stage)];
+    if (stage==='clay' && kind==='produce' && edit?.geometryEdits) job.geometryEdit=edit;
     job.baseDigest=sourceDigest(s,job);
     job.upperBound=estimateJob(job);
     guard(job.upperBound,'BUDGET_EXHAUSTED');

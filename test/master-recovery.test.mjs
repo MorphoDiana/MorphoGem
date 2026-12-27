@@ -12,7 +12,7 @@ import {sha256Hex,digest} from '../scripts/master-schema.mjs';
 import {agentWorkspace,agentWorkspaceKey} from '../server/server-blender-agent.mjs';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
-import {fileState,stagePublication,withProjectTransaction,commitPublication,
+import {fileState,safeDirectory,stagePublication,withProjectTransaction,commitPublication,
   registerWorkspace,resolveWorkspace,replaceArchive} from '../server/server-project-tx.mjs';
 import {runTrustedPipeline,runGeneratedScript,probeIsolation} from '../server/server-sandbox.mjs';
 import {runTripoSoftPart} from '../scripts/agent-tripo.mjs';
@@ -61,6 +61,22 @@ function fixture(t,extra={}) {
   }
   return {...c,opts,call,start};
 }
+
+test('P0-05 sandbox accepts an aliased system temp root but still rejects aliased project paths',async t=>{
+  const root=fs.realpathSync.native(temp(t));
+  const real=path.join(root,'Long Temp Directory'),alias=path.join(root,'LONGTE~1');
+  fs.mkdirSync(real);
+  // Use the actual short name when available, otherwise simulate the alias.
+  if (!fs.existsSync(alias)) fs.symlinkSync(real,alias,process.platform==='win32'?'junction':'dir');
+  t.mock.method(os,'tmpdir',()=>alias);
+  const scriptPath=write(root,'trusted.py','import os,json\nprint(json.dumps(os.environ["TEMP"]))');
+  const {stdout}=await runTrustedPipeline({python,scriptPath,expectedSha256:fileState(scriptPath).hash});
+  assert.equal(path.dirname(JSON.parse(stdout)),real);
+  assert.deepEqual(fs.readdirSync(real),[]);
+  write(real,'project/data.txt','fixture');
+  assert.throws(()=>safeDirectory(path.join(alias,'project')),{code:'OUTCOME_UNKNOWN'});
+  assert.throws(()=>fileState(path.join(alias,'project','data.txt')),{code:'OUTCOME_UNKNOWN'});
+});
 
 test('P0-05 CPython audit probes block filesystem, network, spawn and dynamic loads before execution',async t=>{
   const projectDir=temp(t),scriptPath=write(projectDir,'build.py','print("ok")');

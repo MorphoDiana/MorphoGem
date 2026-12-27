@@ -44,6 +44,7 @@ class BoardTests(unittest.TestCase):
 
     def test_all_digits_are_distinct_and_only_change_badge(self):
         glyphs = {}
+        baseline = None
         for code in ('012345', '067089'):
             result = build_critic_board(render_iso=self.source, render_iso_back=self.out.parent/'missing',
                                         proof_code=code, out_path=self.out)
@@ -51,9 +52,10 @@ class BoardTests(unittest.TestCase):
             self.assertEqual(len(result['panels']), 1)
             with Image.open(self.out) as image:
                 pixels = image.crop((0, 96, image.width, image.height)).tobytes()
-                if glyphs:
+                if baseline is None:
+                    baseline = pixels
+                else:
                     self.assertEqual(pixels, baseline)
-                baseline = pixels
                 for i, char in enumerate(code):
                     x = image.width-260+40*i
                     glyph = image.crop((x, 26, x+30, 68)).convert('L').point(lambda v: 255 if v < 20 else 0)

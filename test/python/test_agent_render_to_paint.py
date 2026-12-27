@@ -215,7 +215,7 @@ class RenderToPaintTests(unittest.TestCase):
         self.assertEqual(list(result), ['front'])
         self.assertEqual(result['front']['source'], 'fallback_stage_b')
         self.assertEqual(result['front']['weight'], .7)
-        self.assertEqual(result['front']['meta_npz'], str(self.root/'old.npz'))
+        self.assertEqual(result['front']['meta_npz'], str((self.root/'old.npz').resolve()))
         info = self.read('report')['views']
         self.assertEqual(info['front']['status'], 'fallback')
         self.assertGreater(info['front']['iou'], .92)

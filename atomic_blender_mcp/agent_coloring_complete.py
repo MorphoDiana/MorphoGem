@@ -93,16 +93,26 @@ def _donor_patch(rgb, known, base):
             continue
         # Bound sample evaluation on very large flat sheets.
         step = max(1, len(rows)//128)
-        best, cost = None, np.inf
+        candidates = []
         for i, j in zip(rows[::step], cols[::step]):
             tile = y[i:i+n, j:j+n]
             if np.ptp(tile) > 36:
                 continue
             band = cv2.GaussianBlur(tile, (0, 0), .55) - cv2.GaussianBlur(tile, (0, 0), 2.2)
-            rms = band.std()
-            if .25 < rms < 7 and abs(rms-3) < cost:
-                best, cost = band - band.mean(), abs(rms-3)
-        if best is not None:
+            # A lone border on otherwise flat paint has high RMS but little
+            # texture. Tiling that outlier adds stripes to every unseen face.
+            detail = float(np.median(np.abs(band - np.median(band))))
+            candidates.append((detail, band))
+        if candidates:
+            typical = float(np.median([detail for detail, _ in candidates]))
+            if typical < .5:
+                return None
+            textured = [(abs(detail-typical), band) for detail, band in candidates
+                        if detail >= .5 and band.std() < 7]
+            if not textured:
+                return None
+            _, best = min(textured, key=lambda row: row[0])
+            best = best - best.mean()
             # Mirrored tiling avoids steps at patch boundaries.
             strip = np.hstack((best, best[:, ::-1]))
             return np.vstack((strip, strip[::-1])).clip(-8, 8)

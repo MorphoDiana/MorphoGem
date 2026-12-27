@@ -1,7 +1,6 @@
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import {runVisionScript} from '../server/server-blender.mjs';
+import {productionTempRoot,runVisionScript} from '../server/server-blender.mjs';
 import {fileState} from '../server/server-project-tx.mjs';
 import {createPreviewStore} from '../server/server-agent-runtime.mjs';
 import {digest,guard} from './master-schema.mjs';
@@ -27,7 +26,7 @@ export function clayInputs(bom,partId,{views,design},gate) {
 // board in a private folder from exactly the gate crops pinned by the ticket.
 // The trusted metric script checks their combined hash before decoding them.
 async function measure(folder,gate,part,inputs,signal) {
-  const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'mg-clay-'));
+  const tmp=await fs.mkdtemp(path.join(productionTempRoot(),'mg-clay-'));
   try {
     const views={};
     for (const [role,{geometry,projection}] of Object.entries(gate.views)) {
@@ -80,7 +79,7 @@ export async function clayReferences({dir,job,source,part,primary,signal}) {
     }
   }
   const blocks=[...primary],references=primary.map(()=>'source artwork');
-  const store=createPreviewStore(),scope={role:'builder',epoch,inputVersion:jobId};
+  const store=createPreviewStore({aligned:true}),scope={role:'builder',epoch,inputVersion:jobId};
   let remaining=24*1024*1024-primary.reduce((n,b)=>n+Buffer.byteLength(b.data,'base64'),0);
   function add(label,id,bytes,sha256) {
     if (blocks.length>=8 || bytes.length>remaining || bytes.length>8*1024*1024) return;

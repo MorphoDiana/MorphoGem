@@ -18,6 +18,7 @@ import {buildProviderToolSchemas,canonicalJson,digest,sha256Hex,validateCanonica
 import {startMorphoGemServer} from '../server.mjs';
 import {unzip,packProject,createNewProject} from '../public/mgem-project.mjs';
 import {recordArtifact} from '../scripts/agent-artifacts.mjs';
+import {assertBindingProof} from '../scripts/agent-route.mjs';
 import {auditCheckpoint,runIsolatedBlindCritic} from '../scripts/agent-studio-workers.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 
@@ -152,6 +153,33 @@ test('P1-14 strict frontmatter, TA approval, version-independent feedback, TTL a
   const edited=list().active[0].rawMarkdown.replace('Use loops.', 'Use loops. ');
   const saved=s.action({action:'approve',groupId:'versions',skillId:a.skillId,role:'ta',rawMarkdown:edited});
   assert.notEqual(saved.version,a.version);
+});
+
+test('consulting experience during repair preserves verified parents and cannot replace hard constraints',async()=>{
+  const {call,store,state,c,o}=setup();
+  group(store,'repair');
+  ok(await call('plan',{...plan,wholeViews:'required'}));
+  const initial=await state();
+  const {operation}=ok(await call('advance',{planId:initial.planId,decisionId:initial.pendingDecision.decisionId,
+    until:'one_stage',maxJobs:1}));
+  const j=await c.claimJob(operation.operationId);
+  const head={id:uuid(),digest:digest(j.jobId),stage:j.stage,passed:true};
+  await c.settleJob(j,{ok:true,head,views:j.roles.map(role=>({role}))});
+  const proof=assertBindingProof(await state(),head);
+  const repair={kind:'strategy',stage:'clay',brief:'Keep silhouette',reason:'repair'};
+  for (const skillId of ['loops','bevels']) {
+    const {version}=approve(store,{skillId});
+    ok(await call('skill',{op:'read',skillId,version}));
+    ok(await call('revise',{...repair,brief:skillId}));
+    const saved=await createMasterLedger(o).state();
+    assert.ok(saved.skillVersions.some(r=>r.version===version));
+    assert.deepEqual(assertBindingProof(saved,head),proof);
+    saved.heads[head.id].digest=digest('changed');
+    assert.throws(()=>assertBindingProof(saved,saved.heads[head.id]),{code:'LINEAGE_INVALID'});
+  }
+  hard(store,'more','minFaces',10);
+  assert.equal((await call('revise',repair)).error?.code,'CONSTRAINT_CONFLICT');
+  assert.deepEqual(assertBindingProof(await state(),head),proof);
 });
 
 test('P1-14 six validators intersect per part beyond Top-K, block plan and revise, require observed metrics',async()=>{

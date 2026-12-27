@@ -224,6 +224,8 @@ flowchart TD
         "maxActiveMs": {"type":"integer","minimum":1,"maximum":86400000}
       }
     },
+    "viewBoxes": {"type":"array","minItems":1,"maxItems":16,
+      "items":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}},
     "placement": {
       "type": "object",
       "additionalProperties": false,
@@ -385,6 +387,40 @@ flowchart TD
           "required": ["kind","stage","brief","reason"],
           "properties": {
             "kind": {"const":"strategy"},
+            "baseId": {"$ref":"#/$defs/uuid"},
+            "materialSettings": {
+              "type":"object","additionalProperties":false,"minProperties":1,
+              "properties":{
+                "roughness":{"type":"number","minimum":0,"maximum":1},
+                "specular":{"type":"number","minimum":0,"maximum":1},
+                "metallic":{"type":"number","minimum":0,"maximum":1}
+              }
+            },
+            "viewEdit": {
+              "type":"object","additionalProperties":false,"required":["redrawViews"],
+              "properties":{
+                "redrawViews":{"type":"array","minItems":1,"maxItems":6,"uniqueItems":true,
+                  "items":{"enum":["front","left","right","back","top","bottom"]}},
+                "redrawBoxes":{"type":"object","additionalProperties":false,"properties":{
+                  "front":{"$ref":"#/$defs/viewBoxes"},"left":{"$ref":"#/$defs/viewBoxes"},
+                  "right":{"$ref":"#/$defs/viewBoxes"},"back":{"$ref":"#/$defs/viewBoxes"},
+                  "top":{"$ref":"#/$defs/viewBoxes"},"bottom":{"$ref":"#/$defs/viewBoxes"}
+                }}
+              }
+            },
+            "geometryEdits":{"type":"array","minItems":1,"maxItems":32,"items":{
+              "type":"object","additionalProperties":false,"required":["operationId","meshName","op","params"],
+              "properties":{
+                "operationId":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_-]{0,63}$"},
+                "meshName":{"type":"string","minLength":1,"maxLength":255},
+                "op":{"enum":["translate","rotate","scale","bevel"]},
+                "params":{"type":"object","additionalProperties":false,"properties":{
+                  "x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},
+                  "width":{"type":"number","minimum":0.000001,"maximum":100},
+                  "segments":{"type":"integer","minimum":1,"maximum":12}
+                }}
+              }
+            }},
             "partIds": {"type":"array","items":{"$ref":"#/$defs/part"},"minItems":1,"maxItems":64,"uniqueItems":true},
             "stage": {"$ref":"#/$defs/stage"},
             "brief": {"$ref":"#/$defs/message"},
@@ -579,7 +615,9 @@ type Result = {
        | {op:"propose",proposalId:UUID,state:"pending_review"}
 }
 type PublicReceipt = {id:UUID,stage:Stage,partId?:Key,parent:UUID|null,
-                      components?:{partId:Key,id:UUID}[],resourceHashes:Hash[]}
+                      components?:{partId:Key,id:UUID}[],resourceHashes:Hash[],
+                      meshNames?:string[],operations?:{operationId:string,meshName:string,
+                      op:"translate"|"rotate"|"scale"|"bevel",params:Record<string,number>}[]}
 type Quality = {passed:boolean,hardVeto:boolean,score:number|null,reasons:Code[]}
 type ExportItem = {id:UUID, stage:Stage|"lowpoly", partId?:Key, sourceSha256:Hash,
                    passed:boolean, hardVeto:boolean, score:number|null,
@@ -610,7 +648,7 @@ type SkillRef = {skillId:Key,version:Hash,title:string,stage:Stage[]}
 | `plan` | 输入一致且无在途生产时冻结目标、意图、视图策略、Skill 和预算。`proposedBom` 仅在无活动 BOM 时合法，走 §4.2。省略表示沿用现有 BOM 或暂存规划，缺 BOM 不可派工。省略部件为全集，显式子集须存在、可达且不能规避整模屏障。`skip` 仅在计划允许时生效。先编译硬约束，冲突整笔拒绝 |
 | `advance` | 必须引用当前计划。只授予一次有界派工权，到达 `until` 指定边界、任一交权点、停止信号或额度用尽，先到即止。`one_stage` 限同一阶段的一批工作，`next_milestone` 可跨无交权点的阶段。`maxJobs` 为本次上限，部件只能缩小。需要决策时必须提交精确的 `decisionId`，并在宿主重算证据后消费一次。无待决项时禁止携带旧 ID。 |
 | `pause` | `drain` 停发并等待已领任务安全收尾。`cancel` 撤销提交权并请求中断。重复暂停不创建新任务。紧急 UI 停止由宿主直接撤租并记账，不能因模型不配合而延迟。 |
-| `revise` | 仅在静止边界。`bom` 用当前 `baseId` 和完整部件快照替换，米制，省略整机尺寸沿用原值，执行 `validateArtifactMetadata`。`route` 是基于当前 BOM 的受限改型。`strategy` 只改指定阶段后续简报。`inputs` 只能接受与宿主重读一致且经用户确认的 `observedDigest`。重新编译计划。硬约束冲突拒绝整笔修订。合法变更使旧目标不再适用或输入换版时返回 `planId:null` 并要求重新规划。详见第 6 章。 |
+| `revise` | 仅在静止边界。`bom` 用当前 `baseId` 和完整部件快照替换，米制，省略整机尺寸沿用原值，执行 `validateArtifactMetadata`。`route` 是基于当前 BOM 的受限改型。`strategy` 改指定阶段后续简报，指定基准版本时还可提交视图或白模修订。`inputs` 只能接受与宿主重读一致且经用户确认的 `observedDigest`。重新编译计划。硬约束冲突拒绝整笔修订。合法变更使旧目标不再适用或输入换版时返回 `planId:null` 并要求重新规划。详见第 6 章。 |
 | `select` | `part` 必填匹配的 `partId`，`root` 禁填且只能选择项目级候选。在同一输入版本按路由、磁盘、审计及回滚状态复查。仅更新活动选择及下游有效性。可检查未通过项，禁止把它作为已通过的生产头。不可伪造 `audit` 或触发发布。 |
 | `verify` | `stage` 使用 `inspect(checkpoint).evidenceDigest` 同步复查并登记核验。`delivery` 仅匹配 `publish` 决策中的 `candidate.id` 和 `decision.evidenceDigest`，重验交付许可后由宿主提交发布。按 4.2 判定。质量未过返回 `ok:true,passed:false,published:false` 和逐项原因。证据失配、权限或 I/O 故障走错误联合。缺审计必须单独派工补齐。 |
 | `export` | 用户授权的独立快照，调用 `scripts/agent-export.mjs:normalizeExportOptions / selectCheckpointsForExport` 的迁移版。接受数据完整的低分或未完成候选，按下述规则处理否决。禁止导出损坏资产、切换选择、复工或记为交付 |
@@ -622,6 +660,17 @@ UUID 成员归属、`partKey`、空白文本、镜像组合与跨字段业务约
 
 - `ids` 保留顺序且逐项验证，`includeVetoed:false` 遇否决整单拒绝并标明失败项。`top_n` 先滤范围和否决，再按现有 `compare` 稳定排序，`dedupeByPart` 优先每件一项后依序补齐。沿用两开关缺省 `true`，有效值不得超出用户授权。无候选报 `NO_EXPORTABLE_ASSET`。
 - `finishExport` 只接收宿主目录与暂存件。`manifest.json` 含 `exportId/inputVersion/requestDigest/items:ExportItem[]`，每项含源摘要、质量及否决，单件 Tripo 含沿来源链解析的 `tripo` 字段，包括单件 final。每个请求格式恰一条实际成品字节数与 SHA-256，贴图等附属资源另列相对名与哈希。未齐不报成功。重启核验清单和全部文件后复用，同目录异内容转冲突。`inspect(operation)` 按号取结果。
+
+#### 局部修订
+
+`master_revise` 使用 `kind="strategy"`、`stage`、`brief`、`reason` 和当前检查点的 `baseId`。以下两种附加参数互斥。整机省略 `partIds`，部件必须仅指定一个非镜像源件。未提交附加参数的普通策略修订省略 `baseId`。
+
+- `whole_views` 或 `part_views` 支持 `"viewEdit":{"redrawViews":["left"],"redrawBoxes":{"left":[[0.1,0.2,0.6,0.7]]}}`。矩形按单张已对齐的视图从左上角归一化，顺序为左、上、右、下。每个选中方向最多 16 个框。省略该方向的框即重画整面。整套输出依然经过几何和独立审核。
+- `clay` 支持 `"geometryEdits":[{"operationId":"hinge","meshName":"Hinge","op":"rotate","params":{"x":15}}]`。通过 `master_inspect` 读取 `receipt.meshNames` 和 `receipt.operations`。累计至多 32 条操作。同一 ID 只更新已提供的参数，保留操作类型、网格和顺序。平移为米，旋转为度，缩放为正倍率，均按部件 XYZ 坐标。倒角首次须给出米制 `width`，`segments` 为 1 到 12，默认 2，每个网格仅支持一个倒角操作。
+
+- 单件 `material` 返工支持 `"materialSettings":{"roughness":0.9,"specular":0.1,"metallic":0}`。指定被退回的材质版本 `baseId`，至少提供一个 0 到 1 之间的数值。沿用通过审核的上色贴图，只调整未连接贴图的对应材质输入。几何或贴图缺陷应返回对应阶段修订。
+
+宿主核对版本、所属部件、上游与文件摘要。修订使目标及下游依赖重新排队，保留原件、历史审核、预算和已用次数。即使局部改动也需要重新验收，不能用旧审核通过新版本。
 
 ### 3.4 幂等、并发与预算（D05、D08、D09）
 

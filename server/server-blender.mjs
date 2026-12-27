@@ -4533,6 +4533,12 @@ export async function findBlender() {
   return null;
 }
 
+// Windows TEMP can contain an 8.3 alias (e.g. ADMINI~1). Resolve only the
+// system root before mkdtemp so checks on directories and files stay strict.
+export function productionTempRoot() {
+  return fsSync.realpathSync.native(os.tmpdir());
+}
+
 const visionManifest='3548a3fedba4f13de15c51a4946fac76b831ae551cd93a6c261fa78c0bdb3060';
 const visionRoot=path.resolve(root,path.basename(root)==='app-core'?'../vision':'resources/vision');
 const incompatible='VISION_RUNTIME_INCOMPATIBLE';
@@ -4659,7 +4665,7 @@ export async function runVisionScript(id,args,options={}) {
       `__file__ = sys.argv[0] = ${JSON.stringify(script.file)}`,
       `exec(compile(${JSON.stringify(source.bytes.toString('utf8'))}, __file__, 'exec'))`,
     ].join('\n');
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-graph-vision-'));
+    const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'mg-graph-vision-'));
     try {
       const scriptPath = path.join(tmp, 'graph.py');
       await fs.writeFile(scriptPath, wrapper, {flag: 'wx'});
@@ -4786,7 +4792,7 @@ export async function generatePreviewGlbFromBuffer(sha256, fbxBytes, resources =
   const blender = await findBlender();
   if (!blender) return null;
 
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-prev-'));
+  const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'mgem-prev-'));
   try {
     const stagedFbx = path.join(tmp, 'part.fbx');
     const fbmDir = path.join(tmp, 'part.fbm');

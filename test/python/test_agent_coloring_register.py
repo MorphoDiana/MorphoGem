@@ -57,6 +57,46 @@ class GeometryEvidenceTests(unittest.TestCase):
                 np.testing.assert_allclose(data['normals'][2, 0], [-.6, 0, .8])
 
 
+class SilhouetteColorTests(unittest.TestCase):
+    @staticmethod
+    def fringe():
+        # An upscaled white-background sheet can retain a pale outline
+        # several pixels inside the fully opaque part of the alpha ramp.
+        rgba = np.zeros((24, 64, 4), np.uint8)
+        rgba[:, 8:] = [30, 148, 135, 255]
+        rgba[:, 6:11] = [[165, 224, 220, 111], [161, 220, 214, 163],
+                         [147, 209, 204, 230], [132, 206, 200, 255], [93, 179, 172, 255]]
+        return rgba
+
+    def test_matte_inside_opaque_band_is_removed_only_on_the_projection_copy(self):
+        for turn in range(4):
+            src = np.rot90(self.fringe(), turn)
+            saved = src.copy()
+            cleaned = reg._remove_white_fringe(src)
+            np.testing.assert_array_equal(src, saved)
+            np.testing.assert_array_equal(cleaned[..., 3], saved[..., 3])
+            want = self.fringe()
+            want[:, 8:10, :3] = [30, 148, 135]
+            np.testing.assert_array_equal(cleaned, np.rot90(want, turn))
+
+    def test_white_trim_thin_features_and_real_paint_are_preserved(self):
+        for kind in ('white', 'colored', 'thin', 'stripe', 'opaque', 'varying'):
+            src = self.fringe()
+            if kind == 'white':
+                src[:, 8:10, :3] = [245, 248, 246]
+            if kind == 'colored':
+                src[:, 8:10, :3] = [216, 132, 35]
+            if kind == 'thin':
+                src[:, 11:13] = 0
+            if kind == 'stripe':
+                src[:, 9:11, :3] = [30, 148, 135]
+            if kind == 'opaque':
+                src[..., 3] = 255
+            if kind == 'varying':
+                src[:, 13, :3] = [40, 167, 175]
+            np.testing.assert_array_equal(reg._remove_white_fringe(src), src, err_msg=kind)
+
+
 class RegistrationTests(unittest.TestCase):
     def setUp(self):
         self.ids = np.zeros((512, 512), np.int32)

@@ -54,8 +54,13 @@ export async function readReceipt(dir,id,{skipRolledBackCheck = false} = {}) {
   if (!skipRolledBackCheck && await isRolledBackCheckpoint(dir, id)) throw Error('Checkpoint was rolled back');
   const folder = path.join(dir,id);
   if (!(await fs.lstat(folder)).isDirectory()) throw Error('Invalid checkpoint folder');
-  const r = await readManifest(folder,'receipt.json');
-  if (r.id !== id || !(orderedStages.includes(r.stage) || r.stage === 'lowpoly')) throw Error('Invalid checkpoint receipt');
+  const r = await readManifest(folder,'receipt.json').catch(error=>{
+    if (!(error instanceof SyntaxError)) throw error;
+    throw Object.assign(Error('Invalid checkpoint receipt',{cause:error}),{code:'ARTIFACT_CORRUPT'});
+  });
+  if (r?.id !== id || !(orderedStages.includes(r.stage) || r.stage === 'lowpoly')) {
+    throw Object.assign(Error('Invalid checkpoint receipt'),{code:'ARTIFACT_CORRUPT'});
+  }
   return r;
 }
 
@@ -133,11 +138,15 @@ function computeBindingProof(s,h,origin,bindWholePlacements) {
   const layout=s.bom.parts.map(geometry).sort(([a],[b])=>a.localeCompare(b));
   const interfaces=layout.filter(([id,,,,,mount])=>id!==part && (mount===part || id===p?.mountBase));
   const placed=stage==='assembly'||stage==='final'||stage==='whole_views' && bindWholePlacements;
+  // Reading an additional advisory skill on a repair turn does not change
+  // the recipe of already verified parents. Never rewrite their signed proof.
+  const pin=s.bindingSkills?.[h.id];
+  const skills=pin && pin.forVersions===digest(s.skillVersions??[])?pin.versions:s.skillVersions??[];
   const semanticDigest=digest([s.semanticDigest,s.bom.dimensions??null,s.bom.summary??'',stage,
     p?[geometry(p),interfaces]:layout,
     placed?layout.map(([id])=>getPart(s,id).placement??null):null,
     allMeshStages.includes(stage)?[p.surfaceType,model,['clay','tripo_mesh'].includes(stage)?null:hardSurfaceColoring??'tripo']:null,
-    s.strategies[bindingKey(part,stage)]??'',s.skillVersions??[],s.proportionStamp??'keep']);
+    s.strategies[bindingKey(part,stage)]??'',skills,s.proportionStamp??'keep']);
   const refs=dependencies(s,part,stage);
   const source=refs.find(([id,k])=>id===part || k==='whole_views');
   if (source && part) origin=s.bindingProofs?.[source[2]]?.origin??origin;
@@ -214,7 +223,8 @@ export async function resolveEffectiveViews(ctx,partId,stage) {
     const whole=s.plan.wholeViews==='required'?(await read(null,'whole_views')).asset:null;
     if (!partId || stage==='part_design') return {whole};
     const design=(await read(source,'part_design')).asset;
-    if (stage==='part_views' && !boundHead(s,source,'part_views')) return {whole,design};
+    // A vetoed sheet can guide a repair, but cannot be a production dependency of itself.
+    if (stage==='part_views' && !boundHead(s,source,'part_views')?.passed) return {whole,design};
     const views=(await read(source,'part_views')).asset;
     const mesh=allMeshStages.includes(stage) && boundHead(s,partId,stage);
     if (mesh?.passed) await read(partId,stage);

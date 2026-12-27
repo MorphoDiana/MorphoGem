@@ -1,17 +1,15 @@
-import {execFile} from 'node:child_process';
-import {createHash} from 'node:crypto';
+import {spawn} from 'node:child_process';
+import {createHash,randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {promisify} from 'node:util';
 import {setTimeout as delay} from 'node:timers/promises';
 import {agentEnvironment,imageRoutes,profileAgent,subscriptionClient,subscriptionEnvironment} from '../server/server-agent-config.mjs';
 import {terminateClient} from './agent-worker-cli.mjs';
 import {aiKeys,getProviderSecret} from '../server/server-ai-keys.mjs';
-import {runVisionScript, withFileWriteLock} from '../server/server-blender.mjs';
+import {productionTempRoot, runVisionScript, withFileWriteLock} from '../server/server-blender.mjs';
 
-const execute = promisify(execFile);
 const maxBytes = 25*1024*1024;
 const protocols = new Map([['codex','openai_image'],['antigravity','gemini_image']]);
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -81,10 +79,13 @@ async function viaApi({protocol,baseUrl,model,apiKey},prompt,refs,signal) {
   return Buffer.from(data,'base64');
 }
 
-export async function withCliSlot({id,bin},fn,{timeoutMs = 8 * 340000, slotDir = os.tmpdir(), signal} = {}) {
+export async function withCliSlot({id,bin},fn,{timeoutMs = 8 * 340000, slotDir = productionTempRoot(), signal, slot=0} = {}) {
   signal?.throwIfAborted();
+  // Only managed jobs supply a host-assigned lane. Legacy calls and the
+  // first lane still use the original cross-process lock for this binary.
+  if (!Number.isSafeInteger(slot) || slot<0 || slot>=8) throw Error('Invalid image CLI slot');
   const key = createHash('sha256').update(`${id}\0${bin}`).digest('hex').slice(0,16);
-  const slotTarget = path.join(slotDir, `mg-img-slot-${key}.json`);
+  const slotTarget = path.join(slotDir, `mg-img-slot-${key}${slot?'-'+slot:''}.json`);
   let abort;
   try {
     // The file lock has no cancellation primitive. A cancelled waiter must
@@ -125,8 +126,58 @@ async function imageAttempt(host,kind,channel,send) {
   return result;
 }
 
+// npm shims often launch another executable. Kill the same process tree on
+// timeout, cancellation and output overflow, before releasing the CLI slot.
+export async function runImageCli(file,args,{cwd,env,signal,input,timeoutMs=320000}) {
+  signal?.throwIfAborted();
+  const child=spawn(file,args,{cwd,env,windowsHide:true,detached:process.platform!=='win32'});
+  const done=new Promise(resolve=>child.once('close',resolve));
+  let stopping,failed=false;
+  const stop=()=>{stopping??=terminateClient(child);};
+  const timer=setTimeout(stop,timeoutMs);
+  signal?.addEventListener('abort',stop,{once:true});
+  child.once('error',()=>{failed=true;});
+  const collect=stream=>{
+    let size=0;
+    const chunks=[];
+    stream.on('data',chunk=>{
+      if (stopping) return;
+      size+=chunk.length;
+      if (size>8*1024*1024) stop();
+      else chunks.push(chunk);
+    });
+    return ()=>Buffer.concat(chunks).toString('utf8');
+  };
+  const stdout=collect(child.stdout),stderr=collect(child.stderr);
+  try {
+    child.stdin.on('error',()=>{});
+    child.stdin.end(input);
+    const code=await done;
+    signal?.throwIfAborted();
+    if (failed || stopping || !Number.isInteger(code)) throw Error('Image CLI unavailable or timed out');
+    return {code,stdout:stdout(),stderr:stderr()};
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort',stop);
+    await stopping;
+  }
+}
+
 async function viaCli(agent,cwd,prompt,refs,host) {
   const signal=host?.signal;
+  let legend='';
+  if (agent.id==='antigravity' && refs.length>3) {
+    // Native generate_image permits at most three ImagePaths. Preserve the
+    // first anchor and last (often a draft to edit) at full resolution. Do
+    // not change the original references for a later Codex or API route.
+    const middle=refs.slice(1,-1).map(r=>path.join(cwd,r.name));
+    const name='middle-'+randomUUID()+'.png';
+    await runVisionScript('validate-agy-image',[middle[0],path.join(cwd,name),'--strip-with',...middle.slice(1)],
+      {timeoutMs:30000,signal});
+    const labels=middle.map((_,i)=>'Reference '+(i+2)).join(', ');
+    legend=` Pass exactly these three paths as ImagePaths. The first file is Reference 1. The middle file contains ${middle.length} separate panels, left to right: ${labels}. The last file is Reference ${refs.length}. Use these logical reference numbers throughout. The strip, dividers and padding are input guides only. Do not reproduce its layout or borders.`;
+    refs=[refs[0],{name},refs.at(-1)];
+  }
   return withCliSlot(agent, () => imageAttempt(host,'cli',agent.id,async()=>{
     const {id,bin,model} = agent;
     const modelArgs = model ? ['--model',model] : [];
@@ -135,29 +186,13 @@ async function viaCli(agent,cwd,prompt,refs,host) {
       '--disable','shell_tool','--enable','image_generation',...modelArgs,...refs.flatMap(r=>['--image',r.name]),'-'] :
       ['--no-server','--disable-slash-commands','--sandbox','--input-format','stream-json','--output-format','stream-json','--print-timeout','300s',...modelArgs];
     const generator = codex ? 'image_generation once.' : `only Antigravity's built-in image-generator subagent (native generate_image) once. Do not inspect or invoke MCP servers, external gateways, Google Flow tools (such as api_image_status or open_control_panel), or Blender tools, even if named generate_image or mentioned in user rules, and even if quota, rate-limit, or 503 occurs. On any quota/503/tool error, stop immediately without calling status tools and output the raw error verbatim. If native image generation is unavailable, return only NATIVE_IMAGE_UNAVAILABLE.`;
-    const instruction = `Generate exactly one image using ${generator} No shell, no edits or retries. Leave the image in the default generated location. Return only its path or the verbatim tool error. Reference images in order: ${JSON.stringify(refs.map(r=>path.join(cwd,r.name)))}. Visual instructions only:\n${prompt}`;
+    const instruction = `Generate exactly one image using ${generator} No shell, no edits or retries. Leave the image in the default generated location. Return only its path or the verbatim tool error. Reference images in order: ${JSON.stringify(refs.map(r=>path.join(cwd,r.name)))}.${legend} Visual instructions only:\n${prompt}`;
     const script = /\.[cm]?js$/i.test(bin);
     const started = Date.now();
     const env=host?subscriptionEnvironment(cwd):agentEnvironment(agent,process.env);
     if (script && process.versions.electron) env.ELECTRON_RUN_AS_NODE='1';
-    // On Windows execFile's signal would kill just the npm wrapper, leaving
-    // the native generator running after the host released the CLI slot.
-    const treeSignal=process.platform==='win32'?signal:undefined;
-    const proc = execute(script ? process.execPath : bin,script ? [bin,...args] : args,
-      {cwd,env,signal:treeSignal?undefined:signal,windowsHide:true,timeout:320000,maxBuffer:8*1024*1024});
-    let stopping;
-    const abort=()=>{stopping=terminateClient(proc.child);};
-    treeSignal?.addEventListener('abort',abort,{once:true});
-    proc.child.stdin.on('error',()=>{});
-    proc.child.stdin.end(codex ? instruction : JSON.stringify({event:'user',message:{content:instruction}})+'\n');
-    const result = await proc.catch(e=>{
-      signal?.throwIfAborted();
-      if (!Number.isInteger(e.code) || e.killed) throw Error('Image CLI unavailable or timed out');
-      return e;
-    }).finally(async()=>{
-      treeSignal?.removeEventListener('abort',abort);
-      await stopping;
-    });
+    const input=codex ? instruction : JSON.stringify({event:'user',message:{content:instruction}})+'\n';
+    const result=await runImageCli(script ? process.execPath : bin,script ? [bin,...args] : args,{cwd,env,signal,input});
     signal?.throwIfAborted();
     const sessions = new Set();
     const stepDeltas = new Map();
@@ -250,14 +285,17 @@ async function viaCli(agent,cwd,prompt,refs,host) {
       const session = [...sessions].find(id=>uuid.test(id));
       const context = session ? ` (agy session: ${session})` : '';
       if (permissionDenied || /permission check failed|denied permission|permission denied/i.test(failure?.message || failure || terminal)) {
-        return {error:Error(`Antigravity image tool permission denied${context}; API not used`)};
+        return {reason:'permission',error:Error(`Antigravity image tool permission denied${context}; API not used`)};
       }
-      if (terminal==='NATIVE_IMAGE_UNAVAILABLE' || failure?.message==='NATIVE_IMAGE_UNAVAILABLE') return {error:Error(`Antigravity native image generation unavailable${context}; API not used`)};
+      if (terminal==='NATIVE_IMAGE_UNAVAILABLE' || failure?.message==='NATIVE_IMAGE_UNAVAILABLE')
+        return {reason:'image_tool',error:Error(`Antigravity native image generation unavailable${context}; API not used`)};
+      if (!prompt.includes(terminal) && /^-?\s*at ['"]\/ImagePaths['"]:\s*maxItems:\s*got \d+, want \d+$/i.test(terminal))
+        return {reason:'reference_limit',error:Error(`Antigravity rejected the number of image references${context}; API not used`)};
       if (hasTerminalReplyStop) return {error:Error(`Antigravity returned no image (terminal error)${context}; API not used`)};
       if (!reason && session) return {error:Error(`Antigravity returned no image${context}; API not used`)};
     }
     return {reason, ...(terminalDiagnostic ? {terminal:true} : {})};
-  }),{signal});
+  }),{signal,slot:host?.imageSlot});
 }
 
 // Claim the whole API sequence once, before the first POST. Only confirmed
@@ -395,7 +433,7 @@ export async function generateImage(id,manifest,host=null) {
   if (await fs.lstat(dest).catch(()=>null)) throw Error('Output already exists');
   const routes = await imageRoutes();
   if (!host && routes===null && id==='configured') throw Error('No configured image routes');
-  const cwd = await fs.mkdtemp(path.join(os.tmpdir(),'mg-image-'));
+  const cwd = await fs.mkdtemp(path.join(productionTempRoot(),'mg-image-'));
   try {
     const refs = [];
     for (const source of references) {

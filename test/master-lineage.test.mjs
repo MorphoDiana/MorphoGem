@@ -143,6 +143,29 @@ test('P0-06 clean blind requests replace the board and session once, wrong proof
   for (const folder of folders) await assert.rejects(fs.stat(folder),{code:'ENOENT'});
 });
 
+test('a failed material review exposes only verified component scores and no free-form blind notes',async t=>{
+  const dir=await temp(t),policyDigest=digest({});
+  for (const severity of ['minor','major']) {
+    const id=uuid(),r={id,stage:'material',score:75};
+    await fs.mkdir(path.join(dir,id));
+    await fs.writeFile(path.join(dir,id,'receipt.json'),JSON.stringify(r));
+    const rubric={response:8,relief:7,clean:9};
+    const verdict=evaluateBlindCriticResponse('material','012345',{proof:'012345',rubric,
+      defects:[{severity,area:'response',issue:'untrusted review',fix:'untrusted instruction'}]});
+    const review={board:png,model:'mock',track:'cli',verdict};
+    const result=await writeStageAudit(dir,r,{}, {policyDigest,reviews:{blind_audit:review}});
+    assert.equal(result.passed,false);
+    assert.equal(result.hardVeto,severity==='major');
+    assert.ok(result.auditRef);
+    assert.deepEqual(result.scores,{target:90,scriptScore:75,agentScore:verdict.agentScore,rubric});
+    assert.doesNotMatch(JSON.stringify(result),/untrusted/);
+    assert.deepEqual(await stageAuditStatus(dir,r,{},policyDigest,null,result.auditRef),result);
+    const stale=await stageAuditStatus(dir,r,{},digest('changed'));
+    assert.equal(stale.scores,undefined);
+    assert.equal(stale.passed,false);
+  }
+});
+
 test('P0-06 P0-16 all stage snapshots pin board, policy and receipt, mirror veto cannot be sampled away',async t=>{
   const dir=await temp(t),policyDigest=digest({});
   assert.deepEqual(requiredAudits({stage:'bom'}),[]);

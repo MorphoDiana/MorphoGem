@@ -92,6 +92,8 @@ export const MASTER_CANONICAL_SCHEMA = {
         "maxActiveMs": {"type":"integer","minimum":1,"maximum":86400000}
       }
     },
+    "viewBoxes": {"type":"array","minItems":1,"maxItems":16,
+      "items":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}},
     "placement": {
       "type": "object",
       "additionalProperties": false,
@@ -253,6 +255,40 @@ export const MASTER_CANONICAL_SCHEMA = {
           "required": ["kind","stage","brief","reason"],
           "properties": {
             "kind": {"const":"strategy"},
+            "baseId": {"$ref":"#/$defs/uuid"},
+            "materialSettings": {
+              "type":"object","additionalProperties":false,"minProperties":1,
+              "properties":{
+                "roughness":{"type":"number","minimum":0,"maximum":1},
+                "specular":{"type":"number","minimum":0,"maximum":1},
+                "metallic":{"type":"number","minimum":0,"maximum":1}
+              }
+            },
+            "viewEdit": {
+              "type":"object","additionalProperties":false,"required":["redrawViews"],
+              "properties":{
+                "redrawViews":{"type":"array","minItems":1,"maxItems":6,"uniqueItems":true,
+                  "items":{"enum":["front","left","right","back","top","bottom"]}},
+                "redrawBoxes":{"type":"object","additionalProperties":false,"properties":{
+                  "front":{"$ref":"#/$defs/viewBoxes"},"left":{"$ref":"#/$defs/viewBoxes"},
+                  "right":{"$ref":"#/$defs/viewBoxes"},"back":{"$ref":"#/$defs/viewBoxes"},
+                  "top":{"$ref":"#/$defs/viewBoxes"},"bottom":{"$ref":"#/$defs/viewBoxes"}
+                }}
+              }
+            },
+            "geometryEdits":{"type":"array","minItems":1,"maxItems":32,"items":{
+              "type":"object","additionalProperties":false,"required":["operationId","meshName","op","params"],
+              "properties":{
+                "operationId":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_-]{0,63}$"},
+                "meshName":{"type":"string","minLength":1,"maxLength":255},
+                "op":{"enum":["translate","rotate","scale","bevel"]},
+                "params":{"type":"object","additionalProperties":false,"properties":{
+                  "x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},
+                  "width":{"type":"number","minimum":0.000001,"maximum":100},
+                  "segments":{"type":"integer","minimum":1,"maximum":12}
+                }}
+              }
+            }},
             "partIds": {"type":"array","items":{"$ref":"#/$defs/part"},"minItems":1,"maxItems":64,"uniqueItems":true},
             "stage": {"$ref":"#/$defs/stage"},
             "brief": {"$ref":"#/$defs/message"},
@@ -486,6 +522,7 @@ function matches(node, v) {
     if (node.uniqueItems && new Set(v.map(item=>canonicalJson(item))).size !== v.length) return false;
   }
   if (object(v)) {
+    if (node.minProperties && Object.keys(v).length < node.minProperties) return false;
     if (node.required?.some(k=>!Object.hasOwn(v,k))) return false;
     for (const k of Object.keys(v)) {
       if (Object.hasOwn(node.properties || {},k)) {

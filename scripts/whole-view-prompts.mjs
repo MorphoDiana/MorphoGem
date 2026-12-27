@@ -18,6 +18,24 @@ const project={
   left:([x,y,z])=>[y,z,x], right:([x,y,z])=>[-y,z,-x],
   top:([x,y,z])=>[x,y,z], bottom:([x,y,z])=>[x,-y,-z],
 };
+export const projectView=(role,xyz)=>project[role](xyz);
+
+// Only a measured whole-frame ratio conflict needs a new composition.
+// Local defects continue to use their own draft and optional pixel lock.
+export function repairAspect(role,feedback,dimensions) {
+  // A full-frame scale veto has an independent metric target. Never parse
+  // a dimension from review prose or change a boxed correction's framing.
+  if (dimensions && Array.isArray(feedback) && feedback.some(row=>row.role===role && row.area==='scale' && !row.box)) {
+    const [w,h]=projectView(role,dimensions),target=Math.abs(w/h);
+    if (target>=.05 && target<=20) return target;
+  }
+  const note=Array.isArray(feedback)?feedback.find(row=>row.role===role &&
+    row.issue==='['+role+'] Geometry check failed.')?.fix:feedback;
+  const ratio=role==='top'||role==='bottom'?'width/depth':role==='left'||role==='right'?'depth/height':'width/height';
+  if (typeof note!=='string' || !note.startsWith(role+': change foreground '+ratio+' from ')) return;
+  const target=Number(note.match(/ from \d+\.\d+ to (\d+\.\d+)\b/)?.[1]);
+  if (target>=.05 && target<=20) return target;
+}
 const visibility={
   front:'Show the -Y faces. Foreground features hide aligned rear details. Keep the original asymmetric landmarks on their correct sides.',
   left:'Show the +X exterior in profile. Hide matching -X features wherever covered. Preserve depth, vertical levels and front-to-rear order.',
@@ -27,6 +45,8 @@ const visibility={
   bottom:'Show only exposed undersides, lower contours and attachment surfaces. Match front width and side depth. Hide everything covered from below.',
 };
 const purpose={
+  aspect:'measured projection guide. Match the overall width and height of its grey footprint exactly. Its boxes are approximate. Restore the true contours, details and colors from the artwork',
+  elevation:'local orthographic FRONT blockout. Use its level camera, alignment and occlusion. It contains no color, surface, topology or detail instructions',
   artwork:'original artwork controls identity, palette, saturation, finishes and detail. Ignore its viewpoint, surroundings and shadows',
   draft:'previous draft of this same view. Edit only the listed defects and their direct consequences. The specified projection, assembly and accepted views override errors in this draft',
   front:'approved generated FRONT locks width, height, X positions and Z levels',
@@ -65,10 +85,13 @@ function notes(value,role) {
 // the new inspector, and recognize earlier signed reports on resume as well.
 export function resetViewCamera(role,feedback) {
   const rows=Array.isArray(feedback)?feedback.filter(d=>d.role===role):[{fix:feedback}];
-  return rows.some(({area,issue,fix})=>{
-    const text=[issue,fix].join(' ');
-    if (/\[camera\]/i.test(text)) return true;
+  return rows.some(({area,issue,fix,box})=>{
+    if (/\[camera\]/i.test([issue,fix].join(' '))) return true;
+    if (box) return false;
     if (area && !['alignment','orientation','silhouette','scale','handedness'].includes(area)) return false;
+    // Old reviews have no tag. A local fix like "keep the camera angle"
+    // does not establish a camera failure. Use the observed defect.
+    const text=issue||fix||'';
     return /\b(camera (is|uses?|pitch\w*|tilt\w*|roll\w*|angle|pose|view|projection)|(?:level|orthographic|tilted|oblique) camera)\b/i.test(text) ||
       /\b(perspective|isometric|three.quarter) (view|projection|distortion|camera|angle)|\bvanishing points?\b/i.test(text) ||
       /相机(?:位置|视角|俯仰|倾斜)|俯视角|仰视角|透视(?:畸变|视角|投影)|斜俯视/.test(text);
@@ -143,11 +166,12 @@ function projection(source,role) {
     (aligned.length?'\nKeep these mounts superimposed along each sight line, nearest first. Never stagger them to reveal hidden parts. '+JSON.stringify(aligned):'');
 }
 
-function camera(role,dimensions) {
+function camera(role,dimensions,targetAspect) {
   const plan=role==='top'||role==='bottom';
   const side=role==='left'||role==='right';
   const [width,height]=project[role](dimensions??[]);
-  const aspect=width && height?' Foreground width / height '+Math.abs(width/height).toFixed(3)+' excluding margin.':'';
+  const ratio=targetAspect || (width && height && Math.abs(width/height));
+  const aspect=ratio?' Foreground width / height '+ratio.toFixed(3)+' excluding margin.':'';
   return 'Strict true orthographic '+role+(plan?' plan':' elevation')+', '+orthoAxes[role]+'.'+aspect+
     (side?' Exactly 90 degrees to the front.':'')+
     (plan?' Exactly vertical optical axis. Show no vertical walls.':
@@ -176,11 +200,17 @@ function features(source,identity,role) {
   ].filter(Boolean).join(' ');
 }
 
-export function wholePrompt({source,role,identity,description,references=[],strategy,feedback}) {
+export function wholePrompt({source,role,identity,description,references=[],strategy,feedback,boxes}) {
   guard(Object.hasOwn(orthoAxes,role),'INVALID_REQUEST','view_role');
   guard(references.length<=5 && references.every(r=>Object.hasOwn(purpose,r)),'INVALID_REQUEST','view_references');
   const {reproject,defects}=reviewFor(role,feedback);
   const editing=references.includes('draft');
+  const guided=references.includes('elevation');
+  const aspect=references[0]==='aspect' && repairAspect(role,feedback,source.dimensions);
+  guard(!references.includes('aspect') || (aspect && references[1]==='artwork' && !editing && !boxes),
+    'INVALID_REQUEST','view_references');
+  guard(!guided || (role==='front' && references.length===2 && references[0]==='elevation' &&
+    references[1]==='artwork' && reproject && !boxes),'INVALID_REQUEST','view_references');
   guard(!editing || (references[0]==='artwork' && references.indexOf('draft')===references.length-1 && feedback),
     'INVALID_REQUEST','view_references');
   // A fresh camera solve must not inherit an unverified scene description
@@ -189,14 +219,18 @@ export function wholePrompt({source,role,identity,description,references=[],stra
   const repair=reproject?'':notes(strategy,role);
   const evidence=repairEvidence(role,[shared,specific,...defects.map(d=>d.target)].some(t=>t.includes(repair))?'':repair,defects);
   const head=[
-    camera(role,source.dimensions),
+    guided && 'Finish Reference 1 as a detailed, full-color straight-on FRONT view. Preserve its projection. Its block shapes are approximate. Replace them with the real contours. Copy the object identity, details and materials from Reference 2 into this elevation. Output one image.',
+    aspect && 'Redraw the '+role+' view using the precise foreground proportions in Reference 1. Use Reference 2 for appearance. Keep the margins white.',
+    camera(role,source.dimensions,aspect),
     editing && 'Edit Reference '+references.length+' as the working '+role+' view. Preserve every unaffected part and mounting point.',
+    boxes && 'Keep the framing and registration fixed. Only pixels inside these [left,top,right,bottom] boxes will be used (0..1 from the top left of this view): '+JSON.stringify(boxes),
     reproject && reprojection(role),
+    guided ? 'Draw only visible surfaces. Overlap objects along the line of sight. Hidden objects still exist even when completely absent from this view. One horizontal edge represents each level, regardless of depth.' :
     editing ? 'Use a single camera. Correct only the listed defects. Keep parallel features parallel.' :
       'Rotate only the camera. Keep the exact object, component count, mounts and proportions.',
     'Match the original colors, saturation, materials and markings in outline-free 3D, with even studio light.',
     visibility[role],features(source,identity,role),
-    (editing || reproject) && evidence,
+    (editing || reproject || aspect) && evidence,
     shared,
   ].filter(Boolean);
   const tail=[
@@ -209,7 +243,7 @@ export function wholePrompt({source,role,identity,description,references=[],stra
   const remaining=maxPrompt-[...head,...tail].join('\n').length-1;
   // Single-piece plans often repeat the entire concept in one long BOM
   // description. The builder and final audit still see the full original.
-  const assembly=source.parts?.length===1 && specific && source.parts[0].description?.length>240?
+  const assembly=source.parts?.length===1 && (specific || reproject) && source.parts[0].description?.length>240?
     {...source,parts:[{...source.parts[0],description:undefined}]}:source;
   return [...head,wholeStructure(assembly,remaining,role),...tail].join('\n');
 }

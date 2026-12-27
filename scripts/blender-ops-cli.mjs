@@ -12,7 +12,6 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -29,7 +28,7 @@ import {
   connectedClayAssemblyParts,
   pruneUnusedGraphDocuments,
 } from '../public/node-graph.mjs';
-import {findBlender, atomicWrite} from '../server/server-blender.mjs';
+import {findBlender, atomicWrite, productionTempRoot} from '../server/server-blender.mjs';
 import {advanceApprovedStage, applyBlenderStageRegistration, invalidateStageCompletion} from './node-graph-cli.mjs';
 
 const CLI_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -195,7 +194,7 @@ export async function runBmeshInBlender({
     throw Error('未检测到本机 Blender 可执行文件，请在右上角「⚙ 设置」中配置 blender.exe 后重试。');
   }
 
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-bmesh-'));
+  const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'mgem-bmesh-'));
   try {
     const resJsonPath = path.join(tmp, 'result.json');
     const runnerPath = path.join(tmp, 'runner.py');

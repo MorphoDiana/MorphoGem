@@ -106,16 +106,43 @@ export const viewAuditIssues=Object.freeze([
   'identity','scale','orientation','silhouette','color','occlusion','alignment','missing_views','handedness',
 ]);
 const issueCodes=issues=>Array.isArray(issues)?[...new Set(issues.filter(code=>viewAuditIssues.includes(code)))]:[];
+const boxMarkers=text=>typeof text==='string'?text.match(/\[\s*box/gi)?.length??0:0;
+function validViewBox(box) {
+  return Array.isArray(box) && box.length===4 && box.every(v=>Number.isFinite(v) && v>=0 && v<=1) &&
+    box[0]<box[2] && box[1]<box[3] && (box[0]>0 || box[1]>0 || box[2]<1 || box[3]<1);
+}
 // Keep free-form observations out of scheduler instructions. Only a pinned
 // review for this exact image set may supply bounded data to a repair.
 export function viewRepairs(defects,roles,defaultRole) {
   if (!Array.isArray(defects)) return [];
   const clean=s=>typeof s==='string'?Array.from(s.replace(/[\u0000-\u001f]+/gu,' ').trim()).slice(0,480).join(''):'';
   return defects.flatMap(d=>{
-    if (!viewAuditIssues.includes(d?.area)) return [];
+    if (!d) return [];
     const issue=clean(d.issue),fix=clean(d.fix);
     const role=defaultRole??d.role??issue.match(/^\[?(front|left|right|top|back|bottom)\b/i)?.[1]?.toLowerCase();
-    return roles.includes(role) && issue && fix?[{role,area:d.area,issue,fix}]:[];
+    // Count tags before truncating the stored text so a late or duplicate
+    // marker cannot silently lose its scope.
+    const markers=boxMarkers(d.issue),inFix=boxMarkers(d.fix);
+    const marked=markers || inFix || Object.hasOwn(d,'box');
+    if (!roles.includes(role) || !issue || !fix || !viewAuditIssues.includes(d.area)) {
+      guard(!marked,'AUDIT_INVALID');
+      return [];
+    }
+    const repair={role,area:d.area,issue,fix};
+    // The reviewer has only four defect fields. Persist the normalized XYXY
+    // rectangle alongside its original tag and verify both on replay. Never
+    // turn a malformed local correction into an unrestricted view edit.
+    if (marked) {
+      const tag=issue.match(/^\[([a-z]+)\]\s*\[box\s+([^\]]+)\]/i);
+      guard(tag && tag[1].toLowerCase()===role && markers===1 && !inFix &&
+        !/\[camera\]/i.test(d.issue+' '+d.fix),'AUDIT_INVALID');
+      const coords=tag[2].split(',').map(n=>n.trim());
+      guard(coords.every(n=>/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(n)),'AUDIT_INVALID');
+      const box=coords.map(Number);
+      guard(validViewBox(box) && (!Object.hasOwn(d,'box') || isDeepStrictEqual(d.box,box)),'AUDIT_INVALID');
+      repair.box=box;
+    }
+    return [repair];
   }).slice(0,16);
 }
 const auditHash=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -138,6 +165,15 @@ async function verifySnapshot(dir,record) {
     guard(stat.isFile() && stat.nlink===1 && auditHash(await fs.readFile(file))===hash,'AUDIT_INVALID');
   }
 }
+// Share validated numeric evidence only. Free-form blind review notes are not
+// instructions and must not be forwarded into the next production prompt.
+function repairScores(base, verdict) {
+  if (!base || base.passed || base.corruptAudit || !verdict) return {};
+  const {target,scriptScore}=base;
+  const {agentScore,rubric}=verdict;
+  return {scores:{target,scriptScore,agentScore,rubric}};
+}
+
 export async function stageAuditStatus(dir,receipt,settings,policyDigest,gateDigest=null,pinned=null) {
   const kinds=requiredAudits(receipt);
   if (!kinds.length) return {passed:true};
@@ -150,10 +186,15 @@ export async function stageAuditStatus(dir,receipt,settings,policyDigest,gateDig
     const veto={passed:false,hardVeto:true,score:base?.effectiveScore??null};
     // A legacy or mismatched veto still blocks the asset. Only the current,
     // verified review may supply repair hints to a subsequent job.
-    if (kinds.includes('audit') && record?.snapshotDigest && record.schemaVersion===2 &&
-        record.hardVeto===true && record.reviewPassed===false &&
+    if (record?.snapshotDigest && record.schemaVersion===2 && record.hardVeto===true &&
         Object.entries(auditBinding(receipt,policyDigest,gateDigest)).every(([k,v])=>record[k]===v) &&
         kinds.every(k=>record.boards?.[k] && record.reviewers?.[k]?.model && record.reviewers[k].track)) {
+      if (kinds.length===1 && kinds[0]==='blind_audit') {
+        const verdict=validateBlindRubricStructure(receipt.stage,record,record.qualityProtocol);
+        const {scores}=repairScores(base,verdict);
+        if (scores) return {...veto,scores,auditRef:record.snapshotDigest};
+      }
+      if (!kinds.includes('audit') || record.reviewPassed!==false) return veto;
       const issues=issueCodes(record.reviewIssues);
       const repairs=viewRepairs(record.viewRepairs,Object.keys(receipt.images??{})).filter(d=>issues.includes(d.area));
       if (issues.length) return {...veto,issues,auditRef:record.snapshotDigest,...(repairs.length && {repairs})};
@@ -175,7 +216,8 @@ export async function stageAuditStatus(dir,receipt,settings,policyDigest,gateDig
   guard(rubric && !base?.corruptAudit,'AUDIT_INVALID');
   const hardVeto=rubric.rubricVeto || rubric.majorDefectVeto || rubric.shapeVeto;
   const score=base ? base.effectiveScore : rubric.agentScore;
-  return {passed:!hardVeto && (base ? base.passed : score>=80),score,hardVeto,auditRef:record.snapshotDigest};
+  return {passed:!hardVeto && (base ? base.passed : score>=80),score,hardVeto,auditRef:record.snapshotDigest,
+    ...repairScores(base,rubric)};
 }
 
 export async function writeStageAudit(dir,receipt,settings,{policyDigest,gateDigest=null,reviews,assertCurrent}) {
@@ -184,6 +226,8 @@ export async function writeStageAudit(dir,receipt,settings,{policyDigest,gateDig
   return withFileWriteLock(path.join(dir,name),async()=>{
     const prior=await stageAuditStatus(dir,receipt,settings,policyDigest,gateDigest);
     guard(prior.missingAudit && !prior.hardVeto,'AUDIT_INVALID');
+    const repairs=['whole_views','part_views'].includes(receipt.stage)?
+      viewRepairs(reviews.audit?.defects,Object.keys(receipt.images??{})):[];
     const snapshot={...binding,schemaVersion:2,boards:{},reviewers:{},hardVeto:false};
     for (const kind of requiredAudits(receipt)) {
       const review=reviews[kind];
@@ -198,10 +242,8 @@ export async function writeStageAudit(dir,receipt,settings,{policyDigest,gateDig
         snapshot.hardVeto ||= !review.passed;
         const issues=review.passed?[]:issueCodes(review.issues);
         if (issues.length) snapshot.reviewIssues=issues;
-        if (receipt.stage==='whole_views' && issues.length) {
-          const repairs=viewRepairs(review.defects,Object.keys(receipt.images??{})).filter(d=>issues.includes(d.area));
-          if (repairs.length) snapshot.viewRepairs=repairs;
-        }
+        const matched=repairs.filter(d=>issues.includes(d.area));
+        if (matched.length) snapshot.viewRepairs=matched;
       } else {
         const v=review.verdict;
         guard(v?.ok && v.proofVerified,'AUDIT_INVALID');

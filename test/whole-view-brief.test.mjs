@@ -27,8 +27,8 @@ export async function generateImage(_,file,{effect}) {
   return {output,channel:'fixture'};
 }
 
-test('a live production retry reuses the verified Worker brief until its strategy changes',async t=>{
-  const module=new URL('../scripts/agent-studio-workers.mjs?brief-test',import.meta.url);
+async function setup(t,camera=false) {
+  const module=new URL('../scripts/agent-studio-workers.mjs?brief-test='+camera,import.meta.url);
   let mocked=false;
   const hooks=registerHooks({resolve(id,ctx,next){
     if (ctx.parentURL!==module.href || id!=='./agent-image.mjs') return next(id,ctx);
@@ -47,10 +47,17 @@ test('a live production retry reuses the verified Worker brief until its strateg
   await writeFixtureCli(bin,async({prompt,call})=>{
     const {roles}=prompt;
     await call('worker_generate_views',{kind:'whole_views',roles,brief:'Cobalt paint '+process.pid,
+      ...(prompt.brief.includes('frontLayout') && {frontLayout:[{shape:'ellipse',bounds:[0,0,1,1],tone:3}]}),
       ...Object.fromEntries(roles.map(role=>[role,'Axial '+role+' details.']))});
   },{builder:true,model:route.model,cli:route.id});
   let reviews=0;
-  const review={capabilities:{protocol:1,track:'cli',model:'fixture',vision:{tested:true,input:'blocks'}},async invoke(){
+  const review={capabilities:{protocol:1,track:'cli',model:'fixture',vision:{tested:true,input:'blocks'}},async invoke({blocks}){
+    if (camera) {
+      assert.equal(blocks.length,2);
+      reviews++;
+      return {response:JSON.stringify({role:'audit',recommendation:'repair',summary:'check camera',
+        defects:[{severity:'major',area:'alignment',issue:'[front] [camera] Downward tilt.',fix:'Level the camera.'}]})};
+    }
     if (reviews===6) return {response:JSON.stringify({role:'audit',recommendation:'accept',summary:'Matches.',defects:[]})};
     return {response:JSON.stringify({role:'audit',recommendation:'repair',summary:'check mounts',
       defects:[{severity:'major',area:'alignment',issue:'[front] Misplaced hinge',fix:'Align hinge '+(++reviews)+'.'}]})};
@@ -59,6 +66,7 @@ test('a live production retry reuses the verified Worker brief until its strateg
     runtimeOptions:{...fixtureRuntimeOptions(projectDir),client:{...route,bin}}});
   const backend=createMasterBackend({projectPath,review,referenceBlocks:[artwork],executors});
   const c=createMasterController({...backend,projectDir,projectId,taskId,workspaceKey,settings,inputVersion,inputDigest,budget,
+    ...(camera && {continuous:true,policy:{autoAdvance:true},checkDispatch(){}}),
     track:'cli',workerTrack:'cli',estimateJob:j=>j.kind==='audit_only'?{...backend.estimateJob(j),tokens:262144}:
       estimateWorkerJob(j,settings,'cli')});
   async function call(action,args) {
@@ -86,13 +94,18 @@ test('a live production retry reuses the verified Worker brief until its strateg
   }
   await call('plan',{goal:'Assembly',wholeViews:'required',target:'whole_views',intent:'production',
     proposedBom:{parts:[{id:'mount',name:'Mount',surfaceType:'hard_surface'}]},budget,bomConfirmation:'auto'});
+  return {c,dir,projectId,taskId,advance,call,reviewCount:()=>reviews};
+}
+
+test('a live production retry reuses the verified Worker brief until its strategy changes',async t=>{
+  const {advance,call,reviewCount}=await setup(t);
   const first=await advance();
   assert.equal(first.used.modelRequests,5); // Worker, two images and two reviews
   await fs.writeFile(first.file,JSON.stringify({prompt:'Untrusted replacement'}));
   const second=await advance();
   assert.equal(second.used.modelRequests,9);
   assert.equal(second.used.toolCalls,first.used.toolCalls+1); // scheduler advance only
-  assert.equal(reviews,4);
+  assert.equal(reviewCount(),4);
   assert.ok(second.prompt.includes(first.prompt.match(/Cobalt paint \d+/)[0]));
   assert.match(second.prompt,/Axial front details/);
   assert.match(second.prompt,/Align hinge 2/);
@@ -100,7 +113,7 @@ test('a live production retry reuses the verified Worker brief until its strateg
   await call('revise',{kind:'strategy',stage:'whole_views',reason:'Hinge alignment',brief:'Use the pivot centre.'});
   const third=await advance();
   assert.equal(third.used.modelRequests,14);
-  assert.equal(reviews,6);
+  assert.equal(reviewCount(),6);
   assert.match(third.prompt,/Use the pivot centre/);
   if (process.env.MG_AGENT_REAL==='1') {
     const produced=await advance(false),id=produced.bindings['root:whole_views'];
@@ -110,4 +123,32 @@ test('a live production retry reuses the verified Worker brief until its strateg
     assert.equal(audited.audits[id],'passed');
     assert.equal(audited.pendingDecision?.kind,'WHOLE_VIEWS_READY');
   }
+});
+
+test('two camera vetoes switch the CLI to a guided brief, while three failed rounds still pause',async t=>{
+  const {c,dir,projectId,taskId,reviewCount}=await setup(t,true);
+  const paused=await c.wake({},{maxTurns:0});
+  assert.equal(paused.state,'PAUSED',JSON.stringify(paused.pendingReasons));
+  assert.equal(reviewCount(),6,JSON.stringify(paused.pendingReasons));
+  const jobs=Object.values(paused.operations).flatMap(o=>o.jobs);
+  assert.equal(jobs.length,3);
+  assert.deepEqual(paused.reservations,{});
+  for (const job of jobs) {
+    const folder=path.join(dir,'refine-'+job.jobId);
+    const guided=job.reviewedDraft?.frontCameraFailures===2;
+    assert.equal(job.frontCameraRetry===true,guided);
+    for (const suffix of ['','-v2']) {
+      const {references}=JSON.parse(await fs.readFile(path.join(folder,'image-front'+suffix+'.json')));
+      const guide='front-elevation'+suffix+'.png';
+      assert.deepEqual(references,guided?[guide,'ref0.png']:['ref0.png']);
+      if (guided) await fs.access(path.join(folder,guide));
+    }
+  }
+  assert.equal(jobs.filter(j=>j.frontCameraRetry).length,2);
+  const ctx={projectId,taskId,epoch:paused.epoch,turnId:uuid(),role:'scheduler',trusted:true,source:'ui'};
+  const {data}=await c.handle(ctx,{v:1,action:'status',args:{},projectId,taskId});
+  assert.deepEqual(data.productionProgress.draftStall,{view:'front',attempts:3,issues:['alignment'],camera:true});
+  assert.ok(data.resumeGate);
+  assert.equal((await c.wake({},{maxTurns:0})).state,'PAUSED');
+  assert.equal(reviewCount(),6);
 });

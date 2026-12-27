@@ -32,7 +32,7 @@ from atomic_blender_mcp.lookdev_pipeline import (
 )
 from atomic_blender_mcp.part_solver import OrthoZBufferRasterizer, _euler_xyz_matrix
 from atomic_blender_mcp.strict_structure_scorer import _compute_surface_shading_map
-from atomic_blender_mcp.vector_defect_scorer import _color_view, _coloring_v2
+from atomic_blender_mcp.vector_defect_scorer import _color_view, _coloring_v2, score_view_vector_5d
 
 
 _BLENDER_TEST_ARGS = (
@@ -321,7 +321,7 @@ def read(path):
         assert 'UV_LookDev' in o.data.uv_layers
         assert all(f.center.dot(f.normal) > 0 for f in o.data.polygons)
         img = next(n.image for n in o.data.materials[0].node_tree.nodes if n.type == 'TEX_IMAGE')
-        assert Path(bpy.path.abspath(img.filepath)).resolve().parent == path.with_suffix('.fbm')
+        assert Path(bpy.path.abspath(img.filepath)).resolve().parent == path.with_suffix('.fbm').resolve()
         coords[o.name] = np.array([o.matrix_world @ v.co for v in o.data.vertices])
     assert len(coords) == 2
     return coords
@@ -955,6 +955,44 @@ for i, axis in enumerate('xyz'):
             self.assertTrue(res["ok"])
             self.assertTrue(res["passed"])
             self.assertTrue(os.path.isfile(res["board_path"]))
+
+    def test_matte_finish_separates_resampling_fringe_from_actual_relief(self):
+        mask = np.zeros((128, 128), bool)
+        mask[16:112, 16:112] = True
+        ref = np.full((*mask.shape, 3), (241, 243, 255), np.uint8)
+        ref[mask] = (18, 146, 132)
+        render = np.dstack([ref, mask.astype(np.uint8) * 255])
+        # A single antialiased rim at the silhouette survives bbox resampling.
+        rim = mask & ~cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        render[rim, :3] = (131, 201, 193)
+
+        def scores(candidate):
+            return score_view_vector_5d('front', ref, mask, candidate, stage_mode='material')['scores']
+
+        matte = scores(render)
+        self.assertGreaterEqual(matte['bump_pct'], 99)
+        self.assertGreaterEqual(matte['edge_pct'], 99)
+        groove = render.copy()
+        groove[30:95, 76:80, :3] = (4, 52, 43)
+        groove[30:95, 80:82, :3] = (114, 225, 219)
+        defect = scores(groove)
+        self.assertLess(defect['bump_pct'], 50)
+        self.assertLess(defect['edge_pct'], 50)
+        self.assertLess(defect['spec_pct'], matte['spec_pct'] - 10)
+        wrong = render.copy()
+        wrong[mask, :3] = (155, 60, 23)
+        self.assertLess(scores(wrong)['col_pct'], 40)
+
+    def test_matte_finish_does_not_rank_quantization_noise_as_highlights(self):
+        mask = np.ones((96, 96), bool)
+        ref = np.full((*mask.shape, 3), 120, np.uint8)
+        ref[::2] += 1
+        ren = np.dstack((ref[::-1], np.full(mask.shape, 255, np.uint8)))
+        def spec():
+            return score_view_vector_5d('front', ref, mask, ren, stage_mode='material')['scores']['spec_pct']
+        self.assertGreater(spec(), 95)
+        ren[40:50, 20:75, :3] = 235
+        self.assertLess(spec(), 75)
 
     def test_material_stage_lighting_decoupling_and_chroma_guard(self):
         """Material stage tolerates Cycles/AgX contrast while still catching genuine chromaticity errors."""

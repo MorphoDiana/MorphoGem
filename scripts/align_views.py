@@ -66,7 +66,14 @@ def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left')):
                 runs.append([x, x+1, tone])
         thin = [r for r in runs if r[1]-r[0] <= max(4, .04*w)]
         if thin:
-            a, b, _ = min(thin, key=lambda r: (r[2] != 'dark', abs(r[0]+r[1]-2*mid)))
+            a, b, tone = min(thin, key=lambda r: (r[2] != 'dark', abs(r[0]+r[1]-2*mid)))
+            if tone == 'white':
+                # A white gutter is empty space between silhouettes. Keep
+                # padding on both sides so the cell check can distinguish a
+                # real cut from an object that ends at the gutter. A dark
+                # divider, by contrast, must be removed before matting.
+                cut = (a + b) // 2
+                return cut, cut
             return a-4, b+4
         return mid-4, mid+4
 
@@ -444,6 +451,61 @@ class InvalidPartSheet(ValueError):
     """A decoded image cannot supply four complete component elevations."""
 
 
+def _sheet_edge_colors(source, cleaned):
+    """Remove white matte and ringing in small sheet cells before upscaling.
+
+    Only touch RGB on a one- or two-pixel blend into a stable, saturated
+    surface. Preserve the alpha used for geometry and leave authored RGBA,
+    white trim, thin features and contrasting outlines alone.
+    """
+    if source.mode not in ('RGB', 'RGBA') or (source.mode == 'RGBA' and source.getextrema()[3][0] != 255):
+        return cleaned
+    raw = np.asarray(source)[:, :, :3]
+    out = np.array(cleaned)
+    for rotation in range(4):
+        src = np.rot90(raw, rotation)
+        dst = np.rot90(out, rotation)
+        alpha = dst[..., 3]
+        start = (alpha[:, :-1] == 0) & (alpha[:, 1:] > 0) & (alpha[:, 1:] < 255)
+        # A fragmented or noisy mask has no reliable local edge. Bound
+        # memory independently of the number of disconnected components.
+        if np.count_nonzero(start) > 65536:
+            return cleaned
+        y, x = np.nonzero(start)
+        x += 1
+        valid = (x + 5 < alpha.shape[1])
+        y, x = y[valid], x[valid]
+        if not x.size:
+            continue
+        row = src[y[:, None], x[:, None]+np.arange(6)].astype(np.float32)
+        base = np.median(row[:, 3:], axis=1)
+        white = 255. - base
+        valid = (white.max(axis=1) >= 96) & (np.ptp(row[:, 3:], axis=1).max(axis=1) <= 9)
+        valid &= np.all(alpha[y[:, None], x[:, None]+np.arange(2, 6)] >= 245, axis=1)
+        delta = row[:, :3] - base[:, None]
+        blend = (delta*white[:, None]).sum(axis=2) / np.maximum((white*white).sum(axis=1, keepdims=True), 1.)
+        error = np.abs(delta - blend[:, :, None]*white[:, None]).max(axis=2)
+        # Require evidence of a real fractional blend, not a white line
+        # followed by an abrupt transition to an unrelated pigment.
+        valid &= (blend[:, 0] > .12) & (error[:, 0] <= 14)
+        valid &= (blend[:, 0] - blend[:, 1] > .10) & (blend[:, 1] < .86)
+        valid &= (blend[:, 0] < .85) | (blend[:, 1] > .13)
+        # The first solid pixel can be a dark outline. If its outside
+        # neighbour blends with white, remove the matte there alone.
+        # Never thicken the dark line by copying it into a second pixel.
+        stroke = row[:, 1]
+        contrast = 255. - stroke
+        coverage = ((255.-row[:, 0])*contrast).sum(axis=1) / np.maximum((contrast*contrast).sum(axis=1), 1.)
+        outline = valid & (coverage > .12) & (coverage < .85) & (blend[:, 1] < 0.)
+        outline &= (np.abs(255.-row[:, 0]-coverage[:, None]*contrast).max(axis=1) <= 10)
+        dst[y[outline], x[outline], :3] = base[outline]
+        valid &= ((blend[:, 1] > .08) & (error[:, 1] <= 14)) | (np.abs(delta[:, 1]).max(axis=1) <= 21)
+        valid &= np.abs(delta[:, 2]).max(axis=1) <= 21
+        for i in range(3):
+            dst[y[valid], x[valid]+i, :3] = base[valid]
+    return Image.fromarray(out)
+
+
 def _check_part_cell(cleaned):
     try:
         x0, y0, x1, y1 = alpha_bbox(cleaned, 96)
@@ -495,6 +557,8 @@ def align_orthographic_views(
         cleaned = remove_white_background_and_pockets(source, punch_pockets=punch_pockets, dehalo=dehalo)
         if check_part_sheet:
             _check_part_cell(cleaned)
+            if dehalo and _HAS_CV2_NUMPY:
+                cleaned = _sheet_edge_colors(source, cleaned)
         x0, y0, x1, y1 = alpha_bbox(cleaned)
         cropped = cleaned.crop((x0, y0, x1, y1))
         crops[key] = cropped

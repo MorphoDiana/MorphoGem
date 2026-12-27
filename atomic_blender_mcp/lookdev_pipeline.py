@@ -229,6 +229,10 @@ def setup_blender52_studio_lighting_and_compositor(
     for obj in list(bpy.data.objects):
         if obj.type == "LIGHT" and obj.name.startswith("MG_StageLight_"):
             bpy.data.objects.remove(obj, do_unlink=True)
+        elif agent_snapshot and obj.type == "LIGHT" and obj.name in scene.objects:
+            # An imported FBX may carry a default 1000 W point light. The
+            # review and its editable snapshot must use just the studio rig.
+            obj.hide_render = True
 
     # Color management
     try:
@@ -269,6 +273,13 @@ def setup_blender52_studio_lighting_and_compositor(
         wnt.links.new(w_sep.outputs["Z"], w_ramp.inputs["Fac"])
         wnt.links.new(w_ramp.outputs["Color"], w_bg.inputs[0])
         w_bg.inputs[1].default_value = 0.52 if stage == "material" else 0.32
+        if agent_snapshot and stage == "material":
+            # A neutral dome supplies indirect fill on the underside without
+            # adding a second tint to the projected sRGB atlas.
+            for stop in w_ramp.color_ramp.elements:
+                level = 0.78 + 0.18 * stop.position
+                stop.color = (level, level, level, 1.0)
+            w_bg.inputs[1].default_value = 0.63
         wnt.links.new(w_bg.outputs["Background"], w_out.inputs["Surface"])
 
     # Studio 3-point softbox rig scaled proportionally to part bounds
@@ -282,12 +293,14 @@ def setup_blender52_studio_lighting_and_compositor(
             ("MG_StageLight_Rim",  Vector((-0.35,  1.05, 0.80)), rim_e * e_scale, (0.94, 0.94, 1.0), dist * 0.60),
         ]
         if agent_snapshot and stage == 'material':
-            # Projected sRGB paint already carries some shading. Avoid washing
-            # out the palette with a second full-strength frontal key + fill.
+            # Keep falloff small across flat panels. A high front-left key
+            # separates the top, front and side without a baked-in tint.
+            dist = max(2.2, max_dim * 13.)
+            e_scale = (dist / 3.) ** 2
             rig = [
-                ('MG_StageLight_Key', Vector((-.74, -1, 1.3)), 175 * e_scale, (1, .95, .90), dist * .37),
-                ('MG_StageLight_Fill', Vector((1, -.25, .32)), 42 * e_scale, (.79, .86, 1), dist * .55),
-                ('MG_StageLight_Rim', Vector((.5, 1, 1.2)), 85 * e_scale, (.86, .92, 1), dist * .40),
+                ('MG_StageLight_Key', Vector((-.57, -1, 1.12)), 70 * e_scale, (1, .98, .96), dist * .50),
+                ('MG_StageLight_Fill', Vector((1, -.10, -.70)), 18 * e_scale, (.96, .98, 1), dist * .60),
+                ('MG_StageLight_Rim', Vector((-.17, 1, .95)), 35 * e_scale, (.95, .96, 1), dist * .40),
             ]
         for lname, dvec, energy, col, lsize in rig:
             ld = bpy.data.lights.new(lname, type="AREA")
@@ -392,12 +405,19 @@ def apply_dual_scale_stylized_pbr(
     out_generated_maps: Optional[List[Dict[str, object]]] = None,
     *, agent_snapshot: bool = False,
     before_ao: Optional[Callable[[], None]] = None,
+    material_settings: Optional[Dict[str, float]] = None,
 ) -> int:
     """Bind optional semantic PBR maps, then decorate with dual-scale AO, bevel and bump.
 
     `before_ao` can export FBX while its supported texture channels are still directly linked.
     Agent snapshots retain the authored shader and only opt into synthesis on request.
     """
+    sockets = {"roughness": "Roughness", "specular": "Specular IOR Level", "metallic": "Metallic"}
+    if material_settings is not None:
+        if not (agent_snapshot and isinstance(material_settings, dict) and material_settings and
+                all(k in sockets and type(v) in (int, float) and 0 <= v <= 1
+                    for k, v in material_settings.items())):
+            raise ValueError("Invalid material settings")
     shaders = []
     seen = set()
     for obj in mesh_objs:
@@ -425,6 +445,10 @@ def apply_dual_scale_stylized_pbr(
                 source = base.links[0].from_node if base.is_linked else None
                 if source and source.get('mg_lookdev_ao'):
                     continue
+                for name, value in (material_settings or {}).items():
+                    socket = bsdf.inputs.get(sockets[name])
+                    if socket is not None and not socket.is_linked:
+                        socket.default_value = float(value)
                 existing_img = source.image if source and source.type == 'TEX_IMAGE' else None
             else:
                 existing_img = _agent_base_image(mat)
@@ -1189,6 +1213,7 @@ def _cli_main() -> None:
     ap.add_argument("--out_fbx", default="")
     ap.add_argument("--agent_snapshot", action="store_true")
     ap.add_argument('--agent_parts', default='')
+    ap.add_argument('--agent_material', default='')
     ap.add_argument("--resolution", type=int, default=512)
     ap.add_argument("--samples", type=int, default=24)
     ap.add_argument("--tex_size", type=int, default=1024)
@@ -1216,7 +1241,7 @@ def _cli_main() -> None:
         if not args.out_fbx:
             return
         options = {}
-        if args.agent_snapshot and args.mode == "apply_material":
+        if args.agent_snapshot and args.mode in ("apply_coloring", "apply_material"):
             options['object_types'] = {'MESH', 'ARMATURE', 'EMPTY'}
         bpy.ops.export_scene.fbx(
             filepath=os.path.abspath(args.out_fbx), use_selection=False, path_mode="COPY",
@@ -1261,6 +1286,7 @@ def _cli_main() -> None:
             out_generated_maps=gen_maps,
             agent_snapshot=args.agent_snapshot,
             before_ao=export_channels,
+            material_settings=json.loads(args.agent_material) if args.agent_material else None,
         )
         if gen_maps:
             result["pbr_maps"] = gen_maps

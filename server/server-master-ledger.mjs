@@ -150,12 +150,13 @@ export function activeTime(s,now,id,start) {
   a.clockId = clockId;
   a.since = a.running.length && !['PAUSED','WAITING_USER','RECOVERING','COMPLETED','FAILED'].includes(s.state) ? now : null;
 }
-export function requestWake(s,events,{eventId,decisionId,operationId,scope='production'},uuid=randomUUID) {
+export function requestWake(s,events,{eventId,decisionId,operationId,scope='production',requiresProbe},uuid=randomUUID) {
   const key = [s.taskId,decisionId || operationId || eventId,s.generation].join(':');
   const existing = s.wakeQueue.find(w=>w.key===key);
   if (existing) return existing;
   const wake = {key,wakeId:uuid(),causeSeq:s.lastSeq+1,revision:s.revision,scope,
-    ...(decisionId && {decisionId}),...(operationId && {operationId}),...(eventId && {eventId}),status:'pending'};
+    ...(decisionId && {decisionId}),...(operationId && {operationId}),...(eventId && {eventId}),
+    ...(requiresProbe && {requiresProbe:true}),status:'pending'};
   s.wakeQueue.push(wake);
   events.push({type:'WakeRequested',...wake});
   return wake;
@@ -415,7 +416,7 @@ export function createMasterLedger(options) {
   }
   const state=()=>transaction(({s})=>s,{readOnly:true});
   const mutate=(type,fn)=>transaction(({s,commit})=>{ const out=fn(s); commit(type); return out; });
-  function claimWake(turnId=uuid(),check=()=>{}) {
+  function claimWake(turnId=uuid(),check=()=>{},{resumeProbe=false}={}) {
     return transaction(({s,commit})=>{
       check(s);
       if (s.wakeQueue.some(w=>w.status==='claimed')) return null;
@@ -423,6 +424,7 @@ export function createMasterLedger(options) {
       for (const w of s.wakeQueue.filter(w=>w.status==='pending')) {
         const reason=suppression(s,w);
         if (reason) { consumeWake(s,events,w,reason); continue; }
+        if (w.requiresProbe && !resumeProbe) continue;
         try { debit(s,{decisionTurns:1}); }
         catch { consumeWake(s,events,w,'BUDGET_EXHAUSTED'); continue; }
         Object.assign(w,{status:'claimed',turnId,epoch:s.epoch});

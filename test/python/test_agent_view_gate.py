@@ -163,6 +163,33 @@ class GateTests(unittest.TestCase):
         self.assertEqual(gate['views']['back']['reason'], 'back_janus_clone')
         self.assertFalse(gate['needs_view_repair'])
 
+    def test_wraparound_band_and_subtle_side_shading_are_not_a_front_only_decal(self):
+        # Two nearly identical shades straddle the chroma mask's brightness
+        # cutoff. A horizontal stripe is visible from every azimuth.
+        self.images = {}
+        for role in ('front', 'left', 'right', 'back'):
+            view = Image.new('RGB', (110, 150), (31, 137, 153))
+            if role in ('left', 'right'):
+                ImageDraw.Draw(view).rectangle((0, 0, 54, 149), fill=(33, 140, 156))
+            ImageDraw.Draw(view).rectangle((0, 35, 109, 49), fill=(244, 161, 51))
+            self.images[role] = view
+        gate = self.gate()
+        self.assertGreater(gate['fb_interior_corr'], .95)
+        self.assertLess(gate['elev_fb_asym'], .14)
+        self.assertEqual(gate['views']['back']['geometry'], 'trusted', gate['warnings'])
+        self.assertEqual(gate['views']['back']['projection'], 'trusted')
+
+    def test_a_distinct_side_color_still_exposes_a_mirrored_front_decal(self):
+        self.images = {k: Image.new('RGB', (110, 150), (31, 137, 153))
+                       for k in ('front', 'left', 'right')}
+        ImageDraw.Draw(self.images['front']).rectangle((15, 35, 46, 60), fill=(244, 161, 51))
+        self.images['back'] = self.images['front'].transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        ImageDraw.Draw(self.images['left']).rectangle((0, 0, 40, 149), fill=(42, 144, 195))
+        self.images['right'] = self.images['left'].transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        gate = self.gate()
+        self.assertEqual(gate['views']['back']['reason'], 'back_janus_clone')
+        self.assertEqual(gate['views']['back']['projection'], 'rejected')
+
     def test_closure_thresholds(self):
         # Rectangular views isolate closure from orientation and hull evidence.
         self.images = {v: Image.new('RGB', (100, 100), 'gray') for v in ('front', 'left')}
@@ -184,6 +211,23 @@ class GateTests(unittest.TestCase):
         gate = self.gate()
         self.assertEqual(gate['views']['bottom']['reason'], 'orthographic_closure_conflict')
         self.assertFalse(gate['needs_view_repair'])
+
+    def test_single_shared_color_boundary_on_orthogonal_faces_is_not_a_facade(self):
+        # The upper solid spans the full depth. In profile its single seam
+        # exactly matches half of the plan rotated 90 degrees, with no tilt.
+        blue, orange = '#1e5cb9', '#e88d20'
+        front = Image.new('RGB', (160, 128), 'white')
+        front.paste(orange, (30, 0, 130, 80))
+        front.paste(blue, (0, 80, 160, 128))
+        side = Image.new('RGB', (80, 128), orange)
+        side.paste(blue, (0, 80, 80, 128))
+        top = Image.new('RGB', (160, 80), blue)
+        top.paste(orange, (30, 0, 130, 80))
+        self.images = dict(front=front, left=side, right=side, back=front, top=top)
+        gate = self.whole_gate()
+        self.assertTrue(gate['closure_verified'])
+        self.assertFalse(gate['needs_view_repair'], gate['repair_notes'])
+        self.assertSetEqual(set(gate['trusted_geometry_views']), set(self.images))
 
     def test_facade_leak_despite_perfect_closure(self):
         front = Image.new('RGB', (160, 100), 'gray')

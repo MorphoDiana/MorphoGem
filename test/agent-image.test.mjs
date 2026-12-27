@@ -5,11 +5,68 @@ import path from 'node:path';
 import os from 'node:os';
 import {createServer} from 'node:http';
 import {aiKeys} from '../server/server-ai-keys.mjs';
-import {capacityError,generateImage,productionImageChannel} from '../scripts/agent-image.mjs';
+import {findBlender} from '../server/server-blender.mjs';
+import {capacityError,generateImage,productionImageChannel,withCliSlot,runImageCli} from '../scripts/agent-image.mjs';
 import {generateWholeViews} from '../scripts/whole-view-sequence.mjs';
 import {wholeViewOrder} from '../public/production-budget.mjs';
 import {useTestVault} from './agent-key-flow.test.mjs?fixture';
-import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {decodePngToRgba,encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+
+// Image tests isolate provider settings, but the validator still needs the
+// configured Blender Python. Resolve it before replacing the settings file.
+test.before(async () => {
+  if (process.env.BLENDER) return;
+  const blender = await findBlender();
+  if (blender) process.env.BLENDER = blender;
+});
+
+test('managed CLI lanes overlap, while duplicate slots and legacy callers serialize', {timeout:10000}, async t=>{
+  const slotDir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-lanes-'));
+  t.after(()=>fs.rm(slotDir,{recursive:true,force:true}));
+  const agent={id:'codex',bin:'fixture'};
+  const enter=(slot,fn)=>withCliSlot(agent,fn,{slotDir,slot,timeoutMs:5000});
+  const barrier=Promise.withResolvers();
+  let active=0,peak=0;
+  const used=new Set();
+  await Promise.all([0,1,1,undefined].map(slot=>enter(slot,async()=>{
+    const id=slot??0;
+    assert.ok(!used.has(id));
+    used.add(id);
+    peak=Math.max(peak,++active);
+    if (active===2) barrier.resolve();
+    await barrier.promise;
+    used.delete(id);
+    active--;
+  })));
+  assert.equal(peak,2);
+  for (const slot of [-1,8,1.1]) await assert.rejects(enter(slot,assert.fail),/Invalid image CLI slot/);
+});
+
+test('image CLI stops the generator with its wrapper, including a timeout or excessive output', {timeout:25000}, async t=>{
+  const cwd=await fs.mkdtemp(path.join(os.tmpdir(),'mg-generator-tree-'));
+  t.after(()=>fs.rm(cwd,{recursive:true,force:true,maxRetries:4}));
+  const generator=`require('node:fs').writeFileSync('started','yes');
+    setTimeout(()=>require('node:fs').writeFileSync('orphan','unexpected'),1800);`;
+  const wrapper=`require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(generator)}],
+    {stdio:'ignore',windowsHide:true});
+    setTimeout(()=>{},12000);`;
+  const controller=new AbortController();
+  const run=(source,opts)=>runImageCli(process.execPath,['-e',source],{cwd,input:'',...opts});
+  const interrupted=assert.rejects(run(wrapper,{signal:controller.signal}),{name:'AbortError'});
+  const until=Date.now()+12000;
+  while (!await fs.stat(path.join(cwd,'started')).catch(()=>null) && Date.now()<until) {
+    await new Promise(resolve=>setTimeout(resolve,40));
+  }
+  controller.abort();
+  await interrupted;
+  assert.equal(await fs.readFile(path.join(cwd,'started'),'utf8'),'yes');
+  await assert.rejects(run('setTimeout(()=>{},12000)',{timeoutMs:100}),/timed out/);
+  await assert.rejects(run('process.stdout.write(Buffer.alloc(8*1024*1024+1))'),/Image CLI unavailable/);
+  await new Promise(resolve=>setTimeout(resolve,1900));
+  await assert.rejects(fs.stat(path.join(cwd,'orphan')),{code:'ENOENT'});
+  assert.deepEqual(await run('process.stderr.write("capacity"); process.exitCode=3'),
+    {code:3,stdout:'',stderr:'capacity'});
+});
 
 test('capacity diagnostics distinguish transport errors from incidental numbers',()=>{
   for (const input of [{status:429},{code:503},'transport error (Unavailable, HTTP 503)','unexpected status 429 Too Many Requests','RESOURCE_EXHAUSTED','quota exceeded','额度不足',"You've hit your usage limit"]) assert.ok(capacityError(input));
@@ -100,6 +157,89 @@ test('production image preflight checks the configured order and cancellation st
       throw Object.assign(Error('pre-send'),{code:'BUDGET_EXHAUSTED',field});
     }}),{code:expected.includes('cli')?'MOCK_CLI':'BUDGET_EXHAUSTED'});
     assert.deepEqual(visited,expected);
+  }
+});
+
+test('AGY packs 4–5 references into three ImagePaths without changing mask order or API fallback', {timeout:90000}, async t=>{
+  useTestVault(t);
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'mg-agy-reference-'));
+  const old=process.env.MORPHOGEM_SETTINGS_FILE;
+  t.after(async()=>{
+    if (old===undefined) delete process.env.MORPHOGEM_SETTINGS_FILE;
+    else process.env.MORPHOGEM_SETTINGS_FILE=old;
+    await fs.rm(root,{recursive:true,force:true,maxRetries:3});
+  });
+  process.env.MORPHOGEM_SETTINGS_FILE=path.join(root,'settings.json');
+  const bin=path.join(root,'agy.mjs');
+  await fs.writeFile(bin,`import fs from 'node:fs/promises';
+    let input=''; for await(const chunk of process.stdin) input+=chunk;
+    const prompt=JSON.parse(input).message.content;
+    const names=JSON.parse(prompt.split('Reference images in order: ')[1].split('].')[0]+']');
+    const root=${JSON.stringify(root)};
+    await fs.writeFile(root+'/sent.json',JSON.stringify({prompt,names}));
+    for(const [i,name] of names.entries()) await fs.copyFile(name,root+'/sent'+i+'.png');
+    const response=await fs.readFile(root+'/stop.txt','utf8').catch(()=>'HTTP 429 Too Many Requests');
+    console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response}}));
+  `);
+  await aiKeys('save',{id:'gemini_image',enabled:true,apiKey:'fake-key',baseUrl:'https://example.invalid'});
+  await fs.writeFile(path.join(root,'agent-cli.json'),JSON.stringify({activeCli:'antigravity',
+    profiles:{antigravity:{path:bin,model:'m'}},images:['cli:antigravity','api:gemini_image']}));
+  const images=[];
+  for(let i=0;i<5;i++) {
+    const pixels=Buffer.alloc(64*32*4);
+    for(let j=0;j<pixels.length;j+=4) pixels.set([20+i*40,90,160,255],j);
+    const png=encodeRgbaPng(64,32,pixels);
+    await fs.writeFile(path.join(root,i+'.png'),png);
+    images.push(png);
+  }
+  let api;
+  t.mock.method(globalThis,'fetch',async(_,opts)=>{
+    api=JSON.parse(opts.body).contents[0].parts;
+    return Response.json({candidates:[{content:{parts:[{inlineData:{data:images[0].toString('base64')}}]}}]});
+  });
+  for(const count of [3,4,5]) {
+    const manifest=path.join(root,'request.json');
+    const references=images.slice(0,count).map((_,i)=>i+'.png');
+    await fs.writeFile(manifest,JSON.stringify({prompt:'Use the numbered masks.',references,output:'out'+count+'.png'}));
+    const attempts=[];
+    const result=await generateImage('configured',manifest,{root,effect:async(kind,send)=>{
+      attempts.push(kind);
+      return (await send()).value;
+    }});
+    assert.deepEqual(attempts,['cli','api']);
+    assert.equal(result.channel,'gemini_image');
+    assert.deepEqual(api.filter(p=>p.inlineData).map(p=>p.inlineData.data),images.slice(0,count).map(b=>b.toString('base64')));
+    const {prompt,names}=JSON.parse(await fs.readFile(path.join(root,'sent.json'),'utf8'));
+    assert.equal(names.length,3);
+    const sent=await Promise.all(names.map((_,i)=>fs.readFile(path.join(root,'sent'+i+'.png'))));
+    assert.deepEqual(sent[0],images[0]);
+    assert.deepEqual(sent[2],images[count-1]);
+    if (count===3) {assert.deepEqual(sent[1],images[1]);continue;}
+    assert.ok(prompt.includes('The last file is Reference '+count));
+    assert.ok(prompt.includes(count===5?'Reference 2, Reference 3, Reference 4':'Reference 2, Reference 3'));
+    const {width,height,rgba}=decodePngToRgba(sent[1]);
+    assert.equal(height,1024);
+    assert.equal(width,(count-2)*1036-12);
+    for(let i=1;i<count-1;i++){
+      const x=(i-1)*1036+512;
+      assert.equal(rgba[(512*width+x)*4],20+i*40);
+      assert.notEqual(rgba[(64*width+x)*4],20+i*40);
+    }
+  }
+  await fs.writeFile(path.join(root,'request.json'),JSON.stringify({prompt:'Use the artwork.',references:['0.png'],output:'stop.png'}));
+  for (const [reason,message] of [
+    ['permission','Permission denied'],
+    ['image_tool','NATIVE_IMAGE_UNAVAILABLE'],
+    ['reference_limit',"Encountered error in tool validation: invalid arguments:\n- at '/ImagePaths': maxItems: got 5, want 3"],
+  ]) {
+    const attempts=[];
+    await fs.writeFile(path.join(root,'stop.txt'),message);
+    await assert.rejects(generateImage('configured',path.join(root,'request.json'),{root,effect:async(kind,send)=>{
+      const {value}=await send();
+      attempts.push([kind,value.reason]);
+      return value;
+    }}),{code:'PROVIDER_UNAVAILABLE'});
+    assert.deepEqual(attempts,[['cli',reason]]);
   }
 });
 

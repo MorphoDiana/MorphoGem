@@ -1,11 +1,10 @@
 // Workshop jobs consume a frozen upload. They never publish into the active .mgem.
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import os from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
 import {createReadStream, createWriteStream} from 'node:fs';
 import {pipeline} from 'node:stream/promises';
-import {sameOrigin} from './server-blender.mjs';
+import {sameOrigin, productionTempRoot} from './server-blender.mjs';
 import {safeDirectory, syncReplace, withProjectTransaction} from './server-project-tx.mjs';
 import {rigHandler} from './workshop-rig.mjs';
 import {unpackProject,checkFBX} from '../public/mgem-project.mjs';
@@ -209,7 +208,7 @@ export function createWorkshopJobs({sessionMgr, planRig, resolveScope, handlers=
     uploads++;
     let tmp;
     try {
-      tmp = await fs.mkdtemp(path.join(os.tmpdir(),'mgem-assembly-'));
+      tmp = await fs.mkdtemp(path.join(productionTempRoot(),'mgem-assembly-'));
       const file = path.join(tmp,'input.mgem');
       await saveUpload(req,file,512*MiB,locale);
       const ready = Promise.withResolvers();
@@ -265,7 +264,7 @@ export function createWorkshopJobs({sessionMgr, planRig, resolveScope, handlers=
     const record = {job,controller:new AbortController()};
     uploads++;
     try {
-      record.tmp = await fs.mkdtemp(path.join(os.tmpdir(),'mgem-workshop-'));
+      record.tmp = await fs.mkdtemp(path.join(productionTempRoot(),'mgem-workshop-'));
       record.inputPath = path.join(record.tmp,'source'+extension);
       job.sourceHash = await saveUpload(req,record.inputPath,handler.maxBytes || 128*MiB,locale);
       await handler.validate?.({job,inputPath:record.inputPath});

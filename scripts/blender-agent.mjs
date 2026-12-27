@@ -1662,7 +1662,8 @@ export async function inspectParts({folder,fbxPath,stage,refs,blender}) {
   const color = views.filter(x => x.interior_px >= 256 && x.color_outlier_pct >= 15)
     .sort((a,b) => b.color_outlier_pct-a.color_outlier_pct);
   const unique = rows => [...new Set(rows.map(r => r.id))].slice(0,6).map(id => rows.find(r => r.id === id));
-  return {partCount:parts.length, measured:views.length,boards,geometry:unique(geometry),color:unique(color)};
+  return {partCount:parts.length, measured:views.length,boards,geometry:unique(geometry),color:unique(color),
+    ...(stage==='clay' && {meshNames:parts.map(p=>p.name).filter(name=>typeof name==='string' && name)})};
 }
 
 async function checkedColoringDraft(draftDir) {
@@ -2157,6 +2158,7 @@ async function runAgentCommand(dir, run, cmd, arg, projectionViews, host) {
       '--python',path.join(root,'lookdev_pipeline.py'),'--','--mode',mode,'--fbx',input,'--stage',renderStage,
       '--ref_views_json',projectionFile,'--views',views.join(','),'--out_dir',folder,
       '--out_fbx',fbxPath,'--resolution',auditResolution(),'--samples','12','--agent_snapshot',
+      ...(cmd==='material' && host.materialSettings ? ['--agent_material',JSON.stringify(host.materialSettings)] : []),
       '--tex_size',!targets && faces > 8000 ? '4096' : '2048',
       ...(targets ? ['--agent_parts',JSON.stringify(targets)] : [])]);
     ({rendered_views:renders,projection} = await load(file('blender_render_manifest.json')));
@@ -2244,6 +2246,7 @@ async function runAgentCommand(dir, run, cmd, arg, projectionViews, host) {
       durationMs: Math.max(0, Date.now() - stepStartedAt),
       ...(gateKey ? {gateKey} : {}),
       stage,faces,topologyStats,score,quality,...coloringDiagnostics,
+      ...(cmd==='material' && host.materialSettings && {materialSettings:host.materialSettings}),
       ...(stages.includes(stage) ? {qualityProtocol, ...(auditRequired ? {auditRequired: true} : {})} : {}),
       ...(evidenceHashes ? {evidenceHashes} : {}),
       missing,warnings,resources,review,reviewHashes,projection,createdBy:run,

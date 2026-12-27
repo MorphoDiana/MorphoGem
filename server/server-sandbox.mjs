@@ -1,8 +1,7 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {isVisionLauncher} from './server-blender.mjs';
+import {isVisionLauncher,productionTempRoot} from './server-blender.mjs';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {fileState,safeDirectory,syncReplace,withProjectTransaction,withTargets} from './server-project-tx.mjs';
@@ -289,11 +288,11 @@ async function supervised(tmp,cmd,{python,timeoutMs=360000,memoryMb=8192,signal,
 }
 
 async function run(opts,generated) {
-  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'mg-isolate-'));
-  const scratch=safeDirectory(path.join(tmp,'task'),true);
-  const inputs=safeDirectory(path.join(tmp,'inputs'),true);
+  const tmp=fs.mkdtempSync(path.join(productionTempRoot(),'mg-isolate-'));
   let quarantine=false;
   try {
+    const scratch=safeDirectory(path.join(tmp,'task'),true);
+    const inputs=safeDirectory(path.join(tmp,'inputs'),true);
     const blender=opts.blender;
     const runner=path.join(tmp,'bootstrap.py');
     const source=opts[validateMesh]?{bytes:Buffer.from(inspectMesh)}:opts.scriptPath && fileState(opts.scriptPath);
@@ -367,7 +366,7 @@ export const runGeneratedScript=options=>run(options,true);
 export async function buildGeneratedMesh({dir,projectDir,scriptPath,blender,python,signal}) {
   const opts={dir,projectDir,blender,python,signal};
   const {files}=await runGeneratedScript({...opts,scriptPath,outputs:['model.fbx','model.blend']});
-  const copy=fs.mkdtempSync(path.join(os.tmpdir(),'mg-verify-'));
+  const copy=fs.mkdtempSync(path.join(productionTempRoot(),'mg-verify-'));
   try {
     const fbx=path.join(copy,'model.fbx');
     fs.writeFileSync(fbx,files['model.fbx']);
@@ -449,7 +448,7 @@ print('MG_EEVEE_OK',flush=True)
 `;
 export async function visionSample(d,passed) {
   guard(isVisionLauncher(d),unavailable);
-  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'mg-vision-'));
+  const tmp=fs.mkdtempSync(path.join(productionTempRoot(),'mg-vision-'));
   const opts={python:d.python,timeoutMs:90000};
   try {
     const runPython=code=>supervised(tmp,['@python','-I','-S','-B','-c',d.bootstrap+code],opts,false);

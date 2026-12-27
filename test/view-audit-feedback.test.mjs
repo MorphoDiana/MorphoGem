@@ -7,8 +7,9 @@ import {randomUUID as uuid} from 'node:crypto';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
 import {productionBudget} from '../public/production-budget.mjs';
 import {recordArtifact} from '../scripts/agent-artifacts.mjs';
-import {stageAuditStatus,viewAuditIssues,writeStageAudit} from '../scripts/agent-quality.mjs';
-import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
+import {stageAuditStatus,viewAuditIssues,viewRepairs,writeStageAudit} from '../scripts/agent-quality.mjs';
+import {auditCheckpoint,viewAuditPrompt,prepareWorkerReferences} from '../scripts/agent-studio-workers.mjs';
+import {encodeRgbaPng,decodePngToRgba} from '../scripts/mask-and-ratio-guides.mjs';
 import {digest} from '../scripts/master-schema.mjs';
 import {agentWorkspace,createMasterBackend} from '../server/server-blender-agent.mjs';
 import {createMasterController} from '../server/server-master-controller.mjs';
@@ -17,13 +18,36 @@ const png=encodeRgbaPng(8,8,Buffer.alloc(256,255));
 const policyDigest=digest('policy'),gateDigest=digest('gate');
 const audit={model:'fixture',track:'cli',passed:false,board:png};
 const veto={passed:false,hardVeto:true,score:null};
+test('part generation and its independent critic receive the same isolated target without a mask',()=>{
+  const part={id:'base',description:'blue plinth',dimensions:[.8,.4,.24],placement:{position:[7,8,9]}};
+  const source={stage:'whole_views',images:{back:'b',top:'t',left:'l',front:'f',right:'r'}};
+  const visual=prepareWorkerReferences({stage:'part_design',part,source,primary:[{}],upstream:[{},{},{},{},{}]});
+  const prompt=visual.prompt('Brief','design');
+  assert.match(prompt,/Reference 2 is the assembled front/);
+  assert.match(prompt,/Reference 4 is the assembled top/);
+  assert.doesNotMatch(prompt,/Reference 6/);
+  for (const stage of ['part_design','part_views']) {
+    const review=viewAuditPrompt({stage,partId:part.id},1,true,null,null,part);
+    for (const text of [prompt,review]) {
+      assert.match(text,/blue plinth/);
+      assert.match(text,/\[0\.8,0\.4,0\.24\]/);
+      assert.doesNotMatch(text,/placement|7,8,9/);
+    }
+    assert.match(review,/Missing neighboring parts are expected/);
+    if (stage==='part_design') {
+      assert.match(review,/ONE isolated design/);
+      assert.doesNotMatch(review,/missing views and mirrored handedness/);
+    }
+    assert.doesNotMatch(viewAuditPrompt({stage,partId:'other'},1,true,null,null,part),/blue plinth/);
+  }
+});
 async function temp(t) {
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-view-audit-'));
   t.after(()=>fs.rm(dir,{recursive:true,force:true,maxRetries:4}));
   return dir;
 }
-async function review(dir,fields) {
-  const receipt={id:uuid(),stage:'whole_views'};
+async function review(dir,fields,images) {
+  const receipt={id:uuid(),stage:'whole_views',...(images && {images})};
   const folder=path.join(dir,receipt.id);
   await fs.mkdir(folder);
   await fs.writeFile(path.join(folder,'receipt.json'),JSON.stringify(receipt));
@@ -33,6 +57,75 @@ async function review(dir,fields) {
   const file=path.join(dir,'audit-'+receipt.id+'.json');
   return {receipt,result,file,record:JSON.parse(await fs.readFile(file,'utf8'))};
 }
+
+const defect={severity:'major',area:'alignment',issue:'[left] [box 0.1,0.2,0.6,0.7] Offset hinge',fix:'Center the hinge.'};
+const repair={role:'left',area:defect.area,issue:defect.issue,fix:defect.fix,box:[0.1,0.2,0.6,0.7]};
+test('whole-view audit pins local boxes and preserves camera and legacy direction-only feedback',async t=>{
+  const dir=await temp(t),images={left:'left.png',front:'front.png',back:'back.png'};
+  const prompt=viewAuditPrompt({stage:'whole_views',images},1,true);
+  assert.match(prompt,/\[left\] \[box 0\.1,0\.2,0\.6,0\.7\]/);
+  assert.match(prompt,/\[camera\]/);
+  const camera={area:'orientation',issue:'[front] [camera] tilted',fix:'Level the camera.'};
+  const legacy={area:'color',issue:'Back too dark',fix:'Match the artwork.'};
+  const defects=[defect,camera,legacy,{...defect,issue:'Uncertain view'}];
+  const {receipt,result,record}=await review(dir,{issues:defects.map(d=>d.area),defects},images);
+  assert.deepEqual(record.viewRepairs,[repair,{...camera,role:'front'},{...legacy,role:'back'}]);
+  assert.deepEqual(viewRepairs([{...defect,issue:'[left] [box 0, .2, 1, .8] crease'}],['left'])[0].box,[0,.2,1,.8]);
+  assert.deepEqual(result.repairs,record.viewRepairs);
+  assert.deepEqual(await stageAuditStatus(dir,receipt,{},policyDigest,gateDigest,record.snapshotDigest),result);
+  assert.deepEqual(await stageAuditStatus(dir,receipt,{},policyDigest,digest('other')),veto);
+});
+
+test('an invalid explicit repair box rejects the review instead of allowing a whole-view edit',async t=>{
+  const dir=await temp(t);
+  for (const issue of [
+    '[left] [box -0.1,0,1,1]', '[left] [box 0,0,1.1,1]', '[left] [box 0.5,0,0.5,1]',
+    '[left] [box 0,0.7,1,0.2]', '[left] [box 0,0,1,1]', '[left] [box 0,NaN,0.6,1]',
+    '[left] [box 0,,0.5,0.7]', '[left] [box 0,0.5,1]', '[left] [box 0,0,0.5,1',
+    '[left] [camera] [box 0,0,0.5,1]', '[left] [box 0,0,0.5,1] [box 0,0,0.3,1]',
+    '[right] [box 0,0,0.5,1]', '[box 0,0,0.5,1]', '[left] '+'x'.repeat(500)+' [box bad]',
+  ]) assert.throws(()=>viewRepairs([{...defect,issue}],['left']),{code:'AUDIT_INVALID'},issue);
+  assert.throws(()=>viewRepairs([{...repair,box:[0,0,0.5,1]}],['left']),{code:'AUDIT_INVALID'});
+  await assert.rejects(review(dir,{issues:['alignment'],defects:[{...defect,issue:'[left] [box bad]'}]},
+    {left:'left.png'}),{code:'AUDIT_INVALID'});
+  assert.ok(!(await fs.readdir(dir)).some(name=>name.startsWith('audit-')));
+});
+
+test('part audit pins local boxes and includes its parent design only within review limits',async t=>{
+  const dir=await temp(t),part={partId:'arm',partName:'Arm'};
+  const designPng=encodeRgbaPng(8,8,Buffer.alloc(256,173));
+  await fs.writeFile(path.join(dir,'design.png'),designPng);
+  await fs.writeFile(path.join(dir,'view.png'),png);
+  const design=await recordArtifact(dir,uuid(),{stage:'part_design',...part,images:{design:'design.png'}});
+  const images=Object.fromEntries(['front','left','right','back'].map(k=>[k,'view.png']));
+  const referenceBlocks=[{type:'image',mimeType:'image/png',data:png.toString('base64')}];
+  for (const [limits,count] of [[{},6],[{maxImages:5},5],[{maxBytes:5*png.length},5]]) {
+    const receipt=await recordArtifact(dir,uuid(),{stage:'part_views',...part,images},{parent:design.id});
+    const result=await auditCheckpoint({dir,settings:{},policyDigest,gateDigest,referenceBlocks,assertCurrent(){},
+      job:{kind:'audit_only',status:'running',epoch:0,sourceId:receipt.id,stage:receipt.stage,partId:part.partId,
+        checkpointDigest:digest(receipt)},
+      capabilities:{protocol:1,model:'fixture',track:'cli',vision:{tested:true,input:'blocks',...limits}},
+      async invoke({prompt,blocks,tools}) {
+        assert.deepEqual(tools,[]);
+        assert.equal(blocks.length,count);
+        assert.equal(blocks[0],referenceBlocks[0]);
+        assert.ok(blocks.slice(-4).every(b=>b.data===png.toString('base64')));
+        assert.match(prompt,/\[left\] \[box /);
+        assert.ok(prompt.includes('image '+(count-3)+' = back'));
+        if (count===6) {
+          assert.match(prompt,/Image 2 is the approved design/);
+          const {rgba}=decodePngToRgba(Buffer.from(blocks[1].data,'base64'));
+          assert.deepEqual([...rgba.slice(0,4)],[199,199,199,255]);
+          assert.deepEqual(await fs.readFile(path.join(dir,'design.png')),designPng);
+        } else assert.doesNotMatch(prompt,/approved design/);
+        return {response:JSON.stringify({role:'audit',summary:'Offset hinge',recommendation:'repair',defects:[defect]})};
+      }});
+    assert.deepEqual(result.repairs,[repair]);
+    assert.deepEqual(await stageAuditStatus(dir,receipt,{},policyDigest,gateDigest,result.auditRef),result);
+    const snapshot=JSON.parse(await fs.readFile(path.join(dir,'review-'+result.auditRef+'.json'),'utf8'));
+    assert.deepEqual(snapshot.viewRepairs,[repair]);
+  }
+});
 
 test('rejected view feedback is an immutable, receipt-, policy- and gate-bound set of codes',async t=>{
   const dir=await temp(t);

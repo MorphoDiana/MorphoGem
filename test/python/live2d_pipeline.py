@@ -2446,6 +2446,9 @@ def test_export_boundaries() -> dict:
 
 def main() -> int:
     _configure_stdio_utf8()
+    # Match the host's canonical staging root for batch arguments and the
+    # absolute paths returned by the CLI, even with a Windows 8.3 TEMP.
+    tempfile.tempdir = str(Path(tempfile.gettempdir()).resolve())
     results = {
         "alignViews": test_align_views(),
         "doctor": {k: v["version"] for k, v in test_doctor().items()},

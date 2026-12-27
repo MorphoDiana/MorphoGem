@@ -53,10 +53,26 @@ test('controlled native events allow private tool retries and reject foreign too
   const end={type:'turn.completed',usage:final.result.usage};
   assert.equal(codex.args[codex.args.indexOf('-i')+1],file);
   assert.equal(codex.args[codex.args.indexOf('code_mode')-1],'--disable');
+  for (const name of ['view_image','image_generation']) {
+    assert.equal(codex.args[codex.args.indexOf(name)-1],'--disable');
+    rejects(codex,{type:'item.completed',item:{type:'tool_call',tool:name}},end);
+  }
   const item=item=>({type:'item.completed',item});
   const exec={id:'item_1',type:'tool_call',tool:'exec'};
   const start={type:'item.started',item:exec};
   codex.parse(json(start,item(call),item(exec),end));
+  const pending={...call,id:'item_2'},wait={id:'item_3',type:'tool_call',tool:'wait'};
+  const yielding=[start,{type:'item.started',item:pending},item(exec)];
+  const slow=[...yielding,item(wait),item(pending),item({...wait,id:'item_4'}),end];
+  for (const event of slow) codex.checkLine(json(event));
+  codex.parse(json(...slow));
+  codex.parse(json(...yielding,{type:'item.started',item:wait},item(pending),item(wait),end));
+  rejects(codex,item(wait),end);
+  rejects(codex,start,item(call),item(exec),item(wait),end);
+  rejects(codex,...yielding,item({...wait,server:'other'}),end);
+  rejects(codex,...yielding,item({...wait,tool:'shell'}),end);
+  rejects(codex,...yielding,item(pending),item(wait),item(wait),end);
+  rejects(invoke('codex','audit'),item(wait),end);
   for (const type of ['command_execution','file_change','web_search']) rejects(codex,start,item({type}),item(exec),end);
   rejects(codex,start,item({...call,server:'other'}),item(exec),end);
   rejects(codex,item({...exec,status:'failed'}),end);

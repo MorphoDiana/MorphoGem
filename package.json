@@ -5,11 +5,11 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/*.test.mjs && node tripo_mcp/test-smoke.mjs",
+    "test": "node --import ./test/setup-temp.mjs --test test/*.test.mjs && node tripo_mcp/test-smoke.mjs",
     "desktop": "npm --prefix desktop start",
     "desktop:smoke": "npm --prefix desktop run smoke",
     "desktop:pack": "npm --prefix desktop run pack:dir",

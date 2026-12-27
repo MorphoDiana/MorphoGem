@@ -77,6 +77,10 @@ test('P0-01 frozen schema, all ten tools and branches agree with strict Ajv2020'
     advance:[{planId:id,maxJobs:1,until:'one_stage',decisionId:id,partIds},{planId:id,maxJobs:2,until:'next_milestone'}],
     pause:[{mode:'drain',reason},{mode:'cancel',reason}],
     revise:[{kind:'bom',parts,baseId:id,dimensions:[1,2,3],reason},{kind:'route',partIds,surfaceType:'organic',reason},
+      {kind:'strategy',partIds,brief:reason,stage:'part_views',reason,baseId:id,
+        viewEdit:{redrawViews:['left'],redrawBoxes:{left:[[.1,.2,.7,.9]]}}},
+      {kind:'strategy',partIds,brief:reason,stage:'clay',reason,baseId:id,
+        geometryEdits:[{operationId:'hinge',meshName:'Hinge',op:'translate',params:{z:-.05}}]},
       {kind:'strategy',partIds,brief:reason,stage:'final',reason},{kind:'inputs',inputDigest:hash,reason}],
     select:[{scope:'part',checkpointId:id,partId:'left',reason},{scope:'root',checkpointId:id,reason}],
     verify:['stage','delivery'].map(scope=>({scope,checkpointId:id,evidenceDigest:hash})),
@@ -241,6 +245,11 @@ test('P0-11 primary/ruler injection, subsequent inspect, lease and image integri
   const scope={role:'scheduler',inputVersion:uuid(),epoch:1};
   const first=createInputTurn(inputs,scope,{vision:{maxImages:1}});
   assert.deepEqual([...first.injected],['main']);
+  assert.equal(first.attachEvidence(first.blocks.slice()),false);
+  assert.equal(first.blocks.length,1);
+  const tight=createInputTurn(inputs,scope,{vision:{maxBytes:png.length*3-1}});
+  assert.equal(tight.attachEvidence([first.blocks[0]]),false);
+  assert.equal(tight.remaining().bytes,png.length-1);
   assert.throws(()=>first.inspect('scale'),{code:'BUDGET_EXHAUSTED'});
   const second=createInputTurn(inputs,{...scope,epoch:2});
   assert.deepEqual([...second.injected],['main','scale']);
@@ -255,6 +264,111 @@ test('P0-11 primary/ruler injection, subsequent inspect, lease and image integri
     assert.throws(()=>store.issue(scope,'main',bad));
   for (let i=0;i<5;i++) second.inspect('other');
   assert.throws(()=>second.inspect('other'),{code:'BUDGET_EXHAUSTED'});
+});
+
+test('a CLI repair receives only the rejected material previews and inspecting them reuses the same image slots',async t=>{
+  const c=await fixture(t,{track:'cli',policy:{autoAdvance:true},checkpointPreviews:async(s,head,store,scope)=>{
+    assert.equal(head.stage,'material');
+    assert.equal(head.id,s.bindings['left:material']);
+    return [store.issue(scope,head.id,png),store.issue(scope,head.id,png)];
+  },executors:{produce:j=>{
+    const result=success(j);
+    if (j.stage==='material') Object.assign(result.head,{passed:false,hardVeto:true});
+    return result;
+  }}});
+  must(await c.call(request('plan',plan({target:'final'}))));
+  const s=await c.wake({},{maxTurns:0});
+  const id=s.bindings['left:material'];
+  assert.ok(id);
+  const rt=createMockAgentRuntime([async function* (turn,responses){
+    yield start;
+    const [text,...blocks]=turn.messages.at(-1).content;
+    const prompt=JSON.parse(text.text);
+    assert.deepEqual(prompt.repairPreviews,[{checkpointId:id,partId:'left',stage:'material',images:[1,2]}]);
+    const status=must(await c.call(request('status',{}),ctx({trusted:true,source:'ui'})));
+    assert.equal(status.productionProgress.reviewingFailure,true);
+    assert.equal(prompt.remaining.images,0);
+    assert.equal(blocks.length,2);
+    const inspect=tool('inspect',{kind:'checkpoint',id,include:['previews','quality']});
+    yield inspect;
+    assert.deepEqual(must(responses.at(-1).result).referencesInPrompt,[1,2]);
+    assert.deepEqual(responses.at(-1).blocks,[]);
+    yield ack(inspect);
+    yield end;
+  }],{track:'cli',vision:{declared:true,tested:true,input:'blocks',mimeTypes:['image/png'],maxImages:2,maxBytes:4096,probeId:null}});
+  await c.runDecisionTurn(rt,ctx({wakeOnly:true}));
+  assert.equal(rt.turns.length,1);
+  assert.equal(must(await c.call(request('status',{}),ctx({trusted:true,source:'ui'}))).productionProgress.reviewingFailure,undefined);
+});
+
+test('a same-turn CLI advance cannot spend two remaining jobs on two repairs that need four',async t=>{
+  const cap={...budget,maxJobs:12};
+  const c=await fixture(t,{track:'cli',budget:cap,policy:{autoAdvance:true},executors:{produce:j=>{
+    const result=success(j);
+    if (j.stage==='material') Object.assign(result.head,{passed:false,hardVeto:true});
+    return result;
+  }}});
+  must(await c.call(request('plan',plan({target:'final',budget:cap,proposedBom:{parts:[part(),part('right')]}}))));
+  const before=await c.wake({},{maxTurns:0});
+  assert.equal(before.meter.used.jobs,10);
+  const rt=createMockAgentRuntime([async function* (turn,responses) {
+    yield start;
+    const revise=tool('revise',{kind:'strategy',stage:'material',partIds:['left','right'],
+      brief:'Correct the finish on both parts.',reason:'Repair finish',expectedRevision:before.revision,idempotencyKey:uuid()});
+    yield revise;
+    const revised=responses.at(-1).result;
+    must(revised);
+    yield ack(revise);
+    const launch=tool('advance',{planId:revised.data.planId,until:'next_milestone',maxJobs:2,
+      expectedRevision:revised.revision,idempotencyKey:uuid()});
+    yield launch;
+    failure(responses.at(-1).result,'BUDGET_EXHAUSTED');
+    yield {...ack(launch),ok:false};
+    yield end;
+  }],{track:'cli'});
+  await c.runDecisionTurn(rt,ctx({wakeOnly:true}));
+  const after=await c.state();
+  assert.equal(after.state,'PAUSED');
+  assert.equal(after.activeOperationId,null);
+  assert.equal(after.meter.used.jobs,10);
+  assert.deepEqual(after.meter.used.attempts,before.meter.used.attempts);
+  assert.ok(after.wakeQueue.every(w=>w.status==='consumed'));
+  const status=must(await c.call(request('status',{}),ctx({trusted:true,source:'ui'})));
+  assert.equal(status.budgetIssue,'task');
+  assert.deepEqual(status.repairJobs,{required:4,remaining:2});
+  assert.equal(status.resumeGate,null);
+});
+
+test('a local preview error before scheduler launch spends no request and leaves no unknown reservation',async t=>{
+  const c=await fixture(t,{track:'cli',modelUpperBound:()=>({tokens:300,costMicros:0}),
+    decisionPreviews:async()=>{throw Object.assign(new Error('rejected preview'),{code:'LINEAGE_INVALID'});}});
+  must(await c.call(request('plan',plan())));
+  const rt=createMockAgentRuntime([],{track:'cli'});
+  const before=await c.state();
+  await assert.rejects(c.runDecisionTurn(rt,ctx()),{code:'LINEAGE_INVALID'});
+  const after=await c.state();
+  assert.equal(rt.turns.length,0);
+  assert.equal(after.meter.used.modelRequests,before.meter.used.modelRequests);
+  assert.deepEqual(after.meter.reserved,before.meter.reserved);
+  assert.deepEqual(after.reservations,before.reservations);
+  assert.deepEqual(after.activity.running,[]);
+});
+
+test('native scheduler inspects injected images without resending them, and can still load a new input',async t=>{
+  const c=await fixture(t,{inputs});
+  const rt=createMockAgentRuntime([async function* (turn,responses) {
+    yield start;
+    for(const [inputId,index] of [['main',1],['scale',2],['other',undefined]]) {
+      const inspect=tool('inspect',{kind:'input',inputId});
+      yield inspect;
+      const {result,blocks}=responses.at(-1);
+      assert.equal(must(result).referenceInPrompt,index);
+      assert.equal(blocks.length,index?0:1);
+      yield ack(inspect);
+    }
+    yield end;
+  }],{track:'cli'});
+  assert.equal((await c.runDecisionTurn(rt,ctx())).type,'end');
 });
 
 test('scheduler receives only the effective modeling settings together with binding instructions',async t=>{
@@ -401,6 +515,74 @@ test('P0-11 four preparations, independent export queue, proposal and two termin
   assert.equal((await c.state()).revision,2);
 });
 
+test('a native CLI exit after a committed action drains the accepted job once and respects gates',async t=>{
+  for (const at of ['advance','plan','gate']) {
+    let ran=0,reported;
+    const c=await fixture(t,{track:'cli',policy:{autoAdvance:true,userRequestedReview:at==='gate'},
+      executors:{produce:async j=>{ran++;return success(j,{views:j.roles.map(role=>({role}))});}}});
+    await c.deliverTrustedEvent(ui(),event('UserMessageReceived',0,{text:'make the views'}));
+    const rt=createMockAgentRuntime([async function* (turn,responses) {
+      yield start;
+      const p=tool('plan',argsOf(request('plan',plan({wholeViews:'required',target:'whole_views'}))));
+      yield p;
+      must(responses.at(-1).result);
+      yield ack(p);
+      if (at==='advance') {
+        const a=tool('advance',argsOf(advance(await c.state())));
+        yield a;
+        must(responses.at(-1).result);
+        yield ack(a);
+        const progress=must(await c.call(request('status',{}),ctx({trusted:true,source:'ui'}))).productionProgress;
+        assert.equal(progress.queuedJobs,1);
+        assert.deepEqual(progress.stages,[]);
+        throw Object.assign(Error('native client exited'),{code:'RUNTIME_INCOMPATIBLE'});
+      }
+      yield {type:'error',code:'PROVIDER_UNAVAILABLE',retryable:false};
+    }],{track:'cli'});
+    const s=await c.wake(rt,{maxTurns:1,onTurn:e=>{
+      reported=e;
+      if (e.type==='error' && !e.committed) throw Error(e.code);
+    }});
+    assert.equal(reported.committed,true);
+    assert.equal(rt.turns.length,1);
+    assert.equal(ran,at==='gate'?0:1);
+    assert.equal(s.meter.used.jobs,ran);
+    assert.equal(Object.keys(s.operations).length,ran);
+    assert.equal(s.activeOperationId,null);
+    assert.equal(s.state,at==='gate'?'WAITING_USER':'DECISION');
+    assert.equal(s.pendingDecision.kind,at==='gate'?'BOM_READY':'WHOLE_VIEWS_READY');
+    assert.equal(s.wakeQueue.some(w=>w.requiresProbe),false);
+  }
+});
+
+for (const code of ['PROVIDER_UNAVAILABLE','INVALID_REQUEST'])
+test('a final build pauses on a text-only response and keeps the decision resumable: '+code,async t=>{
+  let submitted=0;
+  const c=await fixture(t,{track:'cli',policy:{autoAdvance:true},settings:{localOnly:true,concurrency:4,hardSurfaceColoring:'blender'},
+    executors:{produce:async ()=>{submitted++;return {ok:false,code};}}});
+  must(await c.call(request('plan',plan({target:'final',wholeViews:'required'}))));
+  const rt=createMockAgentRuntime([[start,end]],{track:'cli'});
+  const paused=await c.wake(rt,{maxTurns:1});
+  assert.equal(rt.turns.length,1);
+  assert.equal(paused.state,'PAUSED');
+  assert.deepEqual(paused.pendingReasons,[code]);
+  assert.equal(paused.pendingDecision.kind,'BATCH_EXCEPTION');
+  assert.ok(paused.pauseGateId);
+  assert.equal(submitted,1);
+  await c.recover();
+  const s=await c.state();
+  assert.equal(s.state,'PAUSED');
+  assert.equal(s.pendingDecision.decisionId,paused.pendingDecision.decisionId);
+  await c.deliverTrustedEvent(ui(s.epoch),event('UserDecision',s.revision,{option:'resume',scope:'resume',
+    gateId:s.pauseGateId,decisionId:s.pendingDecision.decisionId,evidenceDigest:s.pendingDecision.evidenceDigest,
+    authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'}));
+  const resumed=await c.wake(rt,{maxTurns:0});
+  assert.equal(resumed.state,'DECISION');
+  assert.equal(resumed.pendingDecision.decisionId,s.pendingDecision.decisionId);
+  assert.equal(resumed.wakeQueue.filter(w=>w.status==='pending').length,1);
+  assert.equal(submitted,1);
+});
+
 test('P0-12 gate, untrusted consent, wake dedupe, one consumer and input drift from IDLE',async t=>{
   const c=await fixture(t,{policy:{userRequestedReview:true}});
   const msg=event('UserMessageReceived',0,{text:'先看方案'});
@@ -497,6 +679,102 @@ test('P0-13 one stage, parallel failure closes claims, safe sibling drain and me
   assert.deepEqual(s.pendingDecision.evidence.succeeded,['b']);
   assert.equal(s.wakeQueue.filter(w=>w.status==='pending').length,1);
   await assert.rejects(c.settleJob(b,success(b)),{code:'INVALID_STATE'});
+});
+
+for (const split of [false,true]) test('parallel stale heads wait for every blocked repair in '+(split?'separate turns':'one turn'),async t=>{
+  const c=await fixture(t,{settings:{concurrency:2,hardSurfaceColoring:'blender'},policy:{autoAdvance:true}});
+  must(await c.call(request('plan',plan({target:'final',proposedBom:{parts:['a','b'].map(k=>part(k))}}))));
+  for (let i=0;i<3;i++) {
+    const op=must(await c.call(advance(await c.state()))).operation.operationId;
+    const batch=[await c.claimJob(op),await c.claimJob(op)];
+    for (const j of batch) {
+      const result=success(j,{fingerprint:digest(j.partId),score:55,hardVeto:true});
+      result.head.passed=false;
+      await c.settleJob(j,result);
+    }
+  }
+  const before=await c.state();
+  assert.equal(before.pendingDecision.kind,'STALE');
+  assert.equal(Object.values(before.progress).filter(g=>g.blocked).length,2);
+  const batches=split?[['a'],['b']]:[['a','b']];
+  const runtime=createMockAgentRuntime(batches.map((ids,index)=>async function* (turn,responses) {
+    yield start;
+    const prompt=JSON.parse(turn.messages.at(-1).content[0].text);
+    assert.deepEqual(prompt.failedParts.map(p=>p.partId).sort(),index?['b']:['a','b']);
+    for (const id of ids) {
+      const s=await c.state();
+      const rev=tool('revise',argsOf(request('revise',{kind:'strategy',partIds:[id],stage:'part_design',
+        reason:'Shape',brief:'Repair '+id},s.revision)));
+      yield rev;
+      must(responses.at(-1).result);
+      yield ack(rev);
+      if (id==='a') failure(await c.call(advance(await c.state())),'NO_PROGRESS');
+    }
+    yield end;
+  }));
+  await c.runDecisionTurn(runtime,ctx({wakeOnly:true}));
+  if (split) {
+    const waiting=await c.state();
+    assert.equal(waiting.state,'DECISION');
+    assert.deepEqual(waiting.pendingDecision.affected,['b']);
+    assert.deepEqual(waiting.pendingReasons,['NO_PROGRESS']);
+    assert.equal(waiting.meter.used.jobs,6);
+    assert.equal(waiting.activeOperationId,null);
+    await c.runDecisionTurn(runtime,ctx({wakeOnly:true}));
+  }
+  const revised=await c.state();
+  assert.equal(Object.values(revised.progress).filter(g=>g.blocked).length,0);
+  assert.equal(revised.wakeQueue.filter(w=>w.status==='pending').length,1);
+  assert.equal(revised.meter.used.jobs,6);
+  const next=must(await c.call(advance(revised))).operation.operationId;
+  assert.deepEqual((await c.state()).operations[next].jobs.map(j=>j.partId).sort(),['a','b']);
+});
+
+test('next milestone refills the worker pool across stage boundaries and after exclusive builds',{timeout:15000},async t=>{
+  const active=new Set(),peaks={},calls=[];
+  const barriers=new Map(['part_design','part_views','coloring'].map(k=>[k,Promise.withResolvers()]));
+  const c=await fixture(t,{settings:{concurrency:3,hardSurfaceColoring:'blender'},
+    exclusiveJob:j=>j.stage==='clay',executors:{produce:async(job,{imageSlot})=>{
+      assert.ok(!active.has(imageSlot));
+      active.add(imageSlot);
+      calls.push(job.partId+':'+job.stage);
+      peaks[job.stage]=Math.max(peaks[job.stage]??0,active.size);
+      const barrier=barriers.get(job.stage);
+      if (barrier) {
+        if (active.size===3) barrier.resolve();
+        await barrier.promise;
+      }
+      active.delete(imageSlot);
+      return success(job);
+    }}});
+  must(await c.call(request('plan',plan({target:'coloring',proposedBom:{parts:['a','b','c'].map(id=>part(id))}}))));
+  await runBatch(c,{until:'next_milestone'});
+  assert.deepEqual(peaks,{part_design:3,part_views:3,clay:1,coloring:3});
+  assert.equal(new Set(calls).size,12);
+  const state=await c.state();
+  assert.equal(state.meter.used.jobs,12);
+  assert.equal(state.meter.used.parallel,0);
+  assert.deepEqual(state.reservations,{});
+});
+
+test('a pending sibling reservation defers the next claim without closing the batch or charging an attempt',async t=>{
+  for (const actual of [1,20]) {
+    const calls=[];
+    const c=await fixture(t,{estimateJob:()=>({images:20}),executors:{produce:async job=>{
+      calls.push(job.partId);
+      await new Promise(resolve=>setTimeout(resolve,40));
+      return success(job,{usage:{images:actual}});
+    }}});
+    must(await c.call(request('plan',plan({proposedBom:{parts:[part('a'),part('b')]}}))));
+    await runBatch(c);
+    const s=await c.state();
+    assert.deepEqual(calls,actual===1?['a','b']:['a']);
+    assert.equal(s.meter.used.images,actual*calls.length);
+    assert.equal(s.meter.used.jobs,calls.length);
+    assert.equal(s.meter.used.attempts['b:part_design'],actual===1?1:undefined);
+    assert.deepEqual(s.pendingReasons,actual===1?[]:['BUDGET_EXHAUSTED']);
+    assert.deepEqual(s.reservations,{});
+  }
 });
 
 test('P0-13 missing audit, no duplicate production and budget before each tool continuation/image/retry',async t=>{
@@ -787,6 +1065,139 @@ test('explicit resume retries an unsent whole-view job on the same CLI task with
   assert.equal(ready.meter.used.costMicros,0);
   assert.equal(ready.policy.feeAuthorized,false);
   assert.equal(ready.feeApproval,null);
+});
+
+test('one pinned projection correction runs without a scheduler loop and still needs a new review',async t=>{
+  for (const result of ['pass','veto','unscoped']) {
+    let draft,generated=0,reviewed=0;
+    const c=await fixture(t,{track:'cli',workerTrack:'cli',checkDispatch(){},beforeClaim(s,j) {
+      if (generated && j.kind==='produce') j.reuseViews={id:draft.head.id,digest:draft.head.digest};
+    },policy:{autoAdvance:true},executors:{produce:async job=>{
+      if (++generated===2) assert.equal(job.reuseViews.id,draft.head.id);
+      draft=success(job,{missingAudit:true});
+      return draft;
+    },audit_only:async job=>{
+      assert.equal(job.sourceId,draft.head.id);
+      const pass=++reviewed===2 && result==='pass';
+      return {ok:true,head:{...draft.head,passed:pass},views:job.roles.map(role=>({role})),
+        auditRef:digest(job.jobId),hardVeto:!pass,detail:{quality:{hardVeto:!pass,issues:['alignment'],
+          ...(result!=='unscoped' && {repairViews:['top']})}}};
+    }}});
+    must(await c.call(request('plan',plan({target:'whole_views',wholeViews:'required'}))));
+    const s=await c.wake({},{maxTurns:0});
+    assert.equal(generated,result==='unscoped'?1:2);
+    assert.equal(reviewed,generated);
+    assert.equal(s.pendingDecision.kind,result==='pass'?'WHOLE_VIEWS_READY':'BATCH_EXCEPTION');
+    assert.deepEqual(s.reservations,{});
+  }
+});
+
+test('a partial CLI view set retries one confirmed 503 only with no paid route or uncertain outcomes',async t=>{
+  const stops=['permission','image_tool','reference_limit'];
+  for (const mode of ['recover','again','no_draft','paid','quota','no_image',...stops]) {
+    let calls=0;
+    const c=await fixture(t,{track:'cli',workerTrack:'cli',accountApi:true,checkDispatch(){},beforeClaim(){},
+      imageApiLimitMicros:mode==='paid'?500000:0,policy:{autoAdvance:true},
+      estimateJob:()=>({modelRequests:3,images:3}),executors:{produce:async (job,{effect})=>{
+        if (++calls===2 && mode==='recover') return success(job,{views:job.roles.map(role=>({role}))});
+        await effect('image_cli-1',{images:1,modelRequests:1},async()=>({value:{generated:false,
+          reason:stops.includes(mode)||mode==='quota'?mode:mode==='no_image'?'failed':'503'}}));
+        if (mode!=='no_draft') await effect('draft-views',{},async()=>({value:{
+          sourceId:job.sourceId,images:{front:'raw-front.png'}}}));
+        return {ok:false,code:'PROVIDER_UNAVAILABLE'};
+      }}});
+    must(await c.call(request('plan',plan({target:'whole_views',wholeViews:'required'}))));
+    const s=await c.wake({},{maxTurns:0});
+    assert.equal(calls,['recover','again'].includes(mode)?2:1,mode);
+    assert.equal(s.pendingDecision.kind,mode==='recover'?'WHOLE_VIEWS_READY':'BATCH_EXCEPTION',mode);
+    const paused=mode==='again'||stops.includes(mode);
+    assert.equal(s.state,paused?'PAUSED':'DECISION',mode);
+    assert.deepEqual(s.reservations,{});
+    assert.equal(s.meter.imageApi.usedMicros,0);
+    if (mode!=='recover') {
+      const status=must(await c.call(request('status',{}),ctx({trusted:true,source:'ui'})));
+      assert.equal(status.blockedStages[0]?.imageFailure,[...stops,'quota','no_image'].includes(mode)?mode:'503');
+      if (paused) assert.equal(status.resumeGate?.kind,'resume',mode);
+    }
+  }
+});
+
+test('a refused CLI part image can resume directly, without replaying accepted design or paid and uncertain attempts',async t=>{
+  for (const mode of ['503','reference_limit','paid','partial','no_image']) {
+    const calls=[],sources=[];
+    const stage=mode==='reference_limit'?'part_design':'part_views';
+    const c=await fixture(t,{track:'cli',workerTrack:'cli',accountApi:true,beforeClaim(){},checkDispatch(){},
+      imageApiLimitMicros:mode==='paid'?500000:0,policy:{autoAdvance:true},
+      estimateJob:()=>({modelRequests:3,images:4}),executors:{produce:async (job,{effect})=>{
+        calls.push(job.stage);
+        if (job.stage!==stage) return success(job);
+        sources.push(job.sourceId);
+        if (sources.length>(mode==='503'?2:1)) return success(job);
+        if (mode==='partial') await effect('image_cli-1',{images:1,modelRequests:1},async()=>({value:{generated:true}}));
+        await effect('image_cli-2',{images:1,modelRequests:1},async()=>({value:{generated:false,
+          reason:mode==='reference_limit'?mode:mode==='no_image'?'failed':'503'}}));
+        return {ok:false,code:'PROVIDER_UNAVAILABLE'};
+      }}});
+    must(await c.call(request('plan',plan({target:'part_views'}))));
+    let s=await c.wake({},{maxTurns:0});
+    assert.equal(sources.length,mode==='503'?2:1,mode);
+    if (!['503','reference_limit'].includes(mode)) {
+      assert.equal(s.state,'DECISION',mode);
+      continue;
+    }
+    assert.equal(s.state,'PAUSED',mode);
+    await c.deliverTrustedEvent(ui(),event('UserDecision',s.revision,{option:'resume',scope:'resume',
+      gateId:s.pauseGateId,decisionId:s.pendingDecision.decisionId,evidenceDigest:s.pendingDecision.evidenceDigest,
+      authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'}));
+    s=await c.wake({},{maxTurns:0});
+    assert.equal(sources.length,mode==='503'?3:2,mode);
+    assert.equal(new Set(sources).size,1);
+    assert.deepEqual(calls,mode==='503'?['part_design','part_views','part_views','part_views']:
+      ['part_design','part_design','part_views']);
+    assert.ok(s.heads[s.bindings['left:part_views']].passed);
+    assert.equal(s.meter.imageApi.usedMicros,0);
+    assert.deepEqual(s.reservations,{});
+  }
+});
+
+test('a native view audit timeout retries only the pinned checkpoint once, then waits for explicit resume',async t=>{
+  for (const failures of [1,2]) {
+    let draft,generated=0,reviewed=0;
+    const c=await fixture(t,{track:'cli',workerTrack:'cli',accountApi:true,beforeClaim(){},checkDispatch(){},
+      policy:{autoAdvance:true},estimateJob:()=>({modelRequests:2,images:5,tokens:400,toolCalls:1}),
+      executors:{produce:async job=>{
+        generated++;
+        draft=success(job,{missingAudit:true});
+        return draft;
+      },audit_only:async (job,{effect})=>{
+        assert.equal(job.sourceId,draft.head.id);
+        await effect('review-1',{modelRequests:1,images:2,tokens:200},async()=>{
+          if (++reviewed<=failures) throw Object.assign(Error('timeout'),{code:'TIMEOUT'});
+          return {value:{passed:true},usage:{modelRequests:1,images:2,tokens:11}};
+        });
+        return {ok:true,head:draft.head,views:job.roles.map(role=>({role}))};
+      }}});
+    must(await c.call(request('plan',plan({target:'whole_views',wholeViews:'required'}))));
+    let s=await c.wake({},{maxTurns:0});
+    assert.equal(reviewed,2);
+    if (failures===2) {
+      assert.equal(s.state,'PAUSED');
+      assert.equal(s.audits[draft.head.id],'missing');
+      assert.equal(s.heads[draft.head.id].passed,false);
+      assert.equal(s.branches['root:whole_views'].headId,draft.head.id);
+      assert.deepEqual(s.reservations,{});
+      await c.deliverTrustedEvent(ui(),event('UserDecision',s.revision,{option:'resume',scope:'resume',
+        gateId:s.pauseGateId,decisionId:s.pendingDecision.decisionId,evidenceDigest:s.pendingDecision.evidenceDigest,
+        authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'}));
+      s=await c.wake({},{maxTurns:0});
+    }
+    assert.equal(generated,1);
+    assert.equal(reviewed,failures+1);
+    assert.equal(s.audits[draft.head.id],'passed');
+    assert.equal(s.pendingDecision.kind,'WHOLE_VIEWS_READY');
+    assert.equal(s.meter.used.tokens,200*failures+11);
+    assert.deepEqual(s.reservations,{});
+  }
 });
 
 test('CLI review timeout spends its reservation and a legacy unknown review recovers without resubmitting',async t=>{

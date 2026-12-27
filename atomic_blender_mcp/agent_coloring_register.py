@@ -238,11 +238,63 @@ def buffer_size(ids, normals, depth):
     return ids.shape[0]
 
 
+def _remove_white_fringe(rgba):
+    """Suppress a white matte baked into a narrow, antialiased silhouette."""
+    alpha = rgba[..., 3]
+    if not np.any((alpha > 0) & (alpha < 200)):
+        return rgba.copy()
+    span = min(6, max(2, max(alpha.shape) // 224))
+    out = rgba.copy()
+    # Only follow an increasing alpha ramp into a thick, locally stable
+    # surface. Never sample across a gap or propagate a correction as a donor.
+    for rotation in range(4):
+        src = np.rot90(rgba, rotation)
+        dst = np.rot90(out, rotation)
+        a = src[..., 3]
+        y, x = np.nonzero((a[:, 1:] >= 200) & (a[:, :-1] >= 20) & (a[:, :-1] < 200))
+        x += 1
+        valid = (x >= 2) & (x + span + 3 < a.shape[1])
+        y, x = y[valid], x[valid]
+        valid = (a[y, x-2] < a[y, x-1]) & (a[y, x-2] > 0)
+        for k in range(1, span + 4):
+            valid &= a[y, x+k] >= 245
+        y, x = y[valid], x[valid]
+        if not x.size:
+            continue
+
+        def sample(offset):
+            return src[y, x+offset, :3].astype(np.float32)
+
+        base = sample(span+2)
+        white = 255. - base
+        norm = np.maximum((white*white).sum(axis=1), 1.)
+
+        def matte(rgb):
+            delta = rgb - base
+            t = (delta * white).sum(axis=1) / norm
+            error = np.abs(delta - white*t[:, None]).max(axis=1)
+            return t, error
+
+        t, err = matte(sample(0))
+        outer, _ = matte(sample(-1))
+        second, second_error = matte(sample(1))
+        inner, _ = matte(sample(2))
+        valid = (white.max(axis=1) >= 80) & (t > .14) & (t < .8) & (err <= 18)
+        valid &= (outer >= t - .04) & (inner < t - .07)
+        valid &= (second >= .06) & (second < t + .02) & (second_error <= 18)
+        valid &= (np.abs(base - sample(span+3)).max(axis=1) <= 16)
+        for k in range(span):
+            fraction, err = matte(sample(k))
+            valid &= (fraction >= .05) & (fraction <= t + .04) & (err <= 18)
+            dst[y[valid], x[valid]+k, :3] = base[valid]
+    return out
+
+
 def register_view(rgba, ids, normals, depth, clay=None):
     size = buffer_size(ids, normals, depth)
     scale = size / 512.
     valid = ids > 0
-    rgba = _prepare_projection_rgba(rgba).copy()
+    rgba = _remove_white_fringe(_prepare_projection_rgba(rgba))
     rgba[rgba[..., 3] < 200] = 0
     # Premultiplication keeps the white matte out of subpixel edge colors.
     premul = rgba.astype(np.float32)

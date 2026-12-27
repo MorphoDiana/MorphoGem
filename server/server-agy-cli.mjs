@@ -3,11 +3,10 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import {tmpdir} from 'node:os';
 import {spawn, execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
-import {sameOrigin, atomicWrite, readSystemSettings,productionHealth} from './server-blender.mjs';
+import {sameOrigin, atomicWrite, readSystemSettings, productionHealth, productionTempRoot} from './server-blender.mjs';
 import {unpackProject} from '../public/mgem-project.mjs';
 import {projectSettings} from '../public/agent-model-settings.mjs';
 import {bindingContext,withProjectTransaction} from './server-project-tx.mjs';
@@ -626,7 +625,8 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     check(a);
     guard(w.projectId===projectId,'SCOPE_DENIED');
     taskId=saved?.taskId??crypto.randomUUID();
-    if (automatic) guard(w.images.some(row=>row.primary && row.role==='source_image'),'VISION_REQUIRED');
+    const hasArtwork=w.images.some(row=>row.primary && row.role==='source_image');
+    if (automatic) guard(hasArtwork,'VISION_REQUIRED');
     const budget=structuredClone(saved?.meter.limit??(automatic?productionBudget(automatic):create?.budget??defaultBudget));
     if (!saved && !create?.budget) {
       budget.maxAttemptsPerStage=w.settings.maxIterations;
@@ -639,10 +639,11 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     // Preserve the earlier manual protocol for clients explicitly requesting
     // BOM approval or analysis. Regular Master chat delegates production.
     const delegate=create?.confirmBeforeProduction!==true && create?.intent!=='analysis_only';
+    const wholeRoles=w.wholeBottom?[...wholeViewOrder,'bottom']:wholeViewOrder;
     const policy=saved?.policy??(automatic?{
-      automaticProduction:true,confirmEachStage,deliveryAuthorized:!confirmEachStage,allowExport:true,allowVetoed:false,intent:'production',
+      automaticProduction:true,requiredWholeRoles:wholeRoles,confirmEachStage,deliveryAuthorized:!confirmEachStage,allowExport:true,allowVetoed:false,intent:'production',
       feeAuthorized:budget.maxCostMicros>0 || budget.maxTripoCalls>0,confirmBeforeProduction:false,allowSkip:false,
-    }:{allowExport:true,allowVetoed:true,autoAdvance:delegate,confirmEachStage,
+    }:{allowExport:true,allowVetoed:true,autoAdvance:delegate,confirmEachStage,...(delegate && hasArtwork && {requiredWholeRoles:wholeRoles}),
       deliveryAuthorized:delegate && !confirmEachStage,confirmBeforeProduction:create?.confirmBeforeProduction===true,
       feeAuthorized:create?.feeAuthorized??(api && budget.maxCostMicros>0),intent:create?.intent??'production'});
     const automaticRun=policy.automaticProduction===true && (policy.deliveryAuthorized===true || policy.confirmEachStage===true) && !saved?.forkScope;
@@ -662,6 +663,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const partMasks=limit=>latest.images.filter(i=>i.role==='mask_ref').slice(0,limit)
       .map(i=>({block:imageBlock(i.data,'builder'),legend:i.instruction.slice(0,2000)}));
     const managedWorker=managed && !!runtime;
+    let healthWarmup;
     // The explicit image authorization is local to this new task. In
     // particular it cannot enable paid Master, builder or reviewer calls.
     const imageApiLimitMicros=saved?saved.meter.imageApi?.limitMicros:
@@ -680,7 +682,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const controller=createMasterController({...ctx,...backend,skillStore,requireUserDelivery:!policy.deliveryAuthorized || !!policy.confirmEachStage,
       queryEffect:options.queryEffect??(options.callTripo && (e=>options.callTripo('query_effect',
         {effectId:e.effectId,createdOpId:e.createdOpId,step:e.step}))),proportionSpec:w.proportionSpec,assetCategory:w.assetCategory,
-      wholeRoles:w.wholeBottom?[...wholeViewOrder,'bottom']:wholeViewOrder,
+      wholeRoles:policy.requiredWholeRoles??wholeRoles,
       ...(managedWorker && {accountApi:true,workerTrack:tracks.worker.track,prepareTicket:(job,s)=>{
         if(job.partId) job.part=s.bom.parts.find(p=>p.id===job.partId);
         if(job.stage==='coloring' && job.refineFrom && s.forkScope?.sequence[0]==='coloring') {
@@ -713,6 +715,13 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
             try { guard((await audit.capabilities()).vision.tested,'VISION_REQUIRED'); }
             finally { await audit.close(); }
           }
+          // The first Blender sample can take tens of seconds. Let it run
+          // alongside planning, then revalidate the live runtime fingerprint
+          // at dispatch, including when the warm-up failed.
+          if (healthWarmup) {
+            await healthWarmup;
+            healthWarmup=undefined;
+          }
           const health=await productionHealth();
           summary.isolationLevel=health.isolationLevel;
           guard(health.productionReady,health.code);
@@ -744,6 +753,8 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         await controller.changeColoring(w.settings.hardSurfaceColoring);
     }
     const task={...ctx,profileId,controller,summary,runtime,async refresh(){latest=await agentWorkspace(a.path);check(a);return latest;}};
+    if (automatic && managedWorker && !options.executors)
+      task.prepareProduction=()=>{healthWarmup??=productionHealth().catch(()=>undefined);};
     tasks.set(key(a)+taskId,task);
     if (!current.has(key(a)) || !saved) current.set(key(a),taskId);
     if (saved) {
@@ -864,6 +875,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       Object.assign(event,{partIds,reason,sequence,budget:body.budget??defaultBudget});
     }
     const result=await controller.deliverTrustedEvent(ctxFor(task,s),event);
+    if (body.autoProduction && !result.replayed) task.prepareProduction?.();
     const target=fork?await open(a,result.taskId):task;
     if (fork && !result.replayed) current.set(key(a),result.taskId);
     if (auto && !result.replayed) kick(target);
@@ -1388,7 +1400,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
 
     const originUrl = typeof getServerOrigin === 'function' ? String(getServerOrigin() || '').trim() : '';
     const childEnv = agent ? agentEnvironment(agent,process.env) : {...process.env};
-    const imageTurn = useImages ? path.join(tmpdir(),`mg-turn-${crypto.randomUUID()}`) : null;
+    const imageTurn = useImages ? path.join(productionTempRoot(),`mg-turn-${crypto.randomUUID()}`) : null;
     if (imageTurn) {
       childEnv.MORPHOGEM_IMAGE_TURN = imageTurn;
       childEnv.MORPHOGEM_IMAGE_ROOT = projectDir;
@@ -1900,7 +1912,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
     }
     let resumeTask;
     if (resuming) {
-      resumeTask=await masterHost.open(active,resumeTaskId);
+      resumeTask=await masterHost.open(active,resumeTaskId,undefined,true);
       guard(resumeTask?.projectId===active.id && resumeTask.taskId===resumeTaskId,'SCOPE_DENIED');
       const state=await resumeTask.controller.ledger.state();
       assertRunCurrent(masterRun);
@@ -2036,13 +2048,23 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
             if (batch && [...batch.plans.values()].some(p=>p.sequence[0]?.startsWith('tripo_')))
               await ensureTripoReady({callTripo});
           }
-          let logStart=masterSession.logs.length;
-          let settled=await masterHost.start(task,{maxTurns:clampedMaxRounds,
+          let logStart=masterSession.logs.length,awaitingProbe=false;
+          let settled=await masterHost.start(task,{maxTurns:clampedMaxRounds,resumeProbe:resuming,
             messages:[{role:'user',content:[{type:'text',text:masterSession.lastPrompt}]}],
             onTurn:end=>{
               assertRunCurrent(masterRun);
               masterSession.turnCount++;
               masterRun.goalRound=++goalRoundsRan;
+              if (end.type==='error' && end.committed) {
+                appendSessionLog('master',{kind:'system',text:locale==='en'?
+                  'The CLI stopped after the host accepted the action. MorphoGem will continue from the saved task.':
+                  'CLI 在操作确认后中断，MorphoGem 将从已保存的任务继续。'});
+                return;
+              }
+              if (end.type==='error' && end.code==='RUNTIME_INCOMPATIBLE' && end.awaitingProbe) {
+                awaitingProbe=true;
+                return;
+              }
               if(end.type==='error') guard(false,end.code);
               const reply=masterSession.lastResponse=trimText(end.result?.text||'');
               if (reply.trim() && !masterSession.logs.slice(logStart).some(e=>e.kind==='text' && e.text===reply))
@@ -2071,12 +2093,15 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
             }
           }
           goalStatus=(settled.state==='COMPLETED' && Boolean(settled.published?.digest))?'completed':
-            ['WAITING_USER','PAUSING','PAUSED'].includes(settled.state)?'waiting_user':exported?'exported':!task.runtime?'runtime_incompatible':
+            ['WAITING_USER','PAUSING','PAUSED'].includes(settled.state)?'waiting_user':exported?'exported':
+            !task.runtime || awaitingProbe?'runtime_incompatible':
             !isGoal?'single_turn':!continuous && goalRoundsRan>=clampedMaxRounds?'max_rounds':'stalled';
-          if (!task.runtime && goalStatus==='runtime_incompatible') {
+          if (goalStatus==='runtime_incompatible') {
             const untested=task.summary.capabilityStatus==='untested';
             const reason=task.summary.reason||'Unverified CLI role';
-            masterSession.lastError=locale==='en'?
+            masterSession.lastError=awaitingProbe?(locale==='en'?
+              'RUNTIME_INCOMPATIBLE · The CLI stopped before planning. Probe and continue to resume the original request.':
+              'RUNTIME_INCOMPATIBLE · CLI 在制订计划前中断。请点击「一键实测并继续」恢复原指令。'):locale==='en'?
               (untested?'The private CLI MCP handshake has not been tested.':'CLI role disabled ('+reason+').')+
               ' Run the MCP test in the chat panel or CLI · API Keys.':
               (untested?'尚未完成 CLI 私有 MCP 握手体检。':'CLI 角色已禁用（'+reason+'）。')+

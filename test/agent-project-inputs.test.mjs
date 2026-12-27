@@ -185,6 +185,13 @@ async function exercise() {
   const starts=[];
   const openDialog=loadOptions=>showProductionDialog({get:()=>({project,files}),saveInput:canvas.saveAgentInput,loadOptions,
     pending:canvas.agentInputPending,start:options=>starts.push(options),toast:m=>messages.push(m)});
+  function checkViewRequirements(form,locale) {
+    const expected=locale==='en'?
+      ['5 views (6 with the bottom view)','each non-mirrored part requires 4 views','must pass geometry checks and independent review before modeling']:
+      ['整机需 5 个视图（选 6 视图时含底视图）','每个非镜像部件需 4 个视图','通过几何检查和独立审核后才开始建模'];
+    const text=form.innerText;
+    for (const phrase of expected) check(text.includes(phrase),'missing view requirement: '+phrase);
+  }
   openDialog();
   const form=q('#autoProductionDialog form'),submit=form.querySelector('[type=submit]');
   const [refUpload,maskUpload]=form.querySelectorAll('[type=file]');
@@ -192,8 +199,9 @@ async function exercise() {
   check(!confirmEachStage.checked && submit.disabled && jobs.value==='256' && minutes.value==='180' && usd.value==='0' && tripo.value==='0',
     'automatic defaults and required main reference');
   check(continuous.checked && jobs.disabled && minutes.disabled && !jobs.offsetWidth && !minutes.offsetWidth &&
-    !usd.disabled && !tripo.disabled && form.querySelector('.auto-hint').textContent.includes('Independent review'),
-    'continuous builds keep spending controls and independent review');
+    !usd.disabled && !tripo.disabled && form.querySelector('.auto-hint').textContent.includes('Spending and Tripo call limits'),
+    'continuous builds keep spending controls');
+  checkViewRequirements(form,'en');
   async function addFile(field,name) {
     const dt=new DataTransfer();
     dt.items.add(new File([maskFile],name,{type:'image/png'}));
@@ -229,6 +237,7 @@ async function exercise() {
   await addFile(refUpload,'art-new.png');
   continuous.click();
   check(!jobs.disabled && !minutes.disabled && jobs.offsetWidth && minutes.offsetWidth,'show optional limits');
+  checkViewRequirements(form,'en');
   jobs.value='320';
   minutes.value='120';
   continuous.click();
@@ -272,8 +281,10 @@ async function exercise() {
   second.querySelector('[data-image-calls="5"]').click();
   check(imageUsd.valueAsNumber===2.5 && hint().includes('5 次') && second.elements.usd.value==='0','five-call shortcut only affects images');
   check(second.elements.continuous.checked && second.textContent.includes('不限制作次数和运行时间') &&
-    second.querySelector('.auto-hint').textContent.includes('仍需独立审核'),'new builds default to continuous mode');
+    second.querySelector('.auto-hint').textContent.includes('费用和 Tripo 调用上限仍然有效'),'new builds default to continuous mode');
+  checkViewRequirements(second,'zh-CN');
   second.elements.continuous.click();
+  checkViewRequirements(second,'zh-CN');
   second.elements.jobs.value='';
   second.elements.minutes.value='90';
   second.elements.continuous.click();

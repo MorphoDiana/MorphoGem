@@ -68,6 +68,19 @@ class CompletionTests(unittest.TestCase):
         rotated = complete_atlas(*(a.swapaxes(0, 1) for a in self.args()))
         np.testing.assert_allclose(rotated[68, 48], out[48, 68], atol=1)
 
+    def test_isolated_line_in_plain_paint_does_not_tile_over_hidden_faces(self):
+        self.ids[2:58, 3:138] = 1
+        self.seen[:] = self.ids == 1
+        self.rgb[self.seen] = [9, 147, 132]
+        self.rgb[4, 3:138] += 22
+        self.ids[65:95, 3:65] = 1
+        self.ids[65:95, 73:138] = 1
+        self.down[65:95, 73:138] = True
+        out = complete_atlas(*self.args())
+        np.testing.assert_array_equal(out[self.seen], self.rgb[self.seen])
+        self.assertTrue(np.all(out[65:95, 3:65] == [9, 147, 132]))
+        self.assertTrue(np.all(out[65:95, 73:138] == [7, 115, 103]))
+
     def test_hidden_island_lower_trim_texture_and_subprocess(self):
         self.ids[2:50, 5:65] = 1
         self.seen[:] = self.ids == 1
