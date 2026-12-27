@@ -6,6 +6,8 @@ import os from 'node:os';
 import {createServer} from 'node:http';
 import {aiKeys} from '../server/server-ai-keys.mjs';
 import {capacityError,generateImage,productionImageChannel} from '../scripts/agent-image.mjs';
+import {generateWholeViews} from '../scripts/whole-view-sequence.mjs';
+import {wholeViewOrder} from '../public/production-budget.mjs';
 import {useTestVault} from './agent-key-flow.test.mjs?fixture';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 
@@ -74,7 +76,7 @@ test('production image preflight checks the configured order and cancellation st
     settled.push([value.channel,value.reason]);
     return value;
   }};
-  await assert.rejects(generateImage('configured',manifest,metered),/failed: 429/);
+  await assert.rejects(generateImage('configured',manifest,metered),{code:'PROVIDER_UNAVAILABLE',message:/failed: 429/});
   assert.deepEqual(attempts,['api','api','api']);
   assert.deepEqual(settled,[['openai_image','503'],['openai_image','429'],['gemini_image','429']]);
   await configure(['api:openai_image']);
@@ -84,7 +86,71 @@ test('production image preflight checks the configured order and cancellation st
   await assert.rejects(generateImage('configured',manifest,{root:dir,effect:async()=>{
     throw Object.assign(Error('APPROVAL_REQUIRED'),{code:'APPROVAL_REQUIRED'});
   }}),{code:'APPROVAL_REQUIRED'});
+
+  for (const [routes,field,expected] of [
+    [['api:gemini_image','api:openai_image','cli:codex'],'image_api',['api','cli']],
+    [['api:gemini_image','api:openai_image'],'image_api',['api']],
+    [['api:gemini_image','cli:codex'],'image_attempts',['api']]
+  ]) {
+    await configure(routes);
+    const visited=[];
+    await assert.rejects(generateImage('configured',manifest,{root:dir,effect:async kind=>{
+      visited.push(kind);
+      if (kind==='cli') throw Object.assign(Error('mock CLI'),{code:'MOCK_CLI'});
+      throw Object.assign(Error('pre-send'),{code:'BUDGET_EXHAUSTED',field});
+    }}),{code:expected.includes('cli')?'MOCK_CLI':'BUDGET_EXHAUSTED'});
+    assert.deepEqual(visited,expected);
+  }
 });
+
+test('configured Gemini requests send only the original and the checked front in parallel',
+  {timeout:60000},async t=>{
+    const root=await fs.mkdtemp(path.join(os.tmpdir(),'mg-gemini-views-'));
+    const old=process.env.MORPHOGEM_SETTINGS_FILE;
+    t.after(async()=>{
+      if (old===undefined) delete process.env.MORPHOGEM_SETTINGS_FILE;
+      else process.env.MORPHOGEM_SETTINGS_FILE=old;
+      await fs.rm(root,{recursive:true,force:true,maxRetries:3});
+    });
+    process.env.MORPHOGEM_SETTINGS_FILE=path.join(root,'settings.json');
+    useTestVault(t);
+    const model='gemini-nano-banana-3';
+    await aiKeys('save',{id:'gemini_image',model,enabled:true,apiKey:'fake-key',baseUrl:'https://example.invalid'});
+    await fs.writeFile(path.join(root,'agent-cli.json'),JSON.stringify({images:['api:gemini_image']}));
+    const image=color=>encodeRgbaPng(64,64,Buffer.from(Array.from({length:64*64},()=>[color,90,160,255]).flat()));
+    const original=image(25),answer=image(160).toString('base64');
+    await fs.writeFile(path.join(root,'original.png'),original);
+    let approved,requests=0;
+    const barrier=Promise.withResolvers(),sent=[];
+    t.mock.method(globalThis,'fetch',async(url,{body})=>{
+      const parts=JSON.parse(body).contents[0].parts;
+      sent.push({url,role:parts.at(-1).text,refs:parts.slice(0,-1).map(p=>p.inlineData.data),approved});
+      if (++requests===5) barrier.resolve();
+      if (requests>1) await barrier.promise;
+      return Response.json({candidates:[{content:{parts:[{inlineData:{data:answer}}]}}]});
+    });
+    const roles=wholeViewOrder,job={jobId:crypto.randomUUID(),epoch:0,roles,viewConcurrency:4};
+    await generateWholeViews({job,folder:root,artwork:'original.png',visual:{prompt:(_,role)=>role},input:{},
+      check(){},generate:(id,file)=>generateImage(id,file,{root}),
+      async inspect(role,frame) {
+        assert.equal(role,'front');
+        approved=(await fs.readFile(path.join(root,frame.file))).toString('base64');
+      },
+      async measure(_,frames) {
+        return {images:frames,gate:{whole_views:true,closure_verified:true,closure_error_pct:0,needs_view_repair:false,
+          trusted_geometry_views:roles,views:Object.fromEntries(roles.map(r=>[r,{geometry:'trusted'}]))}};
+      }});
+    assert.equal(requests,5);
+    assert.equal(sent[0].role,'front');
+    assert.deepEqual(new Set(sent.map(r=>r.role)),new Set(roles));
+    const src=original.toString('base64');
+    assert.notEqual(src,approved);
+    for (const item of sent) {
+      assert.ok(item.url.endsWith('/models/'+model+':generateContent'));
+      assert.deepEqual(item.refs,item.role==='front'?[src]:[src,approved]);
+      if (item.role!=='front') assert.equal(item.approved,approved);
+    }
+  });
 
 test('image process uses CLI login first, then at most one matching configured image API',async t=>{
   const dir = await fs.mkdtemp(path.join(os.tmpdir(),'mg-image-test-'));

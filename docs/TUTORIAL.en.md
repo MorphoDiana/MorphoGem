@@ -74,14 +74,17 @@ For 2D skeletal animation, select **Spine → Load lanternfish example → Gener
 
    During part design and multi-view generation, the image provider receives the mask as a segmentation reference. If a save fails, choose the image again or click **Remove** to clear the optional mask. Check the previews before starting.
 
-3. Check the model, plugin and image routes. **No limit on production attempts or runtime** is selected by default. You can pause anytime. Clear the checkbox to set job and time limits. Metered charges and Tripo calls both default to zero. With zero Tripo calls, Blender models and colors every part locally. Set a separate Tripo allowance to permit uploads of images or models and use of Tripo credits.
-4. Click **Start automatic build** to authorize this task. The Master plans the parts, generates views, builds, colors and assembles the model, and runs independent reviews. Once verification passes, the host saves the result to the current `.mgem`. Check **Progress flow** and the assistant for updates or decisions that need your attention.
+3. Check the model, plugin and image routes. **No limit on production attempts or runtime** is selected by default. You can pause anytime. Clear the checkbox to set job and time limits. Both spending limits and Tripo calls default to zero. With zero Tripo calls, Blender models and colors every part locally. Set a separate Tripo allowance to permit uploads of images or models and use of Tripo credits.
+4. To use an image API, select **Authorize image API for this task** and enter an **Image limit (USD)** or choose 5 calls ($2.50) or 10 calls ($5.00). Each new build requires your authorization even when an API is first in the image order. Master, Worker and review routes stay unchanged. Existing tasks keep their original authorization.
+5. Click **Start automatic build** to authorize this task. The Master plans the parts, generates views, builds, colors and assembles the model, and runs independent reviews. Once verification passes, the host saves the result to the current `.mgem`. Check **Progress flow** and the assistant for updates or decisions that need your attention.
 
-When a whole view needs correction, the Master uses the original artwork and the previous draft of that view to address the review findings. Automatic retries pause if three consecutive production rounds end with a rejected draft of the same view. Check the issues in the assistant, then choose **Resume and retry** to continue the same task.
+Once the front view passes review, the remaining views are generated in parallel using the original artwork and the approved front. The app checks geometry locally before an independent reviewer examines the complete set.
+
+When the inputs and strategy are unchanged, the Master can reuse the brief within the same task and repair the affected views using their previous drafts. Automatic retries pause if three consecutive production rounds end with a rejected draft of the same view. Check the issues in the assistant, then choose **Resume and retry** to continue the same task.
 
 **Choosing a budget**
 
-At USD 0, automatic builds can only generate images with an explicitly configured CLI. Add Codex or agy to the image generation order first. Paid APIs need an available budget. The app reserves and counts USD 0.50 per image API request. Each independent Tripo production job needs six calls available for reservation.
+Each image API request reserves USD 0.50, including retries. The image budget and other spending are separate and share the global cap. Without authorization or sufficient funds, the app uses only explicitly configured image CLIs. Add Codex or agy to the image generation order first. Each independent Tripo production job needs six calls available for reservation.
 
 The USD cap covers charges the app can meter. Even with both USD and Tripo set to zero, a configured CLI may send images to an external service and use subscription allowances. Check actual charges and platform credits separately.
 

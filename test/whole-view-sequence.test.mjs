@@ -70,58 +70,121 @@ test('whole builder schema and full BOM agree on CLI/API, including optional und
   }
 });
 
-test('no rejected front reaches any downstream manifest, including the five-reference cap',async t=>{
+test('only the approved front and artwork are shared with independently generated views',async t=>{
   const folder=await tmp(t),job=jobFor({roles:[...roles,'bottom']});
-  const {requests,checked}=await run(folder,job,{reject:(_,n)=>n===1?defect.fix:null});
-  assert.deepEqual(checked.map(row=>row[0]),['front',...job.roles]);
-  const outputs=['raw-front-v2.png','raw-left.png','raw-top.png','raw-back.png','raw-right.png','raw-bottom.png'];
-  assert.deepEqual(requests.map(r=>r.output),['raw-front.png',...outputs]);
-  for (const [i,{references,prompt}] of requests.slice(1).entries()) {
-    assert.deepEqual(references,['ref0.png',...(i?outputs.slice(0,Math.min(4,i)):['raw-front.png'])]);
-    assert.equal(prompt.includes('Edit Reference 2 as the working front view'),i===0);
-    assert.ok(prompt.includes('composition_'+job.roles[i]));
+  const {requests,checked,images}=await run(folder,job,{reject:(_,n)=>n===1?defect.fix:null});
+  assert.deepEqual(checked,[['front','raw-front.png',[]],['front','raw-front-v2.png',[]]]);
+  assert.deepEqual(requests[0].references,['ref0.png']);
+  assert.deepEqual(requests[1].references,['ref0.png','raw-front.png']);
+  assert.match(requests[1].prompt,/Edit Reference 2 as the working front view/);
+  assert.ok(requests[1].prompt.includes(defect.fix));
+  assert.deepEqual(Object.keys(images),job.roles);
+  assert.equal(requests.length,job.roles.length+1);
+  for (const role of job.roles.slice(1)) {
+    const {references,prompt}=requests.find(r=>r.output==='raw-'+role+'.png');
+    assert.deepEqual(references,['ref0.png','raw-front-v2.png']);
+    assert.ok(prompt.includes('composition_'+role));
     assert.equal(prompt.match(/composition_/g).length,1);
     assert.ok(prompt.includes('mount_14') && prompt.includes('#FFFFFF'));
-    assert.doesNotMatch(prompt,/mid-grey/);
-    assert.equal(prompt.includes(defect.fix),i===0);
+    assert.doesNotMatch(prompt,/mid-grey|previous draft/);
+    assert.ok(!prompt.includes(defect.fix));
   }
-  assert.equal(checked.at(-1)[2].length,5);
 });
 
-test('repairs stay within five references and use the same view without dropping an independent axis',async t=>{
+test('front approval gates concurrent requests and completion order does not affect output order',{timeout:6000},async t=>{
+  for (const limit of [1,2,4]) {
+    const folder=await tmp(t),job=jobFor({viewConcurrency:limit});
+    let approved=false,active=0,peak=0;
+    const barrier=Promise.withResolvers();
+    const {images}=await run(folder,job,{
+      inspect:async role=>{assert.equal(role,'front');approved=true;},
+      async generate(_,file) {
+        const r=JSON.parse(await fs.readFile(file));
+        if (r.output!=='raw-front.png') {
+          assert.ok(approved);
+          assert.deepEqual(r.references,['ref0.png','raw-front.png']);
+          peak=Math.max(peak,++active);
+          if (active===limit) barrier.resolve();
+          await barrier.promise;
+          if (r.output==='raw-left.png') await new Promise(resolve=>setTimeout(resolve,20));
+          active--;
+        } else assert.ok(!approved);
+        await fs.writeFile(path.join(folder,r.output),png);
+      }});
+    assert.equal(peak,limit);
+    assert.deepEqual(Object.keys(images),roles);
+  }
+});
+
+for (const code of ['PROVIDER_UNAVAILABLE','BUDGET_EXHAUSTED']) test(
+  'parallel failure drains late images and resumes only the missing direction: '+code,{timeout:6000},async t=>{
+    const dir=await tmp(t),job=jobFor({viewConcurrency:4}),folder=path.join(dir,'refine-'+job.jobId);
+    await fs.mkdir(folder);
+    const state={inputDigest:digest('source'),branches:{'root:whole_views':{jobIds:[job.jobId]}},
+      operations:{op:{jobs:[{...job,status:'failed',errorCode:code}]}},externalEffects:{}};
+    const effect=async(step,upper,send)=>{
+      const {value}=await send();
+      state.externalEffects[step]={step,jobId:job.jobId,status:'settled',sourceId:job.sourceId,
+        inputDigest:state.inputDigest,resultDigest:digest(value)};
+      return value;
+    };
+    const ready=Promise.withResolvers();
+    let started=0;
+    await assert.rejects(run(folder,job,{effect,async generate(_,file) {
+      const {output}=JSON.parse(await fs.readFile(file));
+      if (output!=='raw-front.png') {
+        if (++started===4) ready.resolve();
+        await ready.promise;
+        if (output==='raw-top.png') throw Object.assign(Error(code),{code});
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      await fs.writeFile(path.join(folder,output),png);
+    }}),{code});
+    const next=jobFor({sourceId:job.sourceId}),draft=await reviewedDraft(dir,state,next);
+    assert.deepEqual(Object.keys(draft.images),['front','left','back','right']);
+    const after=path.join(dir,'refine-'+next.jobId);
+    await fs.mkdir(after);
+    const {requests,checked,images}=await run(after,next,{previous:draft});
+    assert.deepEqual(checked,[]);
+    assert.deepEqual(requests.map(r=>r.output),['raw-top.png']);
+    assert.deepEqual(requests[0].references,['ref0.png','reuse-front.png']);
+    assert.deepEqual(Object.keys(images),roles);
+  });
+
+test('right and bottom edits use the two anchors and their own draft only',async t=>{
   for (const target of ['right','bottom']) {
     const folder=await tmp(t),job=jobFor({roles:[...roles,'bottom']});
-    let failed=false;
-    const {requests,checked,images}=await run(folder,job,{reject:role=>{
-      if (role!==target || failed) return null;
-      failed=true;
-      return [{role,area:'orientation',issue:'untrusted error',fix:'Face the sensor forward.'}];
+    const {requests,images}=await run(folder,job,{measure:async(dir,frames,n)=>{
+      const result=await measure(dir,frames);
+      if (!n) Object.assign(result.gate,{needs_view_repair:true,repair_views:[target],
+        repair_notes:{[target]:'Face the sensor forward.'}});
+      return result;
     }});
     const base='raw-'+target+'.png',repaired='raw-'+target+'-v2.png';
     const edit=requests.find(r=>r.output===repaired);
-    assert.deepEqual(edit.references,['ref0.png','raw-front.png','raw-left.png','raw-top.png',base]);
-    assert.match(edit.prompt,/Edit Reference 5/);
-    assert.match(edit.prompt,/Reference 5 .*previous draft/);
+    assert.deepEqual(edit.references,['ref0.png','raw-front.png',base]);
+    assert.match(edit.prompt,/Edit Reference 3/);
+    assert.match(edit.prompt,/Reference 3 .*previous draft/);
     assert.match(edit.prompt,/Face the sensor forward/);
-    assert.doesNotMatch(edit.prompt,/untrusted error|Reference 5 .*approved BACK/);
     assert.equal(images[target],repaired);
-    assert.ok(checked.every(([,file,prior])=>!prior.includes(base) && !prior.includes(file)));
     assert.equal(requests.filter(r=>r.references.includes(base)).length,1);
   }
 });
 
 test('geometry veto repairs the named baseline and rechecks every descendant without repainting them',async t=>{
   const folder=await tmp(t),job=jobFor();
+  const sets=[];
   const {requests,checked}=await run(folder,job,{measure:async (dir,frames,n)=>{
+    sets.push(frames.map(frame=>frame.file));
     const r=await measure(dir,frames);
     if (!n) Object.assign(r.gate,{needs_view_repair:true,repair_views:['left'],repair_notes:{left:'Shorten depth from 2.8 to 2.'}});
     return r;
   }});
-  assert.deepEqual(checked.map(row=>row[0]),[...roles,...roles.slice(1)]);
+  assert.deepEqual(checked.map(row=>row[0]),['front']);
   assert.equal(requests.length,6);
   assert.match(requests.at(-1).prompt,/Shorten depth/);
   assert.deepEqual(requests.at(-1).references,['ref0.png','raw-front.png','raw-left.png']);
-  assert.deepEqual(checked.at(-1)[2],['raw-front.png','raw-left-v2.png','raw-top.png','raw-back.png']);
+  assert.deepEqual(sets[1],['raw-front.png','raw-left-v2.png','raw-top.png','raw-back.png','raw-right.png']);
   const gate=gateFor(roles);
   for(const overrides of [{closure_error_pct:null},{closure_verified:false},{trusted_geometry_views:roles.slice(1)},
     {needs_view_repair:true},{views:{}},{closure_error_pct:25}])
@@ -142,13 +205,13 @@ test('only the vetoed view is generated from a verified prior checkpoint, with t
   const {requests,checked}=await run(folder,job,{previous});
   assert.equal(requests.length,1);
   assert.equal(requests[0].output,'raw-back.png');
-  assert.deepEqual(requests[0].references,['ref0.png','reuse-front.png','reuse-left.png','reuse-top.png','draft-back.png']);
+  assert.deepEqual(requests[0].references,['ref0.png','reuse-front.png','draft-back.png']);
   assert.ok(requests[0].prompt.includes(defect.fix));
-  assert.deepEqual(checked.map(r=>r[0]),roles);
+  assert.deepEqual(checked.map(r=>r[0]),['front']);
 });
 
 for (const mode of ['limited','progress','stall'])
-test('verified single-view rejections: '+mode,async t=>{
+test('local geometry rejections remain resumable: '+mode,async t=>{
   const continuous=mode!=='limited';
   const rejected=mode==='progress'?['left','left','top','top','back','back']:Array(5).fill('left');
   const projectDir=await tmp(t),ctx={taskId:uuid(),projectId:'local',role:'scheduler',epoch:0};
@@ -170,13 +233,17 @@ test('verified single-view rejections: '+mode,async t=>{
       const folder=path.join(projectDir,'refine-'+job.jobId);
       await fs.mkdir(folder);
       const review={capabilities:{model:'fixture',vision:{tested:true}},async invoke(req){
-        const role=roles[req.blocks.length-2],bad=role===rejected[attempts.length-1];
+        assert.equal(req.blocks.length,2);
         seq.push(req.blocks.length);
-        return {response:JSON.stringify({role:'audit',summary:'checked',recommendation:bad?'repair':'accept',
-          defects:bad?[{...defect,area:'orientation',issue:'['+role+'] private error text',fix:'Level the '+role+' camera.'}]:[]})};
+        return {response:JSON.stringify({role:'audit',summary:'checked',recommendation:'accept',defects:[]})};
       }};
       const inspect=wholeInspector({job,taskId:ctx.taskId,review,artwork,effect,source,folder});
-      const {requests}=await run(folder,job,{inspect,previous:job.reviewedDraft});
+      const {requests}=await run(folder,job,{inspect,effect,previous:job.reviewedDraft,measure:async(dir,frames)=>{
+        const result=await measure(dir,frames),role=rejected[attempts.length-1];
+        if (role) Object.assign(result.gate,{needs_view_repair:true,repair_views:[role],
+          repair_notes:{[role]:'Level the '+role+' camera.'}});
+        return result;
+      }});
       prompts.push(...requests);
       return {ok:true,head:{id:uuid(),stage:job.stage,digest:digest(job.jobId),passed:false},missingAudit:true};
     },audit_only:job=>({ok:true,head:{id:job.sourceId,stage:job.stage,passed:true,digest:digest(attempts.at(-1))},
@@ -197,7 +264,7 @@ test('verified single-view rejections: '+mode,async t=>{
     assert.equal((await c.wake({},{maxTurns:0})).state,'PAUSED');
     assert.equal(attempts.length,3);
     const {data}=await call('status',{});
-    assert.deepEqual(data.productionProgress.draftStall,{view:'left',issues:['orientation'],attempts:3});
+    assert.deepEqual(data.productionProgress.draftStall,{view:'left',issues:['alignment'],attempts:3});
     assert.equal(data.budgetIssue,null);
     assert.ok(data.resumeGate);
     const {gateId,decisionId,evidenceDigest}=data.resumeGate;
@@ -216,16 +283,16 @@ test('verified single-view rejections: '+mode,async t=>{
     assert.equal(data.resumeGate,null);
     assert.equal(data.budgetIssue,'stage');
     assert.deepEqual(data.stageBudget,{stage:'whole_views',kind:'produce',partId:null,used:2,limit:2,
-      lastError:'QUALITY_FAILED',view:'left',area:'orientation'});
+      lastError:'QUALITY_FAILED',view:'left',area:'alignment'});
     assert.deepEqual(automaticInstructions({...s,pauseMode:null}).reviewIssues,
-      [{jobId:attempts.at(-1),stage:'whole_views',partId:null,view:'left',issues:['orientation']}]);
+      [{jobId:attempts.at(-1),stage:'whole_views',partId:null,view:'left',issues:['alignment']}]);
     assert.equal(s.meter.used.jobs,2);
     assert.equal(prompts.length,0);
     return;
   }
   assert.equal(s.pendingDecision?.kind,'WHOLE_VIEWS_READY');
   assert.equal(s.meter.used.attempts['root:whole_views:audit'],1);
-  assert.deepEqual(seq.slice(-5),[2,3,4,5,6]);
+  assert.deepEqual(seq,[2]);
   assert.equal(prompts[0].output,'raw-'+rejected.at(-1)+'.png');
   assert.ok(prompts[0].prompt.includes('Level the '+rejected.at(-1)+' camera'));
   assert.doesNotMatch(prompts[0].prompt,/private error text/);
@@ -248,16 +315,15 @@ test('a resumed partial job rechecks only ledger-pinned pixels and carries the f
     operations:{op:{jobs:[{...job,status:'failed',errorCode:'QUALITY_FAILED'}]}},externalEffects:{}};
   const effect=async(step,upper,send)=>{
     const {value}=await send();
-    state.externalEffects[step]={step,jobId:job.jobId,status:'settled',inputDigest:state.inputDigest,resultDigest:digest(value)};
+    state.externalEffects[step]={step,jobId:job.jobId,status:'settled',sourceId:job.sourceId,inputDigest:state.inputDigest,resultDigest:digest(value)};
     return value;
   };
-  const review={capabilities:{model:'fixture',vision:{tested:true}},async invoke({blocks}) {
-    const bad=blocks.length===4;
-    return {response:JSON.stringify({role:'audit',recommendation:bad?'repair':'accept',defects:bad?[{
-      ...defect,issue:'[top] mount_14 off centre',fix:'Centre mount_14 at X=0.'}]:[]})};
+  const review={capabilities:{model:'fixture',vision:{tested:true}},async invoke() {
+    return {response:JSON.stringify({role:'audit',recommendation:'accept',defects:[]})};
   }};
   const inspect=wholeInspector({job,taskId:uuid(),review,artwork,effect,source,folder});
-  await assert.rejects(run(folder,job,{inspect}),{code:'QUALITY_FAILED'});
+  await assert.rejects(run(folder,job,{inspect,effect,measure:async()=>({gate:{
+    needs_view_repair:true,repair_views:['top'],repair_notes:{top:'Centre mount_14 at X=0.'}}})}),{code:'QUALITY_FAILED'});
   // Export operations have no jobs. An approval stopped before dispatch
   // must not hide the last pinned report either.
   const skipped=uuid();
@@ -266,22 +332,21 @@ test('a resumed partial job rechecks only ledger-pinned pixels and carries the f
   state.branches['root:whole_views'].jobIds.push(skipped);
   assert.equal(await reviewedDraft(dir,state,jobFor()),undefined);
   const next=jobFor({sourceId:job.sourceId}),draft=await reviewedDraft(dir,state,next);
-  assert.deepEqual(Object.keys(draft.images),['front','left']);
+  assert.deepEqual(Object.keys(draft.images),['front','left','back','right']);
   assert.deepEqual(draft.repairBase,{role:'top',file:'raw-top.png',sha256:sha256Hex(png)});
   const after=path.join(dir,'refine-'+next.jobId);
   await fs.mkdir(after);
   const {requests,checked}=await run(after,{...next,viewRepairs:draft.defects},{previous:draft});
-  assert.deepEqual(checked.map(x=>x[0]),roles);
-  assert.deepEqual(requests.map(x=>x.output),['raw-top.png','raw-back.png','raw-right.png']);
+  assert.deepEqual(checked,[]);
+  assert.deepEqual(requests.map(x=>x.output),['raw-top.png']);
   assert.match(requests[0].prompt,/Centre mount_14/);
-  assert.deepEqual(requests[0].references,['ref0.png','reuse-front.png','reuse-left.png','draft-top.png']);
-  assert.ok(requests.slice(1).every(r=>!r.references.includes('draft-top.png') && r.references.includes('raw-top.png')));
+  assert.deepEqual(requests[0].references,['ref0.png','reuse-front.png','draft-top.png']);
   const changed=path.join(dir,'refine-'+uuid());
   await fs.mkdir(changed);
   await fs.writeFile(path.join(folder,draft.repairBase.file),encodeRgbaPng(4,4,Buffer.alloc(64,100)));
   await assert.rejects(run(changed,{...next,viewRepairs:draft.defects},{previous:draft}),{code:'ARTIFACT_CORRUPT'});
   assert.ok(!(await fs.readdir(changed)).some(f=>f.startsWith('image-')));
-  await fs.writeFile(path.join(folder,'review-1.json'),'{}');
+  await fs.writeFile(path.join(folder,'draft-views.json'),'{}');
   await assert.rejects(reviewedDraft(dir,state,next),{code:'AUDIT_INVALID'});
 });
 
@@ -294,28 +359,28 @@ test('an interrupted CLI correction reuses only the exact review request and sti
     operations:{op:{jobs:[{...job,status:'failed',errorCode:'PROVIDER_UNAVAILABLE'}]}},externalEffects:{}};
   const effect=async(step,upper,send,{requestDigest})=>{
     const row=state.externalEffects[step]={step,jobId:job.jobId,sourceId:job.sourceId,requestDigest,inputDigest:state.inputDigest};
-    if (step==='review-3') {row.status='failed';throw Error('timeout');}
+    if (step==='review-2') {row.status='failed';throw Error('timeout');}
     const {value}=await send();
     Object.assign(row,{status:'settled',resultDigest:digest(value)});
     return value;
   };
   const review={capabilities:{model:'fixture',vision:{tested:true}},async invoke({blocks}){
-    const bad=blocks.length===3;
-    return {response:JSON.stringify({role:'audit',recommendation:bad?'repair':'accept',
-      defects:bad?[{...defect,issue:'[left] mount_14 above hinge'}]:[]})};
+    assert.equal(blocks.length,2);
+    return {response:JSON.stringify({role:'audit',recommendation:'repair',defects:[defect]})};
   }};
   const inspect=wholeInspector({job,taskId:uuid(),review,artwork,effect,source,folder});
   await assert.rejects(run(folder,job,{inspect}),/timeout/);
   const next=jobFor({sourceId:job.sourceId}),draft=()=>reviewedDraft(dir,state,next);
   const previous=await draft(),after=path.join(dir,'refine-'+next.jobId);
-  assert.deepEqual(previous.images,{front:'raw-front.png',left:'raw-left-v2.png'});
+  assert.deepEqual(previous.images,{front:'raw-front-v2.png'});
   assert.equal(previous.repairBase,undefined);
   await fs.mkdir(after);
   const {requests,checked}=await run(after,{...next,viewRepairs:previous.defects},{previous});
-  assert.deepEqual(checked[1],['left','reuse-left.png',['reuse-front.png']]);
-  assert.equal(requests[0].output,'raw-top.png');
-  state.externalEffects['review-3'].requestDigest=digest('different input');
-  assert.deepEqual((await draft()).images,{front:'raw-front.png'});
+  assert.deepEqual(checked,[['front','reuse-front.png',[]]]);
+  assert.equal(requests.length,4);
+  assert.ok(requests.every(r=>r.references[1]==='reuse-front.png'));
+  state.externalEffects['review-2'].requestDigest=digest('different input');
+  assert.deepEqual((await draft()).images,{});
 });
 
 test('real vision pipeline pins aligned gate, isolated whole review and a targeted retry to the same BOM',
@@ -450,12 +515,12 @@ test(track+(fault?' closes a failed review and stops at the first frame: '+fault
     assert.equal(s.operations[operation.operationId].jobs[0].errorCode,fault==='overrun'?'BUDGET_EXHAUSTED':'AUDIT_INVALID');
     return;
   }
-  assert.deepEqual(inspections,[2,2,3,4,5,6]);
+  assert.deepEqual(inspections,[2,2]);
   assert.equal(s.pendingDecision?.kind,'WHOLE_VIEWS_READY');
   assert.deepEqual(s.pendingDecision.evidence.required,roles);
   assert.deepEqual(s.reservations,{});
-  assert.equal(s.meter.used.modelRequests,13);
-  assert.equal(s.meter.used.images,28);
-  assert.equal(s.meter.used.tokens,700);
-  assert.equal(s.meter.used.costMicros,track==='cli'?0:3017500);
+  assert.equal(s.meter.used.modelRequests,9);
+  assert.equal(s.meter.used.images,10);
+  assert.equal(s.meter.used.tokens,300);
+  assert.equal(s.meter.used.costMicros,track==='cli'?0:3007500);
 });

@@ -195,6 +195,10 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   await assert.rejects(run({...limits,jobs:-1}),{code:'INVALID_REQUEST'});
   await assert.rejects(run({...limits,confirmEachStage:'false'}),{code:'INVALID_REQUEST'});
   await assert.rejects(run({...limits,continuous:'false'}),{code:'INVALID_REQUEST'});
+  for (const extra of [{imageUsd:2},{imageApiAuthorized:true},{imageUsd:2,imageApiAuthorized:false},
+    {imageUsd:0.49,imageApiAuthorized:true},{imageUsd:1.001,imageApiAuthorized:true},
+    {imageUsd:1,imageApiAuthorized:'true'},{imageUsd:1,imageApiAuthorized:true,usd:1000000}])
+    await assert.rejects(run({...limits,...extra}),{code:'INVALID_REQUEST'});
   const old=await run(undefined);
   const state=taskId=>createMasterLedger({projectDir:dir,projectId:project.id,taskId,existingOnly:true}).state();
   const previous=await state(old.taskId);
@@ -219,6 +223,16 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   assert.equal(staged.policy.confirmEachStage,true);
   assert.equal(staged.policy.deliveryAuthorized,false);
   assert.equal(staged.settings.localModelingOnly,true);
+  const images=await state((await run({...limits,imageApiAuthorized:true,imageUsd:2.50})).taskId);
+  assert.deepEqual(images.meter.imageApi,{limitMicros:2500000,usedMicros:0,reservedMicros:0});
+  assert.equal(images.meter.limit.maxCostMicros,0);
+  assert.equal(images.policy.feeAuthorized,false);
+  assert.equal(images.meter.limit.maxTripoCalls,0);
+  assert.equal(images.track,staged.track);
+  const cli=await state((await run({...limits,usd:3,imageApiAuthorized:false,imageUsd:0})).taskId);
+  assert.equal(cli.meter.imageApi.limitMicros,0);
+  assert.equal(cli.meter.limit.maxCostMicros,3000000);
+  assert.equal((await state(fresh.taskId)).meter.imageApi,undefined);
   // Exercise the production backend's first disk comparison, including the Blender-only override.
   const backend=createMasterBackend({projectPath:active.path,assertCurrent(){}});
   const ledger=createMasterLedger({projectDir:dir,projectId:project.id,taskId:fresh.taskId,existingOnly:true});

@@ -67,11 +67,30 @@ export function reserveBudget(state,id,amount,parentId=null) {
   state.reservations[id] = {amount:{...amount},parentId,unknown:false};
   return id;
 }
+// Only the host's image dispatch can draw on the task's separate image
+// allowance. Reuse normal fee reservation IDs for cancellation and recovery.
+export function reserveImageFee(state,id,costMicros) {
+  const pool=state.meter.imageApi;
+  guard(matchesDefinition('uuid',id) && !state.reservations[id] && pool && count(costMicros),'INVALID_STATE');
+  guard(costMicros<=pool.limitMicros-pool.usedMicros-pool.reservedMicros,'BUDGET_EXHAUSTED','image_api');
+  pool.reservedMicros+=costMicros;
+  state.reservations[id]={amount:{costMicros},parentId:null,unknown:false,imageApi:true};
+}
 export function settleBudget(state,id,actual={},unknown=false,{reuseParent=false}={}) {
   const r = state.reservations[id];
   guard(r,'INVALID_STATE');
   for (const [k,n] of Object.entries(actual)) {
     guard(Object.hasOwn(limits,k) && count(n) && n <= (r.amount[k] ?? 0),'BUDGET_EXHAUSTED');
+  }
+  if (r.imageApi) {
+    const pool=state.meter.imageApi,paid=actual.costMicros??0;
+    pool.usedMicros+=paid;
+    pool.reservedMicros-=unknown?paid:r.amount.costMicros;
+    if (unknown) {
+      r.amount.costMicros-=paid;
+      r.unknown=true;
+    } else delete state.reservations[id];
+    return;
   }
   add(state.meter.used,actual);
   add(state.meter.reserved,actual,-1);
@@ -157,6 +176,8 @@ function suppression(s,w) {
 
 function initial(o,uuid) {
   guard(matchesDefinition('budget',o.budget));
+  const imageLimit=o.imageApiLimitMicros;
+  guard(imageLimit===undefined || (count(imageLimit) && imageLimit+o.budget.maxCostMicros<=1e12));
   const inputDigest = o.inputDigest ?? digest(o.inputs || []);
   guard(matchesDefinition('hash',inputDigest));
   return {
@@ -168,6 +189,7 @@ function initial(o,uuid) {
     bomConfirmation:null,baseId:null,target:null,skillVersions:[],activeOperationId:null,operations:{},branches:{},
     selected:{},bindings:{},bindingProofs:{},retiredParts:[],wakeQueue:[],generation:0,userGate:null,gates:[],pendingDecision:null,pendingReasons:[],
     decisions:{},userApprovalRefs:{},published:null,meter:{limit:o.budget,used:usage(),reserved:usage(),currency:'USD',
+      ...(imageLimit!==undefined && {imageApi:{limitMicros:imageLimit,usedMicros:0,reservedMicros:0}}),
       ...(o.continuous===true && {continuous:true})},
     activity:{running:[],since:null,clockId:null},reservations:{},idempotency:{},externalEffects:{},trustedEvents:{},
     turns:{},proposals:{},progress:{},heads:{},audits:{},strategies:{},verifications:{},forks:{},postDelivery:null,

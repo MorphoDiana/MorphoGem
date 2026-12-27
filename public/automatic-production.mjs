@@ -1,8 +1,11 @@
 import {tr} from './i18n.mjs';
 import {sourceNode,maskNode} from './agent-project-inputs.mjs';
-import {productionBudget,productionDefaults} from './production-budget.mjs';
+import {productionBudget,productionDefaults,imageBudgetMicros,imageAttemptMicros} from './production-budget.mjs';
 
-export function showProductionDialog({get,saveInput,pending,start,settings,toast,confirmEachStage}) {
+const dollars=micros=>'$'+(micros/1e6).toFixed(2);
+const perImage=dollars(imageAttemptMicros);
+
+export function showProductionDialog({get,saveInput,pending,start,settings,toast,loadOptions}) {
   if (document.querySelector('#autoProductionDialog')) return;
   const projectId=get().project.id;
   const dialog=document.createElement('dialog');
@@ -20,31 +23,92 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     <label class="auto-review"><input type="checkbox" name="continuous" checked>
       ${tr('不限制作次数和运行时间','No limit on production attempts or runtime')}</label>
     <div class="auto-caps"></div>
+    <section class="auto-image-budget">
+      <div class="auto-budget-head">
+        <label class="auto-review"><input type="checkbox" name="imageApiAuthorized" aria-describedby="autoImageHint">
+          ${tr('仅本次授权 API 生图','Authorize image API for this task')}</label>
+        <strong data-image-route></strong>
+      </div>
+      <div class="auto-image-amount" hidden>
+        <label>${tr('生图上限 (USD)','Image limit (USD)')}
+          <input class="ng-input" name="imageUsd" type="number" min="${imageAttemptMicros/1e6}" max="1000000" step="0.01" required value="0" disabled aria-describedby="autoImageHint"></label>
+        ${[5,10].map(n=>`<button type="button" class="ng-btn" data-image-calls="${n}">${n} ${tr('次','calls')} · ${dollars(n*imageAttemptMicros)}</button>`).join('')}
+      </div>
+      <p id="autoImageHint" aria-live="polite"></p>
+    </section>
     <label class="auto-review"><input type="checkbox" name="confirmEachStage">
       ${tr('本次任务每阶段确认','Confirm each stage for this task')}</label>
     <p class="auto-hint"></p>
-    <p>${tr('美元为 0 时只用已配置的 CLI 生图。API 生图每次预留 0.50 美元。上限仅约束应用可计量的费用，订阅和平台积分另计。','At $0 only configured image CLIs are used. API images reserve $0.50 each. Only metered costs are capped. Subscriptions and credits are separate.')}</p>
+    <p>${tr('生图预算独立，不改变主控、制作和审核渠道。上限仅约束应用可计量的费用，订阅和积分另计。','The image budget is separate. Master, Worker and review routes stay unchanged. Limits apply to metered costs only. Subscriptions and credits are separate.')}</p>
     <footer><span role="status"></span><button type="submit" class="ng-btn primary">${tr('开始全自动建模','Start automatic build')}</button></footer>
   </form>`;
   const $=key=>dialog.querySelector(key);
   const form=$('form'), submit=$('[type=submit]'), status=$('[role=status]');
-  const review=form.elements.confirmEachStage, continuous=form.elements.continuous;
+  const {confirmEachStage:review,continuous,imageApiAuthorized:authorize,imageUsd}=form.elements;
   const urls=[],refresh=[];
   const fields={};
   const failed=new Set();
-  let saving=false;
+  let saving=false,imageSummary,maxCostMicros;
+  function imageValues() {
+    const enabled=authorize.checked && !authorize.disabled;
+    return {imageApiAuthorized:enabled,imageUsd:enabled?imageUsd.valueAsNumber:0};
+  }
+  function updateImageBudget() {
+    authorize.disabled=review.disabled || imageSummary?.hasApi===false;
+    const values=imageValues(),micros=imageBudgetMicros(values);
+    $('.auto-image-amount').hidden=imageUsd.disabled=!values.imageApiAuthorized;
+    const apiFirst=imageSummary?.first==='api';
+    $('[data-image-route]').textContent=apiFirst ? tr('生图首选 API','API first for images')+
+      (imageSummary.model?' · '+imageSummary.model:'') :
+      imageSummary?.first==='cli' ? tr('生图首选 CLI','CLI first for images') : '';
+    const hints=[];
+    if (review.disabled) hints.push(tr('正在读取生图顺序…','Loading image order…'));
+    else if (authorize.disabled) hints.push(imageSummary.hasCli ?
+      tr('当前仅配置了 CLI 生图。可在生图设置中添加 API。','Only CLI image generation is configured. Add an API in image settings.') :
+      tr('尚未配置生图渠道。请先检查生图设置。','No image route configured. Check image settings.'));
+    else {
+      hints.push(tr(`每次 API 请求预留 ${perImage}，重试也计入。`,`Each image API attempt reserves ${perImage}, including retries.`));
+      const fallback=imageSummary?.hasCli===false ?
+        tr('未配置 CLI 生图，额度不足时无法继续生图。','Without an image CLI, generation stops when the budget runs out.') :
+        tr('余额不足时改用已配置的 CLI。','If funds run low, generation falls back to a configured CLI.');
+      if (!values.imageApiAuthorized) hints.push(imageSummary?.hasCli===false ?
+        tr('未授权 API，且未配置 CLI，当前无法生图。','With the API off and no CLI configured, image generation is unavailable.') :
+        tr('未授权，本次跳过 API，只用 CLI 生图。','API access is off. This task will use only CLI image generation.'));
+      else {
+        if (micros===null) hints.push(tr('请填写生图上限或选择上方金额。','Enter an image limit or choose a preset above.'));
+        else {
+          const cap=Math.min(micros,maxCostMicros ?? micros);
+          const count=Math.floor(cap/imageAttemptMicros);
+          if (cap<micros) hints.push(tr(`全局费用上限为 ${dollars(cap)}。`,`The global cap is ${dollars(cap)}.`));
+          hints.push(tr(`按设置顺序生图，最多可预留 ${count} 次 API 请求。`,`Saved image order applies, with up to ${count} API ${count===1?'attempt':'attempts'}.`));
+        }
+        hints.push(fallback);
+      }
+    }
+    $('#autoImageHint').textContent=hints.join(' ');
+    $('.auto-image-budget').classList.toggle('warn',apiFirst && (!micros || maxCostMicros!=null && maxCostMicros<imageAttemptMicros) || imageSummary?.first===null);
+    if (micros===null) return tr(`生图上限至少为 ${perImage}，最多两位小数。`,`Set an image limit of at least ${perImage} with up to two decimals.`);
+    if (Math.round(fields.usd.valueAsNumber*1e6)+micros>1e12)
+      return tr('两项费用上限合计不能超过 100 万美元。','Combined limits cannot exceed $1,000,000.');
+    return '';
+  }
+  function updateStatus() {
+    const {project,files}=get();
+    const required=sourceNode(project.nodeGraph)?.data?.image?.path;
+    const invalid=updateImageBudget();
+    submit.disabled=review.disabled || saving || pending() || failed.size>0 || !required || !files.has(required) || !!invalid;
+    status.textContent=saving?tr('正在保存图片…','Saving image…'):
+      failed.has('source_image')?tr('主图保存失败，请重新选择','Main reference not saved. Choose it again.'):
+      failed.has('mask_ref')?tr('遮罩保存失败，请重新选择或移除遮罩','Mask not saved. Choose it again or remove it.'):
+      invalid || (submit.disabled?tr('请先添加主图','Add the main image to begin'):tr('新任务 · 可随时暂停','New task · Pause anytime'));
+  }
   function sync() {
     for(const url of urls.splice(0)) URL.revokeObjectURL(url);
     const {project,files}=get();
     if(project.id!==projectId){ dialog.close(); return; }
     const graph=project.nodeGraph;
     for (const update of refresh) update(graph,files);
-    const required=sourceNode(graph)?.data?.image?.path;
-    submit.disabled=review.disabled || saving || pending() || failed.size>0 || !required || !files.has(required);
-    status.textContent=saving?tr('正在保存图片…','Saving image…'):
-      failed.has('source_image')?tr('主图保存失败，请重新选择','Main reference not saved. Choose it again.'):
-      failed.has('mask_ref')?tr('遮罩保存失败，请重新选择或移除遮罩','Mask not saved. Choose it again or remove it.'):
-      submit.disabled?tr('请先添加主图','Add the main image to begin'):tr('新任务 · 可随时暂停','New task · Pause anytime');
+    updateStatus();
   }
   for(const [type,find,label] of [
     ['source_image',sourceNode,tr('主参考图','Main reference')],
@@ -84,7 +148,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     remove.onclick=()=>void save(null);
   }
   for(const [key,label,min,max,step] of [
-    ['usd',tr('费用上限 (USD)','Cost (USD)'),0,1000000,0.01],
+    ['usd',tr('生图以外的费用上限 (USD)','Non-image costs (USD)'),0,1000000,0.01],
     ['tripo',tr('Tripo 调用次数','Tripo calls'),0,4096,1],
     ['jobs',tr('作业次数','Jobs'),1,4096,1],
     ['minutes',tr('运行分钟数','Active minutes'),1,1440,1],
@@ -110,12 +174,19 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
   }
   review.onchange=continuous.onchange=updateHint;
   fields.tripo.oninput=updateHint;updateHint();
+  authorize.onchange=imageUsd.oninput=fields.usd.oninput=updateStatus;
+  for (const btn of dialog.querySelectorAll('[data-image-calls]')) btn.onclick=()=>{
+    if (imageUsd.disabled) return;
+    imageUsd.value=(Number(btn.dataset.imageCalls)*imageAttemptMicros/1e6).toFixed(2);
+    updateStatus();
+  };
   $('[data-close]').onclick=()=>dialog.close();
   $('[data-setup]').onclick=()=>{dialog.close();settings();};
   form.onsubmit=async e=>{
     e.preventDefault();
     if(submit.disabled||pending()||get().project.id!==projectId) return;
     const values=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.disabled?productionDefaults[k]:v.valueAsNumber]));
+    Object.assign(values,imageValues());
     if(!productionBudget(values))return;
     const brief=form.elements.brief.value.trim();
     const message=tr('按建模配置、主图及可选拆件遮罩完成全部部件的 3D 建模并审核交付。','Build and review all parts using the modeling settings, main reference and optional part mask.');
@@ -126,11 +197,12 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
   };
   dialog.onclose=()=>{for (const url of urls) URL.revokeObjectURL(url);dialog.remove();};
   document.body.append(dialog);
-  review.disabled=!!confirmEachStage;
+  review.disabled=!!loadOptions;
   dialog.showModal();sync();
-  if (confirmEachStage) confirmEachStage().then(value=>{
+  if (loadOptions) loadOptions().then(options=>{
     if(!dialog.open) return;
-    review.checked=value;
+    review.checked=options.confirmEachStage;
+    ({imageSummary,maxCostMicros}=options);
     review.disabled=false;
     updateHint();sync();
   }).catch(error=>{

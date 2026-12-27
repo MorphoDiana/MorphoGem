@@ -121,7 +121,7 @@ async function imageAttempt(host,kind,channel,send) {
   } else result=await send();
   // A conclusive refusal has a known outcome. Surface it after settlement.
   // Transport exceptions still propagate through the host's unknown-outcome path.
-  if (result.error) throw result.error;
+  if (result.error) throw host ? Object.assign(result.error,{code:'PROVIDER_UNAVAILABLE'}) : result.error;
   return result;
 }
 
@@ -300,9 +300,10 @@ async function imageClient(id,detectOnly=false) {
 
 async function explicitImage(routes,cwd,prompt,refs,host,profiles) {
   const signal=host?.signal;
-  let claimed = false, reason;
+  let claimed = false, reason, cliOnly = false;
   for (const [index,route] of routes.entries()) {
     signal?.throwIfAborted();
+    if (cliOnly && !route.startsWith('cli:')) continue;
     const id = route.slice(4);
     const profile=profiles?.get(route);
     let attempt;
@@ -331,10 +332,27 @@ async function explicitImage(routes,cwd,prompt,refs,host,profiles) {
         }
       });
     } else throw Error('Invalid image route');
-    const hasNext = index+1<routes.length;
-    const result = await retryUnavailable(await attempt(),attempt,hasNext,signal);
+    const later=routes.slice(index+1);
+    const hasCli=later.some(r=>r.startsWith('cli:'));
+    const hasNext=cliOnly?hasCli:later.length>0;
+    let result;
+    try {
+      result = await retryUnavailable(await attempt(),attempt,hasNext,signal);
+    } catch (e) {
+      // Parallel views can race for the last image reservation. Only a
+      // confirmed pre-send refusal may move this request to a configured CLI.
+      if (!host || !route.startsWith('api:') || !hasCli ||
+          e.code!=='BUDGET_EXHAUSTED' || e.field!=='image_api') throw e;
+      cliOnly=true;
+      reason='image_api';
+      continue;
+    }
     if (result.bytes) return {bytes:result.bytes,channel:id,reason};
-    if (!hasNext || !result.reason) throw Error(`${route} failed: ${result.reason || 'no image'}`);
+    if (!hasNext || !result.reason) {
+      const failure=Error(`${route} failed: ${result.reason || 'no image'}`);
+      if (host) failure.code='PROVIDER_UNAVAILABLE';
+      throw failure;
+    }
     reason = result.reason;
   }
   throw Error('No configured image routes');
@@ -411,7 +429,7 @@ async function productionRoutes(routes,{cliOnly=false,requireFeeApproval=false}=
   // A zero image allowance can still use an explicitly selected subscription.
   if (cliOnly) {
     routes=(routes??[]).filter(route=>route.startsWith('cli:'));
-    if (!routes.length) throw Object.assign(Error('BUDGET_EXHAUSTED'),{code:'BUDGET_EXHAUSTED'});
+    if (!routes.length) throw Object.assign(Error('BUDGET_EXHAUSTED'),{code:'BUDGET_EXHAUSTED',field:'image_api'});
   }
   const profiles=new Map();
   const providers=(!routes?.length || routes.some(r=>r.startsWith('api:'))?(await aiKeys('list')).providers:[])

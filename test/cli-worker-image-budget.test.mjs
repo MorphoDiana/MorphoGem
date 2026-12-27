@@ -48,7 +48,7 @@ test('only an actually launched CLI image builder charges a failed turn and iden
 
 test('CLI allowance includes the builder only for image stages that run it',()=>{
   for (const [stage,localRepaint,cli,api] of [
-    ['whole_views',false,26,20],['part_views',false,13,8],['part_design',false,6,5],
+    ['whole_views',false,18,12],['part_views',false,13,8],['part_design',false,6,5],
     ['coloring',true,37,16],['coloring',false,16,16],['clay',false,4,4],['assembly',false,4,4],
   ]) {
     const job={kind:'produce',stage,localRepaint};
@@ -72,6 +72,19 @@ test('image attempts share a ceiling across channels and leave room on older CLI
     const generate=workerImageEffect({...whole,stage,upperBound:{modelRequests:1}},track,effect);
     assert.equal(generate('cli',()=>true),true);
   }
+});
+
+test('a refused pre-send image reservation leaves the attempt for the CLI and never reuses a step ID',async()=>{
+  const steps=[];
+  const generate=workerImageEffect({...whole,upperBound:{modelRequests:2}},'cli',async(step,upper,send)=>{
+    steps.push(step);
+    if (step==='image-1') throw Object.assign(Error('pre-send'),{code:'BUDGET_EXHAUSTED',field:'image_api'});
+    return send();
+  });
+  await assert.rejects(generate('api',()=>assert.fail()),{field:'image_api'});
+  assert.equal(await generate('cli',()=>true),true);
+  assert.throws(()=>generate('cli',()=>assert.fail()),{field:'image_attempts'});
+  assert.deepEqual(steps,['image-1','image_cli-2']);
 });
 
 for (const attempts of [8,12]) test(`four views with ${attempts} image attempts settle one CLI builder request`,async t=>{

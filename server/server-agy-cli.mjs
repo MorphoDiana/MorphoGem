@@ -18,7 +18,7 @@ import {createMasterController,reserveApiEffect,recoverProjectPublication} from 
 import {apiProduction,estimateWorkerJob,renderAuditViews} from '../scripts/agent-studio-workers.mjs';
 import {productionImageChannel} from '../scripts/agent-image.mjs';
 import {createRouteRuntime,runApiAudit,createPreviewStore,imageInfo} from './server-agent-runtime.mjs';
-import {productionBudget,productionSettings,wholeViewOrder} from '../public/production-budget.mjs';
+import {imageBudgetMicros,productionBudget,productionSettings,wholeViewOrder} from '../public/production-budget.mjs';
 import {guard,digest,publicError,parseFrame,matchesDefinition,MASTER_ERROR_CODES} from '../scripts/master-schema.mjs';
 import {detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
 import {TripoPausedError,ensureTripoReady} from '../scripts/agent-tripo.mjs';
@@ -662,7 +662,11 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const partMasks=limit=>latest.images.filter(i=>i.role==='mask_ref').slice(0,limit)
       .map(i=>({block:imageBlock(i.data,'builder'),legend:i.instruction.slice(0,2000)}));
     const managedWorker=managed && !!runtime;
-    const cliImagesOnly=automaticRun && budget.maxCostMicros===0;
+    // The explicit image authorization is local to this new task. In
+    // particular it cannot enable paid Master, builder or reviewer calls.
+    const imageApiLimitMicros=saved?saved.meter.imageApi?.limitMicros:
+      automatic?.imageApiAuthorized===undefined?undefined:imageBudgetMicros(automatic);
+    const cliImagesOnly=automaticRun && (imageApiLimitMicros??budget.maxCostMicros)===0;
     const review=options.review??(managedWorker?{capabilities:caps,renderViews:renderAuditViews,invoke:(request,signal)=>runApiAudit(route(tracks.master),
       request,signal,runtimeOptions)}:null);
     const workerOptions={...ctx,route:route(tracks.worker),assertCurrent:()=>check(a),cliImagesOnly,review,
@@ -690,7 +694,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         j.stage==='coloring' && saved?.forkScope?.sequence[0]==='coloring'?{...j,localRepaint:true}:j,
         taskSettings,tracks.worker.track)}),
       ...(options.estimateJob && {estimateJob:options.estimateJob}),
-      inputs,track:summary.track,runtimeProfileId:profileId,settings:taskSettings,policy,budget,continuous,
+      inputs,track:summary.track,runtimeProfileId:profileId,settings:taskSettings,policy,budget,continuous,imageApiLimitMicros,
       liveCostLimit:managed?async ()=>(await resolveTracks()).maxCostMicros:undefined,
       defaultApiFees:api && defaultApiMessage(saved),
       workspaceKey:w.workspaceKey,inputVersion:w.inputVersion,inputDigest:w.inputDigest,semanticDigest:w.semanticDigest,stamp:w.stamp,
@@ -808,7 +812,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       for (const k of ['feeAuthorized','confirmBeforeProduction']) guard(body[k]===undefined || typeof body[k]==='boolean');
     }
     if (body.autoProduction!==undefined) {
-      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo','confirmEachStage','continuous']);
+      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo','confirmEachStage','continuous','imageUsd','imageApiAuthorized']);
       guard(body.autoProduction.continuous===undefined || typeof body.autoProduction.continuous==='boolean');
       guard(body.autoProduction.confirmEachStage===undefined || typeof body.autoProduction.confirmEachStage==='boolean');
       guard(message && !taskId && body.budget===undefined && body.feeAuthorized===undefined &&

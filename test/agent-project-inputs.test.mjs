@@ -6,6 +6,28 @@ import {promisify} from 'node:util';
 import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {imageRouteSummary} from '../server/server-agent-config.mjs';
+import {readProductionOptions} from '../public/ai-config.mjs';
+
+test('production options show image priority without exposing profiles or silently changing stage confirmation',async t=>{
+  const provider={id:'test',enabled:true,configured:true,capability:'image',protocol:'openai_image',baseUrl:'https://image.invalid',model:'test'};
+  const providers=[{...provider,id:'disabled',enabled:false},{...provider,id:'insecure',baseUrl:'http://image.invalid'},provider];
+  const summary=images=>imageRouteSummary(images,providers);
+  assert.deepEqual(summary(null),{first:'api',hasApi:true,hasCli:false,model:'test'});
+  assert.deepEqual(summary(['api:disabled','cli:codex','api:insecure']),{first:'cli',hasApi:false,hasCli:true});
+  assert.deepEqual(summary(['cli:antigravity','api:test']),{first:'cli',hasApi:true,hasCli:true});
+  assert.deepEqual(summary(['api:removed']),{first:null,hasApi:false,hasCli:false});
+  const imageSummary=summary(['api:test','cli:antigravity']);
+  assert.deepEqual(imageSummary,{first:'api',hasApi:true,hasCli:true,model:'test'});
+  const request=t.mock.method(globalThis,'fetch',async (url,options)=>{
+    assert.equal(url,'/api/ai-config');
+    assert.deepEqual(JSON.parse(options.body),{action:'track-config',op:'get',imageSummary:true});
+    return Response.json({ok:true,imageSummary,confirmEachStage:true,maxCostMicros:0,masterRoute:{track:'cli',id:'codex'}});
+  });
+  assert.deepEqual(await readProductionOptions(),{confirmEachStage:true,imageSummary,maxCostMicros:0});
+  request.mock.mockImplementation(async()=>Response.json({ok:true}));
+  await assert.rejects(readProductionOptions(),/生图顺序|image order/);
+});
 
 const chrome = process.env.MORPHOGEM_TEST_CHROME;
 test('Agent settings, source and optional part mask pickers edit the project in place',{
@@ -158,7 +180,7 @@ async function exercise() {
   files=new Map();
   canvas.render();
   const starts=[];
-  const openDialog=()=>showProductionDialog({get:()=>({project,files}),saveInput:canvas.saveAgentInput,
+  const openDialog=loadOptions=>showProductionDialog({get:()=>({project,files}),saveInput:canvas.saveAgentInput,loadOptions,
     pending:canvas.agentInputPending,start:options=>starts.push(options),toast:m=>messages.push(m)});
   openDialog();
   const form=q('#autoProductionDialog form'),submit=form.querySelector('[type=submit]');
@@ -217,14 +239,33 @@ async function exercise() {
   const [run]=starts;
   check(starts.length===1 && run.forceNewSession && run.blenderAgent && run.autoProduction.confirmEachStage && run.userMessage.includes(brief.value) &&
     run.autoProduction.continuous===false && run.autoProduction.projectId===project.id && run.autoProduction.jobs===320 && run.autoProduction.minutes===120 &&
-    run.autoProduction.usd===3.25 && run.autoProduction.tripo===6 && !q('#autoProductionDialog[open]'),
+    run.autoProduction.usd===3.25 && run.autoProduction.tripo===6 && !run.autoProduction.imageApiAuthorized &&
+    run.autoProduction.imageUsd===0 && !q('#autoProductionDialog[open]'),
     'launch one fresh task with project-bound limits and the mask legend');
   // Headless virtual time may defer the dialog's close event until after
   // the DOM dump. Detach the closed fixture before testing a fresh dialog.
   q('#autoProductionDialog:not([open])')?.remove();
   setLocale('zh-CN');
-  openDialog();
+  const options={confirmEachStage:false,imageSummary:{first:'api',hasCli:true,hasApi:true,model:'gemini-nano-banana-3'}};
+  openDialog(async()=>options);
   const second=q('#autoProductionDialog form');
+  check(second.querySelector('[type=submit]').disabled,'wait for the image order');
+  await tick();
+  const {imageApiAuthorized,imageUsd}=second.elements;
+  const hint=()=>second.querySelector('#autoImageHint').textContent;
+  const launch=second.querySelector('[type=submit]');
+  check(!imageApiAuthorized.checked && imageUsd.disabled && imageUsd.value==='0' &&
+    second.textContent.includes('生图首选 API · gemini-nano-banana-3') && hint().includes('跳过 API') && hint().includes('$0.50'),
+    'API-first order is visible but is not a spending authorization');
+  imageApiAuthorized.click();
+  check(!imageUsd.disabled && launch.disabled,'require a separate positive image allowance');
+  imageUsd.value='0.49';
+  imageUsd.dispatchEvent(new Event('input'));
+  check(launch.disabled,'a partial image reservation cannot authorize image API');
+  second.querySelector('[data-image-calls="10"]').click();
+  check(!launch.disabled && imageUsd.valueAsNumber===5 && hint().includes('10 次') && hint().includes('CLI'),'ten-call shortcut');
+  second.querySelector('[data-image-calls="5"]').click();
+  check(imageUsd.valueAsNumber===2.5 && hint().includes('5 次') && second.elements.usd.value==='0','five-call shortcut only affects images');
   check(second.elements.continuous.checked && second.textContent.includes('不限制作次数和运行时间') &&
     second.querySelector('.auto-hint').textContent.includes('仍需独立审核'),'new builds default to continuous mode');
   second.elements.continuous.click();
@@ -236,5 +277,21 @@ async function exercise() {
   second.querySelector('[type=submit]').click();
   const next=starts[1]?.autoProduction;
   check(starts.length===2 && next?.continuous===true && next.jobs===256 && next.minutes===180 &&
-    next.usd===1.5 && next.tripo===2 && !next.confirmEachStage,'send default placeholders and retain the selected spending limits');
+    next.usd===1.5 && next.tripo===2 && next.imageApiAuthorized && next.imageUsd===2.5 &&
+    !next.confirmEachStage,'send default placeholders and separate spending limits');
+  q('#autoProductionDialog:not([open])')?.remove();
+  setLocale('en');
+  openDialog(async()=>({...options,confirmEachStage:true,maxCostMicros:1000000}));
+  await tick();
+  const third=q('#autoProductionDialog form');
+  check(!third.elements.imageApiAuthorized.checked && third.elements.confirmEachStage.checked &&
+    third.textContent.includes('API first') && third.textContent.includes('only CLI'),'reset authorization, keep saved stage setting');
+  third.elements.imageApiAuthorized.click();
+  third.querySelector('[data-image-calls="5"]').click();
+  check(third.textContent.includes('global cap is $1.00') && third.textContent.includes('2 API attempts'),'global cap limits possible reservations');
+  third.elements.imageApiAuthorized.click();
+  third.elements.usd.value='10';
+  third.querySelector('[type=submit]').click();
+  const last=starts[2]?.autoProduction;
+  check(last?.imageApiAuthorized===false && last.imageUsd===0 && last.usd===10,'disabling image API clears the submitted allowance');
 }

@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import * as graph from '../public/node-graph.mjs';
 import {createNewProject, packProject, unpackProject} from '../public/mgem-project.mjs';
+import {imageAttemptMicros} from '../public/production-budget.mjs';
 
 const source = name => readFileSync(new URL(`../public/${name}.mjs`, import.meta.url), 'utf8');
 const noop = () => {};
@@ -18,7 +19,7 @@ function browser() {
       setAttribute: noop, querySelector: select, append(...items) { this.children.push(...items); },
       replaceChildren(...items) { this.children = items; }};
   }
-  return {...graph, select, document: {querySelector: select, createElement: element},
+  return {...graph, imageAttemptMicros, select, document: {querySelector: select, createElement: element},
     window: {addEventListener: noop}, tr: (_, en) => en, getLocale: () => 'en', onLocaleChange: noop};
 }
 
@@ -77,6 +78,7 @@ test('budget errors explain the applicable limit without a CLI settings shortcut
     const en = locale === 'en';
     for (const [issue,expected] of [
       ['stage',en ? /all production or review attempts/ : /制作或审核次数已用完/],
+      ['image',en ? /\$0\.50.*no image CLI.*separate image budget/ : /生图 API.*0\.50.*没有可用的 CLI.*单独授权生图预算/],
       ['job',en ? /exceeded its job reservation/ : /单步预留不足/],
       ['task',en ? /remaining task budget/ : /任务剩余额度不足/],
       [null,en ? /task budget and this step/ : /任务总限额和当前作业的单步预留/],
@@ -188,6 +190,29 @@ test('continuous chat and automatic runs show usage, cost and Tripo caps without
     data.budget.continuous = false;
     render();
     assert.match(content(host),en ? /30 \/ 1.*exceeds available jobs/ : /30 \/ 1.*预计作业超过/);
+  }
+});
+
+test('image API spending is separate from non-image limits and CLI fallback follows available funds', () => {
+  for (const locale of ['en','zh-CN']) {
+    const en=locale==='en';
+    const {ui,$,emit}=consoleFixture(undefined,{},locale);
+    const imageApi={limitMicros:2500000,usedMicros:500000,reservedMicros:500000,availableMicros:1500000};
+    const data={state:'RUNNING',budget:{continuous:true,used:{costMicros:1000000},reserved:{},limit:{maxCostMicros:2000000},imageApi}};
+    Object.assign(ui.getMasterPlaneState(),{taskId:'task',data});
+    const usage=()=>{
+      emit({event:'session-state',session:{taskId:'task',logs:[]}});
+      return $('#agyMasterTelemetryBar').children.map(row=>row.textContent).join(' ');
+    };
+    assert.match(usage(),en ? /Other costs \$1\.00\/\$2\.00.*Image API \$0\.50 \(\$0\.50 reserved\) \/ \$2\.50/ :
+      /其他费用 \$1\.00\/\$2\.00.*生图 API \$0\.50（预留 \$0\.50） \/ \$2\.50/);
+    imageApi.availableMicros=500000;
+    assert.doesNotMatch(usage(),/CLI only|仅用已配置/);
+    imageApi.availableMicros=499999;
+    assert.match(usage(),en ? /Under \$0\.50.*CLI only/ : /生图额度不足 \$0\.50.*仅用已配置的 CLI/);
+    data.budget.imageApi={limitMicros:0,usedMicros:0,reservedMicros:0,availableMicros:0};
+    assert.match(usage(),en ? /Image API off.*CLI only/ : /生图 API 未授权.*仅用 CLI/);
+    assert.doesNotMatch(usage(),/Under \$0\.50|生图额度不足/);
   }
 });
 

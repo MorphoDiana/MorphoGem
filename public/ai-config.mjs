@@ -74,12 +74,25 @@ async function post(action, fields = {}) {
   return data;
 }
 
-export async function readStageConfirmation() {
-  const cfg = await post('track-config', {op: 'get'});
+async function readProductionPolicy(imageSummary = false) {
+  const cfg = await post('track-config', {op: 'get', ...(imageSummary && {imageSummary:true})});
   if (cfg.ok !== true || cfg.confirmEachStage !== undefined && typeof cfg.confirmEachStage !== 'boolean') {
     throw new Error(tr('无法读取阶段确认设置', 'Unable to read the stage confirmation setting'));
   }
-  return cfg.confirmEachStage === true;
+  return cfg;
+}
+
+export async function readStageConfirmation() {
+  return (await readProductionPolicy()).confirmEachStage === true;
+}
+
+export async function readProductionOptions() {
+  const {confirmEachStage,imageSummary,maxCostMicros} = await readProductionPolicy(true);
+  if (!imageSummary || typeof imageSummary.hasApi!=='boolean' || typeof imageSummary.hasCli!=='boolean' ||
+      !['api','cli',null].includes(imageSummary.first)) {
+    throw new Error(tr('无法读取生图顺序，请检查生图设置。','Unable to read image order. Check image settings.'));
+  }
+  return {confirmEachStage:confirmEachStage === true,imageSummary,maxCostMicros};
 }
 
 // Share only an in-flight UI check. Production and explicit rechecks still
@@ -914,7 +927,8 @@ export function openAiConfig(opts = {}) {
     const worker = role('worker', tr('子会话 (CLI)', 'Worker (CLI)'), roles?.worker);
     editor.append(
       el('h3', tr('生图顺序', 'Image generation order')),
-      el('small', tr('从上到下调用。429 / 额度用尽立即切换，连续两次 503 后切换。API 可能计费。', 'Runs top to bottom. Switch on quota/429 or two consecutive 503s. API calls may incur charges.'))
+      el('small', tr('从上到下调用。429 / 额度用尽立即切换，连续两次 503 后切换。API 可能计费。', 'Runs top to bottom. Switch on quota/429 or two consecutive 503s. API calls may incur charges.')),
+      el('small', tr('全自动建模需在开工时单独授权 API 生图。未授权或额度不足时只用已配置的 CLI。', 'Authorize image API spending separately when starting an automatic build. Without authorization or sufficient funds, only configured image CLIs can run.'))
     );
     const choices = new Map();
     for (const c of cliData.clis) if (c.detectedPath && ['antigravity', 'codex'].includes(c.id)) choices.set(`cli:${c.id}`, c.label);

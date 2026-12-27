@@ -40,7 +40,7 @@ import {showProductionDialog} from './automatic-production.mjs';
 import {createLive2DOperations} from './live2d-workshop.mjs';
 import {initWorkshops} from './workshops.mjs';
 import {initWorkshopAssistant} from './workshop-assistant.mjs';
-import {readStageConfirmation} from './ai-config.mjs';
+import {readStageConfirmation,readProductionOptions} from './ai-config.mjs';
 import {mergeLibrary, pruneLibrary} from './workshop-assets.mjs';
 import {saveDraft, clearDraft, recoverDraft, getDraft} from './workshop-drafts.mjs';
 import {initProjectFolders} from './project-folders.mjs';
@@ -937,7 +937,7 @@ const hooks = {
   download: (blob, filename) => triggerDownload(blob, filename),
   openSettings: () => openSettingsModal(),
   openAiConfig: () => openAiSettings(),
-  openAutoProduction: () => showProductionDialog({get:hooks.get,toast:showToast,settings:openAiSettings,confirmEachStage:readStageConfirmation,
+  openAutoProduction: () => showProductionDialog({get:hooks.get,toast:showToast,settings:openAiSettings,loadOptions:readProductionOptions,
     saveInput:(file,type)=>canvasCtrl.saveAgentInput(file,type),pending:()=>canvasCtrl.agentInputPending(),
     start:options=>hooks.runAgyMaster(options)}),
   openAgyDrawer: (stageId = null) => agyUiCtrl?.openDrawer?.(stageId),

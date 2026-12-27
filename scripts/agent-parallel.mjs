@@ -1070,7 +1070,8 @@ export async function executeOneStage(job,executors,context={}) {
     guard(typeof execute==='function','WORKER_FAILED');
     return await execute(structuredClone(job),context) || {ok:false,code:'NO_PROGRESS'};
   } catch (error) {
-    return {ok:false,code:publicError(error).code,unknown:error.code==='OUTCOME_UNKNOWN'};
+    return {ok:false,code:publicError(error).code,unknown:error.code==='OUTCOME_UNKNOWN',
+      ...(error.code==='BUDGET_EXHAUSTED' && error.field==='image_api' && {budgetIssue:'image'})};
   }
 }
 
@@ -1136,6 +1137,9 @@ export function settleJob(s,token,result,{now=performance.now()}={}) {
     job.errorCode=code;
     if (code==='BUDGET_EXHAUSTED' && (result.budgetIssue==='job' || job.budgetOverrun)) {
       job.budgetIssue='job';
+      s.pauseMode??='drain';
+    } else if (code==='BUDGET_EXHAUSTED' && result.budgetIssue==='image' && s.meter.imageApi) {
+      job.budgetIssue='image';
       s.pauseMode??='drain';
     }
     if (code==='OUTCOME_UNKNOWN') op.unknown=true;

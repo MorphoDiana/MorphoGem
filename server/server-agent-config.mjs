@@ -132,6 +132,19 @@ async function saveRoutes(config,body,findAgy) {
 
 export async function imageRoutes() { return (await read()).images ?? null; }
 
+// Only expose the preferred image model, never the endpoint or credentials.
+// The production preflight still verifies availability before dispatch.
+export function imageRouteSummary(images, providers) {
+  const apis = new Map(providers.filter(p => p.enabled && p.configured && p.model?.trim() &&
+    p.capability === 'image' && p.baseUrl?.startsWith('https://') &&
+    ['openai_image','gemini_image'].includes(p.protocol)).map(p => ['api:' + p.id,p.model.trim()]));
+  const routes = Array.isArray(images) && images.length ? images : [...apis.keys()].slice(0, 1);
+  const available=routes.filter(r=>apis.has(r) || ['cli:antigravity','cli:codex'].includes(r));
+  const first=available[0]?.slice(0,3) ?? null;
+  return {first,hasApi:available.some(r=>apis.has(r)),hasCli:available.some(r=>r.startsWith('cli:')),
+    ...(first==='api' && {model:apis.get(available[0])})};
+}
+
 export async function agyProfilePath() {
   const file = (await read()).profiles.antigravity?.path;
   return file ? await executable(file) : null;
@@ -323,7 +336,8 @@ export async function trackConfig(body) {
     const config=await read();
     const {providers,activeLlm}=await aiKeys('list');
     const old=defaultsFor(config,activeLlm);
-    if(!group && body.op==='get') return {ok:true,...old};
+    if(!group && body.op==='get') return {ok:true,...old,
+      ...(body.imageSummary===true && {imageSummary:imageRouteSummary(config.images,providers)})};
     if(group && body.op==='export') {
       const rows=providers.filter(p=>!p.builtin || p.configured || p.enabled || [old.masterRoute?.id,old.workerRoute?.id].includes(p.id));
       const channels=rows.map(({id,name,capability,protocol,baseUrl,model})=>({id,name,capability,protocol,baseUrl,model}));

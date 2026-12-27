@@ -2076,6 +2076,14 @@ dialog.project-folders { max-width: 660px; }
 #autoProductionDialog .auto-remove {position:absolute;right:5px;top:5px;border:0;color:#fcd6d6;background:#381a23;border-radius:4px;cursor:pointer}
 #autoProductionDialog [data-close] {font-size:21px;background:none;border:none;color:#adc2da;cursor:pointer}
 #autoProductionDialog .auto-hint {border-radius:6px;background:#182e36;padding:10px 12px;color:#a9e3e7}
+#autoProductionDialog .auto-image-budget {display:grid;gap:8px;padding:12px;border:1px solid #405d79;border-radius:8px;background:#142131}
+#autoProductionDialog .auto-image-budget [data-image-route] {color:#98d5fb;font-size:12px;overflow-wrap:anywhere}
+#autoProductionDialog .auto-image-budget.warn {border-color:#8a693a;background:#30271c}
+#autoProductionDialog .auto-image-budget.warn [data-image-route] {color:#ffcd7d}
+#autoProductionDialog .auto-image-budget.warn p {color:#f6dcb4}
+#autoProductionDialog .auto-image-amount:not([hidden]) {display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap}
+#autoProductionDialog .auto-image-amount label {flex:1 1 130px;min-width:0}
+#autoProductionDialog .auto-image-amount button {min-height:34px}
 #autoProductionDialog footer {border-top:1px solid #344052;padding-top:14px;color:#abbdd2;font-size:12px}
 #autoProductionDialog footer button {padding:8px 16px;font-size:13px}
 #autoProductionDialog button:disabled {opacity:.5;cursor:default}

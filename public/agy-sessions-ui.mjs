@@ -1,6 +1,7 @@
 // MorphoGem Unified Single-Session AI Assistant Console UI
 // Host control plane: SSE gap recovery, telemetry, milestones and trusted decisions.
 import {tr, getLocale, onLocaleChange} from './i18n.mjs';
+import {imageAttemptMicros} from './production-budget.mjs';
 
 export function initAgySessionsUI(hooks = {}) {
   const host = document.querySelector('#nodeGraphWorkspace') || document.body;
@@ -226,6 +227,14 @@ export function initAgySessionsUI(hooks = {}) {
     return `$${usd >= 1 ? usd.toFixed(2) : usd.toFixed(4)}`;
   }
 
+  function imageBudgetLabel(pool) {
+    if (pool.limitMicros===0) return tr('生图 API 未授权 · 仅用 CLI','Image API off · CLI only');
+    const money=micros=>'$'+(micros/1e6).toFixed(2);
+    const reserved=pool.reservedMicros>0 ? tr(`（预留 ${money(pool.reservedMicros)}）`,` (${money(pool.reservedMicros)} reserved)`) : '';
+    const limit=`${money(pool.usedMicros)}${reserved} / ${money(pool.limitMicros)}`;
+    return tr('生图 API '+limit,'Image API '+limit);
+  }
+
   function stageLabel(stage) {
     const labels = {
       bom: tr('拆件清单', 'BOM'),
@@ -340,6 +349,9 @@ export function initAgySessionsUI(hooks = {}) {
     const detail = currentStageBudget(data);
     if (detail) return stageBudgetNotice(data, detail);
     const issue = data?.budgetIssue;
+    if (issue === 'image') return tr(
+      '生图 API 可用额度不足 0.50 美元，且没有可用的 CLI 生图渠道。请检查生图顺序和全局费用上限，或在新任务中单独授权生图预算。',
+      'Less than $0.50 is available for image requests and no image CLI is available. Check the image order and global spending cap, or authorize a separate image budget in a new task.');
     if (continuousBuild(data) && issue !== 'job') {
       if (issue === 'stage' || (!issue && data.stageBudget) || !hasBudgetBlock(data)) return continuousLabel();
       return tr('请检查费用上限、Tripo 调用次数和本次作业的单步预留。', 'Check the spending limit, Tripo call limit and this job’s reservation.');
@@ -812,8 +824,15 @@ export function initAgySessionsUI(hooks = {}) {
       }
       const usedCost = formatUsdMicros(meter.used.costMicros || 0);
       const rsvCost = meter.reserved.costMicros > 0 ? ` (+${formatUsdMicros(meter.reserved.costMicros)})` : '';
-      const costLimit = continuousBuild(d) && Number.isSafeInteger(meter.limit.maxCostMicros) ? '/' + formatUsdMicros(meter.limit.maxCostMicros) : '';
-      addPill(`${tr('费用', 'Cost')} ${usedCost}${rsvCost}${costLimit}`);
+      const costLimit = (continuousBuild(d) || meter.imageApi) && Number.isSafeInteger(meter.limit.maxCostMicros) ? '/' + formatUsdMicros(meter.limit.maxCostMicros) : '';
+      addPill(`${meter.imageApi ? tr('其他费用','Other costs') : tr('费用', 'Cost')} ${usedCost}${rsvCost}${costLimit}`);
+      if (meter.imageApi) {
+        const pool=meter.imageApi;
+        addPill(imageBudgetLabel(pool),'agy-tele-pill accent modeling');
+        if (pool.limitMicros>0 && pool.availableMicros<imageAttemptMicros && d.budgetIssue!=='image' && !['COMPLETED','FAILED'].includes(d.state)) {
+          addPill(tr('可用生图额度不足 $0.50 · 仅用已配置的 CLI','Under $0.50 available for images · Configured CLI only'),'agy-tele-pill warn modeling');
+        }
+      }
     }
   }
 
@@ -909,8 +928,10 @@ export function initAgySessionsUI(hooks = {}) {
           `${tr('预计作业 / 可用', 'Jobs / available')} ${ev.estimate.jobs ?? 0} / ${ev.estimate.availableJobs ?? masterPlane.data?.budget?.limit?.maxJobs ?? '—'}`),
         makeEl('span', 'agy-ms-kv', `${ev.estimate.imageStages==null?tr('生图阶段','Image stages'):tr('目标图','Target images')} ${ev.estimate.images ?? 0}`),
         makeEl('span', 'agy-ms-kv', `${tr('Tripo 调用 / 上限', 'Tripo calls / limit')} ${ev.estimate.tripoCalls ?? 0} / ${masterPlane.data?.budget?.limit?.maxTripoCalls ?? '—'}`),
-        makeEl('span', 'agy-ms-kv', `${tr('任务费用上限', 'Task cost limit')} ${formatUsdMicros(masterPlane.data?.budget?.limit?.maxCostMicros ?? ev.estimate.costMicros)}`)
+        makeEl('span', 'agy-ms-kv', `${masterPlane.data?.budget?.imageApi ? tr('其他费用上限','Non-image limit') : tr('任务费用上限', 'Task cost limit')} ${formatUsdMicros(masterPlane.data?.budget?.limit?.maxCostMicros ?? ev.estimate.costMicros)}`)
       );
+      if (masterPlane.data?.budget?.imageApi)
+        metaRow.append(makeEl('span','agy-ms-kv',imageBudgetLabel(masterPlane.data.budget.imageApi)));
     }
     card.append(metaRow);
     const available=ev.estimate?.availableJobs ?? masterPlane.data?.budget?.limit?.maxJobs;
@@ -1472,7 +1493,8 @@ export function initAgySessionsUI(hooks = {}) {
       );
       appendGateActions(gateCard, {decisionId: g.decisionId ?? null, evidenceDigest: g.evidenceDigest}, [
         {
-          label: fee ? tr('授权本次任务上限 ','Authorize task limit ')+formatUsdMicros(masterPlane.data.budget?.limit?.maxCostMicros) :
+          label: fee ? (masterPlane.data.budget?.imageApi ? tr('授权其他费用上限 ','Authorize non-image limit ') :
+            tr('授权本次任务上限 ','Authorize task limit '))+formatUsdMicros(masterPlane.data.budget?.limit?.maxCostMicros) :
             tr('✓ 采纳新原画/比例并重新规划', '✓ Adopt New Input & Replan'),
           variant: 'emerald',
           onClick: () => submitTrustedDecision({option: 'approve', scope: g.kind}),

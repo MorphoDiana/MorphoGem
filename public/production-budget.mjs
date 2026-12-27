@@ -1,5 +1,17 @@
 // Shared by the start dialog and the host. A single authorization applies to one new task only.
 export const productionDefaults = {jobs:256, minutes:180, usd:0, tripo:0};
+export const imageAttemptMicros=500000;
+
+// Omitted fields identify legacy clients using the shared fee allowance.
+// The new dialog sends both fields, including an explicit zero for CLI only.
+export function imageBudgetMicros({imageUsd,imageApiAuthorized}={}) {
+  if (imageUsd===undefined && imageApiAuthorized===undefined) return 0;
+  if (!Number.isFinite(imageUsd) || imageUsd<0 || imageUsd>1000000 ||
+      Math.round(imageUsd*100)/100!==imageUsd || imageApiAuthorized!==(imageUsd>0)) return null;
+  const micros=Math.round(imageUsd*1e6);
+  return micros && micros<imageAttemptMicros ? null : micros;
+}
+
 // A task-local routing override must be applied equally at creation and on every disk check.
 export function productionSettings(settings,localOnly) {
   return localOnly ? {...settings,localModelingOnly:true,hardSurfaceColoring:'blender'} : settings;
@@ -7,9 +19,11 @@ export function productionSettings(settings,localOnly) {
 
 export function productionBudget(values) {
   const {jobs,minutes,usd,tripo}=values ?? {};
+  const images=imageBudgetMicros(values??{});
   const integer=(n,min,max)=>Number.isSafeInteger(n) && n>=min && n<=max;
   if (!integer(jobs,1,4096) || !integer(minutes,1,1440) || !integer(tripo,0,4096) ||
-      !Number.isFinite(usd) || usd<0 || usd>1000000 || Math.round(usd*100)/100!==usd) return null;
+      !Number.isFinite(usd) || usd<0 || usd>1000000 || Math.round(usd*100)/100!==usd ||
+      images===null || Math.round(usd*1e6)+images>1e12) return null;
   return {
     maxJobs:jobs,maxActiveMs:minutes*60000,maxCostMicros:Math.round(usd*1e6),maxTripoCalls:tripo,
     maxAttemptsPerStage:5,maxParallel:8,maxDecisionTurns:Math.min(128,Math.max(12,jobs)),

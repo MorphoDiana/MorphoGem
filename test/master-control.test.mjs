@@ -8,7 +8,7 @@ import {MASTER_CANONICAL_SCHEMA,MASTER_ACTIONS,buildProviderToolSchemas,canonica
   normalizeAdapterEnvelope,parseFrame,validateCanonicalRequest} from '../scripts/master-schema.mjs';
 import {artifactCheckpoint,recordArtifact} from '../scripts/agent-artifacts.mjs';
 import {mirrorPlacement,readDraftPlacement} from '../scripts/agent-parallel.mjs';
-import {createMasterController} from '../server/server-master-controller.mjs';
+import {createMasterController,reserveApiEffect} from '../server/server-master-controller.mjs';
 import {createMasterLedger,effectiveParallel} from '../server/server-master-ledger.mjs';
 import {createMockAgentRuntime,createInputTurn,createPreviewStore,parseImageBlock,validateWorkerCall} from '../server/server-agent-runtime.mjs';
 
@@ -570,6 +570,129 @@ test('image attempts debit subscription usage and authorize each paid fallback s
   }
 });
 
+test('separate image fees handle competing sends and never authorize a model request',async t=>{
+  const limit={...budget,maxCostMicros:0,maxParallel:6};
+  const sent=[],policies=[],failures=[];
+  const c=await fixture(t,{budget:limit,continuous:true,policy:{feeAuthorized:false},
+    accountApi:true,track:'cli',workerTrack:'api',imageApiLimitMicros:1000000,availableSlots:()=>3,
+    estimateJob:()=>({images:5,modelRequests:6,tokens:1000}),executors:{produce:async(job,{effect,imagePolicy})=>{
+      assert.equal(job.viewConcurrency,3);
+      await assert.rejects(effect('builder-1',{tokens:1,modelRequests:1},
+        ()=>reserveApiEffect({tokens:1,images:0,costMicros:1})),{code:'BUDGET_EXHAUSTED'});
+      policies.push(await imagePolicy());
+      const results=await Promise.allSettled([1,2,3,4].map(i=>effect('image-'+i,{images:1,modelRequests:1},async()=>{
+        sent.push(i);
+        return {value:{generated:true}};
+      })));
+      for (const r of results) if (r.status==='rejected') failures.push([r.reason.code,r.reason.field]);
+      policies.push(await imagePolicy());
+      await effect('image_cli-5',{images:1,modelRequests:1},async()=>({value:{generated:true}}));
+      return success(job,{views:job.roles.map(role=>({role}))});
+    }}});
+  must(await c.call(request('plan',plan({budget:limit,target:'whole_views',wholeViews:'required'}))));
+  await runBatch(c);
+  const s=await c.state();
+  assert.equal(s.pendingDecision.kind,'WHOLE_VIEWS_READY');
+  assert.equal(sent.length,2);
+  assert.deepEqual(failures,Array(2).fill(['BUDGET_EXHAUSTED','image_api']));
+  assert.deepEqual(policies,[{},{cliOnly:true}]);
+  assert.equal(s.meter.used.costMicros,0);
+  assert.equal(s.meter.used.images,3);
+  assert.deepEqual(s.reservations,{});
+  assert.equal(s.feeApproval,null);
+  const loaded=await createMasterLedger({...c.options,imageApiLimitMicros:9000000}).state();
+  assert.deepEqual(loaded.meter.imageApi,{limitMicros:1000000,usedMicros:1000000,reservedMicros:0});
+});
+
+test('explicit CLI-only images cannot borrow a paid task budget, and both pools obey the live host cap',async t=>{
+  for (const imageApiLimitMicros of [0,2000000]) {
+    const limit={...budget,maxCostMicros:2000000};
+    let cap=0,sent=0;
+    const c=await fixture(t,{budget:limit,policy:{feeAuthorized:true},accountApi:true,workerTrack:'cli',
+      imageApiLimitMicros,liveCostLimit:()=>cap,estimateJob:()=>({images:2,modelRequests:2}),
+      executors:{produce:async (job,{effect,imagePolicy})=>{
+        const send=i=>effect('image-'+i,{images:1,modelRequests:1},async()=>{
+          sent++;
+          const meter=await c.effectiveMeter(await c.state());
+          assert.equal(meter.imageApi.reservedMicros,500000);
+          assert.equal(meter.limit.maxCostMicros,0);
+          assert.equal(meter.imageApi.availableMicros,0);
+          return {value:{generated:true}};
+        });
+        assert.deepEqual(await imagePolicy(),{cliOnly:true});
+        await assert.rejects(send(1),{code:'BUDGET_EXHAUSTED',field:'image_api'});
+        cap=500000;
+        if (imageApiLimitMicros) await send(2);
+        else await assert.rejects(send(2),{code:'BUDGET_EXHAUSTED',field:'image_api'});
+        assert.deepEqual(await imagePolicy(),{cliOnly:true});
+        return success(job);
+      }}});
+    must(await c.call(request('plan',plan({budget:limit}))));
+    await runBatch(c);
+    const s=await c.state();
+    assert.equal(s.state,'READY');
+    assert.equal(sent,imageApiLimitMicros?1:0);
+    assert.equal(s.meter.used.costMicros,0);
+    assert.equal(s.meter.imageApi.usedMicros,sent*500000);
+    assert.deepEqual(s.reservations,{});
+  }
+});
+
+test('an uncertain image send freezes its separate reservation across recovery',async t=>{
+  const c=await fixture(t,{accountApi:true,workerTrack:'cli',imageApiLimitMicros:500000,
+    estimateJob:()=>({images:1,modelRequests:1}),executors:{produce:async(job,{effect})=>
+      effect('image-1',{images:1,modelRequests:1},async()=>{throw Error('lost reply');})}});
+  must(await c.call(request('plan',plan())));
+  await runBatch(c);
+  const restored=await createMasterController(c.options).recover();
+  assert.equal(restored.state,'RECOVERING');
+  assert.deepEqual(restored.meter.imageApi,{limitMicros:500000,usedMicros:0,reservedMicros:500000});
+  assert.equal(restored.meter.reserved.costMicros,0);
+  const [effect]=Object.values(restored.externalEffects);
+  assert.equal(restored.reservations[effect.feeId].unknown,true);
+});
+
+test('an image-only budget stop remains distinct and resumable through a configured CLI',async t=>{
+  for (const race of [false,true]) {
+    const limit={...budget,maxCostMicros:0};
+    let hasCli=false,requests=0;
+    const c=await fixture(t,{budget:limit,accountApi:true,imageApiLimitMicros:race?500000:0,
+      policy:{autoAdvance:true},workerTrack:'cli',estimateJob:()=>({images:2,modelRequests:2}),
+      checkDispatch(jobs,policy) {
+        if (policy.cliOnly && !hasCli) throw Object.assign(Error('no CLI'),{code:'BUDGET_EXHAUSTED',field:'image_api'});
+      },executors:{produce:async(job,{effect,imagePolicy})=>{
+        const send=async()=>{requests++;return {value:{generated:true}};};
+        if (!hasCli) {
+          await effect('image-1',{images:1,modelRequests:1},send);
+          await effect('image-2',{images:1,modelRequests:1},send);
+        } else {
+          assert.deepEqual(await imagePolicy(),{cliOnly:true});
+          await effect('image_cli-1',{images:1,modelRequests:1},send);
+        }
+        return success(job,{views:job.roles.map(role=>({role}))});
+      }}});
+    must(await c.call(request('plan',plan({budget:limit,target:'whole_views',wholeViews:'required'}))));
+    const paused=await c.wake({},{maxTurns:0});
+    const status=must(await c.call(request('status',{}),{...ctx(),trusted:true,source:'ui'}));
+    assert.equal(status.state,'PAUSED');
+    assert.equal(status.budgetIssue,'image');
+    assert.equal(status.budget.imageApi.availableMicros,0);
+    assert.deepEqual(status.pendingReasons,['BUDGET_EXHAUSTED']);
+    assert.equal(requests,Number(race));
+    assert.equal(paused.meter.used.jobs,Number(race));
+    assert.deepEqual(paused.reservations,{});
+    hasCli=true;
+    await c.deliverTrustedEvent(ui(),event('UserDecision',paused.revision,{scope:'resume',option:'resume',
+      gateId:paused.pauseGateId,decisionId:paused.pendingDecision.decisionId,evidenceDigest:paused.pendingDecision.evidenceDigest,
+      authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'}));
+    const ready=await c.wake({},{maxTurns:0});
+    assert.equal(ready.pendingDecision.kind,'WHOLE_VIEWS_READY');
+    assert.equal(ready.meter.imageApi.usedMicros,race?500000:0);
+    assert.equal(ready.meter.used.costMicros,0);
+    assert.equal(requests,Number(race)+1);
+  }
+});
+
 test('whole-view stalls count jobs, survive reload and respect stage and fee limits',async t=>{
   for (const continuous of [true,false]) {
     const limit={...budget,maxAttemptsPerStage:3,maxCostMicros:10000000};
@@ -585,6 +708,8 @@ test('whole-view stalls count jobs, survive reload and respect stage and fee lim
           await effect('review-'+i,{modelRequests:1,images:2},async()=>({value:{
             sourceId:job.sourceId,role:'front',passed:false,defects}}));
         }
+        if (continuous) await effect('draft-views',{},async()=>({value:{
+          sourceId:job.sourceId,role:'top',passed:false,defects:[{role:'top',area:'alignment',issue:'private geometry'}]}}));
         return {ok:false,code:'QUALITY_FAILED'};
       }}});
     must(await c.call(request('plan',plan({target:'whole_views',wholeViews:'required',budget:limit}))));
@@ -602,7 +727,7 @@ test('whole-view stalls count jobs, survive reload and respect stage and fee lim
       assert.equal(status.productionProgress.draftStall,undefined);
       continue;
     }
-    assert.deepEqual(status.productionProgress.draftStall,{view:'front',attempts:3,issues:['orientation','alignment']});
+    assert.deepEqual(status.productionProgress.draftStall,{view:'top',attempts:3,issues:['alignment']});
     assert.doesNotMatch(JSON.stringify(status.decision),/private/);
     const restored=createMasterController(c.options);
     assert.equal((await restored.recover()).state,'PAUSED');

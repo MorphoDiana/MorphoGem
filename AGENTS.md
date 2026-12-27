@@ -26,7 +26,11 @@ The desktop assistant can use the embedded API runtime or a signed-in local CLI.
 
 Rigging, expression, motion and Spine workspaces submit independent jobs. Keep these separate from the modeling ledger. Their job results are available from **任务中心 / Jobs**.
 
-Default automatic limits are 256 jobs, 180 active minutes, USD 0 in metered charges and 0 Tripo calls. At USD 0, explicitly configure a CLI image route. Paid APIs need available budget. Each image API attempt reserves USD 0.50. With Tripo set to 0, Blender models and colors all parts locally. Configured model and image providers, including CLIs, can still receive data.
+Automatic builds default to unlimited production attempts and runtime. Enabling limits prefills 256 jobs and 180 active minutes. Both spending limits and Tripo calls default to zero. With Tripo set to 0, Blender models and colors all parts locally. Configured model and image providers, including CLIs, can still receive data.
+
+Each new automatic build requires explicit **Authorize image API for this task** consent and a separate image limit to use paid image routes. Respect the saved order, the global cap and the USD 0.50 reservation per attempt, including retries. Without authorization or sufficient funds, use only explicitly configured image CLIs. Leave the Master, Worker and audit routes unchanged. Preserve existing tasks’ original spending authority when resuming.
+
+For `whole_views`, review the front first. Generate the remaining views in parallel within concurrency limits using the original artwork and approved front. Run local geometry checks and independent review of the complete set. On a retry, reuse the verified Worker brief within the same task when inputs and strategy still match. Repair only identified views using their own drafts when available, then repeat the required checks.
 
 On the usual hybrid route, organic parts use Tripo and hard surfaces use Blender clay followed by Tripo or local Blender coloring. Check production health and image routes separately. Each independent Tripo production job reserves six calls. Tripo requires a signed-in account for online jobs and may consume credits. See [Tripo integration](tripo_mcp/README.md).
 

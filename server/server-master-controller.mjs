@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {estimateProduction} from '../public/production-budget.mjs';
+import {estimateProduction,imageAttemptMicros as imageFeeMicros} from '../public/production-budget.mjs';
 import {masterModelingContext} from '../scripts/agent-model-plan.mjs';
 import {artifactCheckpoint,recordArtifact,validateArtifactMetadata} from '../scripts/agent-artifacts.mjs';
 import {partStageSequence,tripoSteps,bindingProof,assertBindingProof,boundHead} from '../scripts/agent-route.mjs';
@@ -11,7 +11,7 @@ import {exportTraceCheckpoints,selectCheckpointsForExport,normalizeExportOptions
 import {buildProviderToolSchemas,digest,guard,MASTER_ACTIONS,matchesDefinition,normalizeAdapterEnvelope,
   parseFrame,publicError,validateCanonicalRequest} from '../scripts/master-schema.mjs';
 import {createMasterLedger,eventPage,activeTime,consumeWake,debit,effectiveParallel,exceedsWorkerLimits,releaseReservation,
-  remainingQuota,reserveBudget,settleBudget,settleWorkerBudget,tightenBudget} from './server-master-ledger.mjs';
+  remainingQuota,reserveBudget,reserveImageFee,settleBudget,settleWorkerBudget,tightenBudget} from './server-master-ledger.mjs';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createInputTurn,createPreviewStore} from './server-agent-runtime.mjs';
 import {compileJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey,stageAttempts} from '../scripts/agent-parallel.mjs';
@@ -22,7 +22,6 @@ import {createProjectSkills,compileSkillConstraints,checkSkillMetrics,skillIndex
 const reads=['status','inspect','skill'];
 const quiet=['IDLE','READY','PAUSED','DECISION'];
 const terminal=['COMPLETED','FAILED'];
-const imageFeeMicros=500000;
 const id=v=>matchesDefinition('uuid',v);
 const validDigest=v=>matchesDefinition('hash',v);
 const stale=(s,partId)=>Math.max(0,...Object.values(s.progress).filter(g=>partId===undefined || g.partId===partId).map(g=>g.stale));
@@ -65,10 +64,13 @@ function draftFailure(s,job) {
   if (job?.kind!=='produce' || job.stage!=='whole_views' || job.headId || job.status!=='failed' ||
       job.errorCode!=='QUALITY_FAILED' || job.sourceId!==s.activeBomId ||
       s.branches['root:whole_views']?.jobIds.at(-1)!==job.jobId) return;
-  const last=Object.values(s.externalEffects).filter(e=>e.jobId===job.jobId && /^review-\d+$/.test(e.step))
+  const effects=Object.values(s.externalEffects).filter(e=>e.jobId===job.jobId);
+  const pinned=e=>e?.status==='settled' && e.inputDigest===s.inputDigest && e.sourceId===job.sourceId &&
+    validDigest(e.resultDigest) && e.rejection;
+  const geometry=effects.find(e=>e.step==='draft-views' && pinned(e));
+  const last=geometry??effects.filter(e=>/^review-\d+$/.test(e.step))
     .sort((a,b)=>Number(b.step.slice(7))-Number(a.step.slice(7)))[0];
-  if (last?.status==='settled' && last.inputDigest===s.inputDigest && last.sourceId===job.sourceId &&
-      validDigest(last.resultDigest) && last.rejection) return last.rejection;
+  if (pinned(last)) return last.rejection;
 }
 
 function rejectedDraft(s) {
@@ -208,10 +210,15 @@ export function createMasterController(options) {
   // the ledger, where a plan may only tighten the original task budget.
   async function effectiveMeter(s) {
     const cap=await options.liveCostLimit?.();
-    if (cap==null) return s.meter;
-    guard(Number.isSafeInteger(cap) && cap>=0,'BUDGET_EXHAUSTED');
-    const {limit}=s.meter;
-    return {...s.meter,limit:{...limit,maxCostMicros:Math.min(limit.maxCostMicros,cap)}};
+    const {limit,used,reserved,imageApi}=s.meter;
+    if (cap==null && !imageApi) return s.meter;
+    guard(cap==null || Number.isSafeInteger(cap) && cap>=0,'BUDGET_EXHAUSTED');
+    // Both pools share the live host cap, but cannot borrow from one another.
+    const host=cap??Infinity,imageSpend=imageApi?imageApi.usedMicros+imageApi.reservedMicros:0;
+    const maxCostMicros=Math.min(limit.maxCostMicros,Math.max(0,host-imageSpend));
+    const availableMicros=imageApi && Math.max(0,Math.min(imageApi.limitMicros,
+      host-used.costMicros-reserved.costMicros)-imageSpend);
+    return {...s.meter,limit:{...limit,maxCostMicros},...(imageApi && {imageApi:{...imageApi,availableMicros}})};
   }
   async function remainingCost(s) {
     const {used,reserved,limit}=await effectiveMeter(s);
@@ -230,6 +237,8 @@ export function createMasterController(options) {
   // A task's spending ceiling alone does not authorize an API image. Recheck
   // before each view, since other jobs can consume the remaining allowance.
   async function imagePolicy(s) {
+    if (s.meter.imageApi)
+      return (await effectiveMeter(s)).imageApi.availableMicros>=imageFeeMicros?{}:{cliOnly:true};
     if (await remainingCost(s)<imageFeeMicros) return {cliOnly:true};
     return maySpend(s,imageFeeMicros)?{}:{requireFeeApproval:true};
   }
@@ -776,6 +785,13 @@ export function createMasterController(options) {
         const imageOptions=await imagePolicy(s);
         try { await options.checkDispatch(op.jobs,imageOptions); }
         catch (e) {
+          if (ctx[hostWake] && s.meter.imageApi && imageOptions.cliOnly && e.code==='BUDGET_EXHAUSTED') {
+            pause(s,'drain',events);
+            s.pendingReasons=[e.code];
+            s.pauseBudgetIssue='image';
+            consumeWake(s,events,s.wakeQueue.find(w=>w.wakeId===ctx[hostWake]),e.code);
+            tx.commit('Paused',true,{},events);
+          }
           // The configured routes have no usable subscription. Ask before
           // claiming a job or charging an attempt to its stage.
           if (imageOptions.requireFeeApproval && e.code==='APPROVAL_REQUIRED') {
@@ -1258,7 +1274,7 @@ export function createMasterController(options) {
     });
     if (event.type==='TaskForked') {
       const parent=await ledger.state(),fork=parent.forks[answer.taskId];
-      const child=createMasterLedger({...options,taskId:answer.taskId,...fork,inputs:refs,continuous:false});
+      const child=createMasterLedger({...options,taskId:answer.taskId,...fork,inputs:refs,continuous:false,imageApiLimitMicros:undefined});
       await child.transaction(({s,commit})=>{
         if (s.historyRef) return;
         s.forkScope={partIds:fork.partIds,sequence:fork.sequence,wholeViews:parent.plan.wholeViews};
@@ -1385,8 +1401,11 @@ export function createMasterController(options) {
         if (s.feeApproval) guard(Date.parse(s.feeApproval.expiresAt)>now() &&
           s.meter.used.costMicros+s.meter.reserved.costMicros+(queued?.upperBound?.costMicros??0)<=s.feeApproval.maxCostMicros,
           'BUDGET_EXHAUSTED');
-        const job=claimJob(s,next,{settings,availableSlots:options.availableSlots?.() ?? 8,
+        const availableSlots=options.availableSlots?.() ?? 8;
+        const job=claimJob(s,next,{settings,availableSlots,
           stageLimit:options.stageLimit?.(next),now:tx.tick()});
+        if (job.kind==='produce' && job.stage==='whole_views')
+          job.viewConcurrency=effectiveParallel(s.meter.limit,settings,availableSlots);
         if (bounds && job.kind!=='audit_only') {
           const {sources,...limits}=bounds;
           job.limits=limits;
@@ -1514,7 +1533,13 @@ export function createMasterController(options) {
       }
       reserveBudget(s,effectId,upper,job.jobId);
       // A production image effect invokes exactly one hosted image request.
-      if(imageApi) await reserveFee(s,imageFeeMicros);
+      if (imageApi && s.meter.imageApi) {
+        // An earlier routing check may be stale when siblings dispatch together.
+        // This failure is before send and can use a configured CLI fallback.
+        guard((await effectiveMeter(s)).imageApi.availableMicros>=imageFeeMicros,'BUDGET_EXHAUSTED','image_api');
+        reserveImageFee(s,feeId,imageFeeMicros);
+        maxCostMicros=imageFeeMicros;
+      } else if (imageApi) await reserveFee(s,imageFeeMicros);
       s.externalEffects[effectId]={effectId,...(feeId && {feeId}),jobId:job.jobId,step,attempt:1,inputDigest:s.inputDigest,
         requestDigest:details.requestDigest??digest([step,job.baseDigest]),sourceId:details.sourceId??job.sourceId??null,
         selectedModelId:details.selectedModelId??null,intentDigest:digest([job.baseDigest,step,upper,details]),
@@ -1548,7 +1573,7 @@ export function createMasterController(options) {
       guard(!retired && job.epoch===s.epoch,'STALE_EPOCH');
       const e=s.externalEffects[effectId];
       if (!outcome || details.requiresId && !e.createdOpId && !outcome.notSent) outcome={unknown:true};
-      if(imageApi) settleBudget(s,feeId,outcome.unknown?{}:{costMicros:maxCostMicros},!!outcome.unknown);
+      if(imageApi) settleBudget(s,feeId,outcome.unknown || outcome.notSent?{}:{costMicros:maxCostMicros},!!outcome.unknown);
       if(api) {
         const u=reported?.usage;
         const tokens=u?u.inputTokens+u.outputTokens:0;
@@ -1572,7 +1597,8 @@ export function createMasterController(options) {
         !!outcome.unknown,{reuseParent:builder || viewReview});
       e.status=outcome.unknown?'unknown':outcome.notSent?'not_sent':outcome.failed?'failed':'settled';
       e.resultDigest=digest(outcome.value??null);
-      if (viewReview && e.status==='settled' && outcome.value?.passed===false) {
+      const draft=job.stage==='whole_views' && job.kind==='produce' && step==='draft-views';
+      if ((viewReview || draft) && e.status==='settled' && outcome.value?.passed===false) {
         const {role,sourceId,defects}=outcome.value;
         if (sourceId===job.sourceId && job.roles.includes(role) && Array.isArray(defects)) {
           const issues=[...new Set(defects.filter(d=>d?.role===role && viewAuditIssues.includes(d.area)).map(d=>d.area))];
@@ -2046,6 +2072,8 @@ export function createMasterController(options) {
     const [job]=op.jobs;
     if (job.kind!=='produce' || job.status!=='failed' || job.errorCode!==d.reasons[0]) return false;
     const effects=Object.values(s.externalEffects).filter(e=>e.jobId===job.jobId);
+    if (job.errorCode==='BUDGET_EXHAUSTED' && job.budgetIssue==='image' && s.meter.imageApi)
+      return effects.every(e=>['settled','failed','not_sent'].includes(e.status));
     if (job.errorCode==='BUDGET_EXHAUSTED' && job.budgetIssue==='stage' && !op.claimed && !effects.length) {
       const info=stageBudget(s);
       return info && info.used<info.limit && ['whole_views','part_design','part_views'].includes(job.stage);
@@ -2067,8 +2095,8 @@ export function createMasterController(options) {
     const w=s.wakeQueue.find(w=>w.status==='pending' && w.scope==='production' &&
       (w.decisionId ? w.decisionId===d?.decisionId : !!w.operationId || !!w.eventId));
     if (!w) return false;
-    // The next production job reads the pinned inspector report in
-    // beforeClaim and must pass all individual and set reviews again.
+    // beforeClaim verifies any draft. The assembled set must still pass
+    // local geometry checks and independent review.
     const repair=d && w.operationId && options.beforeClaim && options.checkDispatch && repairDecision(s) &&
       d.reasons.length===1 && d.reasons[0]==='QUALITY_FAILED' && rejectedDraft(s) &&
       !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status));
@@ -2089,6 +2117,7 @@ export function createMasterController(options) {
       if (['STALE_DECISION','REVISION_CONFLICT','STALE_EPOCH'].includes(reason)) return false;
       return ledger.transaction(({s:live,commit})=>{
         if (reason==='APPROVAL_REQUIRED' && live.userGate?.kind==='fee') return true;
+        if (reason==='BUDGET_EXHAUSTED' && live.state==='PAUSED' && live.pauseBudgetIssue==='image') return true;
         // A rejected call can omit the revision (including a tool budget rejection).
         // Never reschedule the same failed wake without persisting a state change.
         if (live.revision!==(response.revision??s.revision) || live.epoch!==s.epoch ||
