@@ -1,18 +1,19 @@
 import fs from 'node:fs/promises';
 import {listZipEntryNamesFromFile, findZipEocdOffset, readUInt64AsSafeNumber} from './server-zip-directory.mjs';
 export {listZipEntryNamesFromFile};
-import crypto, {randomUUID} from 'node:crypto';
+import crypto from 'node:crypto';
 import {createWriteStream} from 'node:fs';
 import {pipeline} from 'node:stream/promises';
 import {PassThrough} from 'node:stream';
-import http from 'node:http';
+import {callTripoDaemon} from '../tripo_mcp/src/rpc.mjs';
+import {createTripoSequence} from '../tripo_mcp/src/operations.mjs';
 import net from 'node:net';
 import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {findBlender, findBundledPython, sameOrigin, atomicWrite} from './server-blender.mjs';
+import {findBlender, findBundledPython, sameOrigin, atomicWrite, productionTempRoot} from './server-blender.mjs';
 import {safeDirectory} from './server-project-tx.mjs';
 import {unpackProject, packProject, zipStore} from '../public/mgem-project.mjs';
 import {exportSingleMeshArchive,sendExportDownload} from '../scripts/agent-export.mjs';
@@ -302,11 +303,13 @@ export function createIdleTimeoutController(idleMs = PSD2LIVE_DOWNLOAD_IDLE_TIME
   const reset = () => {
     if (controller.signal.aborted) return;
     if (timer) clearTimeout(timer);
+    // A stalled body may have no live socket or other referenced handles.
+    // Keep its timeout alive until the download finishes, errors or aborts.
     timer = setTimeout(() => {
+      timer = null;
       timedOut = true;
       controller.abort(makeReason());
     }, ms);
-    timer.unref?.();
   };
 
   const clear = () => {
@@ -1392,7 +1395,7 @@ async function installPsd2LiveHeadless(upload = null) {
       const declared = Number(upload?.headers['content-length'] ?? 0);
       if (declared > PSD2LIVE_MAX_DOWNLOAD_BYTES) throw installError(413, '安装包体积超出安全下载上限');
       if (!Number.isSafeInteger(declared) || declared < 0) throw installError(400, '非法的上传长度');
-      tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'morphogem-psd2live-dl-'));
+      tmpDir = await fs.mkdtemp(path.join(productionTempRoot(), 'morphogem-psd2live-dl-'));
       let saved;
       if (upload) {
         if (upload.destroyed || upload.aborted) throw installError(400, '上传已中断');
@@ -1494,71 +1497,17 @@ async function installPsd2LiveHeadless(upload = null) {
   return activePsd2LiveInstallPromise;
 }
 
-function callTripoDaemon(port, token, action, params) {
-  return new Promise((resolve, reject) => {
-    const body = Buffer.from(JSON.stringify({action, params}), 'utf8');
-    const req = http.request(
-      {
-        host: '127.0.0.1',
-        port,
-        path: '/rpc',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': body.length,
-          'x-tripo-token': token,
-        },
-        timeout: 45 * 60 * 1000,
-      },
-      res => {
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => {
-          try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            if (res.statusCode === 200 && parsed.ok) resolve(parsed.result);
-            else reject(Error(parsed?.error || `Tripo RPC failed (${res.statusCode})`));
-          } catch (e) {
-            reject(e);
-          }
-        });
-      }
-    );
-    req.on('error', reject);
-    req.on('timeout', () => req.destroy(Error('Tripo RPC timed out')));
-    req.write(body);
-    req.end();
-  });
-}
-
 // Each candidate consumes exactly one selected result from the preceding
 // operation. Never infer a submitted job from a changed workspace card.
 export async function runNodeTripo(call,{modelId,filePath,generate,smartUV,retexture,rig,outputDir,textureResolution}) {
-  let previousOpId;
-  async function submit(step,params={}) {
-    const effectId=randomUUID();
-    const result=await call(step,{...params,modelId,previousOpId,effectId});
-    const id=result?.createdOpId;
-    if (typeof id!=='string'||!id.trim()) throw Error('OUTCOME_UNKNOWN');
-    const done=step==='select_model'?result:await call('wait',{createdOpId:id,effectId,step,modelId});
-    const ids=done?.modelIds;
-    if (done?.createdOpId!==id || done.status!=='succeeded' || !Array.isArray(ids) || !ids.length ||
-        ids.some(x=>typeof x!=='string'||!x.trim()) || new Set(ids).size!==ids.length ||
-        (step!=='generate' && ids.length!==1) ||
-        (modelId && ids[0]!==modelId && done.sourceModelId!==modelId)) throw Error('OUTCOME_UNKNOWN');
-    modelId=[...ids].sort()[0];
-    previousOpId=id;
-  }
+  const {submit,exportModel}=createTripoSequence(call,{modelId});
   if (generate) await submit('generate',{...generate,count:1,smartUV:false,retextureAfterGenerate:false});
   else if (filePath) await submit('upload_model',{filePath,rotateX:0,rotateY:rig?0:90,rotateZ:0});
   else await submit('select_model');
   if (smartUV) await submit('smart_uv');
   if (retexture) await submit('retexture',{...retexture,smartUV:false});
   if (rig) await submit('rig',{skeletonPreset:'VRM'});
-  const reply=await call('export',{effectId:randomUUID(),previousOpId,modelId,format:'FBX',preset:'Blender',
-    textureResolution,outputDir});
-  if (!reply?.downloadId || reply.status!=='succeeded' || reply.export?.modelId!==modelId ||
-    !reply.export.fbx) throw Error('OUTCOME_UNKNOWN');
+  const reply=await exportModel({format:'FBX',preset:'Blender',textureResolution,outputDir});
   return reply.export;
 }
 const nodeTripo=(daemon,options)=>runNodeTripo(callTripoDaemon.bind(null,daemon.port,daemon.token),options);
@@ -1596,7 +1545,7 @@ async function readBodyBuffer(req, maxBytes = 2 * 1024 ** 3 - 65536) {
 export async function runGraphExportBlender(kitBytes, assemblyNodeId = '') {
   const blender = await findBlender();
   if (!blender) throw Error('尚未配置 Blender 路径！请点击右上角「⚙ 设置」（或桌面端顶栏的 Blender 按钮）指定本机的 blender.exe 后再导出。');
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-export-'));
+  const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'ng-export-'));
   try {
     const inputKit = path.join(tmp, 'input.mgem');
     await fs.writeFile(inputKit, kitBytes);
@@ -1977,7 +1926,7 @@ export async function runGraphRigExportBlender(kitBytes, assemblyNodeId = '') {
   const cloud = isCloudRigAssembly(graph, assemblyNodeId);
   const blender = await findBlender();
   if (!blender) throw Error('尚未配置 Blender 路径！请点击右上角「⚙ 设置」（或桌面端顶栏的 Blender 按钮）指定本机的 blender.exe 后再绑骨导出。');
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-rig-export-'));
+  const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'ng-rig-export-'));
   const runBlenderScript = (scriptRel, scriptArgs, timeoutMs = 600000) => new Promise((resolve, reject) => {
     const args = [
       '--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
@@ -2157,7 +2106,7 @@ export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
       }
 
       const pvNode = resolveUpstreamViewsNode(g, meshNode.id);
-      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-import-tripo-'));
+      const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'ng-import-tripo-'));
       try {
         const outModelsDir = path.join(tmp, 'exported');
         const items=[await nodeTripo(daemon,{modelId:targetModelId,outputDir:outModelsDir,
@@ -2217,7 +2166,7 @@ export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
         }
 
         const daemon = await ensureTripoDaemonState();
-        const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-retex-'));
+        const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'ng-retex-'));
         try {
           // Check if upstream candidate's tripoModelId is still live in Tripo workspace to avoid re-upload
           let reusableModelId = '';
@@ -2289,7 +2238,7 @@ export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
       }
 
       const daemon = await ensureTripoDaemonState();
-      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-tripo-'));
+      const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'ng-tripo-'));
       try {
         const viewPaths = {};
         for (const k of GRAPH_VIEWS_4) {
@@ -2509,7 +2458,7 @@ export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
       const targetNodeId = String(req.headers['x-node-id'] || '').trim();
       if (!targetNodeId) throw Error('缺少目标打分节点 ID (x-node-id)');
       const rawKit = await readBodyBuffer(req);
-      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-score-'));
+      const tmpDir = await fs.mkdtemp(path.join(productionTempRoot(), 'mgem-score-'));
       try {
         const inMgem = path.join(tmpDir, 'input.mgem');
         const outMgem = path.join(tmpDir, 'scored.mgem');
@@ -2541,7 +2490,7 @@ export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
       if (!targetNodeId) throw Error('缺少目标建模节点 ID (x-node-id)');
       const texSize = Number(req.headers['x-tex-size'] || '1024') === 2048 ? 2048 : 1024;
       const rawKit = await readBodyBuffer(req);
-      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-uvcol-'));
+      const tmpDir = await fs.mkdtemp(path.join(productionTempRoot(), 'mgem-uvcol-'));
       try {
         const inMgem = path.join(tmpDir, 'input.mgem');
         const outMgem = path.join(tmpDir, 'colored.mgem');
@@ -2569,7 +2518,7 @@ export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
       const targetNodeId = String(req.headers['x-node-id'] || '').trim();
       if (!targetNodeId) throw Error('缺少目标建模节点 ID (x-node-id)');
       const rawKit = await readBodyBuffer(req);
-      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-mat-'));
+      const tmpDir = await fs.mkdtemp(path.join(productionTempRoot(), 'mgem-mat-'));
       try {
         const inMgem = path.join(tmpDir, 'input.mgem');
         const outMgem = path.join(tmpDir, 'material.mgem');
@@ -2598,7 +2547,7 @@ export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
       const nodeId = String(req.headers['x-node-id'] || '').trim();
       const rawKit = await readBodyBuffer(req);
       const {project: p, files} = await unpackProject(rawKit);
-      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-l2d-audit-'));
+      const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'ng-l2d-audit-'));
       try {
         const {rigNode} = await extractLive2DToTempDir(p, files, nodeId, tmp);
         const run = await runLive2DPythonScript('audit_rig.py', ['--character-dir', tmp, '--json']);
@@ -2655,7 +2604,7 @@ export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
       const nodeId = String(req.headers['x-node-id'] || '').trim();
       const rawKit = await readBodyBuffer(req);
       const {project: p, files} = await unpackProject(rawKit);
-      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-l2d-psd-'));
+      const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'ng-l2d-psd-'));
       try {
         const {safeCharId} = await extractLive2DToTempDir(p, files, nodeId, tmp);
         const psdFilename = `${safeCharId}-cubism.psd`;
@@ -2718,7 +2667,7 @@ export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
 
       const rawKit = await readBodyBuffer(req);
       const {project: p, files} = await unpackProject(rawKit);
-      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-l2d-vts-'));
+      const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'ng-l2d-vts-'));
       try {
         const {safeCharId} = await extractLive2DToTempDir(p, files, nodeId, tmp);
         // Reserve a fresh directory after unpacking project-controlled layer paths.
@@ -2822,7 +2771,7 @@ export async function handleNodeGraphRequest(req, res, pathname, sessionMgr) {
         throw Error('build-morph 请求缺少有效的 views.front 图像数据');
       }
 
-      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ng-l2d-morph-'));
+      const tmp = await fs.mkdtemp(path.join(productionTempRoot(), 'ng-l2d-morph-'));
       try {
         const rawViewsDir = path.join(tmp, 'raw_views');
         await fs.mkdir(rawViewsDir, {recursive: true});

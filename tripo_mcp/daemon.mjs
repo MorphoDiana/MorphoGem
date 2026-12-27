@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TripoController } from './src/tripo-controller.mjs';
-import { runSegmentation, runSmartUvOnly, runRetexture, runRigging } from './src/tripo-postprocess.mjs';
+import { runSegmentation, saveSegmentation, runSmartUvOnly, runRetexture, runRigging } from './src/tripo-postprocess.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DAEMON_STATE_FILE = process.env.TRIPO_DAEMON_STATE_FILE
@@ -15,15 +15,33 @@ export const DAEMON_STATE_FILE = process.env.TRIPO_DAEMON_STATE_FILE
 const IDLE_TIMEOUT_MS = 45 * 60 * 1000; // 45 min auto-shutdown (disabled in embedded desktop mode)
 
 export function createTripoDispatcher(controller, { onStop } = {}) {
-  const issued=new Set(),completed=new Map(),consumed=new Set(),receipts=new Map();
+  const issued=new Set(),consumed=new Set(),receipts=new Map();
+  const segmentSources=new Map();
+  const workspace=fn=>controller.withWorkspace ? controller.withWorkspace(fn) : fn();
+  function remember(result) {
+    const {createdOpId,status,modelIds}=result;
+    // A concurrent waiter may have finished while the current call was
+    // reading progress. The first terminal receipt fixes the candidate set.
+    if (receipts.has(createdOpId)) return receipts.get(createdOpId);
+    if (status!=='succeeded' && status!=='failed') return result;
+    if (status==='succeeded' && (!Array.isArray(modelIds) || !modelIds.length ||
+        !modelIds.every(id=>typeof id==='string' && id.trim()) || new Set(modelIds).size!==modelIds.length)) {
+      throw Error('OUTCOME_UNKNOWN');
+    }
+    const receipt=Object.freeze({...result,modelIds:Object.freeze(status==='succeeded'?[...modelIds]:[])});
+    receipts.set(createdOpId,receipt);
+    return receipt;
+  }
+  const selected=modelId=>remember({createdOpId:crypto.randomUUID(),status:'succeeded',modelIds:[modelId]});
   return async function dispatch(action, params = {}) {
     const {effectId,modelId,previousOpId}=params;
-    if (['select_model','generate','upload_model','smart_uv','retexture','export','rig'].includes(action)) {
-      if (!effectId || issued.has(effectId)) throw Error('OUTCOME_UNKNOWN');
-      if (['smart_uv','retexture','export','rig'].includes(action) &&
-        (!modelId || !completed.get(previousOpId)?.has(modelId))) throw Error('OUTCOME_UNKNOWN');
-      if (previousOpId) {
-        if (consumed.has(previousOpId)) throw Error('OUTCOME_UNKNOWN');
+    const needsModel=['smart_uv','retexture','export','rig','segment','save_segment'].includes(action);
+    if (needsModel || ['select_model','generate','upload_model'].includes(action)) {
+      if (typeof effectId!=='string' || !effectId.trim() || issued.has(effectId)) throw Error('OUTCOME_UNKNOWN');
+      if (needsModel) {
+        if (params.filePath) throw Error('Separate upload intent required');
+        if (!modelId || !receipts.get(previousOpId)?.modelIds?.includes(modelId) || consumed.has(previousOpId)) throw Error('OUTCOME_UNKNOWN');
+        if (action==='save_segment' && !segmentSources.has(previousOpId)) throw Error('OUTCOME_UNKNOWN');
         consumed.add(previousOpId);
       }
       issued.add(effectId);
@@ -45,20 +63,19 @@ export function createTripoDispatcher(controller, { onStop } = {}) {
         const ready=snap.assets?.some(a=>a.status==='ready' && a.modelId===modelId) ||
           snap.exportReady && snap.url?.split(/[/?#]/).includes(modelId);
         if (!modelId || !ready && !await controller.selectModel?.(modelId)) throw Error('OUTCOME_UNKNOWN');
-        const createdOpId=crypto.randomUUID();
-        completed.set(createdOpId,new Set([modelId]));
-        return {createdOpId,status:'succeeded',modelIds:[modelId]};
+        return selected(modelId);
       }
       case 'generate': return controller.generate({...params,count:1,wait:false});
       case 'wait': {
+        const {createdOpId}=params;
+        if (typeof createdOpId!=='string' || !createdOpId.trim()) throw Error('OUTCOME_UNKNOWN');
+        if (receipts.has(createdOpId)) return receipts.get(createdOpId);
         const result=await controller.waitForModels(params);
-        if (result.createdOpId!==params.createdOpId) throw Error('OUTCOME_UNKNOWN');
-        if (result.status==='succeeded') completed.set(result.createdOpId,new Set(result.modelIds));
-        if (['succeeded','failed'].includes(result.status)) receipts.set(result.createdOpId,result);
-        return result;
+        if (result?.createdOpId!==createdOpId) throw Error('OUTCOME_UNKNOWN');
+        return remember(result);
       }
       case 'export': {
-        const result=await controller.exportModels({...params,format:'FBX',modelIds:[modelId]});
+        const result=await controller.exportModels({...params,format:params.format==='GLB'?'GLB':'FBX',modelIds:[modelId]});
         if (result.items?.length!==1 || result.items[0].modelId!==modelId) throw Error('OUTCOME_UNKNOWN');
         const downloadId=crypto.randomUUID();
         receipts.set(downloadId,{createdOpId:downloadId,status:'succeeded'});
@@ -66,13 +83,19 @@ export function createTripoDispatcher(controller, { onStop } = {}) {
       }
       case 'generate_and_export': throw Error('Separate operation intents required');
       case 'upload_model': return controller.uploadModel(params);
-      case 'segment': return runSegmentation(controller, params);
-      case 'smart_uv': return runSmartUvOnly(controller, params);
-      case 'retexture': return runRetexture(controller, params);
-      case 'rig': {
-        if (params.filePath) throw Error('Separate upload intent required');
-        return runRigging(controller,{...params,submitOnly:true});
+      case 'segment': {
+        const submitted=await workspace(()=>runSegmentation(controller,params));
+        if (!submitted?.createdOpId) throw Error('OUTCOME_UNKNOWN');
+        segmentSources.set(submitted.createdOpId,modelId);
+        return submitted;
       }
+      case 'save_segment': {
+        await workspace(()=>saveSegmentation(controller,modelId,segmentSources.get(previousOpId)));
+        return selected(modelId);
+      }
+      case 'smart_uv': return workspace(()=>runSmartUvOnly(controller, params));
+      case 'retexture': return workspace(()=>runRetexture(controller, params));
+      case 'rig': return workspace(()=>runRigging(controller,params));
       case 'stop':
         if (onStop) setImmediate(() => onStop());
         return { stopped: true };

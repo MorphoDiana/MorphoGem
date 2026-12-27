@@ -10,32 +10,15 @@ const TRIPO_BASE = 'https://studio.tripo3d.ai/workspace';
  * - Smart UV + 4K Retexture (/workspace/smart-uv/<modelId> -> /workspace/texture/<modelId>)
  * - VRM Auto-Rigging (/workspace/rigging/<modelId>)
  */
-export async function runSegmentation(controller, {
-  filePath,
-  modelId,
-  rotateX = 0,
-  rotateY = 90,
-  rotateZ = 0,
-  outputDir,
-  pollIntervalMs = 6000,
-  timeoutMs = 600000,
-} = {}) {
-  let activeId = modelId;
-  if (filePath) {
-    const up = await controller.uploadModel({ filePath, rotateX, rotateY, rotateZ });
-    activeId = up.modelId;
-  }
-  if (!activeId) throw new Error('runSegmentation requires either "filePath" or "modelId"');
+export async function runSegmentation(controller, {filePath,modelId:activeId} = {}) {
+  if (!activeId || filePath) throw Error('Expected selected modelId');
 
   const page = await controller.getTripoPage({ navigateIfNeeded: false });
   await page.goto(`${TRIPO_BASE}/segmentation/${activeId}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await sleep(3000);
   await controller.assertNotBlocked(page);
 
-  const before = await controller.status();
-  const known = new Set(before.assets.map(a => a.modelId));
-
-  await controller.withUiShield(page, '提交自动分割 (Segmentation)', async (ui) => {
+  return controller.withUiShield(page, '提交自动分割 (Segmentation)', async (ui) => {
     // Switch to Auto -> Simple (coarse 3-6 parts) segmentation using real mouse clicks (Radix ToggleGroup)
     const autoRect = await page.evaluate(() => {
       const leftBtns = [...document.querySelectorAll('button')].filter(b => b.offsetParent !== null && b.getBoundingClientRect().x >= 60 && b.getBoundingClientRect().x < 400);
@@ -61,44 +44,28 @@ export async function runSegmentation(controller, {
     }
 
     // Click primary action button in left Segmentation panel (Start Segmenting / Segment / Generate)
-    const clicked = await page.evaluate(() => {
-      const btn = [...document.querySelectorAll('button')].find(b => {
-        const r = b.getBoundingClientRect();
-        const t = (b.innerText || '').replace(/\s+/g, ' ').trim();
-        return r.x < 360 && r.y > window.innerHeight * 0.65 && !b.disabled && /segment|generate|start|confirm/i.test(t);
-      });
-      if (!btn) return false;
-      btn.click();
-      return true;
-    });
-    if (!clicked) throw new Error('未能在 Segmentation 面板找到可点击的分割执行按钮，请检查页面加载状态。');
-  });
-
-  // Wait for segmentation completion: Tripo may segment in-place on activeId (no new card) or spawn a new asset.
-  const deadline = Date.now() + timeoutMs;
-  let segId = activeId;
-  await sleep(3000);
-  while (Date.now() < deadline) {
-    const snap = await controller.status();
-    const newAsset = snap.assets.find(a => !known.has(a.modelId));
-    if (newAsset) {
-      segId = newAsset.modelId;
-      if (newAsset.status === 'ready') break;
-    } else {
-      const state = await page.evaluate(() => {
-        const btns = [...document.querySelectorAll('button')].filter(b => b.offsetParent !== null);
-        const hasCancel = btns.some(b => /^cancel$/i.test((b.innerText || '').trim()));
-        const resegReady = btns.some(b => /resegment/i.test((b.innerText || '').replace(/\s+/g, ' ').trim()) && !b.disabled);
-        const exportReady = btns.some(b => {
+    return controller.submitOnce(page,async () => {
+      const clicked = await page.evaluate(() => {
+        const btn = [...document.querySelectorAll('button')].find(b => {
           const r = b.getBoundingClientRect();
-          return (b.innerText || '').trim() === 'Export' && r.y > window.innerHeight * 0.75 && !b.disabled;
+          const t = (b.innerText || '').replace(/\s+/g, ' ').trim();
+          return r.x < 360 && r.y > window.innerHeight * 0.65 && !b.disabled && /segment|generate|start|confirm/i.test(t);
         });
-        return { hasCancel, resegReady, exportReady };
+        if (!btn) return false;
+        btn.click();
+        return true;
       });
-      if (!state.hasCancel && state.resegReady && state.exportReady) break;
-    }
-    await sleep(pollIntervalMs);
-  }
+      if (!clicked) throw new Error('未能在 Segmentation 面板找到可点击的分割执行按钮，请检查页面加载状态。');
+    });
+  });
+}
+
+export async function saveSegmentation(controller,modelId,sourceModelId) {
+  const page = await controller.getTripoPage({navigateIfNeeded:false});
+  const url = new URL(page.url());
+  const current = url.origin + url.pathname.replace(/\/$/,'');
+  if (![modelId,sourceModelId].some(id => current === TRIPO_BASE + '/segmentation/' + id)) throw Error('OUTCOME_UNKNOWN');
+  await controller.assertNotBlocked(page);
 
   // Click Save if present and enabled on the segmentation page so segmented parts are committed
   const saved = await page.evaluate(() => {
@@ -112,10 +79,7 @@ export async function runSegmentation(controller, {
   });
   if (saved) await sleep(2000);
 
-  if (!outputDir) return { status: 'segmented', modelId: segId };
-
-  const exp = await controller.exportModels({ modelIds: [segId], format: 'FBX', preset: 'Blender', outputDir });
-  return { status: 'segmented_and_exported', modelId: segId, export: exp.items[0] };
+  return saved;
 }
 
 export async function runSmartUvOnly(controller, {
@@ -152,10 +116,6 @@ export async function runSmartUvOnly(controller, {
 export async function runRetexture(controller, {
   filePath,
   modelId,
-  rotateX = 0,
-  rotateY = 90,
-  rotateZ = 0,
-  smartUV = true,
   frontPng,
   leftPng,
   rightPng,
@@ -163,9 +123,6 @@ export async function runRetexture(controller, {
   textureQuality = '4K',
   pbr = true,
   removeLighting = false,
-  outputDir,
-  pollIntervalMs = 6000,
-  timeoutMs = 600000,
 } = {}) {
   const activeId=modelId;
   if (!activeId || filePath) throw Error('Expected selected modelId');
@@ -330,28 +287,8 @@ export async function runRetexture(controller, {
   });
 }
 
-export async function runRigging(controller, {
-  filePath,
-  modelId,
-  rotateX = 0,
-  rotateY = 90,
-  rotateZ = 0,
-  skeletonPreset = 'VRM',
-  submitOnly = false,
-  // The dispatcher passes only a model selected by a completed operation.
-  exportPreset = 'Blender',
-  outputDir,
-  pollIntervalMs = 6000,
-  timeoutMs = 600000,
-} = {}) {
-  let activeId = modelId;
-  if (filePath) {
-    const up = await controller.uploadModel({ filePath, rotateX, rotateY, rotateZ });
-    const uploaded=await controller.waitForModels({createdOpId:up.createdOpId,timeoutMs});
-    if (uploaded.status!=='succeeded' || uploaded.modelIds?.length!==1) throw Error('OUTCOME_UNKNOWN');
-    activeId=uploaded.modelIds[0];
-  }
-  if (!activeId) throw new Error('runRigging requires either "filePath" or "modelId"');
+export async function runRigging(controller, {filePath,modelId:activeId,skeletonPreset='VRM'} = {}) {
+  if (!activeId || filePath) throw Error('Expected selected modelId');
 
   const page = await controller.getTripoPage({ navigateIfNeeded: false });
   await page.goto(`${TRIPO_BASE}/rigging/${activeId}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
@@ -359,7 +296,7 @@ export async function runRigging(controller, {
   await controller.assertNotBlocked(page);
 
   // Explicitly select VRM skeleton preset per tripo-agent-workflow rule (Radix combobox needs real mouse click)!
-  const submitted=await controller.withUiShield(page, `配置 ${skeletonPreset} 自动绑骨`, async (ui) => {
+  return controller.withUiShield(page, `配置 ${skeletonPreset} 自动绑骨`, async (ui) => {
     const presetInfo = await page.evaluate((wantPreset) => {
       const directBtn = [...document.querySelectorAll('button, [role="radio"], [role="option"]')].find(
         el => el.offsetParent !== null && el.getBoundingClientRect().x < 380 && (el.innerText || '').trim().toUpperCase() === wantPreset.toUpperCase()
@@ -371,12 +308,13 @@ export async function runRigging(controller, {
       const combos = [...document.querySelectorAll('[role="combobox"], button')].filter(
         el => el.offsetParent !== null && el.getBoundingClientRect().x < 380 && /preset|skeleton|humanoid|mixamo|vrm/i.test(el.innerText || '')
       );
-      for (const c of combos) {
-        if ((c.innerText || '').toUpperCase().includes(wantPreset.toUpperCase())) return { kind: 'already_selected' };
-        const r = c.getBoundingClientRect();
-        return { kind: 'combo', x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      if (combos.some(c => (c.innerText || '').toUpperCase().includes(wantPreset.toUpperCase()))) {
+        return { kind: 'already_selected' };
       }
-      return { kind: 'missing' };
+      const combo = combos.find(c => c.getAttribute('role') === 'combobox') || combos[0];
+      if (!combo) return { kind: 'missing' };
+      const r = combo.getBoundingClientRect();
+      return { kind: 'combo', x: r.x + r.width / 2, y: r.y + r.height / 2 };
     }, skeletonPreset);
 
     if (presetInfo.kind === 'direct') {
@@ -435,23 +373,4 @@ export async function runRigging(controller, {
       if (!clickedRig) throw new Error('未能在 Rig 面板找到可点击的绑骨执行按钮。');
     });
   });
-  if (submitOnly) return submitted;
-  const done=await controller.waitForModels({createdOpId:submitted.createdOpId,timeoutMs});
-  if (done.status!=='succeeded' || done.modelIds?.length!==1) throw Error('OUTCOME_UNKNOWN');
-  const [rigId]=done.modelIds;
-  if (!outputDir) return {status:'rigged',modelId:rigId,skeletonPreset,models:done.modelIds};
-
-  const exp = await controller.exportModels({ modelIds: [rigId], format: 'FBX', preset: exportPreset, outputDir });
-  return { status: 'rigged_and_exported', modelId: rigId, skeletonPreset, export: exp.items[0] };
-}
-
-async function waitForNewAssetId(controller, knownSet, waitMs = 25000) {
-  const deadline = Date.now() + waitMs;
-  while (Date.now() < deadline) {
-    await sleep(1200);
-    const snap = await controller.status();
-    const added = snap.assets.find(a => !knownSet.has(a.modelId));
-    if (added) return added.modelId;
-  }
-  throw new Error('提交任务后 25 秒内未在 Tripo Assets 中检测到新生成的任务卡片。');
 }

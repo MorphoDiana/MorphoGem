@@ -31,4 +31,11 @@ node tripo_mcp/cli.mjs generate_and_export `
   --output-dir ./Exports --subdirs part-c1
 ```
 
-需要分开处理时，使用 `generate`、`wait` 和 `export`。导出后检查目标目录中的模型、贴图和下载记录。命令与参数以 [CLI 帮助](cli.mjs) 为准。
+每次 `generate` 只提交一次，`count` 固定为 1。一次 Smart Mesh 任务可能返回多个候选。组合命令按模型 ID 排序，只导出第一个。需要手选时，给 `generate` 加上 `--wait false`，保留返回的 `createdOpId`，再按原任务号等待，选择成功回执中的一个模型。
+
+```powershell
+node tripo_mcp/cli.mjs wait --created-op-id "<createdOpId>"
+node tripo_mcp/cli.mjs export --previous-op-id "<createdOpId>" --model-id "<modelId>" --output-dir ./Exports
+```
+
+MCP 工具 `tripo_wait` 同样需要 `createdOpId`。不能用模型 ID 或工作区新出现的卡片判断某次任务已完成。遇到 `OUTCOME_UNKNOWN` 时，保留任务号并只读查询该任务。没有任务号时，先在 Tripo 工作区核对任务记录和积分，避免重复提交。导出后检查模型、贴图和下载记录。命令与参数详见 [CLI 帮助](cli.mjs)。

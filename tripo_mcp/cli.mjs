@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
-import http from 'node:http';
+import { callTripoDaemon } from './src/rpc.mjs';
+import { runTripoAction } from './src/operations.mjs';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -25,48 +26,11 @@ async function ensureDependencies() {
   }
 }
 
-function rpcCall(port, token, payload, timeoutMs = 20 * 60 * 1000) {
-  return new Promise((resolve, reject) => {
-    const data = Buffer.from(JSON.stringify(payload), 'utf8');
-    const req = http.request(
-      {
-        host: '127.0.0.1',
-        port,
-        path: '/rpc',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': data.length,
-          'x-tripo-token': token,
-        },
-        timeout: timeoutMs,
-      },
-      (res) => {
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => {
-          try {
-            resolve({ statusCode: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
-          } catch (e) {
-            reject(e);
-          }
-        });
-      }
-    );
-    req.on('timeout', () => {
-      req.destroy(new Error(`RPC timed out after ${Math.round(timeoutMs / 1000)}s`));
-    });
-    req.on('error', reject);
-    req.write(data);
-    req.end();
-  });
-}
-
 async function readDaemonState() {
   try {
     const state = JSON.parse(await fs.readFile(DAEMON_STATE_FILE, 'utf8'));
-    const { statusCode, body } = await rpcCall(state.port, state.token, { action: 'ping' }, 1500);
-    if (statusCode === 200 && body?.ok) return state;
+    const ping = await callTripoDaemon(state.port,state.token,'ping',{},1500);
+    if (ping?.ok) return state;
   } catch {
     // daemon not running
   }
@@ -110,10 +74,11 @@ function parseFlags(args) {
       out[key] = true;
     } else {
       i++;
-      if (next === 'true') out[key] = true;
+      if (key.endsWith('Id')) out[key] = next;
+      else if (key === 'modelIds' || key === 'subdirs') out[key] = next.split(',').map(s => s.trim()).filter(Boolean);
+      else if (next === 'true') out[key] = true;
       else if (next === 'false') out[key] = false;
       else if (/^-?\d+$/.test(next)) out[key] = Number.parseInt(next, 10);
-      else if (key === 'modelIds' || key === 'subdirs') out[key] = next.split(',').map(s => s.trim()).filter(Boolean);
       else out[key] = next;
     }
   }
@@ -126,8 +91,8 @@ const USAGE = `Usage:
 Actions:
   status [--screenshot-path out.png]
   generate --front F.png --left L.png --right R.png --back B.png [--smart-mesh false|true] [--topology Quad|Triangle] [--ai-model H3.5|P2.0] [--polycount 25000] [--texture-quality 4K|8K] [--count 1] [--wait true]
-  wait [--model-ids id1,id2] [--screenshot-dir dir]
-  export [--model-ids id1,id2] --output-dir dir [--subdirs c1,c2] [--format FBX] [--preset Blender] [--texture-resolution 4k|8k]
+  wait --created-op-id opId [--timeout-ms 600000]
+  export [--model-id id] [--previous-op-id opId] --output-dir dir [--subdirs c1] [--format FBX|GLB] [--preset Blender] [--texture-resolution 4k|8k]
   generate_and_export --front F.png --left L.png --right R.png --back B.png [--smart-mesh false|true] [--topology Quad|Triangle] [--polycount 25000] [--texture-quality 4K|8K] --count 1 --output-dir dir
   upload_model --file-path model.fbx [--rotate-y 90]
   segment --file-path model.glb --output-dir dir
@@ -146,19 +111,15 @@ async function main() {
   if (params.__jsonFile) {
     params = JSON.parse(await fs.readFile(path.resolve(params.__jsonFile), 'utf8'));
   }
-  if (params.smartUV === undefined && params.smartUV !== false && Object.hasOwn(params, 'smartUv')) {
+  if (params.smartUV === undefined && Object.hasOwn(params, 'smartUv')) {
     params.smartUV = params.smartUv;
     delete params.smartUv;
   }
 
   const state = await ensureDaemon();
-  const { statusCode, body } = await rpcCall(state.port, state.token, { action, params }, 45 * 60 * 1000);
-  if (statusCode !== 200 || !body.ok) {
-    console.error(body?.error || `HTTP ${statusCode}`);
-    process.exitCode = 1;
-    return;
-  }
-  console.log(JSON.stringify(body.result, null, 2));
+  const call = callTripoDaemon.bind(null,state.port,state.token);
+  const result = Object.hasOwn(params,'effectId') ? await call(action,params) : await runTripoAction(call,action,params);
+  console.log(JSON.stringify(result, null, 2));
 }
 
 main().catch(err => {

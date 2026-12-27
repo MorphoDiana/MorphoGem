@@ -1,51 +1,22 @@
 #!/usr/bin/env node
-import http from 'node:http';
+import { callTripoDaemon } from './src/rpc.mjs';
+import { runTripoAction } from './src/operations.mjs';
 import fs from 'node:fs/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { TripoController } from './src/tripo-controller.mjs';
-import { runSegmentation, runRetexture, runRigging } from './src/tripo-postprocess.mjs';
-import { DAEMON_STATE_FILE } from './daemon.mjs';
+import { DAEMON_STATE_FILE, createTripoDispatcher } from './daemon.mjs';
 
-async function tryDaemonRpc(action, params) {
+async function selectTransport() {
   let state;
   try {
-    state = JSON.parse(await fs.readFile(DAEMON_STATE_FILE, 'utf8'));
-  } catch {
-    return undefined;
+    state = JSON.parse(await fs.readFile(DAEMON_STATE_FILE,'utf8'));
+  } catch (err) {
+    if (err.code === 'ENOENT' && !process.env.TRIPO_DAEMON_STATE_FILE) return direct;
+    throw err;
   }
-  return new Promise((resolve) => {
-    const data = Buffer.from(JSON.stringify({ action, params }), 'utf8');
-    const req = http.request(
-      {
-        host: '127.0.0.1',
-        port: state.port,
-        path: '/rpc',
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Content-Length': data.length, 'x-tripo-token': state.token },
-        timeout: 20 * 60 * 1000,
-      },
-      (res) => {
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => {
-          try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            if (res.statusCode === 200 && parsed.ok) resolve({ ok: true, result: parsed.result });
-            else if (res.statusCode === 500 && parsed.error) resolve({ ok: false, error: new Error(parsed.error) });
-            else resolve(undefined);
-          } catch {
-            resolve(undefined);
-          }
-        });
-      }
-    );
-    req.on('error', () => resolve(undefined));
-    req.on('timeout', () => { req.destroy(); resolve(undefined); });
-    req.write(data);
-    req.end();
-  });
+  return callTripoDaemon.bind(null,state.port,state.token);
 }
 
 function parseCliArgs(argv) {
@@ -61,6 +32,7 @@ function parseCliArgs(argv) {
 }
 
 const controller = new TripoController(parseCliArgs(process.argv.slice(2)));
+const direct = createTripoDispatcher(controller);
 
 const server = new McpServer({
   name: 'tripo-studio',
@@ -80,15 +52,10 @@ function errorResult(err) {
   };
 }
 
-function wrapTool(action, handler) {
+function wrapTool(action) {
   return async (args) => {
     try {
-      const viaDaemon = await tryDaemonRpc(action, args);
-      if (viaDaemon) {
-        if (!viaDaemon.ok) return errorResult(viaDaemon.error);
-        return jsonResult(viaDaemon.result);
-      }
-      return jsonResult(await handler(args));
+      return jsonResult(await runTripoAction(await selectTransport(),action,args));
     } catch (err) {
       return errorResult(err);
     }
@@ -101,12 +68,12 @@ server.tool(
   {
     screenshotPath: z.string().optional().describe('可选：保存当前 Tripo 视口截图的绝对路径'),
   },
-  wrapTool('status', args => controller.status(args))
+  wrapTool('status')
 );
 
 server.tool(
   'tripo_generate',
-  '在桌面 Chrome 已登录的 Tripo Studio 中一键完成四方向多视图（Front/Left/Right/Back）或单图参数设置、旧图清理、图片上传与候选模型提交（支持并发提交 1~4 个候选，可选本地静默等待完成而无需消耗大模型轮次）。',
+  '在已登录的 Tripo Studio 中提交一次建模。返回 createdOpId，可选等待结果。Submit one model operation and optionally wait for its results.',
   {
     mode: z.enum(['multiview', 'single']).default('multiview').describe('生成输入模式：multiview（四视图）或 single（单图）'),
     front: z.string().optional().describe('正视图 PNG 绝对路径（multiview 必填）'),
@@ -124,45 +91,42 @@ server.tool(
     topology: z.enum(['Triangle', 'Quad']).optional().describe('网格拓扑：Quad（智能网格默认四边面）或 Triangle（三角面）'),
     polycount: z.number().int().optional().describe('最大面数上限（HD 模式 500~5,000,000 默认 500 万面；智能网格 Quad 500~25,000 / Triangle 500~50,000 默认 25,000）'),
     generateInParts: z.boolean().default(false).describe('是否开启 Generate in Parts（默认 false）'),
-    count: z.number().int().min(1).max(4).default(1).describe('连续提交生成的候选数量（1~4）'),
+    count: z.literal(1).default(1).describe('每次只提交一次 / One submission per call'),
     wait: z.boolean().default(true).describe('是否在本地静默轮询直至全部候选模型构建完成（默认 true）'),
-    pollIntervalMs: z.number().int().min(2000).default(6000).describe('等待轮询间隔毫秒数'),
     timeoutMs: z.number().int().min(30000).default(600000).describe('等待完成的最大超时毫秒数（默认 10 分钟）'),
-    screenshotDir: z.string().optional().describe('可选：生成完成后保存每个候选视口截图的目录路径'),
   },
-  wrapTool('generate', args => controller.generate(args))
+  wrapTool('generate')
 );
 
 server.tool(
   'tripo_wait',
-  '在本地静默等待指定的 Tripo 任务 modelIds 全部生成完成（零大模型 Token 消耗），返回各模型的面数、顶点数与可选视口预览截图。',
+  '按 createdOpId 查询原任务，返回终态和模型编号。Wait for the original operation by createdOpId.',
   {
-    modelIds: z.array(z.string()).optional().describe('要等待的 Tripo 模型 UUID 列表；留空则等待当前所有正在生成的任务'),
-    pollIntervalMs: z.number().int().min(2000).default(6000).describe('轮询间隔毫秒数'),
+    createdOpId: z.string().trim().min(1).describe('提交时返回的原任务号 / Original operation ID'),
     timeoutMs: z.number().int().min(30000).default(600000).describe('最大超时毫秒数'),
-    screenshotDir: z.string().optional().describe('可选：完成后为每个模型保存预览截图的目录路径'),
   },
-  wrapTool('wait', args => controller.waitForModels(args))
+  wrapTool('wait')
 );
 
 server.tool(
   'tripo_export',
-  '按顺序将指定的已完成 Tripo 模型导出为 FBX 或 GLB（默认 FBX + Blender 预设 + 4K 贴图），自动监听本机 Downloads 文件夹直至下载完成，校验二进制文件头与 SHA256，安全解压 FBX 及 .fbm 贴图到 outputDir 并生成 download-record.json。',
+  '将一个已完成的 Tripo 模型导出为 FBX 或 GLB（默认 FBX + Blender 预设 + 4K 贴图），自动监听本机 Downloads 文件夹直至下载完成，校验二进制文件头与 SHA256，安全解压 FBX 及 .fbm 贴图到 outputDir 并生成 download-record.json。',
   {
-    modelIds: z.array(z.string()).optional().describe('要导出的 Tripo 模型 UUID 列表；若省略则导出当前视口打开的模型'),
+    modelIds: z.array(z.string()).length(1).optional().describe('一个模型 ID，省略则使用当前视口模型 / One model ID or the current model'),
+    previousOpId: z.string().optional().describe('可选，已等待成功的任务号，需指定模型 / Completed operation ID with selected model'),
     format: z.enum(['FBX', 'GLB']).default('FBX').describe('导出格式：FBX 或 GLB'),
     preset: z.enum(['Blender', 'Mixamo', '3dsmax']).default('Blender').describe('FBX 导出预设（默认 Blender）'),
     textureResolution: z.enum(['8k', '4k', '2k']).default('4k').describe('导出贴图分辨率（默认 4k，可选 8k）'),
     outputDir: z.string().describe('保存解压后 FBX、贴图及 download-record.json 的本地目标目录绝对路径'),
-    subdirs: z.array(z.string()).optional().describe('可选：导出多个候选时每个候选对应的子目录名（如 ["prop-c1", "prop-c2"]）'),
+    subdirs: z.array(z.string()).max(1).optional().describe('可选，导出子目录 / Optional output subdirectory'),
     downloadTimeoutMs: z.number().int().min(15000).default(600000).describe('单个模型等待下载完成的最大毫秒数（默认 10 分钟）'),
   },
-  wrapTool('export', args => controller.exportModels(args))
+  wrapTool('export')
 );
 
 server.tool(
   'tripo_generate_and_export',
-  '端到端一键生成并导出候选模型：完成四方向视图上传、提交 1~4 个候选、本地静默等待全部构建完成、自动逐个导出 FBX + 4K PBR 贴图并安全解压校验到 outputDir，直接返回可供 scripts/tripo-project.mjs 注册的 fbx 与 resources 路径清单。',
+  '用四视图提交一次，等待本次任务成功后，按模型 ID 排序选取第一个候选并导出。Generate once, wait and export the first model in sorted ID order.',
   {
     front: z.string().describe('正视图 PNG 绝对路径'),
     left: z.string().describe('左视图 PNG 绝对路径'),
@@ -176,34 +140,12 @@ server.tool(
     textureQuality: z.enum(['2K', '4K', '8K']).default('4K').describe('贴图分辨率（默认 4K，可选 8K）'),
     pbr: z.boolean().default(true).describe('是否启用 PBR（默认 true）'),
     removeLighting: z.boolean().default(false).describe('是否开启去光影（默认 false）'),
-    count: z.number().int().min(1).max(4).default(1).describe('候选生成数量（1~4）'),
-    outputDir: z.string().describe('保存所有候选解压后 FBX 与贴图的根目录（例如 .../models/candidates）'),
-    subdirs: z.array(z.string()).optional().describe('可选：各候选子目录名，如 ["prop-c1", "prop-c2"]'),
-    screenshotDir: z.string().optional().describe('可选：保存各候选视口截图的目录'),
+    count: z.literal(1).default(1).describe('每次只提交一次 / One submission per call'),
+    outputDir: z.string().describe('保存导出 FBX 与贴图的根目录（例如 .../models/candidates）'),
+    subdirs: z.array(z.string()).max(1).optional().describe('可选，导出子目录 / Optional output subdirectory'),
     timeoutMs: z.number().int().min(60000).default(600000).describe('生成等待超时毫秒数'),
   },
-  wrapTool('generate_and_export', async (args) => {
-    const gen = await controller.generate({
-      ...args,
-      mode: 'multiview',
-      wait: true,
-    });
-    const modelIds = gen.models.map(m => m.modelId);
-    const exp = await controller.exportModels({
-      modelIds,
-      format: 'FBX',
-      preset: 'Blender',
-      textureResolution: args.textureQuality.toLowerCase(),
-      outputDir: args.outputDir,
-      subdirs: args.subdirs,
-    });
-    return {
-      status: 'generated_and_exported',
-      creditsRemaining: gen.creditsRemaining,
-      models: gen.models,
-      exports: exp.items,
-    };
-  })
+  wrapTool('generate_and_export')
 );
 
 server.tool(
@@ -215,7 +157,7 @@ server.tool(
     rotateY: z.number().default(90).describe('上传朝向 Y 角度（默认 90）'),
     rotateZ: z.number().default(0).describe('上传朝向 Z 角度（默认 0）'),
   },
-  wrapTool('upload_model', args => controller.uploadModel(args))
+  wrapTool('upload_model')
 );
 
 server.tool(
@@ -227,7 +169,7 @@ server.tool(
     rotateY: z.number().default(90).describe('上传朝向 Y 角度（默认 90）'),
     outputDir: z.string().optional().describe('可选：若填写则自动将分割完成结果导出为 FBX 到该目录'),
   },
-  wrapTool('segment', args => runSegmentation(controller, args))
+  wrapTool('segment')
 );
 
 server.tool(
@@ -247,7 +189,7 @@ server.tool(
     removeLighting: z.boolean().default(false).describe('是否启用去光影（默认 false）'),
     outputDir: z.string().optional().describe('可选：保存导出结果 FBX 及贴图的目录路径'),
   },
-  wrapTool('retexture', args => runRetexture(controller, args))
+  wrapTool('retexture')
 );
 
 server.tool(
@@ -261,7 +203,7 @@ server.tool(
     exportPreset: z.enum(['Blender', 'Mixamo', '3dsmax']).default('Blender').describe('FBX 导出预设（默认 Blender）'),
     outputDir: z.string().optional().describe('可选：保存绑骨后导出 FBX 的目录路径'),
   },
-  wrapTool('rig', args => runRigging(controller, args))
+  wrapTool('rig')
 );
 
 process.on('SIGINT', async () => {

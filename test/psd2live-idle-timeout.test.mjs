@@ -1,6 +1,7 @@
 // MorphoGem PSD2Live idle-heartbeat download timeout unit tests (node:test, zero network)
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 
 import {
   streamPsd2LiveAsset,
@@ -68,6 +69,18 @@ test('idle heartbeat timeout: steady slow chunks lasting longer than idleTimeout
 
   assert.equal(total, 24);
   assert.equal(idleTimeout.isTimedOut(), false);
+});
+
+test('a pending PSD2Live download times out even when it is the last work in the process', () => {
+  const moduleUrl=new URL('../server/server-node-graph.mjs',import.meta.url).href;
+  const script=`
+    import {createIdleTimeoutController} from ${JSON.stringify(moduleUrl)};
+    const timeout=createIdleTimeoutController(50);
+    timeout.signal.addEventListener('abort',()=>console.log(timeout.getReason().code),{once:true});
+  `;
+  const code=execFileSync(process.execPath,['--input-type=module','-e',script],
+    {encoding:'utf8',windowsHide:true,timeout:15000});
+  assert.equal(code.trim(),'ETIMEDOUT');
 });
 
 test('idle heartbeat timeout: stalled stream aborts promptly with ETIMEDOUT and proxy hint', async () => {

@@ -6,6 +6,7 @@ import os from 'node:os';
 import { snapshotDownloads, waitForCompletedDownload } from '../tripo_mcp/src/downloads.mjs';
 import { TripoController } from '../tripo_mcp/src/tripo-controller.mjs';
 import { createTripoDispatcher } from '../tripo_mcp/daemon.mjs';
+import { runTripoAction } from '../tripo_mcp/src/operations.mjs';
 
 test('waitForCompletedDownload fast-fails on startTimeoutMs when no download starts', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mgem-dl-fastfail-'));
@@ -177,6 +178,144 @@ test('B05 query observes only exact operation responses on an existing studio pa
   assert.deepEqual(await query,{createdOpId:'mine',status:'succeeded'});
   assert.equal(page.listenerCount('response'),0);
   assert.equal((await dispatch('query_op',{createdOpId:'mine'})).status,'succeeded');
+  assert.deepEqual((await dispatch('wait',{createdOpId:'mine'})).modelIds,['asset']);
+});
+
+test('one submission only accepts a successful Studio operation response, then removes its listener',async()=>{
+  const page=new EventEmitter(),controller=new TripoController();
+  const response=(operator_id,url='https://api.tripo3d.ai/v2/studio/operation/generate',ok=true)=>({
+    url:()=>url,ok:()=>ok,request:()=>({method:()=>'POST'}),json:async()=>({data:{operator_id}}),
+  });
+  let clicks=0;
+  const submitted=await controller.submitOnce(page,async()=>{
+    clicks++;
+    page.emit('response',response('other','https://unrelated.invalid/v2/studio/operation/generate'));
+    page.emit('response',response('ignored',undefined,false));
+    page.emit('response',response({id:'invalid'}));
+    page.emit('response',response('mine'));
+  });
+  assert.deepEqual(submitted,{status:'submitted',createdOpId:'mine'});
+  assert.equal(page.listenerCount('response'),0);
+  await assert.rejects(controller.submitOnce(page,()=>{clicks++;},{timeoutMs:10}),{code:'OUTCOME_UNKNOWN'});
+  assert.equal(clicks,2);
+  assert.equal(page.listenerCount('response'),0);
+});
+
+test('terminal output IDs take precedence over input models in a submission or progress envelope',async()=>{
+  const page=new EventEmitter();
+  const controller=new class extends TripoController {async getTripoPage(){return page;}}();
+  for(const [id,completion] of [
+    ['singular',{output:{model_id:'output'}}],
+    ['plural',{model_ids:['source'],output:{model_ids:['output']}}],
+    ['envelope',{model_id:'output'}],
+  ]) {
+    await controller.submitOnce(page,async()=>page.emit('response',{
+      url:()=>'https://api.tripo3d.ai/v2/studio/operation/texture',request:()=>({method:()=>'POST'}),
+      json:async()=>({data:{operator_id:id,model_ids:['source'],source_model_id:'source'}}),
+    }));
+    const done=controller.waitForModels({createdOpId:id,timeoutMs:2000});
+    await new Promise(resolve=>setImmediate(resolve));
+    page.emit('response',{url:()=>'https://api.tripo3d.ai/v2/studio/progress',
+      json:async()=>({data:[{operator_id:id,status:'success',...completion}]})});
+    assert.deepEqual(await done,{createdOpId:id,status:'succeeded',modelIds:['output'],sourceModelId:'source'});
+  }
+});
+
+test('a successful wait freezes candidates even after another progress event or repeated wait',async()=>{
+  let reads=0;
+  const dispatch=createTripoDispatcher({
+    waitForModels:({createdOpId})=>({createdOpId,status:'succeeded',modelIds:[++reads===1?'first':'other']}),
+  });
+  await dispatch('wait',{createdOpId:'same'});
+  assert.deepEqual((await dispatch('wait',{createdOpId:'same'})).modelIds,['first']);
+  assert.equal(reads,1);
+  await assert.rejects(dispatch('export',{effectId:'e',modelId:'other',previousOpId:'same'}),/OUTCOME_UNKNOWN/);
+  for (const modelIds of [[], [''], ['a','a'], 'asset']) {
+    const broken=createTripoDispatcher({waitForModels:()=>({createdOpId:'bad',status:'succeeded',modelIds})});
+    await assert.rejects(broken('wait',{createdOpId:'bad'}),/OUTCOME_UNKNOWN/);
+  }
+});
+
+test('public Tripo workflows stop at an ambiguous or failed step and keep its operation ID',async()=>{
+  for (const reply of [
+    {createdOpId:'other',modelIds:['asset']}, {modelIds:['a','b']}, {modelIds:['wrong']},
+    {status:'failed'}, {status:'pending'}, new Error('timeout'),
+  ]) {
+    const calls=[];
+    const call=async(step,params)=>{
+      calls.push(step);
+      if(step==='select_model') return {createdOpId:'selected',status:'succeeded',modelIds:[params.modelId]};
+      if(step==='smart_uv') return {createdOpId:'uv-1'};
+      if(reply instanceof Error) throw reply;
+      return {createdOpId:'uv-1',status:'succeeded',...reply};
+    };
+    await assert.rejects(runTripoAction(call,'retexture',{modelId:'asset',smartUV:true,outputDir:'out'}),
+      reply.status==='failed'?/TRIPO_OPERATION_FAILED.*uv-1/:/OUTCOME_UNKNOWN.*uv-1/);
+    assert.deepEqual(calls,['select_model','smart_uv','wait']);
+  }
+});
+
+test('public Tripo options are checked before any submission and accept existing mixed-case CLI values',async()=>{
+  const calls=[];
+  const call=async(step,params)=>{
+    calls.push([step,params]);
+    if (step==='generate') return {createdOpId:'op'};
+    if (step==='wait') return {createdOpId:'op',status:'succeeded',modelIds:['mesh']};
+    if (step==='export') return {status:'succeeded',downloadId:'file',export:{modelId:'mesh',glb:'mesh.glb'}};
+    assert.fail(step);
+  };
+  for (const bad of [{downloadTimeoutMs:0},{timeoutMs:-1},{textureResolution:'16k'},{textureQuality:'16K'},{format:'OBJ'}]) {
+    await assert.rejects(runTripoAction(call,'generate_and_export',{outputDir:'out',...bad}),/Invalid|Expected/);
+  }
+  await assert.rejects(runTripoAction(call,'wait',{createdOpId:'op',timeoutMs:NaN}),/Invalid timeoutMs/);
+  assert.deepEqual(calls,[]);
+  await runTripoAction(call,'generate_and_export',{outputDir:'out',textureQuality:'8k',format:'glb',textureResolution:'4K'});
+  assert.deepEqual(calls.map(([step])=>step),['generate','wait','export']);
+  assert.equal(calls[0][1].textureQuality,'8K');
+  assert.equal(calls[2][1].format,'GLB');
+  assert.equal(calls[2][1].textureResolution,'4k');
+});
+
+test('public Tripo file workflows hand each step only the verified model from its predecessor',async()=>{
+  const actions=[];
+  let id;
+  const call=async(step,p)=>{
+    actions.push(step);
+    if(step==='wait') return {status:'succeeded',createdOpId:p.createdOpId,sourceModelId:p.modelId,modelIds:[id]};
+    assert.ok(p.effectId);
+    assert.equal(p.modelId,id);
+    if(step==='export') return {status:'succeeded',downloadId:'download',export:{modelId:id,fbx:'mesh.fbx'}};
+    if(step!=='upload_model') assert.ok(!p.filePath && p.previousOpId);
+    id=step+'-asset';
+    return {createdOpId:step+'-op'};
+  };
+  const result=await runTripoAction(call,'retexture',{filePath:'mesh.fbx',smartUV:true,outputDir:'out'});
+  assert.equal(result.export.modelId,'retexture-asset');
+  assert.deepEqual(actions,['upload_model','wait','smart_uv','wait','retexture','wait','export']);
+});
+
+test('segmentation saves and exports only the result linked to its original upload',async()=>{
+  const calls=[];
+  let url,reads=0;
+  const page={
+    goto:dest=>{url=dest;},url:()=>url,
+    evaluate:()=>[null,null,true,false][reads++],
+  };
+  const dispatch=createTripoDispatcher({
+    uploadModel:()=>({createdOpId:'up'}),
+    getTripoPage:()=>page,assertNotBlocked(){},
+    withUiShield:(_page,_label,run)=>run({}),
+    async submitOnce(_page,click){await click();return {createdOpId:'seg'};},
+    waitForModels:({createdOpId})=>({createdOpId,status:'succeeded',modelIds:createdOpId==='up'?['mesh']:['parts'],
+      sourceModelId:createdOpId==='seg'?'mesh':undefined}),
+    exportModels:({modelId})=>({items:[{modelId,fbx:'parts.fbx'}]}),
+  });
+  const run=(step,params)=>{calls.push(step);return dispatch(step,params);};
+  const result=await runTripoAction(run,'segment',{filePath:'input.glb',outputDir:'out'});
+  assert.deepEqual(calls,['upload_model','wait','segment','wait','save_segment','export']);
+  assert.equal(result.export.modelId,'parts');
+  assert.ok(url.endsWith('/segmentation/mesh'));
+  await assert.rejects(dispatch('segment',{effectId:'another',filePath:'input.glb'}),/Separate upload/);
 });
 
 test('B04 smart UV, retexture and VRM each wait for their own operation before exporting',async()=>{

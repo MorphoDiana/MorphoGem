@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import os from 'node:os';
+import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { verifyFbxHeader } from './src/downloads.mjs';
+import { createTripoDispatcher } from './daemon.mjs';
 import { createNewProject, packProject, unpackProject, checkFBX } from '../public/mgem-project.mjs';
 import { registerGraphDocument, createNode, connectPorts, nodeStatus, defaultHeightForPartName } from '../public/node-graph.mjs';
 import { buildNodeGraphViewsPrompt, computeLockedNodesForViews } from '../public/node-graph-prompts.mjs';
@@ -64,6 +66,76 @@ async function testCliAndDaemon() {
     await fs.rm(dir, {recursive:true, force:true, maxRetries:4});
   }
   console.log('[PASS] Persistent daemon auto-spawn + authenticated RPC + clean shutdown verified');
+}
+
+async function testTripoClients() {
+  // Real CLI, stdio MCP and dispatcher. No Studio page or online operations.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-tripo-clients-'));
+  const stateFile = path.join(dir, 'state.json');
+  const createdOpId = '00012345678901234567';
+  const calls = [];
+  let lostReply = false;
+  const dispatch = createTripoDispatcher({
+    generate: () => ({ status: 'submitted', createdOpId }),
+    waitForModels: ({createdOpId: id}) => {
+      assert.equal(id, createdOpId);
+      return {createdOpId, status: 'succeeded', modelIds: ['z', 'a']};
+    },
+    status: () => ({assets:[{modelId:'z',status:'ready'}]}),
+    exportModels: ({modelIds,format}) => ({items:[{modelId:modelIds[0],[format.toLowerCase()]:'result.'+format.toLowerCase()}]}),
+  });
+  const service = http.createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const {action, params} = JSON.parse(Buffer.concat(chunks));
+      if (action !== 'ping') calls.push({action, params});
+      const result = await dispatch(action, params);
+      if (lostReply) {
+        res.writeHead(200);
+        res.write('{"ok":');
+        return setImmediate(() => res.destroy());
+      }
+      res.end(JSON.stringify({ok:true, result}));
+    } catch (err) {
+      res.writeHead(500);
+      res.end(JSON.stringify({ok:false, error:err.message}));
+    }
+  });
+  await new Promise((resolve,reject) => service.once('error',reject).listen(0,'127.0.0.1',resolve));
+  const env = {TRIPO_DAEMON_STATE_FILE:stateFile};
+  const cli = (...args) => execFileAsync(process.execPath, [path.join(__dirname,'cli.mjs'),...args],
+    {env:{...process.env,...env},timeout:15000}).then(({stdout}) => JSON.parse(stdout));
+  const client = new Client({name:'tripo-workflow-test',version:'1.0.0'});
+  try {
+    await fs.writeFile(stateFile,JSON.stringify({port:service.address().port,token:'test'}));
+    await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(__dirname,'server.mjs')],env}));
+    const run = (name,args) => client.callTool({name:'tripo_'+name,arguments:args});
+    const views = {front:'front.png',left:'left.png',right:'right.png',back:'back.png'};
+    const generated = await run('generate_and_export',{...views,outputDir:dir});
+    assert.ok(!generated.isError, generated.content[0].text);
+    assert.deepEqual(JSON.parse(generated.content[0].text).exports,[{modelId:'a',fbx:'result.fbx'}]);
+    assert.deepEqual(calls.map(c=>c.action),['generate','wait','export']);
+    assert.ok(calls[0].params.effectId && calls[0].params.effectId !== calls[2].params.effectId);
+    assert.equal(calls[2].params.previousOpId,createdOpId);
+    assert.equal((await cli('wait','--created-op-id',createdOpId)).createdOpId,createdOpId);
+    assert.equal((await cli('export','--model-ids','z','--format','GLB','--output-dir',dir)).items[0].glb,'result.glb');
+    assert.deepEqual(calls.slice(-2).map(c=>c.action),['select_model','export']);
+    await assert.rejects(cli('generate','--count','2'),/count/);
+    await assert.rejects(cli('export','--model-ids','a,z','--output-dir',dir),/modelId/);
+    assert.equal(calls.length,6);
+    lostReply = true;
+    const uncertain = await run('generate',{...views,wait:false});
+    assert.equal(uncertain.isError,true);
+    assert.match(uncertain.content[0].text,/OUTCOME_UNKNOWN/);
+    assert.deepEqual(calls.slice(6).map(c=>c.action),['generate']);
+    console.log('[PASS] CLI and MCP use per-operation receipts and stop on lost replies');
+  } finally {
+    await client.close();
+    service.closeAllConnections();
+    await new Promise(resolve => service.close(resolve));
+    await fs.rm(dir,{recursive:true,force:true,maxRetries:4});
+  }
 }
 
 async function testMgemArchiveAndBilingualPrompts() {
@@ -227,6 +299,7 @@ async function testFbxVerifier() {
 }
 
 await testMcpHandshake();
+await testTripoClients();
 await testCliAndDaemon();
 await testMgemArchiveAndBilingualPrompts();
 await testFbxVerifier();

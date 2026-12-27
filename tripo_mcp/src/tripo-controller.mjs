@@ -72,6 +72,16 @@ function extractUuid(str) {
   return m ? m[1].toLowerCase() : null;
 }
 
+function studioResponsePath(response) {
+  const url=URL.parse(response.url());
+  return url?.protocol==='https:' && /(^|\.)tripo3d\.ai$/i.test(url.hostname) ? url.pathname : '';
+}
+
+function operationModels(data) {
+  if (data?.model_ids!=null) return data.model_ids;
+  if (data?.model_id!=null) return [data.model_id];
+}
+
 export class TripoController {
   #browser = null;
   #connecting = null;
@@ -93,6 +103,12 @@ export class TripoController {
     } finally {
       release();
     }
+  }
+
+  // External post-processing functions navigate the same page as generate,
+  // upload and export. Serialize their entire setup and single submission.
+  withWorkspace(fn) {
+    return this.#withLock(fn);
   }
 
   async ensureBrowser() {
@@ -645,7 +661,7 @@ export class TripoController {
 
   /**
    * Configures Tripo Generate workspace, uploads 4 multi-view images (or 1 single image),
-   * clicks Generate `count` times, and optionally waits for all models to complete.
+   * then submits exactly one operation. Waiting uses the returned ID.
    */
   #operations = new Map();
 
@@ -655,10 +671,13 @@ export class TripoController {
     let resolveId;
     const response=new Promise(resolve=>{resolveId=resolve;});
     const listener=async res=>{
-      if (!res.url().includes('/v2/studio/operation/') || res.request().method()!=='POST') return;
+      if (!studioResponsePath(res).includes('/v2/studio/operation/') || res.request().method()!=='POST' ||
+          res.ok?.()===false) return;
       const body=await res.json().catch(()=>null);
       const id=body?.data?.operator_id;
-      if (id) resolveId({createdOpId:String(id),data:body.data});
+      if ((typeof id==='string' && id.trim()) || (Number.isSafeInteger(id) && id>0)) {
+        resolveId({createdOpId:String(id),data:body.data});
+      }
     };
     let timer;
     page.on('response',listener);
@@ -690,12 +709,8 @@ export class TripoController {
     polycount = smartMesh ? 25000 : 5000000,
     generateInParts = false,
     count = 1,
-    wait = false,
-    pollIntervalMs = 6000,
-    timeoutMs = 600000,
-    screenshotDir,
   } = {}) {
-    if (count < 1 || count > 4) throw new Error(`Invalid candidate count: ${count} (expected 1..4)`);
+    if (count !== 1) throw new Error('Only count=1 is supported');
     if (mode === 'multiview') {
       for (const [k, v] of [['front', front], ['left', left], ['right', right], ['back', back]]) {
         if (!v) throw new Error(`Missing required multiview image "${k}"`);
@@ -1176,11 +1191,9 @@ export class TripoController {
       }
 
       // 8. Submit generation task(s) and capture newly created modelId(s).
-      // In Smart Mesh mode, generating 1 or 4 costs the exact same credits and Tripo outputs 4 variants per batch:
-      // - When smartMesh=true and count=1 (default), ensure batch size is 4, click Generate ONCE, and return all 4 variants!
-      // - When smartMesh=true and count in {2,3,4}, also run a single 4-variant batch (same price!) and return `count` variants.
+      // One Smart Mesh submission can produce multiple candidates. Follow-up
+      // steps must select just one of the models in the operation receipt.
       await this.#scrollAssetsPanelToTop(page);
-
 
       if (smartMesh) {
         const batchBtnRect = await page.evaluate(() => {
@@ -1235,7 +1248,9 @@ export class TripoController {
   }
 
   async waitForModels({createdOpId,timeoutMs=600000}={}) {
-    if (!createdOpId) throw Error('OUTCOME_UNKNOWN');
+    if (typeof createdOpId!=='string'||!createdOpId.trim()) throw Error('OUTCOME_UNKNOWN');
+    const terminal=this.#operations.get(createdOpId)?.terminal;
+    if (terminal?.status==='failed' || terminal?.modelIds?.length) return terminal;
     const page=await this.getTripoPage({navigateIfNeeded:false});
     return this.#observeProgress(page,createdOpId,timeoutMs,false);
   }
@@ -1261,15 +1276,17 @@ export class TripoController {
         if (['failed','error','cancelled'].includes(status)) return done({createdOpId,status:'failed'});
         if (!['success','succeeded','completed','done'].includes(status)) return;
         const op=this.#operations.get(createdOpId);
-        const modelIds=hit.model_ids??hit.output?.model_ids??op?.model_ids??
-          [hit.output?.model_id??hit.model_id??op?.model_id].filter(Boolean);
+        // The submit envelope may still describe the source mesh. Prefer
+        // the finished output, including a single ID over an older array.
+        const modelIds=operationModels(hit.output)??operationModels(hit)??
+          operationModels(op?.output)??operationModels(op)??[];
+        if (!Array.isArray(modelIds) || !modelIds.every(id=>typeof id==='string' && id.trim()) ||
+            new Set(modelIds).size!==modelIds.length) return;
         if (modelIds.length || query) done({createdOpId,status:'succeeded',modelIds,
-          sourceModelId:hit.source_model_id??op?.source_model_id});
+          sourceModelId:hit.source_model_id??hit.output?.source_model_id??op?.source_model_id});
       };
       const listener=async res=>{
-        const url=new URL(res.url());
-        if (url.protocol!=='https:' || !/(^|\.)tripo3d\.ai$/i.test(url.hostname) ||
-            !url.pathname.endsWith('/v2/studio/progress')) return;
+        if (!studioResponsePath(res).endsWith('/v2/studio/progress') || res.ok?.()===false) return;
         const json=await res.json().catch(()=>null);
         if (Array.isArray(json?.data)) json.data.forEach(inspect);
       };
