@@ -22,6 +22,7 @@ import {createProjectSkills,compileSkillConstraints,checkSkillMetrics,skillIndex
 const reads=['status','inspect','skill'];
 const quiet=['IDLE','READY','PAUSED','DECISION'];
 const terminal=['COMPLETED','FAILED'];
+const imageFeeMicros=500000;
 const id=v=>matchesDefinition('uuid',v);
 const validDigest=v=>matchesDefinition('hash',v);
 const stale=(s,partId)=>Math.max(0,...Object.values(s.progress).filter(g=>partId===undefined || g.partId===partId).map(g=>g.stale));
@@ -174,6 +175,12 @@ export function createMasterController(options) {
     return !costMicros || policy.feeAuthorized===true || options.defaultApiFees===true ||
       s.feeApproval && Date.parse(s.feeApproval.expiresAt)>now() &&
       s.meter.used.costMicros+s.meter.reserved.costMicros+costMicros<=s.feeApproval.maxCostMicros;
+  }
+  // A task's spending ceiling alone does not authorize an API image. Recheck
+  // before each view, since other jobs can consume the remaining allowance.
+  async function imagePolicy(s) {
+    if (await remainingCost(s)<imageFeeMicros) return {cliOnly:true};
+    return maySpend(s,imageFeeMicros)?{}:{requireFeeApproval:true};
   }
   function handoff(tx,evidence,reasons,events,operationId=null) {
     const {s}=tx;
@@ -678,7 +685,22 @@ export function createMasterController(options) {
       // A failed or unaudited root stage still belongs to its original, separately granted phase.
       if (!op.phase && s.rootPhase) op.phase=s.rootPhase;
       op.jobs=compileJobs(s,op,schedule);
-      await options.checkDispatch?.(op.jobs);
+      if (options.checkDispatch) {
+        const imageOptions=await imagePolicy(s);
+        try { await options.checkDispatch(op.jobs,imageOptions); }
+        catch (e) {
+          // The configured routes have no usable subscription. Ask before
+          // claiming a job or charging an attempt to its stage.
+          if (imageOptions.requireFeeApproval && e.code==='APPROVAL_REQUIRED') {
+            const g=gate(s,'fee','仅有付费生图渠道可用，确认本次任务的费用上限？');
+            g.forImages=true;
+            if (decision) decision.requiresUser=true;
+            if (ctx[hostWake]) consumeWake(s,events,s.wakeQueue.find(w=>w.wakeId===ctx[hostWake]),'APPROVAL_REQUIRED');
+            tx.commit('FeeApprovalRequired',true,{},events);
+          }
+          throw e;
+        }
+      }
       if (op.jobs.some(j=>j.kind==='audit_only')) {
         op.jobs=op.jobs.filter(j=>j.kind==='audit_only');
         op.until='one_stage';
@@ -1382,7 +1404,7 @@ export function createMasterController(options) {
       }
       reserveBudget(s,effectId,upper,job.jobId);
       // A production image effect invokes exactly one hosted image request.
-      if(imageApi) await reserveFee(s,500000);
+      if(imageApi) await reserveFee(s,imageFeeMicros);
       s.externalEffects[effectId]={effectId,...(feeId && {feeId}),jobId:job.jobId,step,attempt:1,inputDigest:s.inputDigest,
         requestDigest:details.requestDigest??digest([step,job.baseDigest]),sourceId:details.sourceId??job.sourceId??null,
         selectedModelId:details.selectedModelId??null,intentDigest:digest([job.baseDigest,step,upper,details]),
@@ -1404,6 +1426,12 @@ export function createMasterController(options) {
     } catch (e) {
       if (!api && job.stage==='whole_views' && step.startsWith('review-') && e.code==='AUDIT_INVALID' && e.reviewUsage)
         outcome={failed:true,code:e.code,usage:e.reviewUsage};
+      // The native, tool-free reviewer has exited without a verdict. Charge
+      // the full review allowance when usage was lost. No image was submitted
+      // by this step and the candidate still has to pass independent review.
+      else if (viewReview && options.track==='cli' && !feeId && !details.requiresId &&
+          ['TIMEOUT','PROVIDER_UNAVAILABLE','AUDIT_INVALID'].includes(e.code))
+        outcome={failed:true,code:'PROVIDER_UNAVAILABLE',usage:e.reviewUsage??upper};
       else outcome=api && !used ? {notSent:true,code:e.code} : {unknown:true};
     }
     await ledger.transaction(({s,commit})=>{
@@ -1508,6 +1536,46 @@ export function createMasterController(options) {
     retired=false;
     return result;
   }
+  // Older clients froze a completed CLI worker when its read-only view
+  // review timed out. Reconcile only that single, closed job. Submissions,
+  // paid calls and interrupted processes retain their ordinary recovery path.
+  function recoverViewReview(tx,effects) {
+    const {s,commit}=tx,d=s.pendingDecision;
+    if (s.track!=='cli' || s.state!=='RECOVERING' || s.recoveryError || s.activeOperationId ||
+        s.userGate || s.activity.running.length || effects.length!==1 || d?.kind!=='BATCH_EXCEPTION' ||
+        d.reasons?.length!==1 || d.reasons[0]!=='OUTCOME_UNKNOWN') return false;
+    const [e]=effects;
+    if (e.status!=='unknown' || !/^review-\d+$/.test(e.step) || e.feeId || e.createdOpId ||
+        e.providerRef || e.resultDigest!==digest(null) || e.inputDigest!==s.inputDigest) return false;
+    const cause=s.wakeQueue.find(w=>w.decisionId===d.decisionId && w.operationId);
+    const op=s.operations[cause?.operationId],job=op?.jobs[0];
+    if (!op?.closed || op.state!=='unknown' || op.jobs.length!==1 || job.jobId!==e.jobId ||
+        job.kind!=='produce' || job.stage!=='whole_views' || job.status!=='failed' ||
+        job.epoch!==s.epoch || job.sourceId!==s.activeBomId || e.sourceId!==job.sourceId ||
+        job.errorCode!=='OUTCOME_UNKNOWN') return false;
+    const child=s.reservations[e.effectId],parent=s.reservations[job.jobId];
+    if (!child?.unknown || child.parentId!==job.jobId || !parent?.unknown || parent.parentId ||
+        Object.keys(s.reservations).length!==2 || child.amount.modelRequests!==1 ||
+        child.amount.images<2 || child.amount.costMicros || child.amount.tripoCalls) return false;
+    settleBudget(s,e.effectId,{...child.amount});
+    // The previous host discarded the builder's usage on an unknown result.
+    // Its CLI tool call ran once, while the unstarted views are still unused.
+    const builder=options.workerTrack==='cli' && !Object.values(s.externalEffects).some(x=>
+      x.jobId===job.jobId && x.step.startsWith('builder-'));
+    settleBudget(s,job.jobId,builder?{modelRequests:Math.min(1,parent.amount.modelRequests??0),
+      toolCalls:Math.min(1,parent.amount.toolCalls??0),tokens:parent.amount.tokens??0}:{});
+    e.status='failed';
+    op.unknown=false;
+    op.state='failed';
+    job.errorCode=op.errorCode='PROVIDER_UNAVAILABLE';
+    const events=[];
+    dismiss(s,events);
+    s.state='DECISION';
+    const wake=handoff(tx,d.evidence,[job.errorCode],events,op.operationId);
+    pause(s,'drain',events);
+    commit('Reconciled',true,{operationId:op.operationId,jobId:job.jobId,wake},events);
+    return true;
+  }
   async function recover({publicationOnly=false}={}) {
     const pending=await ledger.transaction(async tx=>{
       const {s,commit}=tx;
@@ -1516,6 +1584,7 @@ export function createMasterController(options) {
       const effects=Object.values(s.externalEffects).filter(e=>['submitted','intent','unknown'].includes(e.status));
       const exports=Object.values(s.operations).filter(o=>o.exportId && o.state==='accepted');
       const op=s.operations[s.activeOperationId];
+      if (!publicationOnly && !s.publication && recoverViewReview(tx,effects)) return {effects:[],exports};
       const interrupted=op || s.publication && !s.publication.settled || effects.length || s.activity.running.length;
       if (interrupted && !terminal.includes(s.state) && s.state!=='RECOVERING') {
         s.state='RECOVERING'; s.epoch++;
@@ -1594,7 +1663,7 @@ export function createMasterController(options) {
         running.set(job.jobId,controller);
         try {
           const result=await executeOneStage(job,executors,{signal:controller.signal,
-            effect:(...args)=>effect(job,...args)});
+            imagePolicy:async()=>imagePolicy(await ledger.state()),effect:(...args)=>effect(job,...args)});
           if (!controller.signal.aborted) await settle(job,result);
         } finally { running.delete(job.jobId); }
       }
@@ -1801,6 +1870,25 @@ export function createMasterController(options) {
       else if (wake) await ledger.consumeWake(wake.wakeId,turnId);
     }
   }
+  // Older hosts failed an image job before sending anything when a paid
+  // provider came first. Only an explicit resume may retry that exact case.
+  function resumeImageJob(s,w,d) {
+    if (d.kind!=='BATCH_EXCEPTION' || d.requiresUser || d.reasons?.length!==1 ||
+        !w.eventId || !options.checkDispatch) return false;
+    if (!Object.values(s.userApprovalRefs).some(a=>a.eventId===w.eventId && a.scope==='resume' &&
+        a.option==='resume' && a.proof===d.evidenceDigest)) return false;
+    const cause=s.wakeQueue.find(x=>x.decisionId===d.decisionId && x.operationId);
+    const op=s.operations[cause?.operationId];
+    if (!op?.closed || op.jobs.length!==1) return false;
+    const [job]=op.jobs;
+    if (job.kind!=='produce' || job.status!=='failed' || job.errorCode!==d.reasons[0]) return false;
+    const effects=Object.values(s.externalEffects).filter(e=>e.jobId===job.jobId);
+    if (job.errorCode==='APPROVAL_REQUIRED')
+      return ['whole_views','part_design','part_views'].includes(job.stage) && !effects.length;
+    return job.errorCode==='PROVIDER_UNAVAILABLE' && job.stage==='whole_views' && s.track==='cli' &&
+      effects.some(e=>e.status==='failed' && /^review-\d+$/.test(e.step) && !e.feeId && !e.createdOpId) &&
+      effects.every(e=>['settled','failed'].includes(e.status));
+  }
   // An explicitly delegated production run only needs the model for planning and repairs.
   // Handle routine handoffs through the normal revision, audit and publication checks.
   async function continueProduction(s) {
@@ -1811,7 +1899,8 @@ export function createMasterController(options) {
     const d=s.pendingDecision;
     const w=s.wakeQueue.find(w=>w.status==='pending' && w.scope==='production' &&
       (w.decisionId ? w.decisionId===d?.decisionId : !!w.operationId || !!w.eventId));
-    if (!w || (d && !['BOM_READY','WHOLE_VIEWS_READY','STAGE_READY','DELIVERY_READY'].includes(d.kind))) return false;
+    if (!w || (d && !['BOM_READY','WHOLE_VIEWS_READY','STAGE_READY','DELIVERY_READY'].includes(d.kind) &&
+        !resumeImageJob(s,w,d))) return false;
     // A limited image request ends at the requested stage. Never spin on an empty operation.
     if (!d && ['part_design','part_views'].includes(s.target) &&
         s.plan.partIds.every(id=>boundHead(s,id,s.target)?.passed)) return false;
@@ -1826,6 +1915,7 @@ export function createMasterController(options) {
       const reason=response.error?.code || 'QUALITY_FAILED';
       if (['STALE_DECISION','REVISION_CONFLICT','STALE_EPOCH'].includes(reason)) return false;
       return ledger.transaction(({s:live,commit})=>{
+        if (reason==='APPROVAL_REQUIRED' && live.userGate?.kind==='fee') return true;
         // A rejected call can omit the revision (including a tool budget rejection).
         // Never reschedule the same failed wake without persisting a state change.
         if (live.revision!==(response.revision??s.revision) || live.epoch!==s.epoch ||

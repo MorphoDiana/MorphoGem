@@ -570,6 +570,126 @@ test('image attempts debit subscription usage and authorize each paid fallback s
   }
 });
 
+test('explicit resume retries an unsent whole-view job on the same CLI task without granting API fees',async t=>{
+  const limit={...budget,maxCostMicros:10000000};
+  const dispatch=[],generation=[],sources=[];
+  const c=await fixture(t,{track:'cli',workerTrack:'cli',accountApi:true,budget:limit,
+    policy:{autoAdvance:true,feeAuthorized:false},estimateJob:()=>({images:1,modelRequests:1}),
+    checkDispatch:(jobs,policy)=>dispatch.push(policy),
+    executors:{produce:async (job,{imagePolicy,effect})=>{
+      sources.push(job.sourceId);
+      generation.push(await imagePolicy());
+      if (sources.length===1) return {ok:false,code:'APPROVAL_REQUIRED'};
+      await effect('image_cli-1',{images:1,modelRequests:1},async()=>({value:{generated:true}}));
+      return success(job,{views:job.roles.map(role=>({role}))});
+    }}});
+  const {activeBomId}=must(await c.call(request('plan',plan({target:'whole_views',wholeViews:'required',budget:limit}))));
+  const failed=await c.wake({},{maxTurns:0});
+  assert.equal(failed.pendingDecision.kind,'BATCH_EXCEPTION');
+  assert.deepEqual(failed.pendingReasons,['APPROVAL_REQUIRED']);
+  assert.deepEqual(failed.externalEffects,{});
+  assert.equal(failed.meter.used.jobs,1);
+  must(await c.call(request('pause',{mode:'drain',reason:'image approval'},failed.revision)));
+  assert.equal(await c.claimWake(),null);
+  const paused=await c.state();
+  assert.equal(paused.state,'PAUSED');
+  await c.deliverTrustedEvent(ui(),event('UserDecision',paused.revision,{option:'resume',scope:'resume',
+    gateId:paused.pauseGateId,decisionId:paused.pendingDecision.decisionId,evidenceDigest:paused.pendingDecision.evidenceDigest,
+    authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'}));
+  const ready=await c.wake({},{maxTurns:0});
+  assert.equal(ready.pendingDecision.kind,'WHOLE_VIEWS_READY');
+  assert.equal(ready.activeBomId,activeBomId);
+  assert.deepEqual(sources,[activeBomId,activeBomId]);
+  assert.deepEqual(dispatch,[{requireFeeApproval:true},{requireFeeApproval:true}]);
+  assert.deepEqual(generation,dispatch);
+  assert.deepEqual(ready.meter.limit,limit);
+  assert.equal(ready.meter.used.jobs,2);
+  assert.equal(ready.meter.used.images,1);
+  assert.equal(ready.meter.used.costMicros,0);
+  assert.equal(ready.policy.feeAuthorized,false);
+  assert.equal(ready.feeApproval,null);
+});
+
+test('CLI review timeout spends its reservation and a legacy unknown review recovers without resubmitting',async t=>{
+  for (const failure of ['timeout','legacy','image']) {
+    let attempts=0;
+    const c=await fixture(t,{track:'cli',workerTrack:'cli',accountApi:true,checkDispatch:()=>{},
+      policy:{autoAdvance:true},estimateJob:()=>({modelRequests:4,images:5,tokens:400,toolCalls:1}),
+      executors:{produce:async (job,{effect})=>{
+        if (++attempts===1) await effect(failure==='image'?'image_cli-1':'review-1',
+          {modelRequests:1,images:2,tokens:200},async()=>{
+            throw Object.assign(Error('lost'),{code:failure==='legacy'?'OUTCOME_UNKNOWN':'TIMEOUT'});
+          });
+        return success(job,{views:job.roles.map(role=>({role}))});
+      }}});
+    must(await c.call(request('plan',plan({target:'whole_views',wholeViews:'required'}))));
+    const failed=await c.wake({},{maxTurns:0});
+    if (failure==='timeout') {
+      assert.equal(failed.state,'DECISION');
+      assert.deepEqual(failed.pendingReasons,['PROVIDER_UNAVAILABLE']);
+      assert.equal(failed.meter.used.tokens,200);
+      assert.deepEqual(failed.reservations,{});
+      continue;
+    }
+    assert.equal(failed.state,'RECOVERING');
+    const recovered=await c.recover();
+    assert.equal(attempts,1);
+    assert.equal((await c.recover()).lastSeq,recovered.lastSeq);
+    if (failure==='image') {
+      assert.equal(recovered.state,'RECOVERING');
+      assert.deepEqual(recovered.reservations,failed.reservations);
+      continue;
+    }
+    assert.equal(recovered.state,'PAUSED');
+    assert.equal(recovered.meter.used.tokens,400);
+    assert.equal(recovered.meter.used.images,2);
+    assert.deepEqual(recovered.reservations,{});
+    assert.equal(Object.values(recovered.externalEffects)[0].status,'failed');
+    await c.deliverTrustedEvent(ui(),event('UserDecision',recovered.revision,{option:'resume',scope:'resume',
+      gateId:recovered.pauseGateId,decisionId:recovered.pendingDecision.decisionId,
+      evidenceDigest:recovered.pendingDecision.evidenceDigest,authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'}));
+    const ready=await c.wake({},{maxTurns:0});
+    assert.equal(ready.pendingDecision.kind,'WHOLE_VIEWS_READY');
+    assert.equal(attempts,2);
+  }
+});
+
+test('API-only image preflight requires a fee decision before dispatch and rechecks remaining funds per image',async t=>{
+  const limit={...budget,maxCostMicros:500000};
+  const dispatch=[],generation=[];
+  const c=await fixture(t,{track:'cli',workerTrack:'cli',accountApi:true,budget:limit,
+    policy:{autoAdvance:true,feeAuthorized:false},estimateJob:()=>({images:1,modelRequests:1}),
+    checkDispatch:(jobs,policy)=>{
+      dispatch.push(policy);
+      if (policy.requireFeeApproval) throw Object.assign(Error('APPROVAL_REQUIRED'),{code:'APPROVAL_REQUIRED'});
+    },
+    executors:{produce:async (job,{imagePolicy,effect})=>{
+      generation.push(await imagePolicy());
+      await effect('image-1',{images:1,modelRequests:1},async()=>({value:{generated:true}}));
+      generation.push(await imagePolicy());
+      return success(job,{views:job.roles.map(role=>({role}))});
+    }}});
+  must(await c.call(request('plan',plan({target:'whole_views',wholeViews:'required',budget:limit}))));
+  const waiting=await c.wake({},{maxTurns:0});
+  assert.equal(waiting.state,'WAITING_USER');
+  assert.equal(waiting.userGate.kind,'fee');
+  assert.equal(waiting.userGate.forImages,true);
+  assert.ok(waiting.wakeQueue.every(w=>w.status==='consumed'));
+  assert.equal(waiting.meter.used.jobs,0);
+  assert.deepEqual(waiting.operations,{});
+  assert.deepEqual(generation,[]);
+  const {gateId,decisionId,evidenceDigest}=waiting.userGate;
+  await c.deliverTrustedEvent(ui(),event('UserDecision',waiting.revision,{option:'approve',scope:'fee',
+    gateId,decisionId,evidenceDigest,maxCostMicros:limit.maxCostMicros,authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'}));
+  const ready=await c.wake({},{maxTurns:0});
+  assert.equal(ready.pendingDecision.kind,'WHOLE_VIEWS_READY');
+  assert.deepEqual(dispatch,[{requireFeeApproval:true},{}]);
+  assert.deepEqual(generation,[{},{cliOnly:true}]);
+  assert.equal(ready.meter.used.jobs,1);
+  assert.equal(ready.meter.used.costMicros,limit.maxCostMicros);
+  assert.equal(ready.meter.reserved.costMicros,0);
+});
+
 test('P0-13 whole views, mirror dependency, Tripo block and limited handoff',async t=>{
   const routes=[];
   const c=await fixture(t,{policy:{feeAuthorized:true},executors:{

@@ -762,7 +762,9 @@ export function initAgySessionsUI(hooks = {}) {
     const isLive = Boolean(d) && liveDecId === targetDecId;
     const bar = makeEl('div', 'agy-ms-actions');
     if (gate?.question && isLive) {
-      const question=gate.kind==='stage'?tr('本阶段已通过审核，确认继续？','This stage passed review. Continue?'):gate.question;
+      const question=gate.kind==='stage'?tr('本阶段已通过审核，确认继续？','This stage passed review. Continue?'):
+        gate.forImages?tr('仅有付费生图渠道可用，每次请求预留 0.50 美元。是否授权本次任务的费用上限？',
+          'Only paid image routes are available. Each request reserves $0.50. Authorize the task spending limit?'):gate.question;
       card.append(makeEl('div', 'agy-ms-question', `💬 ${question}`));
     }
     for (const spec of buttons) {
@@ -1327,10 +1329,11 @@ export function initAgySessionsUI(hooks = {}) {
     const activeDec = masterPlane.milestone;
     const completed = masterPlane.data?.state === 'COMPLETED';
     const hasArchived = masterPlane.archivedCards.length > 0;
-    const inputGateOnly = !activeDec && masterPlane.data?.state === 'WAITING_USER' && masterPlane.data.userGate;
+    const imageFee = masterPlane.data?.userGate?.kind==='fee' && masterPlane.data.userGate.forImages;
+    const standaloneGate = (!activeDec || imageFee) && masterPlane.data?.state === 'WAITING_USER' && masterPlane.data.userGate;
     const resumeGateOnly = resumeGate();
 
-    if (!activeDec && !completed && !hasArchived && !inputGateOnly && !resumeGateOnly) {
+    if (!activeDec && !completed && !hasArchived && !standaloneGate && !resumeGateOnly) {
       milestoneHost.hidden = true;
       milestoneHost.replaceChildren();
       return;
@@ -1348,7 +1351,7 @@ export function initAgySessionsUI(hooks = {}) {
       milestoneHost.append(histDetails);
     }
 
-    if (inputGateOnly) {
+    if (standaloneGate) {
       const g = masterPlane.data.userGate;
       const fee = g.kind === 'fee';
       const gateCard = makeEl('section', 'agy-ms-card input-gate');
@@ -1368,7 +1371,7 @@ export function initAgySessionsUI(hooks = {}) {
     }
 
     if (activeDec) {
-      const card = renderDecisionCard(activeDec, Boolean(resumeGateOnly));
+      const card = renderDecisionCard(activeDec, Boolean(resumeGateOnly || imageFee));
       if (card) milestoneHost.append(card);
     }
 

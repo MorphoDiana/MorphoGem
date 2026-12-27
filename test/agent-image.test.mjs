@@ -42,8 +42,10 @@ test('production image preflight checks the configured order and cancellation st
   assert.equal((await productionImageChannel()).id,'codex');
   await configure(['api:gemini_image']);
   await assert.rejects(productionImageChannel({cliOnly:true}),{code:'BUDGET_EXHAUSTED'});
+  await assert.rejects(productionImageChannel({requireFeeApproval:true}),{code:'APPROVAL_REQUIRED'});
   await configure(['api:gemini_image','cli:codex']);
   assert.equal((await productionImageChannel({cliOnly:true})).id,'codex');
+  assert.equal((await productionImageChannel({requireFeeApproval:true})).id,'codex');
   assert.equal((await productionImageChannel()).id,'gemini_image');
   await aiKeys('save',{id:'openai_image',enabled:true,apiKey:'fake-openai'});
   await configure(['cli:antigravity','api:openai_image','api:gemini_image']);
@@ -266,6 +268,12 @@ test('explicit image routes use only selected profiles and advance only on confi
   assert.deepEqual(kinds.splice(0),['cli']);
   assert.equal(await calls(),'codex');
   process.env.codex_ERROR='success';
+  const unpaid={...host,requireFeeApproval:true};
+  assert.equal((await run(['api:gemini_image','cli:codex','api:openai_image'],[],'configured',unpaid)).channel,'codex');
+  assert.deepEqual(kinds.splice(0),['cli']);
+  assert.equal(await calls(),'codex');
+  await assert.rejects(run(apis,[],'configured',unpaid),{code:'APPROVAL_REQUIRED'});
+  assert.equal(await calls(),'');
   assert.equal((await run(['cli:codex'],[],'configured',host)).channel,'codex');
   assert.deepEqual(kinds.splice(0),['cli']);
   assert.equal(await calls(),'codex');

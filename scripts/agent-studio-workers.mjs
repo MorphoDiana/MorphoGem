@@ -2116,7 +2116,7 @@ export async function runWorkerBuilderTurn(runtime,turn,worker,track,signal) {
 // All mutable staging lives on a job-local branch. Only settleJob can adopt the
 // verified checkpoint as a master head. A second process cannot claim this ID.
 export function apiProduction({projectDir,taskId,route,assertCurrent,references,partMasks,review,runtimeOptions={},callTripo,cliImagesOnly=false}) {
-  async function produce(job,{signal,effect}) {
+  async function produce(job,{signal,effect,imagePolicy}) {
     const {jobId,stage,partId,sourceId,workspaceKey}=job;
     guard(uuid.test(jobId) && uuid.test(sourceId) && /^[\w-]+$/.test(workspaceKey),'SCOPE_DENIED');
     if (stage==='whole_views') {
@@ -2152,7 +2152,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     const generate=async(_,file)=>{
       check();
       await runtimeOptions.assertRoute?.();
-      const {output,channel}=await generateImage('configured',file,{root:dir,signal,cliOnly:cliImagesOnly,
+      const {output,channel}=await generateImage('configured',file,{root:dir,signal,cliOnly:cliImagesOnly,...await imagePolicy?.(),
         effect:imageEffect
       });
       return {output,channel};

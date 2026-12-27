@@ -78,20 +78,68 @@ function correction(defects) {
   return defects.map(d=>d.issue+' → '+d.fix).join('\n');
 }
 
-// A failed sequence has no checkpoint. Accept only the current branch's
-// most recent settled inspections, never arbitrary files from a draft.
+// A timed-out CLI inspection has no verdict. Its request still pins the
+// candidate, artwork and accepted projections. Recover pixels for reinspection
+// only, never a pass. A changed prompt or reference invalidates the match.
+async function interruptedCandidate(folder,state,job,step,images,resources) {
+  const primary=state.inputs?.find(i=>i.primary && i.role==='source_image');
+  if (state.track!=='cli' || step.feeId || step.createdOpId || step.sourceId!==job.sourceId ||
+      state.bom?.id!==job.sourceId || !primary?.sha256 || !(await fs.lstat(folder)).isDirectory()) return;
+  // The input ledger hashes the original artwork. The reviewer sees the
+  // metadata-stripped preview, so reproduce the same trusted conversion.
+  const store=createPreviewStore(),scope={role:'audit',epoch:job.epoch,inputVersion:job.jobId};
+  const base=state.inputs.indexOf(primary)+'-source_image-image';
+  const name=(await fs.readdir(path.dirname(folder))).find(n=>path.parse(n).name===base && /\.(png|jpe?g|webp)$/i.test(n));
+  const refs=[primary.sha256],prior=[];
+  const read=async file=>{
+    const st=await fs.lstat(file).catch(()=>null);
+    if (st?.isFile() && st.nlink===1 && st.size<=24*1024*1024) return fs.readFile(file);
+  };
+  if (name) {
+    const bytes=await read(path.join(folder,'..',name));
+    if (!bytes || sha256Hex(bytes)!==primary.sha256) return;
+    refs[0]=store.issue(scope,'reference',bytes).sha256;
+  }
+  for (const role of [...wholeViewOrder,'bottom']) {
+    if (!job.roles.includes(role)) continue;
+    if (!images[role]) {
+      const prompt=inspectionPrompt(state.bom,role,prior);
+      // The builder allows at most one correction per sequence.
+      for (const file of ['raw-'+role+'-v2.png','raw-'+role+'.png','reuse-'+role+'.png']) {
+        const bytes=await read(path.join(folder,file));
+        if (!bytes) continue;
+        let preview;
+        try { preview=store.issue(scope,role,bytes); } catch { continue; }
+        if (digest([job.sourceId,prompt,[...refs,preview.sha256]])===step.requestDigest) {
+          images[role]=file;
+          resources[file]=sha256Hex(bytes);
+          return true;
+        }
+      }
+      return;
+    }
+    const bytes=await read(path.join(folder,images[role]));
+    if (!bytes || sha256Hex(bytes)!==resources[images[role]]) return;
+    refs.push(store.issue(scope,role,bytes).sha256);
+    prior.push(role);
+  }
+}
+
+// A failed sequence has no checkpoint. Only reuse draft pixels pinned by
+// the current branch's inspections.
 export async function reviewedDraft(dir,state,job) {
   const jobId=state.branches['root:whole_views']?.jobIds.at(-1);
   if (!uuid.test(jobId)) return;
   const prior=Object.values(state.operations).flatMap(op=>op.jobs).find(j=>j.jobId===jobId);
   if (prior?.kind!=='produce' || prior.stage!==job.stage || prior.sourceId!==job.sourceId ||
       prior.status!=='failed' || prior.headId || !['QUALITY_FAILED','BUDGET_EXHAUSTED','PROVIDER_UNAVAILABLE'].includes(prior.errorCode)) return;
-  const steps=Object.values(state.externalEffects).filter(e=>e.jobId===jobId && e.status==='settled' &&
+  const steps=Object.values(state.externalEffects).filter(e=>e.jobId===jobId &&
     /^review-\d+$/.test(e.step) && e.inputDigest===state.inputDigest).sort((a,b)=>Number(a.step.slice(7))-Number(b.step.slice(7)));
-  if (!steps.length) return;
+  const interrupted=prior.errorCode==='PROVIDER_UNAVAILABLE' && steps.at(-1)?.status==='failed' && steps.pop();
   const id='refine-'+jobId,images={},resources={};
   let last;
   for (const step of steps) {
+    if (step.status!=='settled') return;
     const row=await readManifest(path.join(dir,id),step.step+'.json');
     guard(digest(row)===step.resultDigest && row.sourceId===job.sourceId && job.roles.includes(row.role) &&
       /^(?:raw|reuse)-[a-z]+(?:-v\d+)?\.png$/.test(row.file),'AUDIT_INVALID');
@@ -101,6 +149,9 @@ export async function reviewedDraft(dir,state,job) {
     } else delete images[row.role];
     last=row;
   }
+  if (interrupted && await interruptedCandidate(path.join(dir,id),state,prior,interrupted,images,resources))
+    return {id,images,resources,defects:[]};
+  if (!last) return;
   // A geometry veto happens after the last image inspection. Never reuse
   // a set that failed closure as if its individual checks had cleared it.
   if (last.passed && prior.errorCode==='QUALITY_FAILED') return;

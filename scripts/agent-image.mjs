@@ -407,7 +407,7 @@ if (process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta
 }
 
 const sameImageChannel=(profile,p)=>p.model===profile.model && p.protocol===profile.protocol && p.baseUrl===profile.baseUrl;
-async function productionRoutes(routes,cliOnly=false) {
+async function productionRoutes(routes,{cliOnly=false,requireFeeApproval=false}={}) {
   // A zero image allowance can still use an explicitly selected subscription.
   if (cliOnly) {
     routes=(routes??[]).filter(route=>route.startsWith('cli:'));
@@ -430,17 +430,23 @@ async function productionRoutes(routes,cliOnly=false) {
       if (p) profiles.set(route,p);
     }
   }
+  // Filter before entering the retry loop. A declined fee is not a failed
+  // provider request and must not consume an attempt or change the saved order.
+  if (requireFeeApproval && profiles.size) {
+    for (const route of profiles.keys()) if (route.startsWith('api:')) profiles.delete(route);
+    if (!profiles.size) throw Object.assign(Error('APPROVAL_REQUIRED'),{code:'APPROVAL_REQUIRED'});
+  }
   if (!profiles.size) throw Object.assign(Error('PROVIDER_UNAVAILABLE'),{code:'PROVIDER_UNAVAILABLE'});
   return profiles;
 }
 
-export async function productionImageChannel({cliOnly=false}={}) {
-  const profiles=await productionRoutes(await imageRoutes(),cliOnly);
+export async function productionImageChannel(policy={}) {
+  const profiles=await productionRoutes(await imageRoutes(),policy);
   const [route,profile]=profiles.entries().next().value;
   return route.startsWith('cli:')?{id:profile.id,model:profile.model,capability:'image',track:'cli'}:profile;
 }
 async function hostImage(host,prompt,refs,cwd,routes) {
   host.signal?.throwIfAborted();
-  const profiles=await productionRoutes(routes,host.cliOnly);
+  const profiles=await productionRoutes(routes,host);
   return explicitImage([...profiles.keys()],cwd,prompt,refs,host,profiles);
 }

@@ -695,9 +695,9 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       authorize:()=>key(a)===key(active()),onEntry:frame=>onEntry(a,frame),skills:options.skills,
       modelUpperBound:options.modelUpperBound??(managed && !api?s=>({tokens:Math.min(262144,
         Math.max(0,s.meter.limit.maxTokens-s.meter.used.tokens-s.meter.reserved.tokens)),costMicros:0}):undefined),estimatePlan:options.estimatePlan,
-      checkDispatch:managedWorker?async jobs=>{
+      checkDispatch:managedWorker?async (jobs,imagePolicy)=>{
         if(jobs.some(j=>j.kind==='produce' && ['part_design','whole_views','part_views'].includes(j.stage)))
-          await productionImageChannel({cliOnly:cliImagesOnly});
+          await productionImageChannel(imagePolicy);
       }:undefined,
       preflight:async s=>{
         if(managedWorker) {
@@ -2878,14 +2878,20 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
         const liveSettings = await unpackProject(await fs.readFile(active.path))
           .then(({project}) => projectSettings(project.nodeGraph))
           .catch(() => null);
-        const history = await readAgentTrace(dir, liveSettings,await masterHost.bindings(active,inputVersion));
+        const binding = await masterHost.bindings(active,inputVersion);
+        const history = await readAgentTrace(dir,liveSettings,binding);
         if (projectKey(active) !== projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
         const live = masterRun?.blenderAgent && masterRun.key === projectKey(active) && (!masterRun.workspaceKey || masterRun.workspaceKey === key);
         const last = loadedProjectKey === projectKey(active) && masterSession.traceKey === key ? masterSession.traceStatus : null;
-        sendJson(200,{...history,key,projectId:active.id,busy:isRunning(),running:Boolean(live),
+        // An explicit resume runs under the Master host without opening a new
+        // chat turn. The previous session may still say "waiting for input".
+        const state = binding?.state.state;
+        const running = Boolean(live || state==='RUNNING' || state==='PAUSING');
+        const status = {COMPLETED:'completed',FAILED:'error',PAUSED:'stalled',WAITING_USER:'waiting_user'}[state];
+        sendJson(200,{...history,key,projectId:active.id,busy:running || isRunning(),running,
           serverNow:Date.now(),startedAt:live ? (masterRun.startedAt || null) : null,
           activeNodes:live && masterRun.activeNodes ? Array.from(masterRun.activeNodes.values()) : [],
-          status:live ? 'running' : last === 'running' ? 'aborted' : last || 'idle',
+          status:running ? 'running' : status || (last === 'running' ? 'aborted' : last || 'idle'),
           round:live ? masterRun.goalRound : 0,maxRounds:live ? masterRun.maxGoalRounds : 0,activity:live ? masterRun.activity : '',
           parallel:live && masterRun.parallel ? {...masterRun.parallel,parts:masterRun.parallel.parts.map(({
             partId,partName,runId,status,headId,seedId,startedAt,finishedAt,activeStage,activeRole,stageStartedAt,

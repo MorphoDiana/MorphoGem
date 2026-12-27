@@ -419,6 +419,7 @@ test('score gauge keeps evaluated stage after auto-advance and refreshes policy 
 test('master drawer subscribes by taskId+seq, paginates gaps, renders all milestone cards, and submits trusted UserDecision', async () => {
   const ctx = browser();
   const requests = [];
+  let imageFee = false;
   let currentDecision = {
     decisionId: '11111111-1111-4111-8111-111111111111',
     kind: 'BOM_READY',
@@ -472,7 +473,8 @@ test('master drawer subscribes by taskId+seq, paginates gaps, renders all milest
           activeBomId: '22222222-2222-4222-8222-222222222222',
           userGate: {
             gateId: '55555555-5555-4555-8555-555555555555',
-            kind: 'production',
+            kind: imageFee ? 'fee' : 'production',
+            forImages: imageFee,
             decisionId: currentDecision.decisionId,
             evidenceDigest: currentDecision.evidenceDigest,
             question: 'Approve BOM and start production?',
@@ -526,6 +528,19 @@ test('master drawer subscribes by taskId+seq, paginates gaps, renders all milest
   assert.equal(posted.body.gateId, '55555555-5555-4555-8555-555555555555');
   assert.equal(posted.body.revision, 3);
   assert.equal(posted.body.option, 'approve');
+
+  // A fee gate takes precedence over the BOM's (possibly zero) price estimate.
+  imageFee = true;
+  await ui.refreshMasterStatus({resetCursor: false});
+  const feeCard = msHost.children.find(card=>card.className.includes('input-gate'));
+  const feeButton = feeCard.children.at(-1).children[0];
+  assert.match(feeButton.textContent,/Authorize task limit \$5\.00/);
+  assert.match(msHost.children.at(-1).className,/readonly/);
+  await feeButton.onclick();
+  const approval = requests.findLast(r=>r.url==='/api/master/event').body;
+  assert.equal(approval.scope,'fee');
+  assert.equal(approval.maxCostMicros,5000000);
+  imageFee = false;
 
   // Cycle remaining milestone kinds cleanly without parsing text logs
   for (const [idx, kindSpec] of [

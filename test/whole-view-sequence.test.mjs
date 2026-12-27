@@ -163,6 +163,38 @@ test('a resumed partial job rechecks only ledger-pinned pixels and carries the f
   await assert.rejects(reviewedDraft(dir,state,next),{code:'AUDIT_INVALID'});
 });
 
+test('an interrupted CLI correction reuses only the exact review request and still needs inspection',async t=>{
+  const dir=await tmp(t),job=jobFor(),folder=path.join(dir,'refine-'+job.jobId);
+  await fs.mkdir(folder);
+  await fs.writeFile(path.join(dir,'0-source_image-image.png'),png);
+  const state={track:'cli',bom:{...source,id:job.sourceId},inputDigest:digest('ref'),
+    inputs:[{primary:true,role:'source_image',sha256:artwork.sha256}],branches:{'root:whole_views':{jobIds:[job.jobId]}},
+    operations:{op:{jobs:[{...job,status:'failed',errorCode:'PROVIDER_UNAVAILABLE'}]}},externalEffects:{}};
+  const effect=async(step,upper,send,{requestDigest})=>{
+    const row=state.externalEffects[step]={step,jobId:job.jobId,sourceId:job.sourceId,requestDigest,inputDigest:state.inputDigest};
+    if (step==='review-3') {row.status='failed';throw Error('timeout');}
+    const {value}=await send();
+    Object.assign(row,{status:'settled',resultDigest:digest(value)});
+    return value;
+  };
+  const review={capabilities:{model:'fixture',vision:{tested:true}},async invoke({blocks}){
+    const bad=blocks.length===3;
+    return {response:JSON.stringify({role:'audit',recommendation:bad?'repair':'accept',
+      defects:bad?[{...defect,issue:'[left] mount_14 above hinge'}]:[]})};
+  }};
+  const inspect=wholeInspector({job,taskId:uuid(),review,artwork,effect,source,folder});
+  await assert.rejects(run(folder,job,{inspect}),/timeout/);
+  const next=jobFor({sourceId:job.sourceId}),draft=()=>reviewedDraft(dir,state,next);
+  const previous=await draft(),after=path.join(dir,'refine-'+next.jobId);
+  assert.deepEqual(previous.images,{front:'raw-front.png',left:'raw-left-v2.png'});
+  await fs.mkdir(after);
+  const {requests,checked}=await run(after,{...next,viewRepairs:previous.defects},{previous});
+  assert.deepEqual(checked[1],['left','reuse-left.png',['reuse-front.png']]);
+  assert.equal(requests[0].output,'raw-top.png');
+  state.externalEffects['review-3'].requestDigest=digest('different input');
+  assert.deepEqual((await draft()).images,{front:'raw-front.png'});
+});
+
 test('real vision pipeline pins aligned gate, isolated whole review and a targeted retry to the same BOM',
   {skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
   const projectDir=await tmp(t),projectPath=path.join(projectDir,'whole.mgem');

@@ -487,6 +487,7 @@ test('B03 new UI tasks allow production and preserve explicit zero limits',async
 
 test('B02 B03 a server-created task drives a metered Tripo worker through the injected dispatcher',async t=>{
   const calls=[];
+  const release=Promise.withResolvers();
   const runtime=createMockAgentRuntime([[{type:'start'},{type:'end',reason:'stop',result:{role:'scheduler',text:'Ready',disposition:'reply'}}]]);
   const dispatch=createTripoDispatcher({
     status:()=>({loggedIn:true}),
@@ -497,6 +498,7 @@ test('B02 B03 a server-created task drives a metered Tripo worker through the in
     callTripo:(action,p)=>{calls.push(action);return dispatch(action,p);},
     masterOptions:{runtime,review:{},estimateJob:()=>({tripoCalls:6}),
       executors:({callTripo,projectDir})=>({produce:async(job,{effect})=>{
+        await release.promise;
         const refs=Object.fromEntries(['front','left','right','back'].map(v=>[v,write(projectDir,v+'.png',png)]));
         await runTripoSoftPart({dir:projectDir,refs,run:job.jobId,partId:job.partId,viewId:uuid(),callTripo,effect});
       }})}
@@ -513,6 +515,13 @@ test('B02 B03 a server-created task drives a metered Tripo worker through the in
     budget:{...budget,maxAttemptsPerStage:5,maxParallel:1},proposedBom:{parts:[{id:'body',name:'Body',surfaceType:'organic'}]}});
   assert.ok(Number.isSafeInteger(plan.decision.evidence.estimate.costMicros));
   await submit('advance',{planId:plan.planId,decisionId:plan.decision.decisionId,until:'one_stage',maxJobs:1});
+  try {
+    // A host-driven operation has no foreground chat session.
+    const trace=await request('agy/trace?projectId='+projectId);
+    assert.equal(trace.running,true);
+    assert.equal(trace.busy,true);
+    assert.equal(trace.status,'running');
+  } finally { release.resolve(); }
   let state;
   for(let i=0;i<50;i++){
     state=(await request('master/status')).data;
@@ -522,4 +531,5 @@ test('B02 B03 a server-created task drives a metered Tripo worker through the in
   assert.deepEqual(calls,['status','generate','wait']);
   assert.equal(state.budget.used.tripoCalls,1);
   assert.equal(state.budget.reserved.tripoCalls,0);
+  assert.equal((await request('agy/trace?projectId='+projectId)).running,false);
 });

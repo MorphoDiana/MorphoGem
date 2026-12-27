@@ -1217,11 +1217,12 @@ export async function runApiAudit(route,request,signal,options) {
     const caps=await runtime.capabilities(signal);
     guard(caps.vision.tested,'VISION_REQUIRED');
     const turn={turnId:randomUUID(),taskId:request.taskId??randomUUID(),epoch:request.epoch??0,role,tools:[],
-      deadlineAt:new Date(Date.now()+120000).toISOString(),
+      deadlineAt:new Date(Date.now()+(caps.track==='cli'?300000:120000)).toISOString(),
       messages:[{role:'user',content:[{type:'text',text:prompt},...blocks]}]};
     for await(const e of runtime.run(turn,signal)) {
       if(e.type==='usage' && caps.track==='cli') usage={tokens:e.inputTokens+e.outputTokens,modelRequests:1,images:blocks.length};
       if(e.type==='error') guard(false,e.code);
+      if(e.type==='end' && e.reason==='timeout') guard(false,'TIMEOUT');
       if(e.type==='end' && e.reason==='stop') return {response:JSON.stringify(e.result),...(usage && {usage})};
     }
     guard(false,'AUDIT_INVALID');
