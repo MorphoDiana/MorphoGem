@@ -584,8 +584,15 @@ async function traceIndex(dir,liveSettings,windowed,ctx) {
   }
   steps.length=0;
   steps.push(...retained.reverse());
+  // Active time excludes pauses, including the tail of a draining operation.
+  // Count production and any subsequent reviews against the exact version.
+  const durations=new Map();
+  if (windowed && state) for (const op of Object.values(state.operations ?? {})) {
+    for (const job of op.jobs ?? []) if (job.headId && Number.isFinite(job.durationMs))
+      durations.set(job.headId,(durations.get(job.headId) ?? 0)+job.durationMs);
+  }
   for (const step of steps) {
-    const duration = step.rawReceipt?.durationMs;
+    const duration = durations.get(step.id) ?? step.rawReceipt?.durationMs;
     if (Number.isFinite(duration) && duration >= 0) {
       step.durationMs = Math.round(duration);
     } else {

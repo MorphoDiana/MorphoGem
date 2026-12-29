@@ -99,6 +99,7 @@
 }
 .agent-flow .af-live-chip {
   display: inline-flex;
+  max-width: 100%;
   align-items: center;
   gap: 5px;
   padding: 2px 8px;
@@ -109,6 +110,8 @@
   font-size: 11.5px;
   line-height: 1.35;
 }
+.af-live-chip > span:not(.af-chip-time) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.af-chip-time { flex: none; }
 .agent-flow .af-live-chip:hover { background: #463317; border-color: #ffd080; }
 .af-chip-time, .af-live-clock, .af-lane-time, .af-duration, .af-timing-live {
   font-variant-numeric: tabular-nums;

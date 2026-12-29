@@ -207,6 +207,55 @@ test('P0-04 budget reservations, concurrent jobs and active interval union survi
   assert.equal(effectiveParallel(budget,{concurrency:6},0),0);
 });
 
+test('activity snapshots count overlapping work once and ignore a previous process clock',async t=>{
+  let clock=0;
+  const c=await fixture(t,{monotonic:()=>clock});
+  must(await c.call(request('plan',plan({proposedBom:{parts:[part('a'),part('b')]}}))));
+  const op=must(await c.call(advance(await c.state()))).operation.operationId;
+  await c.claimJob(op);
+  clock=10;
+  await c.claimJob(op);
+  const state=await c.state(),before=structuredClone(state);
+  assert.equal(state.activity.running.length,2);
+  clock=25;
+  assert.deepEqual(c.ledger.activitySnapshot(state),{activeMs:25,ticking:true});
+  clock=40;
+  assert.deepEqual(c.ledger.activitySnapshot(state),{activeMs:40,ticking:true});
+  assert.deepEqual(state,before);
+  assert.deepEqual(await c.state(),before);
+  state.activity.clockId=uuid();
+  assert.deepEqual(c.ledger.activitySnapshot(state),{activeMs:10,ticking:false});
+});
+
+for (const mode of ['drain','cancel']) test(`active time freezes at ${mode} and resumes on the next claimed turn`,async t=>{
+  let clock=0;
+  const c=await fixture(t,{monotonic:()=>clock});
+  must(await c.call(request('plan',plan())));
+  const op=must(await c.call(advance(await c.state()))).operation.operationId;
+  const job=await c.claimJob(op);
+  clock=45;
+  const result=must(await c.call(request('pause',{mode,reason:'pause now'},(await c.state()).revision)));
+  assert.equal(result.state,mode==='drain'?'PAUSING':'PAUSED');
+  clock+=budget.maxActiveMs;
+  assert.deepEqual(c.ledger.activitySnapshot(await c.state()),{activeMs:45,ticking:false});
+  if (mode==='drain') await c.settleJob(job,success(job));
+  else await assert.rejects(c.settleJob(job,success(job)),{code:'STALE_EPOCH'});
+  clock+=budget.maxActiveMs;
+  const paused=await createMasterLedger(c.options).state();
+  assert.equal(paused.state,'PAUSED');
+  assert.equal(paused.meter.used.activeMs,45);
+  await c.deliverTrustedEvent(ui(paused.epoch),event('UserDecision',paused.revision,{option:'resume',scope:'resume',
+    gateId:paused.pauseGateId,decisionId:paused.pendingDecision?.decisionId??null,
+    evidenceDigest:paused.pendingDecision?.evidenceDigest??paused.inputDigest,authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'}));
+  clock+=100;
+  assert.deepEqual(c.ledger.activitySnapshot(await c.state()),{activeMs:45,ticking:false});
+  const wake=await c.claimWake();
+  clock+=20;
+  assert.deepEqual(c.ledger.activitySnapshot(await c.state()),{activeMs:65,ticking:true});
+  await c.consumeWake(wake.wakeId,wake.turnId);
+  assert.equal((await c.state()).meter.used.activeMs,65);
+});
+
 test('P0-04 per-part fingerprint stalls at 2 and 4, explicit strategy and resume',async t=>{
   const c=await fixture(t,{executors:{produce:async j=>j.partId==='b'?success(j):
     success(j,{head:{id:uuid(),stage:j.stage,partId:j.partId,digest:hash,passed:false},score:40,missing:4})}});

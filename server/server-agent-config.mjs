@@ -265,6 +265,17 @@ export function agentEnvironment(agent, parent) {
   return env;
 }
 
+// Keep the configured entry point (and its capability/key pin). The Windows
+// npm wrapper spawns codex.exe itself, so hiding only the Node process is
+// insufficient. Scope the preload to that process, never to NODE_OPTIONS.
+export function agentCommand({id,bin},args,env) {
+  if (!/\.[cm]?js$/i.test(bin)) return {command:bin,args};
+  if (process.versions.electron) env.ELECTRON_RUN_AS_NODE='1';
+  const preload=win && id==='codex' ?
+    ['--import',new URL('../scripts/codex-windows-hide.mjs',import.meta.url).href] : [];
+  return {command:process.execPath,args:[...preload,bin,...args]};
+}
+
 export function agentInvocation({id,model,args}, prompt) {
   const modelArgs = model ? ['--model',model] : [];
   switch (id) {

@@ -577,6 +577,38 @@ test('automatic banner uses running stages and processed image requests independ
   }
 });
 
+test('running banner identifies parallel parts and hides live work while pausing', () => {
+  for (const locale of ['en','zh-CN']) {
+    const {ui,$,emit} = consoleFixture(undefined,{},locale);
+    const en = locale === 'en', banner = $('#agyRunningBanner');
+    const data = {state:'RUNNING',automaticProduction:true,productionProgress:{
+      stages:[
+        {partId:'wing_l',stage:'clay',kind:'produce'},
+        {partId:'wing_r',stage:'clay',kind:'produce'},
+        {partId:'body',stage:'clay',kind:'audit_only',viewChecks:2},
+        {partId:'<script>',stage:'whole_views',kind:'produce'},
+      ],
+      activeImages:1,imageActivity:[{route:'codex',view:'right',seconds:17}],
+      activeReviews:1,queuedJobs:1,imageRequests:4,
+    }};
+    Object.assign(ui.getMasterPlaneState(),{taskId:'task',data});
+    const render = () => emit({event:'session-state',session:{status:'running',taskId:'task',logs:[]}});
+    render();
+    assert.match(banner.textContent,en ? /wing_l · Clay.*wing_r · Clay.*body · Clay review/ :
+      /wing_l · Blender 白模.*wing_r · Blender 白模.*body · Blender 白模审核/);
+    assert.match(banner.textContent,en ? /Codex CLI Right view 17s/ : /Codex CLI 右视图 17 秒/);
+    assert.doesNotMatch(banner.textContent,/script/);
+    data.state='PAUSING';
+    render();
+    assert.equal(banner.hidden,false);
+    assert.equal(banner.textContent,en ? 'Automatic build · Pausing · Image requests processed 4' :
+      '全自动建模 · 收敛暂停中 · 已处理 4 次生图请求');
+    data.state='PAUSED';
+    render();
+    assert.equal(banner.hidden,true);
+  }
+});
+
 function runningConsole() {
   const {ctx, ui, $, emit} = consoleFixture();
   const plane = ui.getMasterPlaneState();
@@ -667,6 +699,16 @@ test('an earlier status snapshot cannot undo an automatic job received over SSE'
   requests[1].resolve(reply(1,1,0,'part_views'));
   await live;
   assert.match(banner.textContent,/Part Views.*Jobs used 1\/64/);
+});
+
+test('an earlier running snapshot cannot undo a pause received over SSE', async () => {
+  const {ui,frame,requests,plane,reply,banner}=runningConsole();
+  const pending=ui.refreshMasterStatus();
+  frame(1,'PauseRequested','PAUSING');
+  requests[0].resolve(reply(0,1,0,'whole_views'));
+  assert.equal(await pending,false);
+  assert.equal(plane.data.state,'PAUSING');
+  assert.match(banner.textContent,/Pausing/);
 });
 
 test('failed progress requests do not poll, and only running automatic jobs schedule reads', async () => {

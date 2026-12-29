@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {fork,spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {terminateClient,workerInvocation} from '../scripts/agent-worker-cli.mjs';
-import {cliCapability,resolveCliRoutes,resolveTracks,subscriptionClient,subscriptionEnvironment} from './server-agent-config.mjs';
+import {agentCommand,cliCapability,resolveCliRoutes,resolveTracks,subscriptionClient,subscriptionEnvironment} from './server-agent-config.mjs';
 import {privateMcpPipe} from '../scripts/master-mcp-bridge.mjs';
 import {bindProvider,aiKeys} from './server-ai-keys.mjs';
 import {decodePngToRgba,encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
@@ -958,9 +958,8 @@ async function prepareCliCall(agent,turn,root,pipe,options) {
     env.GEMINI_CLI_SYSTEM_SETTINGS_PATH=settingsPath;
     await write(settingsPath,call.systemSettings);
   }
-  const js=/\.[cm]?js$/i.test(agent.bin);
-  if (js && process.versions.electron) env.ELECTRON_RUN_AS_NODE='1';
-  const launch=(captureErrors=false)=>spawn(js?process.execPath:agent.bin,js?[agent.bin,...call.args]:call.args,
+  const {command,args:launchArgs}=agentCommand(agent,call.args,env);
+  const launch=(captureErrors=false)=>spawn(command,launchArgs,
     {cwd,env,windowsHide:true,shell:false,detached:process.platform!=='win32',stdio:['pipe','pipe',captureErrors?'pipe':'ignore']});
   const audit=role.endsWith('audit');
   const original=await fs.lstat(cwd);

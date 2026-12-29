@@ -54,7 +54,7 @@ function ancestors(start) {
 export const runOf = row => row.step?.createdBy || row.step?.run;
 const isBase = row => row.stage==='bom' || row.stage==='whole_views';
 
-export function layout(rows,chosen,choices,parallel) {
+export function layout(rows,chosen,choices,parallel,activeNodes=[]) {
   const groups = new Map(), parts = new Set(), present = new Set();
   for (const r of rows) {
     r.group = JSON.stringify([r.stage,r.partId]);
@@ -129,12 +129,20 @@ export function layout(rows,chosen,choices,parallel) {
       candidates.find(r=>r.partId===job.partId && (r.id===job.headId || r.id===job.seedId));
     progress.push({job,head,base});
   }
+  // Reserve a slot for each live job even before its first checkpoint exists.
+  // These slots never participate in version selection or checkpoint ancestry.
+  const live = activeNodes.filter(n=>n.stage && n.stage!=='scheduler');
+  for (const n of live) {
+    present.add(n.stage);
+    if (n.partId) parts.add(n.partId);
+  }
   const columns = [...new Set([...order,...present])].filter(stage => present.has(stage));
   const declared = active ? jobs.map(p=>p.partId) : (bom?.step.parts || []).map(p=>p.id);
   const lanes = [...new Set([...declared.filter(id=>parts.has(id)),...parts])];
   // Reserve a full lane for global records only if they share a column with parts.
-  const localStages = new Set(cards.filter(c => c.current.partId).map(c => c.current.stage));
-  const mixed = cards.some(({current:r}) => !r.partId && localStages.has(r.stage));
+  const positions = [...cards.map(c=>c.current),...live];
+  const localStages = new Set(positions.filter(r=>r.partId).map(r=>r.stage));
+  const mixed = positions.some(r=>!r.partId && localStages.has(r.stage));
   if (mixed) lanes.splice(Math.floor(lanes.length/2),0,'');
   const centre = Math.max(0,lanes.length-1)*DY/2;
   const source = {x:0,y:centre};
@@ -151,8 +159,20 @@ export function layout(rows,chosen,choices,parallel) {
     if (b.step && !b.hasParent && b.stage !== 'inspect') edges.push({a:source,b,active});
     for (const a of b.parents) if (visible.has(a)) edges.push({a,b,active});
   }
-  const right = Math.max(columns.length*DX,progress.length ? base.x+DX : 0);
-  return {source,cards,edges,progress,right,height:centre*2+H};
+  let right = Math.max(columns.length*DX,progress.length ? base.x+DX : 0);
+  const visibleById = new Map(cards.map(({current:r})=>[r.id,r]));
+  const working = live.map(node=>{
+    const {partId='',stage,headId,sourceId}=node;
+    const head=visibleById.get(headId);
+    if (head && head.partId===partId && head.stage===stage) return {node,head};
+    const y=partId || (mixed && localStages.has(stage)) ? lanes.indexOf(partId)*DY : centre;
+    let x=(columns.indexOf(stage)+1)*DX;
+    // A retry or a pinned historical version may already occupy this slot.
+    if (cards.some(({current:r})=>r.x===x && r.y===y)) x=columns.length*DX+DX;
+    right=Math.max(right,x);
+    return {node,origin:visibleById.get(sourceId),pos:{id:'job:'+node.runId,x,y}};
+  });
+  return {source,cards,edges,progress,working,right,height:centre*2+H};
 }
 
 const MAX_INFERRED_STEP_MS = 2 * 3600 * 1000;
@@ -179,7 +199,7 @@ export function formatDuration(ms) {
   return `${s}s`;
 }
 
-export function computeTraceTimings(rows, parallel, {running = false, startedAt = null, activeNodes = null, nowMs = Date.now()} = {}) {
+export function computeTraceTimings(rows, parallel, {running = false, startedAt = null, activeNodes = null, nowMs = Date.now(), inferDurations = true} = {}) {
   const stepMs = new Map();
   const groupMs = new Map();
   const dated = [];
@@ -196,7 +216,7 @@ export function computeTraceTimings(rows, parallel, {running = false, startedAt 
       ? r.step.durationMs
       : null;
     const scopeKey = `${run}\0${partId}`;
-    if (dur === null && t !== null) {
+    if (inferDurations && dur === null && t !== null) {
       let prevT = prevByScope.get(scopeKey) ?? null;
       if (prevT === null && Array.isArray(r.parents)) {
         for (const p of r.parents) {
@@ -249,9 +269,9 @@ export function computeTraceTimings(rows, parallel, {running = false, startedAt 
     if (item.t !== null && (b.lastStepMs === null || item.t > b.lastStepMs)) b.lastStepMs = item.t;
   }
 
-  const runStartMs = parseTimeMs(startedAt);
+  const runStartMs = running ? parseTimeMs(startedAt) : null;
   const liveMap = new Map();
-  if (Array.isArray(activeNodes)) {
+  if (running && Array.isArray(activeNodes)) {
     for (const n of activeNodes) {
       if (!n || typeof n !== 'object') continue;
       liveMap.set(n.partId || '__main__', n);
@@ -260,6 +280,7 @@ export function computeTraceTimings(rows, parallel, {running = false, startedAt 
 
   const jobs = Array.isArray(parallel?.parts) ? parallel.parts : [];
   for (const job of jobs) {
+    if (!running && (job.status==='running' || job.status==='queued')) continue;
     const key = job.partId || '__main__';
     const b = ensureBranch(key, job.partName || job.partId);
     b.status = job.status || b.status;
@@ -284,13 +305,14 @@ export function computeTraceTimings(rows, parallel, {running = false, startedAt 
   for (const [key, node] of liveMap) {
     const b = ensureBranch(key, node.partName || node.partId || '');
     b.status = 'running';
+    b.headId = node.headId || b.headId;
     if (node.stage) b.activeStage = node.stage;
     if (node.role) b.activeRole = node.role;
     const ns = parseTimeMs(node.startedAt);
     const bs = parseTimeMs(node.branchStartedAt);
     if (ns !== null) b.stageSinceMs = ns;
     if (bs !== null && b.startedAtMs === null) b.startedAtMs = bs;
-    if (b.stageSinceMs === null) b.stageSinceMs = b.lastStepMs ?? b.startedAtMs ?? runStartMs;
+    if (b.stageSinceMs === null) b.stageSinceMs = b.startedAtMs ?? runStartMs ?? nowMs;
   }
 
   if (running && !jobs.length && !liveMap.size) {

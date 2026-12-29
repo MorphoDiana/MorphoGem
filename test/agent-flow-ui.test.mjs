@@ -303,4 +303,36 @@ async function exercise(createAgentFlow) {
   await Promise.resolve();
   check(exported?.mode==='top_n' && exported.includeVetoed===true && exported.formats.join()==='fbx,glb','top export dialog submits batch request');
   expDlg.close();
+
+  // A resumed Master can have multiple workers without any legacy parallel batch.
+  const now=Date.now();
+  const resumed={...split,key:'ledger',running:true,activeMs:32000,ticking:true,serverNow:now,
+    activeNodes:[
+      {runId:'review',stage:'clay',partId:'a',partName:'Wing',role:'audit',headId:'wing',sourceId:'wing',startedAt:now-8000},
+      {runId:'build',stage:'coloring',partId:'b',partName:'Body',role:'builder',sourceId:'body',startedAt:now-3000},
+    ]};
+  flow.update(resumed);
+  const chip=id=>root.querySelector('[data-af=workingChip][data-part-id="'+id+'"]');
+  check(root.querySelectorAll('[data-working=true]').length===2 && !q('working'),'two jobs, no scheduler');
+  check(chip('a').textContent.includes('Wing') && chip('b').textContent.includes('Body'),'distinct job labels');
+  check(step('wing').dataset.working==='true' && edge('body','job:build'),'review and build targets');
+  check(q('total').textContent.includes('32s') && chip('b').textContent.includes('3s'),'task and stage clocks');
+  const beforeFocus=q('world').style.transform;
+  chip('b').click();
+  check(beforeFocus!==q('world').style.transform,'focus work in progress');
+  chip('a').click();
+  check(step('wing').getAttribute('aria-pressed')==='true','focus exact review checkpoint');
+  check(q('summary').querySelector('[data-af-since]'),'review clock on exact version');
+  step('design').click();
+  check(!q('summary').querySelector('[data-af-since]'),'no review clock on upstream checkpoint');
+  flow.update({...resumed,activeMs:35000,serverNow:now+3000});
+  check(q('total').textContent.includes('35s') && chip('a').textContent.includes('11s'),'sync without redrawing');
+  for (const status of ['pausing','stalled','aborted']) {
+    flow.update({...resumed,running:false,status,activeMs:35500,parallel});
+    check(!root.querySelector('[data-af-since],[data-working=true]') && q('liveBar').hidden,'frozen '+status);
+    check(q('total').textContent.includes('35s'),'retain elapsed '+status);
+  }
+  flow.update({...resumed,serverNow:now+90000,activeMs:37000,
+    activeNodes:[{...resumed.activeNodes[1],startedAt:now+88500}]});
+  check(q('total').textContent.includes('37s') && chip('b').textContent.includes('1s') && !chip('a'),'resume without gap');
 }

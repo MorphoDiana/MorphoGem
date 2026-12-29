@@ -11,8 +11,8 @@ function graph(steps) {
     row.parents = row.parents.map(get);
     for (const parent of row.parents) parent.children.push(row);
   }
-  return (id,parallel)=>{
-    const result = layout(rows,get(id),new Map(),parallel);
+  return (id,parallel,activeNodes)=>{
+    const result = layout(rows,get(id),new Map(),parallel,activeNodes);
     const ids = result.cards.map(card=>card.current.id);
     for (const {a,b} of result.edges) {
       assert.ok(a===result.source || ids.includes(a.id));
@@ -113,6 +113,33 @@ test('formatDuration and computeTraceTimings aggregate per-node, per-group, bran
   assert.equal(info.branches.get('tower').activeRole, 'audit');
   assert.equal(info.activeList.length, 1);
   assert.equal(info.activeList[0].partId, 'tower');
+});
+
+test('live slots preserve checkpoint history and only mark the exact version under review',()=>{
+  const show=graph([['bom','bom'],['draft','clay','a',['bom']],['current','clay','a',['draft']]]);
+  const audit={stage:'clay',partId:'a',headId:'current',sourceId:'current',runId:'review'};
+  const build={stage:'part_design',partId:'b',sourceId:'bom',runId:'build'};
+  const live=show('current',null,[audit,build]);
+  assert.equal(live.working[0].head.id,'current');
+  assert.equal(live.working[1].origin.id,'bom');
+  assert.notEqual(live.working[0].head.y,live.working[1].pos.y);
+  assert.deepEqual(live.ids,['bom','current']);
+  const pinned=show('draft',null,[audit,build]);
+  assert.equal(pinned.working[0].head,undefined);
+  assert.ok(pinned.working[0].pos.x>pinned.cards[1].current.x);
+  assert.deepEqual(pinned.ids,['bom','draft']);
+});
+
+test('paused snapshots ignore live hints and never infer a ledger duration from a pause gap',()=>{
+  const before={id:'before',partId:'body',step:{createdAt:1000,durationMs:500}};
+  const after={id:'after',partId:'body',parents:[before],step:{createdAt:60000}};
+  const node={partId:'body',stage:'clay',startedAt:1000};
+  const info=computeTraceTimings([before,after],{parts:[{...node,status:'running'}]},
+    {running:false,startedAt:500,activeNodes:[node],inferDurations:false});
+  assert.deepEqual(info.activeList,[]);
+  assert.equal(info.runStartMs,null);
+  assert.equal(info.branches.get('body').completedMs,500);
+  assert.equal(info.stepMs.has('after'),false);
 });
 
 test('hybrid layout places organic tripo_mesh and hard-surface clay -> tripo_retexture in parallel lanes', () => {

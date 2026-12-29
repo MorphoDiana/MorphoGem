@@ -154,14 +154,18 @@ export function releaseReservation(state,id) {
 
 // running[] is a union of live intervals. A new process never subtracts a foreign clock.
 const clockId = randomUUID();
+const localInterval=a=>a.clockId===clockId && a.since!==null;
+// Draining jobs keep their tickets until settlement, but the pause freezes the clock immediately.
+const activeWork=s=>s.activity.running.length>0 &&
+  !['PAUSING','PAUSED','WAITING_USER','RECOVERING','COMPLETED','FAILED'].includes(s.state);
 export function activeTime(s,now,id,start) {
   const a = s.activity;
-  if (a.clockId === clockId && a.since !== null) {
+  if (localInterval(a)) {
     s.meter.used.activeMs += Math.max(0,now-a.since);
   }
   if (id) a.running = start ? [...new Set([...a.running,id])] : a.running.filter(x=>x!==id);
   a.clockId = clockId;
-  a.since = a.running.length && !['PAUSED','WAITING_USER','RECOVERING','COMPLETED','FAILED'].includes(s.state) ? now : null;
+  a.since = activeWork(s) ? now : null;
 }
 export function requestWake(s,events,{eventId,decisionId,operationId,scope='production',requiresProbe},uuid=randomUUID) {
   const key = [s.taskId,decisionId || operationId || eventId,s.generation].join(':');
@@ -270,6 +274,11 @@ export function createMasterLedger(options) {
   const evidence = directory(dir,'evidence'), pending = directory(dir,'pending');
   const log = path.join(dir,'master-ledger.jsonl'), snapshot = path.join(dir,'master-state.json');
   const tick = ()=>Math.floor(monotonic());
+  function activitySnapshot(s) {
+    const ticking=activeWork(s) && localInterval(s.activity);
+    const activeMs=s.meter.used.activeMs+(ticking?Math.max(0,tick()-s.activity.since):0);
+    return {activeMs,ticking};
+  }
   const paths = {dir,log,snapshot,evidence,pending};
   function get(ref) {
     guard(matchesDefinition('hash',ref.digest),'LEDGER_CORRUPT');
@@ -450,7 +459,7 @@ export function createMasterLedger(options) {
       return null;
     });
   }
-  return {paths,state,transaction,claimWake,
+  return {paths,state,transaction,claimWake,activitySnapshot,
     consumeWake:(wakeId,turnId)=>transaction(({s,commit})=>{
       const w=s.wakeQueue.find(x=>x.wakeId===wakeId);
       guard(w && w.turnId===turnId && w.status!=='pending','INVALID_STATE');

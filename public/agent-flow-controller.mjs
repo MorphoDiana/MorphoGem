@@ -217,8 +217,9 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSett
       const reason=error || tr('绘制失败','Rendering failed');
       const activity=tr(`执行记录更新失败（${reason}），${view ? '显示上次记录，' : ''}正在重试…`,
         `Trace update failed (${reason}). ${view ? 'Showing previous records. ' : ''}Retrying…`);
-      // Keep actions disabled in both the rendered controls and onRefine.
-      if (view) view={...view,busy:true};
+      // A cached graph is useful offline, but its workers may already have stopped.
+      if (view) view={...view,busy:true,running:false,ticking:false,status:'unavailable',
+        startedAt:null,activeNodes:[],parallel:null};
       graph.update({...(view || buildView({projectId,busy:true})),activity});
     } finally {
       loading=false;

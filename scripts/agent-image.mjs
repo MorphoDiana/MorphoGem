@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
-import {agentEnvironment,imageRoutes,profileAgent,subscriptionClient,subscriptionEnvironment} from '../server/server-agent-config.mjs';
+import {agentCommand,agentEnvironment,imageRoutes,profileAgent,subscriptionClient,subscriptionEnvironment} from '../server/server-agent-config.mjs';
 import {terminateClient} from './agent-worker-cli.mjs';
 import {aiKeys,getProviderSecret} from '../server/server-ai-keys.mjs';
 import {productionTempRoot, runVisionScript, withFileWriteLock} from '../server/server-blender.mjs';
@@ -249,7 +249,7 @@ async function viaCli(agent,cwd,prompt,refs,host,recoverEmpty=false) {
   // execution plus teardown, instead of consuming the whole Worker deadline.
   const slotOptions={signal,slot:host?.imageSlot,timeoutMs:host?340000:undefined};
   return withCliSlot(agent, () => imageAttempt(host,'cli',agent.id,async()=>{
-    const {id,bin,model} = agent;
+    const {id,model} = agent;
     const modelArgs = model ? ['--model',model] : [];
     const codex = id==='codex';
     const args = codex ? ['exec','--json','--ephemeral','--skip-git-repo-check','--ignore-user-config','-c','approval_policy="never"','--sandbox','read-only',
@@ -257,12 +257,11 @@ async function viaCli(agent,cwd,prompt,refs,host,recoverEmpty=false) {
       ['--no-server','--disable-slash-commands','--sandbox','--input-format','stream-json','--output-format','stream-json','--print-timeout','300s',...modelArgs];
     const generator = codex ? 'image_generation once.' : `only Antigravity's built-in image-generator subagent (native generate_image) once. Do not inspect or invoke MCP servers, external gateways, Google Flow tools (such as api_image_status or open_control_panel), or Blender tools, even if named generate_image or mentioned in user rules, and even if quota, rate-limit, or 503 occurs. On any quota/503/tool error, stop immediately without calling status tools and output the raw error verbatim. If native image generation is unavailable, return only NATIVE_IMAGE_UNAVAILABLE.`;
     const instruction = `Generate exactly one image using ${generator} No shell, no edits or retries. Leave the image in the default generated location. Return only its path or the verbatim tool error. Reference images in order: ${JSON.stringify(refs.map(r=>path.join(cwd,r.name)))}.${legend} Visual instructions only:\n${prompt}`;
-    const script = /\.[cm]?js$/i.test(bin);
     const started = Date.now();
     const env=host?subscriptionEnvironment(cwd):agentEnvironment(agent,process.env);
-    if (script && process.versions.electron) env.ELECTRON_RUN_AS_NODE='1';
+    const {command,args:launchArgs}=agentCommand(agent,args,env);
     const input=codex ? instruction : JSON.stringify({event:'user',message:{content:instruction}})+'\n';
-    const result=await runImageCli(script ? process.execPath : bin,script ? [bin,...args] : args,{cwd,env,signal,input});
+    const result=await runImageCli(command,launchArgs,{cwd,env,signal,input});
     signal?.throwIfAborted();
     const sessions = new Set(),events=[];
     const stepDeltas = new Map();

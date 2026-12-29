@@ -27,7 +27,7 @@ import {workerInvocation} from '../scripts/agent-worker-cli.mjs';
 
 import {deriveLowPoly} from '../scripts/agent-model-plan.mjs';
 import {readAgentTrace,readAgentTraceImage,readAgentTraceModel} from './server-agent-trace.mjs';
-import {resolveTracks,activeAgent, agentEnvironment, agentInvocation, agyProfilePath} from './server-agent-config.mjs';
+import {resolveTracks,activeAgent, agentCommand, agentEnvironment, agentInvocation, agyProfilePath} from './server-agent-config.mjs';
 import {
   AGY_MASTER_SESSION_META,
   AGY_STAGE_IDS,
@@ -246,14 +246,13 @@ export async function scanSystemAgyCandidates() {
   return found;
 }
 
-function buildSpawnSpec(agyBin, args, spawnOpts = {}) {
+function buildSpawnSpec(agyBin, args, spawnOpts = {}, id = 'antigravity') {
   const lower = agyBin.toLowerCase();
   if (/\.(mjs|js|cjs)$/.test(lower)) {
+    const env = spawnOpts.env || {...process.env};
     return {
-      command: process.execPath,
-      args: [agyBin, ...args],
-      options: {...spawnOpts, shell: false, windowsHide: true,
-        ...(process.versions.electron ? {env:{...(spawnOpts.env || process.env),ELECTRON_RUN_AS_NODE:'1'}} : {})},
+      ...agentCommand({id,bin:agyBin},args,env),
+      options: {...spawnOpts, env, shell: false, windowsHide: true},
     };
   }
   if (process.platform === 'win32' && /\.(cmd|bat)$/.test(lower)) {
@@ -488,6 +487,23 @@ export function legacyMasterProposal(text,s,{enabled=false}={}) {
   const {type,...args}=parsed;
   if (args.mode==='ids') for (const k of ['count','dedupeByPart','stages','partIds']) delete args[k];
   return {action:'export',args};
+}
+
+// Project only the current operation. A worker ticket also contains private
+// instructions, estimates and input details that do not belong in the UI.
+function traceNodes(s,run) {
+  const jobs=s?.operations[s.activeOperationId]?.jobs ?? [];
+  const nodes=jobs.filter(j=>j.status==='running').map(j=>({
+    runId:j.jobId,stage:j.stage,partId:j.partId || '',
+    partName:s.bom?.parts.find(p=>p.id===j.partId)?.name || j.partId || '',
+    role:j.kind==='audit_only'?'audit':j.kind==='mirror'?'mirror':j.stage.startsWith('tripo_')?'tripo':'builder',
+    startedAt:j.startedAt,sourceId:j.sourceId,headId:j.kind==='audit_only'?j.sourceId:'',
+  }));
+  if (nodes.length) return nodes;
+  const turn=s?.activity.running.map(id=>s.turns[id]).find(t=>t && !t.ended);
+  if (turn) return [{partId:'',partName:'',role:'scheduler',stage:'scheduler',
+    startedAt:turn.startedAt,runId:run?.traceRun || s.taskId,headId:run?.traceBase || ''}];
+  return run?.activeNodes ? Array.from(run.activeNodes.values()) : [];
 }
 
 export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
@@ -977,12 +993,21 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       respond({v:1,ok:false,action:null,requestId:crypto.randomUUID(),revision:null,seq:null,replayed:false,error:publicError(e)});
     }
   }
-  async function bindings(a,inputVersion) {
+  async function traceContext(a,inputVersion) {
     const task=tasks.get(key(a)+current.get(key(a)));
-    if (!task) return;
-    const s=await task.controller.ledger.state();
-    if (!s.plan || !s.activeBomId || s.inputVersion!==inputVersion) return;
-    return withProjectTransaction({projectDir:task.projectDir},tx=>bindingContext(tx,s));
+    if (!task) return {};
+    const {ledger}=task.controller;
+    const s=await ledger.state();
+    if (s.inputVersion!==inputVersion) return {};
+    guard(s.errorCode!=='LEDGER_CORRUPT','LEDGER_CORRUPT');
+    // Before a plan exists the clock and pause state are already meaningful,
+    // but there are no verified checkpoint bindings to apply to history.
+    const binding=s.plan && s.activeBomId
+      ? await withProjectTransaction({projectDir:task.projectDir},tx=>bindingContext(tx,s)) : undefined;
+    return {binding,state:s,clock:ledger.activitySnapshot(s),serverNow:Date.now()};
+  }
+  async function bindings(a,inputVersion) {
+    return (await traceContext(a,inputVersion)).binding;
   }
   async function external({projectId,taskId,action,args,turnId,checkAuthorization}) {
     const a=active();
@@ -997,7 +1022,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     if (reply.ok && action==='advance') void task.controller.wake(null).catch(e=>{task.summary.lastError=publicError(e).code;});
     return reply;
   }
-  return {handle,start,bindings,external,hasActiveTasks,open:(a,id)=>serial(()=>open(a,id,null,true)),
+  return {handle,start,bindings,traceContext,external,hasActiveTasks,open:(a,id)=>serial(()=>open(a,id,null,true)),
     cancel:task=>action(task,{action:'pause',emergency:true}),submit:(a,b)=>serial(()=>post(a,b,false)),
     refine:(a,spec,message,locale)=>serial(async()=>{
       const task=await open(a);
@@ -1421,7 +1446,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
       ...(external && timeoutSec > 0 ? {timeout:timeoutSec*1000} : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
       env: childEnv,
-    });
+    }, agent?.id);
 
     const isMaster = stageId === 'master';
     const run = isMaster ? masterRun : workerRun;
@@ -2915,25 +2940,29 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
         const liveSettings = await unpackProject(await fs.readFile(active.path))
           .then(({project}) => projectSettings(project.nodeGraph))
           .catch(() => null);
-        const binding = await masterHost.bindings(active,inputVersion);
+        const {binding,state:s,clock,serverNow} = await masterHost.traceContext(active,inputVersion);
         const history = await readAgentTrace(dir,liveSettings,binding);
         if (projectKey(active) !== projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
         const live = masterRun?.blenderAgent && masterRun.key === projectKey(active) && (!masterRun.workspaceKey || masterRun.workspaceKey === key);
         const last = loadedProjectKey === projectKey(active) && masterSession.traceKey === key ? masterSession.traceStatus : null;
-        // An explicit resume runs under the Master host without opening a new
-        // chat turn. The previous session may still say "waiting for input".
-        const state = binding?.state.state;
-        const running = Boolean(live || state==='RUNNING' || state==='PAUSING');
-        const status = {COMPLETED:'completed',FAILED:'error',PAUSED:'stalled',WAITING_USER:'waiting_user'}[state];
-        sendJson(200,{...history,key,projectId:active.id,busy:running || isRunning(),running,
-          serverNow:Date.now(),startedAt:live ? (masterRun.startedAt || null) : null,
-          activeNodes:live && masterRun.activeNodes ? Array.from(masterRun.activeNodes.values()) : [],
+        // A chat can outlive a pause/stop. Conversely, a resumed operation can
+        // have several workers without a foreground chat.
+        const state=s?.state;
+        const stopped=live && masterRun.aborted;
+        const status=stopped ? 'aborted' : {COMPLETED:'completed',FAILED:'error',PAUSING:'pausing',
+          PAUSED:s?.pauseMode==='cancel'?'aborted':'stalled',WAITING_USER:'waiting_user',RECOVERING:'recovering'}[state];
+        const running=!status && Boolean(clock?.ticking || state==='RUNNING' || live);
+        const run=live && running ? masterRun : null;
+        sendJson(200,{...history,key,projectId:active.id,busy:running || isRunning() || state==='PAUSING' || state==='RECOVERING',running,
+          serverNow:serverNow ?? Date.now(),startedAt:run?.startedAt || null,
+          ...(clock && {activeMs:clock.activeMs,ticking:running && clock.ticking}),
+          activeNodes:running && clock?.ticking!==false ? traceNodes(s,run) : [],
           status:running ? 'running' : status || (last === 'running' ? 'aborted' : last || 'idle'),
-          round:live ? masterRun.goalRound : 0,maxRounds:live ? masterRun.maxGoalRounds : 0,activity:live ? masterRun.activity : '',
-          parallel:live && masterRun.parallel ? {...masterRun.parallel,parts:masterRun.parallel.parts.map(({
+          round:run?.goalRound || 0,maxRounds:run?.maxGoalRounds || 0,activity:run?.activity || '',
+          parallel:run?.parallel ? {...run.parallel,parts:run.parallel.parts.map(({
             partId,partName,runId,status,headId,seedId,startedAt,finishedAt,activeStage,activeRole,stageStartedAt,
           })=>({partId,partName,runId,status,headId,...(seedId ? {seedId} : {}),startedAt,finishedAt,activeStage,activeRole,stageStartedAt}))} : null,
-          runId:live ? masterRun.traceRun : '',baseId:live ? masterRun.traceBase : ''});
+          runId:running ? run?.traceRun || s?.taskId : '',baseId:run?.traceBase || ''});
         return true;
       }
       if (pathname === '/api/agy/status' && req.method === 'GET') {

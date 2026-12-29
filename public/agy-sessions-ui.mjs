@@ -411,15 +411,17 @@ export function initAgySessionsUI(hooks = {}) {
   }
 
   function automaticBanner(data) {
-    const progress = data.productionProgress;
+    // A pause event can arrive before the last snapshot's jobs have drained.
+    const progress = data.state === 'RUNNING' ? data.productionProgress : null;
     const labels = [...new Set((progress?.stages || []).filter(row => row.stage).map(row =>
-      localizeStage(row.stage) + (row.kind === 'audit_only' ? tr('审核', ' review') : '')))];
+      [partLabel(row.partId), localizeStage(row.stage) + (row.kind === 'audit_only' ? tr('审核', ' review') : '')]
+        .filter(Boolean).join(' · ')))];
     const parts = [data.confirmEachStage ? tr('分阶段建模','Staged build') : tr('全自动建模', 'Automatic build')];
     if (reviewingFailure(data)) {
       const failed = [...new Set((data.blockedStages || []).map(row=>row.stage).filter(Boolean))];
       parts.push(tr('主控正在分析退回原因', 'Master is reviewing the failed step'));
       if (failed.length) parts.push(failed.slice(0, 2).map(stage=>localizeStage(stage)).join(' / '));
-    } else if (labels.length) parts.push(labels.slice(0, 2).join(' / ') + (labels.length > 2 ? ' +' + (labels.length - 2) : ''));
+    } else if (labels.length) parts.push(labels.join(' / '));
     else if (data.state === 'RUNNING' && progress?.queuedJobs > 0) parts.push(tr('已接收作业，等待调度', 'Jobs accepted, waiting for dispatch'));
     else parts.push(data.state === 'PAUSING' ? localizeMasterState(data.state) : tr('正在制作和审核…', 'Producing and reviewing…'));
     const lanes = progress?.stages?.length;
@@ -458,7 +460,7 @@ export function initAgySessionsUI(hooks = {}) {
     const used = data.budget?.used?.jobs, limit = data.budget?.limit?.maxJobs;
     if (Number.isSafeInteger(used) && used >= 0 && (continuousBuild(data) || (Number.isSafeInteger(limit) && limit > 0)))
       parts.push(tr('已用作业 ', 'Jobs used ') + used + (continuousBuild(data) ? '' : '/' + limit));
-    const count = progress?.imageRequests;
+    const count = data.productionProgress?.imageRequests;
     if (Number.isSafeInteger(count) && count >= 0)
       parts.push(tr('已处理 ' + count + ' 次生图请求', 'Image requests processed ' + count));
     return parts.join(' · ');
@@ -730,7 +732,7 @@ export function initAgySessionsUI(hooks = {}) {
       }
 
       if (!latestReply || token !== masterFetchSeq) return false;
-      if (masterPlane.taskId === latestReply.taskId && masterPlane.data?.state === 'RUNNING' &&
+      if (masterPlane.taskId === latestReply.taskId && ['RUNNING','PAUSING'].includes(masterPlane.data?.state) &&
           latestReply.seq < masterPlane.lastCursorSeq) return false;
       if (resetCursor || (masterPlane.taskId && masterPlane.taskId !== latestReply.taskId)) {
         masterPlane.draftBomOverrides.clear();
@@ -2059,7 +2061,8 @@ export function initAgySessionsUI(hooks = {}) {
     renderStatusPill();
     renderMasterPlane();
 
-    const showProgress = anyRunning || reviewingFailure(masterPlane.data);
+    const inactive = ['PAUSED','WAITING_USER','COMPLETED','FAILED','RECOVERING'].includes(masterPlane.data?.state);
+    const showProgress = (anyRunning && !inactive) || reviewingFailure(masterPlane.data);
     runningBanner.hidden = !showProgress;
     if (showProgress) {
       const rTxt = sessionsState.round > 0
@@ -2067,7 +2070,7 @@ export function initAgySessionsUI(hooks = {}) {
         : '';
       runningBanner.textContent = masterPlane.data?.automaticProduction || masterPlane.data?.autoAdvance
         ? automaticBanner(masterPlane.data)
-        : tr(
+        : masterPlane.data?.state === 'PAUSING' ? localizeMasterState('PAUSING') : tr(
         `✨ 综合建模流程执行中${rTxt}（柔体→Tripo · 硬表面→Blender白模+Tripo上色）…`,
         `✨ Hybrid pipeline running${rTxt} (Soft→Tripo · Hard→Blender Clay+Tripo)…`
       );

@@ -3,12 +3,14 @@ import {openImageZoom} from './image-zoom.mjs';
 import {W,H,DX,DY,layout,editable,rangeFor,targetParts,runOf,formatDuration,computeTraceTimings} from './agent-flow-layout.mjs';
 
 const roleName = role => ({
-  builder:tr('建模中','Building'), audit:tr('独立审核','Auditing'), blind_audit:tr('独立盲审','Blind critic'),
+  builder:tr('制作中','Building'), audit:tr('独立审核','Auditing'), blind_audit:tr('独立盲审','Blind critic'),
+  mirror:tr('镜像生成','Mirroring'),
   scheduler:tr('调度中','Scheduling'), r2p:tr('重绘上色','Render-to-Paint'), tripo:tr('Tripo 云端处理','Tripo Cloud'),
 })[role] || role || '';
 
 const isInspection = s => s && (s.id.startsWith('inspection-') || !s.stage || s.stage === 'inspect');
 const stageName = stage => ({
+  scheduler:tr('主控','Master'),
   bom:tr('智能拆件','BOM'), whole_views:tr('整体视图','Whole views'), part_design:tr('部件设计','Part design'),
   part_views:tr('部件视图','Part views'), assembly:tr('装配','Assembly'), final:tr('成品','Final'), lowpoly:tr('低模拓扑','Low-poly'),
   inspect:tr('检查','Inspection'), clay:tr('Blender 白模','Clay'), coloring:tr('上色','Coloring'), material:tr('材质','Material'),
@@ -206,7 +208,8 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
   // Static structure only. All trace data, including filenames and part names, is plain text.
   container.innerHTML = `
     <div class="af-bar">
-      <strong data-af="status"></strong><progress data-af="progress"></progress><span data-af="round"></span>
+      <strong data-af="status"></strong><span data-af="total" class="af-live-total" hidden></span>
+      <progress data-af="progress"></progress><span data-af="round"></span>
       <span data-af="activity" aria-live="polite"></span>
       <button type="button" id="ngModelSettings" data-af="settings"></button>
       <button type="button" data-af="exportTop"></button>
@@ -241,6 +244,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
     if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
   }
   function tickLiveTimers() {
+    if (!data?.running || data.ticking===false || container.hidden) { stopLiveTick(); return; }
     const now = nowSynced();
     const nodes = container.querySelectorAll('[data-af-since]');
     if (!nodes.length) { stopLiveTick(); return; }
@@ -254,7 +258,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
     }
   }
   function syncLiveTick() {
-    const hasLive = Boolean(container.querySelector('[data-af-since]'));
+    const hasLive = data?.running && data.ticking!==false && !container.hidden && container.querySelector('[data-af-since]');
     if (hasLive) {
       tickLiveTimers();
       if (!tickTimer) tickTimer = setInterval(tickLiveTimers, 1000);
@@ -524,12 +528,16 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
   }
   function draw(reset) {
     const chosen = current();
-    const {source,right,height,cards,edges,progress} = layout(rows,chosen,choices,data.parallel);
+    const workingNow=data.running && data.ticking!==false;
+    const parallel=workingNow ? data.parallel : null;
+    const nodes=workingNow && Array.isArray(data.activeNodes) ? data.activeNodes : [];
+    const {source,right,height,cards,edges,progress,working} = layout(rows,chosen,choices,parallel,nodes);
     timings = computeTraceTimings(rows, data.parallel, {
-      running: Boolean(data.running),
+      running: Boolean(workingNow),
       startedAt: data.startedAt,
-      activeNodes: data.activeNodes,
+      activeNodes: nodes,
       nowMs: nowSynced(),
+      inferDurations: !Number.isFinite(data.activeMs),
     });
     bounds = {width:right+W+(chosen || data.running ? DX : 0),height};
     const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
@@ -733,7 +741,31 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
         activeFocusTargets.set(key, {pos: nextPos, row: null});
       }
     }
-    if (data.running && !data.parallel?.parts?.length) {
+    for (const {node,head,origin,pos} of working) {
+      const key=node.partId || '__main__';
+      if (activeFocusTargets.has(key)) continue;
+      const name=node.partName || node.partId || tr('整模','Whole asset');
+      const stage=stageName(node.stage), role=roleName(node.role) || statuses.running;
+      const since=timings.branches.get(key)?.stageSinceMs;
+      let box=boxes.get(head);
+      if (box) {
+        const pill=el('span','af-job');
+        pill.append(el('i','af-dot'),since!=null ? makeLiveSpan('af-job-live',role+' ',since) : role);
+        box.append(pill);
+      } else {
+        if (origin) edge(origin,pos,true,true);
+        box=card(pos,'worker',stage+' · '+name,null,role);
+        box.dataset.partId=node.partId || '';
+        box.dataset.stage=node.stage;
+        box.title=[name,stage,role].join(' · ');
+        if (since!=null) box.querySelector('.af-placeholder').replaceChildren(makeLiveSpan('af-live-clock','⏱ ',since));
+        if (!laneMeta.has(key)) laneMeta.set(key,{minX:pos.x,y:pos.y,name});
+      }
+      box.dataset.status='running';
+      box.dataset.working='true';
+      activeFocusTargets.set(key,{pos:head || pos,row:head});
+    }
+    if (workingNow && !working.length && !parallel?.parts?.length) {
       const visible = [...boxes.keys()];
       const origin = (data.runId && rows.findLast(r => boxes.has(r) && runOf(r) === data.runId && !isInspection(r.step))) ||
         visible.find(r => r.id === data.baseId) || visible.find(r => r.id === data.selectedId) || source;
@@ -789,32 +821,29 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
     // Render clickable top-bar live working banner so users immediately know which nodes are working.
     const activeItems = timings.activeList;
     ui.liveBar.replaceChildren();
-    ui.liveBar.hidden = !data.running && !activeItems.length;
+    ui.liveBar.hidden = !activeItems.length;
     if (!ui.liveBar.hidden) {
       const lead = el('span','af-live-lead');
       lead.append(el('i','af-dot'), document.createTextNode(tr('正在工作：','Working now:')));
       ui.liveBar.append(lead);
-      if (timings.runStartMs != null) {
-        ui.liveBar.append(makeLiveSpan('af-live-total', `${tr('总用时','Total')} `, timings.runStartMs, 0));
-      }
-      const list = activeItems.length ? activeItems : [{partId:'', partName:tr('主控/整模','Master / Whole'), stage:'', role:'', stageSinceMs:timings.runStartMs, startedAtMs:timings.runStartMs}];
-      for (const item of list) {
+      for (const item of activeItems) {
         const key = item.partId || '__main__';
         const chip = el('button','af-live-chip');
         chip.dataset.af = 'workingChip';
         chip.dataset.partId = item.partId;
+        chip.dataset.stage = item.stage;
         chip.append(el('i','af-dot'));
-        const namePart = item.partName || (item.partId ? item.partId : tr('主控流程','Main flow'));
-        const stagePart = item.stage ? ` · ${stageName(item.stage)}` : '';
+        const namePart = item.partName || item.partId || (item.stage==='scheduler' ? tr('主控','Master') : tr('整模','Whole asset'));
+        const stagePart = item.stage && item.stage!=='scheduler' ? ` · ${stageName(item.stage)}` : '';
         const rolePart = item.role ? ` (${roleName(item.role)})` : '';
         chip.append(el('span','',`${namePart}${stagePart}${rolePart}`));
         const since = item.stageSinceMs ?? item.startedAtMs;
         if (since != null) chip.append(makeLiveSpan('af-chip-time', ' ', since, 0));
-        chip.title = tr('点击定位到该正在工作的节点','Click to focus this running node');
+        chip.title = tr('点击定位到该正在工作的节点','Click to focus this running node')+' · '+namePart+stagePart;
         chip.onclick = () => {
           const target = activeFocusTargets.get(key);
           if (target?.row) focusVersion(target.row);
-          else if (target?.pos) focusPos(target.pos);
+          else if (target?.pos) { manualView=true; focusPos(target.pos); }
         };
         ui.liveBar.append(chip);
       }
@@ -876,18 +905,19 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
       const nodeMs = timings.stepMs.get(r.id);
       const groupTotalMs = timings.groupMs.get(r.group);
       const branch = timings.branches.get(r.partId || '__main__');
+      const reviewing = branch?.status==='running' && branch.headId===r.id && branch.activeStage===r.stage;
       const parts = [];
       if (nodeMs != null) parts.push(`${tr('本版','Version')} ${formatDuration(nodeMs)}`);
       if (groupTotalMs != null && history.length > 1) parts.push(`${tr('节点累计','Node total')} ${formatDuration(groupTotalMs)}`);
       if (branch?.completedMs > 0) parts.push(`${tr('分支已累计','Branch')} ${formatDuration(branch.completedMs)}`);
-      if (parts.length || branch?.status === 'running') {
+      if (parts.length || reviewing) {
         const line = el('p','af-timing-line');
         line.append(document.createTextNode(`⏱ ${parts.join(' · ')}`));
-        if (branch?.status === 'running') {
+        if (reviewing) {
           const since = branch.stageSinceMs ?? branch.startedAtMs;
           if (since != null) {
             if (parts.length) line.append(document.createTextNode(' · '));
-            line.append(makeLiveSpan('af-timing-live', `${tr('正在进行','Running')} `, since, 0));
+            line.append(makeLiveSpan('af-timing-live', (roleName(branch.activeRole) || tr('正在进行','Running'))+' ', since));
           }
         }
         summary.append(line);
@@ -1131,6 +1161,8 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
     }
     rows = []; pinned = needsFit = manualView = false;
     world.replaceChildren();
+    ui.total.hidden = true;
+    ui.total.replaceChildren();
     ui.liveBar.replaceChildren();
     ui.liveBar.hidden = true;
     ui.route.textContent = '';
@@ -1152,9 +1184,22 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
     clockOffsetMs = typeof next.serverNow === 'number' && Number.isFinite(next.serverNow) ? next.serverNow - Date.now() : 0;
     syncSettings();
     const statuses = {idle:tr('Agent 流程','Agent flow'),completed:tr('已完成','Completed'),waiting_user:tr('等待回复','Waiting for input'),
+      pausing:tr('正在暂停','Pausing'),recovering:tr('正在恢复','Recovering'),unavailable:tr('状态未知','Status unavailable'),
       max_rounds:tr('已达轮数上限','Round limit'),stalled:tr('已暂停','Paused'),aborted:tr('已停止','Stopped'),
       error:tr('运行失败','Run failed'),single_turn:tr('本轮结束','Turn finished')};
     ui.status.textContent = data.running ? tr('执行中','Running') : statuses[data.status] || tr('执行流程','Agent flow');
+    // The ledger total is the union of active intervals across all workers.
+    // Refresh its anchor without rebuilding the graph on every poll.
+    const metered=Number.isFinite(data.activeMs);
+    const start=typeof data.startedAt==='number' ? data.startedAt : Date.parse(data.startedAt);
+    const prefix=tr('总用时 ','Total ');
+    ui.total.hidden=!metered && !(data.running && Number.isFinite(start));
+    ui.total.replaceChildren();
+    if (!ui.total.hidden) {
+      if (data.running && data.ticking!==false)
+        ui.total.append(makeLiveSpan('',prefix,metered ? nowSynced() : start,metered ? data.activeMs : 0));
+      else ui.total.textContent=prefix+formatDuration(data.activeMs);
+    }
     ui.activity.title = ui.activity.textContent = data.activity || '';
     ui.round.textContent = data.maxRounds ? `${tr('主控轮次','Master')} ${data.round ?? 0}/${data.maxRounds}` : '';
     ui.progress.hidden = !data.maxRounds;
@@ -1168,7 +1213,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
       pinned = false;
     }
     if (nextRunKey) lastRunKey = nextRunKey;
-    const nextSignature = JSON.stringify([getLocale(),data.steps,data.published,data.selectedId,data.sourceUrl,data.sourceName,data.running,data.runId,data.baseId,data.round,data.startedAt,data.activeNodes,data.parallel]);
+    const nextSignature = JSON.stringify([getLocale(),data.steps,data.published,data.selectedId,data.sourceUrl,data.sourceName,data.running,data.ticking,metered,data.runId,data.baseId,data.round,data.startedAt,data.activeNodes,data.parallel]);
     if (nextSignature === signature) {
       const caption=world.querySelector('[data-af="working"] span:last-child');
       if (caption) caption.textContent=data.activity || tr('等待产物','Awaiting build');

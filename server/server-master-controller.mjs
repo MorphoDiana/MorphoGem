@@ -1963,6 +1963,9 @@ export function createMasterController(options) {
         const availableSlots=options.availableSlots?.() ?? 8;
         const job=claimJob(s,next,{settings,availableSlots,
           stageLimit:options.stageLimit?.(next),now:tx.tick()});
+        // Keep display timing on the ledger record, outside the worker ticket.
+        queued.startedAt=new Date(now()).toISOString();
+        queued.startedActiveMs=s.meter.used.activeMs;
         if (job.kind==='produce' && job.stage==='whole_views')
           job.viewConcurrency=effectiveParallel(s.meter.limit,settings,availableSlots);
         if (bounds && job.kind!=='audit_only') {
@@ -2020,6 +2023,8 @@ export function createMasterController(options) {
       if (result.ok && result.missingAudit && (result.corruptAudit || result.sourceTrusted===false))
         result={ok:false,code:'AUDIT_INVALID',usage:result.usage};
       const item=settleJob(s,job,result,{now:tx.tick(),workerTrack:options.workerTrack});
+      if (Number.isFinite(item.startedActiveMs))
+        item.durationMs=Math.max(0,s.meter.used.activeMs-item.startedActiveMs);
       releaseUnsentAttempt(s,item);
       if (item.headId) {
         const head=s.heads[item.headId];
@@ -2512,7 +2517,7 @@ export function createMasterController(options) {
         }
         guard(remainingQuota(s.meter,'activeMs')>0,'BUDGET_EXHAUSTED');
         if(!runtime.hostProxy) await reserveModel(s,commit);
-        s.turns[turnId]={prepared:0,closed:false,reservations:[...modelIds]};
+        s.turns[turnId]={prepared:0,closed:false,reservations:[...modelIds],startedAt:new Date(now()).toISOString()};
         turns.set(turnId,abort);
         commit('ModelRequested');
         started=true;

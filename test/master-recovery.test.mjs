@@ -559,6 +559,58 @@ test('B03 new UI tasks allow production and preserve explicit zero limits',async
   }
 });
 
+test('the progress graph reports parallel Master workers and freezes before they finish draining',async t=>{
+  const release=Promise.withResolvers(),claimed=[];
+  const runtime=createMockAgentRuntime([[{type:'start'},{type:'end',reason:'stop',result:{role:'scheduler',text:'Ready',disposition:'reply'}}]]);
+  const {projectId,request,agyMgr}=await studio(t,{masterOptions:{runtime,review:{},estimateJob:()=>({}),
+    executors:{produce:async job=>{
+      claimed.push(job);
+      await release.promise;
+      return {ok:false,code:'WORKER_FAILED'};
+    }}}});
+  const {taskId}=await request('master/event',{type:'UserMessageReceived',message:'build',feeAuthorized:true});
+  const submit=async(action,args)=>{
+    const {revision}=await request('master/status');
+    const reply=await agyMgr.externalMaster({projectId,taskId,action,turnId:uuid(),checkAuthorization(){},
+      args:{expectedRevision:revision,idempotencyKey:uuid(),...args}});
+    assert.ok(reply.ok,JSON.stringify(reply.error));
+    return reply.data;
+  };
+  const parts=['left','right','queued'].map(id=>({id,name:'Part '+id,surfaceType:'hard_surface'}));
+  const plan=await submit('plan',{intent:'production',bomConfirmation:'auto',goal:'build',target:'part_views',wholeViews:'skip',
+    budget:{...budget,maxAttemptsPerStage:5,maxParallel:2},proposedBom:{parts}});
+  const trace=()=>request('agy/trace?projectId='+projectId);
+  try {
+    await submit('advance',{planId:plan.planId,decisionId:plan.decision.decisionId,until:'one_stage',maxJobs:2});
+    for(let i=0;i<100 && claimed.length<2;i++) await new Promise(resolve=>setTimeout(resolve,20));
+    const live=await trace();
+    assert.equal(live.ticking,true);
+    assert.equal(live.activeNodes.length,2);
+    assert.deepEqual(live.activeNodes.map(n=>n.runId).sort(),claimed.map(j=>j.jobId).sort());
+    for (const n of live.activeNodes) {
+      assert.equal(n.partName,'Part '+n.partId);
+      assert.equal(n.stage,'part_design');
+      assert.equal(n.role,'builder');
+      assert.ok(Date.parse(n.startedAt)<=live.serverNow);
+      assert.ok(!('upperBound' in n));
+    }
+    await request('master/action',{taskId,action:'pause',args:{mode:'drain'}});
+    const draining=await trace();
+    assert.equal(draining.status,'pausing');
+    assert.equal(draining.running,false);
+    assert.equal(draining.ticking,false);
+    assert.equal(draining.busy,true);
+    assert.deepEqual(draining.activeNodes,[]);
+    assert.ok(draining.activeMs>=live.activeMs);
+    await request('master/action',{taskId,action:'pause',emergency:true});
+    const stopped=await trace();
+    assert.equal(stopped.status,'aborted');
+    assert.equal(stopped.activeMs,draining.activeMs);
+    assert.equal(stopped.running,false);
+    assert.deepEqual(stopped.activeNodes,[]);
+  } finally { release.resolve(); }
+});
+
 test('B02 B03 a server-created task drives a metered Tripo worker through the injected dispatcher',async t=>{
   const calls=[];
   const release=Promise.withResolvers();

@@ -71,6 +71,21 @@ test('failed polls and rendering keep the last successful graph until recovery',
   assert.equal(recovered.busy,false);
 });
 
+test('losing a trace freezes the last confirmed duration until the next live snapshot',async t=>{
+  const {poll}=fixture(t);
+  const running={running:true,ticking:true,activeMs:12000,startedAt:50,activeNodes:[{stage:'clay'}],
+    parallel:{parts:[{partId:'body',status:'running'}]}};
+  await poll(trace(running));
+  const stale=await poll();
+  assert.equal(stale.busy,true);
+  assert.equal(stale.running,false);
+  assert.equal(stale.ticking,false);
+  assert.equal(stale.activeMs,12000);
+  assert.deepEqual(stale.activeNodes,[]);
+  assert.equal(stale.parallel,null);
+  assert.equal((await poll(trace(running))).running,true);
+});
+
 test('a project switch clears cached records and ignores late responses',async t=>{
   const {poll,project,graph,request}=fixture(t);
   await poll(trace());

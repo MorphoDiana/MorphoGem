@@ -1,7 +1,7 @@
 import {execFile, spawn} from 'node:child_process';
 import path from 'node:path';
 import {createInterface} from 'node:readline';
-import {agentEnvironment} from './server-agent-config.mjs';
+import {agentCommand,agentEnvironment} from './server-agent-config.mjs';
 
 const win = process.platform === 'win32';
 const maxModels = 2048;
@@ -28,10 +28,7 @@ export async function discoverModels(agent) {
   const {bin, secret} = agent;
   if (!bin || !path.isAbsolute(bin) || /\.(cmd|bat)$/i.test(bin)) return [];
   const env = agentEnvironment(agent, process.env);
-  const js = /\.[cm]?js$/i.test(bin);
-  if (js && process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1';
-  const args = [rpc ? 'app-server' : 'models'];
-  if (js) args.unshift(bin);
+  const {command,args} = agentCommand(agent,[rpc ? 'app-server' : 'models'],env);
   const models = new Set();
   function add(value) {
     if (models.size >= maxModels || typeof value !== 'string' || value.length > 200 || !modelId.test(value)) return;
@@ -43,7 +40,7 @@ export async function discoverModels(agent) {
   return new Promise(resolve => {
     let child;
     try {
-      child = spawn(js ? process.execPath : bin, args, {
+      child = spawn(command, args, {
         env, shell:false, windowsHide:true, detached:!win, stdio:[rpc ? 'pipe' : 'ignore', 'pipe', 'ignore'],
       });
     } catch { return resolve([]); }
