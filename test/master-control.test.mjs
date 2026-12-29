@@ -655,6 +655,71 @@ test('P0-12 LF recovery, deleted snapshot, content-addressed evidence and corrup
   }
 });
 
+for (const upgrade of [false,true]) test('stalled clay parks only that branch and keeps its receipt across '+(upgrade?'upgrade':'handoffs'),async t=>{
+  const calls=[];
+  const policy={automaticProduction:true,deliveryAuthorized:true};
+  const c=await fixture(t,{policy:upgrade?{}:policy,executors:{produce:j=>{
+    calls.push(j.partId+':'+j.stage);
+    return success(j,j.stage==='whole_views'?{views:j.roles.map(role=>({role}))}:{});
+  }}});
+  const parts=[part('base'),part('seat')];
+  const blocked=[{stage:'clay',partId:'base',code:'NO_PROGRESS'}];
+  if (upgrade) parts.push(part('piers'));
+  must(await c.call(request('plan',plan({target:'final',wholeViews:'required',proposedBom:{parts}}))));
+  for (let i=0;i<3;i++) await runBatch(c);
+  if (upgrade) {
+    // Older versions could advance a different part after a timeout.
+    const batch=must(await c.call(advance(await c.state(),{partIds:['piers']}))).operation.operationId;
+    await c.settleJob(await c.claimJob(batch),{ok:false,code:'TIMEOUT'});
+    blocked.push({stage:'clay',partId:'piers',code:'TIMEOUT'});
+  }
+  const op=must(await c.call(advance(await c.state(),{partIds:['base']}))).operation.operationId;
+  const job=await c.claimJob(op);
+  assert.equal(job.stage,'clay');
+  const fingerprint=digest('unchanged');
+  await c.ledger.transaction(({s,commit})=>{
+    for(let i=0;i<4;i++) observeProgress(s,{...job,jobId:uuid()},{fingerprint,score:50});
+    commit('JobReserved');
+  });
+  const result=success(job,{fingerprint,score:50});
+  result.head.passed=false;
+  await c.settleJob(job,result);
+  const key='base:clay';
+  const prev=await c.state();
+  assert.equal(prev.progress[key].stale,4);
+  assert.equal(prev.state,upgrade?'PAUSED':'READY');
+  const next=createMasterController({...c.options,policy});
+  if (upgrade) {
+    const before=await next.recover();
+    assert.equal(before.state,'PAUSED');
+    const status=must(await next.handle(ctx(ui()),request('status',{})));
+    assert.equal(status.resumeGate.independentPartsOnly,true);
+    assert.deepEqual(status.blockedStages,blocked);
+    await next.deliverTrustedEvent(ui(),event('UserDecision',before.revision,{scope:'resume',option:'resume',
+      gateId:before.pauseGateId,decisionId:before.pendingDecision.decisionId,evidenceDigest:before.pendingDecision.evidenceDigest,
+      authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'}));
+  }
+  const held=await next.ledger.state();
+  assert.equal(held.state,'READY');
+  assert.equal(held.branches[key].heldPart.jobId,job.jobId);
+  assert.equal(held.progress[key].blocked,true);
+  calls.length=0;
+  const after=await next.wake({},{maxTurns:0});
+  assert.deepEqual(calls,['seat:clay','seat:coloring','seat:material']);
+  assert.equal(after.state,'PAUSED');
+  assert.deepEqual(after.pendingDecision.evidence.failed,blocked.map(j=>j.partId));
+  assert.deepEqual(after.pendingReasons,blocked.map(j=>j.code));
+  assert.equal(after.audits[result.head.id],'failed');
+  assert.equal(after.bindings[key],result.head.id);
+  assert.equal(after.progress[key].stale,4);
+  assert.equal(after.meter.used.attempts[key],prev.meter.used.attempts[key]);
+  assert.equal(after.meter.used.parallel,0);
+  assert.equal(after.published,null);
+  const status=must(await next.handle(ctx(ui()),request('status',{})));
+  assert.equal(status.resumeGate.independentPartsOnly,undefined);
+  assert.deepEqual(status.blockedStages,blocked);
+});
+
 test('P0-13 one stage, parallel failure closes claims, safe sibling drain and merged wake',async t=>{
   let clock=0;
   const c=await fixture(t,{monotonic:()=>clock,settings:{concurrency:2}});

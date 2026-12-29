@@ -993,6 +993,17 @@ function sourceDigest(s,job) {
     job.dependencies.map(k=>s.bindings[k] ?? null),s.bindings[stageKey(job.partId,job.stage)] ?? null]);
 }
 
+// Earlier workspaces pinned rejected part views under heldView.
+export const heldPartPin=branch=>branch?.heldPart??branch?.heldView;
+
+// Only conclusive, part-local failures may free a slot. Uncertain sends,
+// integrity errors, task budgets and approval gates retain their normal stop.
+export function localPartFailure(job,code=job.errorCode) {
+  return !!job.partId && ['part_design','part_views','clay','coloring','material'].includes(job.stage) &&
+    (['QUALITY_FAILED','NO_PROGRESS','TIMEOUT','WORKER_FAILED','AUDIT_INVALID','AUDIT_MISSING'].includes(code) ||
+      code==='BUDGET_EXHAUSTED' && job.budgetIssue==='stage');
+}
+
 export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({}),wholeRoles=wholeViewOrder}={}) {
   guard(s.bom.parts.every(p=>p.surfaceType),'ROUTE_INVALID');
   const jobs=[];
@@ -1023,9 +1034,8 @@ export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({}),
   else for (const id of op.partIds) {
     const route=s.plan.routes[id], i=route.findIndex(stage=>!accepted(s,id,stage));
     if (i<0 || reviewStage && route[i]!==reviewStage) continue;
-    // A rejected drawing cannot satisfy a dependency. Let independent parts
-    // run while the controller retains this exact failure for the next review.
-    if (s.branches?.[stageKey(id,route[i])]?.heldView) continue;
+    // A hold leaves the actual binding and its failed audit untouched.
+    if (heldPartPin(s.branches?.[stageKey(id,route[i])])) continue;
     const deps=i ? [stageKey(id,route[i-1])] : whole ? [stageKey(null,'whole_views')] : [];
     const mirror=s.bom.parts.find(p=>p.id===id).mirrorOf;
     if (mirror) deps.push(stageKey(mirror,route[i]));
@@ -1206,8 +1216,7 @@ export function settleJob(s,token,result,{now=performance.now(),workerTrack}={})
     }
   }
   if (code) {
-    const localRejection=op.pipeline && job.partId && job.headId &&
-      ['QUALITY_FAILED','NO_PROGRESS'].includes(code) && !tripoStages.includes(job.stage);
+    const localRejection=op.pipeline && localPartFailure(job,code);
     if (!localRejection) op.closed=true;
     job.errorCode=code;
     if (code==='BUDGET_EXHAUSTED' && (result.budgetIssue==='job' || job.budgetOverrun)) {
@@ -1291,8 +1300,8 @@ export function evaluateMilestone(s,op,options={}) {
   const partViewStalls=ids(failed.filter(j=>j.stage==='part_views' && j.kind==='audit_only' &&
     j.stale>=2 && s.progress[stageKey(j.partId,j.stage)]?.best?.blockedViews));
   if (partViewStalls.length) evidence.partViewStalls=partViewStalls;
-  if (evidence?.wholeViewStall || partViewStalls.length && !options.deferPartViews ||
-      failed.some(j=>j.stale>=4 && !(options.deferPartViews && j.stage==='part_views'))) s.pauseMode??='drain';
+  if (evidence?.wholeViewStall || !options.deferPartFailures &&
+      (partViewStalls.length || failed.some(j=>j.stale>=4))) s.pauseMode??='drain';
   s.state=op.unknown?'RECOVERING':s.pauseMode?'PAUSED':evidence?'DECISION':'READY';
   return {evidence,reasons:[...new Set(failed.map(j=>j.errorCode))]};
 }

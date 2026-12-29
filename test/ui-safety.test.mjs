@@ -229,6 +229,23 @@ test('the view production limit stays visible with continuous mode and has no re
   }
 });
 
+test('a legacy clay stall can continue peers without inviting an identical retry',()=>{
+  const content=node=>[node.textContent,...node.children.map(content)].join(' ');
+  for (const locale of ['en','zh-CN']) {
+    const {ui,$,emit}=consoleFixture(undefined,{},locale);
+    const plane=ui.getMasterPlaneState(),host=$('#agyMilestoneHost'),en=locale==='en';
+    const decision={kind:'STALE',decisionId:'d',reasons:['NO_PROGRESS'],evidence:{stale:4,candidates:[]}};
+    const data={state:'PAUSED',decision,pendingReasons:decision.reasons,
+      blockedStages:[{partId:'base',stage:'clay'},{partId:'<script>',stage:'coloring'}],
+      resumeGate:{kind:'resume',gateId:'44444444-4444-4444-8444-444444444444',decisionId:'d',independentPartsOnly:true}};
+    Object.assign(plane,{taskId:'task',data,milestone:decision});
+    emit({event:'session-state',session:{stage:'master',taskId:'task',logs:[]}});
+    const summary=content(host);
+    assert.match(summary,en?/Parts on hold base · Clay.*Continue other parts/:/局部暂停 base · Blender 白模.*继续其他部件/s);
+    assert.doesNotMatch(summary,/script|Some part views|部分视图已暂停|强制暂停|Forced pause/);
+  }
+});
+
 test('the current batch distinguishes image route failures without displaying raw diagnostics', () => {
   for (const locale of ['en','zh-CN']) {
     const {ui,$,emit}=consoleFixture(undefined,{},locale);
@@ -536,6 +553,11 @@ test('automatic banner uses running stages and processed image requests independ
     render();
     assert.match(banner.textContent,en?/Clay.*Part views on hold base \/ wing/:/白模.*待处理的部件视图 base \/ wing/);
     assert.doesNotMatch(banner.textContent,/script|base \/ base/);
+    data.blockedStages.push(...['seat','seat','<script>'].map(partId=>({partId,stage:'clay',code:'NO_PROGRESS'})));
+    render();
+    assert.match(banner.textContent,en?/Parts on hold seat · Clay/:/局部暂停 seat · Blender 白模/);
+    assert.equal(banner.textContent.match(/seat/g).length,1);
+    assert.doesNotMatch(banner.textContent,/script/);
     data.productionProgress.stages=[{stage:'clay',kind:'audit_only',viewChecks:2},{stage:'clay',kind:'produce',viewChecks:1}];
     render();
     assert.match(banner.textContent,en?/Checking 2 deferred view issues/:/正在复核 2 项视图疑点/);

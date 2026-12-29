@@ -14,7 +14,8 @@ import {createMasterLedger,eventPage,activeTime,consumeWake,debit,effectiveParal
   remainingQuota,reserveBudget,reserveImageFee,settleBudget,settleWorkerBudget,tightenBudget} from './server-master-ledger.mjs';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createInputTurn,createPreviewStore} from './server-agent-runtime.mjs';
-import {compileJobs,refillPartJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey,stageAttempts,viewRejectionCounts} from '../scripts/agent-parallel.mjs';
+import {compileJobs,refillPartJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey,stageAttempts,viewRejectionCounts,
+  heldPartPin,localPartFailure} from '../scripts/agent-parallel.mjs';
 import {viewIssueKeys} from '../scripts/view-issue-progress.mjs';
 import {viewAuditIssues} from '../scripts/agent-quality.mjs';
 import {stageEdit,queueStageEdit,selectStageHead,revisionContext} from './server-stage-edits.mjs';
@@ -47,7 +48,7 @@ function repairDecision(s) {
 }
 // A stalled branch that is waiting behind independent work must not be
 // included in a different part's strategy or make that part unclaimable.
-const blockingGroups=s=>Object.entries(s.progress??{}).filter(([key,g])=>g.blocked && !s.branches?.[key]?.heldView);
+const blockingGroups=s=>Object.entries(s.progress??{}).filter(([key,g])=>g.blocked && !heldPartPin(s.branches?.[key]));
 function failedRepairHeads(s) {
   const d=s.pendingDecision;
   // STALE includes older versions. Only the active ledger binding is actionable.
@@ -92,9 +93,10 @@ function failedPartSheet(j) {
     j.errorCode==='QUALITY_FAILED' && !j.headId;
 }
 
-function heldViewJobs(s,pins) {
+const failurePins=evidence=>evidence?.partFailures??evidence?.viewFailures;
+function heldPartJobs(s,pins) {
   const refs=pins??(s.plan?.partIds??[]).flatMap(id=>s.plan.routes[id].map(stage=>
-    s.branches[stageKey(id,stage)]?.heldView)).filter(Boolean);
+    heldPartPin(s.branches[stageKey(id,stage)]))).filter(Boolean);
   return refs.map(({operationId,jobId})=>{
     const job=s.operations[operationId]?.jobs.find(j=>j.jobId===jobId);
     guard(job?.partId && job.status==='failed' && s.plan.routes[job.partId]?.includes(job.stage),'LINEAGE_INVALID');
@@ -107,7 +109,7 @@ function decisionOperation(s) {
   if (d?.kind!=='BATCH_EXCEPTION') return;
   // A deferred decision can cover failures from several operations. Its
   // wake belongs to the settling sibling, not to any of those failures.
-  if (d.evidence?.viewFailures) return {closed:true,jobs:heldViewJobs(s,d.evidence.viewFailures)};
+  if (failurePins(d.evidence)) return {closed:true,jobs:heldPartJobs(s,failurePins(d.evidence))};
   const cause=s.wakeQueue.find(w=>w.decisionId===d.decisionId && w.operationId);
   return s.operations[cause?.operationId];
 }
@@ -735,9 +737,8 @@ export function createMasterController(options) {
       }
       for (const k of ['assembly','final']) await accept(null,k);
     }
-    // A rejected sheet can have no head. Its hold belongs to the old BOM
-    // just as a rejected, bound receipt does.
-    for (const k of Object.keys(s.branches)) if (s.branches[k].heldView && !s.bindings[k]) delete s.branches[k];
+    // A timeout can leave no head. Its hold belongs to the old BOM too.
+    for (const k of Object.keys(s.branches)) if (heldPartPin(s.branches[k]) && !s.bindings[k]) delete s.branches[k];
     for (const k of Object.keys(old)) if (!s.bindings[k]) {
       delete s.progress[k];
       delete s.branches[k];
@@ -798,9 +799,9 @@ export function createMasterController(options) {
   async function status({s,entries},{afterSeq=0,limit=32},ctx) {
     const {events,nextSeq,hasMore}=eventPage(entries,afterSeq,limit);
     // Operations are serialized by UUID, not by time. Match the exact milestone.
-    const failure=s.pendingDecision?.kind==='BATCH_EXCEPTION' || s.pendingDecision?.evidence.partViewStalls
-      ? entries.findLast(e=>e.decisionId===s.pendingDecision.decisionId) : null;
-    const failed=s.pendingDecision?.evidence.viewFailures?decisionOperation(s):s.operations[failure?.operationId];
+    const failure=['BATCH_EXCEPTION','STALE'].includes(s.pendingDecision?.kind)
+      ? entries.findLast(e=>e.decisionId===s.pendingDecision.decisionId && e.operationId) : null;
+    const failed=failurePins(s.pendingDecision?.evidence)?decisionOperation(s):s.operations[failure?.operationId];
     const overLimit=taskBudgetBlocked(s);
     const activeJobs=s.operations[s.activeOperationId]?.jobs??[];
     const liveIds=new Set(activeJobs.filter(j=>j.status==='running').map(j=>j.jobId));
@@ -836,7 +837,8 @@ export function createMasterController(options) {
     }
     const attempts=stageBudget(s);
     const canResume=s.state==='PAUSED' && s.pauseMode && s.pauseGateId && !overLimit;
-    const independentPartsOnly=!!(canResume && resumableViewPeers(s));
+    const deferred=canResume && resumablePartPeers(s);
+    const independentPartsOnly=!!deferred;
     // Display the old stop without applying it to the next claim. A genuine
     // repeated defect, unresolved effect or task limit keeps its own gate.
     const legacyViewLimit=canResume && autoAdvance && !s.forkScope && !s.userGate && !independentPartsOnly &&
@@ -849,7 +851,8 @@ export function createMasterController(options) {
       ...(progress && {productionProgress:progress,budgetIssue:issue,...(displayAttempts && Number.isFinite(displayAttempts.limit) && {stageBudget:displayAttempts}),
         ...(issue==='task' && s.pauseRequiredJobs && {repairJobs:{required:s.pauseRequiredJobs,
           remaining:Math.max(0,remainingQuota(s.meter,'jobs'))}})}),
-      blockedStages:[...heldViewJobs(s),...(failed?.jobs??[]).filter(j=>j.status==='failed')].map(j=>{
+      blockedStages:[...heldPartJobs(s),...(deferred || (failed?.jobs??[]).filter(j=>j.status==='failed')),
+        ...activeJobs.filter(j=>j.status==='failed' && s.operations[s.activeOperationId].pipeline && localPartFailure(j))].map(j=>{
         const imageFailure=imageFailureFor(s,j);
         const tokenOverrun=ctx.trusted && automatic && options.workerTrack==='cli' && j.kind==='produce' &&
           j.budgetIssue==='job' && j.upperBound?.tokens>0 && j.budgetOverrun?.tokens>0 &&
@@ -1224,6 +1227,7 @@ export function createMasterController(options) {
             const attempt=revision?digest([a.brief,revision.edit]):a.brief;
             if (group?.blocked) guard(!group.tried.includes(attempt),'NO_PROGRESS');
             if (group) { group.tried.push(attempt); group.blocked=false; }
+            if (s.branches[key]?.heldPart) delete s.branches[key].heldPart;
             s.strategies[key]=a.brief;
           }
           // A typed edit can address only one part. Permit a strict reduction
@@ -1577,13 +1581,13 @@ export function createMasterController(options) {
             guard(s.state==='PAUSED' && event.scope==='resume' && decisionId===(s.pendingDecision?.decisionId ?? null) &&
               proof===(s.pendingDecision?.evidenceDigest ?? s.inputDigest),'STALE_DECISION');
             if (event.uiDigest) guard(gateId===s.pauseGateId,'STALE_DECISION');
-            const deferred=resumableViewPeers(s);
+            const deferred=resumablePartPeers(s);
             guard(!taskBudgetBlocked(s) && (!stageExhausted(s) || deferred),'BUDGET_EXHAUSTED');
             // Change only future CLI worker settlements. The failed job and all
             // of its usage stay on the ledger, and the current gate still applies.
             if (event.tokenBudgetCheck!==undefined) s.meter.tokenBudgetCheck=event.tokenBudgetCheck;
             if (deferred) {
-              holdViews(s,deferred);
+              holdParts(s,deferred);
               dismiss(s,events);
             }
             if (s.pendingDecision?.evidence.draftStall && rejectedDraft(s))
@@ -1717,7 +1721,7 @@ export function createMasterController(options) {
     return answer;
   }
 
-  function canDeferViews(s,resume=false) {
+  function canDeferParts(s,resume=false) {
     return autoAdvance && !s.forkScope && !confirmEachStage && !s.userGate && (!s.pauseMode || resume) &&
       !s.inputApproval && (!s.pauseBudgetIssue || resume && s.pauseBudgetIssue==='stage') &&
       s.plan?.partIds.length>1 && s.inputDigest===s.observedDigest &&
@@ -1727,39 +1731,60 @@ export function createMasterController(options) {
     (j.stage==='part_views' || j.viewChecks?.length) && ['AUDIT_MISSING','AUDIT_INVALID'].includes(j.errorCode);
   const viewFailure=j=>j.stage==='part_views' && j.kind!=='mirror' && j.status==='failed' &&
     (['QUALITY_FAILED','NO_PROGRESS'].includes(j.errorCode) || j.budgetIssue==='stage');
-  const canHold=(s,j)=>(viewFailure(j) || invalidViewAudit(j)) && s.branches[stageKey(j.partId,j.stage)] &&
-    !s.stageEdits?.[stageKey(j.partId,j.stage)];
-  const eligibleParts=(s,partIds)=>compileJobs(s,{partIds},{uuid:()=>null}).length>0;
-  function holdViews(s,jobs) {
-    for (const {stage,partId,operationId,jobId} of jobs)
-      s.branches[stageKey(partId,stage)].heldView={operationId,jobId};
+  function canHold(s,j) {
+    const key=stageKey(j.partId,j.stage);
+    if (!s.branches[key] || j.status!=='failed' || !localPartFailure(j)) return false;
+    if ((viewFailure(j) || invalidViewAudit(j)) && !s.stageEdits?.[key]) return true;
+    // Keep the exact edit and its evidence pinned, including a failed typed
+    // clay revision. A held edit must never run again just because a lane freed.
+    return (s.operations[j.operationId]?.pipeline || automatic) &&
+      s.plan.routes[j.partId]?.every(stage=>!tripoStages.includes(stage));
   }
-  // Earlier ledgers may be paused on a part with an exhausted budget.
-  // Only an explicit resume can release independent
-  // siblings. Keep the rejected receipt and its full attempt count intact.
-  function resumableViewPeers(s) {
+  const eligibleParts=(s,partIds)=>compileJobs(s,{partIds},{uuid:()=>null}).length>0;
+  function holdParts(s,jobs) {
+    for (const {stage,partId,operationId,jobId} of jobs) {
+      const branch=s.branches[stageKey(partId,stage)];
+      if (stage==='part_views') branch.heldView={operationId,jobId};
+      else branch.heldPart={operationId,jobId};
+    }
+  }
+  // Upgrades never wake a paused project. A trusted Resume can park an old
+  // stop and continue its peers without resetting the evidence or attempts.
+  function resumablePartPeers(s) {
     const d=s.pendingDecision;
-    if (!canDeferViews(s,true) || !['BATCH_EXCEPTION','STALE'].includes(d?.kind) || d.requiresUser ||
+    if (!canDeferParts(s,true) || !['BATCH_EXCEPTION','STALE'].includes(d?.kind) || d.requiresUser ||
         s.revisionOnly || s.activeOperationId || s.intent!=='production' ||
         d.evidenceDigest!==evidenceDigest(s,d.evidence)) return;
     const cause=s.wakeQueue.find(w=>w.decisionId===d.decisionId && w.operationId);
     const prior=decisionOperation(s)??s.operations[cause?.operationId];
     const failed=prior?.jobs.filter(j=>j.status==='failed');
-    if (!failed?.length || !failed.every(j=>viewFailure(j) && canHold(s,j) &&
+    if (!failed?.length || !failed.every(j=>canHold(s,j) &&
         (!j.headId || s.bindings[stageKey(j.partId,j.stage)]===j.headId) &&
-        repairBlock(s,j.stage,[j.partId]))) return;
-    const peers=s.plan.partIds.filter(id=>!failed.some(j=>j.partId===id));
-    if (eligibleParts(s,peers)) return failed;
+        (j.stale>=2 || j.budgetIssue==='stage' || repairBlock(s,j.stage,[j.partId]) ||
+          ['TIMEOUT','WORKER_FAILED','AUDIT_INVALID','AUDIT_MISSING'].includes(j.errorCode)))) return;
+    const partIds=s.plan.partIds.filter(id=>!failed.some(j=>j.partId===id));
+    const peers=compileJobs(s,{partIds},{uuid:()=>null});
+    if (automatic && !prior.pipeline && !failurePins(d.evidence)) {
+      // An older build could leave a timed-out sibling behind a subsequent
+      // stall. Only pin its last attempt on the exact same inputs and plan.
+      const jobs=new Map(Object.values(s.operations).flatMap(op=>(op.jobs??[]).map(j=>[j.jobId,j])));
+      for (const peer of peers) {
+        const last=jobs.get(s.branches[stageKey(peer.partId,peer.stage)]?.jobIds?.at(-1));
+        if (last?.errorCode==='TIMEOUT' && last.epoch===s.epoch && last.baseDigest===peer.baseDigest &&
+            last.sourceId===peer.sourceId && canHold(s,last)) failed.push(last);
+      }
+    }
+    if (peers.some(peer=>!failed.some(j=>j.partId===peer.partId))) return failed;
   }
 
-  // Keep failed drawings bound (and unapproved) while unrelated work runs.
+  // Keep failed parts bound (and unapproved) while unrelated work runs.
   // Store only the original job pins on the branch. The normal dependency
   // invalidation paths then remove the hold together with the obsolete head.
-  function deferViews(s,op,end) {
-    const failures=op.jobs.filter(j=>viewFailure(j) || invalidViewAudit(j));
+  function deferParts(s,op,end) {
+    const failures=op.jobs.filter(j=>j.status==='failed');
     const branch=j=>s.branches[stageKey(j.partId,j.stage)];
-    holdViews(s,failures);
-    const held=heldViewJobs(s);
+    holdParts(s,failures);
+    const held=heldPartJobs(s);
     if (!held.length) return;
     // Probe dependencies only. Actual dispatch must still pass the ordinary
     // budget, user, lineage, capability and fee checks on the next wake.
@@ -1771,14 +1796,19 @@ export function createMasterController(options) {
     }
     // A sibling that still has a repair available needs its own decision.
     // Never include an exhausted branch in that approval or repair budget.
-    const retry=held.filter(j=>viewFailure(j) && j.headId && !j.stale && !repairBlock(s,j.stage,[j.partId]));
+    const retry=held.filter(j=>j.headId && j.errorCode==='QUALITY_FAILED' &&
+      !s.stageEdits?.[stageKey(j.partId,j.stage)] && !repairBlock(s,j.stage,[j.partId]));
     const ready=retry.length?retry:held;
-    const pins=ready.map(j=>branch(j).heldView);
-    for (const j of ready) delete branch(j).heldView;
+    const pins=ready.map(j=>heldPartPin(branch(j)));
+    for (const j of ready) {
+      delete branch(j).heldView;
+      delete branch(j).heldPart;
+    }
     if (ready.length===failures.length && ready.every(j=>j.operationId===op.operationId)) return;
     const stalled=ready.filter(j=>j.stage==='part_views' && j.stale>=2).map(j=>j.partId);
     const succeeded=s.plan.partIds.filter(id=>s.plan.routes[id].every(stage=>boundHead(s,id,stage)?.passed));
-    end.evidence={kind:'BATCH_EXCEPTION',failed:ready.map(j=>j.partId),viewFailures:pins,
+    const pinsKey=ready.every(j=>j.stage==='part_views')?'viewFailures':'partFailures';
+    end.evidence={kind:'BATCH_EXCEPTION',failed:ready.map(j=>j.partId),[pinsKey]:pins,
       heads:ready.flatMap(j=>j.headId?[s.heads[j.headId]]:[]),succeeded,reusable:succeeded,
       ...(stalled.length && {partViewStalls:stalled}),unstarted:[],comparisons:[],options:['revise','advance','pause']};
     end.reasons=[...new Set(ready.map(j=>j.errorCode))];
@@ -1804,12 +1834,19 @@ export function createMasterController(options) {
         }
       }
     }
-    const deferPartViews=!op.unknown && canDeferViews(s) && op.jobs.every(j=>j.status!=='failed' || canHold(s,j));
-    const end=evaluateMilestone(s,op,{...schedule,deferPartViews});
+    const deferPartFailures=!op.unknown && canDeferParts(s) && op.jobs.every(j=>j.status!=='failed' || canHold(s,j));
+    const end=evaluateMilestone(s,op,{...schedule,deferPartFailures});
     if (!end) return null;
-    if (deferPartViews && (!end.evidence || ['STALE','BATCH_EXCEPTION'].includes(end.evidence.kind)))
-      deferViews(s,op,end);
-    if (end.evidence?.partViewStalls?.length && !s.pauseMode && !op.unknown) pause(s,'drain',events);
+    if (deferPartFailures && (!end.evidence || ['STALE','BATCH_EXCEPTION'].includes(end.evidence.kind)))
+      deferParts(s,op,end);
+    // Once no independent work remains, present the actual stalled parts.
+    // The last successful sibling may own this wake, not the failed operation.
+    const pins=failurePins(end.evidence);
+    const rejectedJobs=pins?heldPartJobs(s,pins):op.jobs.filter(j=>j.status==='failed');
+    if (end.evidence && !s.pauseMode && !op.unknown && (end.evidence.partViewStalls?.length ||
+        rejectedJobs.some(j=>j.stale>=4 || deferPartFailures &&
+          ['TIMEOUT','WORKER_FAILED','AUDIT_INVALID','AUDIT_MISSING'].includes(j.errorCode))))
+      pause(s,'drain',events);
     if (s.pauseMode) s.pauseGateId ??= uuid();
     const e=end.evidence;
     if (e?.kind==='DELIVERY_READY') {
@@ -1860,12 +1897,12 @@ export function createMasterController(options) {
         ['STALE','BATCH_EXCEPTION'].includes(e?.kind)) {
       // An unusable sheet has no checkpoint for a pinned repair. Wait for
       // the user instead of consuming another image on the same request.
-      const rejectedJobs=e.viewFailures?heldViewJobs(s,e.viewFailures):op.jobs;
       const rejected=rejectedJobs.filter(viewFailure);
       const parts=[...new Set(rejected.map(j=>j.partId))];
       // Every replacement must also fit its independent audit.
       const required=2*parts.length;
-      const limit=repairBlock(s,'part_views',parts);
+      const capped=rejectedJobs.find(j=>j.budgetIssue==='stage');
+      const limit=capped?attemptInfo(s,capped):repairBlock(s,'part_views',parts);
       if (limit || remainingQuota(s.meter,'jobs')<required) {
         pauseForRepair(s,events,limit,required);
         s.pendingReasons=[...new Set([...end.reasons,'BUDGET_EXHAUSTED'])];
@@ -1882,7 +1919,19 @@ export function createMasterController(options) {
     }
     return wake;
   }
-  async function claim(operationId,token,{waitForSettlement=false}={}) {
+  function jobBranch(s,job) {
+    return s.branches[stageKey(job.partId,job.stage)] ??= {partId:job.partId,runId:uuid(),sequence:[job.stage],
+      headId:null,pending:[job.stage],seen:[],best:null,stale:0,auditRefs:[],jobIds:[]};
+  }
+  const skippedPart=Symbol('skippedPart');
+  async function claim(operationId,token,opts) {
+    // A blocked stage was never charged. Claim the next part in a fresh
+    // transaction even when this was the last free lane and none are running.
+    let result;
+    do { result=await claimNext(operationId,token,opts); } while (result===skippedPart);
+    return result;
+  }
+  async function claimNext(operationId,token,{waitForSettlement=false}={}) {
     return ledger.transaction(async tx=>{
       const {s,commit}=tx;
       guard(!retired,'STALE_EPOCH');
@@ -1921,9 +1970,7 @@ export function createMasterController(options) {
           job.limits=limits;
         }
         if(options.prepareTicket) options.prepareTicket(job,s);
-        const branch=s.branches[stageKey(job.partId,job.stage)] ??= {partId:job.partId,runId:uuid(),sequence:[job.stage],
-          headId:null,pending:[job.stage],seen:[],best:null,stale:0,auditRefs:[],jobIds:[]};
-        branch.jobIds.push(job.jobId);
+        jobBranch(s,job).jobIds.push(job.jobId);
         commit('JobReserved',true,{operationId,jobId:job.jobId});
         return job;
       } catch (e) {
@@ -1935,15 +1982,19 @@ export function createMasterController(options) {
             s.meter.reserved[e.field]>0 && op.jobs.some(j=>j.status==='running') &&
             queued.upperBound[e.field]<=remainingQuota(s.meter,e.field)+s.meter.reserved[e.field]) return null;
         const actual=op.jobs.find(j=>j.jobId===next.jobId);
-        actual.status='failed'; actual.errorCode=e.code; op.closed=true;
+        actual.status='failed'; actual.errorCode=e.code;
         if (e.code==='BUDGET_EXHAUSTED' && e.field==='stage_attempts') {
           actual.budgetIssue='stage';
-          if (autoAdvance && !(canHold(s,actual) && canDeferViews(s))) s.pauseMode??='drain';
         }
+        if (op.pipeline && localPartFailure(actual)) jobBranch(s,actual);
+        const skip=op.pipeline && canHold(s,actual) && !s.pauseMode && !s.userGate;
+        if (!skip) op.closed=true;
+        if (actual.budgetIssue==='stage' && autoAdvance && !skip && !(canHold(s,actual) && canDeferParts(s)))
+          s.pauseMode??='drain';
         const events=[],wake=await finish(tx,op,events);
         commit(e.code==='BUDGET_EXHAUSTED'?'BudgetExhausted':'JobBlocked',true,{operationId,wake},events);
         if (token) throw e;
-        return null;
+        return skip && !op.closed?skippedPart:null;
       }
     });
   }

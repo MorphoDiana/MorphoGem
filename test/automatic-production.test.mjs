@@ -316,6 +316,68 @@ test('a rejected clay audit holds just its part and independent work can finish 
   assert.equal(s.meter.used.parallel,0);
   assert.equal(s.published,null);
 });
+for (const stage of ['part_design','clay','coloring','material']) test('local timeout in '+stage+' frees a slot without replaying its ticket',async t=>{
+  const {c}=await scenario(t,{settings:{localModelingOnly:true,concurrency:1},
+    verifyJob:(_s,j,result)=>j.partId==='a' && j.stage===stage && j.kind==='produce'?{ok:false,code:'TIMEOUT'}:result});
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'PAUSED');
+  assert.deepEqual(s.pendingReasons,['TIMEOUT']);
+  assert.deepEqual(s.pendingDecision.evidence.failed,['a']);
+  assert.equal(s.meter.used.attempts['a:'+stage],1);
+  assert.equal(s.audits[s.bindings['b:material']],'passed');
+  assert.equal(s.bindings['a:'+stage],undefined);
+  assert.equal(s.meter.used.parallel,0);
+  assert.equal(s.published,null);
+});
+
+test('an exhausted clay stage cannot consume or strand a free lane',async t=>{
+  const {c}=await scenario(t,{settings:{localModelingOnly:true,concurrency:1},
+    stageLimit:j=>j.partId==='a' && j.stage==='clay'?0:Infinity});
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'PAUSED');
+  assert.equal(s.pauseBudgetIssue,'stage');
+  assert.equal(s.meter.used.attempts['a:clay'],undefined);
+  assert.equal(s.audits[s.bindings['b:material']],'passed');
+  assert.equal(s.meter.used.parallel,0);
+  assert.equal(s.published,null);
+});
+
+test('an unknown external result still freezes the operation before dispatching another part',async t=>{
+  const {c}=await scenario(t,{settings:{localModelingOnly:true,concurrency:1},
+    verifyJob:(_s,j,result)=>j.partId==='a' && j.stage==='clay'?{ok:false,unknown:true}:result});
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'RECOVERING');
+  assert.equal(s.meter.used.attempts['b:clay'],undefined);
+  assert.equal(s.branches['a:clay'].heldPart,undefined);
+  assert.equal(s.published,null);
+});
+
+test('after one clay timeout eight other branches can occupy every slot', {timeout:60000},async t=>{
+  const ids=Array.from({length:10},(_,i)=>'piece'+i);
+  const active=new Set(),full=Promise.withResolvers();
+  let peak=0;
+  const {c}=await scenario(t,{settings:{localModelingOnly:true,concurrency:8},
+    budget:{...productionBudget(productionDefaults),maxParallel:8,maxJobs:200},
+    verifyJob:(_s,j,result)=>j.partId===ids[0] && j.stage==='clay'?{ok:false,code:'TIMEOUT'}:result},
+    async job=>{
+      if(job.stage!=='coloring') return;
+      active.add(job.partId);
+      peak=Math.max(peak,active.size);
+      if(active.size===8) full.resolve();
+      await full.promise;
+      active.delete(job.partId);
+    },ids);
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(peak,8);
+  assert.equal(s.state,'PAUSED');
+  assert.deepEqual(s.pendingDecision.evidence.failed,[ids[0]]);
+  assert.equal(s.meter.used.attempts['piece0:clay'],1);
+  assert.equal(s.bindings['piece0:coloring'],undefined);
+  for (const id of ids.slice(1)) assert.equal(s.audits[s.bindings[id+':material']],'passed');
+  assert.equal(s.meter.used.parallel,0);
+  assert.equal(s.published,null);
+});
+
 test('ten parts keep eight slots occupied and never dispatch a second job on a busy branch',async t=>{
   const ids=Array.from({length:10},(_,i)=>'piece'+i);
   const active=new Set(),seen=new Set(),full=Promise.withResolvers();

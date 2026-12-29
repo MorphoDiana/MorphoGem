@@ -399,6 +399,17 @@ export function initAgySessionsUI(hooks = {}) {
     return data?.state === 'DECISION' && !data.userGate && data.productionProgress?.reviewingFailure === true;
   }
 
+  function heldPartLabels(data) {
+    const labels = new Set();
+    if (!Array.isArray(data?.blockedStages)) return [];
+    for (const row of data.blockedStages) {
+      const id = partLabel(row?.partId);
+      if (!id || !['part_design','clay','coloring','material'].includes(row.stage)) continue;
+      labels.add(id + ' · ' + localizeStage(row.stage));
+    }
+    return [...labels];
+  }
+
   function automaticBanner(data) {
     const progress = data.productionProgress;
     const labels = [...new Set((progress?.stages || []).filter(row => row.stage).map(row =>
@@ -420,6 +431,9 @@ export function initAgySessionsUI(hooks = {}) {
         .map(row => partLabel(row.partId)).filter(Boolean))];
       if (held.length) parts.push(tr('待处理的部件视图 ', 'Part views on hold ') +
         held.slice(0, 3).join(' / ') + (held.length > 3 ? ' +' + (held.length - 3) : ''));
+      const paused = heldPartLabels(data);
+      if (paused.length) parts.push(tr('局部暂停 ', 'Parts on hold ') +
+        paused.slice(0, 3).join(' / ') + (paused.length > 3 ? ' +' + (paused.length - 3) : ''));
     }
     if (lanes > 1) parts.push(tr(lanes + ' 个作业并行', lanes + ' jobs running'));
     if (data.state === 'RUNNING' && progress?.queuedJobs > 0)
@@ -1402,6 +1416,11 @@ export function initAgySessionsUI(hooks = {}) {
         '以下部件的视图仍未通过，同一方向的同一问题已累计出现 3 次。自动返修已暂停。请核对轮廓、比例和装配接口。',
         'The same issue was reported 3 times in a view that still needs repair. Automatic repairs paused for the following parts. Check their silhouettes, proportions and attachment points.'
       ), ...ids].join(' · ')));
+    } else if (hardStop && masterPlane.data?.decision?.decisionId === dec.decisionId &&
+        resumeGate()?.independentPartsOnly) {
+      card.append(makeEl('div', 'agy-ms-alert', tr(
+        '该部件已暂停，其他不依赖它的部件可以继续制作。',
+        'This part is on hold. Independent parts can continue.')));
     } else if (hardStop) {
       card.append(makeEl('div', 'agy-ms-alert err', tr('已达 4 次无有效进展上限并强制暂停，严禁原样重发。请选择改道、更换合格检查点或补充策略后显式恢复。', 'Forced pause after 4 stalled attempts. Identical retry is blocked; reroute, select another head, or revise strategy to resume.')));
     }
@@ -1676,9 +1695,13 @@ export function initAgySessionsUI(hooks = {}) {
           makeEl('div', 'agy-ms-summary', budgetNotice(masterPlane.data))
         );
       } else if (rg?.independentPartsOnly === true) {
+        const held = heldPartLabels(masterPlane.data);
         resumeCard.append(
-          makeEl('div', 'agy-ms-head', tr('部分视图已暂停', 'Some part views are on hold')),
-          makeEl('div', 'agy-ms-summary', tr(
+          makeEl('div', 'agy-ms-head', held.length ? tr('局部暂停 ', 'Parts on hold ') + held.join(' / ') :
+            tr('部分视图已暂停', 'Some part views are on hold')),
+          makeEl('div', 'agy-ms-summary', held.length ? tr(
+            '继续制作其他独立部件。暂停部件的成果和审核记录会保留，依赖它们的步骤将等待返修。',
+            'Continue independent parts. Held parts keep their results and reviews. Dependent steps wait for repairs.') : tr(
             '恢复后只制作不依赖这些视图的部件。已到上限的视图不会重画。',
             'Resume only parts that do not depend on the held views. Exhausted views will not be redrawn.'))
         );
