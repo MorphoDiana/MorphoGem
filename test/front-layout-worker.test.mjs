@@ -35,6 +35,30 @@ test('front layout is optional for a whole front camera retry, including legacy 
   }
 });
 
+test('a plan and an original-image detail are bounded whole-view inputs, never extra files or part inputs',()=>{
+  const job=jobFor({frontCameraRetry:false}),input=inputFor(job);
+  const good={bounds:[.32,0,.65,.25],description:'A blue hexagon with two ribbed fins.'};
+  const accepts=ajv.compile(workerTools(job)[1].inputSchema);
+  for (const extra of [{topLayout:layout},{sourceDetail:good},{topLayout:layout,sourceDetail:good}]) {
+    const args={...input,...extra};
+    assert.ok(accepts(args),JSON.stringify(accepts.errors));
+    validateWorkerCall(job,name,args);
+    for (const changes of [{stage:'part_design',roles:['design']},{stage:'part_views',roles:four},{roles:four}]) {
+      const other=jobFor(changes),value={...inputFor(other),...extra};
+      assert.equal(ajv.compile(workerTools(other)[1].inputSchema)(value),false);
+      assert.throws(()=>validateWorkerCall(other,name,value),{code:'INVALID_REQUEST'});
+    }
+  }
+  for (const extra of [{topLayout:[]},{topLayout:[{...layout[0],tone:6}]},...[null,{}, {...good,path:'other.png'},
+    {...good,description:''},{...good,description:'a'.repeat(501)},{...good,bounds:[0,-.2,.3,1]}].map(sourceDetail=>({sourceDetail}))]) {
+    assert.equal(accepts({...input,...extra}),false);
+    assert.throws(()=>validateWorkerCall(job,name,{...input,...extra}),{code:'INVALID_REQUEST'});
+  }
+  for (const bounds of [[.6,.5,.4,.7],[0,0,.002,1],[0,0,.5,NaN]]) {
+    assert.throws(()=>validateWorkerCall(job,name,{...input,sourceDetail:{...good,bounds}}),{code:'INVALID_REQUEST'});
+  }
+});
+
 test('the trusted retry flag alone enables the field and only for whole views',()=>{
   for(const changes of [{frontCameraRetry:undefined},{frontCameraRetry:false},{frontCameraRetry:1},
     {frontCameraRetry:'true'},{stage:'part_design',roles:['design']},{stage:'part_views',roles:four}]) {

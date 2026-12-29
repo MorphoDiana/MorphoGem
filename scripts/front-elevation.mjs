@@ -4,13 +4,17 @@ import {frontProjectionGuide} from './front-projection-guide.mjs';
 // a level elevation its near/far corner pairs occupy just two columns.
 // These are approximate drawing guides, never measurements for modeling.
 export function enclosureElevation(source) {
-  if (source.parts?.length!==1) return;
-  const [part]=source.parts;
+  // A separately specified terrain base should not disable the elevation of
+  // the one-piece structure above it. Never merge multiple structures.
+  const buildings=source.parts?.length===1?source.parts:source.parts?.filter(p=>
+    !/冰岩基座|冰晶底座|地形底座|\b(?:terrain|ice base)\b/i.test(p.name));
+  if (buildings?.length!==1) return;
+  const [part]=buildings;
   if (part.surfaceType==='organic') return;
   const text=[source.summary,part.name,part.description].filter(Boolean).join(' ');
-  if (!/城堡|堡垒|要塞|城墙|\b(?:castle|fortress|fortification|citadel)\b/i.test(text) ||
+  if (!/城堡|堡垒|要塞|城墙|围城|\b(?:castle|fortress|fortification|citadel)\b/i.test(text) ||
       !/四角|角堡|角楼|\bcorner (?:bastion|tower|turret)/i.test(text) ||
-      !/大门|城门|门楼|\bgate(?:house)?\b/i.test(text) ||
+      !/大门|城门|门楼|双扇门|\bgate(?:house)?\b/i.test(text) ||
       !/中央.{0,6}塔|指挥塔|主塔|\b(?:(?:central|command|main) tower|keep)\b/i.test(text)) return;
   const layout=[];
   const add=(bounds,tone=3,shape='box')=>layout.push({shape,bounds,tone});
@@ -20,10 +24,14 @@ export function enclosureElevation(source) {
     add([1-r,y,1-x,b],tone,shape);
   };
   // Only portions of the keep above the front wall remain visible.
-  const mast=/天线|雷达|卫星锅|\b(?:antenna|radar|dish)\b/i.test(text);
+  const mast=/天线|雷达|桅杆|卫星锅|\b(?:antenna|radar|mast|dish)\b/i.test(text);
   if (mast) {
     add([.49,0,.51,.18],2);
-    add([.435,.06,.565,.14],3,'taper');
+    if (/翼板|双翼|\b(?:wings|wing panels)\b/i.test(text)) {
+      pair([.37,.045,.445,.14],2,'taper');
+      pair([.438,.08,.46,.105],4);
+    }
+    add([.453,.055,.547,.14],3);
   }
   add([.36,.25,.64,.68],3,'taper');
   add([.385,.21,.615,.26],2);
@@ -47,7 +55,7 @@ export function enclosureElevation(source) {
 }
 
 export const frontLayoutBrief=[
-  'After repeated camera failures, supply frontLayout for the local elevation guide in the same worker_generate_views call.',
+  'Supply frontLayout for the local elevation guide in the same worker_generate_views call.',
   'Use the artwork only for identity and the approved assembly for geometry. Sketch the object as a flat front silhouette with 6–32 filled shapes in painter order, far to near. Use box, ellipse or taper (narrower at top).',
   'bounds=[left,top,right,bottom] from 0 to 1 relative to the tight object bounds including all extremities. X right, Z up, y=0 at top. tone is an integer 1 dark to 5 light.',
   'At equal height use exactly the same y regardless of depth. Omit covered pieces. Do not stack the rear row above the near row. Only show a higher piece where it clears the foreground. Omit labels and shadows.',

@@ -697,6 +697,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         taskSettings,tracks.worker.track)}),
       ...(options.estimateJob && {estimateJob:options.estimateJob}),
       inputs,track:summary.track,runtimeProfileId:profileId,settings:taskSettings,policy,budget,continuous,imageApiLimitMicros,
+      tokenBudgetCheck:automatic?.tokenBudgetCheck,
       liveCostLimit:managed?async ()=>(await resolveTracks()).maxCostMicros:undefined,
       defaultApiFees:api && defaultApiMessage(saved),
       workspaceKey:w.workspaceKey,inputVersion:w.inputVersion,inputDigest:w.inputDigest,semanticDigest:w.semanticDigest,stamp:w.stamp,
@@ -810,7 +811,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     guard(isUuid(eventId));
     const fields={
       UserMessageReceived:['message','locale','intent','confirmBeforeProduction','feeAuthorized','budget','autoProduction'],
-      UserDecision:['gateId','decisionId','evidenceDigest','revision','option','scope','maxCostMicros','patch'],
+      UserDecision:['gateId','decisionId','evidenceDigest','revision','option','scope','maxCostMicros','patch','tokenBudgetCheck'],
       InputChangeObserved:[],TaskForked:['parentTaskId','partIds','startStage','targetStage','reason','budget'],
       PostDeliveryRequested:[],
     };
@@ -823,7 +824,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       for (const k of ['feeAuthorized','confirmBeforeProduction']) guard(body[k]===undefined || typeof body[k]==='boolean');
     }
     if (body.autoProduction!==undefined) {
-      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo','confirmEachStage','continuous','imageUsd','imageApiAuthorized']);
+      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo','confirmEachStage','continuous','imageUsd','imageApiAuthorized','tokenBudgetCheck']);
       guard(body.autoProduction.continuous===undefined || typeof body.autoProduction.continuous==='boolean');
       guard(body.autoProduction.confirmEachStage===undefined || typeof body.autoProduction.confirmEachStage==='boolean');
       guard(message && !taskId && body.budget===undefined && body.feeAuthorized===undefined &&
@@ -850,12 +851,12 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       intent:body.intent??s.policy.intent,confirmBeforeProduction:body.confirmBeforeProduction??false});
     if (type==='InputChangeObserved') event.observedDigest=(await task.refresh()).inputDigest;
     if (type==='UserDecision') {
-      const {option,revision,gateId,decisionId,evidenceDigest,scope,maxCostMicros,patch}=body;
+      const {option,revision,gateId,decisionId,evidenceDigest,scope,maxCostMicros,patch,tokenBudgetCheck}=body;
       guard(Number.isSafeInteger(revision) && isUuid(gateId) && (decisionId===null || isUuid(decisionId)) &&
         matchesDefinition('hash',evidenceDigest) && ['approve','reject','revise','resume','start_production'].includes(option));
       Object.assign(event,{expectedRevision:revision,authorizationId:crypto.randomUUID(),gateId,decisionId,evidenceDigest,
         option:option==='start_production'?'start':option,scope:scope??(option==='resume'?'resume':s.userGate?.kind),
-        maxCostMicros,patch,expiresAt:new Date(Date.now()+900000).toISOString()});
+        maxCostMicros,patch,tokenBudgetCheck,expiresAt:new Date(Date.now()+900000).toISOString()});
     }
     if (fork || type==='PostDeliveryRequested') {
       guard(s.state==='COMPLETED','INVALID_STATE');

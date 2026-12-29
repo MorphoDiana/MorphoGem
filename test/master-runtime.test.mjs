@@ -80,6 +80,24 @@ test('P1-12 mismatched role results and every audit tool call rejected',async()=
   }
 });
 
+test('blind runtime accepts only bounded per-view findings and the original proof contract',async()=>{
+  const verdict={role:'blind_audit',summary:'observed',proof:'012345',rubric:{shape:10,volume:9,clean:9},defects:[]};
+  const run=async result=>{
+    const runtime=createMockAgentRuntime([[{type:'start'},{type:'end',reason:'stop',result}]]);
+    try {
+      return (await Array.fromAsync(runtime.run({role:result.role,tools:[],turnId:uuid(),taskId:uuid(),epoch:0}))).at(-1).result;
+    } finally { await runtime.close(); }
+  };
+  assert.deepEqual(await run(verdict),verdict);
+  const reviewed={...verdict,viewResults:['minor','clear','major']};
+  assert.deepEqual(await run(reviewed),reviewed);
+  for (const viewResults of [[],['accepted'],[{passed:true}],Array(33).fill('minor')])
+    await assert.rejects(run({...verdict,viewResults}));
+  await assert.rejects(run({...reviewed,proof:undefined}));
+  await assert.rejects(run({...reviewed,extra:true}));
+  await assert.rejects(run({role:'audit',recommendation:'accept',summary:'ok',defects:[],viewResults:['clear']}));
+});
+
 test('P1-11 pinned vision manifest, ABI and script whitelist',async()=>{
   const abi='cp313-win_amd64';
   assert.ok((await verifyVisionPack(abi)).endsWith('site-packages'));
@@ -214,6 +232,85 @@ test('MCP exposes optional eager summaries and removes them before replay and di
     await assert.rejects(call(4,{...args,toolSummary}),{code:'INVALID_REQUEST'});
   await call(4,{toolSummary:'Declared'},'master_status');
   assert.deepEqual(calls[1].args,{toolSummary:'Declared'});
+});
+
+test('worker MCP exposes only a top-level summary and cleans legacy view metadata before validation and replay',async t=>{
+  const roles=['front','left','top','back','right'],pid=77,name='worker_generate_views';
+  const job={stage:'whole_views',kind:'produce',jobId:uuid(),epoch:7,baseDigest:digest('bom'),roles,architecturalElevation:true};
+  const turn={...cliTurn(),role:'builder',job,tools:workerTools(job)},original=structuredClone(turn.tools);
+  const calls=[];
+  const bridge=createMasterMcpBridge(turn,{pid,invoke:async call=>{
+    validateWorkerCall(job,call.name,call.args);
+    calls.push(call.args);
+    return {result:{ok:true}};
+  }});
+  t.after(bridge.close);
+  const receive=frame=>bridge.receive(pid,frame);
+  await receive(init);
+  await receive(rpc(null,'notifications/initialized'));
+  const {tools}=(await receive(rpc(2,'tools/list'))).result;
+  for (const tool of tools) {
+    const expected=structuredClone(original.find(t=>t.name===tool.name).inputSchema);
+    expected.properties.toolSummary={type:'string',maxLength:240};
+    assert.deepEqual(tool.inputSchema,expected);
+  }
+  assert.deepEqual(turn.tools,original);
+  const args={kind:job.stage,roles,brief:'Steel fortress',...Object.fromEntries(roles.map(role=>[role,'Project '+role])),
+    frontLayout:[{shape:'box',bounds:[0,0,1,1],tone:3}],topLayout:[{shape:'ellipse',bounds:[.2,.3,.8,.7],tone:4}],
+    sourceDetail:{bounds:[.35,.01,.65,.25],description:'Centre panel and attached wings'}};
+  const call=(id,input)=>receive(rpc(id,'tools/call',{name,arguments:input}));
+  const annotated=structuredClone(args);
+  annotated.toolSummary='Create views';
+  annotated.frontLayout[0].toolSummary='Elevation';
+  annotated.topLayout[0].toolSummary='Plan';
+  annotated.sourceDetail.toolSummary='Tower';
+  for (const invalid of [null,42,'x'.repeat(241)]) {
+    const bad=structuredClone(annotated);
+    bad.topLayout[0].toolSummary=invalid;
+    await assert.rejects(call(3,bad),{code:'INVALID_REQUEST'});
+  }
+  const first=await call(3,annotated);
+  assert.deepEqual(await call(3,args),first);
+  assert.deepEqual(calls,[args]);
+  await assert.rejects(call(3,{...args,sourceDetail:{...args.sourceDetail,description:'Changed'}}),{code:'SCOPE_DENIED'});
+  await assert.rejects(call(4,args),{code:'SCOPE_DENIED'});
+});
+
+test('worker MCP permits corrected views only after an explicit pre-submit validation rejection',async t=>{
+  const pid=77,name='worker_generate_views',roles=['front','left','top','back','right'];
+  const bad={kind:'whole_views',roles,...Object.fromEntries(roles.map(role=>[role,'Project '+role]))};
+  const fixed={...bad,brief:'Orthographic ice fortress'};
+  for (const [code,marked,retry] of [['INVALID_REQUEST',true,true],['INVALID_REQUEST',false,false],
+    ['PROVIDER_UNAVAILABLE',true,false]]) {
+    const job={stage:bad.kind,kind:'produce',jobId:uuid(),epoch:7,baseDigest:digest('bom'),roles};
+    assert.throws(()=>validateWorkerCall(job,name,bad),{code:'INVALID_REQUEST'});
+    const turn={...cliTurn(),role:'builder',job,tools:workerTools(job)};
+    const calls=[],error={code,message:'Missing view brief'};
+    const bridge=createMasterMcpBridge(turn,{pid,invoke:async call=>{
+      calls.push(call);
+      if (calls.length===1) return {result:{ok:false,error},blocks:[],...(marked && {rejectedBeforeSubmit:true})};
+      validateWorkerCall(job,call.name,call.args);
+      return {result:{ok:true},blocks:[]};
+    }});
+    t.after(bridge.close);
+    await bridge.receive(pid,init);
+    await bridge.receive(pid,rpc(null,'notifications/initialized'));
+    const submit=(id,args)=>bridge.receive(pid,rpc(id,'tools/call',{name,arguments:args}));
+    const first=await submit(2,bad);
+    assert.equal(first.result.isError,true);
+    assert.deepEqual(JSON.parse(first.result.content[0].text),{ok:false,error});
+    assert.deepEqual(await submit(2,bad),first);
+    await assert.rejects(submit(2,fixed),{code:'SCOPE_DENIED'});
+    if (retry) {
+      const second=await submit(3,fixed);
+      assert.equal(second.result.isError,false);
+      assert.notEqual(calls[0].callId,calls[1].callId);
+      assert.deepEqual(await submit(3,fixed),second);
+      assert.deepEqual(await submit(2,bad),first);
+      await assert.rejects(submit(4,fixed),{code:'SCOPE_DENIED'});
+    } else await assert.rejects(submit(3,fixed),{code:'SCOPE_DENIED'});
+    assert.deepEqual(calls.map(call=>call.args),retry?[bad,fixed]:[bad]);
+  }
 });
 
 test('P1-05 P1-12 P0-05 private stdio role, handshake, parallel calls and revocation',async()=>{

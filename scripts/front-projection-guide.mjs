@@ -123,14 +123,14 @@ function drawBoxes(pixels,boxes,d,aspect) {
   ];
   const [left,right]=range(0),[top,bottom]=range(1);
   const w=right-left,h=bottom-top;
-  const rect=aspect?frame(aspect,1):frame(d?.[0]??w,d?.[2]??h);
+  const rect=aspect?frame(aspect,1):frame(d?.[0]??w,d?.[1]??h);
   // Fit only the guide to a measured target. Never stretch candidate pixels.
   const sx=aspect?rect.width/w:Math.min(rect.width/w,rect.height/h);
   const sy=aspect?rect.height/h:sx;
   const depth=new Float64Array(pixels.length).fill(Infinity);
   for (const {corner,axes,edges} of boxes) {
     const centreY=corner[2]+edges.reduce((n,e)=>n+e[2]/2,0);
-    const light=173-38*Math.max(-.5,Math.min(.5,centreY/(d?.[1]??Math.max(w,h))));
+    const light=173-38*Math.max(-.5,Math.min(.5,centreY/(d?.[2]??Math.max(w,h))));
     const start=[side/2+(corner[0]-(left+right)/2)*sx,side/2+(corner[1]-(top+bottom)/2)*sy,corner[2]];
     const screen=edges.map(([x,y,z])=>[x*sx,y*sy,z]);
     for (const [i,[x,y,z]] of axes.entries()) {
@@ -148,14 +148,17 @@ export function frontProjectionGuide(source,layout,{role='front',aspect}={}) {
   const d=dimensions(source?.dimensions)?source.dimensions:null;
   const parts=source?.parts??[];
   const bounds=d??(parts.length===1 && dimensions(parts[0].dimensions)?parts[0].dimensions:[1,1,1]);
+  const [width,height,depth]=projectView(role,bounds).map(Math.abs);
+  const envelope=aspect?frame(aspect,1):frame(width,height);
   const pixels=new Uint8Array(side*side).fill(255);
   if (layout!==undefined) {
     guard(validFrontLayout(layout),'INVALID_REQUEST','frontLayout');
-    drawLayout(pixels,frame(bounds[0],bounds[2]),layout);
+    drawLayout(pixels,envelope,layout);
   } else {
     const boxes=parts.map(part=>projectedBox(part,parts,role)).filter(Boolean);
-    if (boxes.length>1 || (parts.length===1 && boxes.length===1)) drawBoxes(pixels,boxes,d,aspect);
-    else drawLayout(pixels,aspect?frame(aspect,1):frame(bounds[0],bounds[2]),[{shape:'box',bounds:[0,0,1,1],tone:3}]);
+    if (boxes.length>1 || (parts.length===1 && boxes.length===1))
+      drawBoxes(pixels,boxes,d && [width,height,depth],aspect);
+    else drawLayout(pixels,envelope,[{shape:'box',bounds:[0,0,1,1],tone:3}]);
   }
   // Supersample the silhouettes, then map neutral values to cool grey clay.
   const rgba=Buffer.alloc(4*size*size,255);

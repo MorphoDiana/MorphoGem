@@ -25,6 +25,14 @@ test('coloring V3 changes only rubric weights and requests orthographic checks w
   assert.equal(evaluateBlindCriticResponse('coloring', response.proof, response).agentScore, 85);
 });
 
+test('a deferred occlusion check re-examines attachment across renders without repeating the old verdict',()=>{
+  const viewChecks=[{scope:'whole',role:'back',area:'occlusion',issue:'delete a turret'}];
+  const prompt=blindCriticPrompt('clay',{viewChecks});
+  assert.match(prompt,/follow the same feature.*separate near-side support.*confirmed duplicate.*major/);
+  assert.doesNotMatch(prompt,/delete a turret/);
+  assert.doesNotMatch(blindCriticPrompt('clay'),/separate near-side support/);
+});
+
 test('generates zero-padded 6-digit visual proof codes and never leaks expected proof or valid literal proof in prompt', () => {
   const prompt = blindCriticPrompt('clay', {partId: 'turret_left', sheetFile: 'critic_sheet.png'});
   assert.match(prompt, /"shape"/);

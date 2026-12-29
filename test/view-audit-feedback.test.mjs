@@ -76,6 +76,41 @@ test('whole-view audit pins local boxes and preserves camera and legacy directio
   assert.deepEqual(await stageAuditStatus(dir,receipt,{},policyDigest,digest('other')),veto);
 });
 
+test('a rejected plan cannot justify deleting projected fittings on resume, but its signed audit still blocks',async t=>{
+  const dir=await temp(t),images={top:'t.png',back:'b.png',right:'r.png'};
+  const camera={area:'orientation',issue:'[top] [camera] [problem oblique-plan] The gate facade, front wall and upright mast are visible in elevation.',fix:'Redraw the complete top view vertically from +Z.'};
+  const back={area:'alignment',
+    issue:'[back] [box 0.761,0.462,0.933,0.619] [problem extra-rear-turret] The screen-right rear corner carries a fourth twin-barrel turret. The approved three-turret layout and top view establish an unarmed corner here.',
+    fix:'Remove the screen-right rear turret and its raised rotating mount, retaining the continuous corner walkway shown in the top view.'};
+  const right={area:'alignment',
+    issue:'[right] [box 0.115,0.461,0.291,0.62] [problem extra-rear-turret] The screen-left rear corner shows a twin-barrel turret on the same unarmed rear corner established by the top view.',
+    fix:'Remove the near rear turret and rotating mount, restoring the walkway profile and preserving the opposite rear turret only where its projection is visible.'};
+  const {receipt,result,file,record}=await review(dir,{issues:['orientation','alignment'],defects:[camera,back,right]},images);
+  assert.deepEqual(record.viewRepairs.map(d=>d.role),['top','back','right']);
+  assert.deepEqual(result,{...veto,issues:['orientation'],auditRef:record.snapshotDigest,repairs:[{...camera,role:'top'}]});
+  assert.deepEqual(await stageAuditStatus(dir,receipt,{},policyDigest,gateDigest,record.snapshotDigest),result);
+  assert.deepEqual(JSON.parse(await fs.readFile(file,'utf8')),record);
+  await assert.rejects(stageAuditStatus(dir,receipt,{},policyDigest,gateDigest,digest('wrong')),{code:'AUDIT_INVALID'});
+  const viable=await review(dir,{issues:['alignment'],defects:[back,right]},images);
+  assert.deepEqual(viable.result.repairs.map(d=>d.role),['back','right']);
+});
+
+test('a plan dependency only postpones the corresponding count error, keeping independent contacts and other faults',async t=>{
+  const dir=await temp(t),images={top:'t.png',bottom:'bt.png',front:'f.png',left:'l.png',right:'r.png',back:'b.png'};
+  const defects=[
+    {area:'orientation',issue:'[top] [camera] [problem oblique-plan] Wall in elevation.',fix:'Use a vertical camera.'},
+    {...defect,issue:'[right] [problem extra-engine] [depends top] Additional engine.'},
+    {...defect,issue:'[left] [problem extra-engine] [depends bottom] Additional engine.'},
+    {...defect,issue:'[front] [problem extra-valve] [independent-mount] Separate feet on the near rim.'},
+    {...defect,issue:'[back] [box 0.1,0.2,0.6,0.7] [problem extra-engine] A separate base is visible in elevation and the top view.'},
+    {...defect,issue:'[right] [problem broken-arm] [depends top] Missing connector.'},
+  ];
+  const {result}=await review(dir,{issues:['orientation','alignment'],defects},images);
+  assert.equal(result.hardVeto,true);
+  assert.deepEqual(result.issues,['orientation','alignment']);
+  assert.deepEqual(result.repairs.map(d=>d.issue),defects.filter((_,i)=>i!==1).map(d=>d.issue));
+});
+
 test('an invalid explicit repair box rejects the review instead of allowing a whole-view edit',async t=>{
   const dir=await temp(t);
   for (const issue of [
@@ -89,6 +124,131 @@ test('an invalid explicit repair box rejects the review instead of allowing a wh
   await assert.rejects(review(dir,{issues:['alignment'],defects:[{...defect,issue:'[left] [box bad]'}]},
     {left:'left.png'}),{code:'AUDIT_INVALID'});
   assert.ok(!(await fs.readdir(dir)).some(name=>name.startsWith('audit-')));
+});
+
+test('whole-set reviewers distinguish mounted assemblies from internal detail on both response protocols',()=>{
+  const images=Object.fromEntries(['front','left','top','right','back'].map(k=>[k,k+'.png']));
+  for(const structured of [true,false]) {
+    const prompt=viewAuditPrompt({stage:'whole_views',images},1,structured);
+    assert.match(prompt,/Count assemblies at their mounts/);
+    assert.match(prompt,/number visible in a single reference.*explicit total/);
+    assert.match(prompt,/distant fitting can project above a bare near edge/);
+    assert.match(prompt,/distinct extra support.*major/);
+    assert.match(prompt,/plan with a rejected camera cannot prove a count error/);
+    assert.match(prompt,/front entrance belongs at the bottom.*long barrels.*attachment point.*projecting side/);
+    assert.match(prompt,/ratio alone cannot establish a reversed plan/);
+    assert.match(prompt,/tube rows.*small position.*local color differences are minor/);
+    assert.match(prompt,/Opposite side views reverse.*fore-aft tilt/);
+    assert.match(prompt,/vertical plan foreshortens upright panels/);
+    assert.match(prompt,/missing view.*cropped main shape/);
+    assert.match(prompt,/disconnected mounts or contradictory main axes are major/);
+    if (structured) {
+      assert.match(prompt,/\[independent-mount\].*\[depends top\]/);
+      assert.match(prompt,/"defects":\[\],"recommendation":"accept"/);
+      assert.match(prompt,/Include only major defects/);
+      assert.match(prompt,/Use "review".*minor uncertainties.*3D model/);
+    } else assert.match(prompt,/with at most minor differences/);
+    assert.doesNotMatch(viewAuditPrompt({stage:'part_views',images},1,structured),/Count assemblies at their mounts/);
+  }
+});
+
+test('whole set review keeps a structural veto without requesting new images for minor color drift',async t=>{
+  const dir=await temp(t);
+  await fs.writeFile(path.join(dir,'view.png'),png);
+  const images=Object.fromEntries(['front','left','top','right','back'].map(k=>[k,'view.png']));
+  const minor={severity:'minor',area:'color',issue:'[right] Blue paint slightly darker',fix:'Use original hue.'};
+  async function check(defects,recommendation) {
+    const receipt=await recordArtifact(dir,uuid(),{stage:'whole_views',images});
+    return auditCheckpoint({dir,settings:{},policyDigest,gateDigest,assertCurrent(){},
+      referenceBlocks:[{type:'image',mimeType:'image/png',data:png.toString('base64')}],
+      job:{kind:'audit_only',status:'running',epoch:0,sourceId:receipt.id,stage:receipt.stage,
+        checkpointDigest:digest(receipt)},
+      capabilities:{protocol:1,model:'fixture',track:'cli',vision:{tested:true,input:'blocks'}},
+      async invoke({prompt,blocks}) {
+        assert.equal(blocks.length,6);
+        assert.match(prompt,/usable as a shared modeling reference/);
+        assert.match(prompt,/missing|duplicated signature hardware/i);
+        return {response:JSON.stringify({role:'audit',summary:'checked',recommendation,defects})};
+      }});
+  }
+  const result=await check([minor,defect],'repair');
+  assert.equal(result.hardVeto,true);
+  assert.deepEqual(result.repairs,[repair]);
+  assert.deepEqual(result.issues,['alignment']);
+  const detail={severity:'minor',area:'identity',issue:'[top] Fewer visible tube rows',fix:'Use the count from the front.'};
+  const tilt={severity:'major',area:'orientation',issue:'[right] Opposite views tilt the same way',fix:'Reverse the support tilt.'};
+  const corrected=await check([minor,detail,tilt],'repair');
+  assert.deepEqual(corrected.issues,['orientation']);
+  assert.deepEqual(corrected.repairs.map(r=>r.role),['right']);
+  assert.equal((await check([tilt],'accept')).hardVeto,true);
+  const mixedMinor=await check([minor,detail],'accept');
+  assert.equal(mixedMinor.passed,true);
+  assert.deepEqual(mixedMinor.deferredViews,[{role:'right',area:'color'},{role:'top',area:'identity'}]);
+  const ambiguous=await check([{...minor,area:'occlusion',issue:'[back] Distant arm above the near edge.'}],'review');
+  assert.equal(ambiguous.passed,true);
+  assert.deepEqual(ambiguous.deferredViews,[{role:'back',area:'occlusion'}]);
+  // An inconsistent recommendation no longer overrules explicitly minor evidence.
+  assert.deepEqual((await check([minor],'repair')).deferredViews,[{role:'right',area:'color'}]);
+  assert.equal((await check([],'repair')).hardVeto,true);
+  assert.equal((await check([{...minor,area:'missing_views'}],'accept')).hardVeto,true);
+  assert.equal((await check([{...minor,issue:'[left] [camera] invalid tilt'}],'review')).hardVeto,true);
+  await assert.rejects(check([{...minor,issue:'[unknown] wrong'}],'review'),{code:'AUDIT_INVALID'});
+  await assert.rejects(check([defect,{...minor,issue:'[right] [box bad]'}],'repair'),{code:'AUDIT_INVALID'});
+});
+
+test('part projections are judged on structural fit with camera and contour conflicts scoped to the affected direction',()=>{
+  const asset={stage:'part_views',images:{front:'f.png',left:'l.png',right:'r.png',back:'b.png'}};
+  for (const structured of [true,false]) {
+    const prompt=viewAuditPrompt(asset,1,structured);
+    assert.match(prompt,/missing or wrong view.*reversed principal direction.*broken interface/);
+    assert.match(prompt,/small changes in color.*repeated internal details.*secondary features/);
+    assert.match(prompt,/Expected occlusion.*minor/);
+    assert.match(prompt,/only for the conflicting direction/);
+    assert.doesNotMatch(prompt,/any check fails/);
+    if (structured) {
+      assert.match(prompt,/Omit the box for silhouette changes.*cutoffs.*seams/);
+      assert.match(prompt,/"defects":\[\],"recommendation":"accept"/);
+    } else assert.match(prompt,/with at most minor differences/);
+  }
+});
+
+for (const track of ['cli','api']) test(track+' part review limits repairs to major blockers and preserves hard vetoes',async t=>{
+  const dir=await temp(t),partId='base',partName='Base';
+  await fs.writeFile(path.join(dir,'view.png'),png);
+  const images=Object.fromEntries(['front','left','right','back'].map(k=>[k,'view.png']));
+  const minor={severity:'minor',area:'silhouette',issue:'[left] A few tips are shorter',fix:'Lengthen tips.'};
+  const color={severity:'minor',area:'color',issue:'[front] Slight tint',fix:'Match hue.'};
+  const cut={severity:'major',area:'silhouette',issue:'[right] Rectangular seam cuts across the main spire',fix:'Restore the full contour.'};
+  async function check(defects,recommendation) {
+    const receipt=await recordArtifact(dir,uuid(),{stage:'part_views',partId,partName,images});
+    return auditCheckpoint({dir,settings:{},policyDigest,gateDigest,assertCurrent(){},
+      referenceBlocks:[{type:'image',mimeType:'image/png',data:png.toString('base64')}],
+      job:{kind:'audit_only',status:'running',epoch:0,sourceId:receipt.id,stage:receipt.stage,partId,
+        checkpointDigest:digest(receipt)},
+      capabilities:{protocol:1,model:'fixture',track,vision:{tested:true,input:'blocks'}},
+      async invoke({prompt,tools}) {
+        assert.deepEqual(tools,[]);
+        assert.match(prompt,/Include only major defects/);
+        return {response:JSON.stringify({role:'audit',summary:'checked',recommendation,defects})};
+      }});
+  }
+  const accepted=await check([color,minor],'accept');
+  assert.equal(accepted.passed,true);
+  assert.equal(accepted.repairs,undefined);
+  const mixed=await check([minor,cut,color],'repair');
+  assert.equal(mixed.hardVeto,true);
+  assert.deepEqual(mixed.issues,['silhouette']);
+  assert.deepEqual(mixed.repairs,[{role:'right',area:cut.area,issue:cut.issue,fix:cut.fix}]);
+  assert.equal((await check([cut],'accept')).hardVeto,true);
+  for (const recommendation of ['review','repair','accept']) {
+    const result=await check([minor,{...minor,issue:'[left] Unrelated wording, no instructions.'}],recommendation);
+    assert.equal(result.passed,true);
+    assert.deepEqual(result.deferredViews,[{role:'left',area:'silhouette'}]);
+    assert.equal(result.repairs,undefined);
+  }
+  assert.equal((await check([cut],'review')).hardVeto,true);
+  assert.equal((await check([],'review')).hardVeto,true);
+  await assert.rejects(check([cut,{...minor,issue:'[left] [box bad]'}],'repair'),{code:'AUDIT_INVALID'});
 });
 
 test('part audit pins local boxes and includes its parent design only within review limits',async t=>{

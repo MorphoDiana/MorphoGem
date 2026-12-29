@@ -48,6 +48,29 @@ test('hard lock copies exactly the rectangle union after alignment, including al
   await assert.rejects(lockViewPixels(...paths,[[0,0,1,1]]),{code:'EEXIST'});
 });
 
+test('only an automatic correction can fall back to the aligned view when a box slices a continuous contour',async t=>{
+  const make=(end,value)=>{
+    const pixels=Buffer.alloc(32*32*4);
+    for(let y=8;y<24;y++) for(let x=4;x<end;x++) pixels.set([value,0,0,255],4*(y*32+x));
+    return encodeRgbaPng(32,32,pixels);
+  };
+  const old=make(10,20),next=make(28,50);
+  for (const [base,proposal] of [[old,next],[next,old]]) {
+    for (const box of [[0,0,.5,1],[.5,0,1,1],[0,0,1,.5]]) {
+      const manual=await fixture(t,base,proposal),automatic=await fixture(t,base,proposal);
+      const locked=await fs.readFile(await lockViewPixels(...manual,[box]));
+      assert.notDeepEqual(locked,proposal);
+      assert.deepEqual(await fs.readFile(await lockViewPixels(...automatic,[box],{auditRedraw:true})),proposal);
+    }
+  }
+  // A real contour at a box boundary is not an introduced cut.
+  const paths=await fixture(t,old,make(16,90));
+  const locked=await fs.readFile(await lockViewPixels(...paths,[[.25,0,.5,1]],{auditRedraw:true}));
+  const {rgba}=decodePngToRgba(locked);
+  assert.equal(rgba[4*(32*12+5)],20);
+  assert.equal(rgba[4*(32*12+14)],90);
+});
+
 test('resolution changes use alpha-aware scaling for boxed edits and byte-exact copies for full views',async t=>{
   const next=encodeRgbaPng(2,1,Uint8Array.from([240,50,10,255, 0,0,255,0]));
   const old=encodeRgbaPng(3,1,Buffer.alloc(12,77));

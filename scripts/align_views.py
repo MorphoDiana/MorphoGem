@@ -38,7 +38,7 @@ except ImportError:
 ROLES = ('front', 'back', 'left', 'right', 'side', 'top', 'bottom', 'iso')
 
 
-def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left')):
+def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left'), *, check_part_sheet=False):
     if isinstance(layout, str):
         layout = layout.split(',')
     layout = [s.strip() for s in layout]
@@ -47,7 +47,7 @@ def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left')):
     sheet = sheet_img_or_path if isinstance(sheet_img_or_path, Image.Image) else Image.open(sheet_img_or_path)
     gray = sheet.convert('L')
 
-    def seam(im):
+    def seam(im, horizontal=False):
         w, h = im.size
         mid, radius = w // 2, round(w * .04)
         if mid <= 5:
@@ -65,6 +65,15 @@ def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left')):
             elif tone:
                 runs.append([x, x+1, tone])
         thin = [r for r in runs if r[1]-r[0] <= max(4, .04*w)]
+        if check_part_sheet and not any(r[2] == 'dark' for r in thin):
+            # A short projecting tip can look like a narrow, 95% white
+            # divider beside a much wider real gutter. Prefer the nearest
+            # cut with a full background line on BOTH sides, using the
+            # same RGB threshold as exterior matting. Keep every pixel.
+            for cut in sorted(range(mid-radius+1, mid+radius+1), key=lambda x: abs(x-mid)):
+                box = (0, cut-1, h, cut+1) if horizontal else (cut-1, 0, cut+1, h)
+                if all(lo >= 244 for lo, _ in sheet.crop(box).convert('RGB').getextrema()):
+                    return cut, cut
         if thin:
             a, b, tone = min(thin, key=lambda r: (r[2] != 'dark', abs(r[0]+r[1]-2*mid)))
             if tone == 'white':
@@ -78,7 +87,7 @@ def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left')):
         return mid-4, mid+4
 
     l, r = seam(gray)
-    t, b = seam(gray.transpose(Image.Transpose.TRANSPOSE))
+    t, b = seam(gray.transpose(Image.Transpose.TRANSPOSE), horizontal=True)
     boxes = [(x0, y0, x1, y1) for y0, y1 in ((0, t), (b, sheet.height))
              for x0, x1 in ((0, l), (r, sheet.width))]
     return {role: sheet.crop(box) for role, box in zip(layout, boxes)}
@@ -683,7 +692,8 @@ def main():
     else:
         if not args.front and not args.sheet_2x2:
             parser.error('provide --front, --sheet-2x2 or --single')
-        view_map = split_sheet_2x2(args.sheet_2x2, args.layout) if args.sheet_2x2 else {}
+        view_map = split_sheet_2x2(args.sheet_2x2, args.layout,
+                                   check_part_sheet=args.check_part_sheet) if args.sheet_2x2 else {}
         view_map.update({k: getattr(args, k) for k in ROLES if getattr(args, k)})
 
     try:

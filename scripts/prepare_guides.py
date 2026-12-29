@@ -374,10 +374,42 @@ def _build_cropped_square(src_im: Image.Image, bbox: tuple[float, float, float, 
     return _fit_into_box(cropped, size, size)
 
 
-def build_bbox_guide(source_path: Path, bbox_raw: str, out_crop: Path | None, out_locator: Path | None, size: int = 1024, pad: float = 0.12, label: str = 'TARGET') -> dict:
+def _source_palette(src: Image.Image) -> list[str]:
+    """Shared sRGB hints from the original object, before crop padding or guides."""
+    if np is None:
+        return []
+    sample = src.convert('RGBA')
+    sample.thumbnail((256, 256), Image.Resampling.BOX)
+    rgba, mask = _extract_fg_mask(sample)
+    # Do not assume that a complex scene or full-bleed painting has a
+    # separable subject. Transparent pixels can contain arbitrary hidden RGB.
+    border = np.concatenate((mask[0], mask[-1], mask[:, 0], mask[:, -1]))
+    rgb = rgba[mask & (rgba[:, :, 3] >= 224), :3].astype(np.int32)
+    if border.mean() > .25 or len(rgb) < 64:
+        return []
+    # Gather prevalent shades, then reserve room for smaller saturated accents.
+    bins = (rgb // 32) @ np.array([64, 8, 1])
+    counts = np.bincount(bins)
+    keys = np.flatnonzero(counts >= max(4, len(rgb) * .001))
+    sums = np.stack([np.bincount(bins, weights=channel) for channel in rgb.T], axis=1)
+    colors = np.rint(sums[keys] / counts[keys, None]).astype(int)
+    chosen = []
+    for scores, limit in [(counts[keys], 5), (np.ptp(colors, axis=1), 8)]:
+        for i in np.argsort(-scores, kind='stable'):
+            color = colors[i]
+            if all(np.linalg.norm(color - old) >= 44 for old in chosen):
+                chosen.append(color)
+            if len(chosen) >= limit:
+                break
+    return ['#%02X%02X%02X' % tuple(c) for c in chosen]
+
+
+def build_bbox_guide(source_path: Path, bbox_raw: str, out_crop: Path | None, out_locator: Path | None, size: int = 1024, pad: float = 0.12, label: str = 'TARGET', palette: bool = False) -> dict:
     src = Image.open(source_path)
     bbox = _parse_bbox(bbox_raw)
     res = {'ok': True, 'bbox': list(bbox) if bbox else None}
+    if palette:
+        res['palette'] = _source_palette(src)
     if out_locator is not None:
         loc_im = _draw_locator_image(src, bbox, label=label)
         out_locator.parent.mkdir(parents=True, exist_ok=True)
@@ -1354,6 +1386,7 @@ def main() -> None:
     p_bbox.add_argument('--bbox', default='')
     p_bbox.add_argument('--out-crop', default='')
     p_bbox.add_argument('--out-locator', default='')
+    p_bbox.add_argument('--palette', action='store_true')
     p_bbox.add_argument('--size', type=int, default=1024)
     p_bbox.add_argument('--pad', type=float, default=0.12)
     p_bbox.add_argument('--label', default='TARGET')
@@ -1395,6 +1428,7 @@ def main() -> None:
             size=args.size,
             pad=args.pad,
             label=args.label,
+            palette=args.palette,
         )
         print(json.dumps(out, ensure_ascii=True))
     elif args.cmd == 'split-audit-board':

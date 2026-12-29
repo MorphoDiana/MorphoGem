@@ -186,15 +186,20 @@ async function exercise() {
     pending:canvas.agentInputPending,start:options=>starts.push(options),toast:m=>messages.push(m)});
   function checkViewRequirements(form,locale) {
     const expected=locale==='en'?
-      ['5 views (6 with the bottom view)','each non-mirrored part requires 4 views','must pass geometry checks and independent review before modeling']:
-      ['整机需 5 个视图（选 6 视图时含底视图）','每个非镜像部件需 4 个视图','通过几何检查和独立审核后才开始建模'];
+      ['5 views (6 with the bottom view)','each non-mirrored part requires 4 views','must pass geometry checks and independent review before modeling',
+       'no fixed 5-attempt limit','third report of the same issue in the same direction']:
+      ['整机需 5 个视图（选 6 视图时含底视图）','每个非镜像部件需 4 个视图','通过几何检查和独立审核后才开始建模',
+       '整机视图和分件四视图均取消固定 5 次上限','同一方向通过前，同一问题累计出现 3 次才暂停'];
+    if (!form.elements.continuous.checked) expected.push(locale==='en'?'total jobs and active time':'总作业次数和运行时间');
     const text=form.innerText;
     for (const phrase of expected) check(text.includes(phrase),'missing view requirement: '+phrase);
   }
   openDialog();
   const form=q('#autoProductionDialog form'),submit=form.querySelector('[type=submit]');
   const [refUpload,maskUpload]=form.querySelectorAll('[type=file]');
-  const {jobs,minutes,usd,tripo,brief,confirmEachStage,continuous}=form.elements;
+  const {jobs,minutes,usd,tripo,brief,confirmEachStage,continuous,tokenBudgetCheck}=form.elements;
+  check(tokenBudgetCheck.checked && form.innerText.includes('CLI per-job token budget check on'),
+    'CLI job token checks default on');
   check(!confirmEachStage.checked && submit.disabled && jobs.value==='256' && minutes.value==='180' && usd.value==='0' && tripo.value==='0',
     'automatic defaults and required main reference');
   check(continuous.checked && jobs.disabled && minutes.disabled && !jobs.offsetWidth && !minutes.offsetWidth &&
@@ -251,7 +256,7 @@ async function exercise() {
   check(starts.length===1 && run.forceNewSession && run.blenderAgent && run.autoProduction.confirmEachStage && run.userMessage.includes(brief.value) &&
     run.autoProduction.continuous===false && run.autoProduction.projectId===project.id && run.autoProduction.jobs===320 && run.autoProduction.minutes===120 &&
     run.autoProduction.usd===3.25 && run.autoProduction.tripo===6 && !run.autoProduction.imageApiAuthorized &&
-    run.autoProduction.imageUsd===0 && !q('#autoProductionDialog[open]'),
+    run.autoProduction.imageUsd===0 && !('tokenBudgetCheck' in run.autoProduction) && !q('#autoProductionDialog[open]'),
     'launch one fresh task with project-bound limits and the mask legend');
   // Headless virtual time may defer the dialog's close event until after
   // the DOM dump. Detach the closed fixture before testing a fresh dialog.
@@ -282,6 +287,9 @@ async function exercise() {
   check(second.elements.continuous.checked && second.textContent.includes('不限制作次数和运行时间') &&
     second.querySelector('.auto-hint').textContent.includes('费用和 Tripo 调用上限仍然有效'),'new builds default to continuous mode');
   checkViewRequirements(second,'zh-CN');
+  second.elements.tokenBudgetCheck.click();
+  check(second.innerText.includes('CLI 单任务 Token 预算检测已关闭') && second.innerText.includes('实际用量照常记录') &&
+    second.querySelector('[data-token-status]').classList.contains('warn'),'show a visible opt-out without changing spending limits');
   second.elements.continuous.click();
   checkViewRequirements(second,'zh-CN');
   second.elements.jobs.value='';
@@ -293,13 +301,13 @@ async function exercise() {
   const next=starts[1]?.autoProduction;
   check(starts.length===2 && next?.continuous===true && next.jobs===256 && next.minutes===180 &&
     next.usd===1.5 && next.tripo===2 && next.imageApiAuthorized && next.imageUsd===2.5 &&
-    !next.confirmEachStage,'send default placeholders and separate spending limits');
+    !next.confirmEachStage && next.tokenBudgetCheck===false,'send token choice, default placeholders and separate spending limits');
   q('#autoProductionDialog:not([open])')?.remove();
   setLocale('en');
   openDialog(async()=>({...options,confirmEachStage:true,maxCostMicros:1000000}));
   await tick();
   const third=q('#autoProductionDialog form');
-  check(!third.elements.imageApiAuthorized.checked && third.elements.confirmEachStage.checked &&
+  check(third.elements.tokenBudgetCheck.checked && !third.elements.imageApiAuthorized.checked && third.elements.confirmEachStage.checked &&
     third.textContent.includes('API first') && third.textContent.includes('only CLI'),'reset authorization, keep saved stage setting');
   third.elements.imageApiAuthorized.click();
   check(third.querySelector('[data-image-calls="5"]').textContent.includes('Up to 2 calls') &&

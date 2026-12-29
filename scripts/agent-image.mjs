@@ -41,6 +41,40 @@ class ImageHttpError extends Error {
   }
 }
 
+// A path may appear before the writer closes it. Check the container
+// boundary only. The trusted decoder still verifies and loads the pixels.
+const jpegEnd=Buffer.from([0xff,0xd9]);
+function completeImage(bytes) {
+  if (bytes.length<12 || bytes.length>maxBytes) return false;
+  if (bytes.toString('hex',0,8)==='89504e470d0a1a0a')
+    return bytes.toString('hex',bytes.length-12)==='0000000049454e44ae426082';
+  if (bytes.readUInt16BE(0)===0xffd8) return bytes.lastIndexOf(jpegEnd)>2;
+  return bytes.toString('ascii',0,4)==='RIFF' && bytes.toString('ascii',8,12)==='WEBP' &&
+    bytes.readUInt32LE(4)+8===bytes.length;
+}
+
+// A completed response can contain text, reasoning, and the final image.
+// Read only inline payloads. Never follow a provider-supplied URL or retry
+// a completed, potentially chargeable request on another route.
+function apiImageResult(protocol,json) {
+  const parts=protocol==='openai_image'?json?.data:json?.candidates?.[0]?.content?.parts;
+  let remote=false;
+  for (const part of Array.isArray(parts)?parts:[]) {
+    if (!part || part.thought===true) continue;
+    const inline=part.inlineData??part.inline_data;
+    const mime=inline?.mimeType??inline?.mime_type;
+    if (mime && !/^image\//i.test(mime)) continue;
+    const url=part.url??part.fileData?.fileUri??part.file_data?.file_uri;
+    const dataUri=typeof url==='string' && /^data:image\/(?:png|jpeg|webp);base64,/i.test(url);
+    if (url && !dataUri) remote=true;
+    const data=protocol==='openai_image' ? part.b64_json??(dataUri?url:null) : inline?.data;
+    if (typeof data!=='string' || !data.trim()) continue;
+    const bytes=Buffer.from(data.replace(/^data:image\/(?:png|jpeg|webp);base64,/i,''),'base64');
+    if (completeImage(bytes)) return {bytes};
+  }
+  return {reason:remote?'api_url':'api_no_image',error:Error('Image API returned no inline image')};
+}
+
 async function viaApi({protocol,baseUrl,model,apiKey},prompt,refs,signal) {
   const headers = {};
   let url, body;
@@ -72,11 +106,7 @@ async function viaApi({protocol,baseUrl,model,apiKey},prompt,refs,signal) {
     if ((size+=chunk.length)>maxBytes*2) throw Error('Oversized image response');
     chunks.push(chunk);
   }
-  const json = JSON.parse(Buffer.concat(chunks).toString());
-  const data = protocol==='openai_image' ? json.data?.[0]?.b64_json :
-    json.candidates?.[0]?.content?.parts?.find(p=>p.inlineData?.data)?.inlineData.data;
-  if (typeof data!=='string') throw Error('No image');
-  return Buffer.from(data,'base64');
+  return apiImageResult(protocol,JSON.parse(Buffer.concat(chunks).toString()));
 }
 
 export async function withCliSlot({id,bin},fn,{timeoutMs = 8 * 340000, slotDir = productionTempRoot(), signal, slot=0} = {}) {
@@ -86,7 +116,7 @@ export async function withCliSlot({id,bin},fn,{timeoutMs = 8 * 340000, slotDir =
   if (!Number.isSafeInteger(slot) || slot<0 || slot>=8) throw Error('Invalid image CLI slot');
   const key = createHash('sha256').update(`${id}\0${bin}`).digest('hex').slice(0,16);
   const slotTarget = path.join(slotDir, `mg-img-slot-${key}${slot?'-'+slot:''}.json`);
-  let abort;
+  let abort,entered=false;
   try {
     // The file lock has no cancellation primitive. A cancelled waiter must
     // never start a subprocess when its place in the queue is reached.
@@ -97,12 +127,13 @@ export async function withCliSlot({id,bin},fn,{timeoutMs = 8 * 340000, slotDir =
     const run=withFileWriteLock(slotTarget,()=>{
       signal?.removeEventListener('abort',abort);
       signal?.throwIfAborted();
+      entered=true;
       return fn();
     },{timeoutMs,coordinationOnly:true});
     return await (waiting?Promise.race([run,waiting]):run);
   } catch (err) {
-    if (err?.code === 'EBUSY') {
-      throw Error('Image CLI queue timed out');
+    if (!entered && err?.code === 'EBUSY') {
+      throw Object.assign(Error('Image CLI queue timed out'),{code:'TIMEOUT'});
     }
     throw err;
   } finally { signal?.removeEventListener('abort',abort); }
@@ -110,7 +141,7 @@ export async function withCliSlot({id,bin},fn,{timeoutMs = 8 * 340000, slotDir =
 
 // Reserve only once a slot is available, and settle capacity responses before
 // retrying. Image bytes and provider diagnostics never enter the ledger.
-async function imageAttempt(host,kind,channel,send) {
+async function imageAttempt(host,kind,channel,send,route=channel) {
   host?.signal?.throwIfAborted();
   let result;
   if (host?.effect) {
@@ -118,7 +149,7 @@ async function imageAttempt(host,kind,channel,send) {
       host.signal?.throwIfAborted();
       result=await send();
       return {value:{channel,generated:!!result.bytes,reason:result.reason??(result.error?'failed':null)}};
-    });
+    },{imageRoute:route,...(host.imageView && {imageView:host.imageView})});
   } else result=await send();
   // A conclusive refusal has a known outcome. Surface it after settlement.
   // Transport exceptions still propagate through the host's unknown-outcome path.
@@ -163,7 +194,43 @@ export async function runImageCli(file,args,{cwd,env,signal,input,timeoutMs=3200
   }
 }
 
-async function viaCli(agent,cwd,prompt,refs,host) {
+// A successful process exit alone is not proof of an empty generation.
+// Accept only a single known session and a silent or path-only response.
+// Never open the reported path or treat a refusal mentioning a file as a path.
+function cleanCodexExit(events,folder) {
+  let thread=false,completed=false;
+  const pending=new Set();
+  for (const event of events) {
+    if (!event || completed || event.error || event.message || event.refusal || event.status || event.result?.error) return false;
+    if (event.type==='thread.started') {
+      if (thread || event.thread_id!==path.basename(folder)) return false;
+      thread=true;
+    } else if (!thread) return false;
+    else if (event.type==='turn.started') continue;
+    else if (event.type==='turn.completed') completed=true;
+    else {
+      const item=event.item;
+      if (!item || item.error || item.refusal || item.message || item.result?.error) return false;
+      if (event.type==='item.started' && item.type==='image_generation' && item.id &&
+          (!item.status || item.status==='in_progress')) {
+        pending.add(item.id);
+        continue;
+      }
+      if (event.type!=='item.completed' || (item.status && item.status!=='completed')) return false;
+      if (item.type==='image_generation') pending.delete(item.id);
+      else if (item.type!=='agent_message' || typeof item.text!=='string') return false;
+      if (item.text) {
+        const value=item.text.trim().replaceAll('\\','/');
+        const prefix=folder.replaceAll('\\','/')+'/';
+        const file=value.startsWith(prefix)?value.slice(prefix.length):value;
+        if (value && !/^[\w-][\w.-]*\.(?:png|jpe?g|webp)$/i.test(file)) return false;
+      }
+    }
+  }
+  return thread && completed && !pending.size;
+}
+
+async function viaCli(agent,cwd,prompt,refs,host,recoverEmpty=false) {
   const signal=host?.signal;
   let legend='';
   if (agent.id==='antigravity' && refs.length>3) {
@@ -178,6 +245,9 @@ async function viaCli(agent,cwd,prompt,refs,host) {
     legend=` Pass exactly these three paths as ImagePaths. The first file is Reference 1. The middle file contains ${middle.length} separate panels, left to right: ${labels}. The last file is Reference ${refs.length}. Use these logical reference numbers throughout. The strip, dividers and padding are input guides only. Do not reproduce its layout or borders.`;
     refs=[refs[0],{name},refs.at(-1)];
   }
+  // Host-assigned lanes already bound concurrency. Wait at most one CLI
+  // execution plus teardown, instead of consuming the whole Worker deadline.
+  const slotOptions={signal,slot:host?.imageSlot,timeoutMs:host?340000:undefined};
   return withCliSlot(agent, () => imageAttempt(host,'cli',agent.id,async()=>{
     const {id,bin,model} = agent;
     const modelArgs = model ? ['--model',model] : [];
@@ -194,7 +264,7 @@ async function viaCli(agent,cwd,prompt,refs,host) {
     const input=codex ? instruction : JSON.stringify({event:'user',message:{content:instruction}})+'\n';
     const result=await runImageCli(script ? process.execPath : bin,script ? [bin,...args] : args,{cwd,env,signal,input});
     signal?.throwIfAborted();
-    const sessions = new Set();
+    const sessions = new Set(),events=[];
     const stepDeltas = new Map();
     const stepBlocks = [];
     const collectBrainIds = text => {
@@ -206,7 +276,8 @@ async function viaCli(agent,cwd,prompt,refs,host) {
     let failure, reply, permissionDenied = false;
     for (const line of result.stdout.split('\n')) {
       let e;
-      try { e=JSON.parse(line); } catch { continue; }
+      try { e=JSON.parse(line); } catch { if (recoverEmpty && line.trim()) events.push(null); continue; }
+      if (recoverEmpty) events.push(e);
       if (e.type==='thread.started') sessions.add(e.thread_id);
       if (e.event==='init') sessions.add(e.conversation_id || e.init?.conversation_id);
       if (e.step_update?.conversation_id) sessions.add(e.step_update.conversation_id);
@@ -237,26 +308,41 @@ async function viaCli(agent,cwd,prompt,refs,host) {
     collectBrainIds(reply);
     const root = codex ? path.join(process.env.CODEX_HOME || path.join(os.homedir(),'.codex'),'generated_images') :
       path.join(os.homedir(),'.gemini','antigravity-cli','brain');
-    const images = [];
-    const seenFiles = new Set();
-    for (const session of sessions) {
-      if (!uuid.test(session)) continue;
-      const folder = path.join(root,session);
-      if (!(await fs.lstat(folder).catch(()=>null))?.isDirectory()) continue;
-      for (const name of await fs.readdir(folder)) {
-        if (!/\.(png|jpe?g|webp)$/i.test(name)) continue;
-        const file = path.join(folder,name);
-        const norm = file.toLowerCase();
-        if (seenFiles.has(norm)) continue;
-        const st = await fs.lstat(file);
-        if (st.mtimeMs<started-1000) continue;
-        if (!st.isFile() || st.nlink!==1 || st.size>maxBytes) throw Error('Invalid CLI image');
-        seenFiles.add(norm);
-        images.push(file);
+    // Some CLI wrappers finish before the generated file is visible. A
+    // reported path only enables a short local wait. Never open that path
+    // directly or broaden the session search.
+    const reported=!result.code && !failure && !permissionDenied &&
+      typeof reply==='string' && /\.(?:png|jpe?g|webp)\b/i.test(reply);
+    const folders=[...sessions].filter(id=>uuid.test(id)).map(id=>path.join(root,id));
+    const clean=recoverEmpty && result.code===0 && !result.stderr.trim() && !failure && !permissionDenied &&
+      sessions.size===1 && folders.length===1 && cleanCodexExit(events,folders[0]);
+    let incomplete=false,partial=false;
+    for (const ms of clean || reported && folders.length?[0,120,300,600,1000]:[0]) {
+      if (ms) await delay(ms,undefined,{signal});
+      const images=new Map();
+      for (const folder of folders) {
+        const st=await fs.lstat(folder).catch(e=>{if (clean && e.code!=='ENOENT') throw e;});
+        if (clean && st && !st.isDirectory()) throw Error('Invalid CLI session folder');
+        if (!st?.isDirectory()) continue;
+        for (const name of await fs.readdir(folder)) {
+          if (!/\.(png|jpe?g|webp)$/i.test(name)) continue;
+          const file=path.join(folder,name);
+          const st=await fs.lstat(file);
+          if (st.mtimeMs<started-1000) continue;
+          if (!st.isFile() || st.nlink!==1 || st.size>maxBytes) throw Error('Invalid CLI image');
+          if (st.size) images.set(file.toLowerCase(),file);
+        }
+      }
+      if (images.size>1) throw Error('Ambiguous CLI image output');
+      if (images.size===1) {
+        const bytes=await fs.readFile(images.values().next().value,{signal});
+        if (completeImage(bytes)) return {bytes};
+        incomplete=true;
+        partial=/^(89504e470d0a1a0a|ffd8|52494646)/.test(bytes.toString('hex',0,8));
       }
     }
-    if (images.length===1) return {bytes:await fs.readFile(images[0])};
-    if (images.length) throw Error('Ambiguous CLI image output');
+    if (clean && (!incomplete || partial)) return {reason:'no_image',retryEmpty:true};
+    if (incomplete) return {reason:'no_image',error:Error('Image validation failed: incomplete CLI output')};
     // agy can exit 0 with status SUCCESS but relay a failed image tool in its final reply or step updates.
     const replyLines = String(reply || '').trim().split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
     const terminal = replyLines.at(-1) || '';
@@ -295,7 +381,7 @@ async function viaCli(agent,cwd,prompt,refs,host) {
       if (!reason && session) return {error:Error(`Antigravity returned no image${context}; API not used`)};
     }
     return {reason, ...(terminalDiagnostic ? {terminal:true} : {})};
-  }),{signal,slot:host?.imageSlot});
+  }),slotOptions);
 }
 
 // Claim the whole API sequence once, before the first POST. Only confirmed
@@ -347,7 +433,9 @@ async function explicitImage(routes,cwd,prompt,refs,host,profiles) {
     let attempt;
     if (route.startsWith('cli:') && protocols.has(id)) {
       const agent = host?profile:await imageClient(id);
-      attempt = ()=>viaCli(agent,cwd,prompt,refs,host);
+      const recoverEmpty=routes.length===1 && id==='codex' && typeof host?.effect==='function' &&
+        ['front','left','right','top','back','bottom'].includes(host.imageView);
+      attempt = ()=>viaCli(agent,cwd,prompt,refs,host,recoverEmpty);
     } else if (route.startsWith('api:')) {
       const channel = await getProviderSecret(id);
       signal?.throwIfAborted();
@@ -360,15 +448,16 @@ async function explicitImage(routes,cwd,prompt,refs,host,profiles) {
       }
       attempt = ()=>imageAttempt(host,'api',id,async()=>{
         signal?.throwIfAborted();
-        try { return {bytes:await viaApi(channel,prompt,refs,signal)}; }
+        try { return await viaApi(channel,prompt,refs,signal); }
         catch (e) {
           signal?.throwIfAborted();
           if (!(e instanceof ImageHttpError)) throw Error(`${route} failed`);
           const reason = capacityError(e);
-          if (!reason) return {error:Error(`${route} failed ${e.message}`)};
+          if (!reason) return {reason:[401,403].includes(e.status)?'api_auth':'api_rejected',
+            error:Error(`${route} failed ${e.message}`)};
           return {reason};
         }
-      });
+      },channel.protocol);
     } else throw Error('Invalid image route');
     const later=routes.slice(index+1);
     const hasCli=later.some(r=>r.startsWith('cli:'));
@@ -376,6 +465,12 @@ async function explicitImage(routes,cwd,prompt,refs,host,profiles) {
     let result;
     try {
       result = await retryUnavailable(await attempt(),attempt,hasNext,signal);
+      // Settle each attempt separately. Only the same single subscription
+      // route can return retryEmpty, never a paid route or another view.
+      if (result.retryEmpty) {
+        signal?.throwIfAborted();
+        result=await attempt();
+      }
     } catch (e) {
       // Parallel views can race for the last image reservation. Only a
       // confirmed pre-send refusal may move this request to a configured CLI.
@@ -409,7 +504,11 @@ async function legacyImage(id,cwd,prompt,refs) {
   if (bytes) return {bytes,channel:id};
   if (!channel || !reason) throw Error(`${id} CLI: ${reason || 'no image'}; API not used`);
   await claimApi(id,prompt,refs);
-  try { return {bytes:await viaApi(channel,prompt,refs),channel:protocol,reason}; }
+  try {
+    const result=await viaApi(channel,prompt,refs);
+    if (result.error) throw result.error;
+    return {bytes:result.bytes,channel:protocol,reason};
+  }
   catch (e) { throw Error(`${id} CLI: ${reason}; ${protocol} failed${e instanceof ImageHttpError?' '+e.message:''}`); }
 }
 

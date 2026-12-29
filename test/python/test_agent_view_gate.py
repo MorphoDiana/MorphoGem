@@ -93,12 +93,86 @@ class GateTests(unittest.TestCase):
                 self.assertIn(ratio+' from 1.150 to 1.000', gate['repair_notes'][v])
                 self.assertEqual(gate['closure_verified'], v in ('back', 'right'))
 
+    def test_whole_uses_independent_axes_only_for_supported_opposite_views(self):
+        for first, second, third in [('front', 'back', 'left'), ('left', 'right', 'front'),
+                                     ('top', 'bottom', 'front')]:
+            with self.subTest(pair=first):
+                sizes = dict.fromkeys(('front', 'left', 'top', 'back', 'right', 'bottom'), 100)
+                sizes[first], sizes[second] = 94, 106
+                self.images = {v: Image.new('RGB', (w, 100), 'gray') for v, w in sizes.items()}
+                gate = self.whole_gate()
+                self.assertTrue(gate['closure_verified'])
+                self.assertFalse(gate['needs_view_repair'])
+                check = gate['axis_checks'][first + '_' + second]
+                self.assertGreater(check['deviation_pct'], 12)
+                self.assertEqual(check['cross_axis_aspect'], 1)
+                # The same spread is a real outlier if a third camera backs one side.
+                self.images[third] = Image.new('RGB', (94, 100), 'gray')
+                gate = self.whole_gate()
+                self.assertIn(second, gate['repair_views'])
+                self.assertNotIn('cross_axis_aspect', gate['axis_checks'][first + '_' + second])
+
     def test_whole_detects_wrong_side_and_interior_levels(self):
         self.images['right'] = self.images['left'].copy()
         gate = self.whole_gate()
         self.assertEqual(gate['repair_views'], ['right'])
         self.assertIn('front at right', gate['repair_notes']['right'])
         self.assertTrue(any(78 < z < 85 for z in gate['levels_z_pct']['front']))
+
+    def test_square_plan_uses_landmark_review_for_a_ratio_only_rotation(self):
+        # Rotating this plan fixes the bounding-box ratio while moving the
+        # entrance to a side. Opposite elevations agree and the hull fits.
+        self.images = {k: Image.new('RGB', (106 if k in ('front', 'back') else 100, 100), 'gray')
+                       for k in ('front', 'back', 'left', 'right')}
+        for width in (92, 94):
+            with self.subTest(width=width):
+                plan = self.images['top'] = Image.new('RGB', (width, 100), 'gray')
+                ImageDraw.Draw(plan).rectangle((35, 87, 56, 98), fill='navy')
+                if width == 94:  # A sixth camera can be the best-fitting plan.
+                    self.images['bottom'] = Image.new('RGB', (97, 100), 'gray')
+                gate = self.whole_gate()
+                self.assertTrue(gate['plan_orientation_review'])
+                self.assertTrue(gate['closure_verified'])
+                self.assertEqual(gate['closure_error_pct'], round(100*(1-width/106), 2))
+                self.assertEqual(gate['repair_views'], [])
+                self.assertEqual(gate['views']['top']['geometry'], 'trusted')
+                demoted = apply_audit_demotions(self.root/'view_gate.json',
+                                               [{'view': 'top', 'reason': 'camera'}])
+                self.assertFalse(demoted['closure_verified'])
+                self.assertEqual(demoted['repair_views'], ['top'])
+
+    def test_landmark_review_needs_consistent_opposites_and_a_symmetric_footprint(self):
+        for problem in ('missing', 'conflict', 'bottom', 'asymmetric', 'large_error', 'rotated', 'tilted'):
+            with self.subTest(problem=problem):
+                self.images = {k: Image.new('RGB', (106 if k in ('front', 'back') else 100, 100), 'gray')
+                               for k in ('front', 'back', 'left', 'right')}
+                plan = self.images['top'] = Image.new('RGB', (94, 100), 'gray')
+                if problem == 'missing':
+                    del self.images['back']
+                elif problem == 'conflict':
+                    self.images['right'] = Image.new('RGB', (115, 100), 'gray')
+                elif problem == 'bottom':
+                    self.images['bottom'] = Image.new('RGB', (90, 100), 'gray')
+                elif problem == 'asymmetric':
+                    ImageDraw.Draw(plan).rectangle((0, 0, 38, 45), fill='white')
+                elif problem == 'large_error':
+                    self.images['top'] = Image.new('RGB', (91, 100), 'gray')
+                elif problem == 'rotated':
+                    self.images['front'] = self.images['back'] = Image.new('RGB', (150, 100), 'gray')
+                    self.images['top'] = Image.new('RGB', (100, 150), 'gray')
+                else:
+                    front = self.images['front']
+                    ImageDraw.Draw(front).rectangle((24, 15, 83, 79), fill='navy', outline='black', width=4)
+                    plan.paste(front.resize((94, 50)), (0, 50))
+                gate = self.whole_gate()
+                self.assertIn('left' if problem == 'conflict' else 'top', gate['repair_views'])
+                self.assertFalse(gate['closure_verified'])
+                if problem == 'tilted':
+                    self.assertEqual(gate['views']['top']['reason'], 'top_oblique_perspective')
+                else:
+                    self.assertFalse(gate.get('plan_orientation_review'))
+                if problem == 'rotated':
+                    self.assertEqual(gate['views']['top']['reason'], 'top_orientation_wrong')
 
     def test_whole_flags_tilted_elevation_instead_of_correct_plan(self):
         plan = Image.new('RGB', (160, 160), 'gray')

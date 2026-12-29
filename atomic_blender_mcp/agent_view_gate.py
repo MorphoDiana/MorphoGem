@@ -300,6 +300,40 @@ def _levels_z_pct(features):
     return sorted(round(100*(1-(y+.5)/len(strength)), 1) for y in rows)
 
 
+def _ambiguous_plan_orientation(gate, masks, features, groups):
+    # A nearly square plan can improve closure by a quarter-turn simply by
+    # swapping two slightly different spans. In that case use the independent
+    # set review to check the entrance, mounts and other internal landmarks.
+    views = gate['views']
+    required = FRONT + ('left', 'right', 'top')
+    if not gate.get('whole_views') or not all(v in masks for v in required):
+        return False
+    if any(views[v]['geometry'] != 'trusted' for v in masks):
+        return False
+
+    def spread(a, b):
+        return max(a / b, b / a)
+
+    ratios = {v: views[v]['aspect'] for v in masks}
+    top = ratios['top']
+    inferred = ratios['front'] / ratios['left']
+    if spread(top, inferred) <= 1.10:
+        return False
+    if max(spread(top, 1), spread(inferred, 1)) > 1.10:
+        return False
+    for a, b in (FRONT, ('left', 'right'), PLAN):
+        if b in masks and spread(ratios[a], ratios[b]) > 1.05:
+            return False
+    for front, side, plan in itertools.product(*groups):
+        if spread(ratios[front] / ratios[side], ratios[plan]) > 1.16:
+            return False
+
+    # Use all opposite views at once, not just the best-fitting triad. A
+    # directional footprint or a poorly supported projection is still a veto.
+    plan = features['top'][0]
+    return (_iou(plan, np.rot90(plan)) >= .85 and min(_hull(masks).values()) >= 97)
+
+
 def _check_geometry(gate, masks, features):
     views = gate['views']
     groups = [[v for v in group if v in masks and views[v]['geometry'] == 'trusted']
@@ -337,7 +371,11 @@ def _check_geometry(gate, masks, features):
         gain = min(_hull(flipped).values()) - weakest
         if gain >= 4:
             _demote(gate, side, 'side_orientation_suspect', repair=True)
-    if 'top' in core and error is not None:
+    review_plan = _ambiguous_plan_orientation(gate, masks, features, groups)
+    if review_plan:
+        gate['plan_orientation_review'] = True
+        gate['warnings'].append('top: near-square footprint, verify front direction against visible landmarks')
+    elif 'top' in core and error is not None:
         top = core['top']
         for alt in (top[::-1], np.rot90(top), np.rot90(top, -1)):
             trial = dict(core, top=alt)
@@ -360,7 +398,7 @@ def _check_geometry(gate, masks, features):
         gate['warnings'].append('Ambiguous front/back orientation: verify side and top together')
     if error is not None and 8 < error <= 12:
         gate['warnings'].append(f'orthographic_closure_deviation: {error:.2f}%')
-    if error is not None and error > 12 and not gate['repair_views']:
+    if error is not None and error > 12 and not gate['repair_views'] and not review_plan:
         plan = 'top' if 'top' in core else 'bottom'
         _demote(gate, plan, 'orthographic_closure_conflict',
                 'rejected' if error > 16 else 'advisory', repair=plan == 'top')
@@ -389,7 +427,7 @@ def _check_geometry(gate, masks, features):
             ratio = _ratio(masks[v]) / _ratio(core[anchor])
             deviation = 100 * (max(ratio, 1/ratio)-1)
             conflict = max(deviation, trial_error if trial_error > (error or 0)+3 else 0)
-            if v == 'top' and trial_error > 10 and 'bottom' in core:
+            if v == 'top' and trial_error > 10 and 'bottom' in core and not review_plan:
                 # A valid bottom can win the combination search even though
                 # the primary plan still needs its quarter-turn corrected.
                 rotated = dict(trial, top=np.rot90(masks[v]))
@@ -439,8 +477,25 @@ def _axis_checks(views):
 
 def _closure_verified(gate):
     checks = gate['axis_checks']
+    tolerance = 16 if gate.get('plan_orientation_review') else 12
     return (all(v in gate['views'] and gate['views'][v]['geometry'] == 'trusted' for v in PRIMARY)
-            and all(abs(checks[k]['deviation_pct']) <= 12 for k in ('front_top', 'left_top')))
+            and all(abs(checks[k]['deviation_pct']) <= tolerance for k in ('front_top', 'left_top')))
+
+
+def _supported_pair(gate, a, b):
+    # A pair can straddle the independently measured ratio. Only defer this
+    # borderline case to set review if BOTH estimates are within 7% of it.
+    # A 15% spread, a one-sided outlier or a rejected axis still needs repair.
+    views = gate['views']
+    if not _closure_verified(gate) or views[b]['geometry'] != 'trusted':
+        return False
+    x, y, plan = (views[k]['aspect'] for k in PRIMARY)
+    expected = {'front': y * plan, 'left': x / plan, 'top': x / y}[a]
+    low, high = sorted((views[a]['aspect'], views[b]['aspect']))
+    if low < expected < high and max(expected / low, high / expected) <= 1.07:
+        gate['axis_checks'][a+'_'+b]['cross_axis_aspect'] = round(expected, 5)
+        return True
+    return False
 
 
 def _whole_geometry(gate, refs, features, core):
@@ -462,7 +517,7 @@ def _whole_geometry(gate, refs, features, core):
         if views[anchor]['geometry'] != 'trusted':
             anchor, suspect = suspect, anchor
         source, target = views[anchor]['aspect'], views[suspect]['aspect']
-        if round(100*(max(source/target, target/source)-1), 6) > 12:
+        if round(100*(max(source/target, target/source)-1), 6) > 12 and not _supported_pair(gate, a, b):
             notes[suspect] = (f'{suspect}: change foreground {ratio} from {target:.3f} to '
                               f'{source:.3f} to match {anchor}. Keep the camera orthographic.')
             if views[suspect]['geometry'] == 'trusted':

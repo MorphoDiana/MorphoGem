@@ -14,7 +14,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
   dialog.innerHTML=`<form>
     <header><h2 id="autoProductionTitle">${tr('全自动建模','Automatic modeling')}</h2>
       <button type="button" data-close aria-label="${tr('关闭','Close')}">×</button></header>
-    <p>${tr('按主图拆件后，整机需 5 个视图（选 6 视图时含底视图），每个非镜像部件需 4 个视图。视图通过几何检查和独立审核后才开始建模、上色和组装。','The agent plans parts from your reference. The full model requires 5 views (6 with the bottom view) and each non-mirrored part requires 4 views. Views must pass geometry checks and independent review before modeling, coloring and assembly.')}</p>
+    <p>${tr('整机需 5 个视图（选 6 视图时含底视图），每个非镜像部件需 4 个视图。通过几何检查和独立审核后才开始建模。轻微疑点留到白模或首次三维审核核对，色差在上色时检查。','The model requires 5 views (6 with the bottom view) and each non-mirrored part requires 4 views. Views must pass geometry checks and independent review before modeling. Minor issues are checked on the clay model or at the first 3D review. Color differences are checked during coloring.')}</p>
     <div class="auto-inputs"></div>
     <label>${tr('制作要求（可选）','Art direction (optional)')}
       <input class="ng-input" name="brief" maxlength="1500" placeholder="${tr('例如，保留底座和所有炮塔，按原图配色','Keep the base and all turrets. Match the reference colors.')}"></label>
@@ -22,6 +22,12 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
       <button class="ng-btn cyan" type="button" data-setup>${tr('模型、插件与生图设置','Models, plugins & image routes')}</button></div>
     <label class="auto-review"><input type="checkbox" name="continuous" checked>
       ${tr('不限制作次数和运行时间','No limit on production attempts or runtime')}</label>
+    <p>${tr('整机视图和分件四视图均取消固定 5 次上限。同一方向通过前，同一问题累计出现 3 次才暂停自动返修。返修整面替换，保留其他方向。','Whole-model and part views have no fixed 5-attempt limit. Automatic repairs pause on the third report of the same issue in the same direction before it passes. Repairs replace the affected view in full and keep other directions.')}</p>
+    <section>
+      <label class="auto-review"><input type="checkbox" name="tokenBudgetCheck" checked aria-describedby="autoTokenHint">
+        <span data-token-status aria-live="polite"></span></label>
+      <p id="autoTokenHint">${tr('关闭后，CLI 制作任务超出单次 Token 预留时仍可继续。实际用量照常记录，费用和 Tripo 调用上限不变。','When off, CLI production jobs can exceed their individual token reservations. Usage is still recorded. Spending and Tripo call limits still apply.')}</p>
+    </section>
     <div class="auto-caps"></div>
     <section class="auto-image-budget">
       <div class="auto-budget-head">
@@ -44,7 +50,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
   </form>`;
   const $=key=>dialog.querySelector(key);
   const form=$('form'), submit=$('[type=submit]'), status=$('[role=status]');
-  const {confirmEachStage:review,continuous,imageApiAuthorized:authorize,imageUsd}=form.elements;
+  const {confirmEachStage:review,continuous,tokenBudgetCheck,imageApiAuthorized:authorize,imageUsd}=form.elements;
   const presets=dialog.querySelectorAll('[data-image-calls]');
   const urls=[],refresh=[];
   const fields={};
@@ -73,7 +79,7 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
       tr('当前仅配置了 CLI 生图。可在生图设置中添加 API。','Only CLI image generation is configured. Add an API in image settings.') :
       tr('尚未配置生图渠道。请先检查生图设置。','No image route configured. Check image settings.'));
     else {
-      hints.push(tr(`每次 API 请求预留 ${perImage}，重试也计入。部件四视图优先用一次请求生成一张 2×2 联图。`,`Each image API attempt reserves ${perImage}, including retries. The first attempt for four part views uses one request for a 2×2 sheet.`));
+      hints.push(tr(`每次 API 请求预留 ${perImage}，重试也计入。部件四视图一次请求生成一张 2×2 联图。拆图失败时不会自动逐面请求。`,`Each image API attempt reserves ${perImage}, including retries. One request generates a 2×2 part sheet. A failed split does not trigger separate requests for individual views.`));
       const fallback=imageSummary?.hasCli===false ?
         tr('未配置 CLI 生图，额度不足时无法继续生图。','Without an image CLI, generation stops when the budget runs out.') :
         tr('余额不足时改用已配置的 CLI。','If funds run low, generation falls back to a configured CLI.');
@@ -165,20 +171,26 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     fields[key]=row.querySelector('input');
   }
   function updateHint(){
+    const tokenStatus=$('[data-token-status]');
+    tokenStatus.textContent=tokenBudgetCheck.checked
+      ?tr('CLI 单任务 Token 预算检测已开启','CLI per-job token budget check on')
+      :tr('CLI 单任务 Token 预算检测已关闭','CLI per-job token budget check off');
+    tokenStatus.className=tokenBudgetCheck.checked?'':'agy-tele-pill warn modeling';
     for (const field of [fields.jobs,fields.minutes]) {
       field.disabled=continuous.checked;
       field.parentElement.hidden=continuous.checked;
     }
     submit.textContent=review.checked?tr('开始分阶段建模','Start staged build'):tr('开始全自动建模','Start automatic build');
-    const mode=continuous.checked?tr('费用和 Tripo 调用上限仍然有效。','Spending and Tripo call limits still apply.'):'';
+    const mode=continuous.checked?tr('费用和 Tripo 调用上限仍然有效。','Spending and Tripo call limits still apply.'):
+      tr('视图返修仍计入任务的总作业次数和运行时间。','View repairs count toward the task’s total jobs and active time.');
     const route=fields.tripo.valueAsNumber>0?
       tr('允许按工程路线将模型或图片提交给 Tripo，可能消耗积分。','Project routes may send images or models to Tripo and use credits.'):
       tr('Tripo 为 0，所有部件使用本地 Blender 建模和上色。','With Tripo set to 0, Blender models and colors every part locally.');
     const progress=review.checked?tr('确认拆件方案后开工，每个阶段通过审核后等你确认。','Approve the plan and each reviewed stage before continuing.'):
-      tr('主控自动推进并保存验收通过的成品。','The Master advances and saves the verified result.');
+      tr('部件视图受阻时，其他独立部件可以继续。整体验收通过后保存成品。','If one part’s views are blocked, independent parts can continue. The result is saved after final approval.');
     $('.auto-hint').textContent=[mode,route,progress].filter(Boolean).join(' ');
   }
-  review.onchange=continuous.onchange=updateHint;
+  review.onchange=continuous.onchange=tokenBudgetCheck.onchange=updateHint;
   fields.tripo.oninput=updateHint;updateHint();
   authorize.onchange=imageUsd.oninput=fields.usd.oninput=updateStatus;
   for (const btn of presets) btn.onclick=()=>{
@@ -199,7 +211,8 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     submit.disabled=true;
     dialog.close();
     await start({userMessage:[message,brief].filter(Boolean).join('\n'),blenderAgent:true,forceNewSession:true,
-      autoProduction:{projectId,...values,continuous:continuous.checked,confirmEachStage:review.checked}});
+      autoProduction:{projectId,...values,continuous:continuous.checked,confirmEachStage:review.checked,
+        ...(!tokenBudgetCheck.checked && {tokenBudgetCheck:false})}});
   };
   dialog.onclose=()=>{for (const url of urls) URL.revokeObjectURL(url);dialog.remove();};
   document.body.append(dialog);

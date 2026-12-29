@@ -145,6 +145,58 @@ export function viewRepairs(defects,roles,defaultRole) {
     return [repair];
   }).slice(0,16);
 }
+
+// Only explicit, fully scoped minor observations can move to a mesh review.
+// A bare refusal, a camera reset or a missing projection still blocks the set.
+export function assessViewReview(verdict,roles) {
+  const {defects,recommendation}=verdict;
+  guard(['accept','review','repair'].includes(recommendation) && Array.isArray(defects) &&
+    defects.every(d=>['minor','major'].includes(d?.severity)),'AUDIT_INVALID');
+  const rows=viewRepairs(defects,roles);
+  const blocked=d=>d.severity==='major' || ['missing_views','handedness'].includes(d.area) ||
+    /\[camera\]/i.test(d.issue+' '+d.fix);
+  const blockers=defects.filter(blocked);
+  if (blockers.length) return {passed:false,defects:blockers};
+  if (!defects.length) return {passed:recommendation==='accept',defects};
+  guard(rows.length===defects.length,'AUDIT_INVALID');
+  return {passed:true,defects};
+}
+
+// A rejected plan cannot establish that an object in elevation is attached
+// to the near edge. Repair the camera first, then review the full set again.
+// This only narrows a veto's next repair. Never weaken the veto itself or
+// change the original signed evidence, even when reading an older checkpoint.
+function wholeRepairOrder(repairs) {
+  const rejectedPlans=['top','bottom'].filter(role=>repairs.some(d=>d.role===role &&
+    d.area==='orientation' && /\[camera\]/i.test(d.issue)));
+  if (!rejectedPlans.length) return repairs;
+  return repairs.filter(({role,area,issue,box})=>{
+    if (!['front','back','left','right'].includes(role) || !['alignment','occlusion'].includes(area) ||
+        /\[camera\]|\[independent-mount\]/i.test(issue)) return true;
+    const anchor=issue.match(/\[depends (top|bottom)\]/i)?.[1]?.toLowerCase();
+    if (anchor) return !rejectedPlans.includes(anchor) ||
+      !/\[problem (?:extra|duplicate|additional|missing)-[a-z0-9-]+\]/i.test(issue);
+    // Earlier reviewers cited a plan in the observed issue and proposed
+    // removing a support in the fix. A proposed removal is not evidence of
+    // a separate support. Leave untagged, unlocalized or proven errors alone.
+    if (!box || !/\[problem (?:extra|duplicate|additional)-[a-z0-9-]+\]/i.test(issue) ||
+        /\b(?:mounts?|bases?|pedestals?|footings?|sockets?|pivots?|supports?|turntables?)\b|底座|基座|支座|转盘|安装点/i.test(issue)) return true;
+    return !rejectedPlans.some(plan=>plan==='top'?
+      /\b(?:top (?:view|projection)|overhead plan)\b|俯视图|顶视图/i.test(issue):
+      /\b(?:bottom (?:view|projection)|underside plan)\b|仰视图|底视图/i.test(issue));
+  });
+}
+
+// Store only scoped, bounded observations. The reviewer's prose must never
+// become part of the blind critic's instructions.
+function deferredViews(repairs) {
+  const unique=new Map();
+  for (const {role,area,box} of repairs) {
+    const check={role,area,...(box && {box})};
+    unique.set(digest(check),check);
+  }
+  return [...unique.values()];
+}
 const auditHash=bytes=>createHash('sha256').update(bytes).digest('hex');
 async function immutable(dir,name,bytes) {
   const file=path.join(dir,name);
@@ -184,6 +236,9 @@ export async function stageAuditStatus(dir,receipt,settings,policyDigest,gateDig
   if (receipt.hardVeto || receipt.quality?.hardVeto || record?.hardVeto || base?.hardVeto ||
       record?.majorDefectVeto || record?.rubricVeto || record?.blindProofFailed) {
     const veto={passed:false,hardVeto:true,score:base?.effectiveScore??null};
+    // A local geometry floor can stop production before any blind review.
+    // Keep it distinct from a missing or invalid review of an audited mesh.
+    if (!record && base?.claySubscoreVeto && !base.corruptAudit) return {...veto,localClayVeto:true};
     // A legacy or mismatched veto still blocks the asset. Only the current,
     // verified review may supply repair hints to a subsequent job.
     if (record?.snapshotDigest && record.schemaVersion===2 && record.hardVeto===true &&
@@ -195,8 +250,10 @@ export async function stageAuditStatus(dir,receipt,settings,policyDigest,gateDig
         if (scores) return {...veto,scores,auditRef:record.snapshotDigest};
       }
       if (!kinds.includes('audit') || record.reviewPassed!==false) return veto;
-      const issues=issueCodes(record.reviewIssues);
-      const repairs=viewRepairs(record.viewRepairs,Object.keys(receipt.images??{})).filter(d=>issues.includes(d.area));
+      const reported=issueCodes(record.reviewIssues);
+      const rows=viewRepairs(record.viewRepairs,Object.keys(receipt.images??{})).filter(d=>reported.includes(d.area));
+      const repairs=receipt.stage==='whole_views'?wholeRepairOrder(rows):rows;
+      const issues=reported.filter(area=>!rows.some(d=>d.area===area) || repairs.some(d=>d.area===area));
       if (issues.length) return {...veto,issues,auditRef:record.snapshotDigest,...(repairs.length && {repairs})};
     }
     return veto;
@@ -211,12 +268,14 @@ export async function stageAuditStatus(dir,receipt,settings,policyDigest,gateDig
     guard(record.reviewers[kind]?.model && record.reviewers[kind]?.track,'AUDIT_INVALID');
   }
   if (kinds.includes('audit')) guard(record.reviewPassed===true,'AUDIT_INVALID');
-  if (!kinds.includes('blind_audit')) return {passed:true,auditRef:record.snapshotDigest};
+  if (!kinds.includes('blind_audit')) return {passed:true,auditRef:record.snapshotDigest,
+    ...(record.deferredViews?.length && {deferredViews:record.deferredViews})};
   const rubric=validateBlindRubricStructure(receipt.stage,record,binding.qualityProtocol);
   guard(rubric && !base?.corruptAudit,'AUDIT_INVALID');
   const hardVeto=rubric.rubricVeto || rubric.majorDefectVeto || rubric.shapeVeto;
   const score=base ? base.effectiveScore : rubric.agentScore;
   return {passed:!hardVeto && (base ? base.passed : score>=80),score,hardVeto,auditRef:record.snapshotDigest,
+    ...(record.viewReview && {viewReview:record.viewReview}),
     ...repairScores(base,rubric)};
 }
 
@@ -240,6 +299,11 @@ export async function writeStageAudit(dir,receipt,settings,{policyDigest,gateDig
         guard(typeof review.passed==='boolean','AUDIT_INVALID');
         snapshot.reviewPassed=review.passed;
         snapshot.hardVeto ||= !review.passed;
+        if (review.passed && repairs.length) {
+          guard(review.defects.every(d=>d.severity==='minor') && repairs.length===review.defects.length &&
+            assessViewReview({defects:review.defects,recommendation:'accept'},Object.keys(receipt.images)).passed,'AUDIT_INVALID');
+          snapshot.deferredViews=deferredViews(repairs);
+        }
         const issues=review.passed?[]:issueCodes(review.issues);
         if (issues.length) snapshot.reviewIssues=issues;
         const matched=repairs.filter(d=>issues.includes(d.area));
@@ -247,6 +311,12 @@ export async function writeStageAudit(dir,receipt,settings,{policyDigest,gateDig
       } else {
         const v=review.verdict;
         guard(v?.ok && v.proofVerified,'AUDIT_INVALID');
+        if (review.viewChecks?.length) {
+          guard(Array.isArray(v.viewResults) && v.viewResults.length===review.viewChecks.length &&
+            v.viewResults.every(x=>['clear','minor','major'].includes(x)) &&
+            (!v.viewResults.includes('major') || v.majorDefectVeto),'AUDIT_INVALID');
+          snapshot.viewReview={sources:digest(review.viewChecks),results:v.viewResults};
+        }
         Object.assign(snapshot,{proofVerified:true,rubric:v.rubric,agentScore:v.agentScore,blindDefects:v.defects,
           rubricVeto:v.rubricVeto,majorDefectVeto:v.majorDefectVeto,shapeVeto:v.shapeVeto});
         guard(validateBlindRubricStructure(receipt.stage,snapshot,binding.qualityProtocol),'AUDIT_INVALID');

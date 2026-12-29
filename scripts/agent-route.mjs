@@ -167,6 +167,28 @@ export function assertBindingProof(s,h) {
   return proof;
 }
 
+// A clay draft can fail local scoring before either a proof or a blind audit
+// exists. Only its original production job and approved views can identify it.
+// This check is for read-only evidence. It never creates a production binding.
+export function assertLocalClaySource(s,h,r) {
+  valid(h.stage==='clay' && h.hardVeto && !h.passed && !h.needsReview && !h.pendingStages?.length &&
+    s.audits[h.id]==='failed' && !s.auditRefs?.[h.id] && !s.bindingProofs?.[h.id] &&
+    boundHead(s,h.partId,h.stage)?.id===h.id && r.id===h.id && r.stage===h.stage &&
+    r.partId===h.partId && !r.mirroredFrom && h.digest===digest(r));
+  const parent=boundHead(s,h.partId,'part_views');
+  valid(parent?.passed && !parent.hardVeto && s.audits[parent.id]==='passed' &&
+    parent.id===r.parent && parent.id===r.viewId);
+  assertBindingProof(s,parent);
+  // Switching the runtime rotates the lease. A closed job remains evidence
+  // for the same inputs, but must still belong to its own original operation.
+  valid(Object.values(s.operations).some(op=>
+    (op.epoch===s.epoch || (op.epoch<s.epoch && op.closed && op.headIds?.includes(h.id) &&
+      s.inputDigest===s.observedDigest)) &&
+    op.jobs?.some(j=>j.epoch===op.epoch && j.jobId===r.createdBy && j.headId===h.id &&
+      j.kind==='produce' && j.status==='failed' && ['QUALITY_FAILED','NO_PROGRESS'].includes(j.errorCode) &&
+      j.stage===h.stage && j.partId===h.partId && j.sourceId===r.parent)));
+}
+
 export async function resolveEffectiveBom(ctx,headId) {
   const {state:s,dir}=ctx;
   if (!s) {

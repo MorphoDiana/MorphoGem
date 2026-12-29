@@ -3,10 +3,11 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {wholeViewOrder} from '../public/production-budget.mjs';
+import {viewIssueKeys} from './view-issue-progress.mjs';
 import {bomPartGeometry,mirrorPlacement,normalizePlacementScale} from './agent-artifacts.mjs';
 export {mirrorPlacement};
 import {digest, guard, matchesDefinition, publicError} from './master-schema.mjs';
-import {activeTime, debit, effectiveParallel, remainingQuota, reserveBudget, settleWorkerBudget} from '../server/server-master-ledger.mjs';
+import {activeTime, debit, effectiveParallel, remainingQuota, reserveBudget, settleWorkerBudget, usesViewIssueLimit} from '../server/server-master-ledger.mjs';
 import {
   atomicWriteUnlocked,
   atomicWriteWithToken,
@@ -1022,6 +1023,9 @@ export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({}),
   else for (const id of op.partIds) {
     const route=s.plan.routes[id], i=route.findIndex(stage=>!accepted(s,id,stage));
     if (i<0 || reviewStage && route[i]!==reviewStage) continue;
+    // A rejected drawing cannot satisfy a dependency. Let independent parts
+    // run while the controller retains this exact failure for the next review.
+    if (s.branches?.[stageKey(id,route[i])]?.heldView) continue;
     const deps=i ? [stageKey(id,route[i-1])] : whole ? [stageKey(null,'whole_views')] : [];
     const mirror=s.bom.parts.find(p=>p.id===id).mirrorOf;
     if (mirror) deps.push(stageKey(mirror,route[i]));
@@ -1039,10 +1043,14 @@ function lookup(s,token,status) {
   guard(job && job.status===status && job.baseDigest===token.baseDigest && sourceDigest(s,job)===token.baseDigest,'LINEAGE_INVALID');
   return {op,job};
 }
+// Explicit stage and task budgets remain cumulative. Reviewed view defects
+// have independent counters while their direction remains rejected.
 export function stageAttempts(s,{partId,stage,kind},settings=s.settings,stageLimit=Infinity) {
   const key=stageKey(partId,stage)+(kind==='audit_only'?':audit':'');
-  const limit=s.meter.continuous?stageLimit:Math.min(s.meter.limit.maxAttemptsPerStage,settings?.maxIterations??Infinity,stageLimit);
-  return {key,used:s.meter.used.attempts[key]??0,limit};
+  const used=s.meter.used.attempts[key]??0;
+  const limit=s.meter.continuous || usesViewIssueLimit(s,stage,s.meter.limit,settings)
+    ? stageLimit : Math.min(s.meter.limit.maxAttemptsPerStage,settings?.maxIterations??Infinity,stageLimit);
+  return {key,used,limit};
 }
 
 export function claimJob(s,token,{settings={},availableSlots=8,stageLimit=Infinity,now=performance.now()}={}) {
@@ -1057,6 +1065,9 @@ export function claimJob(s,token,{settings={},availableSlots=8,stageLimit=Infini
   reserveBudget(s,job.jobId,job.upperBound);
   debit(s,{jobs:1,parallel:1});
   used.attempts[key]=attempts+1;
+  // One ledger claim must correspond to one round, even if the front or a
+  // local projection check fails. The next claim can reuse its pinned draft.
+  if (job.stage==='whole_views' && job.kind==='produce') job.viewRepairLimit=0;
   op.state='running';
   op.claimed++;
   job.status='running';
@@ -1077,6 +1088,17 @@ export async function executeOneStage(job,executors,context={}) {
   }
 }
 
+// Reviewers can alternate between two defects on a single rejected face.
+// Keep its history until that face passes, counting each issue once per audit.
+// viewIssueKeys returns a role and a digest, never the review text.
+export function viewRejectionCounts(previous,keys) {
+  const role=key=>key.split(':',1)[0];
+  const rejected=new Set(keys.map(role));
+  const counts=Object.fromEntries(Object.entries(previous??{}).filter(([key])=>rejected.has(role(key))));
+  for (const key of keys) counts[key]=(previous?.[key]??0)+1;
+  return counts;
+}
+
 export function observeProgress(s,job,result) {
   const key=stageKey(job.partId,job.stage);
   const g=s.progress[key] ??= {partId:job.partId,stage:job.stage,seen:[],best:null,stale:0,jobIds:[],tried:[]};
@@ -1084,15 +1106,40 @@ export function observeProgress(s,job,result) {
   g.jobIds.push(job.jobId);
   const {score,missing}=result, fingerprint=result.fingerprint ?? result.head?.digest;
   const fresh=fingerprint && !g.seen.includes(fingerprint), best=g.best;
-  const gain=fresh && (!best || !Number.isFinite(score) || !Number.isFinite(best.score) ||
+  // Keep per-defect history across strategy revisions. Isolated forks
+  // and a user's edit of an approved checkpoint have their own scope.
+  const partSet=job.stage==='part_views' && !s.forkScope && (s.policy?.autoAdvance || s.policy?.automaticProduction) &&
+    (!s.stageEdits?.[key] || s.stageEdits[key].auditRedraw || best?.blockedViews);
+  const setVeto=(job.stage==='whole_views' || partSet) && job.kind==='audit_only' && !result.advanced &&
+    (result.hardVeto || result.head?.hardVeto) && !Number.isFinite(score);
+  let blockedViews,issueStale;
+  if (setVeto) {
+    const roles=partSet ? ['front','left','right','back'] : job.roles??wholeViewOrder;
+    const quality=result.detail?.quality;
+    const affected=result.repairs?.length ? result.repairs.map(d=>d.role) : quality?.repairViews??[];
+    blockedViews=new Set(affected.filter(role=>roles.includes(role))).size || roles.length;
+    const repairs=result.repairs?.length ? result.repairs :
+      affected.map(role=>({role,area:quality?.issues?.length===1?quality.issues[0]:undefined}));
+    const keys=viewIssueKeys(repairs,roles);
+    g.issueCounts=viewRejectionCounts(g.issueCounts,keys);
+    // A new issue does not inherit the count of an older, unreported one.
+    issueStale=Math.max(1,...keys.map(key=>g.issueCounts[key]))-1;
+  } else if (g.issueCounts) {
+    delete g.issueCounts;
+  }
+  const gain=fresh && (setVeto ? blockedViews<(best?.blockedViews??Infinity) :
+    !best || !Number.isFinite(score) || !Number.isFinite(best.score) ||
     score>best.score+0.1 || (missing!=null && missing<(best.missing ?? Infinity)-0.5));
   if (fresh) g.seen.push(fingerprint);
-  if (gain) g.best={fingerprint,score:Number.isFinite(score)?score:null,missing:Number.isFinite(missing)?missing:null};
-  g.stale=gain || result.advanced ? 0 : g.stale+1;
+  if (gain) g.best={fingerprint,score:Number.isFinite(score)?score:null,missing:Number.isFinite(missing)?missing:null,
+    ...(setVeto && {blockedViews})};
+  if (result.advanced && g.best?.blockedViews) delete g.best.blockedViews;
+  g.stale=setVeto ? issueStale :
+    gain || result.advanced ? 0 : g.stale+1;
   return g;
 }
 
-export function settleJob(s,token,result,{now=performance.now()}={}) {
+export function settleJob(s,token,result,{now=performance.now(),workerTrack}={}) {
   const {op,job}=lookup(s,token,'running');
   const head=result.head, audit=job.kind==='audit_only';
   let code=result.unknown ? 'OUTCOME_UNKNOWN' : !result.ok ? result.code || 'WORKER_FAILED' : null;
@@ -1104,7 +1151,14 @@ export function settleJob(s,token,result,{now=performance.now()}={}) {
   if (!code && job.stage==='whole_views' && head.passed && !result.missingAudit &&
       (job.roles??wholeViewOrder).some(role=>!result.views?.some(v=>v.role===role))) code='QUALITY_FAILED';
   const excess=settleWorkerBudget(s,job.jobId,result.usage || {},code==='OUTCOME_UNKNOWN');
-  if (excess) {
+  // A CLI builder reports its cumulative token count only after the turn.
+  // The ledger has already charged the full amount. Only the per-job token
+  // estimate is optional, never the task cap or another worker's reservation.
+  if (excess && s.meter.tokenBudgetCheck===false && workerTrack==='cli' && job.kind==='produce' && job.upperBound?.tokens>0 &&
+      code!=='OUTCOME_UNKNOWN' && excess.tokens>0 && Object.keys(excess).length===1 &&
+      remainingQuota(s.meter,'tokens')>=0) {
+    job.observedTokenOverrun=excess.tokens;
+  } else if (excess) {
     job.budgetOverrun=excess;
     if (code!=='OUTCOME_UNKNOWN') code='BUDGET_EXHAUSTED';
   }
@@ -1175,6 +1229,8 @@ export function evaluateMilestone(s,op,options={}) {
     const g=s.progress[stageKey(worst.partId,worst.stage)];
     evidence={kind:'STALE',stale:worst.stale,candidates:Object.values(s.heads).filter(h=>h.stage===g.stage && (h.partId??null)===g.partId),
       comparisons:op.comparisons || [],tried:g.tried,options:['revise','select','pause']};
+    if (worst.stage==='whole_views' && worst.kind==='audit_only' && g.best?.blockedViews)
+      evidence.wholeViewStall=true;
   } else if (op.wholeViews) evidence=op.wholeViews;
   // Draining closes the queue, but a running audit can still finish a stage.
   // Preserve its handoff for resume without accepting drafts or dispatching work.
@@ -1210,7 +1266,13 @@ export function evaluateMilestone(s,op,options={}) {
   op.state=op.unknown?'unknown':failed.length?'failed':s.pauseMode?'cancelled':'succeeded';
   if (failed.length) op.errorCode=failed[0].errorCode;
   s.activeOperationId=null;
-  if (failed.some(j=>j.stale>=4)) s.pauseMode='drain';
+  // A sibling may have improved or failed for a different reason in this
+  // batch. Keep its evidence and pause once, after every active job settles.
+  const partViewStalls=ids(failed.filter(j=>j.stage==='part_views' && j.kind==='audit_only' &&
+    j.stale>=2 && s.progress[stageKey(j.partId,j.stage)]?.best?.blockedViews));
+  if (partViewStalls.length) evidence.partViewStalls=partViewStalls;
+  if (evidence?.wholeViewStall || partViewStalls.length && !options.deferPartViews ||
+      failed.some(j=>j.stale>=4 && !(options.deferPartViews && j.stage==='part_views'))) s.pauseMode??='drain';
   s.state=op.unknown?'RECOVERING':s.pauseMode?'PAUSED':evidence?'DECISION':'READY';
   return {evidence,reasons:[...new Set(failed.map(j=>j.errorCode))]};
 }

@@ -39,6 +39,15 @@ test('managed CLI lanes overlap, while duplicate slots and legacy callers serial
     active--;
   })));
   assert.equal(peak,2);
+  const started=Promise.withResolvers(),release=Promise.withResolvers();
+  const held=enter(1,()=>{started.resolve();return release.promise;});
+  await started.promise;
+  try {
+    await assert.rejects(withCliSlot(agent,assert.fail,{slot:1,slotDir,timeoutMs:60}),{code:'TIMEOUT'});
+  } finally {
+    release.resolve();
+    await held;
+  }
   for (const slot of [-1,8,1.1]) await assert.rejects(enter(slot,assert.fail),/Invalid image CLI slot/);
 });
 
@@ -139,7 +148,7 @@ test('production image preflight checks the configured order and cancellation st
   await configure(['api:openai_image']);
   statuses.push(401);
   await assert.rejects(generateImage('configured',manifest,metered),/HTTP 401/);
-  assert.deepEqual(settled.at(-1),['openai_image','failed']);
+  assert.deepEqual(settled.at(-1),['openai_image','api_auth']);
   await assert.rejects(generateImage('configured',manifest,{root:dir,effect:async()=>{
     throw Object.assign(Error('APPROVAL_REQUIRED'),{code:'APPROVAL_REQUIRED'});
   }}),{code:'APPROVAL_REQUIRED'});
@@ -240,6 +249,52 @@ test('AGY packs 4–5 references into three ImagePaths without changing mask ord
       return value;
     }}),{code:'PROVIDER_UNAVAILABLE'});
     assert.deepEqual(attempts,[['cli',reason]]);
+  }
+});
+
+test('hosted image routes read the final inline image and stop after a completed response without image bytes',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-image-payload-'));
+  const settings=process.env.MORPHOGEM_SETTINGS_FILE;
+  t.after(async()=>{
+    if (settings===undefined) delete process.env.MORPHOGEM_SETTINGS_FILE;
+    else process.env.MORPHOGEM_SETTINGS_FILE=settings;
+    await fs.rm(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  process.env.MORPHOGEM_SETTINGS_FILE=path.join(dir,'settings.json');
+  useTestVault(t);
+  const manifest=path.join(dir,'request.json');
+  const png=encodeRgbaPng(32,32,Buffer.alloc(4096,197)),data=png.toString('base64');
+  const routes=['gemini_image','openai_image'];
+  for (const id of routes) await aiKeys('save',{id,enabled:true,apiKey:'fixture',baseUrl:'https://example.invalid'});
+  let payload,sends=0;
+  t.mock.method(globalThis,'fetch',async()=>{sends++; return Response.json(payload);});
+  const calls=[];
+  const host={root:dir,imageView:'top',effect:async(kind,send,details)=>{
+    assert.equal(kind,'api');
+    const {value}=await send();
+    calls.push({...details,reason:value.reason});
+    return value;
+  }};
+  for (const [route,body,reason] of [
+    ['gemini_image',{candidates:[{content:{parts:[{thought:true,inlineData:{data:'ignored'}},
+      {text:'done'},{inline_data:{mime_type:'image/png',data}}]}}]},null],
+    ['openai_image',{data:[{url:'data:image/png;base64,'+data}]},null],
+    ['gemini_image',{candidates:[{content:{parts:[{text:'No image'}]}}]},'api_no_image'],
+    ['gemini_image',{candidates:[{content:{parts:[{inlineData:{data:png.subarray(0,-12).toString('base64')}}]}}]},'api_no_image'],
+    ['openai_image',{data:[{b64_json:'not an image'}]},'api_no_image'],
+    ['openai_image',{data:[{url:'https://example.invalid/image.png'}]},'api_url'],
+  ]) {
+    payload=body;
+    const output='test-'+sends+'.png',before=sends;
+    await fs.writeFile(path.join(dir,'agent-cli.json'),JSON.stringify({images:[route,...routes.filter(r=>r!==route)].map(r=>'api:'+r)}));
+    await fs.writeFile(manifest,JSON.stringify({prompt:'Render top',output}));
+    if (reason) await assert.rejects(generateImage('configured',manifest,host),{code:'PROVIDER_UNAVAILABLE'});
+    else {
+      await generateImage('configured',manifest,host);
+      assert.equal(decodePngToRgba(await fs.readFile(path.join(dir,output))).width,32);
+    }
+    assert.equal(sends,before+1);
+    assert.deepEqual(calls.at(-1),{imageView:'top',imageRoute:route,reason});
   }
 });
 
@@ -420,7 +475,35 @@ test('explicit image routes use only selected profiles and advance only on confi
       await fs.writeFile(process.env.CODEX_HOME+'/started',String(process.pid));
       await new Promise(resolve=>setTimeout(resolve,15000));
     }
-    if (mode==='denied') {
+    if (id==='codex' && mode.startsWith('view-')) {
+      const home=process.env.CODEX_HOME,thread_id=crypto.randomUUID();
+      const folder=home+'/generated_images/'+thread_id,file=folder+'/generated.png';
+      await fs.mkdir(folder,{recursive:true});
+      const again=(await fs.readFile(home+'/calls','utf8')).trim()==='codex codex';
+      if (again && input!==await fs.readFile(home+'/first-input','utf8')) process.exit(3);
+      if (!again) await fs.writeFile(home+'/first-input',input);
+      const emit=e=>console.log(JSON.stringify(e));
+      emit({type:'thread.started',thread_id});
+      if (mode==='view-unknown') process.exit(0);
+      emit({type:'turn.started'});
+      let text='';
+      if (again && ['view-empty','view-path','view-partial'].includes(mode)) await fs.writeFile(file,await fs.readFile('ref0.png'));
+      else if (mode==='view-partial') await fs.writeFile(file,(await fs.readFile('ref0.png')).subarray(0,-12));
+      else if (mode==='view-path') text=file;
+      else if (mode==='view-late') {
+        text=file;
+        console.error('closing the output file');
+        await fs.writeFile(home+'/late',file);
+      }
+      else if (mode==='view-refusal') text='Cannot create '+file;
+      else if (mode==='view-tool') emit({type:'item.completed',item:{type:'image_generation',status:'failed'}});
+      else if (mode==='view-quota') emit({type:'error',message:'quota exceeded'});
+      else if (mode==='view-denied') console.error('permission denied');
+      else if (mode==='view-exit') process.exitCode=1;
+      else if (mode==='view-ambiguous') console.log('unrecognized output');
+      emit({type:'item.completed',item:{type:'agent_message',text}});
+      emit({type:'turn.completed'});
+    } else if (mode==='denied') {
       console.log(JSON.stringify({event:'init',init:{conversation_id:'430176b0-6a62-47b2-8366-44fb35194a1b'}}));
       console.log(JSON.stringify({event:'step_update',step_update:{tool_info:{error:{message:'permission check failed for mcp: user denied permission'}}}}));
       console.log(JSON.stringify({event:'result',result:{status:'ERROR',response:'HTTP 503'}}));
@@ -472,6 +555,60 @@ test('explicit image routes use only selected profiles and advance only on confi
   assert.equal(await calls(),'codex gemini');
   await assert.rejects(run(['cli:codex'],[],'configured',host),/quota/);
   assert.deepEqual(kinds.splice(0),['cli']);
+  assert.equal(await calls(),'codex');
+  const attempts=[];
+  const side={...host,imageView:'left',effect:async(kind,send,details)=>{
+    assert.equal(kind,'cli');
+    assert.deepEqual(details,{imageRoute:'codex',imageView:'left'});
+    const {value}=await send();
+    attempts.push(value);
+    return value;
+  }};
+  for (const mode of ['empty','path','partial']) {
+    process.env.codex_ERROR='view-'+mode;
+    assert.equal((await run(['cli:codex'],[],'configured',side)).channel,'codex');
+    assert.equal(await calls(),'codex codex');
+    assert.deepEqual(attempts.splice(0),[{channel:'codex',generated:false,reason:'no_image'},
+      {channel:'codex',generated:true,reason:null}]);
+  }
+  process.env.codex_ERROR='view-late';
+  const late=async()=>{
+    for (let i=0;i<200;i++) {
+      const file=await fs.readFile(path.join(dir,'late'),'utf8').catch(()=>null);
+      if (file) {
+        await new Promise(resolve=>setTimeout(resolve,250));
+        return fs.writeFile(file,png);
+      }
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    assert.fail('CLI did not report the output path');
+  };
+  await Promise.all([run(['cli:codex'],[],'configured',side),late()]);
+  assert.deepEqual(attempts.splice(0),[{channel:'codex',generated:true,reason:null}]);
+  assert.equal(await calls(),'codex');
+  process.env.codex_ERROR='view-again';
+  await assert.rejects(run(['cli:codex'],[],'configured',side),{code:'PROVIDER_UNAVAILABLE'});
+  assert.deepEqual(attempts.splice(0).map(a=>a.reason),['no_image','no_image']);
+  assert.equal(await calls(),'codex codex');
+  await assert.rejects(run(['cli:codex',...apis],[],'configured',side),{code:'PROVIDER_UNAVAILABLE'});
+  assert.equal(await calls(),'codex');
+  await assert.rejects(run(['cli:codex'],[],'configured',host),{code:'PROVIDER_UNAVAILABLE'});
+  assert.deepEqual(kinds.splice(0),['cli']);
+  await assert.rejects(run(['cli:codex'],[],'configured',{root:dir,imageView:'left'}),{code:'PROVIDER_UNAVAILABLE'});
+  assert.equal(await calls(),'codex');
+  for (const mode of ['unknown','refusal','tool','quota','denied','exit','ambiguous']) {
+    process.env.codex_ERROR='view-'+mode;
+    await assert.rejects(run(['cli:codex'],[],'configured',side),{code:'PROVIDER_UNAVAILABLE'});
+    assert.equal(await calls(),'codex',mode);
+  }
+  const cancelledRetry=new AbortController();
+  process.env.codex_ERROR='view-empty';
+  await assert.rejects(run(['cli:codex'],[],'configured',{...side,signal:cancelledRetry.signal,
+    async effect(...args) {
+      const value=await side.effect(...args);
+      cancelledRetry.abort();
+      return value;
+    }}),{name:'AbortError'});
   assert.equal(await calls(),'codex');
   process.env.codex_ERROR='success';
   const unpaid={...host,requireFeeApproval:true};

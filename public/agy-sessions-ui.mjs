@@ -212,6 +212,7 @@ export function initAgySessionsUI(hooks = {}) {
   };
   let masterFetchSeq = 0;
   let progressRefresh = null;
+  let resumeTokenDraft = null;
 
   function makeEl(tag, className = '', text = null) {
     const node = document.createElement(tag);
@@ -278,13 +279,16 @@ export function initAgySessionsUI(hooks = {}) {
   }
 
   const continuousBuild = data => data?.budget?.continuous === true;
-  const continuousLabel = () => tr('不限制作次数和运行时间', 'No limit on production attempts or runtime');
+  const continuousLabel = () => tr('不限制作次数和运行时间 · 同一视图同一问题在该视图通过前累计出现 3 次时暂停', 'No limit on production attempts or runtime · Pause on the third report of the same issue in the same view before it passes');
+  const viewRoundsSpent = b => b?.viewRoundsExhausted === true && b.kind === 'produce' &&
+    ['whole_views','part_views'].includes(b.stage);
+  const partLabel = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(id) ? id : '';
 
   // A legacy task can still carry the original budget error after the host
   // corrected a pre-dispatch approval. Use the current ledger counts.
   function currentStageBudget(data) {
     const b = data?.stageBudget;
-    if (!b || continuousBuild(data) || !['PAUSED', 'DECISION'].includes(data.state) || !hasBudgetBlock(data) ||
+    if (!b || (continuousBuild(data) && !viewRoundsSpent(b)) || !['PAUSED', 'DECISION'].includes(data.state) || !hasBudgetBlock(data) ||
         (data.budgetIssue && data.budgetIssue !== 'stage') || !stageLabel(b.stage) ||
         !['produce', 'audit_only', 'mirror'].includes(b.kind) ||
         !Number.isSafeInteger(b.used) || b.used < 0 || !Number.isSafeInteger(b.limit) || b.limit < 1) return null;
@@ -293,7 +297,8 @@ export function initAgySessionsUI(hooks = {}) {
 
   function visibleBudgetReasons(data, reasons) {
     const obsolete = continuousBuild(data) && (data.budgetIssue === 'stage' || (!data.budgetIssue && data.stageBudget));
-    return obsolete || currentStageBudget(data) ? reasons.filter(code => code !== 'BUDGET_EXHAUSTED') : reasons;
+    return obsolete || currentStageBudget(data) || resumeGate(data)?.legacyViewLimit === true
+      ? reasons.filter(code => code !== 'BUDGET_EXHAUSTED') : reasons;
   }
 
   const label = (map, code) => typeof code === 'string' && Object.hasOwn(map, code) ? map[code] : '';
@@ -325,7 +330,7 @@ export function initAgySessionsUI(hooks = {}) {
   function stageBudgetNotice(data, b) {
     const kind = b.kind === 'audit_only' ? tr('审核', 'Review') :
       b.kind === 'mirror' ? tr('镜像制作', 'Mirror production') : tr('制作', 'Production');
-    const part = typeof b.partId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(b.partId) ? b.partId : '';
+    const part = partLabel(b.partId);
     const view = viewLabel(b.view), area = viewIssueLabel(b.area);
     const error = label({
       QUALITY_FAILED: tr('上次未通过质量检查', 'Last quality check failed'),
@@ -336,6 +341,12 @@ export function initAgySessionsUI(hooks = {}) {
       TIMEOUT: tr('上次请求超时', 'Last request timed out'),
       APPROVAL_REQUIRED: tr('上次请求需要授权', 'Approval was required'),
     }, b.lastError);
+    if (viewRoundsSpent(b)) {
+      return [localizeStage(b.stage), part, error, view, area, tr(
+        '已达视图制作上限（3 轮）。恢复任务或开启连续制作不会增加轮数。请核对参考图和审核意见后再修订。',
+        'The 3-round view limit has been reached. Resuming or enabling continuous production cannot add rounds. Check the references and review notes before revising.'
+      )].filter(Boolean).join(' · ');
+    }
     const remaining = b.limit - b.used;
     let next = tr('次数已用完。可通过「全自动建模」新建任务。', 'No attempts left. Use Automatic build to start a new task.');
     if (remaining > 0) {
@@ -348,6 +359,9 @@ export function initAgySessionsUI(hooks = {}) {
   }
 
   function budgetNotice(data) {
+    if (resumeGate(data)?.legacyViewLimit === true) return tr(
+      '旧版视图次数上限已取消。点击「一键恢复」保留当前工程和已有视图，继续返修并复审。原任务的作业、时间和费用设置保持不变。',
+      'The old view attempt limit has been removed. Choose One-click resume to keep this project and its views, then continue repairs and review. Job, time and spending settings stay in place.');
     const detail = currentStageBudget(data);
     if (detail) return stageBudgetNotice(data, detail);
     const issue = data?.budgetIssue;
@@ -361,6 +375,10 @@ export function initAgySessionsUI(hooks = {}) {
     if (issue === 'stage') return tr(
       '本阶段的制作或审核次数已用完。恢复任务不会重置次数。如需重试，请新建任务。',
       'This stage has used all production or review attempts. Resuming keeps the same limit. Start a new task to retry.');
+    const over = data?.blockedStages?.find(row => Number.isSafeInteger(row.tokenOverrun) && row.tokenOverrun > 0);
+    if (issue === 'job' && over && data.state === 'PAUSED' && data.resumeGate && data.budget?.tokenBudgetCheck !== false) return tr(
+      `CLI 制作任务超出单次预留 ${over.tokenOverrun} 个 Token。可在恢复前取消勾选下方的预算检测，后续制作任务将照常记录用量。`,
+      `A CLI production job exceeded its reservation by ${over.tokenOverrun} tokens. You can turn off the check below before resuming. Usage will still be recorded.`);
     if (issue === 'job') return tr(
       '当前作业的单步预留不足。任务总额可能仍有剩余，请检查该阶段的请求量和重试次数。',
       'This step exceeded its job reservation. The task may still have budget left. Check requests and retries for this stage.');
@@ -394,10 +412,33 @@ export function initAgySessionsUI(hooks = {}) {
     else if (data.state === 'RUNNING' && progress?.queuedJobs > 0) parts.push(tr('已接收作业，等待调度', 'Jobs accepted, waiting for dispatch'));
     else parts.push(data.state === 'PAUSING' ? localizeMasterState(data.state) : tr('正在制作和审核…', 'Producing and reviewing…'));
     const lanes = progress?.stages?.length;
+    const checks = (progress?.stages || []).reduce((total,row) =>
+      total + (row.kind === 'audit_only' && Number.isSafeInteger(row.viewChecks) && row.viewChecks > 0 ? row.viewChecks : 0), 0);
+    if (checks) parts.push(tr('正在复核 ' + checks + ' 项视图疑点', 'Checking ' + checks + ' deferred view ' + (checks === 1 ? 'issue' : 'issues')));
+    if (data.state === 'RUNNING' && Array.isArray(data.blockedStages)) {
+      const held = [...new Set(data.blockedStages.filter(row => row?.stage === 'part_views')
+        .map(row => partLabel(row.partId)).filter(Boolean))];
+      if (held.length) parts.push(tr('待处理的部件视图 ', 'Part views on hold ') +
+        held.slice(0, 3).join(' / ') + (held.length > 3 ? ' +' + (held.length - 3) : ''));
+    }
     if (lanes > 1) parts.push(tr(lanes + ' 个作业并行', lanes + ' jobs running'));
     if (data.state === 'RUNNING' && progress?.queuedJobs > 0)
       parts.push(tr(progress.queuedJobs + ' 个作业排队中', 'Jobs queued ' + progress.queuedJobs));
     if (progress?.activeImages > 0) parts.push(tr('正在处理 ' + progress.activeImages + ' 个生图请求', 'Image requests in progress ' + progress.activeImages));
+    if (progress?.activeImages > 0 && Array.isArray(progress.imageActivity)) {
+      const groups=new Map();
+      for (const item of progress.imageActivity.slice(0,8)) {
+        const route=label({gemini_image:'Gemini API',openai_image:'OpenAI API',codex:'Codex CLI',antigravity:'Antigravity CLI'},item?.route);
+        if (!route || !Number.isSafeInteger(item.seconds) || item.seconds<0) continue;
+        const group=groups.get(route)??{views:new Set(),seconds:0};
+        const view=viewLabel(item.view);
+        if (view) group.views.add(view);
+        group.seconds=Math.max(group.seconds,item.seconds);
+        groups.set(route,group);
+      }
+      for (const [route,{views,seconds}] of groups)
+        parts.push([route,[...views].join(' / '),seconds+tr(' 秒','s')].filter(Boolean).join(' '));
+    }
     if (progress?.activeReviews > 0 && progress.stages?.some(j => j.stage === 'whole_views' && j.kind === 'produce'))
       parts.push(tr('正在检查正视图', 'Checking the front view'));
     const used = data.budget?.used?.jobs, limit = data.budget?.limit?.maxJobs;
@@ -417,7 +458,7 @@ export function initAgySessionsUI(hooks = {}) {
       AdvanceAccepted: tr('授权阶段推进', 'Stage advance granted'),
       JobReserved: tr('预留生产作业', 'Job reserved'),
       JobSettled: tr('单阶段作业结算', 'Job settled'),
-      ContinuousModelingEnabled: tr('已取消制作次数和运行时间限制', 'Production attempt and runtime limits removed'),
+      ContinuousModelingEnabled: tr('已开启连续制作，按方向和问题分别跟踪返修', 'Continuous production enabled. Repairs are tracked separately for each view and issue.'),
       UnsentImageAttemptReleased: tr('未发出的生图请求已退回制作次数', 'Unsent image request credited back to the stage'),
       OperationSettled: tr('批次操作收尾', 'Operation settled'),
       MilestoneReached: tr('到达里程碑交权点', 'Milestone reached'),
@@ -526,11 +567,52 @@ export function initAgySessionsUI(hooks = {}) {
   function resumeGate(d = masterPlane.data) {
     const gate = d?.resumeGate;
     return d?.state === 'PAUSED' && gate?.kind === 'resume' &&
+      (gate.legacyViewLimit !== true || (!gate.independentPartsOnly && !d.pendingReasons?.includes('NO_PROGRESS'))) &&
+      (!viewRoundsSpent(d.stageBudget) || (gate.independentPartsOnly === true && d.stageBudget.stage === 'part_views')) &&
       /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(gate.gateId) ? gate : null;
   }
 
   function activeMasterGate(d = masterPlane.data) {
     return d?.state === 'PAUSED' ? resumeGate(d) : d?.userGate;
+  }
+
+  const tokenCheckLabel = checked => checked
+    ? tr('CLI 单任务 Token 预算检测已开启', 'CLI per-job token budget check on')
+    : tr('CLI 单任务 Token 预算检测已关闭', 'CLI per-job token budget check off');
+
+  // The status poll rebuilds the pause card. Keep a draft only for this task and gate.
+  function tokenChange(gate) {
+    if (masterPlane.data?.automaticProduction && resumeTokenDraft?.taskId === masterPlane.taskId &&
+        resumeTokenDraft?.gateId === gate.gateId) return resumeTokenDraft.checked;
+  }
+
+  function appendResumeTokenCheck(card, gate) {
+    const current = masterPlane.data.budget?.tokenBudgetCheck !== false;
+    const label = makeEl('label', 'agy-ms-kv-row');
+    const input = makeEl('input');
+    input.type = 'checkbox';
+    input.name = 'tokenBudgetCheck';
+    input.checked = tokenChange(gate) ?? current;
+    input.disabled = masterPlane.decisionPending;
+    input.setAttribute('aria-describedby', 'agyResumeTokenHint');
+    const status = makeEl('span');
+    status.setAttribute('aria-live', 'polite');
+    const update = () => {
+      status.textContent = tokenCheckLabel(input.checked);
+      status.className = input.checked ? '' : 'agy-tele-pill warn modeling';
+    };
+    const taskId = masterPlane.taskId;
+    input.onchange = () => {
+      resumeTokenDraft = input.checked === current ? null : {taskId, gateId: gate.gateId, checked: input.checked};
+      update();
+    };
+    update();
+    label.append(input, status);
+    const hint = makeEl('p', 'agy-ms-summary', tr(
+      '恢复后对后续 CLI 制作任务生效。关闭后超出单次 Token 预留仍可继续，用量照常记录，费用和 Tripo 上限不变。此前失败的产物不会自动采纳。',
+      'Applies to future CLI production jobs on resume. When off, jobs can exceed their token reservations. Usage is still recorded and spending and Tripo limits still apply. Previously rejected drafts stay unaccepted.'));
+    hint.id = 'agyResumeTokenHint';
+    card.append(label, hint);
   }
 
   function cancelProgressRefresh() {
@@ -705,6 +787,7 @@ export function initAgySessionsUI(hooks = {}) {
       return;
     }
     const effScope = scope || gate.kind;
+    const tokenBudgetCheck = option === 'resume' ? tokenChange(gate) : undefined;
     const effMaxCost = Number.isSafeInteger(maxCostMicros)
       ? maxCostMicros
       : effScope === 'fee'
@@ -721,6 +804,7 @@ export function initAgySessionsUI(hooks = {}) {
         evidenceDigest: gate.evidenceDigest || dec?.evidenceDigest || masterPlane.data.inputDigest,
         revision: masterPlane.revision,
         option,
+        ...(tokenBudgetCheck !== undefined && {tokenBudgetCheck}),
         ...(effScope ? {scope: effScope} : {}),
         ...(Number.isSafeInteger(effMaxCost) ? {maxCostMicros: effMaxCost} : {}),
         ...(patch ? {patch} : {}),
@@ -812,6 +896,10 @@ export function initAgySessionsUI(hooks = {}) {
     telemetryBar.append(visionPill);
     addPill(`🏷 ${groupTxt}`);
     addPill(`${tr('状态', 'State')}: ${localizeMasterState(d.state)}`, `agy-tele-pill state-${String(d.state || '').toLowerCase()}`);
+    if (d.automaticProduction) {
+      const checked = meter?.tokenBudgetCheck !== false;
+      addPill(tokenCheckLabel(checked), checked ? 'agy-tele-pill ok modeling' : 'agy-tele-pill warn modeling');
+    }
     if (d.confirmEachStage || d.autoAdvance) addPill(d.confirmEachStage
       ? tr('每阶段确认','Confirm each stage') : tr('自动推进','Auto-advance'));
     const cfg=d.modelingSettings;
@@ -1222,6 +1310,10 @@ export function initAgySessionsUI(hooks = {}) {
         image_tool: tr('AGY 原生生图工具不可用。请检查生图渠道后再继续。', 'The native AGY image tool is unavailable. Check the image route before resuming.'),
         reference_limit: tr('AGY 拒绝了参考图数量。请检查 CLI 版本及生图渠道后再继续。', 'AGY rejected the number of references. Check the CLI version and image route before resuming.'),
         no_image: tr('生图 CLI 未返回可用图片。请检查生图渠道和工具权限。', 'The image CLI returned no usable image. Check the image route and tool permissions.'),
+        api_auth: tr('生图 API 拒绝访问。请核对渠道的密钥和模型权限。', 'Image API access denied. Check the key and model permissions.'),
+        api_rejected: tr('生图 API 返回错误。请核对模型、接口和参考图限制。', 'The image API returned an error. Check the model, endpoint and reference limits.'),
+        api_no_image: tr('生图 API 已回复，但没有可用图片。已停止自动重试，以免重复计费。', 'The image API replied without an image. Automatic retries stopped to avoid duplicate charges.'),
+        api_url: tr('生图 API 只返回了图片链接。请将渠道设置为直接返回图片数据。', 'The image API returned only a link. Configure the route to return inline image data.'),
       }, code);
       if (message) card.append(makeEl('p','agy-ms-summary',message));
     }
@@ -1300,7 +1392,17 @@ export function initAgySessionsUI(hooks = {}) {
     );
     card.append(head);
 
-    if (hardStop) {
+    if (ev.wholeViewStall) {
+      card.append(makeEl('div', 'agy-ms-alert err', tr(
+        '整机视图仍未通过，同一方向的同一问题已累计出现 3 次。自动重试已暂停。请核对视角和主要结构。',
+        'This whole-model view still needs repair. Reviewers reported the same issue 3 times. Automatic retries paused. Check the camera and main structures.')));
+    } else if (Array.isArray(ev.partViewStalls) && ev.partViewStalls.length) {
+      const ids = ev.partViewStalls.map(partLabel).filter(Boolean);
+      card.append(makeEl('div','agy-ms-alert err', [tr(
+        '以下部件的视图仍未通过，同一方向的同一问题已累计出现 3 次。自动返修已暂停。请核对轮廓、比例和装配接口。',
+        'The same issue was reported 3 times in a view that still needs repair. Automatic repairs paused for the following parts. Check their silhouettes, proportions and attachment points.'
+      ), ...ids].join(' · ')));
+    } else if (hardStop) {
       card.append(makeEl('div', 'agy-ms-alert err', tr('已达 4 次无有效进展上限并强制暂停，严禁原样重发。请选择改道、更换合格检查点或补充策略后显式恢复。', 'Forced pause after 4 stalled attempts. Identical retry is blocked; reroute, select another head, or revise strategy to resume.')));
     }
 
@@ -1549,13 +1651,38 @@ export function initAgySessionsUI(hooks = {}) {
     // next to the resume action instead of also showing an empty exception.
     if (activeDec && !(stall && activeDec.kind === 'BATCH_EXCEPTION')) {
       const card = renderDecisionCard(activeDec, Boolean(resumeGateOnly || imageFee));
-      if (card) milestoneHost.append(card);
+      if (card && resumeGateOnly?.legacyViewLimit === true && activeDec.kind === 'BATCH_EXCEPTION') {
+        // Keep the resume action visible even in the compact drawer.
+        const details = makeEl('details', 'agy-ms-history');
+        details.append(makeEl('summary', '', tr('查看上次视图任务详情', 'View previous attempt details')), card);
+        milestoneHost.append(details);
+      } else if (card) milestoneHost.append(card);
     }
 
     if (resumeGateOnly || budgetOnly || stall) {
       const rg = resumeGateOnly;
+      const legacyViewLimit = rg?.legacyViewLimit === true;
+      const {taskId, revision} = masterPlane;
+      const gateId = rg?.gateId;
       const resumeCard = makeEl('section', 'agy-ms-card stale');
-      if (stall) {
+      let actionHost = resumeCard;
+      if (legacyViewLimit) {
+        const b = currentStageBudget(masterPlane.data);
+        const title = tr('视图返修可继续', 'View repairs can resume');
+        actionHost = makeEl('div', 'agy-ms-head');
+        actionHost.append(makeEl('strong', '', [title, b && localizeStage(b.stage), partLabel(b?.partId)].filter(Boolean).join(' · ')));
+        resumeCard.append(
+          actionHost,
+          makeEl('div', 'agy-ms-summary', budgetNotice(masterPlane.data))
+        );
+      } else if (rg?.independentPartsOnly === true) {
+        resumeCard.append(
+          makeEl('div', 'agy-ms-head', tr('部分视图已暂停', 'Some part views are on hold')),
+          makeEl('div', 'agy-ms-summary', tr(
+            '恢复后只制作不依赖这些视图的部件。已到上限的视图不会重画。',
+            'Resume only parts that do not depend on the held views. Exhausted views will not be redrawn.'))
+        );
+      } else if (stall) {
         const view = viewLabel(stall.view);
         const frontCamera = stall.view === 'front' && stall.camera === true;
         const codes = Array.isArray(stall.issues) ? stall.issues : [];
@@ -1563,8 +1690,8 @@ export function initAgySessionsUI(hooks = {}) {
         if (frontCamera) issues.unshift(tr('整体相机角度错误', 'Incorrect camera angle for the whole model'));
         resumeCard.append(
           makeEl('div', 'agy-ms-head', tr('⏸ 整机多视图已暂停自动重试', '⏸ Automatic retries paused for Whole Views')),
-          makeEl('div', 'agy-ms-summary', tr(`${view}草稿连续 ${stall.attempts} 轮未通过审核。`,
-            `${view} drafts failed review in ${stall.attempts} consecutive rounds.`))
+          makeEl('div', 'agy-ms-summary', tr(`${view}草稿仍未通过审核，同一问题已累计出现 ${stall.attempts} 次。`,
+            `${view} drafts still need repair. The same issue was reported ${stall.attempts} times.`))
         );
         if (issues.length) resumeCard.append(makeEl('div', 'agy-ms-defect', [tr('最近一次审核', 'Latest review'), ...issues].join(' · ')));
         if (frontCamera) resumeCard.append(makeEl('div', 'agy-ms-summary', tr(
@@ -1580,11 +1707,18 @@ export function initAgySessionsUI(hooks = {}) {
         const visibleReasons = visibleBudgetReasons(masterPlane.data, masterPlane.data.pendingReasons || []);
         if (visibleReasons.length) resumeCard.append(makeEl('div','agy-ms-defect',visibleReasons.join(' · ')));
       }
-      if (rg) appendGateActions(resumeCard, {decisionId: rg.decisionId ?? null, evidenceDigest: rg.evidenceDigest}, [
+      if (rg && masterPlane.data.automaticProduction) appendResumeTokenCheck(resumeCard, rg);
+      if (rg) appendGateActions(actionHost, {decisionId: rg.decisionId ?? null, evidenceDigest: rg.evidenceDigest}, [
         {
-          label: stall ? tr('🔄 恢复并重试', '🔄 Resume and retry') : tr('🔄 显式恢复执行', '🔄 Resume Execution'),
+          label: legacyViewLimit ? tr('一键恢复', 'One-click resume') :
+            rg.independentPartsOnly === true ? tr('继续其他部件', 'Continue other parts') :
+            stall ? tr('🔄 恢复并重试', '🔄 Resume and retry') : tr('🔄 显式恢复执行', '🔄 Resume Execution'),
           variant: 'emerald',
-          onClick: () => submitTrustedDecision({option: 'resume', scope: 'resume'}),
+          onClick: () => {
+            // A status refresh can replace a pause card while a click is pending.
+            if (masterPlane.taskId !== taskId || masterPlane.revision !== revision || resumeGate()?.gateId !== gateId) return;
+            return submitTrustedDecision({option: 'resume', scope: 'resume'});
+          },
         },
         {
           label: tr('⏸ 保持暂停', '⏸ Keep Paused'),

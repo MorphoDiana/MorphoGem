@@ -68,7 +68,30 @@ function edge(value,size) {
   return Math.abs(scaled-nearest)<=Number.EPSILON*scaled?nearest:scaled;
 }
 
-export async function lockViewPixels(basePath,candidatePath,outputPath,boxes) {
+// A review box can straddle two slightly different silhouettes. Look for a
+// straight cut introduced by the paste: both neighbouring pixels are solid in
+// one source and clear in the other. Real edges in either image do not count.
+function cutsSilhouette(base,next,editable,width,height) {
+  const limit=Math.max(6,Math.ceil(Math.min(width,height)/160));
+  const columns=new Uint16Array(width);
+  const cut=(i,j)=>{
+    if (editable[i]===editable[j]) return false;
+    const a=i*4+3,b=j*4+3;
+    return (base[a]>=192 && base[b]>=192 && next[a]<=48 && next[b]<=48) ||
+      (next[a]>=192 && next[b]>=192 && base[a]<=48 && base[b]<=48);
+  };
+  for (let y=0;y<height;y++) {
+    let run=0;
+    for (let x=0,i=y*width;x<width;x++,i++) {
+      run=y && cut(i,i-width)?run+1:0;
+      columns[x]=x && cut(i,i-1)?columns[x]+1:0;
+      if (run>=limit || columns[x]>=limit) return true;
+    }
+  }
+  return false;
+}
+
+export async function lockViewPixels(basePath,candidatePath,outputPath,boxes,{auditRedraw=false}={}) {
   if (boxes!==undefined) validateBoxes(boxes);
   const candidate=await readViewPng(candidatePath);
   if (boxes===undefined) {
@@ -90,6 +113,12 @@ export async function lockViewPixels(basePath,candidatePath,outputPath,boxes) {
       if (same) pixels.set(candidate.rgba.subarray(start*4,end*4),start*4);
       else for (let x=left;x<right;x++) resizedPixel(candidate,x,y,width,height,pixels,4*(y*width+x));
     }
+  }
+  // Only automatic whole-view reviews may reuse the complete aligned proposal
+  // for this direction. Never widen an explicit user edit or a part sheet.
+  if (auditRedraw && same && cutsSilhouette(rgba,candidate.rgba,editable,width,height)) {
+    await fs.writeFile(outputPath,candidate.bytes,{flag:'wx'});
+    return outputPath;
   }
   await fs.writeFile(outputPath,encodeRgbaPng(width,height,pixels),{flag:'wx'});
   const verified=await readViewPng(outputPath);

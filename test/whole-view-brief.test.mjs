@@ -27,8 +27,8 @@ export async function generateImage(_,file,{effect}) {
   return {output,channel:'fixture'};
 }
 
-async function setup(t,camera=false) {
-  const module=new URL('../scripts/agent-studio-workers.mjs?brief-test='+camera,import.meta.url);
+async function setup(t,camera=false,acceptAfter=Infinity,sideReview=false) {
+  const module=new URL('../scripts/agent-studio-workers.mjs?brief-test='+uuid(),import.meta.url);
   let mocked=false;
   const hooks=registerHooks({resolve(id,ctx,next){
     if (ctx.parentURL!==module.href || id!=='./agent-image.mjs') return next(id,ctx);
@@ -47,7 +47,7 @@ async function setup(t,camera=false) {
   await writeFixtureCli(bin,async({prompt,call})=>{
     const {roles}=prompt;
     await call('worker_generate_views',{kind:'whole_views',roles,brief:'Cobalt paint '+process.pid,
-      ...(prompt.brief.includes('frontLayout') && {frontLayout:[{shape:'ellipse',bounds:[0,0,1,1],tone:3}]}),
+      ...(prompt.brief.includes('Supply frontLayout') && {frontLayout:[{shape:'ellipse',bounds:[0,0,1,1],tone:3}]}),
       ...Object.fromEntries(roles.map(role=>[role,'Axial '+role+' details.']))});
   },{builder:true,model:route.model,cli:route.id});
   let reviews=0;
@@ -58,7 +58,13 @@ async function setup(t,camera=false) {
       return {response:JSON.stringify({role:'audit',recommendation:'repair',summary:'check camera',
         defects:[{severity:'major',area:'alignment',issue:'[front] [camera] Downward tilt.',fix:'Level the camera.'}]})};
     }
-    if (reviews===6) return {response:JSON.stringify({role:'audit',recommendation:'accept',summary:'Matches.',defects:[]})};
+    if (sideReview && blocks.length>2 && reviews===0) {
+      reviews++;
+      return {response:JSON.stringify({role:'audit',recommendation:'repair',summary:'Match profiles.',
+        defects:['left','right'].map(role=>({severity:'major',area:'alignment',
+          issue:'['+role+'] [problem rail-height] Rail out of level.',fix:'Level the '+role+' rail.'}))})};
+    }
+    if (sideReview || reviews===acceptAfter) return {response:JSON.stringify({role:'audit',recommendation:'accept',summary:'Matches.',defects:[]})};
     return {response:JSON.stringify({role:'audit',recommendation:'repair',summary:'check mounts',
       defects:[{severity:'major',area:'alignment',issue:'[front] Misplaced hinge',fix:'Align hinge '+(++reviews)+'.'}]})};
   }};
@@ -88,48 +94,85 @@ async function setup(t,camera=false) {
       return s;
     }
     assert.equal(job.errorCode,'QUALITY_FAILED');
+    if (job.kind==='audit_only') return s;
     const file=path.join(dir,'refine-'+job.jobId,'image-front.json');
     const {prompt}=JSON.parse(await fs.readFile(file,'utf8'));
     return {file,prompt,used:s.meter.used};
   }
   await call('plan',{goal:'Assembly',wholeViews:'required',target:'whole_views',intent:'production',
-    proposedBom:{parts:[{id:'mount',name:'Mount',surfaceType:'hard_surface'}]},budget,bomConfirmation:'auto'});
+    proposedBom:{parts:[{id:'mount',name:sideReview?'Castle tower':'Mount',surfaceType:'hard_surface'}]},budget,bomConfirmation:'auto'});
   return {c,dir,projectId,taskId,advance,call,reviewCount:()=>reviews};
 }
 
 test('a live production retry reuses the verified Worker brief until its strategy changes',async t=>{
   const {advance,call,reviewCount}=await setup(t);
   const first=await advance();
-  assert.equal(first.used.modelRequests,5); // Worker, two images and two reviews
+  assert.equal(first.used.modelRequests,3); // Worker, one image and one review
   await fs.writeFile(first.file,JSON.stringify({prompt:'Untrusted replacement'}));
   const second=await advance();
-  assert.equal(second.used.modelRequests,9);
+  assert.equal(second.used.modelRequests,5);
   assert.equal(second.used.toolCalls,first.used.toolCalls+1); // scheduler advance only
-  assert.equal(reviewCount(),4);
+  assert.equal(reviewCount(),2);
   assert.ok(second.prompt.includes(first.prompt.match(/Cobalt paint \d+/)[0]));
   assert.match(second.prompt,/Axial front details/);
-  assert.match(second.prompt,/Align hinge 2/);
+  assert.match(second.prompt,/Align hinge 1/);
   assert.doesNotMatch(second.prompt,/Untrusted replacement/);
   await call('revise',{kind:'strategy',stage:'whole_views',reason:'Hinge alignment',brief:'Use the pivot centre.'});
   const third=await advance();
-  assert.equal(third.used.modelRequests,14);
-  assert.equal(reviewCount(),6);
+  assert.equal(third.used.modelRequests,8);
+  assert.equal(reviewCount(),3);
+  assert.match(third.prompt,/Align hinge 2/);
   assert.match(third.prompt,/Use the pivot centre/);
-  if (process.env.MG_AGENT_REAL==='1') {
+});
+
+test('the third render can reuse the revised Worker brief and still run a full independent audit',
+  {skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
+    const {advance,call}=await setup(t,false,2);
+    await advance();
+    await call('revise',{kind:'strategy',stage:'whole_views',reason:'Hinge alignment',brief:'Use the pivot centre.'});
+    await advance();
     const produced=await advance(false),id=produced.bindings['root:whole_views'];
     assert.equal(produced.audits[id],'missing');
-    assert.equal(produced.meter.used.modelRequests,20); // five images, one front check
+    assert.equal(produced.meter.used.modelRequests,12); // two prior rounds plus five images and one front check
+    assert.equal(produced.meter.used.attempts['root:whole_views'],3);
     const audited=await advance(false);
     assert.equal(audited.audits[id],'passed');
     assert.equal(audited.pendingDecision?.kind,'WHOLE_VIEWS_READY');
-  }
-});
+  });
+
+for (const change of [false,true])
+test('an audited side redraw requires independent review and '+(change?'rebuilds a changed brief':'reuses its pinned brief'),
+  {skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
+    const {advance,call,dir}=await setup(t,false,0,true);
+    const produced=await advance(false),id=produced.bindings['root:whole_views'];
+    const veto=await advance();
+    assert.equal(veto.audits[id],'failed');
+    if (change) await call('revise',{kind:'strategy',stage:'whole_views',reason:'Mount alignment',brief:'Use the pivot centre.'});
+    const repaired=await advance(false),newId=repaired.bindings['root:whole_views'];
+    assert.notEqual(newId,id);
+    assert.equal(repaired.audits[newId],'missing');
+    // A strategy change adds both the scheduler revision and another builder submission.
+    assert.equal(repaired.meter.used.toolCalls,veto.meter.used.toolCalls+(change?3:1));
+    const jobs=Object.values(repaired.operations).flatMap(op=>op.jobs);
+    const retry=jobs.find(j=>j.reuseViews?.id===id);
+    assert.equal(retry.auditRedraw,true);
+    const folder=path.join(dir,'refine-'+retry.jobId);
+    assert.deepEqual((await fs.readdir(folder)).filter(f=>f.startsWith('image-')).sort(),['image-left.json','image-right.json']);
+    for (const role of ['left','right']) {
+      const {prompt}=JSON.parse(await fs.readFile(path.join(folder,'image-'+role+'.json'),'utf8'));
+      assert.ok(prompt.includes('Level the '+role+' rail.'));
+      assert.equal(prompt.includes('Use the pivot centre.'),change);
+    }
+    const audited=await advance(false);
+    assert.equal(audited.audits[newId],'passed');
+    assert.equal(audited.pendingDecision.kind,'WHOLE_VIEWS_READY');
+  });
 
 test('two camera vetoes switch the CLI to a guided brief, while three failed rounds still pause',async t=>{
   const {c,dir,projectId,taskId,reviewCount}=await setup(t,true);
   const paused=await c.wake({},{maxTurns:0});
   assert.equal(paused.state,'PAUSED',JSON.stringify(paused.pendingReasons));
-  assert.equal(reviewCount(),6,JSON.stringify(paused.pendingReasons));
+  assert.equal(reviewCount(),3,JSON.stringify(paused.pendingReasons));
   const jobs=Object.values(paused.operations).flatMap(o=>o.jobs);
   assert.equal(jobs.length,3);
   assert.deepEqual(paused.reservations,{});
@@ -137,18 +180,18 @@ test('two camera vetoes switch the CLI to a guided brief, while three failed rou
     const folder=path.join(dir,'refine-'+job.jobId);
     const guided=job.reviewedDraft?.frontCameraFailures===2;
     assert.equal(job.frontCameraRetry===true,guided);
-    for (const suffix of ['','-v2']) {
-      const {references}=JSON.parse(await fs.readFile(path.join(folder,'image-front'+suffix+'.json')));
-      const guide='front-elevation'+suffix+'.png';
-      assert.deepEqual(references,guided?[guide,'ref0.png']:['ref0.png']);
-      if (guided) await fs.access(path.join(folder,guide));
-    }
+    const {references}=JSON.parse(await fs.readFile(path.join(folder,'image-front.json')));
+    assert.deepEqual(references,guided?['front-elevation.png','ref0.png']:['ref0.png']);
+    if (guided) await fs.access(path.join(folder,'front-elevation.png'));
+    await assert.rejects(fs.access(path.join(folder,'image-front-v2.json')),{code:'ENOENT'});
   }
-  assert.equal(jobs.filter(j=>j.frontCameraRetry).length,2);
+  assert.equal(jobs.filter(j=>j.frontCameraRetry).length,1);
   const ctx={projectId,taskId,epoch:paused.epoch,turnId:uuid(),role:'scheduler',trusted:true,source:'ui'};
   const {data}=await c.handle(ctx,{v:1,action:'status',args:{},projectId,taskId});
   assert.deepEqual(data.productionProgress.draftStall,{view:'front',attempts:3,issues:['alignment'],camera:true});
   assert.ok(data.resumeGate);
+  assert.ok(paused.pendingReasons.includes('NO_PROGRESS'));
+  assert.ok(!paused.pendingReasons.includes('BUDGET_EXHAUSTED'));
   assert.equal((await c.wake({},{maxTurns:0})).state,'PAUSED');
-  assert.equal(reviewCount(),6);
+  assert.equal(reviewCount(),3);
 });

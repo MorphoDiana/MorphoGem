@@ -195,6 +195,7 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   await assert.rejects(run({...limits,jobs:-1}),{code:'INVALID_REQUEST'});
   await assert.rejects(run({...limits,confirmEachStage:'false'}),{code:'INVALID_REQUEST'});
   await assert.rejects(run({...limits,continuous:'false'}),{code:'INVALID_REQUEST'});
+  await assert.rejects(run({...limits,tokenBudgetCheck:'false'}),{code:'INVALID_REQUEST'});
   for (const extra of [{imageUsd:2},{imageApiAuthorized:true},{imageUsd:2,imageApiAuthorized:false},
     {imageUsd:0.49,imageApiAuthorized:true},{imageUsd:1.001,imageApiAuthorized:true},
     {imageUsd:1,imageApiAuthorized:'true'},{imageUsd:1,imageApiAuthorized:true,usd:1000000}])
@@ -220,12 +221,15 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   assert.equal(s.meter.limit.maxTripoCalls,0);
   assert.ok(!s.meter.continuous);
   assert.deepEqual(await state(old.taskId),previous);
-  const staged=await state((await run({...limits,confirmEachStage:true,continuous:true})).taskId);
+  assert.notEqual(s.meter.tokenBudgetCheck,false);
+  const staged=await state((await run({...limits,confirmEachStage:true,continuous:true,tokenBudgetCheck:false})).taskId);
+  assert.equal(staged.meter.tokenBudgetCheck,false);
   assert.equal(staged.meter.continuous,true);
   assert.equal(staged.policy.confirmEachStage,true);
   assert.equal(staged.policy.deliveryAuthorized,false);
   assert.equal(staged.settings.localModelingOnly,true);
   const images=await state((await run({...limits,imageApiAuthorized:true,imageUsd:2.50})).taskId);
+  assert.notEqual(images.meter.tokenBudgetCheck,false);
   assert.deepEqual(images.meter.imageApi,{limitMicros:2500000,usedMicros:0,reservedMicros:0});
   assert.equal(images.meter.limit.maxCostMicros,0);
   assert.equal(images.policy.feeAuthorized,false);

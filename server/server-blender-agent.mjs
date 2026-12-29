@@ -15,11 +15,11 @@ import {buildAgentAsset,buildUnifiedParts} from '../scripts/agent-projection.mjs
 import {bomPartGeometry} from '../scripts/agent-artifacts.mjs';
 import {prepareBranch, refinementSpec, refinementProgress} from '../scripts/agent-refinement.mjs';
 import {productionSettings,wholeViewOrder} from '../public/production-budget.mjs';
-import {resolveActiveBinding,resolveEffectiveBom,resolveEffectiveViews,boundHead,assertBindingProof,allMeshStages,tripoStages,readManifest,resolveRoute,artifactStages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,modelStages,orderedStages,readReceipt,uuid,verifyJoin,verifyAssemblyMirrorConsistency} from '../scripts/agent-route.mjs';
+import {resolveActiveBinding,resolveEffectiveBom,resolveEffectiveViews,boundHead,assertBindingProof,assertLocalClaySource,allMeshStages,tripoStages,readManifest,resolveRoute,artifactStages,MAX_LINEAGE_NODES,MAX_TOTAL_LINEAGE_NODES,modelStages,orderedStages,readReceipt,uuid,verifyJoin,verifyAssemblyMirrorConsistency} from '../scripts/agent-route.mjs';
 import {digest,guard} from '../scripts/master-schema.mjs';
 import {auditCheckpoint} from '../scripts/agent-studio-workers.mjs';
 import {wholeGatePassed,reviewedDraft} from '../scripts/whole-view-sequence.mjs';
-import {stageKey,stageAttempts,detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
+import {stageKey,detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
 import {validateCommittedGateSchema,computeGateTrustedHashAndDigestsFromDisk,stageAuditStatus,resolveCheckpointGateKey,effectiveAsset,qualityIssue,qualityMessage,qualityPrompt,savePolicy,stageBudget} from '../scripts/agent-quality.mjs';
 
 import {projectSettings} from '../public/agent-model-settings.mjs';
@@ -302,6 +302,24 @@ export async function agentWorkspace(projectPath,{initialize=false}={}) {
 }
 
 const bound=boundHead;
+// Only use ledger-bound views from this route. Derived mirrors already
+// depend on the reviewed source mesh and have their own handedness checks.
+export function pendingViewChecks(s,partId,stage) {
+  if (!['clay','coloring','tripo_mesh','tripo_retexture'].includes(stage) ||
+      s.bom.parts.find(p=>p.id===partId)?.mirrorOf) return [];
+  const sources=[bound(s,partId,'part_views')];
+  if (s.plan.wholeViews==='required') sources.push(bound(s,null,'whole_views'));
+  return sources.flatMap(h=>{
+    const checks=h && s.details?.[h.id]?.quality?.deferredViews;
+    if (!checks?.length) return [];
+    const auditRef=s.auditRefs?.[h.id];
+    guard(h.passed && s.audits[h.id]==='passed' && auditRef,'AUDIT_INVALID');
+    return checks.filter(({area})=>stage==='tripo_mesh' ||
+      (stage==='clay'?area!=='color':area==='color')).map(check=>({
+        ...check,scope:h.stage,sourceId:h.id,auditRef,
+      }));
+  });
+}
 const parts=s=>s.plan.partIds.map(partId=>({partId,headId:bound(s,partId,s.plan.routes[partId].at(-1))?.id}));
 const gateFor=async(dir,rec,crossBom,requiredWholeRoles)=>{
   const visual=['whole_views','part_views'].includes(rec.stage);
@@ -382,6 +400,16 @@ export async function readBoundCheckpoint(s,h,{dir,allowMissing=false}) {
   const gate=await gateFor(dir,r,base!==s.activeBomId,s.policy?.requiredWholeRoles);
   const policy=s.inherited?.includes(r.id)?s.parentPolicyDigest:s.policyDigest;
   const q=await stageAuditStatus(dir,r,s.settings,policy,gate,s.auditRefs?.[r.id]);
+  // Check the projection of a pinned review into the task ledger, including
+  // after reload. During the initial audit the host has yet to pin its digest.
+  if (s.auditRefs?.[r.id] && ['whole_views','part_views'].includes(r.stage) && q.passed)
+    guard(isDeepStrictEqual(q.deferredViews,s.details?.[r.id]?.quality?.deferredViews),'AUDIT_INVALID');
+  if (q.passed && allMeshStages.includes(r.stage)) {
+    const expected=pendingViewChecks(s,part,r.stage);
+    guard(expected.length ? q.viewReview?.sources===digest(expected) &&
+      q.viewReview.results?.length===expected.length && q.viewReview.results.every(v=>v==='clear' || v==='minor')
+      : !q.viewReview,'AUDIT_INVALID');
+  }
   if (!allowMissing) guard(q.passed,q.missingAudit?'AUDIT_MISSING':'QUALITY_FAILED');
   return {a,r,q,gate};
 }
@@ -433,6 +461,12 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
     if (edit.viewEdit) {
       guard(q.auditRef && q.auditRef===s.auditRefs?.[h.id],'AUDIT_INVALID');
       guard(edit.roles.every(role=>r.images[role]),'INVALID_REQUEST');
+      // A scheduler can propose a typed edit on its repair turn. Normalize
+      // it before queueing so the same scope survives a restart.
+      if (automaticRepair) {
+        edit.viewEdit={redrawViews:edit.viewEdit.redrawViews};
+        edit.auditRedraw=true;
+      }
       if (automaticRepair && q.hardVeto && q.repairs?.length)
         guard(coversReview(edit.viewEdit,q.repairs),'CONSTRAINT_CONFLICT','viewEdit.redrawViews');
     }
@@ -476,6 +510,8 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
       const ctx=context(s);
       await validateOne(ctx,s.heads[s.activeBomId]);
       for (const k of j.dependencies) await validateOne(ctx,s.heads[s.bindings[k]]);
+      const checks=pendingViewChecks(s,j.partId,j.stage);
+      if (checks.length) j.viewChecks=checks;
       if (j.kind==='produce' && j.partId) {
         const refs=await resolveEffectiveViews(ctx,j.partId,j.stage);
         j.viewId=refs.views?.id??null;
@@ -499,8 +535,6 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
         const whole=j.stage==='whole_views';
         const current=bound(s,j.partId,j.stage);
         const prior=edit?s.heads[edit.baseId]:current;
-        const {limit,used}=stageAttempts(s,j);
-        if (whole) j.viewRepairLimit=limit-used>1?1:0;
         const partial=whole && !edit && await reviewedDraft(dirFor(s),s,j);
         if (whole && (s.operations[j.operationId]?.reviewRetry || s.operations[j.operationId]?.imageRetry))
           guard(partial?.images?.front && !partial.defects.length,'AUDIT_INVALID');
@@ -518,8 +552,7 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
             const roles=whole?j.roles:['front','left','right','back'];
             if (roles.every(role=>a.images[role])) {
               j.viewEdit=edit?.viewEdit??editFromReview(q.repairs,roles);
-              if (!edit && !s.forkScope) j.auditRedraw=true;
-              else if (whole) j.viewRepairLimit=0;
+              if ((!edit || edit.auditRedraw) && !s.forkScope) j.auditRedraw=true;
             } else guard(!edit && whole,'LINEAGE_INVALID');
             // Keep the original lock even when a revised draft failed.
             // Only that latest draft's verified feedback may refine the brief.
@@ -570,6 +603,8 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
           ...(r.stage==='material' && r.materialSettings && {materialSettings:materialOverrides(r.materialSettings,'ARTIFACT_CORRUPT')})},
         lineage:r.parents??[],quality:{passed:q.passed,score:q.score??null,hardVeto:!!q.hardVeto,
           ...(q.scores && {scores:q.scores}),
+          ...(q.deferredViews && {deferredViews:q.deferredViews}),
+          ...(q.viewReview && {viewReview:q.viewReview}),
           ...(q.issues?.length && {issues:q.issues}),
           ...(q.repairs?.length && q.issues?.every(area=>q.repairs.some(r=>r.area===area)) &&
             {repairViews:[...new Set(q.repairs.map(r=>r.role))]}),
@@ -627,14 +662,19 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
   async function previewAsset(s,head) {
     const ctx=context(s);
     if (!head.hardVeto) return (await validateOne(ctx,head,true)).asset;
-    // A vetoed view or render can explain a repair, but must never resolve as a
-    // production dependency. Verify its binding, parents and pinned review
-    // independently and expose only the signed preview images.
+    // Vetoed renders are repair evidence only. Never resolve them as production inputs.
     const h=s.heads[head.id];
     guard(h?.hardVeto && !h.passed && !h.pendingStages?.length && !h.needsReview &&
       ['whole_views','part_design','part_views','clay','coloring','material'].includes(h.stage) &&
-      s.audits[h.id]==='failed' &&
-      s.auditRefs?.[h.id] && bound(s,h.partId,h.stage)?.id===h.id,'LINEAGE_INVALID');
+      s.audits[h.id]==='failed' && bound(s,h.partId,h.stage)?.id===h.id,'LINEAGE_INVALID');
+    if (h.stage==='clay' && !s.auditRefs?.[h.id] && !s.bindingProofs?.[h.id]) {
+      const {a,r,q}=await read(s,h,{allowMissing:true});
+      guard(q.localClayVeto && q.hardVeto && !q.auditRef,'AUDIT_INVALID');
+      assertLocalClaySource(s,h,r);
+      await resolveActiveBinding(ctx,h.partId,'part_views');
+      return a;
+    }
+    guard(s.auditRefs?.[h.id],'LINEAGE_INVALID');
     await resolveEffectiveBom(ctx,h.id);
     for (const [part,stage] of assertBindingProof(s,h).refs) await resolveActiveBinding(ctx,part,stage);
     const {a,q}=await read(s,h,{allowMissing:true});

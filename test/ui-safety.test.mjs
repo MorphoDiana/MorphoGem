@@ -137,6 +137,98 @@ test('a stage limit without a resume gate explains the last failed view and keep
   }
 });
 
+test('one-click recovery requires the live legacy view gate and preserves task and token settings', async () => {
+  for (const locale of ['en','zh-CN']) for (const stage of ['whole_views','part_views']) {
+    const {ui,ctx,$,emit}=consoleFixture(undefined,{},locale);
+    const en=locale==='en', part=stage==='part_views';
+    const plane=ui.getMasterPlaneState(), host=$('#agyMilestoneHost');
+    const decisionId='55555555-5555-4555-8555-555555555555', evidenceDigest='a'.repeat(64);
+    const gate={kind:'resume',legacyViewLimit:true,gateId:'44444444-4444-4444-8444-444444444444',decisionId,evidenceDigest};
+    const pendingReasons=['QUALITY_FAILED','BUDGET_EXHAUSTED'];
+    const decision={kind:'BATCH_EXCEPTION',decisionId,evidenceDigest,reasons:pendingReasons};
+    const data={state:'PAUSED',automaticProduction:true,budget:{tokenBudgetCheck:false},budgetIssue:'stage',decision,
+      stageBudget:{stage,kind:'produce',partId:part?'keep':null,used:5,limit:5,lastError:'QUALITY_FAILED'},
+      pendingReasons,resumeGate:gate};
+    Object.assign(plane,{taskId:'old-task',revision:19,data,milestone:decision});
+    const posted=[];
+    ctx.fetch=async(url,options)=>{
+      if (url==='/api/master/event') {
+        posted.push(JSON.parse(options.body));
+        return Response.json({ok:true});
+      }
+      return Response.json({ok:true,taskId:'old-task',seq:69,revision:20,data:{state:'RUNNING',automaticProduction:true}});
+    };
+    const render=()=>emit({event:'session-state',session:{taskId:'old-task',logs:[{kind:'error',text:'BUDGET_EXHAUSTED'}]}});
+    const text=node=>[node.textContent,...node.children.map(text)].join(' ');
+    const resume=()=>host.children.at(-1).children[0].children.at(-1).children[0];
+    const token=()=>host.children.at(-1).children.flatMap(row=>row.children).find(el=>el.name==='tokenBudgetCheck');
+    render();
+    assert.match(text(host),part?/keep/:en?/Whole Views/:/整机多视图/);
+    assert.match(text(host),en?/keep this project and its views.*repairs and review/:/保留当前工程和已有视图.*继续返修并复审/);
+    assert.doesNotMatch(text(host)+text($('#agyLogViewport')),/No attempts left|次数已用完|新建任务|start a new task/i);
+    assert.equal(resume().textContent,en?'One-click resume':'一键恢复');
+    assert.equal(resume().disabled,false);
+    const old=resume();
+    gate.gateId='66666666-6666-4666-8666-666666666666';
+    render();
+    await old.onclick();
+    assert.equal(token().checked,false);
+    if (part) {
+      token().checked=true;
+      token().onchange();
+    }
+    render();
+    assert.equal(token().checked,part);
+    assert.equal(posted.length,0);
+    const button=resume();
+    const request=button.onclick();
+    assert.equal(resume().disabled,true);
+    await button.onclick();
+    await request;
+    assert.deepEqual(posted,[{type:'UserDecision',taskId:'old-task',gateId:gate.gateId,decisionId,evidenceDigest,
+      revision:19,option:'resume',scope:'resume',...(part && {tokenBudgetCheck:true})}]);
+    assert.equal(plane.data.state,'RUNNING');
+  }
+});
+
+test('the view production limit stays visible with continuous mode and has no retry action', async () => {
+  for (const locale of ['en','zh-CN']) {
+    const en = locale === 'en', messages = [];
+    const {ui, $, emit} = consoleFixture(undefined,{toast:text=>messages.push(text)},locale);
+    const plane=ui.getMasterPlaneState(), host=$('#agyMilestoneHost');
+    const content = node => [node.textContent,...node.children.map(content)].join(' ');
+    for (const [stage,continuous] of [['whole_views',true],['part_views',true],['part_views',false]]) {
+      const part=stage==='part_views';
+      const reasons=['NO_PROGRESS','BUDGET_EXHAUSTED'];
+      const decision={decisionId:'d',kind:'STALE',reasons,evidence:{stale:2,
+        ...(part?{partViewStalls:['branchA','<script>']}:{wholeViewStall:true})}};
+      const data={state:'PAUSED',decision,pendingReasons:reasons,budget:{continuous},budgetIssue:'stage',
+        stageBudget:{stage,kind:'produce',partId:part?'branchA':null,used:3,limit:3,viewRoundsExhausted:true},
+        resumeGate:{kind:'resume',gateId:'44444444-4444-4444-8444-444444444444',decisionId:'d'}};
+      Object.assign(plane,{taskId:'task',data,milestone:decision});
+      emit({event:'session-state',session:{stage:'master',taskId:'task',logs:[{kind:'error',text:'BUDGET_EXHAUSTED'}]}});
+      const summary=content(host);
+      assert.match(summary,en?/3-round view limit.*cannot add rounds/:/已达视图制作上限（3 轮）.*不会增加轮数/);
+      assert.match(summary,part?/branchA/:en?/Whole Views/:/整机多视图/);
+      assert.doesNotMatch(summary,/script|Resume Execution|Resume and retry|No limit on production|显式恢复执行|恢复并重试|不限制作次数|4 stalled attempts|4 次无有效进展/);
+      $('#agyFollowupInput').value='keep notes';
+      await $('#agyFollowupForm').onsubmit({preventDefault:noop});
+      assert.equal($('#agyFollowupInput').value,'keep notes');
+      assert.match(messages.at(-1),en?/3-round view limit/:/视图制作上限/);
+      data.resumeGate.independentPartsOnly=true;
+      emit({event:'session-state',session:{stage:'master',taskId:'task',logs:[]}});
+      const otherParts=en?'Continue other parts':'继续其他部件';
+      assert.equal(content(host).includes(otherParts),part);
+      if (part) {
+        const button=host.children.at(-1).children.at(-1).children[0];
+        assert.equal(button.textContent,otherParts);
+        assert.equal(button.disabled,false);
+        assert.match(content(host),en?/will not be redrawn/:/不会重画/);
+      }
+    }
+  }
+});
+
 test('the current batch distinguishes image route failures without displaying raw diagnostics', () => {
   for (const locale of ['en','zh-CN']) {
     const {ui,$,emit}=consoleFixture(undefined,{},locale);
@@ -201,7 +293,7 @@ test('continuous chat and automatic runs show usage, cost and Tripo caps without
       const usage = content($('#agyMasterTelemetryBar'));
       assert.match(usage,en ? /Parallel parts or whole-model views up to 3.*Images incl. review inputs 13/ :
         /部件或整机视图并发上限 3.*图像（含审核输入） 13/);
-      assert.match(usage,en ? /No limit on production attempts or runtime.*Jobs used 17.*Requests used 18/ : /不限制作次数和运行时间.*已用作业 17.*已用请求 18/);
+      assert.match(usage,en ? /No limit on production attempts or runtime.*same issue in the same view.*Jobs used 17.*Requests used 18/ : /不限制作次数和运行时间.*同一视图同一问题.*已用作业 17.*已用请求 18/);
       assert.match(usage,/Tripo 2 \(\+1\)\/6.*\$1\.00 \(\+\$0\.5000\)\/\$4\.00/);
       assert.doesNotMatch(usage,/Jobs left|Images left|剩余作业|图像余量|\/10\b|\/4\b/);
     }
@@ -217,6 +309,60 @@ test('continuous chat and automatic runs show usage, cost and Tripo caps without
     render();
     assert.match(content(host),en ? /Target images 10.*2×2 sheet.*four target views.*one request/ : /目标图 10.*一次请求生成 2×2 联图，计 4 张目标图/);
     assert.match(content(host),en ? /30 \/ 1.*exceeds available jobs/ : /30 \/ 1.*预计作业超过/);
+  }
+});
+
+test('automatic builds show the active CLI token check and bind resume edits to one gate', async () => {
+  for (const locale of ['en','zh-CN']) {
+    const {ui,$,ctx,emit} = consoleFixture(undefined, {}, locale);
+    const plane=ui.getMasterPlaneState(), host=$('#agyMilestoneHost'), telemetry=$('#agyMasterTelemetryBar');
+    const gate={kind:'resume',gateId:'44444444-4444-4444-8444-444444444444',decisionId:null,evidenceDigest:'a'.repeat(64)};
+    const data={state:'PAUSED',automaticProduction:true,budget:{continuous:true},budgetIssue:'job',
+      pendingReasons:['BUDGET_EXHAUSTED'],resumeGate:gate};
+    Object.assign(plane,{taskId:'task',revision:7,data});
+    const render=()=>emit({event:'session-state',session:{taskId:'task',logs:[]}});
+    const card=()=>host.children.at(-1);
+    const input=()=>card().children.flatMap(row=>row.children).find(el=>el.name==='tokenBudgetCheck');
+    const toggle=()=>{const el=input();el.checked=!el.checked;el.onchange();};
+    const posted=[];
+    ctx.fetch=async(url,options)=>{
+      if(url==='/api/master/event'){
+        const body=JSON.parse(options.body);
+        posted.push(body);
+        if (body.tokenBudgetCheck!==undefined) data.budget.tokenBudgetCheck=body.tokenBudgetCheck;
+        return Response.json({ok:true});
+      }
+      return Response.json({ok:true,taskId:'task',seq:8,revision:8,data:{...data,state:'RUNNING',resumeGate:null}});
+    };
+    render();
+    assert.equal(input().checked,true);
+    toggle();
+    render();
+    assert.equal(input().checked,false);
+    assert.equal(data.budget.tokenBudgetCheck,undefined,'the draft leaves the ledger display unchanged');
+    assert.equal(posted.length,0);
+    await card().children.at(-1).children[0].onclick();
+    assert.deepEqual(posted[0],{type:'UserDecision',taskId:'task',gateId:gate.gateId,evidenceDigest:gate.evidenceDigest,
+      decisionId:null,revision:7,option:'resume',scope:'resume',tokenBudgetCheck:false});
+    const off=locale==='en'?/CLI per-job token budget check off/:/CLI 单任务 Token 预算检测已关闭/;
+    assert.ok(telemetry.children.some(el=>off.test(el.textContent)&&el.className.includes('warn')));
+    plane.data=data;
+    gate.gateId='55555555-5555-4555-8555-555555555555';
+    render();
+    assert.equal(input().checked,false);
+    toggle();
+    gate.gateId='66666666-6666-4666-8666-666666666666';
+    render();
+    assert.equal(input().checked,false,'a pending edit cannot cross resume gates');
+    toggle();
+    await card().children.at(-1).children[0].onclick();
+    assert.equal(posted[1].tokenBudgetCheck,true);
+    assert.ok(telemetry.children.every(el=>!off.test(el.textContent)));
+    plane.data=data;
+    gate.gateId='77777777-7777-4777-8777-777777777777';
+    render();
+    await card().children.at(-1).children[0].onclick();
+    assert.ok(!('tokenBudgetCheck' in posted[2]),'omit an unchanged setting');
   }
 });
 
@@ -291,8 +437,8 @@ test('repeated draft rejections show one localized pause card and resume through
     render();
     assert.equal(host.children.length,1);
     const summary = content(host);
-    assert.match(summary,en ? /Automatic retries paused.*Front view drafts.*3 consecutive rounds.*Incorrect camera or orientation.*Misaligned views.*Resume and retry/ :
-      /已暂停自动重试.*正视图草稿连续 3 轮未通过审核.*视角或朝向不符.*视图未对齐.*恢复并重试/);
+    assert.match(summary,en ? /Automatic retries paused.*Front view drafts.*same issue was reported 3 times.*Incorrect camera or orientation.*Misaligned views.*Resume and retry/ :
+      /已暂停自动重试.*正视图草稿仍未通过审核，同一问题已累计出现 3 次.*视角或朝向不符.*视图未对齐.*恢复并重试/);
     assert.equal(summary.match(/Incorrect camera or orientation|视角或朝向不符/g).length,1);
     assert.doesNotMatch(summary,/QUALITY_FAILED|NO_PROGRESS|BATCH_EXCEPTION|BUDGET|5\/5|attempts left|次数已用完|<bad>|constructor/);
     const guide = /orthographic guide|正投影辅助图/;
@@ -307,8 +453,8 @@ test('repeated draft rejections show one localized pause card and resume through
     assert.equal(host.children.length,1);
     const cameraSummary = content(host);
     assert.match(cameraSummary,en ?
-      /3 consecutive rounds.*Incorrect camera angle for the whole model.*Misaligned views.*redraws the front view.*original artwork.*locally generated orthographic guide.*still requires review.*original budget.*Resume and retry/ :
-      /连续 3 轮未通过审核.*整体相机角度错误.*视图未对齐.*原画和本地正投影辅助图重画正视图.*仍需审核.*重试按原预算计费.*恢复并重试/);
+      /same issue was reported 3 times.*Incorrect camera angle for the whole model.*Misaligned views.*redraws the front view.*original artwork.*locally generated orthographic guide.*still requires review.*original budget.*Resume and retry/ :
+      /同一问题已累计出现 3 次.*整体相机角度错误.*视图未对齐.*原画和本地正投影辅助图重画正视图.*仍需审核.*重试按原预算计费.*恢复并重试/);
     assert.doesNotMatch(cameraSummary,/Incorrect camera or orientation|视角或朝向不符|<bad>|constructor/);
     const posted = [];
     ctx.fetch = async (url,options) => {
@@ -372,12 +518,27 @@ test('automatic banner uses running stages and processed image requests independ
     Object.assign(data.productionProgress,{activeReviews:0,activeImages:4});
     render();
     assert.match(banner.textContent,en ? /Image requests in progress 4/ : /正在处理 4 个生图请求/);
+    data.productionProgress.imageActivity=[
+      {route:'gemini_image',view:'left',seconds:8},{route:'gemini_image',view:'top',seconds:18},
+      {route:'codex',view:'right',seconds:6},{route:'<script>',view:'back',seconds:1}];
+    render();
+    assert.match(banner.textContent,en?/Gemini API Left view \/ Top view 18s.*Codex CLI Right view 6s/:
+      /Gemini API 左视图 \/ 俯视图 18 秒.*Codex CLI 右视图 6 秒/);
+    assert.doesNotMatch(banner.textContent,/script/);
     data.productionProgress={stages:Array(8).fill({stage:'part_views',kind:'audit_only'}),imageRequests:5};
     render();
     assert.match(banner.textContent,en ? /Part Views review.*Image requests processed 5/ : /单件正交图审核.*已处理 5 次生图请求/);
     assert.equal(banner.textContent.match(/Part Views|单件正交图/g).length,1);
     assert.match(banner.textContent,en ? /8 jobs running/ : /8 个作业并行/);
     assert.doesNotMatch(banner.textContent,/generated|已出图|87|120/i);
+    data.productionProgress={stages:[{stage:'clay',kind:'produce',partId:'independent'}]};
+    data.blockedStages=['base','base','wing','<script>'].map(partId=>({stage:'part_views',partId,code:'NO_PROGRESS'}));
+    render();
+    assert.match(banner.textContent,en?/Clay.*Part views on hold base \/ wing/:/白模.*待处理的部件视图 base \/ wing/);
+    assert.doesNotMatch(banner.textContent,/script|base \/ base/);
+    data.productionProgress.stages=[{stage:'clay',kind:'audit_only',viewChecks:2},{stage:'clay',kind:'produce',viewChecks:1}];
+    render();
+    assert.match(banner.textContent,en?/Checking 2 deferred view issues/:/正在复核 2 项视图疑点/);
     data.state='DECISION';
     data.blockedStages=[{stage:'part_views'},{stage:'part_views'}];
     data.productionProgress={stages:[],reviewingFailure:true,imageRequests:5};

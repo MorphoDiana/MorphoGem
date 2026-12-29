@@ -18,10 +18,11 @@ export function productionSettings(settings,localOnly) {
 }
 
 export function productionBudget(values) {
-  const {jobs,minutes,usd,tripo}=values ?? {};
+  const {jobs,minutes,usd,tripo,tokenBudgetCheck}=values ?? {};
   const images=imageBudgetMicros(values??{});
   const integer=(n,min,max)=>Number.isSafeInteger(n) && n>=min && n<=max;
-  if (!integer(jobs,1,4096) || !integer(minutes,1,1440) || !integer(tripo,0,4096) ||
+  if ((tokenBudgetCheck!==undefined && typeof tokenBudgetCheck!=='boolean') ||
+      !integer(jobs,1,4096) || !integer(minutes,1,1440) || !integer(tripo,0,4096) ||
       !Number.isFinite(usd) || usd<0 || usd>1000000 || Math.round(usd*100)/100!==usd ||
       images===null || Math.round(usd*1e6)+images>1e12) return null;
   return {

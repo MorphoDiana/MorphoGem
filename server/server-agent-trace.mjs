@@ -9,10 +9,11 @@ import {
   createQualityCache,
   parseJsonWithBom,
   resolveQuality,
+  stageAuditStatus,
   validateCommittedGateSchema,
 } from '../scripts/agent-quality.mjs';
 import {guard} from '../scripts/master-schema.mjs';
-import {allMeshStages,tripoStages,assertBindingProof,boundHead} from '../scripts/agent-route.mjs';
+import {allMeshStages,tripoStages,assertBindingProof,assertLocalClaySource,boundHead} from '../scripts/agent-route.mjs';
 import {isRolledBackCheckpoint,readRolledBackSet} from '../scripts/agent-artifacts.mjs';
 import {modelSettings,normalizeTopologyStats,topologies} from '../public/agent-model-settings.mjs';
 
@@ -461,10 +462,14 @@ async function traceIndex(dir,liveSettings,windowed,ctx) {
   if (!entries) return {selectedId: '', steps};
   for await (const entry of entries) {
     const id = entry.name, inspection = INSPECTION.test(id);
+    let localDraft;
     if (state) {
       const h=state.heads[id];
       if (!h) continue;
-      if (h.stage!=='bom' && boundHead(state,h.partId,h.stage)?.id===id) assertBindingProof(state,h);
+      if (h.stage!=='bom' && boundHead(state,h.partId,h.stage)?.id===id) {
+        if (windowed && h.stage==='clay' && h.hardVeto && !state.bindingProofs?.[id]) localDraft=h;
+        else assertBindingProof(state,h);
+      }
     }
     if (!entry.isDirectory() || (!uuid(id) && !inspection)) continue;
     if (rolledBack ? rolledBack.has(id) : await isRolledBackCheckpoint(dir, id)) continue;
@@ -474,6 +479,18 @@ async function traceIndex(dir,liveSettings,windowed,ctx) {
     // metadata; never infer their source from today's selection or references.
     const {value,mtime} = await json(folder,inspection ? 'part_review.json' : 'receipt.json',inspection ? 4*MB : MB);
     if (inspection ? !Array.isArray(value?.parts) : value?.id !== id) continue;
+    // A local rejection may be shown in the progress graph only. Verify its
+    // receipt without opening the mesh. A bad draft cannot erase sibling rows.
+    if (localDraft) {
+      try {
+        assertLocalClaySource(state,localDraft,value);
+        const q=await stageAuditStatus(dir,value,state.settings,state.policyDigest);
+        if (!q.localClayVeto) continue;
+      } catch (error) {
+        if (['LINEAGE_INVALID','AUDIT_INVALID'].includes(error.code)) continue;
+        throw error;
+      }
+    }
     let r = value;
     if (inspection) {
       const {value:meta} = await json(folder,'inspection.json');
@@ -497,7 +514,7 @@ async function traceIndex(dir,liveSettings,windowed,ctx) {
       flatExtrusionVeto:r.flatExtrusionVeto===true || r.quality?.flatExtrusionVeto===true,
       referenceHullVeto:r.referenceHullVeto===true || r.quality?.referenceHullVeto===true,
       rawQuality:r.quality && typeof r.quality === 'object' ? r.quality : undefined,
-      summary:text(r.summary),bom,readOnly:inspection || tripoStages.includes(r.stage) || r.stage==='final' || r.stage==='lowpoly' || Boolean(uuid(r.mirroredFrom)),
+      summary:text(r.summary),bom,readOnly:!!localDraft || inspection || tripoStages.includes(r.stage) || r.stage==='final' || r.stage==='lowpoly' || Boolean(uuid(r.mirroredFrom)),
       inspectionId:r.stage==='final' && INSPECTION.test(r.inspectionId||'') ? r.inspectionId : undefined,
       quality:r.quality && ['clay','coloring','material'].includes(r.stage) ? {
         target:number(r.quality.target),attempt:number(r.quality.attempt),limit:number(r.quality.limit),

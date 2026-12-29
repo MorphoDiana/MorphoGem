@@ -165,9 +165,9 @@ export function decodePngToRgba(buf) {
   return {width, height, rgba};
 }
 
-async function runPythonHelper(args) {
+async function runPythonHelper(args,signal) {
   try {
-    const {stdout} = await runVisionScript('prepare_guides', args);
+    const {stdout} = await runVisionScript('prepare_guides', args, {signal});
     return JSON.parse(stdout.trim().split(/\r?\n/).at(-1));
   } catch (error) {
     // The standalone 2D PNG path works without a Blender installation.
@@ -379,6 +379,8 @@ export async function generateBboxLocatorAndCrop({
   label = 'TARGET',
   size = 512,
   pad = 0.12,
+  palette = false,
+  signal,
 } = {}) {
   if (!sourcePath) return {locatorPath: null, cropPath: null};
   const args = ['bbox-guide', '--source', sourcePath, '--size', String(size), '--pad', String(pad), '--label', String(label || 'TARGET')];
@@ -387,11 +389,13 @@ export async function generateBboxLocatorAndCrop({
   }
   if (outCropPath) args.push('--out-crop', outCropPath);
   if (outLocatorPath) args.push('--out-locator', outLocatorPath);
-  const ok = await runPythonHelper(args);
+  if (palette) args.push('--palette');
+  const ok = await runPythonHelper(args,signal);
   if (ok) {
     return {
       locatorPath: outLocatorPath || null,
       cropPath: outCropPath || null,
+      ...(palette && {palette:ok.palette}),
     };
   }
 

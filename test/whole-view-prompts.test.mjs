@@ -29,6 +29,11 @@ test('the same complete assembly and mirror placements reach each camera without
     ['bottom','1.333',[2,3,-1],[-2,3,-1]],
   ]) {
     const text=wholePrompt({source,role});
+    assert.match(text,/visible count in one image is not a total/);
+    const axes={front:'+X right, +Z up',back:'-X right, +Z up',left:'+Y right, +Z up',right:'-Y right, +Z up',
+      top:'+X right, +Y up',bottom:'+X right, -Y up'};
+    assert.ok(text.includes('Map each mount to '+axes[role]));
+    assert.ok(text.includes(['top','bottom'].includes(role)?'Locate supports by their XY centres':'far-side fitting behind the near rim'));
     assert.deepEqual(structure(text),data);
     assert.ok(text.includes('width / height '+aspect));
     assert.equal(text.match(/camera at /g).length,1);
@@ -44,6 +49,7 @@ test('the same complete assembly and mirror placements reach each camera without
     if (role==='top'||role==='bottom') {
       assert.match(text,/Exactly vertical/);
       assert.doesNotMatch(text,/eye-level/);
+      if (role==='top') assert.match(text,/pivot to its tip.*forward extension projects toward the bottom/);
     } else assert.match(text,/eye-level.*Zero downward or upward tilt/);
   }
   assert.deepEqual(source,original);
@@ -161,6 +167,26 @@ test('edit the matching draft while keeping the camera, assembly and targeted fi
   assert.deepEqual(structure(text),structure(wholeStructure(source)));
   assert.throws(()=>wholePrompt({...input,feedback:undefined}),{code:'INVALID_REQUEST'});
   assert.throws(()=>wholePrompt({...input,references:['artwork','draft','left']}),{code:'INVALID_REQUEST'});
+});
+
+test('automatic correction locates a missing mount without carrying over the rejected component count',()=>{
+  const repair=wholePrompt({source,role:'top',auditRedraw:true,references:['artwork','front','back','right','draft'],
+    identity:'Only three exposed corner turrets.',description:'Rear corner is empty.',feedback:[
+      {role:'top',area:'silhouette',box:[.145,.125,.285,.265],issue:'[top] Rear corner missing.',fix:'Restore the rear corner turret.'}]});
+  assert.match(repair,/Restore the rear corner turret/);
+  assert.match(repair,/21\.5% from left, 19\.5% from top of draft/);
+  assert.doesNotMatch(repair,/Only three|Rear corner is empty|pixels inside/);
+});
+
+test('a Chinese mast and dish description keeps both projection constraints even on a single-feature repair',()=>{
+  const tower={...source,parts:[{id:'tower',name:'塔顶阵列',description:'倾斜厚切角方板，独立斜翼板。后方另立格构桅杆、碟盘及中心支杆。'}]};
+  for (const fix of ['Shorten the panel.','Project the mast vertically.']) {
+    const text=wholePrompt({source:tower,role:'top',references:['plan','artwork','front','left'],auditRedraw:true,
+      feedback:[{role:'top',area:'orientation',issue:'[top] Incorrect projection.',fix}]});
+    assert.match(text,/Compress each inclined face/);
+    assert.match(text,/Upright masts project to their caps/);
+    assert.ok(text.includes(fix));
+  }
 });
 
 test('plain geometry notes remain usable and unrelated reports cannot suppress the builder brief',()=>{

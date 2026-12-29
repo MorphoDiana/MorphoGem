@@ -15,6 +15,30 @@ from align_views import (_HAS_CV2_NUMPY, InvalidPartSheet, split_sheet_2x2, alig
 
 
 class AlignViewsTests(unittest.TestCase):
+    def test_wide_gutter_beats_a_nearly_white_notch_without_cutting_tips(self):
+        # The deep notch at x=213 is 96% white. The true gutter (186..209)
+        # exceeds the 4% width used for detecting divider rules.
+        sheet = Image.new('RGB', (400, 400), 'white')
+        for box in [(20, 24, 175, 176), (217, 24, 380, 176),
+                    (20, 224, 186, 376), (210, 224, 380, 376)]:
+            sheet.paste('navy', box)
+        sheet.paste('white', (213, 224, 214, 360))
+        for image in (sheet, sheet.transpose(Image.Transpose.TRANSPOSE)):
+            cells = split_sheet_2x2(image, 'front,left,right,back', check_part_sheet=True)
+            self.assertEqual(sum(c.getchannel('R').histogram()[0] for c in cells.values()),
+                             image.getchannel('R').histogram()[0])
+            with tempfile.TemporaryDirectory() as td:
+                aligned = align_orthographic_views(cells, Path(td), 128, check_part_sheet=True)
+                self.assertEqual(len(aligned), 4)
+
+        # A real connection across the gutter still invalidates the sheet.
+        sheet.paste('navy', (180, 290, 220, 294))
+        cells = split_sheet_2x2(sheet, 'front,left,right,back', check_part_sheet=True)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(InvalidPartSheet, 'clipped'):
+                align_orthographic_views(cells, Path(td), 128, check_part_sheet=True)
+            self.assertEqual(list(Path(td).iterdir()), [])
+
     def test_narrow_white_gutters_retain_foreground_and_clear_cell_edges(self):
         # Opposite wide faces define the edges of the vertical gutter.
         # The horizontal gap is also narrower than 4% of the sheet.
@@ -23,7 +47,7 @@ class AlignViewsTests(unittest.TestCase):
                  (32, 204, 162, 372), (207, 204, 382, 372)]
         for box in boxes:
             sheet.paste('navy', box)
-        cells = split_sheet_2x2(sheet, 'front,left,right,back')
+        cells = split_sheet_2x2(sheet, 'front,left,right,back', check_part_sheet=True)
         for cell, box in zip(cells.values(), boxes):
             x0, y0, x1, y1 = box
             self.assertEqual(cell.getchannel('R').histogram()[0], (x1-x0)*(y1-y0))
@@ -61,7 +85,7 @@ class AlignViewsTests(unittest.TestCase):
             sheet.paste('navy', (x-w, y-70, x+w, y+70))
         with tempfile.TemporaryDirectory() as td:
             def align(img):
-                cells = split_sheet_2x2(img, 'front,left,right,back')
+                cells = split_sheet_2x2(img, 'front,left,right,back', check_part_sheet=True)
                 return align_orthographic_views(cells, Path(td), 128, check_part_sheet=True)
 
             for case, box in [('missing', None), ('noise', (299, 299, 302, 302)),

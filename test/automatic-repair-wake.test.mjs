@@ -21,7 +21,7 @@ async function repair(t,mode) {
     detail:{quality:{passed:false,hardVeto:true,issues:['orientation']}}});
   let candidate;
   const c=createMasterController({...ctx,projectDir,policy,budget,settings:{localModelingOnly:true},
-    stageLimit:j=>mode==='auditLimit' && j.kind==='audit_only'?1:Infinity,
+    stageLimit:j=>mode==='auditLimit' && j.kind==='audit_only'?1:mode==='produceLimit'?4:Infinity,
     executors:{produce:job=>{
       candidate={id:uuid(),stage:job.stage,digest:digest(job.jobId),passed:false};
       return mode==='auditLimit'?{ok:true,head:candidate,missingAudit:true}:failed(candidate);
@@ -35,7 +35,7 @@ async function repair(t,mode) {
   };
   const {planId}=await call('plan',{target:'final',intent:'production',goal:'Fixture',budget,
     wholeViews:'required',bomConfirmation:'auto',proposedBom:{parts:[{id:'part',name:'Part',surfaceType:'hard_surface'}]}});
-  const count=mode==='stale'?3:mode==='produceLimit'?5:mode==='auditLimit'?2:1;
+  const count=mode==='stale'?3:mode==='produceLimit'?4:mode==='auditLimit'?2:1;
   for (let i=0;i<count;i++) {
     const {pendingDecision}=await c.ledger.state();
     const {operation}=await call('advance',{planId,until:'one_stage',maxJobs:1,
@@ -72,11 +72,16 @@ async function repair(t,mode) {
   const after=await c.ledger.state();
   const retry=mode==='revise' || mode==='stale';
   const issue={produceLimit:'stage',auditLimit:'stage',jobsLimit:'task'}[mode];
+  // Either view budget can block a replacement. At a known ceiling the
+  // host pauses at settlement, without even charging a strategy turn.
+  const alreadyStopped=issue==='stage';
   assert.equal(after.wakeQueue.filter(w=>w.status==='pending').length,retry?1:0);
   assert.equal(after.state,mode==='advance'?'RUNNING':mode==='pause'||issue?'PAUSED':'READY');
-  assert.equal(after.revision,before.revision+1+Number(!!issue || mode==='advance' || mode==='pause'));
+  assert.equal(after.revision,alreadyStopped?before.revision:
+    before.revision+1+Number(!!issue || mode==='advance' || mode==='pause'));
   if (issue) {
-    assert.deepEqual(after.pendingReasons,['BUDGET_EXHAUSTED']);
+    const reasons=alreadyStopped?['QUALITY_FAILED']:[];
+    assert.deepEqual(after.pendingReasons,[...reasons,'BUDGET_EXHAUSTED']);
     assert.equal(after.pauseBudgetIssue,issue);
     assert.equal(after.pauseMode,'drain');
     assert.ok(after.pauseGateId);
@@ -85,13 +90,22 @@ async function repair(t,mode) {
     const status=await c.handle(ui,{v:1,projectId:ctx.projectId,taskId:ctx.taskId,action:'status',args:{}});
     assert.equal(status.data.budgetIssue,issue);
     assert.equal(status.data.resumeGate,null);
+    if (alreadyStopped) {
+      assert.equal(before.state,'PAUSED');
+      assert.equal(status.data.stageBudget.kind,mode==='auditLimit'?'audit_only':'produce');
+      assert.equal(status.data.stageBudget.limit,mode==='auditLimit'?1:4);
+      assert.equal(status.data.stageBudget.used,status.data.stageBudget.limit);
+      assert.equal(status.data.stageBudget.viewRoundsExhausted,undefined);
+      assert.equal(after.meter.used.decisionTurns,before.meter.used.decisionTurns);
+    }
     await assert.rejects(c.deliverTrustedEvent(ui,{type:'UserDecision',eventId:uuid(),expectedRevision:after.revision,
-      option:'resume',scope:'resume',gateId:after.pauseGateId,decisionId:null,evidenceDigest:after.inputDigest,
+      option:'resume',scope:'resume',gateId:after.pauseGateId,decisionId:after.pendingDecision?.decisionId??null,
+      evidenceDigest:after.pendingDecision?.evidenceDigest??after.inputDigest,
       authorizationId:uuid(),expiresAt:'2099-01-01T00:00:00Z'}),{code:'BUDGET_EXHAUSTED'});
   }
   const end=await c.wake(runtime,{maxTurns:0});
   assert.equal(end.meter.used.jobs,count+Number(retry || mode==='advance'));
-  assert.equal(runtime.turns.length,1);
+  assert.equal(runtime.turns.length,alreadyStopped?0:1);
   await runtime.close();
 }
 

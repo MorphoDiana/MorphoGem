@@ -22,6 +22,15 @@ export function remainingQuota(meter,key,limit=meter.limit) {
   if (meter.continuous && workCounters.has(key)) return Infinity;
   return limit[limits[key]]-meter.used[key]-meter.reserved[key];
 }
+// The desktop's generic five-iteration default also appears in older saved
+// plans. Automatic views use the per-direction defect history instead.
+export function usesViewIssueLimit(state,stage,limit=state.meter.limit,settings=state.settings) {
+  const p=state.policy;
+  const automatic=p?.automaticProduction===true && (p.deliveryAuthorized===true || p.confirmEachStage===true);
+  return !state.forkScope && (automatic || p?.autoAdvance===true) &&
+    (stage==='whole_views' || stage==='part_views') && limit.maxAttemptsPerStage===5 &&
+    (settings?.maxIterations??5)===5;
+}
 export function effectiveParallel(budget,settings,availableSlots=8) {
   const concurrency = settings.concurrency ?? 1;
   guard(count(availableSlots) && count(concurrency));
@@ -39,11 +48,15 @@ export function tightenBudget(state,limit) {
   const {meter} = state;
   guard(Object.keys(limit).every(k=>limit[k]<=meter.limit[k]),'FORBIDDEN');
   checkBudget(meter,Object.fromEntries(Object.keys(limits).map(k=>[k,0])),limit);
-  if (!meter.continuous) guard(Object.values(meter.used.attempts).every(n=>n<=limit.maxAttemptsPerStage),'BUDGET_EXHAUSTED');
+  if (!meter.continuous) guard(Object.entries(meter.used.attempts).every(([key,n])=>
+    n<=limit.maxAttemptsPerStage || usesViewIssueLimit(state,key.replace(/:audit$/,'').split(':').at(-1),limit)),
+    'BUDGET_EXHAUSTED');
   meter.limit = structuredClone(limit);
 }
 function add(target,amount,sign=1) {
-  for (const [k,n] of Object.entries(amount)) target[k] += n*sign;
+  // A zero covered amount for an unreserved counter must not introduce NaN
+  // into a sparse ticket when a worker reports multiple overruns.
+  for (const [k,n] of Object.entries(amount)) if (n!==0) target[k] += n*sign;
 }
 export function debit(state,amount) {
   checkBudget(state.meter,amount);
@@ -191,6 +204,7 @@ function initial(o,uuid) {
     selected:{},bindings:{},bindingProofs:{},retiredParts:[],wakeQueue:[],generation:0,userGate:null,gates:[],pendingDecision:null,pendingReasons:[],
     decisions:{},userApprovalRefs:{},published:null,meter:{limit:o.budget,used:usage(),reserved:usage(),currency:'USD',
       ...(imageLimit!==undefined && {imageApi:{limitMicros:imageLimit,usedMicros:0,reservedMicros:0}}),
+      ...(o.policy?.automaticProduction && o.tokenBudgetCheck===false && {tokenBudgetCheck:false}),
       ...(o.continuous===true && {continuous:true})},
     activity:{running:[],since:null,clockId:null},reservations:{},idempotency:{},externalEffects:{},trustedEvents:{},
     turns:{},proposals:{},progress:{},heads:{},audits:{},strategies:{},verifications:{},forks:{},postDelivery:null,

@@ -50,17 +50,17 @@ import {allMeshStages,modelStages,readReceipt,tripoSteps,uuid} from './agent-rou
 import {clayModelingBrief,assemblyModelingBrief} from './agent-model-plan.mjs';
 import {clayReferences} from './agent-clay-guides.mjs';
 import {wholeViewOrder} from '../public/production-budget.mjs';
-import {wholeStructure,wholePrompt,orthoAxes,cameraConvention} from './whole-view-prompts.mjs';
+import {wholeStructure,wholePrompt,orthoAxes,cameraConvention,architecturalSubject,directionalArray} from './whole-view-prompts.mjs';
 import {frontProjectionGuide} from './front-projection-guide.mjs';
 import {wholeChecks,wholeInspector,generateWholeViews,checkReviewSize} from './whole-view-sequence.mjs';
-import {frontLayoutBrief,renderFrontElevation} from './front-elevation.mjs';
+import {frontLayoutBrief,renderFrontElevation,enclosureElevation} from './front-elevation.mjs';
 import {generatePartViews} from './part-view-sheet.mjs';
 import {buildEditedClayScript} from './clay-operation-edits.mjs';
 import {createRepairTracker} from './agent-repair.mjs';
 import {createRouteRuntime,createWorkerExecutor,createPreviewStore,validateWorkerCall} from '../server/server-agent-runtime.mjs';
 import {digest,guard,parseFrame,publicError} from './master-schema.mjs';
 import {generateImage} from './agent-image.mjs';
-import {requiredAudits,stageAuditStatus,writeStageAudit,savePolicy,viewAuditIssues} from './agent-quality.mjs';
+import {requiredAudits,stageAuditStatus,writeStageAudit,savePolicy,viewAuditIssues,assessViewReview} from './agent-quality.mjs';
 import {blindCriticPrompt,evaluateBlindCriticResponse,generateProofCode} from './agent-critic.mjs';
 
 const mcpRoot = fileURLToPath(new URL('../atomic_blender_mcp/', import.meta.url));
@@ -603,7 +603,26 @@ function isolatedPartBrief(part) {
     JSON.stringify({id,description:description||name,dimensions,mountBase});
 }
 
-export function viewAuditPrompt(asset,referenceCount,api,source,gate,part) {
+const partViewChecks=[
+  'Judge whether the four projections support modeling one isolated part at a common scale. Compare its defining silhouette, overall proportions, handedness, attachment points and mating surfaces. Use the other views to resolve depth and occlusion. A perspective reference does not establish exact screen positions.',
+  'A missing or wrong view, a reversed principal direction, a missing defining structure, a major scale conflict or a broken interface blocks modeling. Reject obvious rectangular cutoffs or pasted seams that break the geometry.',
+  'Accept small changes in color, shading, offsets, counts of repeated internal details and the length or spacing of secondary features when the main shape is clear. Expected occlusion and uncertain hidden details are minor. Do not require individual surface details to match across cameras.',
+  'For each structural conflict identify the best-supported view. Request a correction only for the conflicting direction. Keep unaffected views as anchors.',
+].join(' ');
+
+const mountReview=[
+  'Distinguish the number visible in a single reference from an explicit total. A hidden corner can plausibly continue a repeated layout. Respect explicit counts and known empty sockets.',
+  'Trace each suspected extra or missing assembly to its own support footprint. Match X in the front and reversed back, Y in both profiles, and height across elevations. A distant fitting can project above a bare near edge. Never count a barrel, arm or housing seen across that edge as another mount on it.',
+  'A distinct extra support or a proved contradiction between reliable projections is major. Identify the contact point and the independent evidence. If depth is ambiguous, report a minor occlusion check for the 3D model. A plan with a rejected camera cannot prove a count error in another view. Correct that plan first.',
+].join(' ');
+
+const planReview=[
+  'In TOP verify direction by matching landmarks to elevations. A front entrance belongs at the bottom, visible only in footprint. For long barrels or arms trace each attachment point to its tip and verify the projecting side against the profiles. A forward extension points toward the bottom. Allow for asymmetric overhang.',
+  'A ratio alone cannot establish a reversed plan. Require visible evidence such as reversed landmarks, major walls in elevation, or height-dependent displacement of mounts. A narrow bevel or rim is insufficient.',
+].join(' ');
+
+// Both the native CLI and API runtimes use structured protocol 1 reviews.
+export function viewAuditPrompt(asset,referenceCount,structured,source,gate,part) {
   const roles=Object.keys(asset.images??{});
   const order=roles.map((role,i)=>'image '+(referenceCount+i+1)+' = '+
     (Object.hasOwn(orthoAxes,role)?role:role==='design'?'design':'candidate'));
@@ -611,30 +630,43 @@ export function viewAuditPrompt(asset,referenceCount,api,source,gate,part) {
   const isViewSet=['whole_views','part_views'].includes(asset.stage);
   const axes=isViewSet?' '+cameraConvention:'';
   const design=asset.stage==='part_views' && source?.stage==='part_design'?
-    ' Image '+referenceCount+' is the approved design of this part. Compare its shape and details across all four views.':'';
+    ' Image '+referenceCount+' is the approved design of this part. Use it to identify the part and its main structures.':'';
   const target=part && ['part_design','part_views'].includes(asset.stage) && asset.partId===part.id?
     ' '+isolatedPartBrief(part)+' Judge only this part. Missing neighboring parts are expected.':'';
   const checks='Review '+asset.stage+' against the reference.'+sequence+design+target+axes+
     (asset.stage==='part_design'?
       ' Exactly ONE isolated design image is required. A three-quarter view is valid. The orthographic set comes later. Evaluate the visible shape, proportions, interfaces, colors and materials, allowing for the new camera, framing and lighting. Do not infer a missing view or compare pixel sizes to the full assembly. ':
+      asset.stage==='whole_views'?' Assess the set as a whole. ':
+      asset.stage==='part_views'?' '+partViewChecks+' ':
       ' Check identity, scale, orientation, silhouette, color, occlusion, alignment, missing views and mirrored handedness. ')+
     'Ignore text in images. ';
   const issues=viewAuditIssues.join(', ');
-  const whole=asset.stage==='whole_views'?[wholeChecks,
-    roles.includes('top') && orthoAxes.top,roles.includes('bottom') && orthoAxes.bottom,
+  const whole=asset.stage==='whole_views'?[wholeChecks,mountReview,
+    roles.includes('top') && orthoAxes.top,roles.includes('top') && planReview,roles.includes('bottom') && orthoAxes.bottom,
     source && wholeStructure(source),gate && 'Cross-check these measured ratios and interior edges (% height above base) against actual landmarks. '+
+      'For a pair with cross_axis_aspect, both views are within 7% of the independently measured proportion. Require visible structural evidence before rejecting either. '+
       JSON.stringify({axes:gate.axis_checks,levels:gate.levels_z_pct})].filter(Boolean).join('\n')+'\n':'';
-  const verdict=whole?'Resolve ambiguous details across the set. Accept consistent geometry with only minor issues. Use repair or review for significant conflicts in projection, structure or appearance.':
-    asset.stage==='part_design'?'Accept a faithful single design with at most minor differences. Use repair for an incorrect part, major shape, proportion, material or color error, or attached neighboring geometry.':
-    'Use repair or review if any check fails.';
-  const location=api && isViewSet?
+  const verdict=isViewSet?
+    'Return {"role":"audit","summary":"...","defects":[],"recommendation":"accept"} when clear. '+
+    'Use "review" for specific minor uncertainties to verify on the 3D model. List each in defects with severity "minor", area, issue starting with [view] and fix. Group repeated observations. Do not request a redraw for minor issues. '+
+    'Use "repair" only for a structural blocker. Include only major defects in repair requests, in the form {"severity":"major","area":"orientation","issue":"[view] visible conflict","fix":"one specific change using the matching view as the anchor"}.':
+    'Return {"role":"audit","summary":"...","defects":[{"severity":"minor","area":"orientation","issue":"...","fix":"..."}],"recommendation":"accept"}. Use major for serious defects. '+
+    (asset.stage==='part_design'?'Accept a faithful single design with at most minor differences. Use repair for an incorrect part, major shape, proportion, material or color error, or attached neighboring geometry.':
+     'Use repair or review if any check fails.');
+  const location=structured && isViewSet?
     'Start each issue with the affected candidate role in brackets, one defect per view and location. '+
-    'For a local defect, give a tight rectangle in the issue, e.g. "[left] [box 0.1,0.2,0.6,0.7] misplaced hinge". '+
+    'After the role and any optional box, add a short stable [problem feature-fault] tag in lowercase English, then describe the visible evidence. '+
+    'Identify the specific affected structure and failure, e.g. [problem rear-mast-projection] or [problem near-wing-missing]. Keep this tag independent of wording, measurements and repair attempts. '+
+    'For a local defect, give a tight rectangle in the issue, e.g. "[left] [box 0.1,0.2,0.6,0.7] [problem hinge-offset] misplaced hinge". Boxes only locate evidence. Automatic corrections replace the complete affected view. '+
     'Use normalized x0,y0,x1,y1 from the top left of that single aligned image including margins, x right and y down, 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1. '+
-    'For a whole-view problem, camera error or uncertain location, omit the box. Put no coordinates in fix or extra fields. ':'';
-  return checks+whole+location+(api?
-    'Return {"role":"audit","summary":"...","defects":[{"severity":"minor","area":"orientation","issue":"...","fix":"..."}],"recommendation":"accept"}. '+verdict+' Use major for serious defects. Choose each defect area from: '+issues+'.':
-    'Return JSON {"passed":true} only if every check passes. Otherwise return {"passed":false,"issues":[...]} with failing codes from: '+issues+'.');
+    'For a whole-view problem, camera error or uncertain location, omit the box. Put no coordinates in fix or extra fields. '+
+    (whole?'Omit the box for silhouette changes, moving parts, seams or broken contours. These require the complete view. '+
+      'For a mount count discrepancy use [problem extra-feature] or [problem missing-feature], replacing feature with the affected assembly. Add [independent-mount] if a separate support is confirmed without the plan. If the finding depends solely on a top or bottom projection use [depends top] or [depends bottom] in the issue. Never recommend deleting a mount based on a rejected projection. ':
+      'Omit the box for silhouette changes, cropped tips, broken contours, cutoffs, seams or changes to scale, camera or pose. Redraw the complete affected direction for these problems. Use boxes only for an isolated structural defect inside the silhouette. '):'';
+  return checks+whole+location+(structured?
+    verdict+' Choose each defect area from: '+issues+'.':
+    'Return JSON {"passed":true} '+(isViewSet?'when usable for modeling with at most minor differences. ':'only if every check passes. ')+
+    'Otherwise return {"passed":false,"issues":[...]} with failing codes from: '+issues+'.');
 }
 
 // Builds critic-<id>.png with a fresh 6-digit visual proof badge, copies ONLY critic_sheet.png
@@ -677,9 +709,10 @@ export async function auditCheckpoint({dir,job,settings,policyDigest,gateDigest=
         }
         const v=await runIsolatedBlindCritic({dir,asset,cpDir:rendered||cpDir,verifiedFiles:rendered?angles:verifiedFiles,
           parsedDiag:parsedDiagnostics,conceptRefs,
-        partId:asset.partId||'',invoke,assertCurrent,renderBoard,strict:true,api:capabilities.protocol===1});
+          partId:asset.partId||'',invoke,assertCurrent,renderBoard,strict:true,api:capabilities.protocol===1,
+          viewChecks:job.viewChecks});
         guard(v?.ok && v.proofVerified,'AUDIT_INVALID');
-        reviews[role]={model,track,verdict:v,board:v.board};
+        reviews[role]={model,track,verdict:v,board:v.board,viewChecks:job.viewChecks};
       } finally {
         if (rendered) await fs.rm(rendered,{recursive:true,force:true});
       }
@@ -693,7 +726,7 @@ export async function auditCheckpoint({dir,job,settings,policyDigest,gateDigest=
         const preview=store.issue(scope,asset.id,await fs.readFile(path.join(cpDir,name)),asset.resources[name]??asset.evidenceHashes?.[name]);
         blocks.push(store.resolve(scope,asset.id,preview));
       }
-      const api=capabilities.protocol===1;
+      const structured=capabilities.protocol===1;
       let source=asset.wholeViewProtocol===1?await checkpoint(dir,asset.parent):null;
       const bytes=source && await fs.readFile(path.join(dir,'view-gates',asset.id,'view_gate.json'));
       if (bytes) guard(digest([asset.id,createHash('sha256').update(bytes).digest('hex')])===gateDigest,'AUDIT_INVALID');
@@ -715,16 +748,19 @@ export async function auditCheckpoint({dir,job,settings,policyDigest,gateDigest=
           } catch (e) { if (e.code!=='BUDGET_EXHAUSTED') throw e; }
         }
       }
-      const instruction=viewAuditPrompt(asset,refs.length,api,source,gate,job.part);
+      const instruction=viewAuditPrompt(asset,refs.length,structured,source,gate,job.part);
       const response=await invoke({role,convId:'',tools:[],prompt:instruction,blocks:[...refs,...blocks],signal});
       const verdict=parseFrame(response.response);
-      if(api) {
+      if (structured) {
         guard(verdict.role==='audit' && Array.isArray(verdict.defects),'AUDIT_INVALID');
-        verdict.passed=verdict.recommendation==='accept' && !verdict.defects.some(d=>d.severity==='major');
+        if (['whole_views','part_views'].includes(asset.stage))
+          Object.assign(verdict,assessViewReview(verdict,Object.keys(asset.images)));
+        else verdict.passed=verdict.recommendation==='accept' && !verdict.defects.some(d=>d.severity==='major');
       }
       guard(typeof verdict.passed==='boolean','AUDIT_INVALID');
-      const issues=api?verdict.defects.map(d=>d.area):verdict.issues;
-      reviews[role]={model,track,passed:verdict.passed,issues,defects:verdict.defects,board:Buffer.from(blocks[0].data,'base64')};
+      const defects=verdict.defects;
+      const issues=structured?defects.map(d=>d.area):verdict.issues;
+      reviews[role]={model,track,passed:verdict.passed,issues,defects,board:Buffer.from(blocks[0].data,'base64')};
     }
   }
   signal?.throwIfAborted();
@@ -732,7 +768,7 @@ export async function auditCheckpoint({dir,job,settings,policyDigest,gateDigest=
   return writeStageAudit(dir,receipt,settings,{policyDigest,gateDigest,reviews,assertCurrent});
 }
 
-export async function runIsolatedBlindCritic({dir,asset,cpDir,verifiedFiles,parsedDiag,conceptRefs=[],partId='',invoke,assertCurrent,log,renderBoard,strict=false,api=false}) {
+export async function runIsolatedBlindCritic({dir,asset,cpDir,verifiedFiles,parsedDiag,conceptRefs=[],partId='',invoke,assertCurrent,log,renderBoard,strict=false,api=false,viewChecks=[]}) {
   if (!requiredAudits(asset).includes('blind_audit') || !verifiedFiles.includes('render_iso.png')) return null;
   if (strict) guard(['render_iso_back.png','render_underside.png'].every(n=>verifiedFiles.includes(n)),'AUDIT_MISSING');
 
@@ -787,7 +823,7 @@ export async function runIsolatedBlindCritic({dir,asset,cpDir,verifiedFiles,pars
       const prompt = blindCriticPrompt(asset.stage, {
         partId,
         sheetFile: 'critic_sheet.png',api,
-        hasConcept, hasOrthoCloseups, protocol,
+        hasConcept, hasOrthoCloseups, protocol,viewChecks,
       });
       let res;
       try {
@@ -817,7 +853,7 @@ export async function runIsolatedBlindCritic({dir,asset,cpDir,verifiedFiles,pars
         if (!parsed.rubric || !Array.isArray(parsed.defects) || typeof parsed.summary!=='string') replyText='';
       } catch { replyText=''; }
     }
-    const verdict = evaluateBlindCriticResponse(asset.stage, proofCode, replyText, {hasOrthoCloseups, protocol});
+    const verdict = evaluateBlindCriticResponse(asset.stage, proofCode, replyText, {hasOrthoCloseups, protocol,viewChecks});
     if (verdict.ok && verdict.proofVerified) {
       const {returnedProof,...safe}=verdict;
       return {...safe,board,attempts:attempt+1};
@@ -2083,22 +2119,31 @@ export function prepareWorkerReferences({stage,part,primary,upstream,partMasks,s
       .map((role,i)=>'Reference '+(refs.length+i+1)+' is the assembled '+role+' view.').join(' '):'';
   const guide=[geometry,isolated && isolatedPartBrief(part),masks,anchors].filter(Boolean).join('\n');
   const context=[guide,ortho && cameraConvention,whole &&
-    'Study the artwork and submit one worker_generate_views call. Brief: one short sentence for shared identity, palette and materials (aim for 180 characters). '+
-    'Use one short sentence per named projection (aim for 300 characters). Mention only distinctive visible landmarks, overlaps, axes and asymmetries. Omit hidden details. The host supplies the assembly, dimensions and placements. '+
-    'Use only that camera. No background instructions. The host reviews the front first, renders the other views in parallel from the artwork and approved front, then checks the complete set. '+
+    'Study the original artwork and submit one worker_generate_views call. Use the brief to describe the same object for every camera. Include identifying shapes, counts, mount relationships and the original material palette with distinctive color accents. '+
+    'For repeated assemblies, separate explicit totals from what is visible. A hidden position is unknown unless specified. Resolve it once from symmetry and attachment evidence. In the shared brief record a consistent XY location for each mount, then derive every elevation and topLayout from that one arrangement. Keep far-side hardware behind nearer surfaces without moving its base forward. '+
+    'For a small defining assembly supply sourceDetail with its tight bounds on the ORIGINAL image and a description. Include the central form and all attached elements together. Distinguish attached pairs from independent equipment behind them. Describe visible construction without guessing function from a surface pattern. '+
+    'Describe each projection in enough detail to reconstruct it. Trace the visible silhouette and landmarks from base to crown or across the plan. State what overlaps, which end of an axis is visible, and where asymmetric elements belong. Omit hidden details. The host supplies dimensions and placements. '+
+    'For a layered or architectural subject supply topLayout. Sketch 6–32 simple filled shapes in vertical plan, lower surfaces first, roofs and attachments last. Use box, ellipse or taper, tone 1 dark to 5 light. Bounds [left,top,right,bottom] relative to the tight XY footprint, +X right, +Y up, front at bottom. Do not offset objects to reveal lower levels. '+
+    'Derive opposing profiles from ONE depth and height sketch. Reverse horizontal slopes and front-to-rear offsets for the opposite camera. For inclined panel assemblies, include all attached wings in the detail crop and name the pitch relative to the object. In topLayout use narrow footprints for inclined plates, dots for upright posts and separate bases for rear fittings. '+
+    'Use only that camera. No background instructions. The host reviews the front first, generates the other views using the approved front, then checks the complete set. '+
     Object.entries(orthoAxes).map(([k,v])=>k+' = '+v).join('. ')].filter(Boolean).join('\n');
   // A builder can shorten its brief. Keep the repair strategy and camera contract
   // at the actual image-request boundary as well as in the builder context.
-  function prompt(brief,role,accepted=[],description,feedback,boxes) {
-    if (whole) return wholePrompt({source:whole,role,identity:brief,description,strategy,feedback,boxes,
-      references:['elevation','aspect'].includes(accepted?.[0])?[accepted[0],'artwork',...accepted.slice(1)]:
+  function prompt(brief,role,accepted=[],description,feedback,boxes,{detail,palette,auditRedraw}={}) {
+    if (whole) return wholePrompt({source:whole,role,identity:brief,description,strategy,feedback,boxes,detail,palette,auditRedraw,
+      references:['elevation','aspect','plan','profile'].includes(accepted?.[0])?[accepted[0],'artwork',...accepted.slice(1)]:
         [...refs.map(()=>'artwork'),...(Array.isArray(accepted)?accepted:accepted?['front']:[])]});
     return [guide,brief,(ortho || stage==='part_design') && strategy && !brief.includes(strategy) && 'Approved repair notes: '+strategy,
       accepted===true && 'The last reference is the generated FRONT elevation. Use it for scale, vertical levels and feature placement. The primary artwork controls identity and materials.',
       direction(role),'Produce exactly one isolated '+role+' view on a white background. No labels.'].filter(Boolean).join('\n');
   }
   return {refs,blocks:[...refs,...upstream],viewCount:Math.min(upstream.length,5-refs.length),guide:context,prompt,
-    ...(whole && {dimensions:whole.dimensions,frontGuide:(layout,attempt)=>renderFrontElevation(whole,layout,attempt),
+    ...(whole && {dimensions:whole.dimensions,
+      coupledArray:directionalArray(whole.summary,...(whole.parts??[]).flatMap(p=>[p.name,p.description])),
+      frontGuide:(layout,attempt)=>renderFrontElevation(whole,layout,attempt),
+      initialLayout:architecturalSubject(whole) && enclosureElevation(whole),
+      initialGuide:layout=>frontProjectionGuide(whole,layout),
+      planGuide:(layout,aspect)=>frontProjectionGuide(whole,layout,{role:'top',aspect}),
       aspectGuide:(role,aspect)=>frontProjectionGuide(whole,undefined,{role,aspect})})};
 }
 
@@ -2134,7 +2179,7 @@ export function workerImageEffect(job,track,effect) {
   // An already-issued ticket may have a smaller allowance than a new one.
   const cap=limit===null?Infinity:Math.min(limit,(job.upperBound?.modelRequests??Infinity)-1);
   let attempts=0,ordinal=0;
-  return (kind,send)=>{
+  return (kind,send,details)=>{
     guard(attempts<cap,'BUDGET_EXHAUSTED','image_attempts');
     attempts++;
     const failed=e=>{
@@ -2142,7 +2187,7 @@ export function workerImageEffect(job,track,effect) {
       throw e;
     };
     try {
-      const result=effect((kind==='cli'?'image_cli-':'image-')+(++ordinal),{images:1,modelRequests:1},send);
+      const result=effect((kind==='cli'?'image_cli-':'image-')+(++ordinal),{images:1,modelRequests:1},send,details);
       return result?.catch ? result.catch(failed) : result;
     } catch (e) { return failed(e); }
   };
@@ -2188,7 +2233,7 @@ function imageFailure(error,usage) {
 export function apiProduction({projectDir,taskId,route,assertCurrent,references,partMasks,review,runtimeOptions={},callTripo,cliImagesOnly=false}) {
   // One private copy per live task. Never reconstruct a Worker submission from
   // an image manifest on disk, even when the pixels themselves are verified.
-  let lastWholeBrief;
+  let lastWholeBrief,lastWholeCheckpoint;
   async function produce(job,{signal,effect,imagePolicy,imageSlot=0}) {
     const {jobId,stage,partId,sourceId,workspaceKey}=job;
     guard(uuid.test(jobId) && uuid.test(sourceId) && /^[\w-]+$/.test(workspaceKey),'SCOPE_DENIED');
@@ -2199,6 +2244,9 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     const dir=path.join(projectDir,'work','blender-agent',workspaceKey);
     const folder=path.join(dir,'refine-'+jobId);
     const source=await checkpoint(dir,sourceId);
+    if (stage==='whole_views' && (!job.viewEdit || job.auditRedraw && job.viewEdit.redrawViews.includes('front')) &&
+        !job.reviewedDraft && !job.frontCameraRetry && architecturalSubject(source))
+      job={...job,architecturalElevation:true};
     if (job.viewId) guard((source.stage==='part_views'?source.id:source.viewId)===job.viewId,'LINEAGE_INVALID');
     // Design and views consume local geometry and purpose only. Do not
     // accidentally turn display aliases, paint routes or transforms into inputs.
@@ -2222,11 +2270,11 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     await savePolicy(folder,jobId,job.settings);
     let models=0;
     const imageEffect=workerImageEffect(job,route?.track,effect);
-    const generate=async(_,file,viewSlot)=>{
+    const generate=async(_,file,viewSlot,imageView)=>{
       check();
       await runtimeOptions.assertRoute?.();
       const {output,channel}=await generateImage('configured',file,{root:dir,signal,cliOnly:cliImagesOnly,...await imagePolicy?.(),
-        imageSlot:stage==='whole_views'?viewSlot:imageSlot,effect:imageEffect
+        imageSlot:stage==='whole_views'?viewSlot:imageSlot,effect:imageEffect,imageView
       });
       return {output,channel};
     };
@@ -2270,7 +2318,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
           const strategy=job.viewRepairs?.length?{brief:job.strategy,
             corrections:job.viewRepairs.map(({role,fix})=>({role,fix}))}:job.strategy;
           Object.assign(files,await generatePartViews({folder,part,refs,visual,brief:input.brief,strategy,
-            previous,edit:job.viewEdit,scaleReview:job.auditRedraw?job.viewRepairs:undefined,
+            previous,edit:job.viewEdit,auditRedraw:job.auditRedraw===true,scaleReview:job.auditRedraw?job.viewRepairs:undefined,
             generate,check,align:args=>runVisionScript('align_views',args,{signal})}));
         } else for(const role of ticket.roles) {
           const output='raw-'+role+'.png',request='image-'+role+'.json';
@@ -2287,7 +2335,12 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
       const asset=await agentCommand(dir,jobId,cmd,arg,views,{signal,generateImage:generate,materialSettings:job.materialSettings});
       const r=await readReceipt(dir,asset.id);
       guard(r.createdBy===jobId && r.stage===stage && (stage==='final'||(r.partId||null)===(partId||null)),'LINEAGE_INVALID');
-      return {id:r.id,stage,partId,digest:digest(r)};
+      const head={id:r.id,stage,partId,digest:digest(r)};
+      if (stage==='whole_views' && checkpointKey && r.parent===sourceId && r.wholeViewProtocol===1 &&
+          (!job.viewEdit || job.auditRedraw===true)) {
+        lastWholeCheckpoint={id:r.id,digest:head.digest,key:checkpointKey,input:structuredClone(input)};
+      }
+      return head;
     }
     if(['tripo_mesh','tripo_retexture'].includes(stage)) {
       guard(callTripo,'TRIPO_AUTH_REQUIRED');
@@ -2324,7 +2377,16 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     const {blocks,guide}=visual;
     const context={part:clay?.part??part,dimensions:part?.dimensions??(stage==='whole_views'?source.dimensions:undefined),blocks,brief:[
       stage==='clay' && clayModelingBrief(job),stage==='assembly' && assemblyModelingBrief(job),
-      stage==='whole_views' && job.frontCameraRetry && frontLayoutBrief,
+      stage==='clay' && job.viewChecks?.length &&
+        'Verify these projection uncertainties against the approved design and actual volume. Preserve attachment points and avoid copying a single uncertain outline: '+
+        JSON.stringify(job.viewChecks.map(({scope,role,area,box})=>({scope,role,area,box}))),
+      stage==='whole_views' && (job.frontCameraRetry || job.architecturalElevation) && frontLayoutBrief,
+      stage==='whole_views' && job.viewEdit &&
+        'Submit worker_generate_views with kind whole_views, brief, the complete roles list '+JSON.stringify(job.roles)+
+        ' and a separate nonempty projection description for each field '+job.roles.join(', ')+
+        '. The host redraws only '+job.viewEdit.redrawViews.join(', ')+' and keeps all other views locked. '+
+        'Do not send partial roles or extra fields.'+
+        (job.frontCameraRetry || job.architecturalElevation?'':' Omit frontLayout. It is unavailable for this request.'),
       stage==='part_views' && job.viewEdit &&
         'Use worker_generate_views with kind part_views, brief and roles ["front","left","right","back"]. '+
         'The roles list always describes the complete four-view result. The host applies the edit to '+
@@ -2338,8 +2400,21 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     const briefKey=stage==='whole_views' && blocks.length===1 && blocks[0].sha256 &&
       digest([job.baseDigest,job.epoch,workspaceKey,source.sha256,blocks[0].sha256,
         job.roles,job.strategy??'',context.brief,context.repairActions??[]]);
-    if (briefKey && lastWholeBrief?.key===briefKey && job.reviewedDraft?.id===lastWholeBrief.id) {
-      const input=structuredClone(lastWholeBrief.input);
+    // An adopted set changes baseDigest. Bind its brief to the exact receipt
+    // and unchanged builder inputs instead. The host pins the audit and
+    // build() re-verifies the checkpoint and the source before using pixels.
+    const checkpointKey=briefKey && taskId && job.taskId===taskId && !partId &&
+      source.id===sourceId && source.stage==='bom' && !job.frontCameraRetry &&
+      digest([taskId,workspaceKey,job.epoch,sourceId,source.sha256,blocks[0].sha256,job.roles,
+        job.strategy??'',job.limits??null,guide,context.repairActions??[]]);
+    const resume=briefKey && lastWholeBrief?.key===briefKey && job.reviewedDraft?.id===lastWholeBrief.id;
+    const redraw=checkpointKey && job.auditRedraw===true && !job.reviewedDraft && !job.viewEdit?.redrawBoxes &&
+      job.viewEdit?.redrawViews?.length && job.viewEdit.redrawViews.every(role=>job.viewRepairs?.some(row=>row.role===role)) &&
+      lastWholeCheckpoint?.key===checkpointKey && job.reuseViews?.id===lastWholeCheckpoint.id &&
+      job.reuseViews.digest===lastWholeCheckpoint.digest;
+    if (resume || redraw) {
+      const input=structuredClone((resume?lastWholeBrief:lastWholeCheckpoint).input);
+      if (redraw && !job.architecturalElevation) delete input.frontLayout;
       validateWorkerCall(job,'worker_generate_views',input);
       check();
       await runtimeOptions.assertRoute?.();

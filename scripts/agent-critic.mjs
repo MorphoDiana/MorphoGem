@@ -73,12 +73,15 @@ export function normalizeProofCode(value) {
   return PROOF_CODE_RE.test(trimmed) ? trimmed : '';
 }
 
-export function blindCriticPrompt(stage, {partId = '', sheetFile = 'critic_sheet.png', api = false, hasConcept = true, hasOrthoCloseups = false, protocol = 2} = {}) {
+export function blindCriticPrompt(stage, {partId = '', sheetFile = 'critic_sheet.png', api = false, hasConcept = true, hasOrthoCloseups = false, protocol = 2, viewChecks=[]} = {}) {
   const spec = stageRubric(stage, protocol);
   if (!spec) throw Error(`Unsupported critic stage: ${stage}`);
   const [k1, k2, k3] = spec.keys;
   if (!/^[a-z0-9_-]{0,40}$/i.test(partId) || /\d{6}/.test(partId)) partId='';
   const scope = partId ? `component "${partId}"` : 'the whole 3D asset';
+  // Never disclose prior judgments, source identifiers or free-form reviewer notes.
+  const checks=viewChecks.map(({scope,role,area,box})=>({scope,role,area,
+    ...(box && {regionPercent:box.map(n=>Math.round(n*100))})}));
   const rubricLines = spec.keys
     .map((k, idx) => `  - "${k}" (${Math.round(spec.weights[idx] * 100)}%): integer 1..10 — ${spec.labels[k]}`)
     .join('\n');
@@ -92,13 +95,21 @@ export function blindCriticPrompt(stage, {partId = '', sheetFile = 'critic_sheet
     ...(hasOrthoCloseups ? [
       'Prioritize the orthographic comparisons and seam close-ups. Check stripe alignment with grooves, foreground color bleeding onto occluded surfaces, and ghosting across seams.',
     ] : []),
+    ...(checks.length ? [
+      'Cross-check the following projection directions against the actual 3D renders and design. For whole views assess only this component. Regions are approximate XYXY percentages of the reference projection, not the board.',
+      ...(checks.some(check=>check.area==='occlusion') ? [
+        'For occlusion, follow the same feature across the 3D renders to its attachment. Distinguish a distant feature from a separate near-side support. A confirmed duplicate or missing defining assembly is major. An unresolved overlap alone is minor.',
+      ] : []),
+      JSON.stringify(checks),
+      'Return viewResults in this exact order, one string per check. Use "clear" if consistent, "minor" for a nonblocking difference or uncertain detail, and "major" for a structural or appearance blocker. Include every major finding as a major defect. Keep your rubric independent.',
+    ] : []),
     'Do NOT guess or invent the 6-digit PROOF badge in the top-right corner of the image — transcribe the exact 6 digits (including any leading zeros) as a string.',
     stage === 'coloring'
       ? 'Score each color criterion independently. Use 10 for flawless work, 8-9 for slight flaws visible only in close-up (minor), and 7 for noticeable but limited imperfections. For obvious color bleeding between parts, severe misalignment, or large unpainted areas, score the affected criterion <=6 and report a major defect.'
       : 'Score strictly like a lead 3D art director (9-10 = production-ready; 7-8 = solid with minor flaws; <=6 = clear structural, volumetric, color, or cleanliness defect):',
     rubricLines,
     'Return ONLY raw JSON (no markdown fences) matching this exact schema (replace <6_DIGIT_PROOF_FROM_IMAGE> with the actual 6-digit string printed on the badge):',
-    `{${api?'"role":"blind_audit",':''}"proof":"<6_DIGIT_PROOF_FROM_IMAGE>","rubric":{"${k1}":8,"${k2}":8,"${k3}":8},"defects":[{"severity":"minor","area":"...","issue":"...","fix":"..."}],"summary":"concise 1-2 sentence assessment"}`,
+    `{${api?'"role":"blind_audit",':''}"proof":"<6_DIGIT_PROOF_FROM_IMAGE>","rubric":{"${k1}":8,"${k2}":8,"${k3}":8},${checks.length?'"viewResults":["<one result per check>"],':''}"defects":[{"severity":"minor","area":"...","issue":"...","fix":"..."}],"summary":"concise 1-2 sentence assessment"}`,
     api ? 'Use minor or major, or an empty list for no defects.' : 'Allowed defect severity values: "minor", "major", "critical". Use an empty array [] when no meaningful defect is visible.',
   ].join('\n');
 }
@@ -121,7 +132,7 @@ function parseJsonObject(raw) {
   return null;
 }
 
-export function evaluateBlindCriticResponse(stage, expectedProof, rawResponse, {protocol = 2} = {}) {
+export function evaluateBlindCriticResponse(stage, expectedProof, rawResponse, {protocol = 2,viewChecks=[]} = {}) {
   const spec = stageRubric(stage, protocol);
   if (!spec) throw Error(`Unsupported critic stage: ${stage}`);
   const expected = normalizeProofCode(expectedProof);
@@ -232,6 +243,13 @@ export function evaluateBlindCriticResponse(stage, expectedProof, rawResponse, {
     });
   }
   const majorDefectVeto = allDefects.some(d => d.severity === 'major' || d.severity === 'critical');
+  if (viewChecks.length || Object.hasOwn(parsed,'viewResults')) {
+    const results=parsed.viewResults;
+    if (!viewChecks.length || !Array.isArray(results) || results.length!==viewChecks.length ||
+        !results.every(result=>['clear','minor','major'].includes(result)) ||
+        (results.includes('major') && !majorDefectVeto))
+      return {ok:false,proofVerified,reason:'invalid_view_results'};
+  }
   const defects = allDefects
     .sort((a, b) => (severityOrder[a.severity] - severityOrder[b.severity]) || (a._idx - b._idx))
     .slice(0, 8)
@@ -272,6 +290,7 @@ export function evaluateBlindCriticResponse(stage, expectedProof, rawResponse, {
     weakest,
     worstPartCap: worstCap,
     agentScore,
+    ...(viewChecks.length && {viewResults:parsed.viewResults}),
     failedFloors,
     rubricVeto,
     shapeVeto: stage === 'clay' && (rubric.shape < 7 || rubric.volume < 7),

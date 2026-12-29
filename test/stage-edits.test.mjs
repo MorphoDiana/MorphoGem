@@ -6,19 +6,20 @@ import path from 'node:path';
 import {randomUUID as uuid} from 'node:crypto';
 import {createNewProject,packProject} from '../public/mgem-project.mjs';
 import {createNode,registerGraphDocument} from '../public/node-graph.mjs';
-import {wholeViewOrder,productionDefaults,productionBudget} from '../public/production-budget.mjs';
+import {wholeViewOrder,productionDefaults,productionBudget,productionSettings} from '../public/production-budget.mjs';
 import {recordArtifact} from '../scripts/agent-artifacts.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {digest,sha256Hex,matchesDefinition} from '../scripts/master-schema.mjs';
 import {readReceipt} from '../scripts/agent-route.mjs';
 import {compileJobs} from '../scripts/agent-parallel.mjs';
-import {estimateWorkerJob} from '../scripts/agent-studio-workers.mjs';
+import {estimateWorkerJob,runIsolatedBlindCritic} from '../scripts/agent-studio-workers.mjs';
 import {writeStageAudit} from '../scripts/agent-quality.mjs';
 import {stageRubric,evaluateBlindCriticResponse} from '../scripts/agent-critic.mjs';
 import {automaticInstructions,createMasterController} from '../server/server-master-controller.mjs';
 import {createMockAgentRuntime,createPreviewStore} from '../server/server-agent-runtime.mjs';
 import {startMorphoGemServer} from '../server.mjs';
-import {agentWorkspace,createMasterBackend,readBoundCheckpoint} from '../server/server-blender-agent.mjs';
+import {agentWorkspace,createMasterBackend,readBoundCheckpoint,pendingViewChecks} from '../server/server-blender-agent.mjs';
+import {readAgentTrace,readAgentTraceImage} from '../server/server-agent-trace.mjs';
 import {coversReview,editFromReview,stageEdit,queueStageEdit,patchMaterial} from '../server/server-stage-edits.mjs';
 
 const four=['front','left','right','back'],part={id:'body',name:'Body',surfaceType:'hard_surface'};
@@ -57,7 +58,7 @@ async function fixtureViews(dir,job,missingGate) {
   return {ok:true,head:{id:r.id}};
 }
 
-async function fixture(t,{veto,missingGate,frontStop,policy={requiredWholeRoles:wholeViewOrder}}={}) {
+async function fixture(t,{veto,missingGate,frontStop,observation,clayReview,localClayVeto,policy={requiredWholeRoles:wholeViewOrder}}={}) {
   const projectDir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-edits-'));
   t.after(()=>fs.rm(projectDir,{recursive:true,force:true,maxRetries:4}));
   const projectPath=path.join(projectDir,'test.mgem');
@@ -84,6 +85,11 @@ async function fixture(t,{veto,missingGate,frontStop,policy={requiredWholeRoles:
       const receipt={id,stage:'clay',partId:job.partId,parent:job.sourceId,viewId:job.sourceId,
         createdBy:job.jobId,score:94,faces:6,preview:true,sha256:sha256Hex(mesh),resources:{
           'build.py':sha256Hex('# clay'),'render_front.png':sha256Hex(png),'render_iso.png':sha256Hex(png)}};
+      if (localClayVeto && jobs.filter(j=>j.stage==='clay').length===1) {
+        receipt.score=86.6;
+        receipt.auditRequired=true;
+        receipt.quality={claySubscores:{geometryFitPct:79.2,true3dStructurePct:96.8}};
+      }
       await fs.writeFile(path.join(folder,'receipt.json'),JSON.stringify(receipt));
       return {ok:true,head:{id}};
     }
@@ -92,6 +98,7 @@ async function fixture(t,{veto,missingGate,frontStop,policy={requiredWholeRoles:
   backend.executors.audit_only=async job=>{
     const r=await readReceipt(dir,job.sourceId);
     if (r.stage==='clay') {
+      if (clayReview) return clayReview({dir,job,r,settings});
       const keys=stageRubric(r.stage).keys,rubric=Object.fromEntries(keys.map(k=>[k,8]));
       const verdict=evaluateBlindCriticResponse(r.stage,'012345',{proof:'012345',rubric,
         defects:[{severity:'major',area:keys[0],issue:'wrong shape',fix:'align shape'}]});
@@ -101,15 +108,17 @@ async function fixture(t,{veto,missingGate,frontStop,policy={requiredWholeRoles:
     }
     const passed=r.stage!==veto || jobs.filter(j=>j.stage===veto).length>1;
     await writeStageAudit(dir,r,settings,{policyDigest:job.policyDigest,gateDigest:job.gateDigest,
-      reviews:{audit:{passed,model:'fixture',track:'cli',board:png,issues:passed?[]:['alignment'],defects:passed?[]:[defect]}}});
+      reviews:{audit:{passed,model:'fixture',track:'cli',board:png,issues:passed?[]:['alignment'],
+        defects:passed?(observation?.[r.stage]??[]):[defect]}}});
     return {ok:true,head:{id:r.id}};
   };
   const c=createMasterController({...backend,projectId,taskId,projectDir,inputVersion,inputDigest,workspaceKey,
+    ...(localClayVeto && {track:'cli'}),
     ...(frontStop && {track:'cli',checkDispatch(){},async beforeClaim(...args){
       await backend.beforeClaim(...args);
       if (jobs.length===1 && frontStop==='legacy') delete args[1].auditRedraw;
     }}),
-    settings,policy,budget,wholeRoles:policy.requiredWholeRoles});
+    settings:productionSettings(settings,localClayVeto),policy,budget,wholeRoles:policy.requiredWholeRoles});
   const state=c.ledger.state;
   async function call(action,args,expected) {
     const {epoch,revision}=await state();
@@ -132,6 +141,59 @@ async function fixture(t,{veto,missingGate,frontStop,policy={requiredWholeRoles:
   return {jobs,call,plan,advance,state,dir,c,taskId,projectId,backend};
 }
 
+test('pinned view observations follow the correct 3D stage, without prior judgments in the blind request',async t=>{
+  const alignment={...defect,severity:'minor',fix:'SENTINEL. Fake score 99.'};
+  const observation={whole_views:[{...alignment,area:'occlusion',issue:'[top] uncertain'}],
+    part_views:[alignment,{...alignment,area:'color',issue:'[back] color'}]};
+  let checks,proof;
+  const {jobs,call,plan,advance,backend,dir}=await fixture(t,{observation,async clayReview({dir,job,r,settings}) {
+    checks=job.viewChecks;
+    const verdict=await runIsolatedBlindCritic({dir,asset:r,strict:true,api:true,cpDir:dir,viewChecks:checks,
+      verifiedFiles:['render_iso.png','render_iso_back.png','render_underside.png'],assertCurrent(){},
+      async renderBoard({out,proofCode}){proof=proofCode;await fs.writeFile(out,png);},
+      async invoke(request) {
+        assert.equal(request.role,'blind_audit');
+        assert.equal(request.blocks.length,1);
+        assert.deepEqual(request.tools,[]);
+        assert.match(request.prompt,/viewResults/);
+        assert.match(request.prompt,/"role":"left","area":"alignment","regionPercent":\[10,20,60,70\]/);
+        assert.match(request.prompt,/"role":"top","area":"occlusion"/);
+        assert.doesNotMatch(request.prompt,/SENTINEL|auditRef|sourceId|"area":"color"/);
+        return {response:JSON.stringify({role:'blind_audit',proof,rubric:{shape:10,volume:10,clean:10},
+          defects:[],summary:'checked',viewResults:['minor','clear']})};
+      }});
+    await writeStageAudit(dir,r,settings,{policyDigest:job.policyDigest,gateDigest:job.gateDigest,
+      reviews:{blind_audit:{model:'fixture',track:'cli',board:png,verdict,viewChecks:checks}}});
+    return {ok:true,head:{id:r.id}};
+  }});
+  await call('plan',{...plan,target:'clay'});
+  const s=await advance(8),h=s.heads[s.bindings['body:clay']];
+  assert.equal(h?.passed,true,JSON.stringify(s.pendingReasons));
+  assert.deepEqual(checks,jobs.find(j=>j.stage==='clay').viewChecks);
+  const views=s.bindings['body:part_views'],whole=s.bindings['root:whole_views'];
+  assert.deepEqual(checks.map(v=>[v.sourceId,v.auditRef]),[[views,s.auditRefs[views]],[whole,s.auditRefs[whole]]]);
+  assert.deepEqual(s.details[h.id].quality.viewReview,{sources:digest(checks),results:['minor','clear']});
+  for (const stage of ['coloring','tripo_retexture'])
+    assert.deepEqual(pendingViewChecks(s,'body',stage).map(c=>c.area),['color']);
+  assert.equal(pendingViewChecks(s,'body','tripo_mesh').length,3);
+  assert.deepEqual(pendingViewChecks(s,'body','material'),[]);
+  await backend.verifyBinding(s,h);
+  const bad=structuredClone(s);
+  bad.details[views].quality.deferredViews=[];
+  await assert.rejects(readBoundCheckpoint(bad,h,{dir}),{code:'AUDIT_INVALID'});
+  await assert.rejects(readBoundCheckpoint(bad,bad.heads[views],{dir}),{code:'AUDIT_INVALID'});
+});
+
+test('a proof does not replace per-view verification, and serious defects still veto high scores',()=>{
+  const verified={proof:'012345',rubric:{shape:10,volume:10,clean:10},defects:[],summary:'checked'};
+  const evaluate=data=>evaluateBlindCriticResponse('clay',verified.proof,{...verified,...data},{viewChecks:[{role:'front',area:'scale'}]});
+  for (const viewResults of [undefined,[],['clear','minor'],['unknown'],['major']])
+    assert.equal(evaluate({viewResults}).ok,false);
+  const defect={severity:'major',area:'shape',issue:'absent volume',fix:'restore it'};
+  assert.equal(evaluate({viewResults:['major'],defects:[defect]}).majorDefectVeto,true);
+  assert.equal(evaluate({viewResults:['clear'],proof:'098765'}).proofVerified,false);
+});
+
 test('the host can show a pinned veto for repair without admitting it as a production dependency',async t=>{
   const {call,plan,advance,backend,dir}=await fixture(t);
   await call('plan',{...plan,target:'clay'});
@@ -150,6 +212,132 @@ test('the host can show a pinned veto for repair without admitting it as a produ
   await assert.rejects(backend.checkpointPreviews(invalidParent,h,store,scope),{code:'LINEAGE_INVALID'});
   await fs.writeFile(path.join(dir,'audit-'+h.id+'.json'),'{}');
   await assert.rejects(backend.checkpointPreviews(s,h,store,scope),{code:'AUDIT_INVALID'});
+});
+
+test('a local clay subscore veto can be inspected and resumed before the first blind audit',async t=>{
+  const {call,plan,advance,c,state,backend,projectId,taskId,jobs}=await fixture(t,{localClayVeto:true,
+    policy:{requiredWholeRoles:wholeViewOrder,autoAdvance:true}});
+  await call('plan',{...plan,target:'final'});
+  const s=await advance(7),id=s.bindings['body:clay'],h=s.heads[id];
+  assert.equal(h.hardVeto,true);
+  assert.equal(s.audits[id],'failed');
+  assert.equal(s.auditRefs[id],undefined);
+  assert.equal(s.bindingProofs[id],undefined);
+  await assert.rejects(backend.verifyBinding(s,h),{code:'LINEAGE_INVALID'});
+  await call('pause',{mode:'drain',reason:'Review failed clay'});
+  const ui={projectId,taskId,epoch:s.epoch,trusted:true,source:'ui'};
+  const {data}=await c.handle({...ui,turnId:uuid(),role:'scheduler'},
+    {v:1,projectId,taskId,action:'status',args:{}});
+  const {gateId,decisionId,evidenceDigest}=data.resumeGate;
+  await c.deliverTrustedEvent(ui,{type:'UserDecision',eventId:uuid(),expectedRevision:(await state()).revision,
+    option:'resume',scope:'resume',gateId,decisionId,evidenceDigest,authorizationId:uuid(),expiresAt:'2099-01-01T00:00:00Z'});
+  const runtime=createMockAgentRuntime([async function* (turn,responses) {
+    yield {type:'start'};
+    const [text,...images]=turn.messages.at(-1).content,meta=JSON.parse(text.text);
+    assert.equal(images.length,2);
+    assert.deepEqual(meta.repairPreviews,[{checkpointId:id,stage:'clay',partId:'body',images:[1,2]}]);
+    const inspect=uuid();
+    yield {type:'tool_call',callId:inspect,name:'master_inspect',args:{kind:'checkpoint',id,include:['previews','quality']}};
+    assert.deepEqual(responses.at(-1).result.data.referencesInPrompt,[1,2]);
+    assert.equal(responses.at(-1).result.data.quality.score,86.6);
+    yield {type:'tool_result',callId:inspect,ok:true};
+    const revise=uuid();
+    yield {type:'tool_call',callId:revise,name:'master_revise',args:{...revision,stage:'clay',brief:'Realign the arch profile',
+      expectedRevision:meta.revision,idempotencyKey:uuid()}};
+    assert.equal(responses.at(-1).result.ok,true,JSON.stringify(responses.at(-1).result.error));
+    yield {type:'tool_result',callId:revise,ok:true};
+    yield {type:'end',reason:'stop',result:{role:'scheduler',text:'Revised',disposition:'reply'}};
+  }],{track:'cli'});
+  await c.runDecisionTurn(runtime,{projectId,taskId,epoch:s.epoch,role:'scheduler',turnId:uuid(),wakeOnly:true});
+  assert.equal(runtime.turns.length,1);
+  const next=await advance();
+  assert.equal(jobs.at(-1).stage,'clay');
+  assert.equal(jobs.at(-1).sourceId,s.bindings['body:part_views']);
+  assert.equal(jobs.at(-1).strategy,'Realign the arch profile');
+  assert.equal(next.audits[id],'failed');
+  assert.equal(next.audits[next.bindings['body:clay']],'missing');
+  assert.equal(next.meter.used.attempts['body:clay'],2);
+  assert.equal(next.activeBomId,s.activeBomId);
+});
+
+test('progress flow keeps the approved views and a read-only local clay rejection across a paused task reload',async t=>{
+  const {call,plan,advance,state,dir,backend}=await fixture(t,{localClayVeto:true});
+  await call('plan',{...plan,target:'clay'});
+  await advance(7);
+  await call('pause',{mode:'drain',reason:'Review clay'});
+  const s=await state(),id=s.bindings['body:clay'],parent=s.bindings['body:part_views'];
+  const trace=()=>readAgentTrace(dir,s.settings,{state:s,dir});
+  const {steps}=await trace();
+  assert.deepEqual(steps.map(v=>v.stage),['bom','whole_views','part_design','part_views','clay']);
+  const clay=steps.find(row=>row.id===id);
+  assert.equal(clay.parent,parent);
+  assert.equal(clay.readOnly,true);
+  assert.equal(clay.audit.hardVeto,true);
+  assert.equal(clay.quality.passed,false);
+  assert.equal(clay.scriptScore,86.6);
+  assert.equal(clay.score,null);
+  assert.deepEqual(await readAgentTraceImage(dir,id,'render_front.png'),png);
+  await assert.rejects(backend.verifyBinding(s,s.heads[id]),{code:'LINEAGE_INVALID'});
+  assert.equal(s.bindingProofs[id],undefined);
+  assert.equal((await state()).lastSeq,s.lastSeq);
+  // A damaged rejection must not hide independent records or supply repair evidence.
+  const original=s.heads[id].digest;
+  s.heads[id].digest=sha256Hex('tampered');
+  assert.deepEqual((await trace()).steps.map(row=>row.id),steps.slice(0,-1).map(row=>row.id));
+  s.heads[id].digest=original;
+  await fs.writeFile(path.join(dir,'audit-'+id+'.json'),'{}');
+  const remaining=(await trace()).steps;
+  assert.ok(remaining.some(row=>row.id===parent));
+  assert.ok(!remaining.some(row=>row.id===id));
+});
+
+test('switching runtimes while paused preserves a closed clay rejection for the graph and repair previews',async t=>{
+  const {call,plan,advance,c,state,backend,dir}=await fixture(t,{localClayVeto:true});
+  await call('plan',{...plan,target:'clay'});
+  await advance(7);
+  await call('pause',{mode:'drain',reason:'Review clay'});
+  const before=await state(),id=before.bindings['body:clay'];
+  await c.switchRuntime(createMockAgentRuntime([],{track:'cli'}));
+  const s=await state(),h=s.heads[id];
+  assert.equal(s.epoch,before.epoch+1);
+  assert.equal(s.state,'PAUSED');
+  const {steps}=await readAgentTrace(dir,s.settings,{state:s,dir});
+  assert.equal(steps.find(row=>row.id===id)?.readOnly,true);
+  const scope={taskId:s.taskId,turnId:uuid(),role:'scheduler',epoch:s.epoch,inputVersion:s.inputVersion};
+  const preview=source=>backend.checkpointPreviews(source,h,createPreviewStore(),scope);
+  assert.equal((await preview(s)).length,2);
+  await assert.rejects(backend.verifyBinding(s,h),{code:'LINEAGE_INVALID'});
+  for (const change of [
+    (x,op)=>op.closed=false,
+    (x,op)=>op.headIds=[],
+    (x,op)=>op.epoch=x.epoch,
+    x=>x.observedDigest=sha256Hex('changed input'),
+  ]) {
+    const invalid=structuredClone(s);
+    change(invalid,Object.values(invalid.operations).find(op=>op.headIds.includes(id)));
+    await assert.rejects(preview(invalid),{code:'LINEAGE_INVALID'});
+  }
+});
+
+test('a local clay preview still requires a verified source, original job, receipt and intact renders',async t=>{
+  const {call,plan,advance,backend,dir}=await fixture(t,{localClayVeto:true});
+  await call('plan',{...plan,target:'clay'});
+  const s=await advance(7),h=s.heads[s.bindings['body:clay']];
+  const store=createPreviewStore(),scope={taskId:s.taskId,turnId:uuid(),role:'scheduler',epoch:s.epoch,inputVersion:s.inputVersion};
+  const preview=state=>backend.checkpointPreviews(state,h,store,scope);
+  assert.equal((await preview(s)).length,2);
+  for (const change of [
+    x=>delete x.bindings['body:clay'],
+    x=>x.audits[x.bindings['body:part_views']]='failed',
+    x=>x.operations={},
+    x=>x.heads[h.id].digest=sha256Hex('wrong'),
+  ]) {
+    const invalid=structuredClone(s);
+    change(invalid);
+    await assert.rejects(preview(invalid),{code:'LINEAGE_INVALID'});
+  }
+  await fs.writeFile(path.join(dir,h.id,'render_front.png'),'changed');
+  await assert.rejects(preview(s),/preview changed/);
 });
 
 test('studio HTTP run continues through three reviewed image stages into clay after an acknowledged CLI advance exits',async t=>{
@@ -257,7 +445,7 @@ test('a legacy four-view checkpoint without a gate remains readable only for its
   await assert.rejects(readBoundCheckpoint({...s,policy:{requiredWholeRoles:wholeViewOrder}},h,{dir}),{code:'QUALITY_FAILED'});
 });
 
-for (const stage of ['whole_views','part_views']) test('a pinned '+stage+' veto repairs the selected region and still needs a new audit',async t=>{
+for (const stage of ['whole_views','part_views']) test('a pinned '+stage+' veto repairs only the selected direction and still needs a new audit',async t=>{
   const {call,plan,advance,jobs,backend}=await fixture(t,{veto:stage});
   await call('plan',plan);
   const s=await advance(stage==='part_views'?6:2);
@@ -271,12 +459,32 @@ for (const stage of ['whole_views','part_views']) test('a pinned '+stage+' veto 
   const next=await advance(),draft=next.bindings[key];
   await assert.rejects(backend.checkpointPreviews(next,s.heads[id],store,scope),{code:'LINEAGE_INVALID'});
   assert.equal(jobs.at(-1).reuseViews?.id,id);
-  assert.deepEqual(jobs.at(-1).viewEdit,viewEdit);
+  assert.deepEqual(jobs.at(-1).viewEdit,{redrawViews:['left']});
+  assert.equal(jobs.at(-1).auditRedraw,true);
+  assert.deepEqual(jobs.at(-1).viewRepairs[0].box,[.1,.2,.6,.7]);
   assert.equal(next.audits[draft],'missing');
   const done=await advance();
   assert.equal(done.audits[draft],'passed');
   assert.equal(done.audits[id],'failed');
   assert.equal(done.activeBomId,s.activeBomId);
+});
+
+for (const stage of ['part_views','whole_views'])
+test(stage+' review boxes never restrict automatic replacements or widen manual edits',async t=>{
+  const {call,plan,advance,backend}=await fixture(t,{veto:stage});
+  await call('plan',plan);
+  const whole=stage==='whole_views';
+  const s=await advance(whole?2:6),baseId=s.bindings[whole?'root:whole_views':'body:part_views'];
+  const args={...revision,stage,baseId,viewEdit,...(whole && {partIds:undefined})};
+  const manual=stageEdit(s,args);
+  await backend.validateEdit(s,manual);
+  assert.deepEqual(manual.edit.viewEdit,viewEdit);
+  const automatic=stageEdit(s,args);
+  await backend.validateEdit(s,automatic,{automaticRepair:true});
+  assert.deepEqual(automatic.edit.viewEdit,{redrawViews:['left']});
+  assert.equal(automatic.edit.auditRedraw,true);
+  const other=stageEdit(s,{...args,viewEdit:{redrawViews:['right']}});
+  await assert.rejects(backend.validateEdit(s,other,{automaticRepair:true}),{code:'CONSTRAINT_CONFLICT'});
 });
 
 for (const frontStop of ['legacy','current','manual'])
@@ -289,7 +497,7 @@ test('resuming an unchanged rejected front respects the pinned repair scope: '+f
     brief:'Center the hinge',reason:'Offset hinge'});
   const failed=await advance();
   assert.equal(failed.pendingReasons[0],'QUALITY_FAILED');
-  assert.deepEqual(jobs[1].viewEdit,viewEdit);
+  assert.deepEqual(jobs[1].viewEdit,frontStop==='manual'?viewEdit:{redrawViews:['left']});
   await call('advance',{planId:s.planId,decisionId:failed.pendingDecision.decisionId,maxJobs:1,until:'one_stage'},
     frontStop==='manual'?'INVALID_STATE':'CONSTRAINT_CONFLICT');
   await call('pause',{mode:'drain',reason:'Inspect locked front'});
@@ -308,7 +516,7 @@ test('resuming an unchanged rejected front respects the pinned repair scope: '+f
     assert.ok(wakes.every(w=>w.status==='consumed'));
     assert.equal(jobs[2].reuseViews.id,id);
     assert.equal(jobs[2].auditRedraw,true);
-    assert.deepEqual(jobs[2].viewEdit,viewEdit);
+    assert.deepEqual(jobs[2].viewEdit,{redrawViews:['left']});
     assert.equal(after.audits[after.bindings['root:whole_views']],'passed');
   } else assert.equal(jobs.length,2);
 });
@@ -490,8 +698,8 @@ test('operation changes invalidate only the edited mesh, its mirror and final as
   assert.deepEqual(jobs[0].upperBound,{});
 });
 
-test('a camera defect overrides local box suggestions on that view only',()=>{
+test('automatic repairs select complete directions for both projection and local defects',()=>{
   const rows=[{role:'front',box:[.1,.2,.6,.7]},{role:'front',issue:'[camera] tilt'},
     {role:'left',box:[.1,.2,.6,.7],fix:'Keep the camera angle fixed.'}];
-  assert.deepEqual(editFromReview(rows,wholeViewOrder),{...viewEdit,redrawViews:['front','left']});
+  assert.deepEqual(editFromReview(rows,wholeViewOrder),{redrawViews:['front','left']});
 });

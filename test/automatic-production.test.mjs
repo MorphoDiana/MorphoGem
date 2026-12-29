@@ -28,7 +28,7 @@ test('job estimate includes delivery, image targets and mirror work, and validat
 async function scenario(t,overrides={},onProduce) {
   const projectDir=await fs.mkdtemp(path.join(os.tmpdir(),'auto-mg-'));
   t.after(()=>fs.rm(projectDir,{recursive:true,force:true}));
-  const taskId=randomUUID(),projectId='local',budget=productionBudget(productionDefaults);
+  const taskId=randomUUID(),projectId='local',budget=overrides.budget??productionBudget(productionDefaults);
   const jobs=[],heads=new Map();
   const c=createMasterController({projectDir,projectId,taskId,budget,settings:{localModelingOnly:true,concurrency:2},
     policy:{automaticProduction:true,deliveryAuthorized:true},commitPublication:(s,decision)=>{
@@ -39,10 +39,10 @@ async function scenario(t,overrides={},onProduce) {
     executors:{
       produce:async j=>{
         jobs.push(j.stage);
-        await onProduce?.(j);
+        const usage=await onProduce?.(j);
         const head={id:randomUUID(),digest:digest(j.jobId),stage:j.stage,partId:j.partId,passed:false};
         heads.set(head.id,head);
-        return {ok:true,head,missingAudit:true};
+        return {ok:true,head,missingAudit:true,...(usage && {usage})};
       },
       audit_only:j=>{
         jobs.push('audit '+j.stage);
@@ -58,14 +58,78 @@ async function scenario(t,overrides={},onProduce) {
   return {c,jobs};
 }
 const noModel={capabilities(){throw Error('Unexpected paid scheduler call');}};
-test('continuous production crosses every work limit and still requires each review and publication',async t=>{
+const cliTokens={workerTrack:'cli',estimateJob:()=>({tokens:262144,modelRequests:1,toolCalls:8})};
+test('disabling the CLI job token check records both ice build overruns and keeps independent review',async t=>{
+  const {c,jobs}=await scenario(t,{...cliTokens,track:'api',continuous:true,tokenBudgetCheck:false},
+    j=>j.stage==='clay'?{tokens:j.partId==='a'?384657:284283,modelRequests:1,toolCalls:3}:undefined);
+  await c.wake(noModel,{maxTurns:0});
+  const s=await c.ledger.state();
+  assert.equal(s.state,'COMPLETED');
+  assert.equal(s.meter.tokenBudgetCheck,false);
+  assert.equal(s.meter.used.tokens,384657+284283);
+  assert.equal(s.meter.reserved.tokens,0);
+  assert.deepEqual(s.reservations,{});
+  assert.equal(jobs.filter(k=>k==='audit clay').length,2);
+  const clay=Object.values(s.operations).flatMap(o=>o.jobs).filter(j=>j.kind==='produce' && j.stage==='clay');
+  assert.equal(clay.length,2);
+  for(const j of clay) {
+    assert.equal(j.observedTokenOverrun,j.partId==='a'?122513:22139);
+    assert.equal(j.budgetIssue,undefined);
+    assert.equal(j.status,'succeeded');
+    assert.equal(s.audits[j.headId],'passed');
+  }
+});
+test('default enforces CLI reservation and a trusted resume can change it without refunding usage',async t=>{
+  const {c}=await scenario(t,cliTokens,()=>({tokens:384657}));
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'PAUSED');
+  const {projectId,taskId,epoch}=s;
+  const ui={projectId,taskId,epoch,trusted:true,source:'ui',role:'scheduler',turnId:randomUUID()};
+  const stopped=await c.handle(ui,{v:1,action:'status',projectId,taskId,args:{}});
+  assert.equal(stopped.data.blockedStages[0].tokenOverrun,122513);
+  const resume={type:'UserDecision',eventId:randomUUID(),scope:'resume',option:'resume',
+    gateId:s.pauseGateId,decisionId:s.pendingDecision.decisionId,evidenceDigest:s.pendingDecision.evidenceDigest,
+    expectedRevision:s.revision,authorizationId:randomUUID(),expiresAt:new Date(Date.now()+60000).toISOString(),tokenBudgetCheck:false};
+  await assert.rejects(c.deliverTrustedEvent(ui,{...resume,tokenBudgetCheck:'false'}),{code:'INVALID_REQUEST'});
+  await assert.rejects(c.deliverTrustedEvent(ui,{...resume,option:'approve'}),{code:'INVALID_REQUEST'});
+  await assert.rejects(c.deliverTrustedEvent(ui,{...resume,expectedRevision:s.revision-1}),{code:'REVISION_CONFLICT'});
+  assert.notEqual((await c.ledger.state()).meter.tokenBudgetCheck,false);
+  await c.deliverTrustedEvent(ui,resume);
+  assert.equal((await c.deliverTrustedEvent(ui,resume)).replayed,true);
+  const status=await c.handle(ui,{v:1,action:'status',projectId,taskId,args:{}});
+  assert.equal(status.data.budget.tokenBudgetCheck,false);
+  assert.deepEqual(status.data.budget.used,s.meter.used);
+  assert.deepEqual(status.data.budget.limit,s.meter.limit);
+  const job=Object.values((await c.ledger.state()).operations)[0].jobs[0];
+  assert.equal(job.errorCode,'BUDGET_EXHAUSTED');
+  assert.equal(job.budgetOverrun.tokens,122513);
+  assert.equal(job.headId,undefined);
+});
+for(const [label,cfg,usage] of [
+  ['API worker',{workerTrack:'api'},{tokens:384657}],
+  ['unidentified worker',{workerTrack:undefined},{tokens:384657}],
+  ['task token limit',{}, {tokens:productionBudget(productionDefaults).maxTokens+1}],
+  ['mixed limits',{continuous:true},{tokens:384657,modelRequests:2}],
+  ['fee limit',{continuous:true},{tokens:384657,costMicros:1}],
+  ['Tripo allowance',{continuous:true},{tokens:384657,tripoCalls:1}],
+]) test('CLI token opt-out preserves '+label,async t=>{
+  const {c}=await scenario(t,{...cliTokens,track:'cli',tokenBudgetCheck:false,...cfg},()=>usage);
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'PAUSED');
+  const job=Object.values(s.operations)[0].jobs[0];
+  assert.equal(job.errorCode,'BUDGET_EXHAUSTED');
+  assert.equal(job.observedTokenOverrun,undefined);
+  assert.equal(s.meter.used.tokens,usage.tokens);
+  assert.equal(s.meter.reserved.tokens,0);
+});
+test('continuous production crosses work limits and still requires review and publication beyond round three',async t=>{
   const {c,jobs}=await scenario(t,{continuous:true,settings:{localModelingOnly:true,maxIterations:1},
     estimateJob:()=>({images:1,modelRequests:1,tokens:50,toolCalls:2})});
   await c.ledger.transaction(({s,commit})=>{
     const {limit,used}=s.meter;
     for (const key of ['activeMs','modelRequests','jobs','images','toolCalls','tokens','decisionTurns'])
       used[key]=limit['max'+key[0].toUpperCase()+key.slice(1)];
-    used.attempts={'root:whole_views':5,'root:whole_views:audit':5};
+    used.attempts={'root:whole_views':5,'root:whole_views:audit':5,'a:part_design':5,'a:part_design:audit':5};
     debit(s,{decisionTurns:1});
     for(const amount of [{costMicros:1},{tripoCalls:1},{parallel:limit.maxParallel+1}])
       assert.throws(()=>reserveBudget(s,randomUUID(),amount),{code:'BUDGET_EXHAUSTED'});
@@ -76,22 +140,24 @@ test('continuous production crosses every work limit and still requires each rev
   assert.equal(s.meter.used.jobs,s.meter.limit.maxJobs+26);
   assert.equal(s.meter.used.attempts['root:whole_views'],6);
   assert.equal(s.meter.used.attempts['root:whole_views:audit'],6);
+  assert.equal(s.meter.used.attempts['a:part_design'],6);
+  assert.equal(s.meter.used.attempts['a:part_design:audit'],6);
   assert.deepEqual(jobs.slice(-4),['assembly','audit assembly','final','audit final']);
   assert.ok(s.published.digest);
   assert.deepEqual(s.reservations,{});
 });
 
-test('an existing stage stop can opt in, reload and continue the same plan without resetting usage',async t=>{
-  const {c,jobs}=await scenario(t);
+test('an explicit review budget stop can opt in, reload and continue the same plan without resetting usage',async t=>{
+  const {c,jobs}=await scenario(t,{budget:{...productionBudget(productionDefaults),maxAttemptsPerStage:4}});
   await c.ledger.transaction(({s,commit})=>{
-    s.meter.used.attempts['root:whole_views']=5;
+    s.meter.used.attempts['root:whole_views:audit']=4;
     commit('JobSettled');
   });
   const stopped=await c.wake(noModel);
   const {projectId,taskId,epoch}=stopped;
   const ui={projectId,taskId,epoch,trusted:true,source:'ui',role:'scheduler'};
   const status=async()=> (await c.handle({...ui,turnId:randomUUID()},{v:1,action:'status',projectId,taskId,args:{}})).data;
-  assert.deepEqual((await status()).stageBudget,{stage:'whole_views',partId:null,kind:'produce',used:5,limit:5});
+  assert.deepEqual((await status()).stageBudget,{stage:'whole_views',partId:null,kind:'audit_only',used:4,limit:4});
   assert.equal((await status()).resumeGate,null);
   const resume=(s,d)=>c.deliverTrustedEvent(ui,{type:'UserDecision',eventId:randomUUID(),scope:'resume',option:'resume',
     gateId:s.pauseGateId,decisionId:d?.decisionId??null,evidenceDigest:d?.evidenceDigest??s.inputDigest,
@@ -104,11 +170,12 @@ test('an existing stage stop can opt in, reload and continue the same plan witho
   assert.equal(enabled.planId,stopped.planId);
   assert.equal(enabled.state,'PAUSED');
   assert.ok((await status()).resumeGate);
-  assert.equal(jobs.length,0);
+  assert.deepEqual(jobs,['whole_views']);
   await resume(enabled);
   const s=await c.wake(noModel,{maxTurns:0});
   assert.equal(s.state,'COMPLETED');
-  assert.equal(s.meter.used.attempts['root:whole_views'],6);
+  assert.equal(s.meter.used.attempts['root:whole_views'],1);
+  assert.equal(s.meter.used.attempts['root:whole_views:audit'],5);
   assert.equal(s.activeBomId,stopped.activeBomId);
 });
 test('ordinary modeling chat advances a verified production plan including delivery',async t=>{
@@ -267,8 +334,8 @@ test('incurred usage beyond the task cap is visible and cannot authorize a retry
     {code:'BUDGET_EXHAUSTED'});
   assert.equal((await c.wake(noModel,{maxTurns:0})).revision,s.revision);
 });
-test('a stage at its attempt ceiling pauses before any worker or scheduler call',async t=>{
-  const {c,jobs}=await scenario(t);
+test('an explicit stage ceiling pauses before any worker or scheduler call',async t=>{
+  const {c,jobs}=await scenario(t,{budget:{...productionBudget(productionDefaults),maxAttemptsPerStage:4}});
   await c.ledger.transaction(({s,commit})=>{
     s.meter.used.attempts['root:whole_views']=s.meter.limit.maxAttemptsPerStage;
     commit('JobSettled');
@@ -280,9 +347,15 @@ test('a stage at its attempt ceiling pauses before any worker or scheduler call'
   assert.equal(status.data.state,'PAUSED');
   assert.equal(status.data.budgetIssue,'stage');
   assert.equal(status.data.blockedStages[0].stage,'whole_views');
+  assert.equal(status.data.stageBudget.limit,s.meter.limit.maxAttemptsPerStage);
+  assert.equal(status.data.stageBudget.viewRoundsExhausted,undefined);
+  assert.equal(status.data.resumeGate,null);
   assert.equal(status.data.budget.used.jobs,0);
   assert.equal(jobs.length,0);
   assert.equal((await c.wake(noModel)).revision,s.revision);
+  const extended=await c.enableContinuous();
+  assert.equal(extended.meter.continuous,true);
+  assert.equal(extended.state,'PAUSED');
 });
 test('automatic runs do not waive review, preflight failure or user delivery gates',async t=>{
   for (const [config,state,reason] of [

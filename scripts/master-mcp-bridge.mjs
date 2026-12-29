@@ -18,15 +18,32 @@ const fields=(o,keys)=>object(o) && Object.keys(o).every(k=>keys.includes(k));
 const maxFrame=512*1024;
 
 // agy adds toolSummary to eager calls. Only extend the schema sent to MCP clients.
-function addToolSummary(node) {
+function addToolSummary(node,nested=true) {
   if (!node || typeof node!=='object') return;
   if (node.additionalProperties===false && object(node.properties) && !Object.hasOwn(node.properties,'toolSummary'))
     node.properties.toolSummary={type:'string',maxLength:240};
-  for (const child of Object.values(node)) addToolSummary(child);
+  if (nested) for (const child of Object.values(node)) addToolSummary(child);
 }
 function declaresToolSummary(schema) {
   return Object.hasOwn(schema.properties??{},'toolSummary') ||
     ['oneOf','anyOf','allOf'].some(key=>schema[key]?.some(declaresToolSummary));
+}
+
+// Older bridge schemas offered summaries on every closed worker object.
+// Remove only that metadata, never a declared field or arbitrary extra keys.
+function stripSummary(args,properties) {
+  if (Object.hasOwn(args,'toolSummary')) {
+    guard(typeof args.toolSummary==='string' && Array.from(args.toolSummary).length<=240);
+    delete args.toolSummary;
+  }
+  if (!properties) return;
+  for (const [key,schema] of Object.entries(properties)) {
+    if (!Object.hasOwn(args,key)) continue;
+    const child=schema.type==='array'?schema.items:schema;
+    if (child?.additionalProperties!==false || !object(child.properties) || declaresToolSummary(child)) continue;
+    const values=schema.type==='array'?args[key]:[args[key]];
+    if (Array.isArray(values)) for (const value of values) if (object(value)) stripSummary(value,child.properties);
+  }
 }
 
 // A fresh instance owns one process, one handshake and one reply cache. No
@@ -45,12 +62,12 @@ export function createMasterMcpBridge(turn,{pid,invoke,signal,now=Date.now,maxCo
       Object.hasOwn(productions,job.stage) && job.kind==='produce' && (job.stage!=='coloring'||job.localRepaint));
     names=['worker_get_context',productions[job.stage]];
   }
-  const clientSummaries=new Set();
+  const clientSummaries=new Map();
   const tools=turn.tools.map(({name,inputSchema,description})=>{
     requireScope(names.includes(name) && object(inputSchema));
-    if (!declaresToolSummary(inputSchema)) clientSummaries.add(name);
     const exposed=structuredClone(inputSchema);
-    addToolSummary(exposed);
+    if (!declaresToolSummary(inputSchema)) clientSummaries.set(name,role==='builder'?exposed.properties:null);
+    addToolSummary(exposed,role!=='builder');
     // The client has no direct workspace access. Mutations are proposals
     // subject to the host's role, job, budget and approval checks.
     return {name,inputSchema:exposed,...(description && {description}),
@@ -104,10 +121,7 @@ export function createMasterMcpBridge(turn,{pid,invoke,signal,now=Date.now,maxCo
     requireScope(method==='tools/call' && fields(params,['name','arguments','_meta']) &&
       allowed.has(params.name) && object(params.arguments??{}));
     const args=params.arguments??{};
-    if (clientSummaries.has(params.name) && Object.hasOwn(args,'toolSummary')) {
-      guard(typeof args.toolSummary==='string' && Array.from(args.toolSummary).length<=240);
-      delete args.toolSummary;
-    }
+    if (clientSummaries.has(params.name)) stripSummary(args,clientSummaries.get(params.name));
     const key=digest([params.name,args]);
     const old=calls.get(id);
     if (old) {
@@ -124,12 +138,16 @@ export function createMasterMcpBridge(turn,{pid,invoke,signal,now=Date.now,maxCo
     const callId=randomUUID();
     const response=Promise.resolve().then(async()=>{
       controller.signal.throwIfAborted();
-      const {result,blocks=[]}=await new Promise((resolve,reject)=>{
+      const {result,blocks=[],rejectedBeforeSubmit}=await new Promise((resolve,reject)=>{
         pending.add(reject);
         Promise.resolve().then(()=>invoke({name:params.name,args,callId},scope,controller.signal))
           .then(resolve,reject).finally(()=>pending.delete(reject));
       });
       requireScope(!controller.signal.aborted && now()<deadline);
+      // The host alone can confirm validation failed before production.
+      // Keep the single-submit lock for any provider failure or unknown result.
+      if (role==='builder' && params.name==='worker_generate_views' && rejectedBeforeSubmit===true &&
+          result.ok===false && result.error?.code==='INVALID_REQUEST') submitted=false;
       const content=[{type:'text',text:JSON.stringify(result)},...blocks.map(b=>b.type==='image'?
         {type:'image',mimeType:b.mimeType,data:b.data}:{type:'text',text:b.text})];
       const answer=reply({content,isError:!result.ok});

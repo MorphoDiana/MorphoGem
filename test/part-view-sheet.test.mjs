@@ -67,42 +67,29 @@ test('one metered part sheet anchors the design, keeps numbered masks and maps f
     '--check-part-sheet','--prefix','aligned','--out-dir',folder]]);
 });
 
-test('only an explicit invalid sheet falls back within the same metered job and shares its front',async t=>{
+test('a rejected sheet never starts individual image requests on either route',async t=>{
   for(const track of ['cli','api']) {
-    const {run,requests,steps,calls,refs}=await fixture(t,{track,
-      align:args=>({stdout:JSON.stringify(args.includes('--check-part-sheet')?invalid:ok)})});
-    assert.deepEqual(await run(),files);
-    assert.deepEqual(steps,[1,2,3,4,5].map(i=>(track==='cli'?'image_cli-':'image-')+i));
-    assert.deepEqual(requests.map(r=>r.output),['sheet',...roles].map(role=>'raw-'+role+'.png'));
-    assert.deepEqual(requests[1].references,refs);
-    for(const r of requests.slice(2)) {
-      assert.deepEqual(r.references,['source.png','design.png','raw-front.png']);
-      assert.match(r.prompt,/generated FRONT/);
-      assert.match(r.prompt,/Reference 1 \(source artwork\) controls the base colors/);
-      assert.doesNotMatch(r.prompt,/locator|mask/i);
-    }
-    assert.equal(calls.length,2);
-    assert.deepEqual(calls[1].slice(0,8).filter((_,i)=>i%2===0),roles.map(r=>'--'+r));
+    const {run,requests,steps,calls}=await fixture(t,{track,align:()=>({stdout:JSON.stringify(invalid)})});
+    await assert.rejects(run(),{code:'QUALITY_FAILED',field:'part_sheet'});
+    assert.deepEqual(steps,[track==='cli'?'image_cli-1':'image-1']);
+    assert.deepEqual(requests.map(r=>r.output),['raw-sheet.png']);
+    assert.equal(calls.length,1);
   }
 });
 
-test('individual fallback must confirm all four aligned views before registration',async t=>{
-  for (const result of [invalid,{ok:true,aligned:{front:files.front}}]) {
-    const {run,requests,calls}=await fixture(t,{align:args=>({
-      stdout:JSON.stringify(args.includes('--check-part-sheet')?invalid:result),
-    })});
-    await assert.rejects(run(),{code:'WORKER_FAILED'});
-    assert.equal(requests.length,5);
-    assert.equal(calls.length,2);
-  }
+test('an incomplete alignment cannot register a part or request another image',async t=>{
+  const {run,requests,calls}=await fixture(t,{align:()=>({stdout:JSON.stringify({ok:true,aligned:{front:files.front}})})});
+  await assert.rejects(run(),{code:'WORKER_FAILED'});
+  assert.equal(requests.length,1);
+  assert.equal(calls.length,1);
 });
 
-test('design-only part views take colors from the available design even on individual fallback',async t=>{
+test('design-only part views take colors from the available design',async t=>{
   const {folder}=await fixture(t),requests=[];
   await generatePartViews({folder,part,visual:{refs:[]},refs:['design.png'],brief:'cap',check(){},
     async generate(_,file){requests.push(JSON.parse(await fs.readFile(file,'utf8')));},
-    async align(args){return {stdout:JSON.stringify(args.includes('--check-part-sheet')?invalid:ok)};}});
-  assert.equal(requests.length,5);
+    async align(){return {stdout:JSON.stringify(ok)};}});
+  assert.equal(requests.length,1);
   for (const {prompt,references} of requests) {
     assert.equal(references[0],'design.png');
     assert.doesNotMatch(prompt,/source artwork/);
@@ -111,9 +98,9 @@ test('design-only part views take colors from the available design even on indiv
 });
 
 test('budget limits, unconfirmed outcomes, cancellation and alignment failures never authorize another image',async t=>{
-  const limited=await fixture(t,{track:'cli',modelRequests:3,align:()=>({stdout:JSON.stringify(invalid)})});
+  const limited=await fixture(t,{track:'cli',modelRequests:1});
   await assert.rejects(limited.run(),{code:'BUDGET_EXHAUSTED',field:'image_attempts'});
-  assert.deepEqual(limited.steps,['image_cli-1','image_cli-2']);
+  assert.deepEqual(limited.steps,[]);
   for(const code of ['OUTCOME_UNKNOWN','TIMEOUT','BUDGET_EXHAUSTED','PROVIDER_UNAVAILABLE','CANCELLED']) {
     const failed=await fixture(t,{generate(){throw Object.assign(Error(code),{code});}});
     await assert.rejects(failed.run(),{code});
@@ -127,7 +114,7 @@ test('budget limits, unconfirmed outcomes, cancellation and alignment failures n
   }
 });
 
-async function revision(t,{fallback=false,broken=false,padded=false}={}) {
+async function revision(t,{badSheet=false,broken=false,padded=false}={}) {
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'mg-sheet-edit-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const folder=path.join(root,'draft'),id='verified',dir=path.join(root,id);
@@ -158,7 +145,7 @@ async function revision(t,{fallback=false,broken=false,padded=false}={}) {
     },
     async align(args) {
       calls.push(args);
-      if (fallback && args.includes('--check-part-sheet')) return {stdout:JSON.stringify(invalid)};
+      if (badSheet) return {stdout:JSON.stringify(invalid)};
       const prefix=args[args.indexOf('--prefix')+1];
       for (const role of roles)
         await fs.writeFile(path.join(folder,prefix+'-'+role+'.png'),broken?'bad png':candidates[role]);
@@ -199,10 +186,39 @@ test('a verified scale veto guides only full unlocked cells and never becomes th
   }
 });
 
-for (const fallback of [false,true]) test('part revisions lock the aligned result and only regenerate chosen views, fallback='+fallback,async t=>{
-  const {folder,run,requests,calls,refs,originals,candidates,edit}=await revision(t,{fallback});
+for (const legacy of [false,true]) test('a part audit replaces complete aligned cells from one 2x2 sheet, legacy boxes='+legacy,async t=>{
+  const {folder,run,requests,calls,originals,candidates}=await revision(t,{padded:true});
+  const redrawViews=['left','right'];
+  const edit={redrawViews,...(legacy && {redrawBoxes:{left:[[.112,.518,.283,.71]],right:[[.664,.424,.887,.704]]}})};
+  const snapshot=structuredClone(edit);
+  const scaleReview=redrawViews.map(role=>({role,area:'silhouette',box:edit.redrawBoxes?.[role]?.[0]}));
+  await run({edit,auditRedraw:true,scaleReview});
+  assert.deepEqual(edit,snapshot);
+  assert.deepEqual(requests.map(r=>r.output),['raw-sheet.png']);
+  assert.equal(calls.length,1);
+  assert.match(requests[0].prompt,/Redraw each selected cell in full/);
+  assert.doesNotMatch(requests[0].prompt,/redrawBoxes|outside the boxes/);
+  assert.ok(requests[0].prompt.includes(JSON.stringify({redrawViews})));
+  for (const role of roles) {
+    const written=await fs.readFile(path.join(folder,files[role]));
+    assert.deepEqual(written,redrawViews.includes(role)?candidates[role]:originals[role]);
+  }
+});
+
+test('a rejected revision never writes a partial result or regenerates individual views',async t=>{
+  for (const auditRedraw of [false,true]) {
+    const {folder,run,requests,calls}=await revision(t,{badSheet:true});
+    await assert.rejects(run({auditRedraw}),{code:'QUALITY_FAILED',field:'part_sheet'});
+    assert.deepEqual(requests.map(r=>r.output),['raw-sheet.png']);
+    assert.equal(calls.length,1);
+    assert.equal((await fs.readdir(folder)).some(file=>file.startsWith('aligned-')),false);
+  }
+});
+
+test('manual part revisions lock the aligned result and only edit the chosen views',async t=>{
+  const {folder,run,requests,calls,refs,originals,candidates,edit}=await revision(t);
   assert.deepEqual(await run(),files);
-  assert.deepEqual(requests.map(r=>r.output),fallback?['raw-sheet.png','raw-left.png','raw-back.png']:['raw-sheet.png']);
+  assert.deepEqual(requests.map(r=>r.output),['raw-sheet.png']);
   for (const {references,prompt} of requests) {
     assert.deepEqual(references,[...refs,'previous-sheet.png']);
     assert.match(prompt,/Reference 4 is the approved isolated part design/);
@@ -218,11 +234,7 @@ for (const fallback of [false,true]) test('part revisions lock the aligned resul
     const p=4*((i%2)*4+8*4*Math.floor(i/2));
     assert.deepEqual([...sheet.rgba.slice(p,p+8)],[255,255,255,255,11+i,100,200,255]);
   }
-  if (fallback) {
-    assert.equal(calls.length,2);
-    assert.deepEqual(calls[1].slice(0,8).filter((_,i)=>i%2===1).map(file=>path.basename(file)),
-      ['base-front.png','raw-left.png','base-right.png','raw-back.png']);
-  }
+  assert.equal(calls.length,1);
   const read=role=>fs.readFile(path.join(folder,files[role]));
   for (const role of ['front','right']) assert.deepEqual(await read(role),originals[role]);
   assert.deepEqual(await read('back'),candidates.back);
@@ -263,8 +275,14 @@ test('production aligner maps a local 2x2 sheet and rejects a single image cross
         await fs.writeFile(path.join(dir,output),encodeRgbaPng(size,size,rgba));
       }
       const {run,requests,folder}=await fixture(t,{align,generate:paint});
+      if (!complete) {
+        await assert.rejects(run(),{code:'QUALITY_FAILED',field:'part_sheet'});
+        assert.equal(requests.length,1);
+        assert.ok((await fs.stat(path.join(folder,'raw-sheet.png'))).size>0);
+        continue;
+      }
       assert.deepEqual(await run(),files);
-      assert.equal(requests.length,complete?1:5);
+      assert.equal(requests.length,1);
       const previous={id:'previous',images:files,resources:{}};
       await fs.mkdir(path.join(folder,previous.id));
       for(const [i,role] of roles.entries()) {
@@ -272,7 +290,7 @@ test('production aligner maps a local 2x2 sheet and rejects a single image cross
         previous.resources[files[role]]=sha256Hex(bytes);
         await fs.writeFile(path.join(folder,previous.id,files[role]),bytes);
         const {width,height,rgba}=decodePngToRgba(bytes);
-        assert.equal(rgba[(width*(height/2)+width/2)*4],complete?45+i*37:45);
+        assert.equal(rgba[(width*(height/2)+width/2)*4],45+i*37);
       }
       const draft=path.join(folder,'revision'),edited=[];
       await fs.mkdir(draft);
@@ -283,14 +301,14 @@ test('production aligner maps a local 2x2 sheet and rejects a single image cross
           edited.push(req.output);
           await paint(req,draft,true);
         }});
-      assert.deepEqual(edited,complete?['raw-sheet.png']:['raw-sheet.png','raw-left.png']);
+      assert.deepEqual(edited,['raw-sheet.png']);
       for (const role of roles) {
         const bytes=await fs.readFile(path.join(draft,files[role]));
         if (role!=='left') assert.equal(sha256Hex(bytes),previous.resources[files[role]]);
         else {
           const {width,height,rgba}=decodePngToRgba(bytes);
           assert.equal(rgba[(width*(height/2)+width/2)*4],205);
-          assert.equal(rgba[(width*(height/4)+width/2)*4],complete?82:45);
+          assert.equal(rgba[(width*(height/4)+width/2)*4],82);
         }
       }
     }
