@@ -11,6 +11,7 @@ import {readCheckpointOperations} from '../scripts/clay-operation-edits.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {digest} from '../scripts/master-schema.mjs';
 import {productionTempRoot} from '../server/server-blender.mjs';
+import {withWorkspaceWorker} from '../server/server-sandbox.mjs';
 
 test('real Blender: a pinned clay edit rebuilds only its branch without a Worker or provider',
   {skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
@@ -47,7 +48,14 @@ test('real Blender: a pinned clay edit rebuilds only its branch without a Worker
   const context={signal:new AbortController().signal,effect:offline};
   await assert.rejects(produce({...job,jobId:uuid(),geometryEdit:{...job.geometryEdit,digest:digest('stale')}},context),
     {code:'LINEAGE_INVALID'});
-  const result=await produce(job,context);
+  const other={...job,jobId:uuid()};
+  const [result,sibling]=await Promise.all([job,other].map(ticket=>
+    withWorkspaceWorker(projectDir,workspace=>produce(ticket,{...context,workspace}))));
+  assert.equal(sibling.ok,true);
+  assert.notEqual(sibling.head.id,result.head.id);
+  assert.equal((await checkpoint(dir,sibling.head.id)).createdBy,other.jobId);
+  assert.equal((await readSelection(path.join(dir,'refine-'+other.jobId))).id,sibling.head.id);
+  assert.equal(await fs.stat(path.join(projectDir,'.workspace-frozen')).catch(()=>null),null);
   assert.equal(result.ok,true);
   assert.notEqual(result.head.id,prior.id);
   const next=await checkpoint(dir,result.head.id);

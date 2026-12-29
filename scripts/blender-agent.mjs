@@ -20,7 +20,7 @@ import {
 import {checkFBX} from '../public/mgem-project.mjs';
 import {digest,sha256Hex} from './master-schema.mjs';
 import {fileState,withCheckpointTransaction,workspaceProject} from '../server/server-project-tx.mjs';
-import {runTrustedPipeline,buildGeneratedMesh} from '../server/server-sandbox.mjs';
+import {runTrustedPipeline,buildGeneratedMesh,coordinatedWorker} from '../server/server-sandbox.mjs';
 import {branchFolder, refinementProgress} from './agent-refinement.mjs';
 import {artifactCheckpoint,isRolledBackCheckpoint,recordArtifact,ROLLED_BACK_DIR} from './agent-artifacts.mjs';
 import {isQuadTopology,modelSettings,normalizeTopologyStats,QUAD_MIN_PCT,topologies,validTopologyCounts} from '../public/agent-model-settings.mjs';
@@ -1684,9 +1684,8 @@ async function checkedColoringDraft(draftDir) {
   return draft;
 }
 
-// A generated Blender script is checked against a snapshot of the entire project.
-// Branches can prepare their views concurrently. Serialize the builds and defer
-// their audit callbacks until the last sandbox in this project has left.
+// Standalone callers do not participate in the Master's workspace barrier.
+// Retain their original serial queue and stale-input checks.
 const projectBuildQueues = new Map();
 async function queueBuild(dir, run, host, executeBuild) {
   const {signal} = host;
@@ -1698,6 +1697,15 @@ async function queueBuild(dir, run, host, executeBuild) {
     const {hash,identity} = fileState(path.join(folder,name));
     return [hash,identity];
   });
+  if (coordinatedWorker(host.workspace,root) && folder!==dir) {
+    const before=JSON.stringify(stamp());
+    await host.assertCurrent?.();
+    return executeBuild(()=>{
+      signal?.throwIfAborted();
+      if (JSON.stringify(stamp())!==before)
+        throw Object.assign(Error('Queued Blender build inputs changed'),{code:'STALE_EPOCH'});
+    });
+  }
   const queue = projectBuildQueues.get(key);
   const before = queue && JSON.stringify(stamp());
   const ticket = Promise.withResolvers();
@@ -1736,7 +1744,7 @@ async function queueBuild(dir, run, host, executeBuild) {
 
 export async function agentCommand(dir, run, cmd, arg, projectionViews, host={}) {
   if (!dir || !run) throw Error('Blender Agent workspace and run are required');
-  const executeCommand = () => runAgentCommand(dir,run,cmd,arg,projectionViews,host);
+  const executeCommand = revalidate => runAgentCommand(dir,run,cmd,arg,projectionViews,{...host,revalidate});
   return cmd === 'build' ? queueBuild(dir,run,host,executeCommand) : executeCommand();
 }
 
@@ -2124,6 +2132,7 @@ async function runAgentCommand(dir, run, cmd, arg, projectionViews, host) {
     if (coloringDraft) await fs.writeFile(file('build.py'), coloringDraft);
     else await fs.copyFile(path.join(draftDir, 'build.py'), file('build.py'));
     const result=await buildGeneratedMesh({dir,projectDir:workspaceProject(dir),
+      workspace:host.workspace,revalidate:host.revalidate,
       scriptPath:file('build.py'),blender,signal:host.signal,python:(await findVisionPython()).python});
     checkFBX(result.files['model.fbx']);
     for (const [name,bytes] of Object.entries(result.files)) await fs.writeFile(file(name),bytes,{flag:'wx'});

@@ -1032,7 +1032,24 @@ export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({}),
     enqueue(id,route[i],deps,mirror);
   }
   jobs.sort((a,b)=>Number(b.kind==='audit_only')-Number(a.kind==='audit_only'));
-  return jobs.filter(j=>op.until!=='one_stage' || j.stage===jobs[0].stage && j.kind===jobs[0].kind);
+  // In an automatic build each requested part can have a different next
+  // stage. Manual single-stage work and confirmation gates remain in lockstep.
+  return op.pipeline ? jobs : jobs.filter(j=>op.until!=='one_stage' || j.stage===jobs[0].stage && j.kind===jobs[0].kind);
+}
+
+// Recompute readiness against committed heads after *each* settlement. A
+// rejected part waits for a decision. Its siblings can still use their grant.
+export function refillPartJobs(s,op,schedule) {
+  if (!op.pipeline || op.until!=='next_milestone' || op.closed || op.unknown || op.phase ||
+      s.state!=='RUNNING' || s.pauseMode || s.userGate || s.inputApproval || s.inputDigest!==s.observedDigest ||
+      op.epoch!==s.epoch || op.operationId!==s.activeOperationId || s.policy?.confirmEachStage || s.forkScope) return;
+  const busy=new Set(op.jobs.filter(j=>j.status!=='succeeded').map(j=>j.partId));
+  const room=op.grantedJobs-op.claimed-op.jobs.filter(j=>j.status==='queued').length;
+  if (room<=0) return;
+  const partIds=op.partIds.filter(id=>!busy.has(id));
+  if (!partIds.length) return;
+  const ready=compileJobs(s,{...op,partIds},schedule).filter(j=>j.partId && !tripoStages.includes(j.stage));
+  op.jobs.push(...ready.slice(0,room));
 }
 
 function lookup(s,token,status) {
@@ -1171,7 +1188,7 @@ export function settleJob(s,token,result,{now=performance.now(),workerTrack}={})
     s.audits[head.id]=result.missingAudit ? 'missing' : passed ? 'passed' : 'failed';
     s.bindings[key]=head.id;
     if (passed) s.selected[job.partId || 'root']=head.id;
-    op.headIds.push(head.id);
+    if (!op.headIds.includes(head.id)) op.headIds.push(head.id);
     job.headId=head.id;
     if (!result.missingAudit) {
       const group=observeProgress(s,job,{...result,advanced:passed});
@@ -1189,7 +1206,9 @@ export function settleJob(s,token,result,{now=performance.now(),workerTrack}={})
     }
   }
   if (code) {
-    op.closed=true;
+    const localRejection=op.pipeline && job.partId && job.headId &&
+      ['QUALITY_FAILED','NO_PROGRESS'].includes(code) && !tripoStages.includes(job.stage);
+    if (!localRejection) op.closed=true;
     job.errorCode=code;
     if (code==='BUDGET_EXHAUSTED' && (result.budgetIssue==='job' || job.budgetOverrun)) {
       job.budgetIssue='job';
@@ -1216,7 +1235,8 @@ export function evaluateMilestone(s,op,options={}) {
   if (!op.closed && op.claimed<op.grantedJobs && op.jobs.some(j=>j.status==='queued')) return null;
   const failed=op.jobs.filter(j=>j.status==='failed');
   const ids=rows=>[...new Set(rows.map(j=>j.partId).filter(Boolean))];
-  const succeeded=ids(op.jobs.filter(j=>j.status==='succeeded'));
+  const succeeded=ids(op.jobs.filter(j=>j.status==='succeeded' &&
+    (!op.pipeline || !failed.some(f=>f.partId===j.partId))));
   const heads=op.headIds.map(id=>s.heads[id]);
   let evidence;
   if (op.tripo) evidence=op.tripo;
@@ -1257,7 +1277,7 @@ export function evaluateMilestone(s,op,options={}) {
       const affected=s.plan.partIds.filter(id=>s.plan.routes[id].includes(stage));
       const reviewed=affected.map(id=>bound(s,id,stage));
       if (reviewed.every(h=>h?.passed)) evidence={kind:'STAGE_READY',stage,affected,heads:reviewed};
-    } else if (!op.closed && op.until==='next_milestone' && op.claimed<op.grantedJobs) {
+    } else if (!op.pipeline && !op.closed && op.until==='next_milestone' && op.claimed<op.grantedJobs) {
       const next=compileJobs(s,op,options);
       if (next.length) { op.jobs.push(...next); return null; }
     }

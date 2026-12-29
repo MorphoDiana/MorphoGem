@@ -185,7 +185,7 @@ export async function probeIsolation({baseline,enhanced}={}) {
   return result;
 }
 
-function snapshot(root) {
+function snapshot(root,keepBytes) {
   const map=new Map();
   function walk(dir) {
     for(const entry of fs.readdirSync(dir,{withFileTypes:true})) {
@@ -194,18 +194,23 @@ function snapshot(root) {
       if(dir===path.join(root,'work') && !['master','blender-agent','workspace-versions.json'].includes(entry.name)) continue;
       if(entry.isDirectory()) { safeDirectory(p); walk(p); continue; }
       guard(entry.isFile(),contaminated);
-      if (!/^\.(mglk-|lock-|tmp-)/.test(entry.name)) map.set(p,fileState(p));
+      if (!/^\.(mglk-|lock-|tmp-)/.test(entry.name)) {
+        const file=fileState(p);
+        // Only rollback needs the old bytes. A mesh batch may span gigabytes
+        // of textures, and all participants share the same integrity check.
+        if (!keepBytes) delete file.bytes;
+        map.set(p,file);
+      }
     }
   }
   walk(root);
   return map;
 }
 
-async function checkIntegrity(opts,before) {
-  return withProjectTransaction({projectDir:opts.projectDir,recovery:true},tx=>withTargets(tx,opts.dir?[opts.dir]:[],[],async ()=>{
+function inspectProject(tx,opts,before) {
     guard(!fs.existsSync(path.join(tx.root,'.workspace-frozen')),contaminated);
     let after;
-    try { after=snapshot(tx.root); } catch { after=null; }
+    try { after=snapshot(tx.root,!before && !!opts.ownsChanges); } catch { after=null; }
     if(!before && after) return after;
     const changes=after?[...new Set([...before.keys(),...after.keys()])].filter(p=>{
       const old=before.get(p),cur=after.get(p);
@@ -225,7 +230,91 @@ async function checkIntegrity(opts,before) {
       }
     }
     throw Object.assign(Error(contaminated),{code:contaminated,report});
-  }));
+}
+async function checkIntegrity(opts,before) {
+  return withProjectTransaction({projectDir:opts.projectDir,recovery:true},tx=>
+    withTargets(tx,opts.dir?[opts.dir]:[],[],()=>inspectProject(tx,opts,before)));
+}
+
+// Workers may write their own branches concurrently. Generated scripts run
+// only in private scratch directories while *all* host writers are quiescent.
+// Keep the project lease through the final check so even ledger commits cannot
+// invalidate the snapshot. Nothing can publish a mesh before its peers exit.
+const pools=new Map(), admissions=new WeakMap();
+const projectKey=p=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p);
+async function runIsolatedBatch(pool) {
+  const batch=pool.pending.splice(0);
+  const targets=[...new Set(batch.map(b=>b.opts.dir).filter(Boolean))];
+  try {
+    const results=await withProjectTransaction({projectDir:pool.root},tx=>withTargets(tx,targets,[],async()=>{
+      const before=inspectProject(tx,{});
+      const outcomes=await Promise.allSettled(batch.map(async b=>{
+        b.opts.signal?.throwIfAborted();
+        b.opts.revalidate?.();
+        return b.execute();
+      }));
+      inspectProject(tx,{},before);
+      return outcomes;
+    }));
+    results.forEach((result,i)=>result.status==='fulfilled'
+      ? batch[i].ticket.resolve(result.value) : batch[i].ticket.reject(result.reason));
+  } catch (error) {
+    // Project integrity is shared. A changed input invalidates the entire
+    // batch, even if one or more Blender processes finished successfully.
+    for (const entry of batch) entry.ticket.reject(error);
+  } finally {
+    const gate=pool.gate;
+    pool.gate=null;
+    gate.resolve();
+  }
+}
+function leaveWriter(pool) {
+  pool.writers--;
+  if (!pool.writers && pool.pending.length) void runIsolatedBatch(pool);
+}
+async function enterWriter(pool) {
+  while (pool.gate) await pool.gate.promise;
+  pool.writers++;
+}
+export async function withWorkspaceWorker(projectDir,work) {
+  const key=projectKey(projectDir);
+  const pool=pools.get(key)??{root:path.resolve(projectDir),writers:0,users:0,gate:null,pending:[]};
+  pools.set(key,pool);
+  pool.users++;
+  await enterWriter(pool);
+  const workspace={};
+  admissions.set(workspace,pool);
+  try { return await work(workspace); }
+  finally {
+    admissions.delete(workspace);
+    leaveWriter(pool);
+    if (!--pool.users) pools.delete(key);
+  }
+}
+export function coordinatedWorker(workspace,projectDir) {
+  const pool=admissions.get(workspace);
+  return !!pool && projectKey(pool.root)===projectKey(projectDir);
+}
+// Release a host writer while a provider is working entirely outside the
+// project. Reacquire it before copying the result into a checkpoint.
+export async function outsideWorkspace(workspace,work) {
+  const pool=admissions.get(workspace);
+  if (!pool) return work();
+  admissions.delete(workspace);
+  leaveWriter(pool);
+  try { return await work(); }
+  finally {
+    await enterWriter(pool);
+    admissions.set(workspace,pool);
+  }
+}
+function isolatedStep(opts,execute) {
+  const pool=admissions.get(opts.workspace);
+  guard(pool && coordinatedWorker(opts.workspace,opts.projectDir) && !opts.ownsChanges,unavailable);
+  pool.gate??=Promise.withResolvers();
+  const ticket=Promise.withResolvers();
+  pool.pending.push({opts,execute,ticket});
+  return outsideWorkspace(opts.workspace,()=>ticket.promise);
 }
 
 function cleanEnvironment(tmp,vision) {
@@ -338,10 +427,16 @@ sys.path.insert(0,os.path.dirname(__file__))
 exec(compile(${JSON.stringify(source.bytes.toString('utf8'))},__file__,'exec'))
 `);
     }
-    const before=opts.projectDir && await checkIntegrity(opts);
+    const coordinated=!!opts.workspace;
+    const before=opts.projectDir && !coordinated && await checkIntegrity(opts);
     let output;
     const restricted=!!blender && restrictedBlenders.get(blender)===opts.python && !!opts.python;
-    try { output=await supervised(tmp,cmd,{...opts,restricted},generated); }
+    const launch=()=>supervised(tmp,cmd,{...opts,restricted},generated);
+    try { output=await (coordinated ? isolatedStep(opts,launch) : launch()); }
+    catch (error) {
+      if (error.code===contaminated) { quarantine=true; await opts.revoke?.(error); }
+      throw error;
+    }
     finally {
       if (before) try { await checkIntegrity(opts,before); }
       catch(e) { quarantine=true; await opts.revoke?.(e); throw e; }
@@ -363,8 +458,8 @@ exec(compile(${JSON.stringify(source.bytes.toString('utf8'))},__file__,'exec'))
 export const runTrustedPipeline=options=>run(options,false);
 export const runGeneratedScript=options=>run(options,true);
 
-export async function buildGeneratedMesh({dir,projectDir,scriptPath,blender,python,signal}) {
-  const opts={dir,projectDir,blender,python,signal};
+export async function buildGeneratedMesh({dir,projectDir,scriptPath,blender,python,signal,workspace,revalidate}) {
+  const opts={dir,projectDir,blender,python,signal,workspace,revalidate};
   const {files}=await runGeneratedScript({...opts,scriptPath,outputs:['model.fbx','model.blend']});
   const copy=fs.mkdtempSync(path.join(productionTempRoot(),'mg-verify-'));
   try {

@@ -25,7 +25,7 @@ test('job estimate includes delivery, image targets and mirror work, and validat
   assert.equal(partStageSequence({surfaceType:'organic'},{localModelingOnly:true}).at(-1),'material');
 });
 
-async function scenario(t,overrides={},onProduce) {
+async function scenario(t,overrides={},onProduce,ids=['a','b']) {
   const projectDir=await fs.mkdtemp(path.join(os.tmpdir(),'auto-mg-'));
   t.after(()=>fs.rm(projectDir,{recursive:true,force:true}));
   const taskId=randomUUID(),projectId='local',budget=overrides.budget??productionBudget(productionDefaults);
@@ -49,7 +49,7 @@ async function scenario(t,overrides={},onProduce) {
         return {ok:true,head:{...heads.get(j.sourceId),passed:true},views:['front','left','top','back','right'].map(role=>({role}))};
       },
     },...overrides});
-  const parts=['a','b'].map(id=>({id,name:id,surfaceType:id==='a'?'organic':'hard_surface'}));
+  const parts=ids.map(id=>({id,name:id,surfaceType:id==='a'?'organic':'hard_surface'}));
   const p=await c.handle({role:'scheduler',epoch:0,projectId,taskId,turnId:randomUUID()},
     {v:1,projectId,taskId,action:'plan',expectedRevision:0,idempotencyKey:randomUUID(),args:{
       intent:'production',bomConfirmation:'auto',goal:'Finish',target:'final',wholeViews:'required',
@@ -225,21 +225,120 @@ test('delegated run advances all stages, separate audits, assembly and verificat
   assert.ok(s.published.digest);
   assert.equal((await c.wake(noModel)).meter.used.jobs,26);
 });
-test('independent designs overlap but generated clay scripts hold the workspace alone',async t=>{
-  const {exclusiveJob}=createMasterBackend({projectPath:'test.mgem'});
-  let overlap=false,active=0,clayOverlap=false;
-  const {c}=await scenario(t,{exclusiveJob},async job=>{
-    active++;
-    if (job.stage==='part_design' && active>1) overlap=true;
-    if (job.stage==='clay' && active>1) clayOverlap=true;
-    await new Promise(r=>setTimeout(r,job.partId?80:0));
-    active--;
+test('automatic builds overlap independent clay jobs and refill a free slot across stages',async t=>{
+  const {withWorker}=createMasterBackend({projectPath:'test.mgem'});
+  const both=Promise.withResolvers(),paint=Promise.withResolvers(),active=new Set();
+  let peak=0,mixed=false;
+  const {c}=await scenario(t,{withWorker},async job=>{
+    if (job.stage==='clay') {
+      active.add(job.partId);
+      peak=Math.max(peak,active.size);
+      if (active.size===2) both.resolve();
+      await both.promise;
+      if (job.partId==='a') await paint.promise;
+      active.delete(job.partId);
+    }
+    if (job.stage==='coloring' && job.partId==='b') {
+      mixed=active.has('a');
+      paint.resolve();
+    }
   });
   const s=await c.wake(noModel,{maxTurns:0});
   assert.equal(s.state,'COMPLETED');
-  assert.ok(overlap);
-  assert.equal(clayOverlap,false);
+  assert.equal(peak,2);
+  assert.ok(mixed);
   assert.equal(s.meter.used.jobs,26);
+  assert.equal(s.meter.used.parallel,0);
+});
+function singleStep(c) {
+  return async function step(partIds) {
+    const s=await c.ledger.state();
+    const {projectId,taskId,epoch,planId}=s;
+    const reply=await c.handle({role:'scheduler',epoch,projectId,taskId,turnId:randomUUID()},
+      {v:1,projectId,taskId,action:'advance',expectedRevision:s.revision,idempotencyKey:randomUUID(),
+        args:{planId,until:'one_stage',maxJobs:partIds?.length??8,...(partIds && {partIds}),
+          ...(s.pendingDecision && {decisionId:s.pendingDecision.decisionId})}});
+    assert.ok(reply.ok,JSON.stringify(reply.error));
+    const {operationId}=reply.data.operation;
+    await c.runOperation(operationId);
+    return (await c.ledger.state()).operations[operationId];
+  };
+}
+test('a new image awaiting approval cannot block an independent pending audit',async t=>{
+  let paidOnly=false;
+  const {c}=await scenario(t,{budget:{...productionBudget(productionDefaults),maxCostMicros:10000000},
+    checkDispatch(jobs,options) {
+      if (paidOnly && options.requireFeeApproval && jobs.some(j=>j.kind==='produce' && j.stage==='part_design'))
+        throw Object.assign(Error('image approval'),{code:'APPROVAL_REQUIRED'});
+    }});
+  const step=singleStep(c);
+  await step();
+  await step();
+  await step(['a']);
+  paidOnly=true;
+  const batch=await step(['a','b']);
+  assert.deepEqual(batch.jobs.map(j=>[j.partId,j.kind,j.status]),[['a','audit_only','succeeded']]);
+  const s=await c.ledger.state();
+  assert.equal(s.audits[s.bindings['a:part_design']],'passed');
+  assert.equal(s.bindings['b:part_design'],undefined);
+  assert.equal(s.meter.used.attempts['b:part_design'],undefined);
+  await assert.rejects(step(['b']),/APPROVAL_REQUIRED/);
+  assert.equal((await c.ledger.state()).userGate.kind,'fee');
+});
+test('automatic one-stage repair runs three clay jobs alongside two coloring jobs in the selected scope',async t=>{
+  const parts=['dais','seat','arch','piers','flags'];
+  const {c}=await scenario(t,{settings:{localModelingOnly:true,concurrency:8},
+    budget:{...productionBudget(productionDefaults),maxParallel:8}},undefined,[...parts,'outside']);
+  const step=singleStep(c);
+  for (let i=0;i<6;i++) await step(); // whole views, designs and part views, with reviews
+  await step(['dais','piers']);
+  await step(['dais','piers']);
+  const batch=await step(parts);
+  assert.deepEqual(batch.jobs.map(j=>[j.partId,j.stage]),[
+    ['dais','coloring'],['seat','clay'],['arch','clay'],['piers','coloring'],['flags','clay']]);
+  assert.equal(batch.claimed,5);
+  assert.ok(batch.jobs.every(j=>j.status==='succeeded'));
+  assert.equal((await c.ledger.state()).bindings['outside:clay'],undefined);
+});
+test('a rejected clay audit holds just its part and independent work can finish within the grant',async t=>{
+  const {c}=await scenario(t,{verifyJob:(_s,j,result)=>{
+    if (j.stage==='clay' && j.partId==='a' && j.kind==='audit_only') result.head.passed=false;
+    return result;
+  }});
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.pendingDecision.kind,'BATCH_EXCEPTION');
+  assert.deepEqual(s.pendingDecision.evidence.failed,['a']);
+  assert.deepEqual(s.pendingDecision.evidence.succeeded,['b']);
+  assert.equal(s.meter.used.attempts['a:clay'],1);
+  assert.equal(s.audits[s.bindings['a:clay']],'failed');
+  assert.equal(s.bindings['a:coloring'],undefined);
+  assert.equal(s.audits[s.bindings['b:material']],'passed');
+  assert.equal(s.meter.used.parallel,0);
+  assert.equal(s.published,null);
+});
+test('ten parts keep eight slots occupied and never dispatch a second job on a busy branch',async t=>{
+  const ids=Array.from({length:10},(_,i)=>'piece'+i);
+  const active=new Set(),seen=new Set(),full=Promise.withResolvers();
+  let peak=0,duplicate=false;
+  const {c}=await scenario(t,{settings:{localModelingOnly:true,concurrency:8},
+    budget:{...productionBudget(productionDefaults),maxParallel:8,maxJobs:200}},async job=>{
+    if (!job.partId) return;
+    const key=job.partId+':'+job.stage;
+    if (active.has(job.partId)||seen.has(key)) duplicate=true;
+    seen.add(key);
+    active.add(job.partId);
+    peak=Math.max(peak,active.size);
+    if (active.size===8) full.resolve();
+    await full.promise;
+    active.delete(job.partId);
+  },ids);
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'COMPLETED',JSON.stringify(s.pendingReasons));
+  assert.equal(duplicate,false);
+  assert.equal(peak,8);
+  assert.equal(seen.size,50);
+  assert.equal(s.meter.used.parallel,0);
+  assert.deepEqual(s.reservations,{});
 });
 for (const [counter,limit] of [['toolCalls','maxToolCalls'],['activeMs','maxActiveMs'],['jobs','maxJobs']])
 test(counter+' cap before the next handoff pauses once and cannot offer an unusable resume',async t=>{

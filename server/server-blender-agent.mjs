@@ -7,6 +7,7 @@ import {unpackProject,unzip,zipStoreBytes} from '../public/mgem-project.mjs';
 import {isUpstreamWholeViewsNode} from '../public/node-graph.mjs';
 import {atomicWrite} from './server-blender.mjs';
 import {fileState,withProjectTransaction,registerWorkspace,withTargets} from './server-project-tx.mjs';
+import {withWorkspaceWorker} from './server-sandbox.mjs';
 import {summarizeExportableCheckpoints,exportTraceCheckpoints,normalizeExportOptions} from '../scripts/agent-export.mjs';
 import {normalizeProportionSpec,renderProportionMannequinRgba} from '../public/proportion-mannequin.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
@@ -741,7 +742,7 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
         return draft?.frontCameraFailures>=2;
       } catch {return false;} // beforeClaim still enforces the full checks
     },
-    exclusiveJob:job=>job.kind==='produce' && job.stage==='clay',
+    withWorker:withWorkspaceWorker,
     checkRecovery:liveInput,verifyBinding:(s,h)=>validateOne(context(s),h),beforeClaim,verifyJob,deliveryEvidence,checkpointPreviews,buildPublication,
     decisionPreviews,requireUserDelivery:true,validateHead:async(s,h)=>{await validate(s);return h.passed;},
     verify:async(s,h,scope)=>{

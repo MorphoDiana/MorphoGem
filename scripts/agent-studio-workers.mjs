@@ -60,6 +60,7 @@ import {createRepairTracker} from './agent-repair.mjs';
 import {createRouteRuntime,createWorkerExecutor,createPreviewStore,validateWorkerCall} from '../server/server-agent-runtime.mjs';
 import {digest,guard,parseFrame,publicError} from './master-schema.mjs';
 import {generateImage} from './agent-image.mjs';
+import {outsideWorkspace} from '../server/server-sandbox.mjs';
 import {requiredAudits,stageAuditStatus,writeStageAudit,savePolicy,viewAuditIssues,assessViewReview} from './agent-quality.mjs';
 import {blindCriticPrompt,evaluateBlindCriticResponse,generateProofCode} from './agent-critic.mjs';
 
@@ -2234,7 +2235,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
   // One private copy per live task. Never reconstruct a Worker submission from
   // an image manifest on disk, even when the pixels themselves are verified.
   let lastWholeBrief,lastWholeCheckpoint;
-  async function produce(job,{signal,effect,imagePolicy,imageSlot=0}) {
+  async function produce(job,{signal,effect,imagePolicy,imageSlot=0,workspace}) {
     const {jobId,stage,partId,sourceId,workspaceKey}=job;
     guard(uuid.test(jobId) && uuid.test(sourceId) && /^[\w-]+$/.test(workspaceKey),'SCOPE_DENIED');
     if (stage==='whole_views') {
@@ -2274,6 +2275,10 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
       check();
       await runtimeOptions.assertRoute?.();
       const {output,channel}=await generateImage('configured',file,{root:dir,signal,cliOnly:cliImagesOnly,...await imagePolicy?.(),
+        // Part requests are sequential within a job. Whole views can have
+        // multiple writers in the same ticket and keep their own barrier.
+        ...(workspace && ['part_design','part_views','coloring'].includes(stage) &&
+          {waitForImage:work=>outsideWorkspace(workspace,work)}),
         imageSlot:stage==='whole_views'?viewSlot:imageSlot,effect:imageEffect,imageView
       });
       return {output,channel};
@@ -2332,7 +2337,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
         await json(arg,{stage,partId:partId||'',partName:part?.name||'',images:files,...(stage==='whole_views' && {wholeViewProtocol:1})});
       }
       check();
-      const asset=await agentCommand(dir,jobId,cmd,arg,views,{signal,generateImage:generate,materialSettings:job.materialSettings});
+      const asset=await agentCommand(dir,jobId,cmd,arg,views,{signal,workspace,assertCurrent:check,generateImage:generate,materialSettings:job.materialSettings});
       const r=await readReceipt(dir,asset.id);
       guard(r.createdBy===jobId && r.stage===stage && (stage==='final'||(r.partId||null)===(partId||null)),'LINEAGE_INVALID');
       const head={id:r.id,stage,partId,digest:digest(r)};

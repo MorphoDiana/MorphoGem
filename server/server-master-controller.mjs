@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {estimateProduction,imageAttemptMicros as imageFeeMicros} from '../public/production-budget.mjs';
 import {masterModelingContext} from '../scripts/agent-model-plan.mjs';
 import {artifactCheckpoint,recordArtifact,validateArtifactMetadata} from '../scripts/agent-artifacts.mjs';
-import {partStageSequence,tripoSteps,bindingProof,assertBindingProof,boundHead} from '../scripts/agent-route.mjs';
+import {partStageSequence,tripoSteps,tripoStages,bindingProof,assertBindingProof,boundHead} from '../scripts/agent-route.mjs';
 import {pendingPublication,assertProjectWritable,clearPublication,commitPublication,stagePublication,bindingContext,resolveWorkspace,currentWorkspace,recoverPublicationBarrier,
   deterministicId,withTargets} from './server-project-tx.mjs';
 import {exportTraceCheckpoints,selectCheckpointsForExport,normalizeExportOptions,MESH_STAGES,STAGE_PRIORITY} from '../scripts/agent-export.mjs';
@@ -14,7 +14,7 @@ import {createMasterLedger,eventPage,activeTime,consumeWake,debit,effectiveParal
   remainingQuota,reserveBudget,reserveImageFee,settleBudget,settleWorkerBudget,tightenBudget} from './server-master-ledger.mjs';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createInputTurn,createPreviewStore} from './server-agent-runtime.mjs';
-import {compileJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey,stageAttempts,viewRejectionCounts} from '../scripts/agent-parallel.mjs';
+import {compileJobs,refillPartJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey,stageAttempts,viewRejectionCounts} from '../scripts/agent-parallel.mjs';
 import {viewIssueKeys} from '../scripts/view-issue-progress.mjs';
 import {viewAuditIssues} from '../scripts/agent-quality.mjs';
 import {stageEdit,queueStageEdit,selectStageHead,revisionContext} from './server-stage-edits.mjs';
@@ -227,6 +227,8 @@ export function automaticInstructions(s,fullBuild=true) {
   const landmarks=' Keep the requested part count. Even inside a single part, describe small defining assemblies from the artwork: centre shape, attached pairs, separate rear fittings, axes and material colors. Distinguish surface patterns from physical panels. Describe uncertain hardware by visible shape instead of guessing its function.';
   const common='Host advances approved stages, independent audits and final delivery. Never retry an uncertain external operation.'+
     (!s.plan?landmarks:'')+
+    (fullBuild && s.plan && !s.policy?.confirmEachStage && s.settings?.localModelingOnly===true ?
+      ' For automatic part work, include all eligible independent parts in the authorized scope, even across different stages. Prefer next_milestone with room for their independent reviews in maxJobs. Each free slot takes the next ready job within the grant.':'')+
     ' The host pauses a view branch on the third report of the same structural issue while that view remains rejected. Other issues on that view count separately. Passing a view clears its counts. Repair newly identified issues on the affected views, even when the total number of affected directions stays the same. The host records noncritical findings for 3D review. Prioritize eligible independent parts. Keep held or exhausted branches paused. Do not repeat a dispatch or change the plan to bypass a stop.'+
     (s.meter?.continuous?' Continuous modeling is enabled. Keep budget.limit unchanged in the plan. Cost, Tripo, concurrency and approval limits still apply.':'');
   if (!fullBuild && !s.plan) return {instruction:'Answer questions directly. Use analysis_only for requests to review a proposal first. '+
@@ -380,6 +382,22 @@ export function createMasterController(options) {
       return (await effectiveMeter(s)).imageApi.availableMicros>=imageFeeMicros?{}:{cliOnly:true};
     if (await remainingCost(s)<imageFeeMicros) return {cliOnly:true};
     return maySpend(s,imageFeeMicros)?{}:{requireFeeApproval:true};
+  }
+  async function checkedBatch(op,jobs,imageOptions) {
+    try {
+      await options.checkDispatch(jobs,imageOptions);
+      return jobs;
+    } catch (error) {
+      // An image provider may require approval while a sibling checkpoint
+      // is ready for review. Recheck the smaller grant before claiming it.
+      if (!op.pipeline || !['APPROVAL_REQUIRED','BUDGET_EXHAUSTED','PROVIDER_UNAVAILABLE'].includes(error.code))
+        throw error;
+      const audits=jobs.filter(j=>j.kind==='audit_only');
+      if (!audits.length || audits.length===jobs.length) throw error;
+      await options.checkDispatch(audits,imageOptions);
+      op.until='one_stage';
+      return audits;
+    }
   }
   function attemptInfo(s,job) {
     const {stage,partId,kind}=job;
@@ -1075,10 +1093,16 @@ export function createMasterController(options) {
       if (op.phase) guard(partIds.length===s.plan.partIds.length,'SCOPE_DENIED');
       // A failed or unaudited root stage still belongs to its original, separately granted phase.
       if (!op.phase && s.rootPhase) op.phase=s.rootPhase;
+      // Only delegated, independent part work may overlap stage boundaries.
+      // Keep whole-model, manual, fork, fee-bearing Tripo and confirmation
+      // boundaries intact. A one-stage grant still allows one step per part.
+      if (autoAdvance && (automatic || a.until==='next_milestone') && !confirmEachStage && !s.forkScope && !op.phase && s.plan.partIds.length>1 &&
+          (s.plan.wholeViews!=='required' || boundHead(s,null,'whole_views')?.passed) &&
+          partIds.every(id=>!s.plan.routes[id].some(stage=>tripoStages.includes(stage)))) op.pipeline=true;
       op.jobs=compileJobs(s,op,schedule);
       // Dispatch checks must see the actual batch. A sibling's future image
       // route cannot block a read-only review of an existing checkpoint.
-      if (op.jobs.some(j=>j.kind==='audit_only')) {
+      if (!op.pipeline && op.jobs.some(j=>j.kind==='audit_only')) {
         op.jobs=op.jobs.filter(j=>j.kind==='audit_only');
         op.until='one_stage';
       }
@@ -1108,7 +1132,7 @@ export function createMasterController(options) {
           'NO_PROGRESS','materialSettings');
       if (options.checkDispatch) {
         const imageOptions=await imagePolicy(s);
-        try { await options.checkDispatch(op.jobs,imageOptions); }
+        try { op.jobs=await checkedBatch(op,op.jobs,imageOptions); }
         catch (e) {
           if (ctx[hostWake] && s.meter.imageApi && imageOptions.cliOnly && e.code==='BUDGET_EXHAUSTED') {
             pause(s,'drain',events);
@@ -1763,6 +1787,23 @@ export function createMasterController(options) {
 
   async function finish(tx,op,events) {
     const {s}=tx;
+    if (op.pipeline && op.until==='next_milestone') {
+      const oldLength=op.jobs.length;
+      refillPartJobs(s,op,schedule);
+      const added=op.jobs.slice(oldLength);
+      if (added.length && options.checkDispatch) {
+        try {
+          const ready=await checkedBatch(op,added,await imagePolicy(s));
+          if (ready!==added) op.jobs.splice(oldLength,added.length,...ready);
+        }
+        catch {
+          // Keep the completed work. The next explicit dispatch runs the
+          // normal preflight, including prompts for any newly required fee.
+          op.jobs.length=oldLength;
+          op.until='one_stage';
+        }
+      }
+    }
     const deferPartViews=!op.unknown && canDeferViews(s) && op.jobs.every(j=>j.status!=='failed' || canHold(s,j));
     const end=evaluateMilestone(s,op,{...schedule,deferPartViews});
     if (!end) return null;
@@ -1852,8 +1893,8 @@ export function createMasterController(options) {
       if (!next) return null;
       guard(next.operationId===operationId,'INVALID_STATE');
       const queued=op.jobs.find(j=>j.jobId===next.jobId);
-      // The Blender script guard snapshots the whole project, including sibling ledgers.
-      // Let the last running lane claim the exclusive stage once all other writes settle.
+      // A custom executor can still require exclusive access. Normal Blender
+      // jobs coordinate the protected script window inside the worker instead.
       if (queued && options.exclusiveJob && op.jobs.some(j=>j.status==='running' &&
           (options.exclusiveJob(j) || options.exclusiveJob(queued)))) {
         guard(!token,'BUSY');
@@ -1939,7 +1980,7 @@ export function createMasterController(options) {
         const previous=s.bindingProofs?.[head.id];
         if (head.passed || result.missingAudit || (previous && result.auditRef))
           (s.bindingProofs??={})[head.id]=bindingProof(s,head,previous?.origin);
-        if (result.missingAudit) op.until='one_stage';
+        if (result.missingAudit && !op.pipeline) op.until='one_stage';
       }
       if (op.phase) s.rootPhase=op.phase;
       if (result.missingAudit && ['assembly','final'].includes(job.stage)) {
@@ -2347,13 +2388,14 @@ export function createMasterController(options) {
       const controller=new AbortController();
       running.set(job.jobId,controller);
       try {
-        const result=await executeOneStage(job,executors,{signal:controller.signal,imageSlot:slot,
+        const perform=workspace=>executeOneStage(job,executors,{workspace,signal:controller.signal,imageSlot:slot,
           imagePolicy:async()=>imagePolicy(await ledger.state()),effect:(...args)=>effect(job,...args)});
+        const result=options.withWorker ? await options.withWorker(projectDir,perform) : await perform();
         if (!controller.signal.aborted) await settle(job,result);
       } finally { running.delete(job.jobId); }
     }
     // A settlement may enqueue another stage or free a temporary budget
-    // reservation. Refill all available lanes, including after exclusive clay.
+    // reservation. Refill every available lane before awaiting the next result.
     try {
       for (;;) {
         for (let slot=0;slot<concurrency && !failure;slot++) {

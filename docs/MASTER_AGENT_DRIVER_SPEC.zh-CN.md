@@ -646,7 +646,7 @@ type SkillRef = {skillId:Key,version:Hash,title:string,stage:Stage[]}
 | `status` | 只读。始终给出 `inputs[]`、`activeBomId` 与当前门禁。`afterSeq` 缺省 0，按升序返回其后最多 `limit` 条脱敏事件，默认 32。`nextSeq` 为最后返回序号，空页沿用游标。超出高水位报 `CURSOR_INVALID`。`seq` 是当前高水位。`observedDigest` 为重新计算的项目输入，可能与已绑定值不同。 |
 | `inspect` | 按授权 ID 精查。`kind:"input"` 用 `status.inputs[].inputId` 返回当前版本的角色、摘要和 `Preview`，可补看或切轨重取。检查点默认只给头及证据摘要，`include` 控制附加内容。无目录查询 |
 | `plan` | 输入一致且无在途生产时冻结目标、意图、视图策略、Skill 和预算。`proposedBom` 仅在无活动 BOM 时合法，走 §4.2。省略表示沿用现有 BOM 或暂存规划，缺 BOM 不可派工。省略部件为全集，显式子集须存在、可达且不能规避整模屏障。`skip` 仅在计划允许时生效。先编译硬约束，冲突整笔拒绝 |
-| `advance` | 必须引用当前计划。只授予一次有界派工权，到达 `until` 指定边界、任一交权点、停止信号或额度用尽，先到即止。`one_stage` 限同一阶段的一批工作，`next_milestone` 可跨无交权点的阶段。`maxJobs` 为本次上限，部件只能缩小。需要决策时必须提交精确的 `decisionId`，并在宿主重算证据后消费一次。无待决项时禁止携带旧 ID。 |
+| `advance` | 必须引用当前计划。只授予一次有界派工权，到达 `until` 指定边界、任一交权点、停止信号或额度用尽，先到即止。`one_stage` 默认限同一阶段的一批工作。全自动本地多部件建模关闭逐阶段确认时，允许每个选中部件执行各自就绪的一步。`next_milestone` 可跨无交权点的阶段。`maxJobs` 为本次上限，部件只能缩小。需要决策时必须提交精确的 `decisionId`，并在宿主重算证据后消费一次。无待决项时禁止携带旧 ID。 |
 | `pause` | `drain` 停发并等待已领任务安全收尾。`cancel` 撤销提交权并请求中断。重复暂停不创建新任务。紧急 UI 停止由宿主直接撤租并记账，不能因模型不配合而延迟。 |
 | `revise` | 仅在静止边界。`bom` 用当前 `baseId` 和完整部件快照替换，米制，省略整机尺寸沿用原值，执行 `validateArtifactMetadata`。`route` 是基于当前 BOM 的受限改型。`strategy` 改指定阶段后续简报，指定基准版本时还可提交视图或白模修订。`inputs` 只能接受与宿主重读一致且经用户确认的 `observedDigest`。重新编译计划。硬约束冲突拒绝整笔修订。合法变更使旧目标不再适用或输入换版时返回 `planId:null` 并要求重新规划。详见第 6 章。 |
 | `select` | `part` 必填匹配的 `partId`，`root` 禁填且只能选择项目级候选。在同一输入版本按路由、磁盘、审计及回滚状态复查。仅更新活动选择及下游有效性。可检查未通过项，禁止把它作为已通过的生产头。不可伪造 `audit` 或触发发布。 |
@@ -839,10 +839,10 @@ type LedgerEvent = {
 
 `scripts/agent-parallel.mjs` 的生产路径固定为 **`compileJobs → claimJob → executeOneStage → settleJob → evaluateMilestone`**。队列保存计划和依赖，领取才授予一次执行权。
 
-1. `compileJobs` 由活动绑定、实际路线、精修范围与 `advance` 上限生成依赖图。仅就绪节点可领，显式区分 `produce / mirror / audit_only`。一次 `one_stage` 只能选一个阶段的一批同类任务。首审若超出当前批次授权，登记为待领取，下一次 `advance` 优先处理。补审按 §6.5 另编批次。
+1. `compileJobs` 由活动绑定、实际路线、精修范围与 `advance` 上限生成依赖图。仅就绪节点可领，显式区分 `produce / mirror / audit_only`。全自动本地多部件任务可在一次 `one_stage` 内按部件分别领取一步。手动单阶段、逐阶段确认、单独精修、整机和包含 Tripo 的批次维持原有边界。首审若超出当前批次授权，登记为待领取，下一次 `advance` 优先处理。
 2. `claimJob` 在锁内检查 `operationId, epoch, jobId, baseDigest`、依赖、停止位、授权边界、剩余次数、槽位和费用并原子预留。镜像须等主件同阶段合格。过期和已领项不重复出队。
 3. `executeOneStage` 锁外只执行一个部件或根的一项工作，输出隔离候选或结构化失败。禁止 Worker 循环后续阶段、擅自重试、连带合体或直接发布。
-4. `settleJob` 锁内复验，记单件结果、费用与失败。发现失败立刻关闭领取入口，已领兄弟只准安全收尾，保留成功件。`evaluateMilestone` 与结算在同一调度临界区完成，故障未处理前不能领取新件。超时未知优先对账。
+4. `settleJob` 锁内复验，记单件结果、费用与失败。自动补位的本地批次中，带有效检查点的质量退回或无进展只阻止该部件再次领取。其余故障关闭领取入口，已领任务安全收尾，保留成功件。`evaluateMilestone` 与结算在同一调度临界区完成。超时未知优先对账。
 5. 无交权且 `next_milestone` 授权仍有效才可重编下一就绪阶段。失败后重试需要新 `advance`，不得让池内 `shouldRetry` 或 `while` 偷跑。额度用尽或达到单阶段边界落 `OperationSettled`。
 
 | 迁移前符号 | 冻结的迁移要求 |

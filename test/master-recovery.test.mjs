@@ -14,7 +14,8 @@ import {createNewProject,packProject} from '../public/mgem-project.mjs';
 import {encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {fileState,safeDirectory,stagePublication,withProjectTransaction,commitPublication,
   registerWorkspace,resolveWorkspace,replaceArchive} from '../server/server-project-tx.mjs';
-import {runTrustedPipeline,runGeneratedScript,probeIsolation} from '../server/server-sandbox.mjs';
+import {runTrustedPipeline,runGeneratedScript,probeIsolation,withWorkspaceWorker,outsideWorkspace,buildGeneratedMesh} from '../server/server-sandbox.mjs';
+import {findBlender,findBundledPython} from '../server/server-blender.mjs';
 import {runTripoSoftPart} from '../scripts/agent-tripo.mjs';
 import {exportTraceCheckpoints} from '../scripts/agent-export.mjs';
 import {withFileWriteLock} from '../server/server-blender.mjs';
@@ -127,6 +128,63 @@ test('P0-05 host snapshots discard forged audit, rollback only owned contaminati
   assert.equal(revoked,true);
   assert.equal(fs.readFileSync(audit,'utf8'),'original');
   await assert.rejects(withProjectTransaction({projectDir},()=>{}));
+});
+
+test('parallel scratch scripts overlap, keep separate outputs and block host commits only during the check',async t=>{
+  const projectDir=temp(t),start=Promise.withResolvers(),open=Promise.withResolvers();
+  const dir=path.join(projectDir,'work','blender-agent','k');
+  const scripts=['left','right'].map(name=>write(dir,name+'.py',`import time
+print(time.time(),flush=True)
+open("result.fbx","wb").write(b"${name}")
+time.sleep(0.65)
+print(time.time(),flush=True)`));
+  const output=Promise.all(scripts.map(scriptPath=>withWorkspaceWorker(projectDir,async workspace=>{
+    await open.promise;
+    return runGeneratedScript({projectDir,dir,workspace,scriptPath,python,outputs:['result.fbx'],revalidate:()=>start.resolve()});
+  })));
+  const provider=withWorkspaceWorker(projectDir,async workspace=>{
+    open.resolve();
+    await outsideWorkspace(workspace,()=>start.promise);
+    write(dir,'new.png','paint');
+  });
+  await start.promise;
+  const ledger=withProjectTransaction({projectDir},()=>write(projectDir,'work/master/slot/log','commit'));
+  const [results]=await Promise.all([output,provider,ledger]);
+  const [[a,b],[c,d]]=results.map(r=>r.stdout.trim().split(/\s+/).map(Number));
+  assert.ok(Math.max(a,c)<Math.min(b,d),'two Python workers should run at once');
+  assert.deepEqual(results.map(r=>r.files['result.fbx'].toString()),['left','right']);
+  assert.equal(fs.existsSync(path.join(projectDir,'.workspace-frozen')),false);
+});
+
+test('real Blender: two guarded clay builds export separate FBX and Blend files and validate both meshes',
+  {skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
+  const projectDir=temp(t),dir=path.join(projectDir,'work','blender-agent','k');
+  const blender=await findBlender(),python=await findBundledPython(blender);
+  const paths=['cube_add(size=1)','cylinder_add(vertices=12)'].map((primitive,i)=>
+    write(dir,'refine-'+i+'/build.py','bpy.ops.mesh.primitive_'+primitive+'\n'));
+  const starts=[];
+  const results=await Promise.all(paths.map(scriptPath=>withWorkspaceWorker(projectDir,workspace=>
+    buildGeneratedMesh({dir,projectDir,workspace,scriptPath,blender,python,revalidate:()=>starts.push(scriptPath)}))));
+  assert.deepEqual(results.map(r=>r.topology.faces),[6,14]);
+  assert.notEqual(digest(results[0].topology),digest(results[1].topology));
+  assert.equal(new Set(starts.slice(0,2)).size,2);
+  for (const {files} of results) {
+    assert.equal(files['model.fbx'].subarray(0,5).toString(),'Kayda');
+    assert.ok(files['model.blend'].length>1000);
+  }
+  assert.equal(fs.existsSync(path.join(projectDir,'.workspace-frozen')),false);
+});
+
+test('one contaminated workspace invalidates all guarded peers, including the successful process',async t=>{
+  const projectDir=temp(t),started=Promise.withResolvers();
+  const scriptPath=write(projectDir,'build.py','import time; time.sleep(0.3)');
+  const file=write(projectDir,'work/blender-agent/k/audit-a.json','original');
+  const results=Promise.allSettled([1,2].map(()=>withWorkspaceWorker(projectDir,workspace=>
+    runGeneratedScript({projectDir,workspace,scriptPath,python,revalidate:()=>started.resolve()}))));
+  await started.promise;
+  fs.writeFileSync(file,'interrupted');
+  for (const result of await results) assert.equal(result.reason?.code,'WORKSPACE_CONTAMINATED');
+  assert.equal(fs.existsSync(path.join(projectDir,'.workspace-frozen')),true);
 });
 
 test('P0-07 terminate the writer at append and snapshot boundaries, replay twice',async t=>{

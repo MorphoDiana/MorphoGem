@@ -543,7 +543,8 @@ export async function generateImage(id,manifest,host=null) {
       await fs.writeFile(path.join(cwd,name),bytes);
       refs.push({name,bytes,mime:`image/${ext.slice(1).replace(/^jpg$/,'jpeg')}`});
     }
-    const {bytes,channel,reason} = host ? await hostImage(host,prompt,refs,cwd,routes) : routes===null ? await legacyImage(id,cwd,prompt,refs) :
+    const request=()=>hostImage(host,prompt,refs,cwd,routes);
+    const {bytes,channel,reason} = host ? await (host.waitForImage?host.waitForImage(request):request()) : routes===null ? await legacyImage(id,cwd,prompt,refs) :
       await explicitImage(routes,cwd,prompt,refs);
     host?.signal?.throwIfAborted();
     if (bytes.length>maxBytes) throw Error('Oversized image');
