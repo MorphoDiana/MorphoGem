@@ -54,8 +54,26 @@ function responseFilename(res, fallback) {
   return plain?.[1]?.trim() || fallback;
 }
 
+async function readTrace(projectId) {
+  let res;
+  try {
+    res = await fetch(`/api/agy/trace?projectId=${encodeURIComponent(projectId)}`,{cache:'no-store'});
+  } catch {
+    return {error:tr('连接失败','Connection failed')};
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    // Error messages can contain local file paths. Only expose short diagnostic codes.
+    const code = typeof data?.code === 'string' && /^[A-Z][A-Z0-9_]{0,47}$/.test(data.code) ? ` · ${data.code}` : '';
+    return {error:`HTTP ${res.status}${code}`};
+  }
+  if (!Array.isArray(data?.steps)) return {error:tr('响应格式错误','Invalid response')};
+  if (data.projectId !== projectId) return {error:tr('工程不匹配','Project mismatch')};
+  return {data};
+}
+
 // Trace polling is read-only. Explicit project edits go through the canvas callbacks.
-export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSettings, onChooseReference}) {
+export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSettings, onChooseReference, createGraph=createAgentFlow}) {
   const panel = root.querySelector('#ngAgentFlow');
   const button = root.querySelector('#ngAgentFlowBtn');
   let timer, epoch=0, identity, view, loading=false, queued=false;
@@ -106,7 +124,7 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSett
     );
     return {filename, exportDir, count};
   }
-  const graph = createAgentFlow(panel,{
+  const graph = createGraph(panel,{
     onSettings, onChooseReference,
     onExport: exportTrace,
     onPreview({nodeId,candidateId,stage,step,references,history,selectedId}) {
@@ -158,7 +176,7 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSett
     button.textContent = panel.hidden ? tr('◇ 执行进度图','◇ Progress flow') : tr('← 返回节点画布','← Back to canvas');
     button.setAttribute('aria-pressed',String(!panel.hidden));
   }
-  function publish(data) {
+  function buildView(data) {
     const project = hooks.get().project;
     const source = project.nodeGraph.nodes.find(n => n.type === 'source_image' && n.data?.image?.path);
     const published = [];
@@ -170,28 +188,38 @@ export function attachAgentFlow({root, hooks, fileUrl, preview, onToggle, onSett
       }
     }
     const inputs=referenceInputs(project.nodeGraph,fileUrl);
-    graph.update({...data,steps:[...inputs,...(data.steps || [])],published,sourceName:source?.data.image.filename || project.name,
-      sourceUrl:fileUrl(source?.data.image),busy:Boolean(data.busy || hooks.session?.()?.isRequestingViews?.())});
+    const count=Array.isArray(data.warnings) ? data.warnings.length : 0;
+    const warning=count && tr(`有 ${count} 条记录校验未通过，已隐藏`,`Hidden ${count} unverified record${count===1 ? '' : 's'}`);
+    return {...data,activity:warning ? [warning,data.activity].filter(Boolean).join(' · ') : data.activity,
+      steps:[...inputs,...(data.steps || [])],published,sourceName:source?.data.image.filename || project.name,
+      sourceUrl:fileUrl(source?.data.image),busy:Boolean(data.busy || hooks.session?.()?.isRequestingViews?.())};
   }
   async function refresh() {
     if (panel.hidden) return;
     clearTimeout(timer);
-    const projectId = hooks.get().project.id, token=epoch;
-    if (identity !== projectId) { graph.clear(); view=null; identity=projectId; }
+    const projectId = hooks.get().project.id;
+    if (identity !== projectId) { epoch++; graph.clear(); view=null; identity=projectId; }
     else graph.syncSettings(); // A committed upload replaces the graph before the next trace arrives.
     if (loading) { queued=true; return; }
     loading=true;
-    const current=()=>token === epoch && !panel.hidden && hooks.get().project.id === projectId;
+    const token=epoch;
     try {
-      const res = await fetch(`/api/agy/trace?projectId=${encodeURIComponent(projectId)}`,{cache:'no-store'});
-      const data = await res.json();
-      if (!current()) return;
-      if (!res.ok || data.projectId !== projectId) throw Error(data.error || 'Trace unavailable');
-      view=data;
-      publish(data);
-    } catch (e) {
-      if (!current()) return;
-      publish({...view,projectId,busy:true,activity:tr('暂时无法读取执行记录，正在重试…','Trace unavailable; retrying…')});
+      const {data,error} = await readTrace(projectId);
+      if (token !== epoch || panel.hidden || hooks.get().project.id !== projectId) return;
+      if (data) {
+        try {
+          const next=buildView(data);
+          graph.update(next);
+          view=next;
+          return;
+        } catch { /* Keep the last successfully rendered view. */ }
+      }
+      const reason=error || tr('绘制失败','Rendering failed');
+      const activity=tr(`执行记录更新失败（${reason}），${view ? '显示上次记录，' : ''}正在重试…`,
+        `Trace update failed (${reason}). ${view ? 'Showing previous records. ' : ''}Retrying…`);
+      // Keep actions disabled in both the rendered controls and onRefine.
+      if (view) view={...view,busy:true};
+      graph.update({...(view || buildView({projectId,busy:true})),activity});
     } finally {
       loading=false;
       if (!panel.hidden) {

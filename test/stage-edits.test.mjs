@@ -19,7 +19,7 @@ import {automaticInstructions,createMasterController} from '../server/server-mas
 import {createMockAgentRuntime,createPreviewStore} from '../server/server-agent-runtime.mjs';
 import {startMorphoGemServer} from '../server.mjs';
 import {agentWorkspace,createMasterBackend,readBoundCheckpoint,pendingViewChecks} from '../server/server-blender-agent.mjs';
-import {readAgentTrace,readAgentTraceImage} from '../server/server-agent-trace.mjs';
+import {readAgentTrace,readAgentTraceImage,readReceiptIndex} from '../server/server-agent-trace.mjs';
 import {coversReview,editFromReview,stageEdit,queueStageEdit,patchMaterial} from '../server/server-stage-edits.mjs';
 
 const four=['front','left','right','back'],part={id:'body',name:'Body',surfaceType:'hard_surface'};
@@ -58,7 +58,7 @@ async function fixtureViews(dir,job,missingGate) {
   return {ok:true,head:{id:r.id}};
 }
 
-async function fixture(t,{veto,missingGate,frontStop,observation,clayReview,localClayVeto,policy={requiredWholeRoles:wholeViewOrder}}={}) {
+async function fixture(t,{veto,missingGate,frontStop,observation,clayReview,localClayVeto,lowClayScore,policy={requiredWholeRoles:wholeViewOrder}}={}) {
   const projectDir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-edits-'));
   t.after(()=>fs.rm(projectDir,{recursive:true,force:true,maxRetries:4}));
   const projectPath=path.join(projectDir,'test.mgem');
@@ -85,6 +85,7 @@ async function fixture(t,{veto,missingGate,frontStop,observation,clayReview,loca
       const receipt={id,stage:'clay',partId:job.partId,parent:job.sourceId,viewId:job.sourceId,
         createdBy:job.jobId,score:94,faces:6,preview:true,sha256:sha256Hex(mesh),resources:{
           'build.py':sha256Hex('# clay'),'render_front.png':sha256Hex(png),'render_iso.png':sha256Hex(png)}};
+      if (lowClayScore) receipt.quality={target:90,attempt:1,limit:10,passed:false};
       if (localClayVeto && jobs.filter(j=>j.stage==='clay').length===1) {
         receipt.score=86.6;
         receipt.auditRequired=true;
@@ -101,7 +102,7 @@ async function fixture(t,{veto,missingGate,frontStop,observation,clayReview,loca
       if (clayReview) return clayReview({dir,job,r,settings});
       const keys=stageRubric(r.stage).keys,rubric=Object.fromEntries(keys.map(k=>[k,8]));
       const verdict=evaluateBlindCriticResponse(r.stage,'012345',{proof:'012345',rubric,
-        defects:[{severity:'major',area:keys[0],issue:'wrong shape',fix:'align shape'}]});
+        defects:lowClayScore?[]:[{severity:'major',area:keys[0],issue:'wrong shape',fix:'align shape'}]});
       await writeStageAudit(dir,r,settings,{policyDigest:job.policyDigest,gateDigest:job.gateDigest,
         reviews:{blind_audit:{model:'fixture',track:'cli',board:png,verdict}}});
       return {ok:true,head:{id:r.id}};
@@ -260,6 +261,67 @@ test('a local clay subscore veto can be inspected and resumed before the first b
   assert.equal(next.activeBomId,s.activeBomId);
 });
 
+test('a lower live threshold cannot promote the rejected attempt from a previous strategy',async t=>{
+  const {call,plan,advance,dir}=await fixture(t,{lowClayScore:true});
+  await call('plan',{...plan,target:'clay'});
+  const s=await advance(8),key='body:clay',id=s.bindings[key];
+  assert.equal(s.audits[id],'failed');
+  assert.ok(!s.heads[id].hardVeto && s.auditRefs[id]);
+  s.strategies[key]='Next attempt';
+  const {steps,warnings}=await readAgentTrace(dir,{...s.settings,clayThreshold:75},{state:s,dir});
+  const row=steps.find(r=>r.id===id);
+  assert.equal(warnings,undefined,JSON.stringify(warnings));
+  assert.ok(row.readOnly && row.score>75 && row.score<90);
+  assert.equal(row.quality.passed,false);
+  assert.equal(row.quality.target,90);
+});
+
+test('trace replays the original strategy of an audited rejection while the retry has no replacement',async t=>{
+  const {call,plan,advance,dir,backend}=await fixture(t);
+  await call('plan',{...plan,target:'clay'});
+  const s=await advance(8),key='body:clay',id=s.bindings[key],h=s.heads[id];
+  assert.ok(h.hardVeto && s.auditRefs[id] && s.bindingProofs[id]);
+  // A retry can time out after the strategy has changed but before producing a new head.
+  s.strategies[key]='Adjust the hinge profile';
+  const before=structuredClone(s);
+  const trace=state=>readAgentTrace(dir,s.settings,{state,dir});
+  const {steps,warnings}=await trace(s);
+  assert.equal(warnings,undefined,JSON.stringify(warnings));
+  const rejected=steps.find(row=>row.id===id);
+  assert.equal(rejected.readOnly,true);
+  assert.equal(rejected.audit.hardVeto,true);
+  assert.deepEqual(s,before);
+  await assert.rejects(readReceiptIndex(dir,s.settings,{state:s,dir}),{code:'LINEAGE_INVALID'});
+  await assert.rejects(backend.verifyBinding(s,h),{code:'LINEAGE_INVALID'});
+  const siblings=steps.filter(row=>row.id!==id).map(row=>row.id);
+  async function isolated(state,code='LINEAGE_INVALID') {
+    const res=await trace(state);
+    assert.deepEqual(res.warnings,[{id,code}]);
+    assert.deepEqual(res.steps.map(row=>row.id),siblings);
+  }
+  for (const change of [
+    (x,job)=>job.strategy='Different original',
+    (x,job)=>job.jobId=uuid(),
+    (x,job)=>job.sourceId=uuid(),
+    x=>x.audits[id]='passed',
+    x=>x.observedDigest=sha256Hex('new input'),
+    x=>x.bindingProofs[id].dependencyDigest=sha256Hex('invalid proof'),
+  ]) {
+    const copy=structuredClone(s);
+    change(copy,Object.values(copy.operations).flatMap(op=>op.jobs).find(j=>j.kind==='produce' && j.headId===id));
+    await isolated(copy);
+  }
+  await fs.writeFile(path.join(dir,'audit-'+id+'.json'),'{}');
+  await isolated(s,'AUDIT_INVALID');
+  const receipt=path.join(dir,id,'receipt.json');
+  await fs.writeFile(receipt,JSON.stringify({...await readReceipt(dir,id),score:100}));
+  await isolated(s);
+  await fs.writeFile(receipt,JSON.stringify({...await readReceipt(dir,id),score:2**53}));
+  await isolated(s,'RECEIPT_INVALID');
+  await fs.writeFile(receipt,'{');
+  await isolated(s,'RECEIPT_INVALID');
+});
+
 test('progress flow keeps the approved views and a read-only local clay rejection across a paused task reload',async t=>{
   const {call,plan,advance,state,dir,backend}=await fixture(t,{localClayVeto:true});
   await call('plan',{...plan,target:'clay'});
@@ -283,7 +345,9 @@ test('progress flow keeps the approved views and a read-only local clay rejectio
   // A damaged rejection must not hide independent records or supply repair evidence.
   const original=s.heads[id].digest;
   s.heads[id].digest=sha256Hex('tampered');
-  assert.deepEqual((await trace()).steps.map(row=>row.id),steps.slice(0,-1).map(row=>row.id));
+  const damaged=await trace();
+  assert.deepEqual(damaged.warnings,[{id,code:'LINEAGE_INVALID'}]);
+  assert.deepEqual(damaged.steps.map(row=>row.id),steps.slice(0,-1).map(row=>row.id));
   s.heads[id].digest=original;
   await fs.writeFile(path.join(dir,'audit-'+id+'.json'),'{}');
   const remaining=(await trace()).steps;

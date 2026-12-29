@@ -12,8 +12,8 @@ import {
   stageAuditStatus,
   validateCommittedGateSchema,
 } from '../scripts/agent-quality.mjs';
-import {guard} from '../scripts/master-schema.mjs';
-import {allMeshStages,tripoStages,assertBindingProof,assertLocalClaySource,boundHead} from '../scripts/agent-route.mjs';
+import {digest,guard} from '../scripts/master-schema.mjs';
+import {allMeshStages,tripoStages,assertBindingProof,assertLocalClaySource,bindingKey,boundHead} from '../scripts/agent-route.mjs';
 import {isRolledBackCheckpoint,readRolledBackSet} from '../scripts/agent-artifacts.mjs';
 import {modelSettings,normalizeTopologyStats,topologies} from '../public/agent-model-settings.mjs';
 
@@ -440,6 +440,40 @@ async function looseViews(dir) {
   return files;
 }
 
+// Only the progress graph can show a rejected draft as read-only evidence.
+// Neither path creates a binding or changes the strategy in the live ledger.
+async function isTraceRejection(dir,s,h,r) {
+  if (h.stage==='clay' && h.hardVeto && !s.bindingProofs?.[h.id]) {
+    assertLocalClaySource(s,h,r);
+    const q=await stageAuditStatus(dir,r,s.settings,s.policyDigest);
+    guard(q.localClayVeto,'AUDIT_INVALID');
+    return true;
+  }
+  try {
+    assertBindingProof(s,h);
+    return false;
+  } catch (error) {
+    if (error.code!=='LINEAGE_INVALID') throw error;
+  }
+  // A strategy change takes effect before the retry produces a new head.
+  // Replay the previous attempt's proof with its original job and pinned audit.
+  const pin=s.auditRefs?.[h.id];
+  guard(!h.passed && s.audits[h.id]==='failed' && pin && s.bindingProofs?.[h.id] &&
+    ['clay','coloring','material'].includes(h.stage) && h.stage===r.stage && h.partId===r.partId &&
+    !r.mirroredFrom && h.digest===digest(r) && s.inputDigest===s.observedDigest,'LINEAGE_INVALID');
+  const jobs=Object.values(s.operations??{}).filter(op=>op.closed && op.epoch<=s.epoch && op.headIds?.includes(h.id))
+    .flatMap(op=>(op.jobs??[]).filter(j=>j.epoch===op.epoch && j.headId===h.id && j.stage===h.stage && j.partId===h.partId));
+  const job=jobs.find(j=>j.kind==='produce' && j.status==='succeeded' && j.jobId===r.createdBy &&
+    j.sourceId===r.parent && (j.viewId??j.sourceId)===r.viewId);
+  const audit=jobs.find(j=>j.kind==='audit_only' && j.sourceId===h.id && j.status==='failed');
+  guard(typeof job?.strategy==='string' && audit,'LINEAGE_INVALID');
+  const key=bindingKey(h.partId,h.stage);
+  assertBindingProof({...s,strategies:{...s.strategies,[key]:job.strategy}},h);
+  const q=await stageAuditStatus(dir,r,s.settings,s.policyDigest,audit.gateDigest,pin);
+  guard(!q.passed && q.auditRef===pin,'AUDIT_INVALID');
+  return true;
+}
+
 export async function readReceiptIndex(dir,liveSettings=null,ctx) {
   return (await traceIndex(dir,liveSettings,false,ctx)).steps;
 }
@@ -457,20 +491,16 @@ async function traceIndex(dir,liveSettings,windowed,ctx) {
     : false;
   const selectedId = selectedRolledBack ? '' : rawSelectedId;
   const [events,dispatches] = await Promise.all([progress(dir),dispatchIntervals(dir)]);
-  const steps = [];
+  const steps = [], warnings = [];
   const entries = await fs.opendir(dir).catch(()=>null);
   if (!entries) return {selectedId: '', steps};
   for await (const entry of entries) {
     const id = entry.name, inspection = INSPECTION.test(id);
-    let localDraft;
-    if (state) {
-      const h=state.heads[id];
-      if (!h) continue;
-      if (h.stage!=='bom' && boundHead(state,h.partId,h.stage)?.id===id) {
-        if (windowed && h.stage==='clay' && h.hardVeto && !state.bindingProofs?.[id]) localDraft=h;
-        else assertBindingProof(state,h);
-      }
-    }
+    const h=state?.heads[id];
+    if (state && !h) continue;
+    // Export always requires the current proof, even for an unreadable receipt.
+    const checkpoint=h && h.stage!=='bom';
+    if (!windowed && checkpoint && boundHead(state,h.partId,h.stage)?.id===id) assertBindingProof(state,h);
     if (!entry.isDirectory() || (!uuid(id) && !inspection)) continue;
     if (rolledBack ? rolledBack.has(id) : await isRolledBackCheckpoint(dir, id)) continue;
     const folder = path.join(dir,id);
@@ -478,17 +508,21 @@ async function traceIndex(dir,liveSettings,windowed,ctx) {
     // An inspection is evidence, never a checkpoint. Older inspections have no
     // metadata; never infer their source from today's selection or references.
     const {value,mtime} = await json(folder,inspection ? 'part_review.json' : 'receipt.json',inspection ? 4*MB : MB);
-    if (inspection ? !Array.isArray(value?.parts) : value?.id !== id) continue;
-    // A local rejection may be shown in the progress graph only. Verify its
-    // receipt without opening the mesh. A bad draft cannot erase sibling rows.
-    if (localDraft) {
+    if (inspection ? !Array.isArray(value?.parts) : value?.id !== id) {
+      if (windowed && checkpoint && state.bindings[bindingKey(h.partId,h.stage)]===id)
+        warnings.push({id,code:'RECEIPT_INVALID'});
+      continue;
+    }
+    let rejected=false;
+    if (windowed && checkpoint) {
       try {
-        assertLocalClaySource(state,localDraft,value);
-        const q=await stageAuditStatus(dir,value,state.settings,state.policyDigest);
-        if (!q.localClayVeto) continue;
+        if (boundHead(state,h.partId,h.stage)?.id===id) rejected=await isTraceRejection(dir,state,h,value);
       } catch (error) {
-        if (['LINEAGE_INVALID','AUDIT_INVALID'].includes(error.code)) continue;
-        throw error;
+        // Even well-formed JSON can fail canonicalization (e.g. unsafe integers).
+        const code=error.code==='INVALID_REQUEST' ? 'RECEIPT_INVALID' : error.code;
+        if (!['LINEAGE_INVALID','AUDIT_INVALID','RECEIPT_INVALID'].includes(code)) throw error;
+        warnings.push({id,code});
+        continue;
       }
     }
     let r = value;
@@ -514,7 +548,7 @@ async function traceIndex(dir,liveSettings,windowed,ctx) {
       flatExtrusionVeto:r.flatExtrusionVeto===true || r.quality?.flatExtrusionVeto===true,
       referenceHullVeto:r.referenceHullVeto===true || r.quality?.referenceHullVeto===true,
       rawQuality:r.quality && typeof r.quality === 'object' ? r.quality : undefined,
-      summary:text(r.summary),bom,readOnly:!!localDraft || inspection || tripoStages.includes(r.stage) || r.stage==='final' || r.stage==='lowpoly' || Boolean(uuid(r.mirroredFrom)),
+      summary:text(r.summary),bom,readOnly:rejected || inspection || tripoStages.includes(r.stage) || r.stage==='final' || r.stage==='lowpoly' || Boolean(uuid(r.mirroredFrom)),
       inspectionId:r.stage==='final' && INSPECTION.test(r.inspectionId||'') ? r.inspectionId : undefined,
       quality:r.quality && ['clay','coloring','material'].includes(r.stage) ? {
         target:number(r.quality.target),attempt:number(r.quality.attempt),limit:number(r.quality.limit),
@@ -566,7 +600,17 @@ async function traceIndex(dir,liveSettings,windowed,ctx) {
   // Expand only the retained versions, serially so large review reports don't pile up.
   // Share a single per-request quality cache so ancestor receipts and FBX hashes are read at most once (REG-P2-14).
   const qualityCache = createQualityCache();
-  for (const [i,step] of steps.entries()) steps[i] = await details(path.join(dir,step.id),step,activePolicy,qualityCache);
+  for (const [i,step] of steps.entries()) {
+    // A later change to the canvas threshold cannot approve a failed review.
+    const failed=windowed && state?.audits?.[step.id]==='failed';
+    const row=await details(path.join(dir,step.id),step,failed ? state.settings : activePolicy,qualityCache);
+    if (failed && row.quality) {
+      row.quality.passed=false;
+      if (row.quality._resolvedQuality?.passed)
+        row.quality._resolvedQuality={...row.quality._resolvedQuality,passed:false};
+    }
+    steps[i]=row;
+  }
   // Recompute cumulative per-(run, stage, partId) bestScore from authoritative resolved quality (P2-02)
   // so invalidated post-demotion builds never display a stale pre-audit receipt bestScore.
   const runBests = new Map();
@@ -595,7 +639,7 @@ async function traceIndex(dir,liveSettings,windowed,ctx) {
     const loose = await looseViews(dir);
     if (loose.size) steps.unshift({id:'legacy-refs',stage:'whole_views',legacy:true,readOnly:true,images:[...loose.keys()],parents:[],parts:[]});
   }
-  return {selectedId: selectedStep ? selectedId : '', steps};
+  return {selectedId: selectedStep ? selectedId : '', steps,...(warnings.length && {warnings})};
 }
 
 // Fetch a local-only mesh on demand. Never expose build.py, .blend or arbitrary
