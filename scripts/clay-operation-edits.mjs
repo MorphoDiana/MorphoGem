@@ -12,6 +12,14 @@ const record=value=>!!value && typeof value==='object' && !Array.isArray(value) 
 // fields (e.g. the width when changing just the segment count of a bevel).
 export function normalizeClayOperationEdits(edits) {
   valid(Array.isArray(edits) && edits.length>=1 && edits.length<=32);
+  return validatedRecipe(edits);
+}
+
+// A single incoming edit is still capped at 32. Preserve the validated
+// baseline of prior versions when the next patch introduces new handles.
+// The complete recipe stays ordered, bounded and hash-pinned by the receipt.
+function validatedRecipe(edits) {
+  valid(Array.isArray(edits) && edits.length>=1 && edits.length<=256);
   const ids=new Set(),bevels=new Set(),rows=[];
   for(const row of edits) {
     valid(record(row) && Object.keys(row).length===4 &&
@@ -110,7 +118,7 @@ function parseScript(script) {
   const tail=script.slice(start);
   try {
     const encoded=tail.slice(marker.length+runner.length+call.length,-end.length);
-    const rows=normalizeClayOperationEdits(JSON.parse(Buffer.from(encoded,'hex').toString('utf8')));
+    const rows=validatedRecipe(JSON.parse(Buffer.from(encoded,'hex').toString('utf8')));
     if(script.slice(0,start).trim() && rows.every(r=>r.op!=='bevel' || r.params.width) && tail===suffix(rows))
       return {base:script.slice(0,start),rows};
   } catch { /* Never treat a damaged generated suffix as a new base script. */ }
@@ -150,7 +158,7 @@ export async function buildEditedClayScript(checkpoint,edits) {
     if(row.op==='bevel') valid(row.params.width!==undefined);
     operations.set(row.operationId,row);
   }
-  const script=base+suffix(normalizeClayOperationEdits([...operations.values()]));
+  const script=base+suffix(validatedRecipe([...operations.values()]));
   valid(Buffer.byteLength(script)<=limit);
   return script;
 }

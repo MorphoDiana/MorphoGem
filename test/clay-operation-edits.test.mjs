@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {findBlender,findBundledPython,productionTempRoot} from '../server/server-blender.mjs';
 import {buildGeneratedMesh} from '../server/server-sandbox.mjs';
 import {sha256Hex} from '../scripts/master-schema.mjs';
@@ -65,6 +67,16 @@ test('patch an existing operation in place, preserving script, order and omitted
     await assert.rejects(buildEditedClayScript(previous,[change]),invalid);
 });
 
+test('verified clay recipes retain earlier batches beyond 32 edits without raising the per-patch cap',async t=>{
+  const {save}=await fixture(t);
+  const rows=Array.from({length:32},(_,i)=>({...move,operationId:'a'+i,meshName:'Part'+i}));
+  const parent=await save(await buildEditedClayScript(await save('# model'),rows));
+  const updated=await save(await buildEditedClayScript(parent,[move]));
+  assert.deepEqual(await readCheckpointOperations(updated),[...rows,move]);
+  assert.deepEqual(await readCheckpointOperations(parent),rows);
+  await assert.rejects(buildEditedClayScript(parent,[...rows,move]),invalid);
+});
+
 test('clay edits reject changed checkpoints and malformed metadata, and keep mesh names as data',async t=>{
   const {save}=await fixture(t);
   const cp=await save('# old');
@@ -81,6 +93,31 @@ test('clay edits reject changed checkpoints and malformed metadata, and keep mes
   await assert.rejects(readCheckpointOperations(cp),corrupt);
   await assert.rejects(buildEditedClayScript(await save(Buffer.from([255])),[move]),corrupt);
   await assert.rejects(buildEditedClayScript(await save('#'.repeat(256*1024)),[move]),invalid);
+});
+
+test('real Blender: assembled clay strips builder colors from both FBX and BLEND',
+  {skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
+  const blender=await findBlender(),python=await findBundledPython(blender);
+  const {dir,save}=await fixture(t);
+  const {scriptPath}=await save(`bpy.ops.mesh.primitive_cube_add(size=2)
+material = bpy.data.materials.new("DraftRed")
+material.diffuse_color = (1, 0, 0, 1)
+bpy.context.object.data.materials.append(material)`);
+  const {files}=await buildGeneratedMesh({projectDir:dir,scriptPath,python,blender,clayDelivery:true});
+  for (const name of ['model.fbx','model.blend']) await fs.writeFile(path.join(dir,name),files[name]);
+  const verify=`import bpy
+def check():
+    meshes = [o.data for o in bpy.context.scene.objects if o.type == "MESH"]
+    assert len(meshes) == 1 and len(meshes[0].polygons) == 6
+    assert not meshes[0].materials
+check()
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.fbx(filepath=${JSON.stringify(path.join(dir,'model.fbx'))},use_image_search=False)
+check()
+print("CLAY_EXPORT_OK")`;
+  const {stdout}=await promisify(execFile)(blender,['--background','--factory-startup','--disable-autoexec',
+    path.join(dir,'model.blend'),'--python-exit-code','1','--python-expr',verify],{windowsHide:true,timeout:120000});
+  assert.match(stdout,/CLAY_EXPORT_OK/);
 });
 
 test('Blender sandbox rebuilds revised geometry and keeps the linked child mesh intact',async t=>{

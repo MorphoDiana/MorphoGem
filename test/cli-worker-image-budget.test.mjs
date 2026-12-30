@@ -14,6 +14,16 @@ const estimate=job=>estimateWorkerJob(job,{},'cli');
 const legacyRoles=['front','left','right','back'];
 const whole={kind:'produce',stage:'whole_views',roles:legacyRoles};
 
+test('new clay CLI image turns reserve their tool context without increasing API or legacy budgets',()=>{
+  const settings={deliveryMode:'assembled_clay'};
+  for (const stage of ['part_design','part_views']) {
+    const job={kind:'produce',stage};
+    assert.equal(estimate(job).tokens,262144);
+    assert.equal(estimateWorkerJob(job,settings,'api').tokens,262144);
+    assert.equal(estimateWorkerJob(job,settings,'cli').tokens,294912);
+  }
+});
+
 async function runBuilder(job,produce,track='cli',start=true) {
   const roles=['front','left','right','back'];
   const runtime=createMockAgentRuntime([async function* (turn,responses) {

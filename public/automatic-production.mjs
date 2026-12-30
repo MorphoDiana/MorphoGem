@@ -1,5 +1,7 @@
 import {tr} from './i18n.mjs';
 import {sourceNode,maskNode} from './agent-project-inputs.mjs';
+import {defaultDeliveryMode,projectSettings} from './agent-model-settings.mjs';
+import {clayDeliveryHint,deliveryOptions} from './agent-settings-card.mjs';
 import {productionBudget,productionDefaults,imageBudgetMicros,imageAttemptMicros} from './production-budget.mjs';
 
 const dollars=micros=>'$'+(micros/1e6).toFixed(2);
@@ -7,17 +9,20 @@ const perImage=dollars(imageAttemptMicros);
 
 export function showProductionDialog({get,saveInput,pending,start,settings,toast,loadOptions}) {
   if (document.querySelector('#autoProductionDialog')) return;
-  const projectId=get().project.id;
+  const {id:projectId,nodeGraph}=get().project;
   const dialog=document.createElement('dialog');
   dialog.id='autoProductionDialog';
   dialog.setAttribute('aria-labelledby','autoProductionTitle');
   dialog.innerHTML=`<form>
     <header><h2 id="autoProductionTitle">${tr('全自动建模','Automatic modeling')}</h2>
       <button type="button" data-close aria-label="${tr('关闭','Close')}">×</button></header>
-    <p>${tr('整机需 5 个视图（选 6 视图时含底视图），每个非镜像部件需 4 个视图。通过几何检查和独立审核后才开始建模。轻微疑点留到白模或首次三维审核核对，色差在上色时检查。','The model requires 5 views (6 with the bottom view) and each non-mirrored part requires 4 views. Views must pass geometry checks and independent review before modeling. Minor issues are checked on the clay model or at the first 3D review. Color differences are checked during coloring.')}</p>
+    <label>${tr('本次任务交付模式（不改工程设置）','Delivery for this task only')}
+      <select class="ng-input" name="deliveryMode">${deliveryOptions()}</select></label>
+    <p data-route aria-live="polite"></p>
+    <p>${tr('整机需 5 个视图（选 6 视图时含底视图），每个非镜像部件需 4 个视图。通过几何检查和独立审核后才开始建模。轻微疑点留到白模或首次三维审核核对。','The model requires 5 views (6 with the bottom view) and each non-mirrored part requires 4 views. Views must pass geometry checks and independent review before modeling. Minor issues are checked on the clay model or at the first 3D review.')}</p>
     <div class="auto-inputs"></div>
     <label>${tr('制作要求（可选）','Art direction (optional)')}
-      <input class="ng-input" name="brief" maxlength="1500" placeholder="${tr('例如，保留底座和所有炮塔，按原图配色','Keep the base and all turrets. Match the reference colors.')}"></label>
+      <input class="ng-input" name="brief" maxlength="1500" placeholder="${tr('例如，保留底座和所有炮塔，按原图比例装配','Keep the base and all turrets. Match the reference proportions.')}"></label>
     <div class="auto-budget-head"><strong>${tr('本次任务上限','Task limits')}</strong>
       <button class="ng-btn cyan" type="button" data-setup>${tr('模型、插件与生图设置','Models, plugins & image routes')}</button></div>
     <label class="auto-review"><input type="checkbox" name="continuous" checked>
@@ -50,7 +55,8 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
   </form>`;
   const $=key=>dialog.querySelector(key);
   const form=$('form'), submit=$('[type=submit]'), status=$('[role=status]');
-  const {confirmEachStage:review,continuous,tokenBudgetCheck,imageApiAuthorized:authorize,imageUsd}=form.elements;
+  const {deliveryMode,confirmEachStage:review,continuous,tokenBudgetCheck,imageApiAuthorized:authorize,imageUsd}=form.elements;
+  deliveryMode.value=projectSettings(nodeGraph).deliveryMode ?? defaultDeliveryMode;
   const presets=dialog.querySelectorAll('[data-image-calls]');
   const urls=[],refresh=[];
   const fields={};
@@ -171,6 +177,9 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     fields[key]=row.querySelector('input');
   }
   function updateHint(){
+    const clay=deliveryMode.value==='assembled_clay';
+    fields.tripo.disabled=clay;
+    if (clay) fields.tripo.value='0';
     const tokenStatus=$('[data-token-status]');
     tokenStatus.textContent=tokenBudgetCheck.checked
       ?tr('CLI 单任务 Token 预算检测已开启','CLI per-job token budget check on')
@@ -183,14 +192,14 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     submit.textContent=review.checked?tr('开始分阶段建模','Start staged build'):tr('开始全自动建模','Start automatic build');
     const mode=continuous.checked?tr('费用和 Tripo 调用上限仍然有效。','Spending and Tripo call limits still apply.'):
       tr('视图返修仍计入任务的总作业次数和运行时间。','View repairs count toward the task’s total jobs and active time.');
-    const route=fields.tripo.valueAsNumber>0?
+    $('[data-route]').textContent=clay ? clayDeliveryHint() : fields.tripo.valueAsNumber>0?
       tr('允许按工程路线将模型或图片提交给 Tripo，可能消耗积分。','Project routes may send images or models to Tripo and use credits.'):
       tr('Tripo 为 0，所有部件使用本地 Blender 建模和上色。','With Tripo set to 0, Blender models and colors every part locally.');
     const progress=review.checked?tr('确认拆件方案后开工，每个阶段通过审核后等你确认。','Approve the plan and each reviewed stage before continuing.'):
       tr('部件视图受阻时，其他独立部件可以继续。整体验收通过后保存成品。','If one part’s views are blocked, independent parts can continue. The result is saved after final approval.');
-    $('.auto-hint').textContent=[mode,route,progress].filter(Boolean).join(' ');
+    $('.auto-hint').textContent=[mode,progress].join(' ');
   }
-  review.onchange=continuous.onchange=tokenBudgetCheck.onchange=updateHint;
+  deliveryMode.onchange=review.onchange=continuous.onchange=tokenBudgetCheck.onchange=updateHint;
   fields.tripo.oninput=updateHint;updateHint();
   authorize.onchange=imageUsd.oninput=fields.usd.oninput=updateStatus;
   for (const btn of presets) btn.onclick=()=>{
@@ -204,10 +213,14 @@ export function showProductionDialog({get,saveInput,pending,start,settings,toast
     e.preventDefault();
     if(submit.disabled||pending()||get().project.id!==projectId) return;
     const values=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.disabled?productionDefaults[k]:v.valueAsNumber]));
-    Object.assign(values,imageValues());
+    Object.assign(values,imageValues(),{deliveryMode:deliveryMode.value});
+    if (values.deliveryMode==='assembled_clay') values.tripo=0;
     if(!productionBudget(values))return;
     const brief=form.elements.brief.value.trim();
-    const message=tr('按建模配置、主图及可选拆件遮罩完成全部部件的 3D 建模并审核交付。','Build and review all parts using the modeling settings, main reference and optional part mask.');
+    const message=values.deliveryMode==='assembled_clay'
+      ? tr('按建模配置、主图和可选拆件遮罩在本地 Blender 完成全部部件的白模，核对镜像、装配并通过终审后交付。跳过上色和材质，不使用 Tripo。',
+           'Use local Blender to build all clay parts from the modeling settings, main reference and optional part mask. Verify mirrors, assemble and deliver after final review. Skip coloring, materials and Tripo.')
+      : tr('按建模配置、主图及可选拆件遮罩完成全部部件的 3D 建模、上色和材质，装配并审核交付。','Build, color, texture, assemble and review all parts using the modeling settings, main reference and optional part mask.');
     submit.disabled=true;
     dialog.close();
     await start({userMessage:[message,brief].filter(Boolean).join('\n'),blenderAgent:true,forceNewSession:true,

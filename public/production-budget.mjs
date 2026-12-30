@@ -1,4 +1,6 @@
 // Shared by the start dialog and the host. A single authorization applies to one new task only.
+import {deliveryModes} from './agent-model-settings.mjs';
+
 export const productionDefaults = {jobs:256, minutes:180, usd:0, tripo:0};
 export const imageAttemptMicros=500000;
 
@@ -13,15 +15,26 @@ export function imageBudgetMicros({imageUsd,imageApiAuthorized}={}) {
 }
 
 // A task-local routing override must be applied equally at creation and on every disk check.
-export function productionSettings(settings,localOnly) {
-  return localOnly ? {...settings,localModelingOnly:true,hardSurfaceColoring:'blender'} : settings;
+export function productionSettings(settings,localOnly,deliveryMode=settings?.deliveryMode) {
+  let result=settings;
+  if (deliveryMode===null) {
+    result={...settings};
+    delete result.deliveryMode;
+  } else if (deliveryMode!==undefined) {
+    if (!deliveryModes.includes(deliveryMode)) throw Error('deliveryMode: 无效交付模式 / Invalid delivery mode');
+    result={...settings,deliveryMode};
+  }
+  return localOnly || deliveryMode==='assembled_clay'
+    ? {...result,localModelingOnly:true,hardSurfaceColoring:'blender'} : result;
 }
 
 export function productionBudget(values) {
-  const {jobs,minutes,usd,tripo,tokenBudgetCheck}=values ?? {};
+  const {jobs,minutes,usd,tripo,tokenBudgetCheck,deliveryMode}=values ?? {};
   const images=imageBudgetMicros(values??{});
   const integer=(n,min,max)=>Number.isSafeInteger(n) && n>=min && n<=max;
-  if ((tokenBudgetCheck!==undefined && typeof tokenBudgetCheck!=='boolean') ||
+  if ((deliveryMode!==undefined && !deliveryModes.includes(deliveryMode)) ||
+      (deliveryMode==='assembled_clay' && tripo!==0) ||
+      (tokenBudgetCheck!==undefined && typeof tokenBudgetCheck!=='boolean') ||
       !integer(jobs,1,4096) || !integer(minutes,1,1440) || !integer(tripo,0,4096) ||
       !Number.isFinite(usd) || usd<0 || usd>1000000 || Math.round(usd*100)/100!==usd ||
       images===null || Math.round(usd*1e6)+images>1e12) return null;

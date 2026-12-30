@@ -399,7 +399,15 @@ async function masterFixture(t,mode) {
       events.push({stage,partId,sourceId,refineFrom:job.refineFrom});
       const images=stage==='part_design'?{design:'image.png'}:
         Object.fromEntries(['front','left','right','back'].map(k=>[k,'image.png']));
-      const {id}=stage==='clay'?await mockMesh(dir,jobId,sourceId,partId,stage,98,{partName:partId}):
+      if (stage==='final') {
+        // Match the worker's private selection. Only publication can change the shared selection.
+        const folder=path.join(dir,'refine-'+jobId),source=await readReceipt(dir,sourceId);
+        await fs.mkdir(folder);
+        await fs.writeFile(path.join(folder,'branch.json'),JSON.stringify({checkpointId:sourceId,partId:'',sequence:[stage]}));
+        await fs.writeFile(path.join(folder,'selected.json'),JSON.stringify({id:sourceId,stage:source.stage,partId:source.partId}));
+      }
+      const {id}=stage==='final'?await agentCommand(dir,jobId,'final'):
+        stage==='clay'?await mockMesh(dir,jobId,sourceId,partId,stage,98,{partName:partId}):
         await recordArtifact(dir,jobId,{stage,partId,partName:partId,images},{parent:sourceId});
       const receipt=await readReceipt(dir,id),role=requiredAudits(receipt)[0];
       const review={model:'fixture',track:'cli',board:png,passed:true};
@@ -465,6 +473,9 @@ test('direct goal stops after verified single-stage refinement without a complet
       assert.equal(s.state,'COMPLETED',JSON.stringify([errors,s.pendingReasons]));
       assert.equal(s.userGate,null);
       assert.equal(s.heads[s.selected.p0].stage,'clay');
+      assert.equal(s.plan.requireFinal,true);
+      assert.equal(s.audits[s.bindings['root:final']],'passed');
+      assert.equal(s.meter.limit.maxTripoCalls,0);
       assert.equal(s.published.digest,createHash('sha256').update(await fs.readFile(projectPath)).digest('hex'));
       return s.selected.p0;
     }
@@ -486,14 +497,15 @@ test('direct goal stops after verified single-stage refinement without a complet
   }
   const {task}=await host.submit(active,{type:'UserMessageReceived',message:'Build clay'});
   const original=await deliver(task);
-  assert.deepEqual(events.map(e=>e.stage),['part_design','part_views','clay']);
+  assert.deepEqual(events.map(e=>e.stage),['part_design','part_views','clay','final']);
   const selected=await fs.readFile(path.join(dir,'selected.json'));
   const spec={partId:'p0',checkpointId:original,sequence:['clay']};
   const {task:fork}=await host.refine(active,spec,'Revise clay','en');
   assert.notEqual(fork.taskId,task.taskId);
+  assert.equal((await fork.controller.ledger.state()).meter.limit.maxTripoCalls,0);
   const revised=await deliver(fork,true);
   assert.notEqual(revised,original);
-  assert.deepEqual(events.slice(3),[{stage:'clay',partId:'p0',sourceId:events[2].sourceId,refineFrom:original}]);
+  assert.deepEqual(events.slice(4),[{stage:'clay',partId:'p0',sourceId:events[2].sourceId,refineFrom:original}]);
   assert.deepEqual(await fs.readFile(path.join(dir,'selected.json')),selected);
   assert.equal((await task.controller.ledger.state()).selected.p0,original);
   assert.deepEqual(errors,[]);
@@ -621,10 +633,12 @@ test('project build queue cancels waiting tasks, rejects changed inputs and rele
   await assert.rejects(enqueue(workspaces[0]),/Invalid build stage/);
 });
 
-test('real Blender: two concurrent part pipelines join once and publish one final asset',{skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
+for (const clay of [false,true]) test(clay?'real Blender: two clay-only pipelines join and publish without paint':
+  'real Blender: two concurrent part pipelines join once and publish one final asset',{skip:process.env.MG_AGENT_REAL!=='1'},async t=>{
   // This offline builder has a flat swatch and no material repair provider.
   // Exercise a project-specific target and recheck the same evidence at the default.
-  const {job,record,dir,projectPath,settings}=await fixture(t,{parts:2,materialThreshold:75});
+  const {job,record,dir,projectPath,settings}=await fixture(t,{parts:2,
+    ...clay?{deliveryMode:'assembled_clay',clayThreshold:90}:{materialThreshold:75}});
   const materials=new Map();
   const {findVisionLauncher}=await import('../server/server-blender.mjs');
   const {python,bootstrap}=await findVisionLauncher();
@@ -670,6 +684,7 @@ test('real Blender: two concurrent part pipelines join once and publish one fina
       assert.fail(`${partId}: material revision required. Effective score ${selected?.score ?? 'unscored'}/100, `+
         `script ${selected?.scriptScore ?? selected?.score ?? 'unscored'}, target ${policy.materialThreshold}.`);
     }
+    if (clay) assert.notEqual(current.stage,'clay','clay-only parts must stop after their clay review');
     if (current.stage==='clay') await agentCommand(dir,run,'coloring',undefined,undefined,{
       generateImage:async()=>{throw Error('Offline fixture: no image provider');}
     });
@@ -685,11 +700,12 @@ test('real Blender: two concurrent part pipelines join once and publish one fina
         images:{front:'image.png',back:'image.png',left:'image.png',right:'image.png',top:'image.png'}},reference);
       await fs.writeFile(path.join(folder,'build.py'),'bpy.ops.mesh.primitive_cube_add(size=1,location=(0,0,0.5))');
       await agentCommand(dir,run,'build','clay',partId);
+      if (clay) order.push('end');
     }
     return {response:'built',conversationId:partId};
   }});
   const batch=await runStudio(dir,job,workers);
-  assert.equal(materials.size,2);
+  assert.equal(materials.size,clay?0:2);
   for (const id of materials.values()) {
     const receipt=await readReceipt(dir,id);
     const size=Number(process.env.MORPHOGEM_AUDIT_RESOLUTION || 1024);
@@ -728,6 +744,13 @@ test('real Blender: two concurrent part pipelines join once and publish one fina
   assert.equal(final.stage,'final');assert.equal(final.components.length,2);
   const assembly=await checkpoint(dir,final.parent);
   assert.deepEqual(assembly.parents,final.components.map(c=>c.id));
+  if (clay) for (const id of assembly.parents) {
+    const r=await readReceipt(dir,id);
+    assert.equal(r.stage,'clay');
+    const q=await resolveQuality(dir,r,settings);
+    assert.equal(q.target,90);
+    assert.ok(q.passed && q.effectiveScore>=90);
+  }
   const {project}=await unpackProject(await fs.readFile(projectPath));
   assert.equal(project.nodeGraph.nodes.at(-1).data.candidates[0].checkpointId,final.id);
 });

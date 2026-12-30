@@ -30,6 +30,7 @@ function meshSequence(stage) {
 }
 
 export function partStageSequence(part, settings = {}) {
+  if (settings.deliveryMode==='assembled_clay') return ['part_design','part_views','clay'];
   const end = settings?.localModelingOnly === true ? 'material'
     : part?.surfaceType === 'organic' ? 'tripo_mesh'
     : part?.surfaceType === 'hard_surface' && settings?.hardSurfaceColoring !== 'blender'

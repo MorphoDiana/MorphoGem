@@ -185,7 +185,8 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   main.data.image=await registerGraphDocument(project,files,'primary.png',
     encodeRgbaPng(2,2,new Uint8Array(16).fill(255)),'test');
   await fs.writeFile(active.path,(await packProject(project,files)).bytes);
-  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},masterOptions:{
+  let tripoCalls=0;
+  const mgr=createAgySessionManager({sessionMgr:{getState:()=>({active})},callTripo:()=>{tripoCalls++;},masterOptions:{
     runtimeFactory:()=>{throw Object.assign(Error('Unverified CLI role'),{status:'untested'});}
   }});
   t.after(()=>mgr.close());
@@ -203,6 +204,10 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   const old=await run(undefined);
   const state=taskId=>createMasterLedger({projectDir:dir,projectId:project.id,taskId,existingOnly:true}).state();
   const previous=await state(old.taskId);
+  assert.equal(previous.settings.deliveryMode,'assembled_clay');
+  assert.equal(previous.settings.localModelingOnly,true);
+  assert.equal(previous.meter.limit.maxTripoCalls,0);
+  assert.equal(tripoCalls,0);
   assert.equal(previous.policy.autoAdvance,true);
   assert.deepEqual(previous.policy.requiredWholeRoles,['front','left','top','back','right']);
   assert.equal(previous.meter.continuous,true);
@@ -211,6 +216,8 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   const fresh=await run(limits);
   assert.notEqual(fresh.taskId,old.taskId);
   const s=await state(fresh.taskId);
+  assert.equal(s.settings.deliveryMode,'assembled_clay');
+  assert.equal(s.policy.deliveryMode,'assembled_clay');
   assert.equal(s.policy.automaticProduction,true);
   assert.deepEqual(s.policy.requiredWholeRoles,['front','left','top','back','right']);
   assert.equal(s.policy.deliveryAuthorized,true);
@@ -241,10 +248,27 @@ test('automatic builds start fresh ledgers, enforce the project and keep local-o
   assert.equal((await state(fresh.taskId)).meter.imageApi,undefined);
   // Exercise the production backend's first disk comparison, including the Blender-only override.
   const backend=createMasterBackend({projectPath:active.path,assertCurrent(){}});
+  await assert.rejects(run({...limits,deliveryMode:'invalid'}),{code:'INVALID_REQUEST'});
+  await assert.rejects(run({...limits,deliveryMode:'assembled_clay',tripo:3}),{code:'INVALID_REQUEST'});
+  const painted=await state((await run({...limits,deliveryMode:'full'})).taskId);
+  assert.equal(painted.settings.deliveryMode,'full');
+  assert.equal(painted.settings.localModelingOnly,true);
+  assert.notEqual(painted.policyDigest,s.policyDigest);
+  const fullLedger=createMasterLedger({projectDir:dir,projectId:project.id,taskId:painted.taskId,existingOnly:true});
+  await fullLedger.transaction(({s,projectTx})=>backend.checkRecovery(s,projectTx));
   const ledger=createMasterLedger({projectDir:dir,projectId:project.id,taskId:fresh.taskId,existingOnly:true});
   await ledger.transaction(({s,projectTx})=>backend.checkRecovery(s,projectTx));
   await assert.rejects(ledger.transaction(({s,projectTx})=>backend.checkRecovery(
     {...s,settingsDigest:'0'.repeat(64)},projectTx)),{code:'INPUT_CHANGED'});
+  const config=createNode('agent_settings');
+  project.nodeGraph.nodes.push(config);
+  Object.assign(config.params,{deliveryMode:'full',coloringThreshold:77,materialThreshold:78,tripoTextureSize:8192});
+  await fs.writeFile(active.path,(await packProject(project,files)).bytes);
+  await ledger.transaction(({s,projectTx})=>backend.checkRecovery(s,projectTx));
+  await assert.rejects(fullLedger.transaction(({s,projectTx})=>backend.checkRecovery(s,projectTx)),{code:'INPUT_CHANGED'});
+  config.params.clayThreshold=94;
+  await fs.writeFile(active.path,(await packProject(project,files)).bytes);
+  await assert.rejects(ledger.transaction(({s,projectTx})=>backend.checkRecovery(s,projectTx)),{code:'INPUT_CHANGED'});
 });
 
 test('a new build after idle chat picks up changed project settings and review mode',async t=>{

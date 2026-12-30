@@ -469,12 +469,14 @@ import {withPublicationSkills} from '../server/server-blender-agent.mjs';
 import {unpackProject} from '../public/mgem-project.mjs';
 import {createTripoDispatcher} from '../tripo_mcp/daemon.mjs';
 
-async function studio(t,options={}) {
+async function studio(t,options={},deliveryMode) {
   const directory=temp(t);
   const server=await startMorphoGemServer({port:0,sessionOptions:{directory,stateFile:path.join(directory,'session.json')},
     masterOptions:{runtime:createMockAgentRuntime([])},...options});
   t.after(async()=>{await server.agyMgr.close();server.sessionMgr.close();server.server.closeAllConnections();server.server.close();});
-  const {active}=await server.sessionMgr.saveArchiveBytes((await packProject(createNewProject())).bytes);
+  const project=createNewProject();
+  if (deliveryMode) project.nodeGraph.nodes.find(n=>n.type==='agent_settings').params.deliveryMode=deliveryMode;
+  const {active}=await server.sessionMgr.saveArchiveBytes((await packProject(project)).bytes);
   const request=async (url,body)=>{
     const response=await fetch(server.url+'/api/'+url,{headers:{origin:server.url,'content-type':'application/json'},
       ...(body && {method:'POST',body:JSON.stringify(body)})});
@@ -549,12 +551,12 @@ test('B02 B05 server forwards the daemon and reconciles an interrupted Tripo job
 });
 
 test('B03 new UI tasks allow production and preserve explicit zero limits',async t=>{
-  for(const explicit of [false,true]) {
-    const {request}=await studio(t);
+  for (const deliveryMode of [undefined,'full']) for (const explicit of [false,true]) {
+    const {request}=await studio(t,{},deliveryMode);
     await request('master/event',{type:'UserMessageReceived',message:'hello',
       ...(explicit && {budget:{...budget,maxTripoCalls:0,maxCostMicros:0}})});
     const {data}=await request('master/status');
-    assert.equal(data.budget.limit.maxTripoCalls,explicit?0:64);
+    assert.equal(data.budget.limit.maxTripoCalls,!explicit && deliveryMode==='full'?64:0);
     assert.equal(data.budget.limit.maxCostMicros,explicit?0:10000000);
   }
 });
@@ -578,7 +580,7 @@ test('the progress graph reports parallel Master workers and freezes before they
   };
   const parts=['left','right','queued'].map(id=>({id,name:'Part '+id,surfaceType:'hard_surface'}));
   const plan=await submit('plan',{intent:'production',bomConfirmation:'auto',goal:'build',target:'part_views',wholeViews:'skip',
-    budget:{...budget,maxAttemptsPerStage:5,maxParallel:2},proposedBom:{parts}});
+    budget:{...budget,maxTripoCalls:0,maxAttemptsPerStage:5,maxParallel:2},proposedBom:{parts}});
   const trace=()=>request('agy/trace?projectId='+projectId);
   try {
     await submit('advance',{planId:plan.planId,decisionId:plan.decision.decisionId,until:'one_stage',maxJobs:2});
@@ -628,7 +630,7 @@ test('B02 B03 a server-created task drives a metered Tripo worker through the in
         const refs=Object.fromEntries(['front','left','right','back'].map(v=>[v,write(projectDir,v+'.png',png)]));
         await runTripoSoftPart({dir:projectDir,refs,run:job.jobId,partId:job.partId,viewId:uuid(),callTripo,effect});
       }})}
-  });
+  },'full');
   const {taskId}=await request('master/event',{type:'UserMessageReceived',message:'build',feeAuthorized:true,confirmBeforeProduction:false});
   const submit=async(action,args)=>{
     const {revision}=await request('master/status');

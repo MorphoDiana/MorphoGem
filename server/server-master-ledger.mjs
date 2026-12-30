@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
+import {setTimeout as sleep} from 'node:timers/promises';
 import {withProjectTransaction} from './server-project-tx.mjs';
 import {canonicalJson, digest, sha256Hex, guard, matchesDefinition} from '../scripts/master-schema.mjs';
 
@@ -220,14 +221,22 @@ function syncFile(file,bytes,flag) {
   try { fs.writeFileSync(fd,bytes); fs.fsyncSync(fd); }
   finally { fs.closeSync(fd); }
 }
-function atomic(file,bytes) {
+function atomic(file,bytes,allowBusy=false) {
   const tmp = file+'.'+randomUUID()+'.tmp';
   syncFile(tmp,bytes,'wx');
-  fs.renameSync(tmp,file);
+  try { fs.renameSync(tmp,file); }
+  catch (error) {
+    // Windows readers can deny delete sharing. Never unlink the destination
+    // or expose a partial replacement. Only snapshots are reconstructible.
+    try { fs.unlinkSync(tmp); } catch { /* keep the original rename error */ }
+    if (allowBusy && ['EPERM','EBUSY','EACCES'].includes(error.code)) return false;
+    throw error;
+  }
   if (process.platform !== 'win32') {
     const fd = fs.openSync(path.dirname(file),'r');
     try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   }
+  return true;
 }
 function read(file) {
   try {
@@ -298,6 +307,25 @@ export function createMasterLedger(options) {
 
   // Verify the whole prefix even if a snapshot exists. Cache only identical verified bytes.
   let cache;
+  // The fsynced log commits the transaction. A failed snapshot rename must
+  // neither roll back an intent nor turn a settled send into an unknown one.
+  // Keep the exact previously verified bytes for warm reads while it is busy.
+  function checkpoint(sum,value,data,previous) {
+    const saved=previous?.equals(data) || atomic(snapshot,data,true);
+    cache={sum,value,snapshot:saved?data:previous,deferred:saved?null:data};
+  }
+  async function refreshSnapshot() {
+    // Still under the project lease. Yield between retries, never replay the
+    // transaction callback. A persistent sharing violation waits for next use.
+    for (const ms of [8,24]) {
+      if (!cache?.deferred) break;
+      await sleep(ms);
+      if (atomic(snapshot,cache.deferred,true)) {
+        cache.snapshot=cache.deferred;
+        cache.deferred=null;
+      }
+    }
+  }
   function replay() {
     const entries = [];
     let s = null;
@@ -311,7 +339,7 @@ export function createMasterLedger(options) {
         atomic(log,bytes);
       }
       const sum = sha256Hex(bytes);
-      if (cache?.sum===sum && snap?.equals(cache.snapshot)) return cache.value;
+      if (cache?.sum===sum && (snap===cache.snapshot || cache.snapshot && snap?.equals(cache.snapshot))) return cache.value;
       let saved;
       if (snap) {
         try { saved=JSON.parse(snap); } catch { /* torn snapshot alone can be rebuilt */ }
@@ -341,10 +369,12 @@ export function createMasterLedger(options) {
         s=next;
       }
       guard(!saved || count(saved.lastSeq) && saved.lastSeq<=entries.length,'LEDGER_CORRUPT');
-      if (!s) return {s:null,entries};
+      if (!s) {
+        cache=undefined;
+        return {s:null,entries};
+      }
       const data=Buffer.from(canonicalJson(s));
-      if (!snap?.equals(data)) atomic(snapshot,data);
-      cache={sum,snapshot:data,value:{s,entries}};
+      checkpoint(sum,{s,entries},data,snap);
       return cache.value;
     } catch (error) {
       if (error.code && !['INVALID_REQUEST','LEDGER_CORRUPT'].includes(error.code)) throw error;
@@ -403,14 +433,13 @@ export function createMasterLedger(options) {
         before=structuredClone(s);
         const data=Buffer.from(canonicalJson(s));
         options.fault?.('beforeSnapshot',ev);
-        atomic(snapshot,data);
+        checkpoint(sha256Hex(read(log)),{s:before,entries:history},data,cache?.snapshot??null);
         options.fault?.('afterSnapshot',ev);
         // A subscriber can never roll back a durable commit or see the internal patch.
         try {
           options.onEntry?.({projectId,taskId,seq,revision:s.revision,state:s.state,entry:entry(ev,s),
             hasDecision:!!s.pendingDecision,hasGate:!!s.userGate});
         } catch { /* reconnect with afterSeq */ }
-        cache={sum:sha256Hex(read(log)),snapshot:data,value:{s:before,entries:history}};
       }
       if (!s) {
         guard(!options.existingOnly,'NOT_FOUND');
@@ -429,12 +458,22 @@ export function createMasterLedger(options) {
             continue;
           }
           const other=JSON.parse(bytes);
+          // A stale sibling snapshot can predate AdvanceAccepted. Do not
+          // grant a competing lease until its ledger has caught up on replay.
+          const logBytes=read(path.join(root,name,'master-ledger.jsonl'));
+          guard(logBytes?.at(-1)===10,'BUSY');
+          let tail;
+          try { tail=JSON.parse(logBytes.subarray(logBytes.lastIndexOf(10,-2)+1)); }
+          catch { guard(false,'LEDGER_CORRUPT'); }
+          guard(tail?.taskId===name && tail.hash===other.lastHash && tail.seq===other.lastSeq,'BUSY');
           guard(!other.activeOperationId || other.inputDigest!==s.inputDigest,'BUSY');
         }
       }
-      return fn({projectTx,s,get entries(){return entries??=structuredClone(history);},
+      const result=await fn({projectTx,s,get entries(){return entries??=structuredClone(history);},
         commit,put,get,tick,now,uuid,assertProductionLease,
         pendingDir:id=>{ guard(matchesDefinition('uuid',id)); return directory(pending,id); }});
+      if (cache?.deferred) await refreshSnapshot();
+      return result;
     });
   }
   const state=()=>transaction(({s})=>s,{readOnly:true});

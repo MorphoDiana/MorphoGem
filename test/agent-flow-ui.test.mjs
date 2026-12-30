@@ -11,7 +11,7 @@ test('Agent flow: forks, polling, feedback, inspection and offline publications'
   skip: !chrome && 'Set MORPHOGEM_TEST_CHROME to a Chromium executable'
 }, async t => {
   const server = createServer((req,res) => {
-    if (req.url === '/') return res.end(`<style>body{display:flex;height:700px}</style>
+    if (req.url === '/') return res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(`<style>body{display:flex;height:700px}</style>
       <div id="root"></div><script type="module">
       import {createAgentFlow} from './agent-flow.mjs';
       (${exercise})(createAgentFlow).then(() => document.body.textContent='FLOW_OK',
@@ -135,6 +135,39 @@ async function exercise(createAgentFlow) {
   step('refs').click();
   check(q('feedback').hidden,'read-only legacy');
 
+  const clayOnly={...data,key:'assembled-clay',selectedId:'plan',steps:[
+    {id:'plan',stage:'bom',parts:[{id:'a',name:'Tail',surfaceType:'organic'},{id:'b',name:'Base',surfaceType:'hard_surface'}]},
+    {id:'tail',stage:'clay',partId:'a',surfaceType:'organic',parent:'plan'},
+    {id:'base',stage:'clay',partId:'b',surfaceType:'hard_surface',parent:'plan'},
+    {id:'joined',stage:'assembly',parents:['tail','base']},
+    {id:'approved',stage:'final',parent:'joined',readOnly:true}
+  ]};
+  flow.update(clayOnly);
+  check(!q('metrics').textContent.includes('Tripo') &&
+    [...q('through').options].map(o=>o.value).join()==='bom,clay,assembly,final','clay BOM shows only the recorded stages');
+  for (const id of ['tail','base']) {
+    step(id).click();
+    check(q('summary').textContent.includes('Blender') && !q('summary').textContent.includes('Tripo'),
+      'local clay uses Blender for both surface types');
+  }
+  flow.update({...clayOnly,status:'completed',steps:clayOnly.steps.map(s=>
+    s.stage==='clay'?{...s,partRefinementStages:['clay']}:s)});
+  step('plan').click();
+  check(q('through').value==='final','whole-model replay retains final review');
+  step('tail').click();
+  check(q('through').value==='clay' && q('through').options.length===1 &&
+    /existing assembly and final review stay unchanged|整机装配和终审保持原版本/.test(q('route').textContent),
+    'completed part feedback stays within the approved branch: '+[q('through').value,q('through').options.length,q('route').textContent]);
+  type('message','Adjust the tail');
+  q('refine').click();
+  await Promise.resolve();
+  check(args.checkpointId==='tail' && args.partId==='a' && args.throughStage==='clay' && args.stages.join()==='clay',
+    'submit a part-only request without assembly or final');
+  flow.update({...data,key:'tripo-mesh',selectedId:'organic',steps:[
+    {id:'organic',stage:'tripo_mesh',partId:'a',surfaceType:'organic',readOnly:true}
+  ]});
+  check(q('summary').textContent.includes('Tripo'),'historical Tripo check remains labeled');
+
   const split = {...data,key:'split',selectedId:'bom',steps:[
     {id:'bom',stage:'bom',parts:[{id:'a',name:'Wing'},{id:'b',name:'Body'}]},
     {id:'design',stage:'part_design',partId:'a',partName:'Wing',parent:'bom'},
@@ -168,6 +201,11 @@ async function exercise(createAgentFlow) {
   q('refine').click();
   await Promise.resolve();
   check(args.checkpointId==='wing' && args.partId==='a' && args.stages.join()==='clay,coloring,material','model range');
+  flow.update({...split,status:'completed',steps:split.steps.map(s=>s.id==='wing'?
+    {...s,partRefinementStages:['clay','coloring','material']}:s)});
+  step('wing').click();
+  check(q('through').value==='material' && [...q('through').options].map(o=>o.value).join()==='clay,coloring,material',
+    'completed full-model feedback can still reach materials');
   step('done').click();
   check(q('feedback').hidden,'read-only final');
   q('parent').click();

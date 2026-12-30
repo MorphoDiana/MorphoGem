@@ -21,11 +21,15 @@
 
 先配置模型和生图渠道，检查 Blender 环境。在 3D 画布工具栏或 AI 助手点 **全自动建模**。主图必填，可另加与主图对齐的黑白、透明或多色分区遮罩。点击 **开始全自动建模** 授权一个新任务，主控按预算拆件、制作、独立审核和组装，验收通过后写入当前 `.mgem`。遇到额度不足、审核问题或需要人工决定时，查看助手中的任务状态。
 
-全自动建模默认勾选 **不限制作次数和运行时间**，可随时暂停。取消勾选后可设置作业数和运行时间。两项费用上限默认均为 0 美元。Tripo 默认 0 次，所有部件用本地 Blender 建模和上色。
+新建模任务默认选择 **纯白模 · 装配与终审**。本地 Blender 制作所有部件，逐件审核后组装并终审，跳过上色、材质和 Tripo。需要上色时，在 **综合建模配置** 选择 **完整模型 · 上色与材质**，或只为本次全自动任务切换模式。恢复已有任务时沿用原路线。
+
+全自动建模默认勾选 **不限制作次数和运行时间**，可随时暂停。取消勾选后可设置作业数和运行时间。两项费用上限默认均为 0 美元。完整模型模式下，Tripo 默认 0 次，所有部件用本地 Blender 建模和上色。
 
 整机正视图可作参考后，其他方向按 **并行部件数** 上限并行生成，五面或六面仍需通过本地几何检查和整组独立审核。部件四视图优先用一次请求生成 2×2 联图，拆分失败时可按方向补画。目标图数与生图请求数分别统计。
 
 即使生图顺序中 API 排在首位，新任务也要勾选 **仅本次授权 API 生图** 并单独设置生图上限。每次请求预留 0.50 美元，含重试。未授权或余额不足时只用显式配置的 CLI 生图。主控、制作和审核渠道保持原设置，已有任务沿用原授权。详见[建模与预算说明](docs/BLENDER_AGENT.zh-CN.md)。
+
+New modeling tasks default to **Assembled clay · final review**. Blender builds every part locally. The host reviews each part and the assembled model, skipping paint, materials and Tripo. Choose **Full model · color and materials** in the project settings or for one automatic build to add color. Existing tasks keep their saved route.
 
 Modeling chat advances production by default. To review each stage, enable **Confirm each stage** in **CLI · API Keys**. Choose **Automatic build** to set limits for a new run. Supply the main reference and an optional part mask. To use an image API, select **Authorize image API for this task** and set a separate image limit. Existing tasks keep their original authorization. The host saves the model to `.mgem` after verification. Rigging, expressions, motion and [Spine animation](docs/SPINE.md) have separate assistants that can run alongside modeling. See the [English guide](docs/TUTORIAL.en.md).
 

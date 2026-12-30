@@ -1,5 +1,8 @@
 // Project-scoped Blender Agent settings. Null means automatic, not a zero budget.
 export const defaultConcurrency = 4;
+export const deliveryModes = Object.freeze(['assembled_clay', 'full']);
+// Only resolve this default when starting a new task. Keep legacy graph snapshots intact.
+export const defaultDeliveryMode = deliveryModes[0];
 export const topologies = ['auto', 'quad'];
 export const coloringEngines = ['tripo', 'blender'];
 export const tripoQualities = ['high', 'smart'];
@@ -57,6 +60,12 @@ export function modelSettings(params = {}) {
     throw Error('topology: 仅支持 auto 或 quad / Expected auto or quad');
   }
   if (isQuadTopology(params)) result.topology = 'quad';
+  if (params.deliveryMode !== undefined) {
+    if (!deliveryModes.includes(params.deliveryMode)) {
+      throw Error('deliveryMode: 仅支持 assembled_clay 或 full / Expected assembled_clay or full');
+    }
+    result.deliveryMode = params.deliveryMode;
+  }
   if (result.lowPoly && result.faces && result.lowFaces >= result.faces) {
     throw Error('低模面数须少于高模 / Low-poly target must be below the high-poly target');
   }

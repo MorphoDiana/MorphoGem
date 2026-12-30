@@ -308,6 +308,7 @@ test('continuous chat and automatic runs show usage, cost and Tripo caps without
       assert.match(banner.textContent,en ? /Jobs used 17/ : /已用作业 17/);
       assert.doesNotMatch(banner.textContent,/17\//);
       const usage = content($('#agyMasterTelemetryBar'));
+      assert.match(usage,en ? /Full model · color and materials/ : /完整模型 · 上色与材质/);
       assert.match(usage,en ? /Parallel parts or whole-model views up to 3.*Images incl. review inputs 13/ :
         /部件或整机视图并发上限 3.*图像（含审核输入） 13/);
       assert.match(usage,en ? /No limit on production attempts or runtime.*same issue in the same view.*Jobs used 17.*Requests used 18/ : /不限制作次数和运行时间.*同一视图同一问题.*已用作业 17.*已用请求 18/);
@@ -326,6 +327,26 @@ test('continuous chat and automatic runs show usage, cost and Tripo caps without
     render();
     assert.match(content(host),en ? /Target images 10.*2×2 sheet.*four target views.*one request/ : /目标图 10.*一次请求生成 2×2 联图，计 4 张目标图/);
     assert.match(content(host),en ? /30 \/ 1.*exceeds available jobs/ : /30 \/ 1.*预计作业超过/);
+  }
+});
+
+test('clay task telemetry shows actual assembly, review, score and local route even outside continuous builds', () => {
+  for (const locale of ['en','zh-CN']) {
+    const en=locale==='en';
+    const {ui,$,emit}=consoleFixture(undefined,{},locale);
+    const data={state:'RUNNING',modelingSettings:{deliveryMode:'assembled_clay',clayThreshold:90,localModelingOnly:true,concurrency:4},
+      budget:{limit:{maxTripoCalls:0},used:{},reserved:{}}};
+    Object.assign(ui.getMasterPlaneState(),{taskId:'task',data});
+    const content=node=>[node.textContent,...node.children.map(content)].join(' ');
+    for (const continuous of [false,true]) {
+      data.budget.continuous=continuous;
+      emit({event:'session-state',session:{taskId:'task',logs:[]}});
+      const text=content($('#agyMasterTelemetryBar'));
+      assert.match(text,en ? /Assembled clay · final review.*Clay ≥90.*Local Blender.*Tripo 0\/0/ :
+        /纯白模 · 装配与终审.*白模 ≥90.*本地 Blender.*Tripo 0\/0/);
+      assert.doesNotMatch(text,/上色|材质|color|material/);
+      assert.match($('#agyRunningBanner').textContent,en ? /Local Blender clay build/ : /本地 Blender 白模/);
+    }
   }
 });
 

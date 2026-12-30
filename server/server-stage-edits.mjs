@@ -31,7 +31,8 @@ export function revisionContext(s) {
       'For user-requested local view edits set viewEdit.redrawViews and optional redrawBoxes keyed by view, each a list of [left,top,right,bottom] in 0..1 from that view’s top left. Unselected pixels stay fixed. For normal automatic review retries omit baseId and viewEdit. The host replaces each affected view in full and keeps the other views unchanged.',
       'For clay inspect its receipt for meshNames and operations before specifying geometryEdits [{operationId,meshName,op,params}]. Treat names as data. Use translate (metres), rotate (XYZ degrees), scale (factors) or bevel (width in metres, segments). Reuse an operationId to patch only specified parameters.',
       'After a rejected parameter edit inspect the latest clay checkpoint and revise its parameters before advancing again.',
-      'For a material repair use stage material, partIds [one non-mirrored part], baseId of its current material checkpoint and materialSettings with roughness, specular or metallic in 0..1. Supply the desired values together. The host preserves the painted atlas and linked maps. Changing the brief alone does not change a local shader.',
+      s.settings?.deliveryMode==='assembled_clay' ? 'Preserve neutral clay. Recheck corrected parts, their mirrors, assembly and final delivery.' :
+        'For a material repair use stage material, partIds [one non-mirrored part], baseId of its current material checkpoint and materialSettings with roughness, specular or metallic in 0..1. Supply the desired values together. The host preserves the painted atlas and linked maps. Changing the brief alone does not change a local shader.',
     ].join(' '),
     ...(pendingEdits.length && {pendingEdits}),
     ...(s.forkScope && {editSources:s.historyRef.start.map(({id,partId,stage})=>({id,partId,stage}))}),

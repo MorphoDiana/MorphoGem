@@ -28,7 +28,9 @@ import {
   checkpointEvidenceNames,
   compareQuality,
   computeGateTrustedHashAndDigestsFromDisk,
+  createQualityCache,
   evaluateQuality,
+  findSingleLineageBom,
   hasCheckpointGateBinding,
   hasExplicitGateBoundAuditMetadata,
   hasIdenticalCheckpointReceiptBinding,
@@ -47,6 +49,7 @@ import {
   verifyGateProvenanceMonotonicity,
 } from './agent-quality.mjs';
 import {allMeshStages,modelStages,readReceipt,tripoSteps,uuid} from './agent-route.mjs';
+import {artifactCheckpoint} from './agent-artifacts.mjs';
 import {clayModelingBrief,assemblyModelingBrief} from './agent-model-plan.mjs';
 import {clayReferences} from './agent-clay-guides.mjs';
 import {wholeViewOrder} from '../public/production-budget.mjs';
@@ -99,7 +102,12 @@ function parseAuditTelemetry(text) {
   }
 }
 
+const isMirrorTarget = asset => asset?.mirroredFrom != null || asset?.mirrorAxis != null;
+
 async function resolveConceptEvidence(dir, asset) {
+  // A reflected mesh has no viewId of its own. Its only admissible target
+  // is the verified component reference resolved by mirrorBoardEvidence.
+  if (isMirrorTarget(asset)) return [];
   const refs = [];
   if (asset?.viewId && uuid.test(asset.viewId)) {
     try {
@@ -123,6 +131,41 @@ async function resolveConceptEvidence(dir, asset) {
     }
   } catch { /* ignore */ }
   return [...new Set(refs)].slice(0, 4);
+}
+
+async function mirrorBoardEvidence(dir, asset) {
+  const axis = asset.mirrorAxis;
+  guard(allMeshStages.includes(asset.stage) && uuid.test(asset.mirroredFrom) &&
+    asset.parents?.includes(asset.mirroredFrom) && ['x', 'y', 'z'].includes(axis), 'LINEAGE_INVALID');
+  const source = await checkpoint(dir, asset.mirroredFrom);
+  guard(source.stage === asset.stage && source.partId && source.partId !== asset.partId &&
+    !source.mirroredFrom && uuid.test(source.viewId), 'LINEAGE_INVALID');
+  const opts = {requireSigned:true, cache:createQualityCache()};
+  const views = await artifactCheckpoint(dir, source.viewId, opts.cache.artifactsSeen);
+  guard(views.stage === 'part_views' && views.partId === source.partId, 'LINEAGE_INVALID');
+  // Check both routes independently. Following the mirror link while
+  // resolving the target would let an unrelated source supply its own BOM.
+  const target = await findSingleLineageBom(dir, asset, {...opts, excludeId:source.id});
+  const primary = await findSingleLineageBom(dir, source, opts);
+  const refs = await findSingleLineageBom(dir, views, opts);
+  const part = target.bom?.parts?.find(p => p.id === asset.partId);
+  guard(target.ok && primary.ok && refs.ok && part?.mirrorOf === source.partId &&
+    (part.mirrorAxis ?? 'x') === axis && primary.bom?.id === target.bom.id &&
+    refs.bom?.id === target.bom.id, 'LINEAGE_INVALID');
+  function image(record, role) {
+    const name = record.images?.[role];
+    guard(name && record.resources?.[name], 'AUDIT_MISSING');
+    return {path:path.resolve(dir, record.id, name), sha256:record.resources[name]};
+  }
+  const evidence = {axis, views:Object.fromEntries(['front','left','right','back'].map(role => [role,image(views,role)]))};
+  const parent = await artifactCheckpoint(dir, views.parent, opts.cache.artifactsSeen);
+  if (parent.stage === 'part_design') {
+    guard(parent.partId === source.partId && parent.sha256 === views.parentHashes[parent.id], 'LINEAGE_INVALID');
+    evidence.design = image(parent, 'design');
+  } else if (views.images.iso) {
+    evidence.design = image(views, 'iso');
+  }
+  return evidence;
 }
 
 function hasReliableFileInode(st) {
@@ -700,7 +743,8 @@ export async function auditCheckpoint({dir,job,settings,policyDigest,gateDigest=
           guard(renderViews,'AUDIT_MISSING');
           rendered=await fs.mkdtemp(path.join(productionTempRoot(),'mg-review-renders-'));
           // The renderer receives the verified mesh. It can only provide pixels.
-          const images=await renderViews({fbxPath:asset.fbxPath,texturePaths:asset.texturePaths,stage:asset.stage,angles,signal});
+          const images=await renderViews({fbxPath:asset.fbxPath,texturePaths:asset.texturePaths,stage:asset.stage,angles,signal,
+            deliveryMode:settings?.deliveryMode});
           for (const name of angles) {
             const store=createPreviewStore(),scope={role,epoch:job.epoch,inputVersion:randomUUID()};
             const preview=store.issue(scope,asset.id,images[name]);
@@ -711,7 +755,7 @@ export async function auditCheckpoint({dir,job,settings,policyDigest,gateDigest=
         const v=await runIsolatedBlindCritic({dir,asset,cpDir:rendered||cpDir,verifiedFiles:rendered?angles:verifiedFiles,
           parsedDiag:parsedDiagnostics,conceptRefs,
           partId:asset.partId||'',invoke,assertCurrent,renderBoard,strict:true,api:capabilities.protocol===1,
-          viewChecks:job.viewChecks});
+          viewChecks:job.viewChecks,deliveryMode:settings?.deliveryMode});
         guard(v?.ok && v.proofVerified,'AUDIT_INVALID');
         reviews[role]={model,track,verdict:v,board:v.board,viewChecks:job.viewChecks};
       } finally {
@@ -769,19 +813,20 @@ export async function auditCheckpoint({dir,job,settings,policyDigest,gateDigest=
   return writeStageAudit(dir,receipt,settings,{policyDigest,gateDigest,reviews,assertCurrent});
 }
 
-export async function runIsolatedBlindCritic({dir,asset,cpDir,verifiedFiles,parsedDiag,conceptRefs=[],partId='',invoke,assertCurrent,log,renderBoard,strict=false,api=false,viewChecks=[]}) {
+export async function runIsolatedBlindCritic({dir,asset,cpDir,verifiedFiles,parsedDiag,conceptRefs=[],partId='',invoke,assertCurrent,log,renderBoard,strict=false,api=false,viewChecks=[],deliveryMode}) {
   if (!requiredAudits(asset).includes('blind_audit') || !verifiedFiles.includes('render_iso.png')) return null;
   if (strict) guard(['render_iso_back.png','render_underside.png'].every(n=>verifiedFiles.includes(n)),'AUDIT_MISSING');
 
   const protocol = asset.qualityProtocol || 2;
-  const pairs = await coloringOrthoPairs({dir, asset, cpDir, verifiedFiles, parsedDiag}).catch(() => []);
+  const mirror = isMirrorTarget(asset) ? await mirrorBoardEvidence(dir, asset) : null;
+  const pairs = mirror ? [] : await coloringOrthoPairs({dir, asset, cpDir, verifiedFiles, parsedDiag}).catch(() => []);
   const hasOrthoCloseups = pairs.length > 0;
   const isoPath = path.join(cpDir, 'render_iso.png');
   const isoBackPath = verifiedFiles.includes('render_iso_back.png') ? path.join(cpDir, 'render_iso_back.png') : '';
   const undersidePath = verifiedFiles.includes('render_underside.png') ? path.join(cpDir, 'render_underside.png') : '';
   const conceptRel = conceptRefs[0] || '';
   const conceptAbs = conceptRel ? path.join(dir, conceptRel) : '';
-  const hasConcept = conceptAbs ? await fs.stat(conceptAbs).then(s => s.isFile()).catch(() => false) : false;
+  const hasConcept = !!mirror || (conceptAbs ? await fs.stat(conceptAbs).then(s => s.isFile()).catch(() => false) : false);
   const criticPersistPath = path.join(dir, `critic-${asset.id}.png`);
 
   let lastProof;
@@ -795,20 +840,20 @@ export async function runIsolatedBlindCritic({dir,asset,cpDir,verifiedFiles,pars
       '--render-iso', isoPath,
       '--out', criticPersistPath,
       '--proof', proofCode,
-      ...modelStages.includes(asset.stage) ? ['--stage',asset.stage] : ['--stage','material','--title',asset.stage.toUpperCase()],
-      ...(hasConcept ? ['--concept', conceptAbs] : []),
+      ...modelStages.includes(asset.stage) ? ['--stage',asset.stage] : ['--stage',deliveryMode==='assembled_clay'?'clay':'material','--title',asset.stage.toUpperCase()],
+      ...(hasConcept && !mirror ? ['--concept', conceptAbs] : []),
       ...(isoBackPath ? ['--render-iso-back', isoBackPath] : []),
       ...(undersidePath ? ['--render-underside', undersidePath] : []),
     ];
     let pairDir;
     try {
-      if (hasOrthoCloseups) {
+      if (hasOrthoCloseups || mirror) {
         pairDir = await fs.mkdtemp(path.join(productionTempRoot(), 'mg-ortho-'));
-        const pairFile = path.join(pairDir, 'ortho-pairs.json');
-        await fs.writeFile(pairFile, JSON.stringify(pairs));
-        boardArgs.push('--ortho-pairs-json', pairFile);
+        const pairFile = path.join(pairDir, 'references.json');
+        await fs.writeFile(pairFile, JSON.stringify(mirror ?? pairs), {flag:'wx'});
+        boardArgs.push(mirror ? '--mirror-target-json' : '--ortho-pairs-json', pairFile);
       }
-      if (renderBoard) await renderBoard({proofCode,out:criticPersistPath,stage:asset.stage});
+      if (renderBoard) await renderBoard({proofCode,out:criticPersistPath,stage:asset.stage,...(mirror && {mirror})});
       else await runVisionScript('agent_critic_board',boardArgs.slice(2),{timeoutMs:30000});
     } catch {
       return {blindCriticUnavailable: true, reason: 'critic_board_generation_failed'};
@@ -824,7 +869,7 @@ export async function runIsolatedBlindCritic({dir,asset,cpDir,verifiedFiles,pars
       const prompt = blindCriticPrompt(asset.stage, {
         partId,
         sheetFile: 'critic_sheet.png',api,
-        hasConcept, hasOrthoCloseups, protocol,viewChecks,
+        hasConcept, hasOrthoCloseups, protocol,viewChecks,deliveryMode,
       });
       let res;
       try {
@@ -2172,7 +2217,12 @@ export function estimateWorkerJob(job,settings,track) {
     return {modelRequests:(limit===null?images+5:limit+1)+reviews,
       images:(limit??images+1)+24+reviewImages,tokens:2*builderTokenLimit,toolCalls:8};
   }
-  return {modelRequests:limit===null?images+4:limit+1,images:images+24,tokens:builderTokenLimit,toolCalls:8};
+  // A CLI reports the entire turn including image tool responses. Reserve
+  // extra context for new local design/sheet tickets, never change the task
+  // budget, existing tickets or the metered API request allowance.
+  const imageTurn=track==='cli' && settings?.deliveryMode==='assembled_clay' && ['part_design','part_views'].includes(stage);
+  return {modelRequests:limit===null?images+4:limit+1,images:images+24,
+    tokens:builderTokenLimit+(imageTurn?32768:0),toolCalls:8};
 }
 
 export function workerImageEffect(job,track,effect) {
@@ -2231,6 +2281,22 @@ function imageFailure(error,usage) {
 
 // All mutable staging lives on a job-local branch. Only settleJob can adopt the
 // verified checkpoint as a master head. A second process cannot claim this ID.
+// A rejected script is read-only context. Recheck the exact view lineage,
+// receipt, audit and script bytes. Only numeric review data reaches the builder.
+export async function clayRepairContext(dir,job) {
+  const {id,digest:expected,auditRef,policyDigest,gateDigest}=job.clayRepair;
+  const r=await readReceipt(dir,id);
+  guard(job.stage==='clay' && job.partId && r.stage==='clay' && !r.mirroredFrom && r.partId===job.partId &&
+    r.parent===job.sourceId && r.viewId===job.sourceId && job.viewId===job.sourceId &&
+    digest(r)===expected && auditRef,'LINEAGE_INVALID');
+  const q=await stageAuditStatus(dir,r,job.settings,policyDigest,gateDigest,auditRef);
+  guard(!q.passed && q.auditRef===auditRef,'AUDIT_INVALID');
+  const asset=await checkpoint(dir,id);
+  const script=await fs.readFile(asset.scriptPath);
+  guard(createHash('sha256').update(script).digest('hex')===r.resources?.['build.py'],'ARTIFACT_CORRUPT');
+  return {previousScript:script.toString('utf8'),repairActions:q.scores?[JSON.stringify(q.scores)]:[]};
+}
+
 export function apiProduction({projectDir,taskId,route,assertCurrent,references,partMasks,review,runtimeOptions={},callTripo,cliImagesOnly=false}) {
   // One private copy per live task. Never reconstruct a Worker submission from
   // an image manifest on disk, even when the pixels themselves are verified.
@@ -2245,6 +2311,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
     const dir=path.join(projectDir,'work','blender-agent',workspaceKey);
     const folder=path.join(dir,'refine-'+jobId);
     const source=await checkpoint(dir,sourceId);
+    const repair=job.clayRepair && await clayRepairContext(dir,job);
     if (stage==='whole_views' && (!job.viewEdit || job.auditRedraw && job.viewEdit.redrawViews.includes('front')) &&
         !job.reviewedDraft && !job.frontCameraRetry && architecturalSubject(source))
       job={...job,architecturalElevation:true};
@@ -2287,6 +2354,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
       check();
       let cmd=stage,arg,views;
       if(stage==='clay') {
+        guard(!repair || input.script.trim()!==repair.previousScript.trim(),'NO_PROGRESS');
         await fs.writeFile(path.join(folder,'build.py'),input.script,{flag:'wx'});
         cmd='build';arg='clay';views=partId;
       } else if(stage==='assembly') {
@@ -2317,7 +2385,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
           lastWholeBrief={id:'refine-'+jobId,key:briefKey,input:structuredClone(input)};
           const inspect=wholeInspector({job,taskId,review,effect,signal,source,artwork:visual.refs[0],folder});
           Object.assign(files,await generateWholeViews({job:ticket,folder,artwork:refs[0],visual,input,
-            generate,inspect,check,signal,effect,previous:previous??job.reviewedDraft}));
+            generate,inspect,check,signal,effect,previous:job.measuredSet??previous??job.reviewedDraft}));
         } else if (stage==='part_views' && source.stage==='part_design' && ticket.roles.length===4) {
           guard(source.partId===partId && source.images?.design && visual.viewCount===1,'LINEAGE_INVALID');
           const strategy=job.viewRepairs?.length?{brief:job.strategy,
@@ -2398,7 +2466,8 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
         job.viewEdit.redrawViews.join(', ')+' only and preserves the other views. Do not submit a partial roles list.',
       job.limits && JSON.stringify(job.limits),guide,job.strategy||part?.description||part?.name||stage,
     ].filter(Boolean).join('\n'),
-      repairActions:job.repairActions,previousScript:source.scriptPath?await fs.readFile(source.scriptPath,'utf8'):undefined};
+      repairActions:repair?.repairActions??job.repairActions,
+      previousScript:repair?.previousScript??(source.scriptPath?await fs.readFile(source.scriptPath,'utf8'):undefined)};
     // baseDigest binds input version, plan, BOM and stage bindings. The host
     // supplies reviewedDraft only after matching the previous job's evidence.
     // New review corrections still enter generateWholeViews on every attempt.
@@ -2456,7 +2525,7 @@ export function apiProduction({projectDir,taskId,route,assertCurrent,references,
   return {produce,mirror};
 }
 
-export async function renderAuditViews({fbxPath,stage,angles,signal}) {
+export async function renderAuditViews({fbxPath,stage,angles,signal,deliveryMode}) {
   const {runTrustedPipeline}=await import('../server/server-sandbox.mjs');
   const vision=await findVisionLauncher();
   const tmp=await fs.mkdtemp(path.join(productionTempRoot(),'mg-audit-'));
@@ -2465,7 +2534,7 @@ export async function renderAuditViews({fbxPath,stage,angles,signal}) {
     guard(digest(angles)===digest(names),'AUDIT_INVALID');
     await runTrustedPipeline({vision,python:vision.python,blender:vision.blenderPath,signal,
       scriptPath:path.join(mcpRoot,'lookdev_pipeline.py'),args:['--mode','render_stage','--fbx',fbxPath,
-        '--stage',modelStages.includes(stage)?stage:'material','--out_dir',tmp,'--resolution','1024',
+        '--stage',modelStages.includes(stage)?stage:deliveryMode==='assembled_clay'?'clay':'material','--out_dir',tmp,'--resolution','1024',
         '--views','iso,iso_back,underside','--samples','12','--agent_snapshot']});
     return Object.fromEntries(await Promise.all(names.map(async n=>[n,await fs.readFile(path.join(tmp,n))])));
   } finally {await fs.rm(tmp,{recursive:true,force:true});}

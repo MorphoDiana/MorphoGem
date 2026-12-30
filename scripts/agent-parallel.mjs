@@ -996,6 +996,48 @@ function sourceDigest(s,job) {
 // Earlier workspaces pinned rejected part views under heldView.
 export const heldPartPin=branch=>branch?.heldPart??branch?.heldView;
 
+// An immutable mirror of the same source and axis would reproduce a
+// rejected mesh. A new source binding, a revised BOM or a missing review
+// has a different path. Never transfer the source's approval to a mirror.
+export function matchingMirrorAudit(s,part,stage) {
+  if (!part?.mirrorOf) return;
+  stage??=s.plan.routes[part.id]?.find(k=>!accepted(s,part.id,k));
+  const head=stage && bound(s,part.id,stage);
+  if (!head) return;
+  const evidence=s.details?.[head.id]?.receipt;
+  const source=bound(s,part.mirrorOf,stage);
+  if (evidence?.mirroredFrom) {
+    if (evidence.mirrorAxis===(part.mirrorAxis??'x') && evidence.mirroredFrom===source?.id)
+      return s.audits[head.id];
+    return;
+  }
+  // Earlier receipts omitted the mirror fields. Only suppress a repeat
+  // when the audited rejection pins this exact BOM (including the axis)
+  // and the exact same approved source. Never infer a pass or a missing review.
+  const proof=s.bindingProofs?.[head.id];
+  if (s.audits[head.id]==='failed' && s.auditRefs?.[head.id] && source?.passed &&
+      proof?.origin===s.activeBomId && proof?.baseHash && proof.baseHash===s.heads[s.activeBomId]?.digest &&
+      proof.refs?.some(([id,k,ref,hash])=>id===part.mirrorOf && k===stage && ref===source.id && hash===source.digest))
+    return 'failed';
+}
+
+// Ties keep BOM order. Prioritize independent reviews, then branches that
+// unlock more instances. One minute of active waiting offsets one dependency.
+function jobOrder(s) {
+  const fanout=new Map();
+  for (const {id,mirrorOf} of s.bom.parts)
+    if (mirrorOf && s.plan.partIds.includes(id)) fanout.set(mirrorOf,(fanout.get(mirrorOf)??0)+1);
+  const rank=j=>(j.readyActiveMs??0)-60000*(fanout.get(j.partId)??0);
+  return (a,b)=>Number(b.kind==='audit_only')-Number(a.kind==='audit_only') || rank(a)-rank(b);
+}
+
+export function nextQueuedJob(s,op) {
+  if (!op.pipeline || op.until!=='next_milestone') return op.jobs.find(j=>j.status==='queued');
+  // Do not mutate history. The controller uses the tail of op.jobs to check
+  // newly added tickets before any of them can be dispatched.
+  return op.jobs.filter(j=>j.status==='queued').sort(jobOrder(s))[0];
+}
+
 // Only conclusive, part-local failures may free a slot. Uncertain sends,
 // integrity errors, task budgets and approval gates retain their normal stop.
 export function localPartFailure(job,code=job.errorCode) {
@@ -1015,6 +1057,7 @@ export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({}),
     if (!dependencies.every(k=>s.heads[s.bindings[k]]?.passed)) return;
     const job={jobId:allocate(),operationId:op.operationId,epoch:s.epoch,stage,partId,kind,
       dependencies,mirrorOf,sourceId:audit ? prior.id : s.bindings[dependencies.at(-1)] ?? s.activeBomId,status:'queued'};
+    if (op.pipeline && op.until==='next_milestone') job.readyActiveMs=s.meter.used.activeMs;
     if (stage==='whole_views') job.roles=[...wholeRoles];
     const edit=s.stageEdits?.[stageKey(partId,stage)];
     if (stage==='clay' && kind==='produce' && edit?.geometryEdits) job.geometryEdit=edit;
@@ -1038,11 +1081,13 @@ export function compileJobs(s,op,{uuid:allocate=randomUUID,estimateJob=()=>({}),
     // A hold leaves the actual binding and its failed audit untouched.
     if (heldPartPin(s.branches?.[stageKey(id,route[i])])) continue;
     const deps=i ? [stageKey(id,route[i-1])] : whole ? [stageKey(null,'whole_views')] : [];
-    const mirror=s.bom.parts.find(p=>p.id===id).mirrorOf;
+    const part=s.bom.parts.find(p=>p.id===id),mirror=part.mirrorOf;
+    if (mirror && matchingMirrorAudit(s,part,route[i])==='failed') continue;
     if (mirror) deps.push(stageKey(mirror,route[i]));
     enqueue(id,route[i],deps,mirror);
   }
-  jobs.sort((a,b)=>Number(b.kind==='audit_only')-Number(a.kind==='audit_only'));
+  jobs.sort(op.pipeline && op.until==='next_milestone'?jobOrder(s):
+    (a,b)=>Number(b.kind==='audit_only')-Number(a.kind==='audit_only'));
   // In an automatic build each requested part can have a different next
   // stage. Manual single-stage work and confirmation gates remain in lockstep.
   return op.pipeline ? jobs : jobs.filter(j=>op.until!=='one_stage' || j.stage===jobs[0].stage && j.kind===jobs[0].kind);
@@ -1119,9 +1164,9 @@ export async function executeOneStage(job,executors,context={}) {
 // Reviewers can alternate between two defects on a single rejected face.
 // Keep its history until that face passes, counting each issue once per audit.
 // viewIssueKeys returns a role and a digest, never the review text.
-export function viewRejectionCounts(previous,keys) {
+export function viewRejectionCounts(previous,keys,preserveRoles=[]) {
   const role=key=>key.split(':',1)[0];
-  const rejected=new Set(keys.map(role));
+  const rejected=new Set([...keys.map(role),...preserveRoles]);
   const counts=Object.fromEntries(Object.entries(previous??{}).filter(([key])=>rejected.has(role(key))));
   for (const key of keys) counts[key]=(previous?.[key]??0)+1;
   return counts;

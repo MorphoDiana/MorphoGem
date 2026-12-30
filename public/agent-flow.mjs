@@ -16,11 +16,16 @@ const stageName = stage => ({
   inspect:tr('检查','Inspection'), clay:tr('Blender 白模','Clay'), coloring:tr('上色','Coloring'), material:tr('材质','Material'),
   tripo_mesh:tr('Tripo 柔体建模','Tripo Soft Mesh'), tripo_retexture:tr('Tripo 上色','Tripo Retexture'),
 })[stage] || stage;
-const surfaceBadge = st => st === 'organic'
-  ? tr('🫧 柔体·Tripo', '🫧 Soft·Tripo')
-  : st === 'hard_surface'
-    ? tr('⚙️ 硬表面·Blender→Tripo', '⚙️ Hard·Blender→Tripo')
-    : '';
+// The same surface can follow different routes in different tasks. A BOM alone
+// has no engine evidence. Show only the route of the displayed checkpoint.
+function surfaceBadge(st,stage) {
+  const surface = st==='organic' ? tr('🫧 柔体','🫧 Organic')
+    : st==='hard_surface' ? tr('⚙️ 硬表面','⚙️ Hard surface') : '';
+  if (!surface) return '';
+  const engine = ['tripo_mesh','tripo_retexture'].includes(stage) ? 'Tripo'
+    : ['clay','coloring','material'].includes(stage) ? 'Blender' : '';
+  return [surface,engine].filter(Boolean).join(' · ');
+}
 const label = r => [stageName(r.stage),r.step?.partName || r.partId].filter(Boolean).join(' · ');
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -595,7 +600,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
         : vg?.closureErrorPct != null
           ? tr(`${r.items.length} 张图 · 闭合 ${vg.closureErrorPct}%`, `${r.items.length} imgs · Closure ${vg.closureErrorPct}%`)
           : tr(`${r.items.length} 张图`,`${r.items.length} images`);
-      const surfTag = surfaceBadge(r.step?.surfaceType);
+      const surfTag = surfaceBadge(r.step?.surfaceType,r.stage);
       const caption = gate ? `${gate.passed ? '✓' : info.exhausted ? '⏸' : '↻'} ${r.score ?? '—'}/${gate.target}${bestTag}${waivedTag}${vetoTag} · ${attemptText}` : r.step?.reference ? tr('画布输入','Canvas input') : r.stage==='bom' ? tr(`${r.step?.parts?.length || 0} 个部件`,`${r.step?.parts?.length || 0} parts`) :
         ['part_design','part_views','whole_views'].includes(r.stage) ? viewCaption :
         ['tripo_mesh','tripo_retexture'].includes(r.stage) ? [surfTag || stageName(r.stage), suffix].filter(Boolean).join(' · ') :
@@ -1004,7 +1009,7 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
       summary.append(button);
     }
     if (s?.surfaceType) {
-      summary.append(el('p','af-muted',`${tr('通道分类','Surface route')}: ${surfaceBadge(s.surfaceType)}${s.tripoModelId ? ` · Tripo ${s.tripoModelId.slice(0,8)}` : ''}`));
+      summary.append(el('p','af-muted',`${surfaceBadge(s.surfaceType,r.stage)}${s.tripoModelId ? ` · ${s.tripoModelId.slice(0,8)}` : ''}`));
     }
     if (!r.published.length && s?.sha256 && ['clay','coloring','material','tripo_mesh','tripo_retexture','assembly','final','lowpoly'].includes(r.stage)) {
       const inspect = el('button','',tr('预览此版 3D','Preview 3D checkpoint'));
@@ -1099,9 +1104,10 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
     updateRange(r);
   }
   function updateRange(r) {
-    const stages = rangeFor(r,rows,ui.targetPart.value);
+    const partStages = r.partId && r.step?.partRefinementStages;
+    const stages = partStages || rangeFor(r,rows,ui.targetPart.value);
     const end = explicitEnd && stages.includes(ui.through.value) ? ui.through.value :
-      stages.findLast(stage => rows.some(v => v.step && v.stage === stage));
+      partStages ? stages.at(-1) : stages.findLast(stage => rows.some(v => v.step && v.stage === stage));
     ui.through.replaceChildren(...stages.map(k => new Option(stageName(k),k)));
     ui.through.value = end;
     refreshForm();
@@ -1116,7 +1122,9 @@ export function createAgentFlow(container,{onRefine,onPreview,onExport,onSetting
     ui.refine.disabled = locked || !onRefine || !ui.message.value.trim();
     for (const issue of ui.metrics.querySelectorAll('.af-issue')) issue.disabled = locked;
     const route = routeStages().map(stageName);
-    ui.route.textContent = `${tr('从','From')} ${r.title} (${r.id}) ${tr('重跑','rerun')}: ${route.join(' → ')}`;
+    ui.route.textContent = `${tr('从','From')} ${r.title} (${r.id}) ${tr('重跑','rerun')} ${route.join(' → ')}` +
+      (r.step.partRefinementStages ? tr('。仅修订该部件，整机装配和终审保持原版本。',
+        '. This edits one part. The existing assembly and final review stay unchanged.') : '');
   }
   function routeStages() {
     return Array.from(ui.through.options,o => o.value).slice(0,ui.through.selectedIndex+1);

@@ -1,6 +1,7 @@
 // Composable DAG Node-Graph workflow for arbitrary part extraction & per-part 3D generation.
 import {safePath, sha256} from './mgem-project.mjs';
-import {modelSettings,projectSettings} from './agent-model-settings.mjs';
+import {defaultDeliveryMode,modelSettings,projectSettings} from './agent-model-settings.mjs';
+import {tr} from './i18n.mjs';
 import {
   PROPORTION_ARCHETYPES,
   createProportionSpecFromArchetype,
@@ -2772,9 +2773,11 @@ export function nodeStatus(graph, nodeId) {
       : {state: 'empty', label: '保持原画比例（非人形自动跳过）'};
   }
   if (node.type === 'agent_settings') {
-    const colorMode = node.params.hardSurfaceColoring === 'blender' ? '本地上色' : 'Tripo上色';
-    const base = node.params.lowPoly ? `${colorMode} · 高+低模` : colorMode;
-    return {state:'ready', label:node.params.topology === 'quad' ? `四边面 · ${base}` : base};
+    const mode = (node.params.deliveryMode ?? defaultDeliveryMode) === 'assembled_clay'
+      ? tr('纯白模 · 本地装配', 'Assembled clay · local')
+      : node.params.hardSurfaceColoring === 'blender' ? tr('本地上色', 'Local color') : tr('Tripo 上色', 'Tripo color');
+    const base = node.params.lowPoly ? mode + tr(' · 高+低模', ' · high + low') : mode;
+    return {state:'ready', label:node.params.topology === 'quad' ? tr('四边面 · ', 'Quad · ') + base : base};
   }
 
   if (node.type === 'source_image' || node.type === 'mask_ref' || node.type === 'style_ref' || node.type === 'ratio_ref') {

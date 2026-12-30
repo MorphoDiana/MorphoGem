@@ -409,6 +409,12 @@ install(os.getcwd(),${JSON.stringify(read)}+[os.path.dirname(os.__file__)])
 ns.update(__name__="__main__",INPUT_DIR=${JSON.stringify(inputs)})
 exec(compile(open(${JSON.stringify(frozen)},'rb').read(),'build.py','exec'),ns)
 `+(blender?`
+${opts.clayDelivery?`
+# A builder may use temporary colors to distinguish parts. Strip material
+# slots in the exported clay mesh itself so FBX and BLEND match the audit.
+for mesh in bpy.data.meshes:
+    mesh.materials.clear()
+`:''}
 bpy.ops.export_scene.fbx(filepath=os.path.abspath("model.fbx"),use_selection=False,use_triangles=False,path_mode="COPY",embed_textures=False)
 bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath("model.blend"))
 `:''));
@@ -458,9 +464,9 @@ exec(compile(${JSON.stringify(source.bytes.toString('utf8'))},__file__,'exec'))
 export const runTrustedPipeline=options=>run(options,false);
 export const runGeneratedScript=options=>run(options,true);
 
-export async function buildGeneratedMesh({dir,projectDir,scriptPath,blender,python,signal,workspace,revalidate}) {
+export async function buildGeneratedMesh({dir,projectDir,scriptPath,blender,python,signal,workspace,revalidate,clayDelivery=false}) {
   const opts={dir,projectDir,blender,python,signal,workspace,revalidate};
-  const {files}=await runGeneratedScript({...opts,scriptPath,outputs:['model.fbx','model.blend']});
+  const {files}=await runGeneratedScript({...opts,clayDelivery,scriptPath,outputs:['model.fbx','model.blend']});
   const copy=fs.mkdtempSync(path.join(productionTempRoot(),'mg-verify-'));
   try {
     const fbx=path.join(copy,'model.fbx');

@@ -1867,6 +1867,9 @@ async function runAgentCommand(dir, run, cmd, arg, projectionViews, host) {
     ? await readManifest(draftDir,`join-${run}.json`).catch(e => { if (e.code !== 'ENOENT') throw e; }) : null;
   const progress = branch ? await refinementProgress(branch,run,current,key=>checkpoint(dir,key)) : null;
   const policy = await readPolicy(draftDir,run);
+  const clayDelivery = policy?.deliveryMode==='assembled_clay';
+  if (clayDelivery && ['coloring','material',...tripoStages].includes(stage))
+    throw Error('纯白模任务只制作白模 / Painting and Tripo stages are disabled for clay delivery.');
   if (stage==='bom' && policy?.parts && manifest?.parts?.length!==policy.parts) {
     throw Error(`拆件数不符 / Expected ${policy.parts} BOM entries, got ${manifest?.parts?.length??0}.`);
   }
@@ -2069,7 +2072,7 @@ async function runAgentCommand(dir, run, cmd, arg, projectionViews, host) {
   await save(file('projection.json'), projectable);
   const fbxPath = file('model.fbx');
   let faces, input, components, stageTopology;
-  const renderStage = stage === 'assembly' ? 'material' : stage;
+  const renderStage = stage === 'assembly' ? (clayDelivery ? 'clay' : 'material') : stage;
   if (cmd === 'assemble') {
     let mirrorOverrides = null;
     if (branch?.partId && Array.isArray(branch?.components) && current?.id && allMeshStages.includes(current.stage)) {
@@ -2132,7 +2135,7 @@ async function runAgentCommand(dir, run, cmd, arg, projectionViews, host) {
     if (coloringDraft) await fs.writeFile(file('build.py'), coloringDraft);
     else await fs.copyFile(path.join(draftDir, 'build.py'), file('build.py'));
     const result=await buildGeneratedMesh({dir,projectDir:workspaceProject(dir),
-      workspace:host.workspace,revalidate:host.revalidate,
+      workspace:host.workspace,revalidate:host.revalidate,clayDelivery,
       scriptPath:file('build.py'),blender,signal:host.signal,python:(await findVisionPython()).python});
     checkFBX(result.files['model.fbx']);
     for (const [name,bytes] of Object.entries(result.files)) await fs.writeFile(file(name),bytes,{flag:'wx'});

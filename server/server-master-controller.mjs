@@ -14,8 +14,8 @@ import {createMasterLedger,eventPage,activeTime,consumeWake,debit,effectiveParal
   remainingQuota,reserveBudget,reserveImageFee,settleBudget,settleWorkerBudget,tightenBudget} from './server-master-ledger.mjs';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createInputTurn,createPreviewStore} from './server-agent-runtime.mjs';
-import {compileJobs,refillPartJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey,stageAttempts,viewRejectionCounts,
-  heldPartPin,localPartFailure} from '../scripts/agent-parallel.mjs';
+import {compileJobs,nextQueuedJob,refillPartJobs,claimJob,executeOneStage,settleJob,evaluateMilestone,stageKey,stageAttempts,viewRejectionCounts,
+  heldPartPin,localPartFailure,matchingMirrorAudit} from '../scripts/agent-parallel.mjs';
 import {viewIssueKeys} from '../scripts/view-issue-progress.mjs';
 import {viewAuditIssues} from '../scripts/agent-quality.mjs';
 import {stageEdit,queueStageEdit,selectStageHead,revisionContext} from './server-stage-edits.mjs';
@@ -137,6 +137,17 @@ function reviewBatch(s,op) {
     !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status));
 }
 
+// A missing verdict on an immutable mirror leaves the original mesh waiting
+// for review. Never use this path to replace a verdict or repeat a sent call.
+function missingMirrorReview(s,j) {
+  if (j.kind!=='audit_only' || !j.mirrorOf || j.status!=='failed' || j.headId || j.epoch!==s.epoch ||
+      !['AUDIT_MISSING','TIMEOUT'].includes(j.errorCode) || s.auditRefs?.[j.sourceId]) return false;
+  const h=boundHead(s,j.partId,j.stage),part=s.bom.parts.find(p=>p.id===j.partId);
+  return h?.id===j.sourceId && !h.passed && !h.hardVeto && part?.mirrorOf===j.mirrorOf &&
+    matchingMirrorAudit(s,part,j.stage)==='missing' &&
+    !Object.values(s.externalEffects).some(e=>e.jobId===j.jobId && e.status!=='not_sent');
+}
+
 // A capacity refusal is conclusive. Only a CLI-only fan-out with a saved
 // front can continue automatically. beforeClaim re-reads the pinned draft.
 function partialCliViews(s,op) {
@@ -194,6 +205,14 @@ function draftRejectionEffect(s,job) {
 
 const draftFailure=(s,job)=>draftRejectionEffect(s,job)?.rejection;
 
+function measuredRepair(s,job) {
+  const key='root:whole_views',base=job?.reuseViews;
+  return job?.auditRedraw && !job.viewEdit?.redrawBoxes && !s.stageEdits?.[key] && !s.forkScope &&
+    base?.id && base.id===s.bindings[key] && base.digest===s.heads[base.id]?.digest &&
+    s.audits[base.id]==='failed' && validDigest(s.auditRefs?.[base.id]) &&
+    draftRejectionEffect(s,job)?.repairSet===true;
+}
+
 function rejectedDraft(s) {
   const op=decisionOperation(s);
   if (op?.closed && op.jobs.length===1 && draftFailure(s,op.jobs[0])) return op.jobs[0];
@@ -204,8 +223,12 @@ function rejectedDraft(s) {
 // not a new input. New inputs or edited checkpoints clear the branch.
 function recordDraftRejection(s,job,{view,issues}) {
   const branch=s.branches[stageKey(job.partId,job.stage)];
-  const keys=draftRejectionEffect(s,job).issueKeys??viewIssueKeys(issues.map(area=>({role:view,area})),[view]);
-  const counts=viewRejectionCounts(branch.draftRejections?.counts,keys);
+  const effect=draftRejectionEffect(s,job);
+  const keys=effect.issueKeys??viewIssueKeys(issues.map(area=>({role:view,area})),[view]);
+  // A front-only check cannot clear other directions. A geometry gate may
+  // flag multiple faces but only the chosen repair contributes a new count.
+  const preserve=/^review-\d+$/.test(effect.step) ? job.roles : effect.rejectedRoles;
+  const counts=viewRejectionCounts(branch.draftRejections?.counts,keys,preserve);
   const attempts=Math.max(1,...keys.map(key=>counts[key]));
   branch.draftRejections={counts,view,attempts};
   if (attempts>=3) return {view,issues,attempts};
@@ -230,6 +253,8 @@ export function automaticInstructions(s,fullBuild=true) {
     s.plan.partIds.every(id=>s.plan.routes?.[id]?.every(stage=>!tripoStages.includes(stage)));
   const landmarks=' Keep the requested part count. Even inside a single part, describe small defining assemblies from the artwork: centre shape, attached pairs, separate rear fittings, axes and material colors. Distinguish surface patterns from physical panels. Describe uncertain hardware by visible shape instead of guessing its function.';
   const common='Host advances approved stages, independent audits and final delivery. Never retry an uncertain external operation.'+
+    (s.settings?.deliveryMode==='assembled_clay'?
+      ' Deliver assembled clay. For a complete build use target final. All part routes end at clay, including mirrors. The host requires assembly for multiple parts and a separate final review. No painting, material or Tripo stages.':'')+
     (!s.plan?landmarks:'')+
     (parallel ?
       ' For delegated part work, include all eligible independent parts within the authorized scope, even across stages. Prefer next_milestone with room for independent reviews in maxJobs. Preserve explicit one_stage or part restrictions. Repair only affected parts. Do not pause the whole task for an isolated failure while independent work is ready. Respect user pauses, approval gates, budgets and unresolved external effects.':'')+
@@ -243,6 +268,11 @@ export function automaticInstructions(s,fullBuild=true) {
     return {instruction:'Continue the existing plan within its budget and allowed actions. Respect any approval gates. '+common};
   const failed=failedRepairHeads(s);
   const failedParts=failed.map(({stage,partId,id})=>({stage,partId:partId??null,id}));
+  const mirrors=failed.flatMap(h=>{
+    const p=s.bom?.parts.find(p=>p.id===h.partId);
+    const source=p?.mirrorOf && boundHead(s,p.mirrorOf,h.stage);
+    return source ? [{partId:h.partId,stage:h.stage,sourcePart:p.mirrorOf,sourceId:source.id,axis:p.mirrorAxis??'x'}] : [];
+  });
   const reviewIssues=failed.flatMap(({id,hardVeto,stage,partId})=>{
     const quality=s.details?.[id]?.quality;
     if (quality?.scores && validDigest(s.auditRefs?.[id])) return [{id,stage,partId:partId??null,scores:quality.scores}];
@@ -263,7 +293,9 @@ export function automaticInstructions(s,fullBuild=true) {
     'materialSettings (roughness, specular, metallic in 0..1), brief and reason. Change only relevant values and preserve the others. '+
     'Revise each affected part separately using the latest revision, then call master_advance once with the last revision and planId, without the previous decisionId. '+
     'An unchanged shader cannot fix a rejected render. Pause if the problem needs a different upstream edit. '+common};
-  return {failedParts,reviewIssues,instruction:'The existing plan failed a quality check. Use the decision evidence and any verified review issues to correct the failed stage within budget. Keep approved work on other branches. '+
+  return {failedParts,reviewIssues,...(mirrors.length && {mirrors}),instruction:'The existing plan failed a quality check. Use the decision evidence and any verified review issues to correct the failed stage within budget. Keep approved work on other branches. '+
+    (mirrors.length?'A mirror with an unchanged source and axis cannot be rebuilt to retry its score. Check handedness, attachment and reference evidence first. Only edit the approved source if a shared geometric defect is confirmed. Otherwise keep it and report the unresolved mirror issue. ':'')+
+    (failed.some(h=>h.stage==='clay')?'For local geometry corrections inspect the receipt for measured mesh names and previous operations. Prefer a scoped geometryEdits patch on the source part. Preserve approved views and unrelated features. ':'')+
     (draft?.viewEdit?'An edit is locked. Do not repeat a failed edit. Respect user scope and pause if the defective view cannot be changed within that scope. ':
       'For a normal view repair omit baseId and viewEdit. The host targets the verified defects. ')+
     'Use master_revise with kind strategy, the affected stage and part if applicable, a specific new brief and a reason. If accepted and allowed, in the same turn call master_advance with the returned revision and planId, omitting the old decisionId. Keep the existing BOM and require independent review. '+common};
@@ -611,7 +643,8 @@ export function createMasterController(options) {
     guard(!parts.length || a.target!=='assembly' || (partIds.length===parts.length && parts.length>1),'ROUTE_INVALID');
     guard(!parts.some(p=>partIds.includes(p.id) && p.mirrorOf && !partIds.includes(p.mirrorOf)),'ROUTE_INVALID');
     const {proposedBom,...plan}=a;
-    const compiled={...plan,partIds,routes,allParts:!a.partIds};
+    const compiled={...plan,partIds,routes,allParts:!a.partIds,
+      ...(routeSettings.deliveryMode && {deliveryMode:routeSettings.deliveryMode})};
     if (parts.length && a.target==='final') guard(partIds.length===parts.length || partIds.length===1,'ROUTE_INVALID');
     if (!s?.forkScope && parts.length && !['bom','whole_views','part_design','part_views'].includes(a.target) &&
         (options.requireFinal || settings.requireFinal) && partIds.length===parts.length) compiled.requireFinal=true;
@@ -963,6 +996,14 @@ export function createMasterController(options) {
     }).finally(()=>exportsPending.delete(operationId));
   }
 
+  // Local-only stages can have an empty ticket. A worker that might still
+  // report usage or owns a pending child must keep its full reservation.
+  function emptyJobTicket(s,jobId) {
+    const ticket=s.reservations[jobId];
+    return ticket?.parentId===null && !ticket.imageApi && Object.values(ticket.amount).every(n=>n===0) &&
+      !Object.values(s.reservations).some(r=>r.parentId===jobId) &&
+      !Object.values(s.externalEffects).some(e=>e.jobId===jobId && ['intent','submitted','unknown'].includes(e.status));
+  }
   function pause(s,mode,events) {
     const op=s.operations[s.activeOperationId];
     if (s.pauseMode==='cancel' && mode==='drain') return {state:s.state,pending:[],epoch:s.epoch};
@@ -991,7 +1032,7 @@ export function createMasterController(options) {
       if (mode==='cancel') {
         for (const j of op.jobs.filter(j=>j.status==='running')) {
           running.get(j.jobId)?.abort();
-          settleBudget(s,j.jobId,{},true);
+          settleBudget(s,j.jobId,{},!emptyJobTicket(s,j.jobId));
           j.status='cancelled';
           s.meter.used.parallel--;
           s.activity.running=s.activity.running.filter(key=>key!==j.jobId);
@@ -1078,7 +1119,7 @@ export function createMasterController(options) {
       guard(!blockingGroups(s).length,'NO_PROGRESS');
       const draft=rejectedDraft(s);
       if (draft?.viewEdit)
-        guard(draft.viewEdit.redrawViews.includes(draftFailure(s,draft).view) ||
+        guard(draft.viewEdit.redrawViews.includes(draftFailure(s,draft).view) || measuredRepair(s,draft) ||
           ctx[hostWake] && recheckAlignedFront(s,draft,s.wakeQueue.find(w=>w.wakeId===ctx[hostWake])),
           'CONSTRAINT_CONFLICT','viewEdit.redrawViews');
       tx.assertProductionLease();
@@ -1105,6 +1146,8 @@ export function createMasterController(options) {
           (s.plan.wholeViews!=='required' || boundHead(s,null,'whole_views')?.passed) &&
           partIds.every(id=>!s.plan.routes[id].some(stage=>tripoStages.includes(stage)))) op.pipeline=true;
       op.jobs=compileJobs(s,op,schedule);
+      if (!op.phase && !op.jobs.length)
+        guard(!s.bom.parts.some(p=>partIds.includes(p.id) && matchingMirrorAudit(s,p)==='failed'),'NO_PROGRESS');
       // Dispatch checks must see the actual batch. A sibling's future image
       // route cannot block a read-only review of an existing checkpoint.
       if (!op.pipeline && op.jobs.some(j=>j.kind==='audit_only')) {
@@ -1991,7 +2034,7 @@ export function createMasterController(options) {
       const op=s.operations[operationId];
       if (!token && (!op || op.closed || op.claimed>=op.grantedJobs || s.activeOperationId!==operationId)) return null;
       assertProjectWritable(projectDir);
-      const next=token || op.jobs.find(j=>j.status==='queued');
+      const next=token || nextQueuedJob(s,op);
       if (!next) return null;
       guard(next.operationId===operationId,'INVALID_STATE');
       const queued=op.jobs.find(j=>j.jobId===next.jobId);
@@ -2105,7 +2148,7 @@ export function createMasterController(options) {
         op.until='one_stage';
       }
       const pendingReview=job.kind==='audit_only' && (paintOnly && item.errorCode==='INPUT_CHANGED' ||
-        item.localFault==='INTERNAL' || interruptedReview(s,item));
+        item.localFault==='INTERNAL' || interruptedReview(s,item) || missingMirrorReview(s,item));
       if (job.kind==='audit_only' && item.status==='failed' && !item.headId && !pendingReview) {
         s.audits[job.sourceId]='failed';
         s.heads[job.sourceId].passed=false;
@@ -2157,12 +2200,13 @@ export function createMasterController(options) {
       return {maxCostMicros,settle:outcome=>{reported={...outcome,images};}};
     }
     const meta={operationId:job.operationId,jobId:job.jobId};
+    let prepared;
     await ledger.transaction(async ({s,commit})=>{
       guard(!retired && job.epoch===s.epoch && s.activeOperationId===job.operationId && s.state==='RUNNING' &&
         s.operations[job.operationId].jobs.some(j=>j.jobId===job.jobId && j.status==='running'),'STALE_EPOCH');
       guard(remainingQuota(s.meter,'activeMs')>0,'BUDGET_EXHAUSTED');
       assertProjectWritable(projectDir);
-      guard(!Object.values(s.externalEffects).some(e=>e.jobId===job.jobId && e.step===step),'IDEMPOTENCY_CONFLICT');
+      guard(!s.externalEffects[effectId] && !Object.values(s.externalEffects).some(e=>e.jobId===job.jobId && e.step===step),'IDEMPOTENCY_CONFLICT');
       if (builder) {
         // The builder shares one token/image allowance across its tool loop.
         // The provider still checks the full request bound in take() before fetch.
@@ -2186,7 +2230,25 @@ export function createMasterController(options) {
         requestDigest:details.requestDigest??digest([step,job.baseDigest]),sourceId:details.sourceId??job.sourceId??null,
         selectedModelId:details.selectedModelId??null,intentDigest:digest([job.baseDigest,step,upper,details]),
         status:'intent',createdOpId:null,providerRef:null,resultDigest:null};
+      prepared=s.externalEffects[effectId].intentDigest;
       commit('EffectIntent',false,meta);
+    }).catch(async error=>{
+      // Only this invocation can prove send() has not been entered. The
+      // intent may already be durable despite a later local write failure.
+      // A crash or a send failure must still use normal unknown recovery.
+      if (prepared) await ledger.transaction(({s,commit})=>{
+        const e=s.externalEffects[effectId],child=s.reservations[effectId];
+        if (retired || job.epoch!==s.epoch || s.activeOperationId!==job.operationId ||
+            e?.status!=='intent' || e.jobId!==job.jobId || e.step!==step || e.intentDigest!==prepared ||
+            e.createdOpId || e.providerRef || e.resultDigest || child?.parentId!==job.jobId || child.unknown ||
+            s.reservations[job.jobId]?.unknown!==false) return;
+        if (imageApi) releaseReservation(s,feeId);
+        settleBudget(s,effectId,{},false,{reuseParent:true});
+        e.status='not_sent';
+        e.resultDigest=digest(null);
+        commit('EffectSettled',false,meta);
+      });
+      throw error;
     });
     const submitted=createdOpId=>ledger.transaction(({s,commit})=>{
       guard(!retired && s.epoch===job.epoch,'STALE_EPOCH');
@@ -2251,6 +2313,13 @@ export function createMasterController(options) {
           const issues=[...new Set(defects.filter(d=>d?.role===role && viewAuditIssues.includes(d.area)).map(d=>d.area))];
           if (issues.length) {
             e.rejection={view:role,issues};
+            if ((draft || geometry) && Array.isArray(outcome.value.rejectedRoles))
+              e.rejectedRoles=job.roles.filter(k=>outcome.value.rejectedRoles.includes(k));
+            if (geometry && !s.stageEdits?.['root:whole_views'] && !s.forkScope &&
+                job.reuseViews && !job.viewEdit?.redrawBoxes &&
+                outcome.value.base?.id===job.reuseViews.id && outcome.value.base.digest===job.reuseViews.digest &&
+                job.roles.every(k=>outcome.value.images?.[k]==='measured-'+k+'.png' &&
+                  validDigest(outcome.value.resources?.[outcome.value.images[k]]))) e.repairSet=true;
             e.issueKeys=viewIssueKeys(defects.filter(d=>d?.role===role && issues.includes(d.area)),[role]);
           }
         }
@@ -2409,6 +2478,14 @@ export function createMasterController(options) {
       const op=s.operations[s.activeOperationId];
       if (!publicationOnly && !s.publication && recoverViewReview(tx,effects)) return {effects:[],exports};
       const interrupted=op || s.publication && !s.publication.settled || effects.length || s.activity.running.length;
+      if (!publicationOnly && !interrupted && s.state==='PAUSED' && s.pauseMode==='cancel') {
+        // Older hosts froze even zero-value, childless tickets on cancel.
+        const empty=Object.values(s.operations).filter(o=>o.closed && o.state==='cancelled')
+          .flatMap(o=>o.jobs??[]).filter(j=>j.status==='cancelled' && j.epoch<s.epoch &&
+            s.reservations[j.jobId]?.unknown && emptyJobTicket(s,j.jobId));
+        for (const j of empty) settleBudget(s,j.jobId);
+        if (empty.length) commit('Reconciled');
+      }
       if (!publicationOnly && !interrupted && autoAdvance && !s.userGate && ['READY','DECISION','PAUSED'].includes(s.state)) {
         // Older CLI releases consumed the wake on timeout and left no way to
         // continue. Offer an explicit Resume without replaying on startup.
@@ -2487,7 +2564,7 @@ export function createMasterController(options) {
           x.jobId===e.jobId && ['intent','submitted','unknown'].includes(x.status)))
           settleBudget(s,e.jobId);
         if (!Object.values(s.externalEffects).some(x=>x.status==='unknown')) {
-          s.state='PAUSED'; s.pauseMode='drain'; s.pauseGateId??=uuid();
+          s.state='PAUSED'; s.pauseMode??='drain'; s.pauseGateId??=uuid();
         }
         commit('EffectSettled');
       });
@@ -2872,6 +2949,11 @@ export function createMasterController(options) {
       !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status));
     if (d.reasons?.length!==1) return false;
     const op=decisionOperation(s);
+    if (options.beforeClaim && op?.closed && ['AUDIT_MISSING','TIMEOUT'].includes(d.reasons[0])) {
+      const failed=op.jobs.filter(j=>j.status==='failed');
+      return failed.length>0 && failed.every(j=>missingMirrorReview(s,j)) &&
+        !Object.values(s.externalEffects).some(e=>['unknown','submitted','intent'].includes(e.status));
+    }
     if (d.reasons[0]==='PROVIDER_UNAVAILABLE' && (reviewBatch(s,op) || options.beforeClaim &&
         (partialCliViews(s,op) || options.workerTrack==='cli' && refusedCliImages(s,op,{explicit:true})))) return true;
     if (!op?.closed || op.jobs.length!==1) return false;
@@ -2911,7 +2993,7 @@ export function createMasterController(options) {
     // beforeClaim rebuilds the locks from the pinned checkpoint and audit.
     const retryFace=draft?.auditRedraw && !s.stageEdits?.['root:whole_views'] &&
       draft.reuseViews?.id===s.bindings['root:whole_views'] &&
-      draft.viewEdit?.redrawViews.includes(draftFailure(s,draft).view);
+      (draft.viewEdit?.redrawViews.includes(draftFailure(s,draft).view) || measuredRepair(s,draft));
     const repair=d && (w.operationId || trustedResume(s,w,d)) && options.beforeClaim && options.checkDispatch &&
       repairDecision(s) && !blockingGroups(s).length && d.reasons.length===1 && d.reasons[0]==='QUALITY_FAILED' &&
       (draft?!draft.viewEdit || retryFace:targetedViewRepair(s)) &&

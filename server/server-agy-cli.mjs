@@ -8,7 +8,7 @@ import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {sameOrigin, atomicWrite, readSystemSettings, productionHealth, productionTempRoot} from './server-blender.mjs';
 import {unpackProject} from '../public/mgem-project.mjs';
-import {projectSettings} from '../public/agent-model-settings.mjs';
+import {defaultDeliveryMode,projectSettings} from '../public/agent-model-settings.mjs';
 import {bindingContext,withProjectTransaction} from './server-project-tx.mjs';
 import {createProjectSkills} from './server-project-skills.mjs';
 import {loadAllMods} from './server-mods.mjs';
@@ -20,6 +20,7 @@ import {createRouteRuntime,runApiAudit,createPreviewStore,imageInfo} from './ser
 import {imageBudgetMicros,productionBudget,productionSettings,wholeViewOrder} from '../public/production-budget.mjs';
 import {guard,digest,publicError,parseFrame,matchesDefinition,MASTER_ERROR_CODES} from '../scripts/master-schema.mjs';
 import {detectResumableParallelBatch} from '../scripts/agent-parallel.mjs';
+import {tripoStages} from '../scripts/agent-route.mjs';
 import {TripoPausedError,ensureTripoReady} from '../scripts/agent-tripo.mjs';
 import {createMasterBackend,createBlenderRun,agentWorkspace,exportAgentCheckpoints} from './server-blender-agent.mjs';
 import {parseSchedulerAction,normalizeExportOptions,sendExportDownload} from '../scripts/agent-export.mjs';
@@ -545,14 +546,26 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const confirmEachStage=automatic?.confirmEachStage??(tracks.confirmEachStage===true);
     // Keep active plans and prior authorizations pinned. An idle chat predating
     // edits to the project must not become the next build's configuration.
+    // An existing blank-mode chat and project predate the delivery selector.
+    // Comparing to a new build's default would lose the existing authorization.
+    const chatSettings=(s,w)=>productionSettings(w.settings,false,
+      w.settings.deliveryMode??(s.settings.deliveryMode===undefined?null:defaultDeliveryMode));
     const newChat=(s,w)=>create && !create.taskId && !automatic && !s.trustedEvents[create.eventId] &&
       (['COMPLETED','FAILED'].includes(s.state) ||
        s.state==='IDLE' && !s.activeBomId && !s.forkScope && !s.policy.automaticProduction && !s.userGate &&
        !s.wakeQueue.some(w=>w.status!=='consumed') &&
-       (s.settingsDigest!==digest(w.settings) || !!s.policy.confirmEachStage!==confirmEachStage));
+       (s.settingsDigest!==digest(chatSettings(s,w)) ||
+        !!s.policy.confirmEachStage!==confirmEachStage));
     // A cap change must not switch runtimes, bump the epoch or enqueue a turn.
     const profileId=routeProfile(tracks);
     const prior=tasks.get(key(a)+taskId);
+    function changedColoring(s,w) {
+      if (s.settings.localModelingOnly || !s.bom || !s.plan || s.forkScope || s.activeOperationId || s.userGate ||
+          !['READY','DECISION','PAUSED'].includes(s.state) || w.inputDigest!==s.inputDigest) return false;
+      const live=productionSettings(w.settings,false,s.settings.deliveryMode??null);
+      return live.hardSurfaceColoring!==s.settings.hardSurfaceColoring &&
+        digest({...s.settings,hardSurfaceColoring:live.hardSurfaceColoring})===digest(live);
+    }
     const managed=!options.runtimeFactory && !options.runtime;
     const api=managed && tracks.master.track==='api';
     const route=r=>r.track==='cli'?r:{track:'api',providerId:r.id,model:r.model};
@@ -602,9 +615,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       }
       if (!stale && !inspected?.runtime && ['COMPLETED','FAILED'].includes(s.state)) return prior;
       if (prior.profileId===profileId && !stale && !inspected?.runtime) {
-        if (['READY','DECISION','PAUSED'].includes(s.state) && s.bom && s.plan && !s.forkScope && !s.activeOperationId && !s.userGate &&
-          w.inputDigest===s.inputDigest && w.settings.hardSurfaceColoring!==s.settings.hardSurfaceColoring &&
-          digest({...s.settings,hardSurfaceColoring:w.settings.hardSurfaceColoring})===digest(w.settings))
+        if (changedColoring(s,w))
           await prior.controller.changeColoring(w.settings.hardSurfaceColoring);
         return prior;
       }
@@ -644,6 +655,12 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const hasArtwork=w.images.some(row=>row.primary && row.role==='source_image');
     if (automatic) guard(hasArtwork,'VISION_REQUIRED');
     const budget=structuredClone(saved?.meter.limit??(automatic?productionBudget(automatic):create?.budget??defaultBudget));
+    // Select a mode once per task. Old ledgers predate this field and must
+    // retain their exact settings, policy digests and spending authorization.
+    const deliveryMode=automatic?.deliveryMode??w.settings.deliveryMode??defaultDeliveryMode;
+    // Legacy manual clients echo their exact budget in master_plan. Their
+    // explicit ceiling cannot enable a Tripo stage on the clay-only route.
+    if (!saved && !create?.budget && deliveryMode==='assembled_clay') budget.maxTripoCalls=0;
     if (!saved && !create?.budget) {
       budget.maxAttemptsPerStage=w.settings.maxIterations;
       if (!automatic) budget.maxParallel=Math.max(budget.maxParallel,w.settings.concurrency);
@@ -657,16 +674,16 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
     const delegate=create?.confirmBeforeProduction!==true && create?.intent!=='analysis_only';
     const wholeRoles=w.wholeBottom?[...wholeViewOrder,'bottom']:wholeViewOrder;
     const policy=saved?.policy??(automatic?{
-      automaticProduction:true,requiredWholeRoles:wholeRoles,confirmEachStage,deliveryAuthorized:!confirmEachStage,allowExport:true,allowVetoed:false,intent:'production',
+      automaticProduction:true,deliveryMode,requiredWholeRoles:wholeRoles,confirmEachStage,deliveryAuthorized:!confirmEachStage,allowExport:true,allowVetoed:false,intent:'production',
       feeAuthorized:budget.maxCostMicros>0 || budget.maxTripoCalls>0,confirmBeforeProduction:false,allowSkip:false,
-    }:{allowExport:true,allowVetoed:true,autoAdvance:delegate,confirmEachStage,...(delegate && hasArtwork && {requiredWholeRoles:wholeRoles}),
+    }:{deliveryMode,allowExport:true,allowVetoed:true,autoAdvance:delegate,confirmEachStage,...(delegate && hasArtwork && {requiredWholeRoles:wholeRoles}),
       deliveryAuthorized:delegate && !confirmEachStage,confirmBeforeProduction:create?.confirmBeforeProduction===true,
       feeAuthorized:create?.feeAuthorized??(api && budget.maxCostMicros>0),intent:create?.intent??'production'});
     const automaticRun=policy.automaticProduction===true && (policy.deliveryAuthorized===true || policy.confirmEachStage===true) && !saved?.forkScope;
     // Explicit budgets and legacy clients remain capped. The desktop
     // dialog chooses per build, while ordinary delegated chat runs through.
     const continuous=!saved && (automatic?automatic.continuous===true:delegate && !create?.budget);
-    const taskSettings=saved?.settings??productionSettings(w.settings,automaticRun && budget.maxTripoCalls===0);
+    const taskSettings=saved?.settings??productionSettings(w.settings,automaticRun && budget.maxTripoCalls===0,deliveryMode);
     const ctx={projectId,taskId,projectDir,projectPath:a.path};
     const {runtime,caps,diagnostic}=inspected??await inspectRuntime(ctx);
     const summary={...diagnostic,track:caps?.track??tracks.master.track,
@@ -696,6 +713,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       mods:(await loadAllMods()).mods});
     summary.projectGroupId=skillStore.current();
     const controller=createMasterController({...ctx,...backend,skillStore,requireUserDelivery:!policy.deliveryAuthorized || !!policy.confirmEachStage,
+      requireFinal:policy.deliveryMode==='assembled_clay' && policy.autoAdvance===true && !saved?.forkScope,
       queryEffect:options.queryEffect??(options.callTripo && (e=>options.callTripo('query_effect',
         {effectId:e.effectId,createdOpId:e.createdOpId,step:e.step}))),proportionSpec:w.proportionSpec,assetCategory:w.assetCategory,
       wholeRoles:policy.requiredWholeRoles??wholeRoles,
@@ -763,10 +781,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       const recovered=changed && runtime && !['COMPLETED','FAILED'].includes(saved.state)?
         await controller.switchRuntime(runtime,{profileId}):await controller.recover();
       guard(digest(policy)===recovered.policyDigest && digest(saved.settings??w.settings)===recovered.settingsDigest,'LEDGER_CORRUPT');
-      if (recovered.bom && recovered.plan && !recovered.forkScope && !recovered.userGate &&
-        ['READY','DECISION','PAUSED'].includes(recovered.state) && recovered.inputDigest===w.inputDigest &&
-        recovered.settings.hardSurfaceColoring!==w.settings.hardSurfaceColoring &&
-        digest({...recovered.settings,hardSurfaceColoring:w.settings.hardSurfaceColoring})===digest(w.settings))
+      if (changedColoring(recovered,w))
         await controller.changeColoring(w.settings.hardSurfaceColoring);
     }
     const task={...ctx,profileId,controller,summary,runtime,async refresh(){latest=await agentWorkspace(a.path);check(a);return latest;}};
@@ -840,7 +855,7 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
       for (const k of ['feeAuthorized','confirmBeforeProduction']) guard(body[k]===undefined || typeof body[k]==='boolean');
     }
     if (body.autoProduction!==undefined) {
-      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo','confirmEachStage','continuous','imageUsd','imageApiAuthorized','tokenBudgetCheck']);
+      only(body.autoProduction,['projectId','jobs','minutes','usd','tripo','confirmEachStage','continuous','imageUsd','imageApiAuthorized','tokenBudgetCheck','deliveryMode']);
       guard(body.autoProduction.continuous===undefined || typeof body.autoProduction.continuous==='boolean');
       guard(body.autoProduction.confirmEachStage===undefined || typeof body.autoProduction.confirmEachStage==='boolean');
       guard(message && !taskId && body.budget===undefined && body.feeAuthorized===undefined &&
@@ -889,7 +904,9 @@ export function createMasterHost({sessionMgr,broadcast,options={},kill}) {
         routes[0].indexOf(body.targetStage??routes[0].at(-1))+1);
       guard(sequence.length && (!body.startStage || sequence[0]===body.startStage) &&
         routes.every(r=>sequence.every((k,i)=>r[r.indexOf(sequence[0])+i]===k)),'ROUTE_INVALID');
-      Object.assign(event,{partIds,reason,sequence,budget:body.budget??defaultBudget});
+      const budget=body.budget??defaultBudget;
+      Object.assign(event,{partIds,reason,sequence,
+        budget:s.settings.deliveryMode==='assembled_clay'?{...budget,maxTripoCalls:0}:budget});
     }
     const result=await controller.deliverTrustedEvent(ctxFor(task,s),event);
     if (body.autoProduction && !result.replayed) task.prepareProduction?.();
@@ -2069,7 +2086,7 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
             state.forkScope.sequence.join()===direct.refinement.sequence.join(),'SCOPE_DENIED');
           masterSession.lastPrompt=direct.schedulerPrompt(1,clampedMaxRounds??'unlimited',{revision:state.revision,target:state.target,
             budget:await task.controller.effectiveMeter(state),decision:state.pendingDecision,allowed:state.pendingDecision?.allowed});
-          if (!task.runtime && callTripo && !refinement && !state.forkScope && !state.activeBomId) {
+          if (!task.runtime && callTripo && !state.settings.localModelingOnly && !refinement && !state.forkScope && !state.activeBomId) {
             const batch=await detectResumableParallelBatch(direct.env.MORPHOGEM_AGENT_DIR,state.settings);
             if (batch && [...batch.plans.values()].some(p=>p.sequence[0]?.startsWith('tripo_')))
               await ensureTripoReady({callTripo});
@@ -2942,6 +2959,18 @@ export function createAgySessionManager({sessionMgr, masterOptions={}, appRoot =
           .catch(() => null);
         const {binding,state:s,clock,serverNow} = await masterHost.traceContext(active,inputVersion);
         const history = await readAgentTrace(dir,liveSettings,binding);
+        // A completed part edit creates a TaskForked branch. Its allowed path
+        // ends at the last editable part stage, before assembly and final.
+        if (s?.state==='COMPLETED' && s.plan) for (const step of history.steps) {
+          if (!step.partId || step.readOnly) continue;
+          const route=s.plan.routes[step.partId];
+          const i=route?.indexOf(step.stage)??-1;
+          if (i<0 || s.bindings[step.partId+':'+step.stage]!==step.id || !s.heads[step.id]?.passed) {
+            step.readOnly=true;
+            continue;
+          }
+          step.partRefinementStages=route.slice(i).filter(stage=>!tripoStages.includes(stage));
+        }
         if (projectKey(active) !== projectKey(sessionMgr.getState().active)) throw conflict('Active project changed');
         const live = masterRun?.blenderAgent && masterRun.key === projectKey(active) && (!masterRun.workspaceKey || masterRun.workspaceKey === key);
         const last = loadedProjectKey === projectKey(active) && masterSession.traceKey === key ? masterSession.traceStatus : null;

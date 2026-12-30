@@ -9,7 +9,7 @@ import {digest,sha256Hex} from '../scripts/master-schema.mjs';
 import {recordArtifact,artifactCheckpoint} from '../scripts/agent-artifacts.mjs';
 import {decodePngToRgba,encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {prepareWorkerReferences,workerImageEffect,estimateWorkerJob,viewAuditPrompt} from '../scripts/agent-studio-workers.mjs';
-import {applyWholeViewLocks,generateWholeViews,wholeInspector,wholeGatePassed,wholeRepairTarget,measureWhole,reviewedDraft} from '../scripts/whole-view-sequence.mjs';
+import {applyWholeViewLocks,generateWholeViews,wholeInspector,wholeGatePassed,wholeRepairTarget,measureWhole,reviewedDraft,reviewedRedraw} from '../scripts/whole-view-sequence.mjs';
 import {repairAspect} from '../scripts/whole-view-prompts.mjs';
 import {createWorkerExecutor,validateWorkerCall} from '../server/server-agent-runtime.mjs';
 import {automaticInstructions,createMasterController,reserveApiEffect} from '../server/server-master-controller.mjs';
@@ -663,6 +663,83 @@ test('a scoped edit cannot expand to an unselected face after local geometry rej
     async measure(){return {gate:{repair_views:['left'],repair_notes:{left:'fix tilt'}}};}
   }),{code:'QUALITY_FAILED'});
   assert.equal(generated,1);
+});
+
+test('a geometry conflict outside automatic redraw scope reuses the measured set and sends only the new direction',async t=>{
+  const dir=await tmp(t);
+  await fs.writeFile(path.join(dir,'old.png'),png);
+  const previous=await recordArtifact(dir,uuid(),{stage:'whole_views',wholeViewProtocol:1,
+    images:Object.fromEntries(roles.map(k=>[k,'old.png']))});
+  const job=jobFor({reuseViews:{id:previous.id,digest:digest(previous)},viewEdit:{redrawViews:['front','left','back']},
+    auditRedraw:true,viewRepairLimit:0});
+  const folder=path.join(dir,'refine-'+job.jobId);
+  await fs.mkdir(folder);
+  let row;
+  await assert.rejects(run(folder,job,{previous,measure:async(dir,frames)=>{
+    const result=await measure(dir,frames);
+    Object.assign(result.gate,{needs_view_repair:true,repair_views:['top'],repair_notes:{top:'check closure'}});
+    return result;
+  },async effect(step,upper,send){
+    assert.equal(step,'view-geometry');
+    row=(await send()).value;
+  }}),{code:'QUALITY_FAILED'});
+  assert.equal(row.role,'top');
+  const key='root:whole_views',inputDigest=digest('workspace');
+  const s={inputDigest,bindings:{[key]:previous.id},branches:{[key]:{jobIds:[job.jobId]}},
+    operations:{one:{jobs:[{...job,status:'failed',errorCode:'QUALITY_FAILED'}]}},
+    externalEffects:{e:{jobId:job.jobId,inputDigest,step:'view-geometry',sourceId:job.sourceId,
+      status:'settled',repairSet:true,resultDigest:digest(row),rejection:{view:'top'}}}};
+  const next={...job,jobId:uuid(),viewEdit:{redrawViews:['top']}};
+  const set=await reviewedRedraw(dir,s,next);
+  const retry=path.join(dir,'refine-'+next.jobId);
+  await fs.mkdir(retry);
+  const result=await run(retry,{...next,measuredSet:set,viewRepairs:set.defects},{previous:set});
+  assert.deepEqual(result.requests.map(r=>r.output),['raw-top.png']);
+  assert.equal(await reviewedRedraw(dir,{...s,stageEdits:{[key]:{}}},next),undefined);
+  await fs.writeFile(path.join(folder,'measured-set.json'),'{}');
+  await assert.rejects(reviewedRedraw(dir,s,next),{code:'AUDIT_INVALID'});
+});
+
+test('front inspection veto keeps the measured siblings and rejects mismatched review evidence',async t=>{
+  const dir=await tmp(t),key='root:whole_views',inputDigest=digest('live');
+  const previous={id:uuid(),stage:'whole_views',images:{},resources:{}};
+  const base={id:uuid(),digest:digest('base')};
+  const measured=jobFor({auditRedraw:true,reuseViews:base,viewEdit:{redrawViews:['back']},
+    status:'failed',errorCode:'QUALITY_FAILED'});
+  const sourceId=measured.sourceId;
+  const folder=path.join(dir,'refine-'+measured.jobId);
+  await fs.mkdir(folder);
+  for (const k of roles) {
+    const file=previous.images[k]='measured-'+k+'.png';
+    previous.resources[file]=sha256Hex(png);
+    await fs.writeFile(path.join(folder,file),png);
+  }
+  const row={sourceId,role:'front',passed:false,base,images:previous.images,resources:previous.resources,
+    defects:[{role:'front',area:'alignment',issue:'geometry'}]};
+  await fs.writeFile(path.join(folder,'measured-set.json'),JSON.stringify(row));
+  const settled={inputDigest,status:'settled',sourceId,rejection:{view:'front'}};
+  const s={inputDigest,bindings:{[key]:base.id},branches:{[key]:{jobIds:[measured.jobId]}},
+    operations:{a:{jobs:[measured]}},externalEffects:{a:{...settled,jobId:measured.jobId,step:'view-geometry',
+      repairSet:true,resultDigest:digest(row)}}};
+  const next=jobFor({auditRedraw:true,reuseViews:base,sourceId,viewEdit:{redrawViews:['front']}});
+  const first=await reviewedRedraw(dir,s,next);
+  const veto={sourceId,role:'front',passed:false,defects:[{...defect,role:'front'}]};
+  const failed={...measured,jobId:uuid(),viewEdit:next.viewEdit,measuredSet:first};
+  s.branches[key].jobIds.push(failed.jobId);
+  s.operations.b={jobs:[failed]};
+  s.externalEffects.b={...settled,jobId:failed.jobId,step:'review-1',resultDigest:digest(veto)};
+  const front=path.join(dir,'refine-'+failed.jobId);
+  await fs.mkdir(front);
+  await fs.writeFile(path.join(front,'review-1.json'),JSON.stringify(veto));
+  const set=await reviewedRedraw(dir,s,next);
+  assert.equal(set.id,first.id);
+  assert.deepEqual(set.defects,veto.defects);
+  const retry=path.join(dir,'refine-'+next.jobId);
+  await fs.mkdir(retry);
+  const result=await run(retry,{...next,measuredSet:set,viewRepairs:set.defects},{previous:set});
+  assert.deepEqual(result.requests.map(r=>r.output),['raw-front.png']);
+  s.externalEffects.b.resultDigest=digest('changed');
+  await assert.rejects(reviewedRedraw(dir,s,next),{code:'AUDIT_INVALID'});
 });
 
 test('automatic geometry failures report only stable reason codes to the scheduler',async t=>{

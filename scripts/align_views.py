@@ -47,6 +47,15 @@ def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left'), *
     sheet = sheet_img_or_path if isinstance(sheet_img_or_path, Image.Image) else Image.open(sheet_img_or_path)
     gray = sheet.convert('L')
 
+    def clear_cut(image, horizontal, radius):
+        w, h = image.size[::-1] if horizontal else image.size
+        mid = w // 2
+        for cut in sorted(range(mid-radius+1, mid+radius+1), key=lambda x: abs(x-mid)):
+            box = (0, cut-1, h, cut+1) if horizontal else (cut-1, 0, cut+1, h)
+            if all(lo >= 244 for lo, _ in image.crop(box).convert('RGB').getextrema()):
+                return cut
+        return None
+
     def seam(im, horizontal=False):
         w, h = im.size
         mid, radius = w // 2, round(w * .04)
@@ -70,10 +79,12 @@ def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left'), *
             # divider beside a much wider real gutter. Prefer the nearest
             # cut with a full background line on BOTH sides, using the
             # same RGB threshold as exterior matting. Keep every pixel.
-            for cut in sorted(range(mid-radius+1, mid+radius+1), key=lambda x: abs(x-mid)):
-                box = (0, cut-1, h, cut+1) if horizontal else (cut-1, 0, cut+1, h)
-                if all(lo >= 244 for lo, _ in sheet.crop(box).convert('RGB').getextrema()):
-                    return cut, cut
+            cut = clear_cut(sheet, horizontal, radius)
+            if cut is not None:
+                return cut, cut
+            # Never discard the central strip of a checked sheet if the
+            # foreground crosses it. Cell validation must see those pixels.
+            return None
         if thin:
             a, b, tone = min(thin, key=lambda r: (r[2] != 'dark', abs(r[0]+r[1]-2*mid)))
             if tone == 'white':
@@ -86,8 +97,22 @@ def split_sheet_2x2(sheet_img_or_path, layout=('iso', 'top', 'front', 'left'), *
             return a-4, b+4
         return mid-4, mid+4
 
-    l, r = seam(gray)
-    t, b = seam(gray.transpose(Image.Transpose.TRANSPOSE), horizontal=True)
+    vertical = seam(gray)
+    horizontal = seam(gray.transpose(Image.Transpose.TRANSPOSE), horizontal=True)
+    t, b = horizontal or (sheet.height // 2,) * 2
+    if vertical is None:
+        # Split each row independently only across full, empty gutters.
+        # Every input pixel belongs to exactly one cell. The ordinary
+        # clipping and opposite-view checks still run before any output.
+        if horizontal and t == b:
+            rows = [sheet.crop((0, start, sheet.width, stop)) for start, stop in ((0, t), (b, sheet.height))]
+            cuts = [clear_cut(row, False, round(sheet.width * .30)) for row in rows]
+            if None not in cuts:
+                cells = [row.crop((x0, 0, x1, row.height)) for row, cut in zip(rows, cuts)
+                         for x0, x1 in ((0, cut), (cut, row.width))]
+                return dict(zip(layout, cells))
+        vertical = (sheet.width // 2,) * 2
+    l, r = vertical
     boxes = [(x0, y0, x1, y1) for y0, y1 in ((0, t), (b, sheet.height))
              for x0, x1 in ((0, l), (r, sheet.width))]
     return {role: sheet.crop(box) for role, box in zip(layout, boxes)}

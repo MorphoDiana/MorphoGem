@@ -62,7 +62,7 @@ export function initAgySessionsUI(hooks = {}) {
         id="agyFollowupInput"
         class="ng-input"
         autocomplete="off"
-        placeholder="描述要从原画制作的 3D 模型（自动识别柔体走 Tripo / 硬表面 Blender 白模 + Tripo 上色）…"
+        placeholder="${tr('描述建模需求，主控会按工程配置执行…', 'Describe what to build using the project settings…')}"
       >
       <button type="submit" id="agyFollowupSendBtn" class="ng-btn emerald">发送</button>
     </form>
@@ -921,12 +921,16 @@ export function initAgySessionsUI(hooks = {}) {
     const cfg=d.modelingSettings;
     if (cfg) {
       const parallel=Math.min(cfg.concurrency,meter?.limit?.maxParallel ?? cfg.concurrency);
+      // A running task owns its route, including pre-mode snapshots which used the full pipeline.
+      const clay=cfg.deliveryMode==='assembled_clay';
       const summary=[
+        clay ? tr('纯白模 · 装配与终审','Assembled clay · final review') : tr('完整模型 · 上色与材质','Full model · color and materials'),
         cfg.parts && tr(cfg.parts+' 件',cfg.parts+' parts'),
         cfg.faces && tr(cfg.faces+' 面',cfg.faces+' faces'),
+        cfg.clayThreshold && tr('白模 ≥'+cfg.clayThreshold,'Clay ≥'+cfg.clayThreshold),
         parallel>0 && tr('部件或整机视图并发上限 '+parallel,'Parallel parts or whole-model views up to '+parallel),
         cfg.topology==='quad' && tr('四边面','Quad'),
-        cfg.localModelingOnly ? tr('本地 Blender','Local Blender') :
+        clay || cfg.localModelingOnly ? tr('本地 Blender','Local Blender') :
           tr('硬表面上色 ','Hard surface color ')+(cfg.hardSurfaceColoring==='blender'?'Blender':'Tripo'),
         cfg.automatic && tr('自动低模','Auto low-poly'),
       ].filter(Boolean);
@@ -940,10 +944,6 @@ export function initAgySessionsUI(hooks = {}) {
         addPill(`${tr('已用作业', 'Jobs used')} ${used.jobs ?? 0} · ${tr('决策轮', 'Turns')} ${used.decisionTurns ?? 0}`);
         addPill(`${tr('已用请求', 'Requests used')} ${used.modelRequests ?? 0} · ${tr('工具调用', 'Tool calls')} ${used.toolCalls ?? 0}`);
         addPill(`${tr('图像（含审核输入）', 'Images incl. review inputs')} ${used.images ?? 0}`);
-        if (Number.isSafeInteger(meter.limit.maxTripoCalls)) {
-          const reserved = meter.reserved.tripoCalls > 0 ? ` (+${meter.reserved.tripoCalls})` : '';
-          addPill(`Tripo ${used.tripoCalls ?? 0}${reserved}/${meter.limit.maxTripoCalls}`);
-        }
       } else {
         const rem = (limKey, useKey) => Math.max(0, (meter.limit[limKey] || 0) - (meter.used[useKey] || 0) - (meter.reserved[useKey] || 0));
         addPill(`${tr('决策轮', 'Turns')} ${rem('maxDecisionTurns', 'decisionTurns')}/${meter.limit.maxDecisionTurns}`);
@@ -951,6 +951,10 @@ export function initAgySessionsUI(hooks = {}) {
         addPill(`${tr('工具', 'Tools')} ${rem('maxToolCalls', 'toolCalls')}`);
         addPill(`${tr('剩余作业', 'Jobs left')} ${rem('maxJobs', 'jobs')}/${meter.limit.maxJobs}`);
         addPill(`${tr('图像余量', 'Images left')} ${rem('maxImages', 'images')}`);
+      }
+      if (Number.isSafeInteger(meter.limit.maxTripoCalls)) {
+        const reserved = meter.reserved.tripoCalls > 0 ? ` (+${meter.reserved.tripoCalls})` : '';
+        addPill(`Tripo ${meter.used.tripoCalls ?? 0}${reserved}/${meter.limit.maxTripoCalls}`);
       }
       const usedCost = formatUsdMicros(meter.used.costMicros || 0);
       const rsvCost = meter.reserved.costMicros > 0 ? ` (+${formatUsdMicros(meter.reserved.costMicros)})` : '';
@@ -2070,10 +2074,10 @@ export function initAgySessionsUI(hooks = {}) {
         : '';
       runningBanner.textContent = masterPlane.data?.automaticProduction || masterPlane.data?.autoAdvance
         ? automaticBanner(masterPlane.data)
-        : masterPlane.data?.state === 'PAUSING' ? localizeMasterState('PAUSING') : tr(
-        `✨ 综合建模流程执行中${rTxt}（柔体→Tripo · 硬表面→Blender白模+Tripo上色）…`,
-        `✨ Hybrid pipeline running${rTxt} (Soft→Tripo · Hard→Blender Clay+Tripo)…`
-      );
+        : masterPlane.data?.state === 'PAUSING' ? localizeMasterState('PAUSING')
+        : masterPlane.data?.modelingSettings?.deliveryMode==='assembled_clay'
+          ? tr(`✨ 本地 Blender 白模制作中${rTxt}…`, `✨ Local Blender clay build in progress${rTxt}…`)
+          : tr(`✨ 建模流程执行中${rTxt}…`, `✨ Modeling in progress${rTxt}…`);
     }
 
     stopBtn.textContent = tr('⏹ 停止', '⏹ Stop');

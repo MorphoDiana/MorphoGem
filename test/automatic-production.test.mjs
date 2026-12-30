@@ -10,6 +10,8 @@ import {automaticInstructions,createMasterController} from '../server/server-mas
 import {debit,reserveBudget,settleWorkerBudget} from '../server/server-master-ledger.mjs';
 import {digest,matchesDefinition} from '../scripts/master-schema.mjs';
 import {partStageSequence} from '../scripts/agent-route.mjs';
+import {compileJobs,nextQueuedJob} from '../scripts/agent-parallel.mjs';
+import {blindCriticPrompt,evaluateBlindCriticResponse} from '../scripts/agent-critic.mjs';
 
 test('job estimate includes delivery, image targets and mirror work, and validates independent caps',()=>{
   const stages=['whole_views'];
@@ -48,8 +50,15 @@ async function scenario(t,overrides={},onProduce,ids=['a','b']) {
         jobs.push('audit '+j.stage);
         return {ok:true,head:{...heads.get(j.sourceId),passed:true},views:['front','left','top','back','right'].map(role=>({role}))};
       },
+      mirror:j=>{
+        jobs.push('mirror '+j.stage);
+        assert.equal(heads.get(j.sourceId)?.partId,j.mirrorOf);
+        const head={id:randomUUID(),digest:digest(j.jobId),stage:j.stage,partId:j.partId,passed:false};
+        heads.set(head.id,head);
+        return {ok:true,head,mirroredFrom:j.sourceId,missingAudit:true};
+      },
     },...overrides});
-  const parts=ids.map(id=>({id,name:id,surfaceType:id==='a'?'organic':'hard_surface'}));
+  const parts=ids.map(id=>typeof id==='string'?{id,name:id,surfaceType:id==='a'?'organic':'hard_surface'}:id);
   const p=await c.handle({role:'scheduler',epoch:0,projectId,taskId,turnId:randomUUID()},
     {v:1,projectId,taskId,action:'plan',expectedRevision:0,idempotencyKey:randomUUID(),args:{
       intent:'production',bomConfirmation:'auto',goal:'Finish',target:'final',wholeViews:'required',
@@ -58,6 +67,68 @@ async function scenario(t,overrides={},onProduce,ids=['a','b']) {
   return {c,jobs};
 }
 const noModel={capabilities(){throw Error('Unexpected paid scheduler call');}};
+
+test('assembled clay runs 7 sources and 4 mirrors with independent reviews, joins and publishes once',async t=>{
+  const ids=['base','seat','arch','a','b','c','d'];
+  const mirrored=ids.slice(3).map(id=>({id:'other_'+id,name:'other '+id,mirrorOf:id,mirrorAxis:'x',
+    surfaceType:id==='a'?'organic':'hard_surface'}));
+  const {c,jobs}=await scenario(t,{settings:{localModelingOnly:true,deliveryMode:'assembled_clay',clayThreshold:90,concurrency:4}},
+    undefined,[...ids,...mirrored]);
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'COMPLETED',JSON.stringify(s.pendingReasons));
+  assert.equal(s.plan.deliveryMode,'assembled_clay');
+  for (const id of s.plan.partIds) {
+    assert.deepEqual(s.plan.routes[id],ids.includes(id)?['part_design','part_views','clay']:['clay']);
+    assert.equal(s.audits[s.bindings[id+':clay']],'passed');
+  }
+  assert.equal(s.meter.used.tripoCalls,0);
+  assert.equal(jobs.length,56);
+  assert.equal(jobs.filter(k=>k==='audit clay').length,11);
+  assert.equal(jobs.filter(k=>k==='mirror clay').length,4);
+  assert.deepEqual(jobs.slice(-4),['assembly','audit assembly','final','audit final']);
+  assert.ok(s.published.digest);
+});
+
+test('clay delivery keeps final surface scoring and independent vetoes, including single-part delivery',async t=>{
+  const settings={deliveryMode:'assembled_clay',localModelingOnly:true};
+  const {c,jobs}=await scenario(t,{settings},undefined,['a']);
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(s.state,'COMPLETED');
+  assert.deepEqual(jobs.slice(-4),['clay','audit clay','final','audit final']);
+  assert.match(blindCriticPrompt('final',settings),/Clay surface finish/);
+  assert.doesNotMatch(blindCriticPrompt('final',settings),/texture fidelity/);
+  assert.match(blindCriticPrompt('final',{deliveryMode:'full'}),/texture fidelity/);
+  const response={proof:'123456',rubric:{proportions:10,integrity:10,appearance:6},defects:[],summary:'poor bevels'};
+  const result=evaluateBlindCriticResponse('final','123456',JSON.stringify(response));
+  assert.equal(result.rubricVeto,true);
+});
+
+test('queue favors missing reviews then sources with mirrors, ages waiting peers and guards rejected identical mirrors',()=>{
+  const parts=['seat','source','copy'].map(id=>({id,surfaceType:'hard_surface',...(id==='copy' && {mirrorOf:'source'})}));
+  const s={inputVersion:randomUUID(),planId:randomUUID(),activeBomId:randomUUID(),
+    bom:{parts},plan:{partIds:parts.map(p=>p.id),routes:{seat:['clay'],source:['clay'],copy:['clay']}},
+    branches:{},heads:{},audits:{},bindings:{},meter:{used:{activeMs:0}}};
+  const op={pipeline:true,until:'next_milestone',partIds:s.plan.partIds};
+  op.jobs=compileJobs(s,op);
+  assert.equal(nextQueuedJob(s,op).partId,'source');
+  op.jobs[0].readyActiveMs=61000;
+  assert.equal(nextQueuedJob(s,op).partId,'seat');
+  op.jobs.push({kind:'audit_only',status:'queued',partId:'checked',readyActiveMs:120000});
+  assert.equal(nextQueuedJob(s,op).partId,'checked');
+  for (const id of ['seat','source','copy']) {
+    s.bindings[id+':clay']=id;
+    s.heads[id]={id,stage:'clay',partId:id,passed:id!=='copy'};
+  }
+  s.audits.copy='failed';
+  s.details={copy:{receipt:{mirroredFrom:'source',mirrorAxis:'x'}}};
+  assert.equal(compileJobs(s,op).length,0);
+  s.audits.copy='missing';
+  assert.equal(compileJobs(s,op)[0].kind,'audit_only');
+  s.audits.copy='failed';
+  s.heads.changed={...s.heads.source,id:'changed'};
+  s.bindings['source:clay']='changed';
+  assert.equal(compileJobs(s,op)[0].sourceId,'changed');
+});
 const cliTokens={workerTrack:'cli',estimateJob:()=>({tokens:262144,modelRequests:1,toolCalls:8})};
 test('disabling the CLI job token check records both ice build overruns and keeps independent review',async t=>{
   const {c,jobs}=await scenario(t,{...cliTokens,track:'api',continuous:true,tokenBudgetCheck:false},

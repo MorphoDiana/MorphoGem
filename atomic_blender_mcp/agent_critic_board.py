@@ -1,5 +1,7 @@
 """Blind visual comparison board built exclusively from unannotated source pixels."""
 import argparse
+from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import re
@@ -87,21 +89,50 @@ def _pairs(data):
         yield base / ref, base / render, label
 
 
+def _mirror_target(manifest):
+    """Reflect only verified source art, never the candidate's own renders."""
+    spec = json.loads(Path(manifest).read_text(encoding='utf-8'))
+    axis = spec['axis']
+    # The Blender elevations all have +Z up. Swapping the camera on the
+    # reflected axis also reverses its screen-right vector.
+    swap = {'x': {'left': 'right', 'right': 'left'},
+            'y': {'front': 'back', 'back': 'front'}, 'z': {}}[axis]
+    transpose = Image.Transpose.FLIP_TOP_BOTTOM if axis == 'z' else Image.Transpose.FLIP_LEFT_RIGHT
+
+    def reflect(file):
+        data = Path(file['path']).read_bytes()
+        if sha256(data).hexdigest() != file['sha256']:
+            raise ValueError('Mirror reference changed')
+        with Image.open(BytesIO(data)) as source:
+            return source.convert('RGBA').transpose(transpose)
+
+    views = {role: reflect(spec['views'][swap.get(role, role)]) for role in ('front', 'left', 'right', 'back')}
+    # An illustrative concept has no fixed camera. Its reflected camera is
+    # distinct from the labelled, axis-matched orthographic elevations.
+    design = reflect(spec['design']) if 'design' in spec else views['front']
+    return design, views
+
+
 def build_critic_board(*, render_iso, out_path, proof_code, concept_path=None, render_iso_back=None,
-                       render_underside=None, stage='clay', title='', ortho_pairs=None):
+                       render_underside=None, stage='clay', title='', ortho_pairs=None, mirror_target=None):
     if not isinstance(proof_code, str) or not re.fullmatch(r'[0-9]{6}', proof_code):
         raise ValueError('proof must contain exactly six ASCII digits')
     if stage not in ('clay', 'coloring', 'material'):
         raise ValueError('unknown stage')
     if not render_iso or not Path(render_iso).is_file():
         raise FileNotFoundError('front render required')
+    targets = {}
+    if mirror_target is not None:
+        if concept_path or ortho_pairs:
+            raise ValueError('Conflicting mirror references')
+        concept_path, targets = _mirror_target(mirror_target)
     sources = [('CONCEPT / TARGET DESIGN', concept_path), ('3D MODEL: FRONT 3/4', render_iso),
                ('3D MODEL: REAR 3/4', render_iso_back), ('3D MODEL: UNDERSIDE 3/4', render_underside)]
-    panels = [(label, path) for label, path in sources if path and Path(path).is_file()]
+    panels = [(label, path) for label, path in sources if isinstance(path, Image.Image) or path and Path(path).is_file()]
     cols, rows = (2, 2) if len(panels) == 4 else (len(panels), 1)
     pairs = list(_pairs(ortho_pairs)) if stage == 'coloring' and ortho_pairs else []
     width = max(cols, 3 if pairs else 0) * 576
-    board = Image.new('RGB', (width, 96 + (rows + len(pairs))*600), '#101923')
+    board = Image.new('RGB', (width, 96 + (rows + len(pairs))*600 + (320 if targets else 0)), '#101923')
     draw = ImageDraw.Draw(board)
     font = ImageFont.load_default(size=22)
     heading = stage.upper()
@@ -123,10 +154,21 @@ def build_critic_board(*, render_iso, out_path, proof_code, concept_path=None, r
     for index, (label, path) in enumerate(panels):
         x, y = (width-cols*576)//2 + index%cols*576+12, index//cols*600+96
         draw.text((x+276, y+19), label, anchor='mm', font=font, fill='white')
-        with Image.open(path) as source:
-            image = source.convert('RGBA')
+        if isinstance(path, Image.Image):
+            image = path
+        else:
+            with Image.open(path) as source:
+                image = source.convert('RGBA')
         paste(image, x, y+40, tight=label.startswith('3D'))
     labels = [label for label, _ in panels]
+    for index, (role, image) in enumerate(targets.items()):
+        label = 'TARGET ' + role.upper()
+        x, y = (2*index+1)*width//8, board.height-320
+        draw.text((x, y+20), label, anchor='mm', font=font, fill='white')
+        tile = ImageOps.contain(image, (270, 270), Image.Resampling.LANCZOS)
+        draw.rectangle((x-135, y+40, x+134, y+309), fill='#364150')
+        board.paste(tile, (x-tile.width//2, y+175-tile.height//2), tile)
+        labels.append(label)
     for index, (ref, render, label) in enumerate(pairs):
         y = (rows + index)*600 + 120
         if label:
@@ -155,6 +197,7 @@ def main():
     parser.add_argument('--stage', choices=('clay', 'coloring', 'material'), default='clay')
     parser.add_argument('--title', default='')
     parser.add_argument('--ortho-pairs-json', dest='ortho_pairs')
+    parser.add_argument('--mirror-target-json', dest='mirror_target')
     print(json.dumps(build_critic_board(**vars(parser.parse_args())), allow_nan=False))
 
 

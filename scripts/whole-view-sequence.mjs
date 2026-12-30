@@ -247,6 +247,57 @@ export async function reviewedDraft(dir,state,job) {
     ...(frontCameraFailures && {frontCameraFailures})};
 }
 
+// After a scoped automatic redraw, geometry can point at a different
+// direction. Pin the *composited and measured* set, never raw proposals.
+// The next ticket still validates the original checkpoint and its audit.
+export async function reviewedRedraw(dir,s,job) {
+  const key='root:whole_views';
+  if (!job.auditRedraw || !job.reuseViews || s.stageEdits?.[key] || s.forkScope) return;
+  const jobs=new Map(Object.values(s.operations).flatMap(op=>op.jobs??[]).map(j=>[j.jobId,j]));
+  const history=s.branches[key]?.jobIds??[];
+  let jobId=history.findLast(id=>!jobs.get(id)?.attemptReleased);
+  if (!uuid.test(jobId)) return;
+  const effects=Object.values(s.externalEffects);
+  const last=jobs.get(jobId);
+  let front;
+  // A front inspection can veto the replacement before set measurement.
+  // Keep the original measured siblings, never the newly rejected front.
+  if (last?.measuredSet && last.errorCode==='QUALITY_FAILED' &&
+      !effects.some(e=>e.jobId===jobId && e.step==='view-geometry')) {
+    const review=effects.filter(e=>e.jobId===jobId && /^review-\d+$/.test(e.step))
+      .sort((a,b)=>Number(b.step.slice(7))-Number(a.step.slice(7)))[0];
+    guard(last.status==='failed' && !last.headId && last.auditRedraw && last.sourceId===job.sourceId &&
+      last.stage==='whole_views' && !last.viewEdit?.redrawBoxes && last.measuredSet.role==='front' &&
+      last.viewEdit?.redrawViews?.length===1 && last.viewEdit.redrawViews[0]==='front' &&
+      digest(last.reuseViews)===digest(job.reuseViews) && review?.status==='settled' &&
+      review.sourceId===job.sourceId && review.inputDigest===s.inputDigest && review.rejection?.view==='front',
+      'AUDIT_INVALID');
+    front=await readManifest(path.join(dir,'refine-'+jobId),review.step+'.json');
+    guard(digest(front)===review.resultDigest && front.sourceId===job.sourceId && front.passed===false &&
+      front.role==='front' && front.defects?.length && front.defects.every(d=>d.role==='front'),'AUDIT_INVALID');
+    jobId=last.measuredSet.id.slice(7);
+    guard(last.measuredSet.id==='refine-'+jobId && history.includes(jobId),'AUDIT_INVALID');
+  }
+  const effect=effects.find(e=>e.jobId===jobId && e.step==='view-geometry' && e.repairSet);
+  if (front) guard(effect?.rejection?.view==='front','AUDIT_INVALID');
+  if (!effect) return;
+  const prior=jobs.get(jobId);
+  const role=effect.rejection?.view;
+  guard(uuid.test(jobId) && prior?.status==='failed' && prior.auditRedraw && !prior.headId &&
+    prior.stage==='whole_views' && prior.sourceId===job.sourceId && prior.errorCode==='QUALITY_FAILED' &&
+    !prior.viewEdit?.redrawBoxes && digest(prior.reuseViews)===digest(job.reuseViews) &&
+    s.bindings[key]===job.reuseViews.id && effect.status==='settled' &&
+    effect.sourceId===job.sourceId && effect.inputDigest===s.inputDigest && job.roles.includes(role),'AUDIT_INVALID');
+  const id='refine-'+jobId;
+  const row=await readManifest(path.join(dir,id),'measured-set.json');
+  guard(digest(row)===effect.resultDigest && row.sourceId===job.sourceId && row.role===role &&
+    row.passed===false && digest(row.base)===digest(job.reuseViews) &&
+    job.roles.every(k=>row.images?.[k]==='measured-'+k+'.png' && /^[a-f0-9]{64}$/.test(row.resources?.[row.images[k]])),
+    'AUDIT_INVALID');
+  return {id,stage:'whole_views',images:row.images,resources:row.resources,frontChecked:role!=='front',
+    defects:front?.defects??row.defects,role};
+}
+
 async function alignSet(folder,frames,prefix,signal) {
   const entries=frames.map(({role,file})=>[role,path.join(folder,file)]);
   await runVisionScript('align_views',[...entries.flatMap(([role,file])=>['--'+role,file]),'--prefix',prefix,'--out-dir',folder],{signal});
@@ -504,7 +555,7 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
   }
   // A partial fan-out may include paid images. Bind those exact pixels to
   // the ledger without inventing an audit result or another provider call.
-  async function saveDraft(role,note,issue) {
+  async function saveDraft(role,note,issue,rejectedRoles) {
     if (!effect || edit) return;
     const images={},resources={};
     for (const key of roles) {
@@ -514,7 +565,7 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
       resources[frame.file]=frame.sha256;
     }
     const value={sourceId:job.sourceId,images,resources};
-    if (role) Object.assign(value,{role,passed:false,defects:[{role,area:'alignment',
+    if (role) Object.assign(value,{role,rejectedRoles,passed:false,defects:[{role,area:'alignment',
       issue,fix:String(note).slice(0,480)}]});
     await fs.writeFile(path.join(folder,'draft-views.json'),JSON.stringify(value),{flag:'wx'});
     await effect('draft-views',{},async()=>({value}));
@@ -553,12 +604,23 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
     const {role,note,reason}=wholeRepairTarget(gate,roles,edit?undefined:visual.dimensions);
     if (!canRepair(role)) {
       const issue='['+role+'] [problem geometry-'+reason.replaceAll('_','-')+'] Geometry check failed.';
+      const rejectedRoles=roles.filter(k=>k===role || gate.repair_views.includes(k));
       if (edit && job.auditRedraw && effect) {
-        // The scoped draft cannot safely be replayed. Record the affected
-        // direction and reason without the candidate or the repair prose.
-        await effect('view-geometry',{},async()=>({value:{sourceId:job.sourceId,role,passed:false,
-          defects:[{role,area:'alignment',issue}]}}));
-      } else await saveDraft(role,note,issue);
+        const value={sourceId:job.sourceId,role,rejectedRoles,passed:false,defects:[{role,area:'alignment',issue}]};
+        if (job.reuseViews && !job.viewEdit.redrawBoxes &&
+            (job.measuredSet || !edit.redrawViews.includes(role)) && roles.every(k=>images?.[k])) {
+          const files={},resources={};
+          for (const k of roles) {
+            const name=files[k]='measured-'+k+'.png';
+            const bytes=await fs.readFile(path.join(folder,images[k]));
+            resources[name]=sha256Hex(bytes);
+            await fs.writeFile(path.join(folder,name),bytes,{flag:'wx'});
+          }
+          Object.assign(value,{base:job.reuseViews,images:files,resources});
+          await fs.writeFile(path.join(folder,'measured-set.json'),JSON.stringify(value),{flag:'wx'});
+        }
+        await effect('view-geometry',{},async()=>({value}));
+      } else await saveDraft(role,note,issue,rejectedRoles);
     }
     reject(role,note);
   }

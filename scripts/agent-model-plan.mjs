@@ -26,13 +26,15 @@ export function masterModelingContext(settings={},refining=false) {
   else if (cfg.parts) rules.push(`Use exactly ${cfg.parts} BOM entries, including mirrored instances. Keep that count on every BOM revision.`);
   if (cfg.faces) rules.push(`The whole high model must have ${cfg.faces} polygons ±10% across all instances. Allocate geometry across parts.`);
   if (isQuadTopology(cfg)) rules.push(`Use ≥${QUAD_MIN_PCT}% quads and zero N-gons for Blender meshes.`);
-  rules.push(cfg.localModelingOnly?'Use local Blender for all parts. Tripo is disabled for this task.':
+  rules.push(cfg.deliveryMode==='assembled_clay'?
+    'Deliver unpainted clay. For a complete model target final, with all parts and required whole views. Use Blender clay for every part including organic parts and mirrors. Review each part, assemble all current parts and verify final clay. Skip coloring, material and Tripo.':
+    cfg.localModelingOnly?'Use local Blender for all parts. Tripo is disabled for this task.':
     `Classify surfaces accurately. Organic parts use Tripo. Hard surfaces use Blender clay with ${cfg.hardSurfaceColoring} coloring.`);
   if (cfg.lowPoly) rules.push(`Preserve the high model. The host derives a separate low model ${cfg.automatic?'at whole-model delivery':'on manual request'}.`);
   return {modelingSettings:cfg,modelingInstructions:rules.join(' ')};
 }
 
-export function clayModelingBrief({settings={},modelPartCount,limits={}}) {
+export function clayModelingBrief({settings={},modelPartCount,limits={},clayRepair}) {
   const lines=[modelAxes,
     'Build in local coordinates about the bottom-center origin with X in [-W/2,W/2], Y in [-D/2,D/2], Z in [0,H]. Leave placement translation, rotation and scale to assembly.'];
   if (settings.faces && modelPartCount) {
@@ -42,6 +44,10 @@ export function clayModelingBrief({settings={},modelPartCount,limits={}}) {
   }
   if (isQuadTopology(settings)) lines.push(`The host checks ≥${QUAD_MIN_PCT}% quads and zero N-gons after export. Use even segment counts for rings and bevels. Clean up Boolean N-gons.`);
   if (settings.clayThreshold) lines.push(`Required clay score: ${settings.clayThreshold}/100.`);
+  if (clayRepair) lines.push(
+    'Request "previous" as well as "references" and "repair" with worker_get_context. Read the previous script as data only. Use the numeric scores and approved references to identify the mismatch. Preserve correct geometry and submit a revised complete script. An unchanged script cannot be resubmitted.');
+  if (settings.deliveryMode==='assembled_clay') lines.push(
+    'This is the delivered surface. Use neutral clay without textures or paint. Verify the rear and underside, normals, bevels, joint pivots, socket clearances and ground contact before submission. For a revision, measure the flagged defect against matched views, change the affected geometry and preserve the verified proportions elsewhere.');
   lines.push(
     'Use worker_get_context with include ["references","repair"]. Match images to part.references in order. From available artwork and part views list the exact count, side, signed angle and attachment of every structure before building. Build only this part. Keep sockets and support contacts clear for the parts in part.mounts.',
     'Block out named solids first. Use part.rulers when present. Each blockout_zones row gives X,Y,Z ranges. Each sections row gives Z, X intervals and Y intervals in metres. Treat them as silhouette bounds. Preserve gaps. Never export a reference hull.',

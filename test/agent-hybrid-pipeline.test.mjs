@@ -31,7 +31,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const angles = ['front','left','right','back'];
 const bom = [{id:'body',name:'Body',surfaceType:'organic'},{id:'cap',name:'Cap',surfaceType:'hard_surface'}];
 
-async function fixture(t,parts=bom,host=false) {
+async function fixture(t,parts=bom,host=false,deliveryMode) {
   const projectDir = await fs.mkdtemp(path.join(os.tmpdir(),'mg-hybrid-pipeline-'));
   const old = process.env.MORPHOGEM_NO_BLENDER;
   process.env.MORPHOGEM_NO_BLENDER = '1';
@@ -42,6 +42,7 @@ async function fixture(t,parts=bom,host=false) {
   });
   const projectPath = path.join(projectDir,'hybrid.mgem');
   const project = createNewProject();
+  if (deliveryMode) project.nodeGraph.nodes.find(n=>n.type==='agent_settings').params.deliveryMode=deliveryMode;
   const config = {projectDir,projectPath,appRoot:process.cwd(),userMessage:'build',assertCurrent(){},callTripo:(...args)=>options.callTripo(...args)};
   if (host) await fs.writeFile(projectPath,(await packProject(project)).bytes);
   const job = host && await createBlenderRun(config);
@@ -341,7 +342,7 @@ test('P0-03 P0-10 fanOut hands off both routes with verified views and placement
 });
 
 test('autonomous master persists a resumable Tripo login pause and honors explicit single-turn mode',async t=>{
-  const {config,options,project} = await fixture(t,bom,true);
+  const {config,options,project} = await fixture(t,bom,true,'full');
   const callTripo = async ()=>({loggedIn:false});
   await assert.rejects(runParallelParts({...options,callTripo}),{code:'TRIPO_AUTH_REQUIRED'});
   const cli = path.join(config.projectDir,'mock-agy.mjs');

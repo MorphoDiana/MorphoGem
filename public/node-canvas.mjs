@@ -195,7 +195,7 @@ export function initNodeCanvas(hooks) {
       <div class="ng-toolbar-group">
         <button type="button" id="ngGalleryBtn" class="ng-btn cyan" title="同屏展开全角色所有拆分件与正交多视图效果图总览画廊">🖼️ 效果总览</button>
         <button type="button" id="ngBlenderMcpBtn" class="ng-btn emerald" title="查看本机 agy CLI 与 Blender 本地引擎运行状态">🔧 本地引擎</button>
-        <button type="button" id="ngAgySessionsBtn" class="ng-btn cyan" title="打开统一 AI 建模助手面板（柔体→Tripo · 硬表面→Blender白模+Tripo上色）">🧠 AI 建模助手</button>
+        <button type="button" id="ngAgySessionsBtn" class="ng-btn cyan" title="${tr('打开 AI 建模助手，按工程配置制作白模或完整模型', 'Open the AI assistant for clay or full builds using the project settings')}">${tr('🧠 AI 建模助手', '🧠 AI modeling assistant')}</button>
         <button type="button" id="ngRequestViews" class="ng-btn primary">✨ 全自动建模</button>
       </div>
     </div>
@@ -380,7 +380,7 @@ export function initNodeCanvas(hooks) {
       <button type="button" id="bmcpOpenSettingsBtn" class="ng-btn primary">⚙ 配置 agy CLI 与路径</button>
       <button type="button" id="bmcpOpenSessionsBtn" class="ng-btn">🧠 打开 AI 主控台</button>
     </div>
-    <div style="font-size:11.5px;color:#94a3b8;margin-bottom:6px">综合流程由统一 AI 助手自动协调本机 BlenderMCP（硬表面白模）与 Tripo Studio（柔体建模与全局上色）：</div>
+    <div style="font-size:11.5px;color:#94a3b8;margin-bottom:6px">${tr('纯白模使用本机 BlenderMCP。完整模型按任务设置选择本机 Blender 或 Tripo。', 'Clay builds use local BlenderMCP. Full builds use Blender or Tripo according to the task settings.')}</div>
     <pre id="bmcpJsonPre" style="margin:0;padding:10px;border-radius:8px;background:#070b14;border:1px solid rgba(148,163,184,0.22);color:#a5f3fc;font-size:11px;overflow:auto;max-height:190px"></pre>
     <div class="dialog-actions" style="margin-top:12px;justify-content:flex-end">
       <button type="button" id="bmcpDoneBtn" class="ng-btn">关闭</button>
@@ -1673,7 +1673,7 @@ export function initNodeCanvas(hooks) {
     const grpBuiltin = document.createElement('optgroup');
     grpBuiltin.label = tr('内置标准模板', 'Built-in Templates');
     const builtins = [
-      ['unified_hybrid_pipeline', tr('✨ 综合流程：智能拆件（柔体→Tripo · 硬表面→Blender白模+Tripo上色 · 推荐）', '✨ Unified Hybrid: Smart Split (Soft→Tripo · Hard→Blender Clay+Tripo · Recommended)')],
+      ['unified_hybrid_pipeline', tr('✨ 智能拆件与装配（默认纯白模，可选完整上色）', '✨ Smart split and assembly (clay by default, optional full color)')],
       ['blender_mcp_auto_pipeline', tr('🧊 高级节点：整机六视图 → 自动拆件审计 → 六视图 → 三阶建模闭环', '🧊 Advanced Nodes: Whole 6-Views → Auto-Split Audit → Part 6-Views → Scored Loop')],
       ['split_refine_pipeline', tr('高级节点：先拆件细化 → 再多视图', 'Advanced Nodes: Part Split & Refine → Multi-View')],
       ['standard_split', tr('角色标准三件套（裸脸 + 头发 + 身体 · 手动 Tripo）', 'Standard Character Split (Face + Hair + Body · Manual Tripo)')],
@@ -2409,7 +2409,7 @@ export function initNodeCanvas(hooks) {
     // 3. Individual Atomic Nodes (Unified hybrid flow first)
     const nodeEntries = [
       ['proportion_guide', tr('🧍 人体比例参考（可选）', '🧍 Human Proportion Guide (Optional)'), tr('可视化头身比/肩腰胯比例节点：人形角色启用约束视图，非人形道具/建筑自动跳过', 'Parametric body proportion node for humanoid views; auto-skipped for non-humanoid props/buildings'), 'proportion human ratio mannequin body 头身比 体型 人体 比例'],
-      ['agent_settings',tr('⚙ 综合建模配置','⚙ Unified Model Settings'),tr('拆件数、柔体 Tripo 质量、硬表面上色通道、高模面数、四边面拓扑与低模配置','Part count, Tripo soft-body quality, hard-surface coloring channel, faces, quad topology and low-poly'),'agent configuration faces topology quad tripo 四边面 配置 拓扑 面数 低模 高模 上色'],
+      ['agent_settings',tr('⚙ 综合建模配置','⚙ Unified Model Settings'),tr('纯白模或完整上色、拆件数、并发数、验收分数、面数、拓扑与低模配置','Assembled clay or full color, part count, concurrency, pass scores, faces, topology and low-poly'),'agent configuration clay color faces topology quad tripo 四边面 配置 拓扑 面数 低模 高模 白模 上色'],
       ['auto_split', '🧩 AI 自动拆件规划 (BOM)', '分析主立绘并自动拆出独立部件清单，一键派生下游拆件→确认→六视图→BlenderMCP建模打分链', 'auto split bom parts 自动拆件 规划 拆解清单'],
       ['part_design', '✨ 拆分件与设计细化（含确认门控）', '独立拆出单个部件并支持多轮设计细化（v1/v2…），手动确认定稿后再解锁下游多视图', 'part design split refine confirm hard surface 拆分件 细化 确认 迭代 硬表面 武器 护甲 部件'],
       ['part_views', '✂️ 部件正交六/四视图拆图', '锁定上游细化母版生成正/左/右/背/顶/底正交蓝图（支持 Mask 遮罩边界）', 'part views split mask 拆图 部件 六视图 四视图 遮罩'],

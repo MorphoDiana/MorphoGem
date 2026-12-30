@@ -80,6 +80,24 @@ async function exercise() {
   field.dispatchEvent(new Event('change'));
   await tick();
   check(nodes('agent_settings').length===1 && nodes('agent_settings')[0].params.parts===6 && changes>0,'saved settings');
+  const setting = key => q('[data-af=settingsPanel] [name='+key+']');
+  const selectMode = (select,mode) => {
+    select.value=mode;
+    select.dispatchEvent(new Event('change'));
+  };
+  const fullOnly=['hardSurfaceColoring','tripoQuality','tripoTextureSize','tripoSmartUv','tripoPbr','tripoRemoveLighting',
+    'coloringThreshold','materialThreshold'];
+  check(setting('deliveryMode').value==='assembled_clay' && setting('clayThreshold').value==='90' &&
+    fullOnly.every(k=>setting(k).disabled && !setting(k).offsetWidth),'ordinary new builds default to assembled clay');
+  selectMode(setting('deliveryMode'),'full');
+  selectMode(setting('hardSurfaceColoring'),'blender');
+  check(fullOnly.every(k=>!setting(k).disabled && setting(k).offsetWidth),'restore local color and material settings');
+  selectMode(setting('coloringThreshold'),'75');
+  selectMode(setting('deliveryMode'),'assembled_clay');
+  check(nodes('agent_settings')[0].params.deliveryMode==='assembled_clay' &&
+    fullOnly.every(k=>setting(k).disabled && !setting(k).offsetWidth),'disable all color settings for clay');
+  selectMode(setting('deliveryMode'),'full');
+  check(setting('coloringThreshold').value==='75' && !setting('coloringThreshold').disabled,'preserve full-mode scores');
   await canvas.refreshAgentFlow();
   check(field===parts(),'preserve controls across polling');
   const low = () => q('[data-af=settingsPanel] input[name=lowPoly]');
@@ -103,7 +121,7 @@ async function exercise() {
   await tick(); // Drain the trace refreshes queued by the checkbox changes.
   running=true;
   await canvas.refreshAgentFlow();
-  check(parts().disabled && topo().disabled,'busy');
+  check(parts().disabled && topo().disabled && setting('deliveryMode').disabled,'busy');
   running=false;
   await canvas.refreshAgentFlow();
   setLocale('en');
@@ -145,7 +163,8 @@ async function exercise() {
   const saved=await unpackProject((await packProject(project,files)).bytes);
   const image=saved.project.nodeGraph.nodes.find(n=>n.type==='source_image').data.image;
   const savedSettings=saved.project.nodeGraph.nodes.find(n=>n.type==='agent_settings').params;
-  check(saved.files.has(image.path) && savedSettings.parts===8 && savedSettings.topology==='quad','archive roundtrip');
+  check(saved.files.has(image.path) && savedSettings.parts===8 && savedSettings.topology==='quad' &&
+    savedSettings.deliveryMode==='full' && savedSettings.coloringThreshold===75,'archive roundtrip');
   project=createNewProject();
   project.nodeGraph.nodes=[];
   project.nodeGraph.edges=[];
@@ -197,11 +216,14 @@ async function exercise() {
   openDialog();
   const form=q('#autoProductionDialog form'),submit=form.querySelector('[type=submit]');
   const [refUpload,maskUpload]=form.querySelectorAll('[type=file]');
-  const {jobs,minutes,usd,tripo,brief,confirmEachStage,continuous,tokenBudgetCheck}=form.elements;
+  const {deliveryMode,jobs,minutes,usd,tripo,brief,confirmEachStage,continuous,tokenBudgetCheck}=form.elements;
   check(tokenBudgetCheck.checked && form.innerText.includes('CLI per-job token budget check on'),
     'CLI job token checks default on');
   check(!confirmEachStage.checked && submit.disabled && jobs.value==='256' && minutes.value==='180' && usd.value==='0' && tripo.value==='0',
     'automatic defaults and required main reference');
+  check(deliveryMode.value==='assembled_clay' && tripo.disabled && form.innerText.includes('No coloring, materials or Tripo calls'),
+    'clay is default and disables Tripo');
+  selectMode(deliveryMode,'full');
   check(continuous.checked && jobs.disabled && minutes.disabled && !jobs.offsetWidth && !minutes.offsetWidth &&
     !usd.disabled && !tripo.disabled && form.querySelector('.auto-hint').textContent.includes('Spending and Tripo call limits'),
     'continuous builds keep spending controls');
@@ -255,7 +277,7 @@ async function exercise() {
   const [run]=starts;
   check(starts.length===1 && run.forceNewSession && run.blenderAgent && run.autoProduction.confirmEachStage && run.userMessage.includes(brief.value) &&
     run.autoProduction.continuous===false && run.autoProduction.projectId===project.id && run.autoProduction.jobs===320 && run.autoProduction.minutes===120 &&
-    run.autoProduction.usd===3.25 && run.autoProduction.tripo===6 && !run.autoProduction.imageApiAuthorized &&
+    run.autoProduction.deliveryMode==='full' && run.autoProduction.usd===3.25 && run.autoProduction.tripo===6 && !run.autoProduction.imageApiAuthorized &&
     run.autoProduction.imageUsd===0 && !('tokenBudgetCheck' in run.autoProduction) && !q('#autoProductionDialog[open]'),
     'launch one fresh task with project-bound limits and the mask legend');
   // Headless virtual time may defer the dialog's close event until after
@@ -268,6 +290,8 @@ async function exercise() {
   check(second.querySelector('[type=submit]').disabled,'wait for the image order');
   await tick();
   const {imageApiAuthorized,imageUsd}=second.elements;
+  check(second.elements.deliveryMode.value==='assembled_clay' && second.elements.tripo.disabled &&
+    second.innerText.includes('跳过上色和材质'),'automatic full override did not change the project');
   const hint=()=>second.querySelector('#autoImageHint').textContent;
   const launch=second.querySelector('[type=submit]');
   check(!imageApiAuthorized.checked && imageUsd.disabled && imageUsd.value==='0' &&
@@ -296,17 +320,24 @@ async function exercise() {
   second.elements.minutes.value='90';
   second.elements.continuous.click();
   second.elements.usd.value='1.5';
+  selectMode(second.elements.deliveryMode,'full');
   second.elements.tripo.value='2';
+  selectMode(second.elements.deliveryMode,'assembled_clay');
+  check(second.elements.tripo.value==='0' && second.elements.tripo.disabled,'drop previous Tripo allowance on switching to clay');
   second.querySelector('[type=submit]').click();
   const next=starts[1]?.autoProduction;
   check(starts.length===2 && next?.continuous===true && next.jobs===256 && next.minutes===180 &&
-    next.usd===1.5 && next.tripo===2 && next.imageApiAuthorized && next.imageUsd===2.5 &&
+    next.deliveryMode==='assembled_clay' && next.usd===1.5 && next.tripo===0 && next.imageApiAuthorized && next.imageUsd===2.5 &&
+    starts[1].userMessage.includes('装配并通过终审') &&
     !next.confirmEachStage && next.tokenBudgetCheck===false,'send token choice, default placeholders and separate spending limits');
   q('#autoProductionDialog:not([open])')?.remove();
   setLocale('en');
+  nodes('agent_settings')[0].params.deliveryMode='full';
   openDialog(async()=>({...options,confirmEachStage:true,maxCostMicros:1000000}));
   await tick();
   const third=q('#autoProductionDialog form');
+  check(third.elements.deliveryMode.value==='full' && !third.elements.tripo.disabled,'dialog inherits explicit project mode');
+  selectMode(third.elements.deliveryMode,'assembled_clay');
   check(third.elements.tokenBudgetCheck.checked && !third.elements.imageApiAuthorized.checked && third.elements.confirmEachStage.checked &&
     third.textContent.includes('API first') && third.textContent.includes('only CLI'),'reset authorization, keep saved stage setting');
   third.elements.imageApiAuthorized.click();
@@ -318,5 +349,7 @@ async function exercise() {
   third.elements.usd.value='10';
   third.querySelector('[type=submit]').click();
   const last=starts[2]?.autoProduction;
+  check(last?.deliveryMode==='assembled_clay' && last.tripo===0 && nodes('agent_settings')[0].params.deliveryMode==='full',
+    'automatic clay override did not change full project settings');
   check(last?.imageApiAuthorized===false && last.imageUsd===0 && last.usd===10,'disabling image API clears the submitted allowance');
 }
