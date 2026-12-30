@@ -2555,3 +2555,97 @@ test('P0-11 each trusted confirmation condition holds even with auto requested',
     failure(await c.call(advance(s)),'APPROVAL_REQUIRED');
   }
 });
+
+for (const drain of [false,true]) test('input drift at claim stops automatic handoffs after siblings drain: '+drain,async t=>{
+  const claims=[];
+  const c=await fixture(t,{policy:{autoAdvance:true},beforeClaim:async (s,j)=>{
+    claims.push(j.partId);
+    if (j.partId==='b') throw Object.assign(Error('selection changed'),{code:'INPUT_CHANGED'});
+  }});
+  must(await c.call(request('plan',plan({proposedBom:{parts:['a','b','c'].map(id=>part(id))}}))));
+  const op=must(await c.call(advance(await c.state()))).operation.operationId;
+  const first=await c.claimJob(op);
+  assert.equal(await c.claimJob(op),null);
+  assert.equal((await c.state()).state,'RUNNING');
+  if (drain) must(await c.call(request('pause',{mode:'drain',reason:'user pause'},(await c.state()).revision)));
+  const prior=await c.state();
+  const completed=success(first);
+  await c.settleJob(first,completed);
+  const paused=await createMasterLedger(c.options).state();
+  assert.equal(paused.state,'PAUSED');
+  assert.equal(paused.pauseMode,'drain');
+  assert.ok(paused.pauseGateId);
+  if (drain) assert.equal(paused.pauseGateId,prior.pauseGateId);
+  assert.deepEqual(paused.pendingReasons,['INPUT_CHANGED']);
+  assert.equal(paused.pendingDecision.kind,'BATCH_EXCEPTION');
+  assert.deepEqual(paused.pendingDecision.evidence.failed,['b']);
+  assert.deepEqual(paused.pendingDecision.evidence.unstarted,['c']);
+  assert.deepEqual(paused.pendingDecision.evidence.reusable,['a']);
+  assert.equal(paused.bindings['a:part_design'],completed.head.id);
+  assert.equal(paused.meter.used.jobs,1);
+  assert.equal(paused.meter.used.parallel,0);
+  assert.ok(paused.wakeQueue.every(w=>w.status==='consumed'));
+  const reopened=createMasterController(c.options);
+  await reopened.recover();
+  const rt=createMockAgentRuntime([[start,end]]);
+  const idle=await reopened.wake(rt);
+  assert.equal(rt.turns.length,0);
+  assert.equal(idle.pauseGateId,paused.pauseGateId);
+  assert.deepEqual(idle.pendingDecision,paused.pendingDecision);
+  assert.deepEqual(claims,['a','b']);
+});
+
+test('active limit before model start retains the decision and consumes the claimed wake once',async t=>{
+  let clock=0;
+  const c=await fixture(t,{policy:{autoAdvance:true},monotonic:()=>clock});
+  must(await c.call(request('plan',plan())));
+  const op=must(await c.call(advance(await c.state()))).operation.operationId;
+  const job=await c.claimJob(op);
+  clock=budget.maxActiveMs;
+  await c.settleJob(job,{ok:false,code:'WORKER_FAILED'});
+  const prior=await c.state();
+  assert.equal(prior.state,'DECISION');
+  const rt=createMockAgentRuntime([[start,end]]);
+  await assert.rejects(c.runDecisionTurn(rt,ctx({wakeOnly:true})),{code:'BUDGET_EXHAUSTED'});
+  clock+=1000;
+  const paused=await createMasterLedger(c.options).state();
+  assert.equal(paused.state,'PAUSED');
+  assert.ok(paused.pauseGateId);
+  assert.deepEqual(paused.pendingDecision,prior.pendingDecision);
+  assert.deepEqual(paused.pendingReasons,['WORKER_FAILED','BUDGET_EXHAUSTED']);
+  assert.equal(paused.meter.used.activeMs,budget.maxActiveMs);
+  assert.equal(paused.meter.used.modelRequests,prior.meter.used.modelRequests);
+  assert.deepEqual(paused.reservations,prior.reservations);
+  assert.deepEqual(paused.activity.running,[]);
+  assert.equal(paused.wakeQueue.at(-1).status,'consumed');
+  assert.equal(paused.wakeQueue.at(-1).reason,'BUDGET_EXHAUSTED');
+  assert.equal(paused.lastSeq,prior.lastSeq+2);
+  assert.equal(must(await c.call(request('status',{}),ctx({trusted:true,source:'ui'}))).budgetIssue,'task');
+  await assert.rejects(c.deliverTrustedEvent(ui(),event('UserDecision',paused.revision,{option:'resume',scope:'resume',
+    gateId:paused.pauseGateId,decisionId:paused.pendingDecision.decisionId,evidenceDigest:paused.pendingDecision.evidenceDigest,
+    authorizationId:uuid(),expiresAt:'2030-01-01T00:00:00Z'})),{code:'BUDGET_EXHAUSTED'});
+  assert.equal((await c.wake(rt)).lastSeq,paused.lastSeq);
+  assert.equal(rt.turns.length,0);
+});
+
+test('input drift on the first automatic claim spends no job and cannot retry on status or wake',async t=>{
+  let checks=0;
+  const c=await fixture(t,{policy:{autoAdvance:true},beforeClaim:async ()=>{
+    checks++;
+    throw Object.assign(Error('stale inputs'),{code:'INPUT_CHANGED'});
+  }});
+  must(await c.call(request('plan',plan({target:'final',wholeViews:'required'}))));
+  const rt=createMockAgentRuntime([[start,end]]);
+  const stopped=await c.wake(rt,{maxTurns:1});
+  assert.equal(stopped.state,'PAUSED');
+  assert.equal(stopped.meter.used.jobs,0);
+  assert.equal(stopped.meter.used.decisionTurns,0);
+  assert.deepEqual(stopped.pendingReasons,['INPUT_CHANGED']);
+  assert.ok(stopped.pauseGateId);
+  assert.equal(must(await c.call(request('status',{}))).state,'PAUSED');
+  const afterStatus=await c.state();
+  assert.equal((await c.wake(rt)).lastSeq,afterStatus.lastSeq);
+  assert.equal(afterStatus.pauseGateId,stopped.pauseGateId);
+  assert.equal(checks,1);
+  assert.equal(rt.turns.length,0);
+});

@@ -1001,6 +1001,7 @@ export const heldPartPin=branch=>branch?.heldPart??branch?.heldView;
 export function localPartFailure(job,code=job.errorCode) {
   return !!job.partId && ['part_design','part_views','clay','coloring','material'].includes(job.stage) &&
     (['QUALITY_FAILED','NO_PROGRESS','TIMEOUT','WORKER_FAILED','AUDIT_INVALID','AUDIT_MISSING'].includes(code) ||
+      job.localFault===code && ['INTERNAL','PROVIDER_UNAVAILABLE','RUNTIME_INCOMPATIBLE'].includes(code) ||
       code==='BUDGET_EXHAUSTED' && job.budgetIssue==='stage');
 }
 
@@ -1166,7 +1167,7 @@ export function observeProgress(s,job,result) {
   return g;
 }
 
-export function settleJob(s,token,result,{now=performance.now(),workerTrack}={}) {
+export function settleJob(s,token,result,{now=performance.now(),workerTrack,localFault,paintOnly=false}={}) {
   const {op,job}=lookup(s,token,'running');
   const head=result.head, audit=job.kind==='audit_only';
   let code=result.unknown ? 'OUTCOME_UNKNOWN' : !result.ok ? result.code || 'WORKER_FAILED' : null;
@@ -1216,8 +1217,13 @@ export function settleJob(s,token,result,{now=performance.now(),workerTrack}={})
     }
   }
   if (code) {
+    // Only the host may classify a settled local CLI fault. A quota or
+    // integrity failure during settlement must still close the batch.
+    if (op.pipeline && code===localFault) job.localFault=code;
     const localRejection=op.pipeline && localPartFailure(job,code);
-    if (!localRejection) op.closed=true;
+    // An in-flight paint result is still rejected. Let the same grant
+    // finish unrelated upstream work before handing off INPUT_CHANGED.
+    if (!localRejection && !(op.pipeline && paintOnly && code==='INPUT_CHANGED')) op.closed=true;
     job.errorCode=code;
     if (code==='BUDGET_EXHAUSTED' && (result.budgetIssue==='job' || job.budgetOverrun)) {
       job.budgetIssue='job';

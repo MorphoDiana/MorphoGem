@@ -425,16 +425,29 @@ function meshMetrics(a) {
 
 export function createMasterBackend({projectPath,assertCurrent=()=>{},executors={},review,referenceBlocks=[]}) {
   const dirFor=s=>path.join(path.dirname(projectPath),'work','blender-agent',s.workspaceKey);
-  async function liveInput(s,tx) {
+  async function liveInput(s,tx,stage) {
     assertCurrent();
     const live=await inputs(projectPath);
     const settings=productionSettings(live.settings,s.settings.localModelingOnly===true);
-    guard(live.projectId===s.projectId && digest(settings)===s.settingsDigest,'INPUT_CHANGED');
+    guard(live.projectId===s.projectId,'INPUT_CHANGED');
+    const changed=digest(settings)!==s.settingsDigest;
+    if (changed) {
+      // Only upstream local jobs can use the original task settings after a
+      // paint threshold edit. Recovery and publication have no stage exemption.
+      guard(s.settings.localModelingOnly===true && s.intent==='production' && !s.forkScope &&
+        s.inputDigest===s.observedDigest && !s.inputApproval &&
+        s.plan && digest(s.plan)===s.planDigest && digest(s.settings)===s.settingsDigest &&
+        digest({...settings,coloringThreshold:s.settings.coloringThreshold})===s.settingsDigest,'INPUT_CHANGED');
+    }
     const w=registerWorkspace(tx,{...live,projectPath});
     guard(w.workspaceKey===s.workspaceKey && w.inputVersion===s.inputVersion && w.inputDigest===s.inputDigest,'INPUT_CHANGED');
     const selection=fileState(path.join(w.dir,'selected.json')).hash;
     if (Object.hasOwn(s,'selectionBaseline') && s.selectionBaseline!=='unbound') guard(selection===s.selectionBaseline,'INPUT_CHANGED');
     else s.selectionBaseline=selection;
+    // Only signal a stage-local mismatch after ruling out any simultaneous
+    // changes to the project, workspace, inputs and user selection.
+    if (changed) guard(['whole_views','part_design','part_views','clay'].includes(stage),
+      'INPUT_CHANGED','coloringThreshold');
     return live;
   }
   const context=s=>({state:s,dir:dirFor(s),cache:new Map()});
@@ -507,7 +520,7 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
   }
   async function beforeClaim(s,j,tx) {
     try {
-      await liveInput(s,tx);
+      await liveInput(s,tx,j.stage);
       const ctx=context(s);
       await validateOne(ctx,s.heads[s.activeBomId]);
       for (const k of j.dependencies) await validateOne(ctx,s.heads[s.bindings[k]]);
@@ -583,10 +596,13 @@ export function createMasterBackend({projectPath,assertCurrent=()=>{},executors=
         const geometry=bomPartGeometry(s.bom.parts.find(p=>p.id===c.partId),s.bom.parts);
         return {...c,...geometry,placement:geometry.placement??{position:[0,0,0]}};
       });
-    } catch (e) { guard(false,['AUDIT_INVALID','QUALITY_FAILED','INPUT_CHANGED','CONSTRAINT_CONFLICT'].includes(e.code)?e.code:'ARTIFACT_CORRUPT'); }
+    } catch (e) {
+      if (e.code==='INPUT_CHANGED') throw e;
+      guard(false,['AUDIT_INVALID','QUALITY_FAILED','CONSTRAINT_CONFLICT'].includes(e.code)?e.code:'ARTIFACT_CORRUPT');
+    }
   }
   async function verifyJob(s,j,result,tx) {
-    await liveInput(s,tx);
+    await liveInput(s,tx,j.stage);
     const ctx=context(s);
     for (const key of j.dependencies) await validateOne(ctx,s.heads[s.bindings[key]]);
     const id=result.head?.id;

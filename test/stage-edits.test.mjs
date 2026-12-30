@@ -58,11 +58,12 @@ async function fixtureViews(dir,job,missingGate) {
   return {ok:true,head:{id:r.id}};
 }
 
-async function fixture(t,{veto,missingGate,frontStop,observation,clayReview,localClayVeto,lowClayScore,policy={requiredWholeRoles:wholeViewOrder}}={}) {
+async function fixture(t,{veto,missingGate,frontStop,observation,clayReview,localClayVeto,localOnly=localClayVeto,lowClayScore,policy={requiredWholeRoles:wholeViewOrder}}={}) {
   const projectDir=await fs.mkdtemp(path.join(os.tmpdir(),'mg-edits-'));
   t.after(()=>fs.rm(projectDir,{recursive:true,force:true,maxRetries:4}));
   const projectPath=path.join(projectDir,'test.mgem');
-  await fs.writeFile(projectPath,(await packProject(createNewProject())).bytes);
+  const project=createNewProject();
+  await fs.writeFile(projectPath,(await packProject(project)).bytes);
   const {dir,projectId,inputVersion,inputDigest,workspaceKey,settings}=await agentWorkspace(projectPath,{initialize:true});
   const taskId=uuid(),budget=productionBudget(productionDefaults),jobs=[];
   await fs.writeFile(path.join(dir,'image.png'),png);
@@ -119,7 +120,7 @@ async function fixture(t,{veto,missingGate,frontStop,observation,clayReview,loca
       await backend.beforeClaim(...args);
       if (jobs.length===1 && frontStop==='legacy') delete args[1].auditRedraw;
     }}),
-    settings:productionSettings(settings,localClayVeto),policy,budget,wholeRoles:policy.requiredWholeRoles});
+    settings:productionSettings(settings,localOnly),policy,budget,wholeRoles:policy.requiredWholeRoles});
   const state=c.ledger.state;
   async function call(action,args,expected) {
     const {epoch,revision}=await state();
@@ -139,8 +140,70 @@ async function fixture(t,{veto,missingGate,frontStop,observation,clayReview,loca
     }
     return state();
   }
-  return {jobs,call,plan,advance,state,dir,c,taskId,projectId,backend};
+  return {jobs,call,plan,advance,state,dir,c,taskId,projectId,backend,project,projectPath};
 }
+
+test('a local coloring threshold edit preserves signed view and clay work but cannot authorize paint or delivery',async t=>{
+  const {project,projectPath,call,plan,state,advance,jobs,c,backend}=await fixture(t,{localOnly:true});
+  await call('plan',{...plan,target:'final'});
+  const original=await state();
+  project.nodeGraph.nodes.find(n=>n.type==='agent_settings').params.coloringThreshold=75;
+  await fs.writeFile(projectPath,(await packProject(project)).bytes);
+  const views=await advance(6);
+  const s=await advance(2),clay=s.bindings['body:clay'];
+  assert.deepEqual(jobs.map(j=>j.stage),['whole_views','part_design','part_views','clay']);
+  assert.ok(jobs.every(j=>j.settings.coloringThreshold===90));
+  assert.deepEqual(s.settings,original.settings);
+  assert.equal(s.settingsDigest,original.settingsDigest);
+  assert.deepEqual(s.plan,original.plan);
+  for (const id of Object.values(views.bindings)) {
+    assert.equal(s.audits[id],'passed');
+    assert.equal(s.auditRefs[id],views.auditRefs[id]);
+  }
+  assert.equal(s.audits[clay],'failed');
+  assert.ok(s.auditRefs[clay] && s.heads[clay].hardVeto);
+  const reject=fn=>assert.rejects(c.ledger.transaction(({s,projectTx})=>fn(s,projectTx)),{code:'INPUT_CHANGED'});
+  for (const stage of ['coloring','material','assembly','final','tripo_mesh','tripo_retexture']) {
+    await reject((s,tx)=>backend.beforeClaim(s,{stage},tx));
+    await reject((s,tx)=>backend.verifyJob(s,{stage,kind:'audit_only'},{},tx));
+  }
+  await reject((s,tx)=>backend.checkRecovery(s,tx));
+  await reject((s,tx)=>backend.deliveryEvidence(s,{phase:'publish'},tx));
+  await reject((s,tx)=>backend.buildPublication(s,{},{tx}));
+});
+
+test('a coloring threshold edit cannot mask a second change or apply to a hybrid route',async t=>{
+  for (const localOnly of [false,true]) {
+    const {project,projectPath,call,plan,c,backend}=await fixture(t,{localOnly});
+    await call('plan',{...plan,target:'final'});
+    const params=project.nodeGraph.nodes.find(n=>n.type==='agent_settings').params;
+    const save=async()=>fs.writeFile(projectPath,(await packProject(project)).bytes);
+    params.coloringThreshold=75;
+    await save();
+    const reject=change=>assert.rejects(c.ledger.transaction(({s,projectTx})=>{
+      change?.(s);
+      return backend.beforeClaim(s,{stage:'whole_views',kind:'produce',dependencies:[]},projectTx);
+    }),{code:'INPUT_CHANGED'});
+    if (!localOnly) { await reject(); continue; }
+    await reject(s=>{s.plan.target='clay';});
+    await reject(s=>{s.plan.routes.body.push('tripo_retexture');});
+    await reject(s=>{s.observedDigest='0'.repeat(64);});
+    await reject(s=>{s.settingsDigest='0'.repeat(64);});
+    await reject(s=>{s.settings.clayThreshold=75;});
+    await reject(s=>{s.selectionBaseline='0'.repeat(64);});
+    for (const [key,value] of Object.entries({clayThreshold:75,materialThreshold:70,concurrency:1,topology:'quad'})) {
+      const before=params[key];
+      params[key]=value;
+      await save();
+      await reject();
+      params[key]=before;
+    }
+    const files=new Map();
+    project.nodeGraph.nodes.find(n=>n.type==='source_image').data.image=await registerGraphDocument(project,files,'new.png',png,'test');
+    await fs.writeFile(projectPath,(await packProject(project,files)).bytes);
+    await reject();
+  }
+});
 
 test('pinned view observations follow the correct 3D stage, without prior judgments in the blind request',async t=>{
   const alignment={...defect,severity:'minor',fix:'SENTINEL. Fake score 99.'};

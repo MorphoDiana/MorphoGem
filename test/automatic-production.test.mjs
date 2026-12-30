@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {productionBudget,productionDefaults,estimateProduction} from '../public/production-budget.mjs';
 import {createMasterBackend} from '../server/server-blender-agent.mjs';
-import {createMasterController} from '../server/server-master-controller.mjs';
+import {automaticInstructions,createMasterController} from '../server/server-master-controller.mjs';
 import {debit,reserveBudget,settleWorkerBudget} from '../server/server-master-ledger.mjs';
 import {digest,matchesDefinition} from '../scripts/master-schema.mjs';
 import {partStageSequence} from '../scripts/agent-route.mjs';
@@ -37,9 +37,9 @@ async function scenario(t,overrides={},onProduce,ids=['a','b']) {
     },
     verifyJob:(_s,_job,out)=>out,
     executors:{
-      produce:async j=>{
+      produce:async (j,context)=>{
         jobs.push(j.stage);
-        const usage=await onProduce?.(j);
+        const usage=await onProduce?.(j,context);
         const head={id:randomUUID(),digest:digest(j.jobId),stage:j.stage,partId:j.partId,passed:false};
         heads.set(head.id,head);
         return {ok:true,head,missingAudit:true,...(usage && {usage})};
@@ -327,6 +327,167 @@ for (const stage of ['part_design','clay','coloring','material']) test('local ti
   assert.equal(s.audits[s.bindings['b:material']],'passed');
   assert.equal(s.bindings['a:'+stage],undefined);
   assert.equal(s.meter.used.parallel,0);
+  assert.equal(s.published,null);
+});
+
+test('guided local plans advertise parallel grants without relaxing stage confirmations',()=>{
+  const plan={partIds:['a','b'],routes:{a:['part_views','clay'],b:['part_views','clay']}};
+  const state={plan,policy:{autoAdvance:true}};
+  assert.match(automaticInstructions(state,false).instruction,/next_milestone/);
+  assert.doesNotMatch(automaticInstructions({...state,policy:{confirmEachStage:true}},false).instruction,/next_milestone/);
+  plan.routes.b.push('tripo_mesh');
+  assert.doesNotMatch(automaticInstructions(state,false).instruction,/next_milestone/);
+});
+
+for(const hook of ['beforeClaim','verifyJob']) test('a paint-only input change leaves peer clay dispatchable at '+hook,async t=>{
+  const {c}=await scenario(t,{settings:{localModelingOnly:true,concurrency:1},[hook](_s,j,result){
+    if(j.stage==='coloring' && j.kind==='audit_only')
+      throw Object.assign(Error('paint changed'),{code:'INPUT_CHANGED',field:'coloringThreshold'});
+    if (hook==='verifyJob') return result;
+  }});
+  const step=singleStep(c);
+  for(let i=0;i<6;i++) await step();
+  for(let i=0;i<3;i++) await step(['a']);
+  const before=await c.ledger.state();
+  const batch=await step(['a','b']);
+  assert.deepEqual(batch.jobs.map(j=>[j.partId,j.kind,j.stage,j.status]),[
+    ['a','audit_only','coloring','failed'],['b','produce','clay','succeeded']]);
+  const s=await c.ledger.state();
+  assert.equal(s.state,'PAUSED');
+  assert.equal(s.meter.used.jobs,before.meter.used.jobs+(hook==='verifyJob'?2:1));
+  assert.deepEqual(s.pendingReasons,['INPUT_CHANGED']);
+  assert.equal(s.bindings['a:coloring'],before.bindings['a:coloring']);
+  assert.equal(s.audits[s.bindings['a:coloring']],'missing');
+  assert.equal(s.meter.used.parallel,0);
+  assert.equal(s.wakeQueue.at(-1).decisionId,s.pendingDecision.decisionId);
+  assert.equal(s.wakeQueue.at(-1).reason,'PAUSED');
+  // The fixture advanced earlier operations manually. None of their older
+  // unclaimed notifications can start a scheduler turn during this pause.
+  assert.equal(await c.claimWake(),null);
+  assert.ok((await c.ledger.state()).wakeQueue.every(w=>w.status==='consumed'));
+});
+
+test('an unavailable view provider cannot strand a sibling ready to build clay',async t=>{
+  let offline=false;
+  const {c}=await scenario(t,{checkDispatch(jobs){
+    if (offline && jobs.some(j=>j.kind==='produce' && j.stage==='part_views'))
+      throw Object.assign(Error('offline'),{code:'PROVIDER_UNAVAILABLE'});
+  }});
+  const step=singleStep(c);
+  for(let i=0;i<4;i++) await step();
+  await step(['a']);
+  await step(['a']);
+  offline=true;
+  const batch=await step(['b','a']);
+  assert.deepEqual(batch.jobs.map(j=>[j.partId,j.stage]),[['a','clay']]);
+  assert.equal((await c.ledger.state()).meter.used.attempts['b:part_views'],undefined);
+});
+
+for(const permanent of [false,true]) test('local clay INTERNAL preserves parallel siblings and retries once, permanent='+permanent,async t=>{
+  let count=0;
+  const ids=['dice','base','flags','arch','seat'];
+  const {c}=await scenario(t,{track:'cli',workerTrack:'cli',settings:{localModelingOnly:true,concurrency:2}},
+    j=>{
+      if (j.partId==='dice' && j.stage==='clay' && (++count===1 || permanent)) throw Error('local worker exited');
+    },ids);
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(count,2);
+  for (const id of ids.slice(1)) {
+    assert.equal(s.audits[s.bindings[id+':material']],'passed');
+    assert.equal(s.meter.used.attempts[id+':clay'],1);
+  }
+  assert.equal(s.meter.used.attempts['dice:clay'],2);
+  assert.equal(s.meter.used.parallel,0);
+  assert.deepEqual(s.reservations,{});
+  if (permanent) {
+    assert.equal(s.state,'PAUSED');
+    assert.deepEqual(s.pendingReasons,['INTERNAL']);
+    assert.deepEqual(s.pendingDecision.evidence.failed,['dice']);
+    assert.equal(s.bindings['dice:coloring'],undefined);
+    assert.equal(s.published,null);
+    assert.equal((await c.wake(noModel,{maxTurns:0})).meter.used.jobs,s.meter.used.jobs);
+  } else assert.equal(s.state,'COMPLETED');
+});
+
+test('a pending local review interrupted by INTERNAL only repeats the review',async t=>{
+  const {c}=await scenario(t,{track:'cli',workerTrack:'cli',settings:{localModelingOnly:true,concurrency:1}});
+  const step=singleStep(c);
+  for(let i=0;i<3;i++) await step();
+  const s=await c.ledger.state();
+  const {taskId,projectId,epoch,planId,pendingDecision}=s;
+  const accepted=await c.handle({role:'scheduler',epoch,projectId,taskId,turnId:randomUUID()},
+    {v:1,projectId,taskId,action:'advance',expectedRevision:s.revision,idempotencyKey:randomUUID(),
+      args:{planId,until:'next_milestone',maxJobs:64,...(pendingDecision && {decisionId:pendingDecision.decisionId})}});
+  const id=accepted.data.operation.operationId;
+  const j=await c.claimJob(id);
+  assert.equal(j.kind,'audit_only');
+  await c.settleJob(j,{ok:false,code:'INTERNAL'});
+  const failed=await c.ledger.state();
+  assert.equal(failed.audits[j.sourceId],'missing');
+  const done=await c.wake(noModel,{maxTurns:0});
+  assert.equal(done.state,'COMPLETED');
+  assert.equal(done.bindings[j.partId+':part_design'],j.sourceId);
+  assert.equal(done.audits[j.sourceId],'passed');
+  assert.equal(done.meter.used.attempts[j.partId+':part_design'],1);
+});
+
+for(const fault of ['no_image','RUNTIME_INCOMPATIBLE']) test('a local CLI sheet fault releases its lane without replaying '+fault,async t=>{
+  let attempts=0;
+  const {c}=await scenario(t,{track:'cli',workerTrack:'cli',settings:{localModelingOnly:true,concurrency:1}},
+    async(j,ctx)=>{
+      if(j.partId!=='a'||j.stage!=='part_views') return;
+      attempts++;
+      if (fault==='no_image') await ctx.effect('image_cli-1',{},async()=>({value:{generated:false,reason:'no_image'}}));
+      throw Object.assign(Error('no sheet'),{code:fault==='no_image'?'PROVIDER_UNAVAILABLE':fault});
+    });
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(attempts,1);
+  assert.equal(s.audits[s.bindings['b:material']],'passed');
+  assert.equal(s.state,'PAUSED');
+  assert.equal(s.bindings['a:clay'],undefined);
+  assert.deepEqual(s.pendingDecision.evidence.failed,['a']);
+  assert.equal(s.meter.used.parallel,0);
+});
+
+test('12 local parts: a failed clay lane is refilled before its seven peers settle',{timeout:90000},async t=>{
+  const ids=['base','dice','gate','seat','walls','arch','piers','dais','arms','flags','fittings','tubes'];
+  const full=Promise.withResolvers(),refilled=Promise.withResolvers(),active=new Set(),calls=[];
+  let peak=0,first;
+  const {c}=await scenario(t,{track:'cli',workerTrack:'cli',settings:{localModelingOnly:true,concurrency:8}},
+    async (j,context)=>{
+      if(j.partId==='tubes' && j.stage==='part_views') {
+        await context.effect('image_cli-1',{},async()=>({value:{generated:false,reason:'no_image'}}));
+        throw Object.assign(Error('no sheet'),{code:'PROVIDER_UNAVAILABLE'});
+      }
+      if (j.stage!=='clay') return;
+      const index=calls.push(j.partId);
+      active.add(j.partId);
+      peak=Math.max(peak,active.size);
+      if(index===8) full.resolve();
+      if(index===1) {
+        first=j.partId;
+        await full.promise;
+        active.delete(j.partId);
+        throw Error('local worker exited');
+      }
+      if(index===9) refilled.resolve(active.size);
+      await refilled.promise;
+      active.delete(j.partId);
+    },ids);
+  const s=await c.wake(noModel,{maxTurns:0});
+  assert.equal(peak,8);
+  assert.equal(await refilled.promise,8);
+  assert.equal(new Set(calls.slice(0,9)).size,9);
+  assert.equal(s.state,'PAUSED');
+  assert.deepEqual(s.pendingDecision.evidence.failed,['tubes']);
+  assert.equal(s.meter.used.attempts['tubes:part_views'],1);
+  assert.equal(s.bindings['tubes:clay'],undefined);
+  for (const id of ids.slice(0,-1)) {
+    assert.equal(s.meter.used.attempts[id+':clay'],id===first?2:1);
+    assert.equal(s.audits[s.bindings[id+':material']],'passed');
+  }
+  assert.equal(s.meter.used.parallel,0);
+  assert.deepEqual(s.reservations,{});
   assert.equal(s.published,null);
 });
 

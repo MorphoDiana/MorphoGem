@@ -226,11 +226,13 @@ function releaseUnsentAttempt(s,job) {
 }
 
 export function automaticInstructions(s,fullBuild=true) {
+  const parallel=s.plan?.partIds?.length>1 && !s.policy?.confirmEachStage && !s.forkScope &&
+    s.plan.partIds.every(id=>s.plan.routes?.[id]?.every(stage=>!tripoStages.includes(stage)));
   const landmarks=' Keep the requested part count. Even inside a single part, describe small defining assemblies from the artwork: centre shape, attached pairs, separate rear fittings, axes and material colors. Distinguish surface patterns from physical panels. Describe uncertain hardware by visible shape instead of guessing its function.';
   const common='Host advances approved stages, independent audits and final delivery. Never retry an uncertain external operation.'+
     (!s.plan?landmarks:'')+
-    (fullBuild && s.plan && !s.policy?.confirmEachStage && s.settings?.localModelingOnly===true ?
-      ' For automatic part work, include all eligible independent parts in the authorized scope, even across different stages. Prefer next_milestone with room for their independent reviews in maxJobs. Each free slot takes the next ready job within the grant.':'')+
+    (parallel ?
+      ' For delegated part work, include all eligible independent parts within the authorized scope, even across stages. Prefer next_milestone with room for independent reviews in maxJobs. Preserve explicit one_stage or part restrictions. Repair only affected parts. Do not pause the whole task for an isolated failure while independent work is ready. Respect user pauses, approval gates, budgets and unresolved external effects.':'')+
     ' The host pauses a view branch on the third report of the same structural issue while that view remains rejected. Other issues on that view count separately. Passing a view clears its counts. Repair newly identified issues on the affected views, even when the total number of affected directions stays the same. The host records noncritical findings for 3D review. Prioritize eligible independent parts. Keep held or exhausted branches paused. Do not repeat a dispatch or change the plan to bypass a stop.'+
     (s.meter?.continuous?' Continuous modeling is enabled. Keep budget.limit unchanged in the plan. Cost, Tripo, concurrency and approval limits still apply.':'');
   if (!fullBuild && !s.plan) return {instruction:'Answer questions directly. Use analysis_only for requests to review a proposal first. '+
@@ -390,15 +392,15 @@ export function createMasterController(options) {
       await options.checkDispatch(jobs,imageOptions);
       return jobs;
     } catch (error) {
-      // An image provider may require approval while a sibling checkpoint
-      // is ready for review. Recheck the smaller grant before claiming it.
+      // A missing image channel must not strand approved geometry inputs.
+      // Recheck the smaller batch and never include a paid image fallback.
       if (!op.pipeline || !['APPROVAL_REQUIRED','BUDGET_EXHAUSTED','PROVIDER_UNAVAILABLE'].includes(error.code))
         throw error;
-      const audits=jobs.filter(j=>j.kind==='audit_only');
-      if (!audits.length || audits.length===jobs.length) throw error;
-      await options.checkDispatch(audits,imageOptions);
+      const ready=jobs.filter(j=>j.kind==='audit_only' || j.stage==='clay');
+      if (!ready.length || ready.length===jobs.length) throw error;
+      await options.checkDispatch(ready,imageOptions);
       op.until='one_stage';
-      return audits;
+      return ready;
     }
   }
   function attemptInfo(s,job) {
@@ -1731,6 +1733,30 @@ export function createMasterController(options) {
     (j.stage==='part_views' || j.viewChecks?.length) && ['AUDIT_MISSING','AUDIT_INVALID'].includes(j.errorCode);
   const viewFailure=j=>j.stage==='part_views' && j.kind!=='mirror' && j.status==='failed' &&
     (['QUALITY_FAILED','NO_PROGRESS'].includes(j.errorCode) || j.budgetIssue==='stage');
+  // This runs on the executor's failure *before* host validation. Never
+  // downgrade verification errors, an unresolved send or a paid operation.
+  function localWorkerFault(s,op,j,result) {
+    if (!op.pipeline || op.unknown || !j.partId || !s.settings.localModelingOnly ||
+        s.track!=='cli' || options.workerTrack!=='cli' || result.ok || result.unknown || result.head ||
+        !['INTERNAL','PROVIDER_UNAVAILABLE','RUNTIME_INCOMPATIBLE'].includes(result.code) ||
+        s.inputDigest!==s.observedDigest || s.inputApproval || s.pauseMode || s.userGate) return;
+    const effects=Object.values(s.externalEffects).filter(e=>e.jobId===j.jobId);
+    if (effects.some(e=>e.inputDigest!==s.inputDigest || e.sourceId!==j.sourceId ||
+        e.feeId || e.providerRef || e.createdOpId)) return;
+    if (j.kind==='audit_only' && result.code==='INTERNAL' &&
+        s.bindings[stageKey(j.partId,j.stage)]===j.sourceId && s.audits[j.sourceId]==='missing' &&
+        !s.heads[j.sourceId]?.hardVeto && effects.every(e=>/^review-\d+$/.test(e.step) &&
+          e.status==='failed' && (!e.resultDigest || e.resultDigest===digest(null)))) return result.code;
+    if (j.kind!=='produce') return;
+    if (j.stage==='clay' && result.code==='INTERNAL' && !effects.length) return result.code;
+    if (!['part_design','part_views'].includes(j.stage)) return;
+    if (result.code==='RUNTIME_INCOMPATIBLE' && !effects.length) return result.code;
+    // No output is not proof that the request was never sent. Isolate this
+    // branch, but never automatically generate a replacement for it.
+    if (result.code==='PROVIDER_UNAVAILABLE' && effects.length &&
+        effects.every(e=>/^image_cli-\d+$/.test(e.step) && e.status==='settled' && e.imageFailure==='no_image'))
+      return result.code;
+  }
   function canHold(s,j) {
     const key=stageKey(j.partId,j.stage);
     if (!s.branches[key] || j.status!=='failed' || !localPartFailure(j)) return false;
@@ -1783,9 +1809,27 @@ export function createMasterController(options) {
   function deferParts(s,op,end) {
     const failures=op.jobs.filter(j=>j.status==='failed');
     const branch=j=>s.branches[stageKey(j.partId,j.stage)];
-    holdParts(s,failures);
+    // A clean local CLI exit without output gets at most one new ticket
+    // on the same source. Keep the original receipt and all metered usage.
+    // This handoff only applies to a delegated, full-scope local run.
+    const retryLocal=op.pipeline && op.until==='next_milestone' && !s.revisionOnly &&
+      op.partIds.length===s.plan.partIds.length && op.grantedJobs>op.claimed &&
+      s.meter.limit.maxCostMicros===0 && remainingQuota(s.meter,'activeMs')>0;
+    const parked=failures.filter(j=>{
+      if (!retryLocal || j.localFault!=='INTERNAL' || j.geometryEdit ||
+          s.stageEdits?.[stageKey(j.partId,j.stage)] || branch(j).retriedSource===j.sourceId ||
+          s.progress[stageKey(j.partId,j.stage)]?.blocked ||
+          remainingQuota(s.meter,'jobs')<(j.kind==='audit_only'?1:2)) return true;
+      const {used,limit}=attemptInfo(s,j);
+      if (used>=limit) return true;
+      const [next]=compileJobs(s,{partIds:[j.partId]},{uuid:()=>null});
+      if (next?.sourceId!==j.sourceId || next.kind!==j.kind || next.stage!==j.stage) return true;
+      branch(j).retriedSource=j.sourceId;
+      return false;
+    });
+    holdParts(s,parked);
     const held=heldPartJobs(s);
-    if (!held.length) return;
+    if (!held.length && parked.length===failures.length) return;
     // Probe dependencies only. Actual dispatch must still pass the ordinary
     // budget, user, lineage, capability and fee checks on the next wake.
     if (eligibleParts(s,s.plan.partIds)) {
@@ -1845,7 +1889,7 @@ export function createMasterController(options) {
     const rejectedJobs=pins?heldPartJobs(s,pins):op.jobs.filter(j=>j.status==='failed');
     if (end.evidence && !s.pauseMode && !op.unknown && (end.evidence.partViewStalls?.length ||
         rejectedJobs.some(j=>j.stale>=4 || deferPartFailures &&
-          ['TIMEOUT','WORKER_FAILED','AUDIT_INVALID','AUDIT_MISSING'].includes(j.errorCode))))
+          (j.localFault || ['TIMEOUT','WORKER_FAILED','AUDIT_INVALID','AUDIT_MISSING'].includes(j.errorCode)))))
       pause(s,'drain',events);
     if (s.pauseMode) s.pauseGateId ??= uuid();
     const e=end.evidence;
@@ -1893,6 +1937,13 @@ export function createMasterController(options) {
       end.reasons.push('NO_PROGRESS');
     }
     const wake=end.evidence ? handoff(tx,end.evidence,end.reasons,events,op.operationId) : {operationId:op.operationId};
+    // A new batch cannot repair a changed workspace. Preserve the failed
+    // decision and let the ledger suppress its wake until explicit resume.
+    if (autoAdvance && s.state==='DECISION' && !s.pauseMode && !s.userGate && !op.unknown &&
+        end.reasons.includes('INPUT_CHANGED')) {
+      pause(s,'drain',events);
+      return wake;
+    }
     if (autoAdvance && !s.forkScope && !s.userGate && !op.unknown && !s.pauseBudgetIssue &&
         ['STALE','BATCH_EXCEPTION'].includes(e?.kind)) {
       // An unusable sheet has no checkpoint for a pinned repair. Wait for
@@ -1924,6 +1975,8 @@ export function createMasterController(options) {
       headId:null,pending:[job.stage],seen:[],best:null,stale:0,auditRefs:[],jobIds:[]};
   }
   const skippedPart=Symbol('skippedPart');
+  const onlyPaintChanged=(s,job,error)=>error.code==='INPUT_CHANGED' && error.field==='coloringThreshold' &&
+    s.settings.localModelingOnly===true && ['coloring','material'].includes(job.stage);
   async function claim(operationId,token,opts) {
     // A blocked stage was never charged. Claim the next part in a fresh
     // transaction even when this was the last free lane and none are running.
@@ -1990,7 +2043,10 @@ export function createMasterController(options) {
           actual.budgetIssue='stage';
         }
         if (op.pipeline && localPartFailure(actual)) jobBranch(s,actual);
-        const skip=op.pipeline && canHold(s,actual) && !s.pauseMode && !s.userGate;
+        // A coloring review sorts ahead of new clay. A paint-only settings
+        // edit must not close the grant on the still valid upstream jobs.
+        const paintOnly=onlyPaintChanged(s,actual,e);
+        const skip=op.pipeline && (canHold(s,actual) || paintOnly) && !s.pauseMode && !s.userGate;
         if (!skip) op.closed=true;
         if (actual.budgetIssue==='stage' && autoAdvance && !skip && !(canHold(s,actual) && canDeferParts(s)))
           s.pauseMode??='drain';
@@ -2007,9 +2063,14 @@ export function createMasterController(options) {
       const op=byId(s.operations,job.operationId);
       guard(!retired && job.epoch===s.epoch,'STALE_EPOCH');
       if (Object.values(s.externalEffects).some(e=>e.jobId===job.jobId && e.status==='unknown')) result={unknown:true};
+      const localFault=localWorkerFault(s,op,job,result);
+      let paintOnly=false;
       if (result.ok && options.verifyJob) {
         try { result=await options.verifyJob(s,job,result,tx.projectTx); }
-        catch (error) { result={ok:false,code:publicError(error).code,usage:result.usage}; }
+        catch (error) {
+          paintOnly=onlyPaintChanged(s,job,error);
+          result={ok:false,code:publicError(error).code,usage:result.usage};
+        }
       }
       const h=result.head;
       const metrics=result.metrics??(result.faces!=null || result.quadRatio!=null?result:h);
@@ -2022,7 +2083,7 @@ export function createMasterController(options) {
       }
       if (result.ok && result.missingAudit && (result.corruptAudit || result.sourceTrusted===false))
         result={ok:false,code:'AUDIT_INVALID',usage:result.usage};
-      const item=settleJob(s,job,result,{now:tx.tick(),workerTrack:options.workerTrack});
+      const item=settleJob(s,job,result,{now:tx.tick(),workerTrack:options.workerTrack,localFault,paintOnly});
       if (Number.isFinite(item.startedActiveMs))
         item.durationMs=Math.max(0,s.meter.used.activeMs-item.startedActiveMs);
       releaseUnsentAttempt(s,item);
@@ -2043,7 +2104,8 @@ export function createMasterController(options) {
         op.closed=true;
         op.until='one_stage';
       }
-      const pendingReview=job.kind==='audit_only' && interruptedReview(s,item);
+      const pendingReview=job.kind==='audit_only' && (paintOnly && item.errorCode==='INPUT_CHANGED' ||
+        item.localFault==='INTERNAL' || interruptedReview(s,item));
       if (job.kind==='audit_only' && item.status==='failed' && !item.headId && !pendingReview) {
         s.audits[job.sourceId]='failed';
         s.heads[job.sourceId].passed=false;
@@ -2515,7 +2577,23 @@ export function createMasterController(options) {
           debit(s,{decisionTurns:1});
           activeTime(s,tx.tick(),turnId,true);
         }
-        guard(remainingQuota(s.meter,'activeMs')>0,'BUDGET_EXHAUSTED');
+        const hasTime=remainingQuota(s.meter,'activeMs')>0;
+        // claimWake started the clock, but there is no model turn to settle.
+        // Record the stop and its exact wake together, retaining the decision.
+        if (!hasTime && wake?.scope==='production' && !s.pauseMode && !s.userGate && !s.activeOperationId &&
+            ['IDLE','READY','DECISION'].includes(s.state)) {
+          const claimed=s.wakeQueue.find(w=>w.wakeId===wake.wakeId && w.status==='claimed' && w.turnId===turnId);
+          if (claimed) {
+            const events=[];
+            consumeWake(s,events,claimed,'BUDGET_EXHAUSTED');
+            activeTime(s,tx.tick(),turnId,false);
+            pause(s,'drain',events);
+            s.pendingReasons=[...new Set([...s.pendingReasons,'BUDGET_EXHAUSTED'])];
+            s.pauseBudgetIssue='task';
+            commit('BudgetExhausted',true,{},events);
+          }
+        }
+        guard(hasTime,'BUDGET_EXHAUSTED');
         if(!runtime.hostProxy) await reserveModel(s,commit);
         s.turns[turnId]={prepared:0,closed:false,reservations:[...modelIds],startedAt:new Date(now()).toISOString()};
         turns.set(turnId,abort);
