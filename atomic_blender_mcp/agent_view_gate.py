@@ -334,6 +334,31 @@ def _ambiguous_plan_orientation(gate, masks, features, groups):
     return (_iou(plan, np.rot90(plan)) >= .85 and min(_hull(masks).values()) >= 97)
 
 
+def _plan_rotation_reason(gate, features, core, weakest=None):
+    # A span swap can fix the ratio while turning a correctly placed entrance
+    # sideways. For an over-limit near-square plan, keep the veto but request
+    # the measured width/depth correction unless a turn also improves the hull.
+    views = gate['views']
+    if not gate.get('whole_views') or not all(v in views for v in PRIMARY):
+        return 'top_orientation_wrong'
+    front, left, top = (views[v]['aspect'] for v in PRIMARY)
+    target = front / left
+    if (max(top / target, target / top) <= 1.12 or
+            max(top, 1/top, target, 1/target) > 1.16):
+        return 'top_orientation_wrong'
+    plan = features['top'][0]
+    if _iou(plan, np.rot90(plan)) < .85:
+        return 'top_orientation_wrong'
+    if weakest is None:
+        weakest = min(_hull(core).values())
+    if weakest < 100:
+        for turns in (1, -1):
+            trial = dict(core, top=np.rot90(core['top'], turns))
+            if min(_hull(trial).values()) > weakest:
+                return 'top_orientation_wrong'
+    return 'orthographic_closure_conflict'
+
+
 def _check_geometry(gate, masks, features):
     views = gate['views']
     groups = [[v for v in group if v in masks and views[v]['geometry'] == 'trusted']
@@ -383,10 +408,12 @@ def _check_geometry(gate, masks, features):
             improvement = error - _closure(trial)
             if (gain >= 10 and improvement >= -3) or (improvement >= 10 and _closure(trial) <= 10
                                                        and gain >= -2):
-                _demote(gate, 'top', 'top_orientation_wrong', repair=True)
+                reason = ('top_orientation_wrong' if gain > 0 else
+                          _plan_rotation_reason(gate, features, core, weakest))
+                _demote(gate, 'top', reason, repair=True)
                 break
 
-    if 'front' in core and 'top' in core and views['top']['reason'] != 'top_orientation_wrong':
+    if 'front' in core and 'top' in core and views['top']['geometry'] == 'trusted':
         excess_depth = (error is not None and error > 16 and _ratio(core[side]) < 1
                         and _ratio(core['top']) * _ratio(core[side]) < _ratio(core['front']))
         if gate.get('whole_views'):
@@ -429,11 +456,11 @@ def _check_geometry(gate, masks, features):
             conflict = max(deviation, trial_error if trial_error > (error or 0)+3 else 0)
             if v == 'top' and trial_error > 10 and 'bottom' in core and not review_plan:
                 # A valid bottom can win the combination search even though
-                # the primary plan still needs its quarter-turn corrected.
+                # the primary plan still needs correction.
                 rotated = dict(trial, top=np.rot90(masks[v]))
                 rotated_error = _closure(rotated)
                 if rotated_error is not None and rotated_error <= 10 and trial_error - rotated_error >= 10:
-                    _demote(gate, v, 'top_orientation_wrong', repair=True)
+                    _demote(gate, v, _plan_rotation_reason(gate, features, trial), repair=True)
                     continue
             if conflict > 20 or support[v] < 88 or min(support.values()) < min(88, weakest):
                 reason = 'aspect_conflict' if conflict > 20 else 'visual_hull_conflict'

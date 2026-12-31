@@ -49,6 +49,30 @@ test('layout bounds refer to the centred XZ rectangle and nearer primitives cove
   assert.deepEqual(layout,snapshot);
 });
 
+test('a measured top aspect fits the occupied plan, excluding uneven layout margins',()=>{
+  const source={dimensions:[10,10,4.6]};
+  const layout=[{shape:'ellipse',bounds:[.08,.12,.86,.81],tone:3},
+    {...box,bounds:[.35,.04,.55,.25]},{...box,bounds:[.4,.75,.6,.88]}];
+  const before=structuredClone(layout);
+  function footprint(aspect) {
+    const {width,height,rgba}=decodePngToRgba(frontProjectionGuide(source,layout,{role:'top',aspect}));
+    let left=width,right=0,top=height,bottom=0;
+    for (let y=0;y<height;y++) for (let x=0;x<width;x++) {
+      if (rgba[4*(y*width+x)+1]===255) continue;
+      left=Math.min(left,x); right=Math.max(right,x);
+      top=Math.min(top,y); bottom=Math.max(bottom,y);
+    }
+    return {aspect:(right-left+1)/(bottom-top+1),cx:(left+right+1)/2,cy:(top+bottom+1)/2};
+  }
+  assert.ok(Math.abs(footprint().aspect-.78/.84)<.003,'unmeasured plans keep the original margins');
+  for (const target of [1.114,.82]) {
+    const {aspect,cx,cy}=footprint(target);
+    assert.ok(Math.abs(aspect-target)<.003,`expected ${target}, got ${aspect}`);
+    assert.ok(Math.abs(cx-512)<=1 && Math.abs(cy-512)<=1);
+  }
+  assert.deepEqual(layout,before);
+});
+
 test('the projection uses world XZ, local bottom centres, uniform scale, rotations and mirrored placements',()=>{
   const source={dimensions:[8,4,4],parts:[
     {id:'base',dimensions:[8,4,1],placement:{position:[0,0,0]}},

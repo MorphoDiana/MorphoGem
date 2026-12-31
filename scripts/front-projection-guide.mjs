@@ -29,6 +29,18 @@ function frame(w,h) {
   return {left:(side-w*scale)/2,top:(side-h*scale)/2,width:w*scale,height:h*scale};
 }
 
+// Measured width/depth describes the foreground, excluding any padding
+// inside the worker's plan. Keep all primitives in one shared frame.
+function fitPlanLayout(layout) {
+  const left=Math.min(...layout.map(item=>item.bounds[0]));
+  const top=Math.min(...layout.map(item=>item.bounds[1]));
+  const width=Math.max(...layout.map(item=>item.bounds[2]))-left;
+  const height=Math.max(...layout.map(item=>item.bounds[3]))-top;
+  return layout.map(({shape,tone,bounds:[l,t,r,b]})=>({
+    shape,tone,bounds:[(l-left)/width,(t-top)/height,(r-left)/width,(b-top)/height],
+  }));
+}
+
 // A short matte bevel on the lit and shaded edges gives the surfaces
 // separation without adding outlines or changing their projected extents.
 function bevel(distance,radius,light) {
@@ -153,7 +165,7 @@ export function frontProjectionGuide(source,layout,{role='front',aspect}={}) {
   const pixels=new Uint8Array(side*side).fill(255);
   if (layout!==undefined) {
     guard(validFrontLayout(layout),'INVALID_REQUEST','frontLayout');
-    drawLayout(pixels,envelope,layout);
+    drawLayout(pixels,envelope,role==='top' && aspect?fitPlanLayout(layout):layout);
   } else {
     const boxes=parts.map(part=>projectedBox(part,parts,role)).filter(Boolean);
     if (boxes.length>1 || (parts.length===1 && boxes.length===1))

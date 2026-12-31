@@ -32,7 +32,8 @@ export function repairAspect(role,feedback,dimensions) {
   const note=Array.isArray(feedback)?feedback.find(row=>row.role===role &&
     (row.issue==='['+role+'] Geometry check failed.' ||
      row.issue==='['+role+'] [problem geometry-aspect-conflict] Geometry check failed.' ||
-     row.issue==='['+role+'] [problem geometry-orthographic-closure-conflict] Geometry check failed.'))?.fix:feedback;
+     row.issue==='['+role+'] [problem geometry-orthographic-closure-conflict] Geometry check failed.' ||
+     role==='top' && row.issue==='[top] [problem geometry-top-orientation-wrong] Geometry check failed.'))?.fix:feedback;
   const ratio=role==='top'||role==='bottom'?'width/depth':role==='left'||role==='right'?'depth/height':'width/height';
   if (typeof note!=='string' || !note.startsWith(role+': change foreground '+ratio+' from ')) return;
   const target=Number(note.match(/ from \d+\.\d+ to (\d+\.\d+)\b/)?.[1]);
@@ -93,6 +94,11 @@ export function resetViewCamera(role,feedback) {
   return rows.some(({area,issue,fix,box})=>{
     if (/\[camera\]/i.test([issue,fix].join(' '))) return true;
     if (box) return false;
+    // Local preflight reports have area "alignment", even for global plan
+    // failures. Neither the old tagged draft nor an in-job plain repair
+    // note should put that rejected camera back on the edit canvas.
+    if (role==='top' && (/^\[top\] \[problem geometry-top-(?:orientation-wrong|oblique-perspective)\] Geometry check failed\.$/.test(issue) ||
+        !issue && /^top: Look straight down from \+Z\./.test(fix))) return true;
     if (area && !['alignment','orientation','silhouette','scale','handedness'].includes(area)) return false;
     // Old reviews have no tag. A local fix like "keep the camera angle"
     // does not establish a camera failure. Use the observed defect.
@@ -262,7 +268,7 @@ export function wholePrompt({source,role,identity,description,references=[],stra
   const profile=references[0]==='profile';
   guard(!references.includes('profile') || (profile && ['left','right'].includes(role) &&
     references[1]==='artwork' && !editing && !boxes),'INVALID_REQUEST','view_references');
-  const aspect=(references[0]==='aspect' || plan) && repairAspect(role,feedback,source.dimensions);
+  const aspect=(references[0]==='aspect' || plan || profile) && repairAspect(role,feedback,source.dimensions);
   guard(!references.includes('plan') || (plan && role==='top' && references[1]==='artwork' && !editing && !boxes),
     'INVALID_REQUEST','view_references');
   guard(!references.includes('detail') || (references.includes('artwork') &&
@@ -284,7 +290,9 @@ export function wholePrompt({source,role,identity,description,references=[],stra
     plan && 'Use Reference 1 as a strict 90-degree overhead plan. Keep its footprint and camera. Resolve the real shapes and finishes from Reference 2. Draw the object from above, without any visible front facade.',
     profile && 'Follow Reference 1 for the silhouette, camera and angles of shared hardware. Do not flip it again. Draw the other side in full color, using Reference 2 for the design. Change which side of asymmetric fittings is exposed.',
     aspect && !plan && 'Redraw the '+role+' view using the precise foreground proportions in Reference 1. Use Reference 2 for appearance. Keep the margins white.',
+    profile && aspect && 'Use the same canvas shape and margins as Reference 1. Match its outermost front, rear, ground and peak positions. Keep the heights from the front elevation while rebuilding depth along the horizontal axis.',
     camera(role,source.dimensions,aspect),
+    role==='top' && aspect && 'Match the outermost occupied spans of Reference 1, including outlying details. For every 100 units from front to back, span '+Number((aspect*100).toFixed(1))+' units from left to right. Keep the front at the bottom. Set the footprint before drawing internal details. Preserve circular features and adjust the placement of the outer landmarks using the elevations.',
     editing && 'Edit Reference '+references.length+' as the working '+role+' view. Preserve every unaffected part and mounting point.',
     defects.length > 0 && !boxes && 'Redraw this complete view in one coherent projection. Reconstruct continuous surfaces and silhouettes around the corrected features. Match the retained views for scale, levels, and attachment points.',
     correcting && 'Apply each correction to the complete projection. Counts described as visible in the original artwork exclude hidden components. Use the accepted views to place occluded mounts. Keep the original materials and the geometry of unaffected features.',
@@ -304,7 +312,7 @@ export function wholePrompt({source,role,identity,description,references=[],stra
   const tail=[
     projection(source,role),
     specific && specific!==shared && specific,
-    !editing && !reproject && evidence,
+    !editing && !reproject && !aspect && evidence,
     ...references.map((r,i)=>'Reference '+(i+1)+' — '+(r==='front' && ['top','bottom'].includes(role)?
       'approved generated FRONT controls width and X positions only. Height and the appearance of the front facade do not project into this camera':purpose[r])+'.'),
     'One complete centred object with margin. Pure white #FFFFFF background, no shadows, text, borders or multi-view grids.',

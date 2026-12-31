@@ -9,7 +9,7 @@ import {digest,sha256Hex} from '../scripts/master-schema.mjs';
 import {recordArtifact,artifactCheckpoint} from '../scripts/agent-artifacts.mjs';
 import {decodePngToRgba,encodeRgbaPng} from '../scripts/mask-and-ratio-guides.mjs';
 import {prepareWorkerReferences,workerImageEffect,estimateWorkerJob,viewAuditPrompt} from '../scripts/agent-studio-workers.mjs';
-import {applyWholeViewLocks,generateWholeViews,wholeInspector,wholeGatePassed,wholeRepairTarget,measureWhole,reviewedDraft,reviewedRedraw} from '../scripts/whole-view-sequence.mjs';
+import {applyWholeViewLocks,generateWholeViews,wholeInspector,wholeGatePassed,wholeRepairTarget,measureWhole,reviewedDraft,reviewedRedraw,planDepthRepair} from '../scripts/whole-view-sequence.mjs';
 import {repairAspect} from '../scripts/whole-view-prompts.mjs';
 import {createWorkerExecutor,validateWorkerCall} from '../server/server-agent-runtime.mjs';
 import {automaticInstructions,createMasterController,reserveApiEffect} from '../server/server-master-controller.mjs';
@@ -463,6 +463,51 @@ test('measured closure errors use a new, dimensioned projection without stretchi
     x0=Math.min(x,x0);x1=Math.max(x,x1);y0=Math.min(y,y0);y1=Math.max(y,y1);
   }
   assert.ok(Math.abs((x1-x0+1)/(y1-y0+1)-1.927)<.01);
+});
+
+for (const reason of ['orthographic_closure_conflict','top_orientation_wrong','missing_target'])
+test('legacy plan veto remeasures the pinned draft and never edits a rejected camera: '+reason,async t=>{
+  const dir=await tmp(t),folder=path.join(dir,'retry');
+  await fs.mkdir(folder);
+  await fs.writeFile(path.join(dir,'old.png'),png);
+  const previous=await recordArtifact(dir,uuid(),{stage:'whole_views',wholeViewProtocol:1,
+    images:Object.fromEntries(roles.map(role=>[role,'old.png']))});
+  const draft={id:previous.id,images:{...previous.images},resources:previous.resources,frontChecked:true,
+    repairBase:{role:'top',file:previous.images.top,sha256:sha256Hex(png)}};
+  delete draft.images.top;
+  const job=jobFor({viewRepairs:[{role:'top',area:'alignment',
+    issue:'[top] [problem geometry-top-orientation-wrong] Geometry check failed.',
+    fix:'top: Look straight down from +Z. Put front (-Y) at bottom and +X at right.'}]});
+  const input={...inputFor(job),topLayout:[{shape:'ellipse',bounds:[.1,0,.9,1],tone:3}]};
+  const passes=[];
+  const {requests,images,checked}=await run(folder,job,{previous:draft,input,async measure(dir,frames,pass) {
+    passes.push(pass);
+    const result=await measure(dir,frames);
+    if (pass==='source') {
+      assert.equal(result.images.top,'draft-top.png');
+      if (reason==='missing_target') return result;
+      const {gate}=result;
+      gate.views.front.aspect=2.16;
+      gate.views.left.aspect=1.939;
+      gate.views.top={geometry:'rejected',reason,aspect:.897};
+      gate.repair_views=['top'];
+      gate.repair_notes={top:reason==='top_orientation_wrong'?job.viewRepairs[0].fix:
+        'top: change foreground width/depth from 0.897 to 1.114. Match front width X and left depth Y, front at bottom.'};
+    } else assert.equal(result.images.top,'raw-top.png');
+    return result;
+  }});
+  assert.deepEqual(passes,['source',0]);
+  assert.deepEqual(checked,[]);
+  assert.equal(requests.length,1);
+  const [req]=requests;
+  assert.equal(req.references[0],'plan-top.png');
+  assert.ok(!req.references.includes('draft-top.png'));
+  assert.doesNotMatch(req.prompt,/previous draft/);
+  if (reason!=='missing_target') {
+    assert.match(req.prompt,/Foreground width \/ height 1\.114/);
+    assert.ok(req.references.includes('reuse-left.png'));
+  }
+  for (const role of roles) assert.equal(images[role],role==='top'?'raw-top.png':'reuse-'+role+'.png');
 });
 
 test('geometry veto repairs the named baseline and rechecks every descendant without repainting them',async t=>{
@@ -1093,4 +1138,87 @@ test(track+(fault?' closes a failed review and stops at the first frame: '+fault
   assert.equal(s.meter.used.images,10);
   assert.equal(s.meter.used.tokens,track==='cli'?300:400);
   assert.equal(s.meter.used.costMicros,track==='cli'?0:3010000);
+});
+
+// Foreground spans from the thirteenth attempt. All four elevations have
+// the same pixel height, while the overhead image has its own zoom.
+function depthConflict({front=841/389,back=865/389,left=754/389,right=740/389,top=841/901}={}) {
+  const trusted=aspect=>({geometry:'trusted',projection:'trusted',aspect});
+  return {whole_views:true,repair_views:['top'],closure_verified:false,
+    trusted_geometry_views:['front','back','left','right'],
+    views:{front:trusted(front),back:trusted(back),left:trusted(left),right:trusted(right),
+      top:{geometry:'rejected',projection:'rejected',reason:'orthographic_closure_conflict',aspect:top}}};
+}
+
+test('a measured plan conflict can target two consistently shallow profiles without approving any view',()=>{
+  const gate=depthConflict(),before=structuredClone(gate);
+  const fix=planDepthRepair(gate,[10,10,4.6]);
+  assert.equal(fix.role,'left');
+  assert.equal(fix.reason,'orthographic_closure_conflict');
+  assert.match(fix.note,/^left: change foreground depth\/height from 1\.938 to 2\.174\./);
+  assert.equal(repairAspect('left',fix.note),2.174);
+  assert.deepEqual(gate,before);
+  assert.equal(wholeGatePassed(gate,roles),false);
+  const deep=planDepthRepair(depthConflict({left:2.47,right:2.49,top:1.05}),[10,10,4.6]);
+  assert.equal(deep.role,'left');
+  assert.equal(repairAspect('left',deep.note),2.174);
+});
+
+test('a confirmed plan retry rechecks a regenerated profile alongside the untouched provisional plan',async t=>{
+  const dir=await tmp(t),job=jobFor(),folder=path.join(dir,'retry'),id='refine-'+job.jobId;
+  await fs.mkdir(folder);
+  await fs.mkdir(path.join(dir,id));
+  const pixels=Buffer.alloc(64*48*4,255);
+  for(let y=7;y<39;y++) for(let x=1;x<62;x++) pixels.set([45,60,80],4*(y*64+x));
+  const bytes=encodeRgbaPng(64,48,pixels),images={},resources={};
+  for (const role of roles) {
+    const file=images[role]='raw-'+role+'.png';
+    await fs.writeFile(path.join(dir,id,file),bytes);
+    resources[file]=sha256Hex(bytes);
+  }
+  const fix={role:'top',area:'alignment',issue:'[top] [problem geometry-orthographic-closure-conflict] Geometry check failed.',
+    fix:'top: change foreground width/depth from 0.933 to 1.115. Match front width X and left depth Y, front at bottom.'};
+  const row={sourceId:job.sourceId,images,resources,role:'top',rejectedRoles:['top'],passed:false,defects:[fix]};
+  await fs.writeFile(path.join(dir,id,'draft-views.json'),JSON.stringify(row));
+  const state={inputDigest:'source',branches:{'root:whole_views':{jobIds:[job.jobId]}},
+    operations:{op:{jobs:[{...job,viewRepairs:[fix],status:'failed',errorCode:'QUALITY_FAILED'}]}},
+    externalEffects:{x:{jobId:job.jobId,step:'draft-views',status:'settled',sourceId:job.sourceId,inputDigest:'source',resultDigest:digest(row)}}};
+  const next=jobFor({sourceId:job.sourceId}),previous=await reviewedDraft(dir,state,next);
+  const scene={...source,dimensions:[10,10,4.6]};
+  const guided=prepareWorkerReferences({stage:'whole_views',source:scene,primary:[artwork],upstream:[]});
+  const {requests,images:output}=await run(folder,{...next,viewRepairs:previous.defects},{previous,visual:guided,
+    async measure(dir,frames,pass) {
+      if (pass==='source') return {gate:depthConflict()};
+      assert.equal(frames.length,5);
+      return measure(dir,frames);
+    }});
+  assert.deepEqual(requests.map(q=>q.output),['raw-left.png']);
+  assert.deepEqual(requests[0].references,['profile-left.png','ref0.png','reuse-front.png']);
+  assert.match(requests[0].prompt,/Foreground width \/ height 2\.174/);
+  assert.deepEqual(await fs.readFile(path.join(folder,output.top)),bytes);
+  assert.equal(output.top,'reuse-top.png');
+  assert.equal(output.right,'reuse-right.png');
+});
+
+test('profile retargeting requires independent dimensions and a single measured plan conflict',()=>{
+  const dimensions=[10,10,4.6];
+  assert.equal(planDepthRepair(depthConflict(),undefined),undefined);
+  for (const change of [
+    g=>{g.whole_views=false;},
+    g=>{g.repair_views.push('back');},
+    g=>{g.views.top.reason='top_orientation_wrong';},
+    g=>{g.views.left.geometry='advisory';},
+    g=>{g.views.back.geometry='rejected';},
+  ]) {
+    const gate=depthConflict();
+    change(gate);
+    assert.equal(planDepthRepair(gate,dimensions),undefined);
+  }
+  for (const overrides of [
+    {front:2.38},{back:2.38}, // unreliable width
+    {right:2.47}, // the sides disagree about the direction of the error
+    {right:2.17},{left:2.17,right:2.17}, // one or both already match the design
+    {top:.88}, // width is within 12% after correction, but depth is still outside
+    {top:1.08}, // replacing the side would make the measured axes worse
+  ]) assert.equal(planDepthRepair(depthConflict(overrides),dimensions),undefined,JSON.stringify(overrides));
 });

@@ -141,6 +141,45 @@ class GateTests(unittest.TestCase):
                 self.assertFalse(demoted['closure_verified'])
                 self.assertEqual(demoted['repair_views'], ['top'])
 
+    def test_near_square_ratio_swap_still_fails_with_measured_repair(self):
+        # The entrance is already at the bottom. A quarter-turn would swap
+        # the spans and improve closure, but neither silhouette supports it.
+        for underside in (False, True):
+            with self.subTest(underside=underside):
+                self.images = {k: Image.new('RGB', (111 if k in ('front', 'back') else 100, 80), 'gray')
+                               for k in ('front', 'back', 'left', 'right')}
+                plan = self.images['top'] = Image.new('RGB', (89, 100), 'gray')
+                ImageDraw.Draw(plan).rectangle((33, 90, 55, 99), fill='navy')
+                if underside:
+                    self.images['bottom'] = Image.new('RGB', (111, 100), 'gray')
+                gate = self.whole_gate()
+                self.assertEqual(gate['views']['top']['reason'], 'orthographic_closure_conflict')
+                self.assertIn('width/depth from 0.890 to 1.110', gate['repair_notes']['top'])
+                self.assertEqual(gate['repair_views'], ['top'])
+                self.assertFalse(gate.get('plan_orientation_review'))
+                self.assertFalse(gate['closure_verified'])
+                self.assertEqual(gate['views']['top']['geometry'], 'rejected')
+                self.assertEqual(gate['views']['top']['projection'], 'rejected')
+                # Keep the non-whole gate's independent orientation policy.
+                self.assertEqual(self.gate()['views']['top']['reason'], 'top_orientation_wrong')
+
+    def test_near_square_rotation_with_hull_evidence_keeps_orientation_veto(self):
+        # A high beam extends past one end of a broad, nearly square base.
+        # Only one quarter-turn puts the extension under the beam.
+        vox = np.zeros((100, 100, 111), bool)
+        vox[58:, 10:, :] = True
+        vox[12:58, 24:95, 30:90] = True
+        vox[:22, :75, 33:77] = True
+        for turns in (1, -1):
+            with self.subTest(turns=turns):
+                masks = dict(front=vox.any(1), left=vox.any(2), top=np.rot90(vox.any(0)[::-1], turns))
+                self.images = {v: Image.fromarray(np.where(m, 90, 255).astype('uint8')).convert('RGB')
+                               for v, m in masks.items()}
+                gate = self.whole_gate()
+                self.assertEqual(gate['views']['top']['reason'], 'top_orientation_wrong')
+                self.assertEqual(gate['repair_views'], ['top'])
+                self.assertFalse(gate['closure_verified'])
+
     def test_landmark_review_needs_consistent_opposites_and_a_symmetric_footprint(self):
         for problem in ('missing', 'conflict', 'bottom', 'asymmetric', 'large_error', 'rotated', 'tilted'):
             with self.subTest(problem=problem):

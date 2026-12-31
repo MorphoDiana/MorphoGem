@@ -62,6 +62,29 @@ const geometryReasons=new Set([
   'elevation_looks_down','elevation_looks_up','back_janus_clone','bottom_occlusion_inversion',
   'side_orientation_suspect','opposite_orientation_suspect','audit_rejected','missing',
 ]);
+const geometryIssue=(role,reason)=>'['+role+'] [problem geometry-'+reason.replaceAll('_','-')+'] Geometry check failed.';
+
+// Closure alone cannot tell whether a plan is too narrow or two elevations
+// are too shallow. Only reconsider depth after a measured plan retry, with
+// both pairs and the approved dimensions as independent evidence. This
+// chooses one redraw, never a promotion or a change to the gate.
+export function planDepthRepair(gate,dimensions) {
+  if (gate?.whole_views!==true || gate.repair_views?.length!==1 || gate.repair_views[0]!=='top' ||
+      gate.views?.top?.reason!=='orthographic_closure_conflict' || !Array.isArray(dimensions)) return;
+  const {front,back,left,right,top}=gate.views;
+  const [x,y,z]=dimensions;
+  if (![front,back,left,right].every(v=>v?.geometry==='trusted') ||
+      ![x,y,z,front.aspect,back.aspect,left.aspect,right.aspect,top.aspect].every(n=>Number.isFinite(n) && n>0)) return;
+  const width=x/z,depth=y/z;
+  const dl=left.aspect/depth-1,dr=right.aspect/depth-1;
+  if (depth<.05 || depth>20 || Math.max(Math.abs(front.aspect/width-1),Math.abs(back.aspect/width-1))>.05 ||
+      dl*dr<=0 || Math.min(Math.abs(dl),Math.abs(dr))<=.08) return;
+  const spread=d=>Math.max(d*top.aspect/front.aspect,front.aspect/(d*top.aspect));
+  if (spread(left.aspect)<=1.12 || spread(depth)>1.12) return;
+  return {role:'left',reason:'orthographic_closure_conflict',
+    note:'left: change foreground depth/height from '+left.aspect.toFixed(3)+' to '+depth.toFixed(3)+
+      '. Match the approved depth and front height. Keep the front at left and the rear at right.'};
+}
 
 // A hull fitted to an inaccurate plan can favor a distorted back over a
 // correct front. Use approved dimensions to break that tie for redraw only.
@@ -73,6 +96,17 @@ export function wholeRepairTarget(gate,roles,dimensions) {
   const view=gate.views?.[role];
   const reason=geometryReasons.has(view?.reason)?view.reason:'unknown';
   const fallback={role,note,reason};
+  // A true camera veto still needs metric framing. Keep the camera issue
+  // distinct for the stall counter, and use only trusted elevation axes.
+  if (role==='top' && reason==='top_orientation_wrong') {
+    const {front,left}=gate.views;
+    const ratio=front?.aspect/left?.aspect;
+    if (front?.geometry==='trusted' && left?.geometry==='trusted' && ratio>=.05 && ratio<=20 &&
+        Number.isFinite(view.aspect) && view.aspect>0) {
+      return {role,reason,note:'top: change foreground width/depth from '+view.aspect.toFixed(3)+
+        ' to '+ratio.toFixed(3)+'. Look straight down from +Z. Put front (-Y) at bottom and +X at right.'};
+    }
+  }
   if (!dimensions || view?.reason!=='aspect_conflict' || !repairAspect(role,note)) return fallback;
   const pair={front:'back',back:'front',left:'right',right:'left',top:'bottom',bottom:'top'}[role];
   const other=gate.views[pair];
@@ -210,7 +244,9 @@ export async function reviewedDraft(dir,state,job) {
     const file=images[role];
     guard(file && defects.length && defects.every(d=>d.role===role),'AUDIT_INVALID');
     delete images[role];
-    return {id,images,resources,defects,frontChecked:role!=='front',repairBase:{role,file,sha256:resources[file]}};
+    const planRetried=role==='top' && repairAspect('top',prior.viewRepairs);
+    return {id,images,resources,defects,frontChecked:role!=='front',repairBase:{role,file,sha256:resources[file]},
+      ...(planRetried && {planRetried:true})};
   }
   const steps=effects.filter(e=>/^review-\d+$/.test(e.step)).sort((a,b)=>Number(a.step.slice(7))-Number(b.step.slice(7)));
   const interrupted=prior.errorCode==='PROVIDER_UNAVAILABLE' && steps.at(-1)?.status==='failed' && steps.pop();
@@ -390,16 +426,33 @@ async function artworkGuides(folder,artwork,reference,detail,signal) {
 // Depth reverses between the two side cameras. Give the image provider
 // a low-detail value study in the new orientation, never a replacement
 // for a generated view. Read only the verified, visible preview pixels.
-function reflectedProfile(block) {
+function reflectedProfile(block,aspect) {
   if (block?.mimeType!=='image/png') return;
   const bytes=Buffer.from(block.data,'base64');
   if (bytes[24]!==8 || bytes[28]!==0) return;
   const {width,height,rgba}=decodePngToRgba(bytes);
   const scale=Math.min(1,768/Math.max(width,height));
-  const w=Math.max(1,Math.round(width*scale)),h=Math.max(1,Math.round(height*scale));
+  let w=Math.max(1,Math.round(width*scale)),h=Math.max(1,Math.round(height*scale));
+  let left=0,top=0,spanX=width,spanY=height,dx=0,dy=0;
+  if (aspect) {
+    // Only the low-detail guide uses the target proportions. The generated
+    // frame must stand on its own under the isotropic alignment and gate.
+    let x1=-1,y1=-1;
+    left=width;top=height;
+    for (let i=0;i<rgba.length;i+=4) {
+      if (rgba[i+3]<128 || Math.min(rgba[i],rgba[i+1],rgba[i+2])>=240) continue;
+      const x=i/4%width,y=Math.floor(i/4/width);
+      left=Math.min(left,x);top=Math.min(top,y);
+      x1=Math.max(x1,x);y1=Math.max(y1,y);
+    }
+    spanX=x1-left+1;spanY=y1-top+1;
+    if (Math.min(spanX,spanY)<8) return;
+    w=Math.round(1024*Math.min(1,aspect));h=Math.round(1024*Math.min(1,1/aspect));
+    dx=Math.round(.06*w);dy=Math.round(.06*h);
+  }
   const pixels=Buffer.alloc(4*w*h,255);
-  for (let y=0;y<h;y++) for (let x=0;x<w;x++) {
-    const u=width-1-Math.floor((x+.5)*width/w),v=Math.floor((y+.5)*height/h);
+  for (let y=dy;y<h-dy;y++) for (let x=dx;x<w-dx;x++) {
+    const u=left+spanX-1-Math.floor((x-dx+.5)*spanX/(w-2*dx)),v=top+Math.floor((y-dy+.5)*spanY/(h-2*dy));
     const i=4*(v*width+u),j=4*(y*w+x);
     const luma=(rgba[i]+2*rgba[i+1]+rgba[i+2])/4;
     const value=255-(255-luma)*rgba[i+3]/255;
@@ -462,6 +515,36 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
     }
   }
   check();
+  // Older draft receipts (and geometry-only audit retries) may contain
+  // just a direction tag. Recompute from the verified pixels in the new
+  // job, never from an unpinned report left in the previous directory.
+  // This measurement only informs the redraw. It cannot pass the job.
+  const top=feedback.get('top');
+  const reconsiderDepth=!edit && previous?.planRetried && previous.repairBase?.role==='top';
+  if (top?.base && (previous?.repairBase?.role==='top' && !edit || job.measuredSet && job.auditRedraw) &&
+      top.note.some(d=>/^\[top\] \[problem geometry-(?:top-orientation-wrong|orthographic-closure-conflict)\] Geometry check failed\.$/.test(d.issue)) &&
+      (reconsiderDepth || !repairAspect('top',top.note)) && roles.every(r=>r==='top' || pool.has(r))) {
+    const frames=roles.map(r=>r!=='top'?pool.get(r):edit?{...top.base,locked:true}:top.base);
+    const {gate}=await measure(folder,frames,'source',signal);
+    check();
+    const depth=reconsiderDepth && planDepthRepair(gate,visual.dimensions);
+    if (depth) {
+      // Keep the provisional plan byte-for-byte for the new set check.
+      // Its pixels are never fed to the renderer or accepted on their own.
+      const file='reuse-top.png';
+      await fs.copyFile(path.join(folder,top.base.file),path.join(folder,file),fs.constants.COPYFILE_EXCL);
+      pool.set('top',await load('top',file,top.base.sha256));
+      pool.delete(depth.role);
+      feedback.delete('top');
+      feedback.set(depth.role,{note:depth.note});
+    } else if (gate.repair_views?.[0]==='top' && gate.repair_notes?.top) {
+      const {reason,note}=wholeRepairTarget(gate,roles,visual.dimensions);
+      if (repairAspect('top',note)) {
+        top.note=[{role:'top',area:'alignment',issue:geometryIssue('top',reason),fix:note}];
+        if (gate.views.left?.geometry==='trusted') top.side=pool.get('left');
+      }
+    }
+  }
   const {detailFile,palette}=await artworkGuides(folder,artwork,visual.refs?.[0],input.sourceDetail,signal);
   check();
   const coupled=visual.coupledArray || directionalArray(input.brief,input.sourceDetail?.description,input.left,input.right);
@@ -484,6 +567,7 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
     const boxes=edit?.redrawBoxes?.[role];
     const aspect=(!edit || job.auditRedraw && !boxes) && visual.aspectGuide &&
       repairAspect(role,repair?.note,job.auditRedraw?visual.dimensions:undefined);
+    if (aspect && repair?.side) refs.push(repair.side);
     // Only use unchanged, pinned directions as extra repair references.
     // A top projection needs depth and pitch. A profile needs XY placement
     // to resolve the near side of a pair of wings. Never wait for siblings.
@@ -505,10 +589,10 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
     // A previous worker may have supplied no plan. After a global top
     // camera veto, use the local XY projection of the approved assembly.
     const plan=role==='top' && !boxes && (input.topLayout && (!repair?.draft || camera || aspect) ||
-      job.auditRedraw && camera && !aspect && visual.planGuide);
+      camera && !aspect && visual.planGuide);
     const opposite=role==='right'?'left':role==='left'?'right':null;
-    const profile=coupled && opposite && !boxes && !aspect &&
-      !refs.some(p=>p.role==='draft') && reflectedProfile(pool.get(opposite)?.block);
+    const profile=(coupled || aspect) && opposite && !boxes &&
+      !refs.some(p=>p.role==='draft') && reflectedProfile(pool.get(opposite)?.block,aspect);
     let guide;
     if (profile) {
       guide='profile-'+suffix+'.png';
@@ -603,7 +687,7 @@ export async function generateWholeViews({job,folder,artwork,visual,input,genera
     if (wholeGatePassed(gate,roles)) return images;
     const {role,note,reason}=wholeRepairTarget(gate,roles,edit?undefined:visual.dimensions);
     if (!canRepair(role)) {
-      const issue='['+role+'] [problem geometry-'+reason.replaceAll('_','-')+'] Geometry check failed.';
+      const issue=geometryIssue(role,reason);
       const rejectedRoles=roles.filter(k=>k===role || gate.repair_views.includes(k));
       if (edit && job.auditRedraw && effect) {
         const value={sourceId:job.sourceId,role,rejectedRoles,passed:false,defects:[{role,area:'alignment',issue}]};
